@@ -31,6 +31,8 @@ pub struct Editor {
     host: Option<String>,
     /// Text of the form fields for the selected host.
     fields: [String; FIELDS.len()],
+    /// The form field that had the focus when it was last drawn.
+    typing: Option<usize>,
     new_host: String,
     reviewing: bool,
 }
@@ -45,13 +47,30 @@ impl Editor {
             redo: Vec::new(),
             host: None,
             fields: Default::default(),
+            typing: None,
             new_host: String::new(),
             reviewing: false,
         })
     }
 
+    /// Counts what was typed into the form but is not in the text yet.
     pub fn has_changes(&self) -> bool {
-        self.text != self.file.text()
+        self.text != self.file.text() || self.has_typed()
+    }
+
+    /// Whether a form field differs from the text.
+    fn has_typed(&self) -> bool {
+        let Some(host) = &self.host else {
+            return false;
+        };
+        let section = Document::parse(&self.text).host(host);
+        FIELDS
+            .iter()
+            .zip(&self.fields)
+            .any(|((option, ..), field)| {
+                let current = section.as_ref().and_then(|s| s.get(option));
+                field.trim() != current.unwrap_or_default().trim()
+            })
     }
 
     /// Replaces the text and remembers the old one.
@@ -126,8 +145,23 @@ impl Editor {
             document.set_first(&host, option, value)
         }
         .map_err(|e| e.to_string())?;
+        // Other fields may hold text that is not transferred yet.
+        let mut fields = self.fields.clone();
         self.change(document.to_string());
+        fields[index].clone_from(&self.fields[index]);
+        self.fields = fields;
         Ok(())
+    }
+
+    /// Transfers all form fields. Necessary before anything that fills the form
+    /// again or uses the text: a click takes the focus away from a field only
+    /// when the field is drawn, and buttons above it come first.
+    fn apply_fields(&mut self) -> Result<(), String> {
+        self.typing = None;
+        let results: Vec<_> = (0..FIELDS.len())
+            .map(|index| self.apply_field(index))
+            .collect();
+        results.into_iter().collect()
     }
 
     fn edit(
@@ -251,11 +285,15 @@ fn nix_options(ui: &mut Ui, editor: &Editor) {
     });
 }
 
-fn copy_nix_button(ui: &mut Ui, editor: &Editor, shared: &mut Shared) {
+fn copy_nix_button(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) {
     if ui
         .button(format!("{}  Copy as home-manager options", icon::COPY))
         .clicked()
     {
+        if let Err(error) = editor.apply_fields() {
+            shared.notices.error(error);
+            return;
+        }
         ui.ctx()
             .copy_text(to_home_manager(&Document::parse(&editor.text)));
         shared.notices.success("Copied the home-manager options.");
@@ -271,13 +309,20 @@ fn toolbar(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) -> bool {
             format!("{}  Review and save", icon::FLOPPY_DISK),
             changed,
         ) {
-            editor.reviewing = true;
+            match editor.apply_fields() {
+                Ok(()) => editor.reviewing = true,
+                Err(error) => shared.notices.error(error),
+            }
         }
-        let undo = !editor.undo.is_empty();
+        let undo = !editor.undo.is_empty() || editor.has_typed();
         if icon_button(ui, icon::ARROW_U_UP_LEFT, "Undo", undo).clicked() {
-            editor.step_back();
+            match editor.apply_fields() {
+                Ok(()) => editor.step_back(),
+                Err(error) => shared.notices.error(error),
+            }
         }
-        let redo = !editor.redo.is_empty();
+        // Typed text is a new change, after which there is nothing to redo.
+        let redo = !editor.redo.is_empty() && !editor.has_typed();
         if icon_button(ui, icon::ARROW_U_UP_RIGHT, "Redo", redo).clicked() {
             editor.step_forward();
         }
@@ -313,7 +358,10 @@ fn host_form(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) {
                 for name in names {
                     let selected = editor.host.as_ref() == Some(&name);
                     if ui.selectable_label(selected, &name).clicked() {
-                        editor.select((!selected).then_some(name));
+                        match editor.apply_fields() {
+                            Ok(()) => editor.select((!selected).then_some(name)),
+                            Err(error) => shared.notices.error(error),
+                        }
                     }
                 }
             });
@@ -322,7 +370,10 @@ fn host_form(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) {
             text_field(ui, "New host", &mut editor.new_host, "server");
             if ui.button(format!("{}  Add", icon::PLUS)).clicked() {
                 let name = editor.new_host.trim().to_owned();
-                match editor.edit(|d| d.add_host(&name).map_err(|e| e.to_string())) {
+                let added = editor
+                    .apply_fields()
+                    .and_then(|()| editor.edit(|d| d.add_host(&name).map_err(|e| e.to_string())));
+                match added {
                     Ok(()) => {
                         editor.select(Some(name));
                         editor.new_host.clear();
@@ -337,10 +388,14 @@ fn host_form(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) {
         ui.separator();
         for (index, (_, label, hint)) in FIELDS.into_iter().enumerate() {
             let response = text_field(ui, label, &mut editor.fields[index], hint);
-            if response.lost_focus()
-                && let Err(error) = editor.apply_field(index)
-            {
-                shared.notices.error(error);
+            // `lost_focus` would miss that the user left the page or the file.
+            if response.has_focus() {
+                editor.typing = Some(index);
+            } else if editor.typing == Some(index) {
+                editor.typing = None;
+                if let Err(error) = editor.apply_field(index) {
+                    shared.notices.error(error);
+                }
             }
         }
         if ui
@@ -482,6 +537,19 @@ mod tests {
         editor.step_back();
         assert!(!editor.has_changes());
         assert_eq!(editor.fields[1], "old");
+    }
+
+    #[test]
+    fn a_refused_field_keeps_what_was_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = editor(&dir);
+        editor.fields[0] = "a\"b".to_owned();
+        editor.fields[1] = "new".to_owned();
+        editor.fields[2] = "2222".to_owned();
+        assert!(editor.apply_fields().is_err());
+        assert_eq!(editor.text, "Host a\n  User new\n  Port 2222\n");
+        assert_eq!(editor.fields[0], "a\"b");
+        assert!(editor.has_typed());
     }
 
     #[test]

@@ -837,6 +837,91 @@ mod tests {
         assert_eq!(backups.count(), 1);
     }
 
+    /// Opens the form for the host `alpha`, and types a user name without
+    /// leaving the field.
+    fn type_user(dir: &tempfile::TempDir) -> Harness<'static, App> {
+        std::fs::create_dir(dir.path().join("ssh")).unwrap();
+        let text = "Host alpha\n  User me\nHost beta\n  User you\n";
+        std::fs::write(dir.path().join("ssh/config"), text).unwrap();
+        let mut harness = harness(dir);
+        open(&mut harness, Page::SshConfig);
+        click_at(&mut harness, "alpha");
+        type_into(&mut harness, "User name", "2");
+        harness
+    }
+
+    /// Clicks with the pointer, which takes the focus away from a field.
+    fn click_at(harness: &mut Harness<'static, App>, label: &str) {
+        let mut nodes = harness.query_all_by_label_contains(label);
+        let target = nodes.next().unwrap().rect().center();
+        drop(nodes);
+        harness.drag_at(target);
+        harness.run_steps(1);
+        harness.drop_at(target);
+        harness.run_steps(3);
+    }
+
+    fn config_text(harness: &Harness<'static, App>) -> String {
+        output(harness, "File contents").unwrap()
+    }
+
+    #[test]
+    fn typed_field_survives_a_click_above_the_form() {
+        let typed = "Host alpha\n  User me2\nHost beta\n  User you\n";
+        for button in ["beta", "alpha", "Review and save"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut harness = type_user(&dir);
+            click_at(&mut harness, button);
+            assert_eq!(config_text(&harness), typed, "{button}");
+        }
+    }
+
+    #[test]
+    fn typed_field_survives_adding_a_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = type_user(&dir);
+        type_into(&mut harness, "New host", "gamma");
+        // Back in the field, so that the click has to take the focus away.
+        type_into(&mut harness, "User name", "3");
+        click_at(&mut harness, "  Add");
+        let text = config_text(&harness);
+        assert!(text.contains("User me23\n"), "{text}");
+        assert!(text.contains("Host gamma\n"), "{text}");
+    }
+
+    #[test]
+    fn typed_field_can_be_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = type_user(&dir);
+        click_at(&mut harness, "Undo");
+        assert!(config_text(&harness).contains("User me\n"));
+        click_at(&mut harness, "Redo");
+        assert!(config_text(&harness).contains("User me2\n"));
+    }
+
+    #[test]
+    fn typed_field_counts_as_unsaved_and_survives_leaving_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = type_user(&dir);
+        assert!(harness.query_by_label("Discard and reload").is_some());
+        click_at(&mut harness, "  Hosts");
+        assert_eq!(harness.state().page, Page::Hosts);
+        assert!(harness.state().content.ssh_config.has_changes());
+        open(&mut harness, Page::SshConfig);
+        assert!(config_text(&harness).contains("User me2\n"));
+    }
+
+    #[test]
+    fn refused_field_keeps_its_host_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = type_user(&dir);
+        type_into(&mut harness, "User name", "\"");
+        click_at(&mut harness, "beta");
+        let field = harness.get_by_role_and_label(egui::Role::TextInput, "User name");
+        assert!(field.value().unwrap().contains('"'));
+        assert!(harness.query_by_label_contains("Remove alpha").is_some());
+    }
+
     /// Draws frames until `done`, while background work goes on.
     #[track_caller]
     fn wait_for(
