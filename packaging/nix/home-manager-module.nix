@@ -108,7 +108,7 @@ in
         home.packages = [ cfg.package ];
       }
       (lib.mkIf (cfg.settings != { }) {
-        xdg.configFile."keymanager/settings.toml".source =
+        home.file."${configHome}/keymanager/settings.toml".source =
           toml.generate "keymanager-settings.toml" cfg.settings;
       })
       (lib.mkIf (cfg.defaultSettings != { }) {
