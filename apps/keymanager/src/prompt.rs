@@ -45,8 +45,21 @@ pub fn answer_openssh(question: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// The answer that a test gives in place of the user, so that no window opens.
+/// An empty one refuses. Release builds always ask the user.
+fn simulated_answer() -> Option<Vec<u8>> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let answer = std::env::var_os("KEYMANAGER_TEST_ANSWER")?;
+    Some(answer.into_encoded_bytes())
+}
+
 /// Whether a window can be opened.
 pub fn has_window() -> bool {
+    if simulated_answer().is_some() {
+        return true;
+    }
     #[cfg(feature = "gui")]
     return crate::gui::can_open_window();
     #[cfg(not(feature = "gui"))]
@@ -55,6 +68,9 @@ pub fn has_window() -> bool {
 
 /// Asks in a new window. Returns the answer, or `None` when the user refuses.
 fn ask_in_window(prompt: &Prompt) -> Result<Option<Vec<u8>>> {
+    if let Some(answer) = simulated_answer() {
+        return Ok((!answer.is_empty()).then_some(answer));
+    }
     let mut child = Command::new(std::env::current_exe()?)
         .args(["agent", "ask"])
         .stdin(Stdio::piped())

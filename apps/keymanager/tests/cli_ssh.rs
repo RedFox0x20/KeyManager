@@ -21,6 +21,8 @@ impl Home {
         command
             .env("KEYMANAGER_HOME", self.0.path())
             .env_remove("SSH_AUTH_SOCK")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
             .args(arguments.split_whitespace());
         command
     }

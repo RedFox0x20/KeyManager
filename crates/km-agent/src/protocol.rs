@@ -1,5 +1,8 @@
 //! What our own client and server say to each other, inside an extension of the
-//! SSH agent protocol. Both are always of the same version.
+//! SSH agent protocol.
+//!
+//! After an update, an agent of the version before may still be running. So new
+//! fields need a default, and names that are in use must not change.
 
 use crate::policy::Policy;
 use serde::{Deserialize, Serialize};
@@ -68,6 +71,7 @@ pub struct OtherAgent {
 
 /// State of the agent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Status {
     /// Whether the agent is locked. Then it does not tell its keys.
     pub locked: bool,
@@ -106,4 +110,21 @@ pub fn unpack<T: for<'a> Deserialize<'a>>(extension: &Extension) -> Option<T> {
         return None;
     }
     serde_json::from_slice(extension.details.as_ref()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answer_of_an_older_agent_is_understood() {
+        let text = r#"{"Status":{"locked":false,"keys":[{"name":"me","algorithm":"openpgp",
+            "fingerprint":"AB","openpgp":true,
+            "policy":{"approval":"always","lifetime":null,"only":[]}}]}}"#;
+        let Reply::Status(status) = serde_json::from_str(text).unwrap() else {
+            panic!("another reply");
+        };
+        assert_eq!(status.keys[0].fingerprint, "AB");
+        assert!(!status.misses_lock);
+    }
 }

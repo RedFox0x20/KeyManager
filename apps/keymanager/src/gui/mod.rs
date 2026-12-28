@@ -63,7 +63,8 @@ fn window_icon() -> egui::IconData {
 
 /// Whether a window can appear. Other systems always have a desktop.
 pub fn can_open_window() -> bool {
-    !cfg!(target_os = "linux") || has_display()
+    // Tests must not disturb whoever works at this computer.
+    !cfg!(test) && (!cfg!(target_os = "linux") || has_display())
 }
 
 fn has_display() -> bool {

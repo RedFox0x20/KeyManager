@@ -9,7 +9,7 @@ use crate::contacts::open_book;
 use crate::messages::printable;
 use crate::prompt;
 use anyhow::{Context as _, Result, anyhow, bail};
-use km_agent::client::Client;
+use km_agent::client::{Client, ClientError};
 use km_agent::policy::Policy;
 use km_core::settings::Settings;
 use km_discovery::contacts::{Kind, Trust};
@@ -196,13 +196,24 @@ fn sign_here(key: &KeyEntry, data: &[u8], batch: bool, paths: &Paths) -> Result<
     let id = &key.info.fingerprint;
     // The agent first, which may know the passphrase.
     let mut agent = None;
-    if let Ok(mut client) = Client::connect(&paths.agent_socket())
-        && let Ok(status) = client.status()
-    {
-        if status.keys.iter().any(|held| held.fingerprint == *id) {
-            return Ok(client.sign_pgp(id, data)?);
+    if let Ok(mut client) = Client::connect(&paths.agent_socket()) {
+        match client.status() {
+            Ok(status) => {
+                if status.keys.iter().any(|held| held.fingerprint == *id) {
+                    return Ok(client.sign_pgp(id, data)?);
+                }
+                agent = (!status.locked).then_some(client);
+            }
+            // An agent of another version, for example after an update. Without
+            // it, the user would be asked for every signature.
+            Err(ClientError::Unexpected) => {
+                if let Ok(signature) = client.sign_pgp(id, data) {
+                    return Ok(signature);
+                }
+                agent = Some(client);
+            }
+            Err(_) => {}
         }
-        agent = (!status.locked).then_some(client);
     }
     let secret = KeyStore::new(paths.openpgp()).secret_key(id)?;
     let passphrase = match key.secret {

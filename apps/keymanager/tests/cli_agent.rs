@@ -340,3 +340,82 @@ fn passphrase_for_git_is_typed_once() {
     home.wait_until("keys are gone after a lock", || home.keys() == 0);
     assert!(sign_in_terminal(&home));
 }
+
+/// Signs as git does it from a desktop. `answer` takes the place of the window
+/// with the question; without it, a question makes this fail.
+#[cfg(debug_assertions)]
+fn signs_with(home: &Home, answer: Option<&str>) -> bool {
+    let keys: Value = serde_json::from_slice(&home.ok("--json pgp list")).unwrap();
+    let id = keys["data"][0]["fingerprint"].as_str().unwrap();
+    let message = home.sandbox.write("message", "hello");
+    let mut command = home.command(&format!("gpg-program --status-fd=2 -bsau {id}"));
+    command
+        .env("KEYMANAGER_PROMPT", "window")
+        .stdin(std::fs::File::open(message).unwrap());
+    if let Some(answer) = answer {
+        command.env("KEYMANAGER_TEST_ANSWER", answer);
+    }
+    command.output().unwrap().status.success()
+}
+
+/// Puts someone between the agent and its clients who makes the state of the
+/// agent unreadable, as if it were of another version.
+#[cfg(debug_assertions)]
+fn disguise_version(home: &Home) {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let socket = home.sandbox.path().join("run/agent.sock");
+    let real = home.sandbox.path().join("run/real.sock");
+    std::fs::rename(&socket, &real).unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let (mut client, mut agent) = (client.unwrap(), UnixStream::connect(&real).unwrap());
+            let mut requests = (client.try_clone().unwrap(), agent.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut requests.0, &mut requests.1);
+                let _ = requests.1.shutdown(std::net::Shutdown::Write);
+            });
+            std::thread::spawn(move || {
+                let mut length = [0; 4];
+                while agent.read_exact(&mut length).is_ok() {
+                    let mut reply = vec![0; u32::from_be_bytes(length) as usize];
+                    agent.read_exact(&mut reply).unwrap();
+                    let name = b"{\"Status\":";
+                    if let Some(at) = reply.windows(name.len()).position(|part| part == name) {
+                        reply[at + 2] = b'X';
+                    }
+                    let _ = client.write_all(&[&length[..], &reply].concat());
+                }
+            });
+        }
+    });
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn passphrase_for_git_is_asked_once_in_a_window() {
+    if !have_tools(&["dbus-daemon"]) {
+        return;
+    }
+    for other_version in [false, true] {
+        let home = Home::start("");
+        home.ok("pgp generate Me --passphrase-file pw");
+        if other_version {
+            disguise_version(&home);
+            assert!(
+                !home
+                    .command("agent status")
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        assert!(!signs_with(&home, None), "the key was open");
+        assert!(!signs_with(&home, Some("")), "signed against the user");
+        assert!(signs_with(&home, Some("secret")));
+        for _ in 0..3 {
+            assert!(signs_with(&home, None), "asked again: {other_version}");
+        }
+    }
+}
