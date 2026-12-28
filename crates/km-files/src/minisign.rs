@@ -4,7 +4,7 @@
 //! because minisign 0.12 and older cannot read them.
 
 use crate::error::Error;
-use crate::shelf::{PrivatePart, Shelf, check_name};
+use crate::shelf::{Listing, PrivatePart, Shelf, check_name};
 use jiff::Timestamp;
 use km_core::algorithm::Strength;
 use minisign::{ErrorKind, KeyAlgorithm, KeyPair, PError, SecretKeyBox, SignatureBox};
@@ -304,11 +304,23 @@ impl Keys {
     /// # Errors
     /// Fails when the directory exists but cannot be read.
     pub fn list(&self) -> Result<Vec<Entry>, Error> {
-        let names = self.0.names()?;
-        Ok(names
-            .iter()
-            .filter_map(|name| self.get(name).ok())
-            .collect())
+        Ok(self.listing()?.keys)
+    }
+
+    /// Like [`Self::list`], but also names the keys that cannot be used.
+    ///
+    /// # Errors
+    /// Fails when the directory exists but cannot be read.
+    pub fn listing(&self) -> Result<Listing<Entry>, Error> {
+        self.0.listing(|name| self.get(name))
+    }
+
+    /// The file with the private key, which exists only for one's own keys.
+    ///
+    /// # Errors
+    /// Fails when the name is unusable.
+    pub fn private_path(&self, name: &str) -> Result<PathBuf, Error> {
+        self.0.private_path(name)
     }
 
     /// Finds a key by name.

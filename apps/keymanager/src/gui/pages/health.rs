@@ -79,6 +79,7 @@ const fn page_of(area: Area) -> Page {
         Area::SshAuthority => Page::SshCa,
         Area::Openpgp => Page::OpenPgp,
         Area::Certificate => Page::Certificates,
+        Area::Age | Area::Minisign => Page::Files,
         Area::Backup => Page::Backup,
     }
 }
@@ -261,8 +262,8 @@ impl Health {
         ui.label(RichText::new(title).strong());
         step(ui, true, &format!("The new key {} exists.", rotation.new));
         if rotation.hosts.is_empty() {
-            let text = "No host in your configuration uses the old key. Add the servers that \
-                        accept it.";
+            let text = "No host in your configuration is known to use the old key. Add the \
+                        servers that accept it.";
             step(ui, false, text);
         }
         for host in &rotation.hosts {

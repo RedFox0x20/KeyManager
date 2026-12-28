@@ -33,6 +33,24 @@ pub fn check_name(name: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// A stored key that cannot be used.
+#[derive(Debug)]
+pub struct Damaged {
+    /// Name of the key.
+    pub name: String,
+    /// What is wrong with it.
+    pub reason: Error,
+}
+
+/// All stored keys, sorted by name.
+#[derive(Debug)]
+pub struct Listing<T> {
+    /// Keys that can be used.
+    pub keys: Vec<T>,
+    /// Files that should hold a key but could not be read.
+    pub damaged: Vec<Damaged>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Shelf {
     dir: PathBuf,
@@ -57,8 +75,29 @@ impl Shelf {
         }
     }
 
+    /// Where the private key is, if it is here.
+    pub fn private_path(&self, name: &str) -> Result<PathBuf, Error> {
+        self.file(name, "key")
+    }
+
+    /// Reads all keys. A private key without its public file is damaged.
+    pub fn listing<T>(&self, get: impl Fn(&str) -> Result<T, Error>) -> Result<Listing<T>, Error> {
+        let (mut keys, mut damaged) = (Vec::new(), Vec::new());
+        for name in self.names()? {
+            match get(&name) {
+                Ok(key) => keys.push(key),
+                Err(Error::NotFound(_)) => damaged.push(Damaged {
+                    reason: Error::NoPublicKey(name.clone()),
+                    name,
+                }),
+                Err(reason) => damaged.push(Damaged { name, reason }),
+            }
+        }
+        Ok(Listing { keys, damaged })
+    }
+
     /// Names of all keys, sorted.
-    pub fn names(&self) -> Result<Vec<String>, Error> {
+    fn names(&self) -> Result<Vec<String>, Error> {
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -66,10 +105,14 @@ impl Shelf {
         };
         let mut names: Vec<_> = entries
             .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-            .filter_map(|file| Some(file.strip_suffix(".pub")?.to_owned()))
+            .filter_map(|file| {
+                let name = file.strip_suffix(".pub");
+                Some(name.or_else(|| file.strip_suffix(".key"))?.to_owned())
+            })
             .filter(|name| check_name(name).is_ok())
             .collect();
         names.sort_unstable();
+        names.dedup();
         Ok(names)
     }
 
@@ -125,6 +168,25 @@ mod tests {
         for name in ["", "..", "a/b", "-x", ".hidden", "a b", "a\\b"] {
             assert!(check_name(name).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn unusable_keys_are_listed_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = Shelf::new(dir.path().join("keys"));
+        for name in ["bad", "good", "orphan"] {
+            shelf.save(name, name, Some("private")).unwrap();
+        }
+        std::fs::remove_file(dir.path().join("keys/orphan.pub")).unwrap();
+        let listing = shelf.listing(|name| match &**shelf.public(name)? {
+            "good" => Ok(()),
+            _ => Err(Error::Damaged),
+        });
+        let listing = listing.unwrap();
+        assert_eq!(listing.keys.len(), 1);
+        let damaged: Vec<_> = listing.damaged.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(damaged, ["bad", "orphan"]);
+        assert!(matches!(listing.damaged[1].reason, Error::NoPublicKey(_)));
     }
 
     #[test]

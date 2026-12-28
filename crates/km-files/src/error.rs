@@ -19,6 +19,9 @@ pub enum Error {
     /// Only the public part is here.
     #[error("`{0}` is the public key of someone else, without its private key")]
     NoPrivateKey(String),
+    /// The file with the public part was lost.
+    #[error("the file with the public key of `{0}` is missing")]
+    NoPublicKey(String),
     /// An empty passphrase would leave the key unprotected by accident.
     #[error("the passphrase is empty")]
     EmptyPassphrase,

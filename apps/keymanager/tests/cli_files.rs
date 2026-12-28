@@ -337,3 +337,15 @@ fn other_programs_accept_our_release() {
         &[&verify[..], &["-s", "SHA256SUMS.sig"]].concat(),
     );
 }
+
+#[test]
+fn health_looks_at_keys_for_files() {
+    let me = Home::new();
+    me.ok("age generate laptop --passphrase-file pw");
+    assert_eq!(me.json("keys health").as_array().unwrap().len(), 1);
+    me.ok("age generate old --algorithm x25519 --no-passphrase");
+    let output = me.run_with("keys health", b"");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("age key old"), "{text}");
+    assert!(!text.contains("laptop"), "{text}");
+}

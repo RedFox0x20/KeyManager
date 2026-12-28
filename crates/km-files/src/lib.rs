@@ -11,4 +11,4 @@ pub mod release;
 mod shelf;
 
 pub use error::Error;
-pub use shelf::{PrivatePart, check_name};
+pub use shelf::{Damaged, Listing, PrivatePart, check_name};

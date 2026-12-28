@@ -2,7 +2,7 @@
 
 use crate::age::{Algorithm, Audience, Identity, Opener, Recipient, Sealed, encrypt, is_encrypted};
 use crate::error::Error;
-use crate::shelf::{PrivatePart, Shelf, check_name};
+use crate::shelf::{Listing, PrivatePart, Shelf, check_name};
 use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretString};
 use std::path::PathBuf;
@@ -82,11 +82,23 @@ impl Identities {
     /// # Errors
     /// Fails when the directory exists but cannot be read.
     pub fn list(&self) -> Result<Vec<Entry>, Error> {
-        let names = self.0.names()?;
-        Ok(names
-            .iter()
-            .filter_map(|name| self.get(name).ok())
-            .collect())
+        Ok(self.listing()?.keys)
+    }
+
+    /// Like [`Self::list`], but also names the keys that cannot be used.
+    ///
+    /// # Errors
+    /// Fails when the directory exists but cannot be read.
+    pub fn listing(&self) -> Result<Listing<Entry>, Error> {
+        self.0.listing(|name| self.get(name))
+    }
+
+    /// The file with the private key, which exists only for one's own keys.
+    ///
+    /// # Errors
+    /// Fails when the name is unusable.
+    pub fn private_path(&self, name: &str) -> Result<PathBuf, Error> {
+        self.0.private_path(name)
     }
 
     /// Finds a key by name.

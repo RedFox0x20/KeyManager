@@ -5,8 +5,9 @@
     keymanager keys health
     keymanager keys health --fix
 
-This finds keys that are weak, unprotected, readable by others, or about to expire, and says
-what to do. `--fix` corrects file permissions and missing public key files, nothing else. The
+This finds keys that are weak, unprotected, readable by others, damaged, or about to expire,
+and says what to do. It looks at your SSH keys and authorities, OpenPGP keys, certificates,
+and keys for age and minisign. `--fix` corrects file permissions and missing public key files, nothing else. The
 section *Key health* shows the same. `keymanager health` is something else: it checks which
 programs, such as OpenSSH, are installed.
 

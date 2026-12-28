@@ -2,10 +2,12 @@
 
 use crate::activity::BACKED_UP;
 use crate::dates;
+use crate::files::{age_keys, minisign_keys};
 use crate::messages::printable;
 use anyhow::Result;
 use km_core::activity::Log;
 use km_core::algorithm::Strength;
+use km_files::{Damaged, PrivatePart as FileKey};
 use km_pgp::info::{Status, rsa_bits};
 use km_pgp::store::{KeyEntry as PgpKey, KeyStore as PgpStore, SecretPart};
 use km_platform::fs::{is_exposed, make_private};
@@ -53,6 +55,8 @@ pub enum Area {
     SshAuthority,
     Openpgp,
     Certificate,
+    Age,
+    Minisign,
     Backup,
 }
 
@@ -63,6 +67,8 @@ impl Area {
             Self::SshAuthority => "SSH authority",
             Self::Openpgp => "OpenPGP key",
             Self::Certificate => "Certificate",
+            Self::Age => "age key",
+            Self::Minisign => "minisign key",
             Self::Backup => "Backup",
         }
     }
@@ -183,6 +189,13 @@ impl Findings<'_> {
             Some(Fix::MakePrivate(path));
     }
 
+    /// Mentions a private key that others can access, if the file is here.
+    fn exposed_key(&mut self, path: PathBuf) {
+        if is_exposed(&path).unwrap_or(false) {
+            self.exposed(path);
+        }
+    }
+
     fn rsa(&mut self, bits: usize, solution: impl Into<Solution>) {
         let (severity, text) = if bits < BROKEN_RSA {
             (Severity::Serious, "can be broken")
@@ -229,6 +242,7 @@ pub fn check(paths: &Paths) -> Result<Vec<Finding>> {
     ssh_authorities(paths, &mut list)?;
     openpgp_keys(paths, now, &mut list)?;
     certificates(paths, now, &mut list)?;
+    keys_for_files(paths, &mut list)?;
     backup(paths, &mut list);
     list.sort_by_key(|finding| (finding.severity, finding.area));
     Ok(list)
@@ -462,8 +476,13 @@ fn openpgp_key(key: &PgpKey, rsa_bits: Option<u32>, now: u64, findings: &mut Fin
         let problem = "Not post-quantum. A future quantum computer could forge your signature.";
         findings.add(Severity::Notice, "not-post-quantum", problem, replace);
     }
-    if key.secret == SecretPart::Unencrypted {
-        let problem = "It has no passphrase. Anyone who copies the file can use it.";
+    if key.secret == SecretPart::Unencrypted || key.partly_open {
+        let problem = if key.partly_open {
+            "Only some of its parts have a passphrase. Anyone who copies the file can use the \
+             others."
+        } else {
+            "It has no passphrase. Anyone who copies the file can use it."
+        };
         let solution =
             Solution::command("Add a passphrase.", format!("keymanager pgp passwd {id}"));
         findings.add(Severity::Warning, "no-passphrase", problem, solution);
@@ -487,9 +506,8 @@ fn certificates(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> 
             area: Area::Certificate,
             subject: entry.name.clone(),
         };
-        let key = store.directory(&entry.name)?.join("key.pem");
-        if entry.private != CertificateKey::Missing && is_exposed(&key).unwrap_or(false) {
-            findings.exposed(key);
+        if entry.private != CertificateKey::Missing {
+            findings.exposed_key(store.directory(&entry.name)?.join("key.pem"));
         }
         certificate(&entry, now, &mut findings);
     }
@@ -570,6 +588,92 @@ fn x509(certificate: &X509Certificate<'_>, now: u64, findings: &mut Findings<'_>
                        authority can.";
         findings.add(Severity::Notice, "not-post-quantum", problem, replace);
     }
+}
+
+/// The keys for age and minisign.
+fn keys_for_files(paths: &Paths, list: &mut Vec<Finding>) -> Result<()> {
+    let store = age_keys(paths);
+    let keys = store.listing()?;
+    damaged(
+        &keys.damaged,
+        Area::Age,
+        |name| store.private_path(name),
+        list,
+    )?;
+    for key in keys.keys {
+        if key.private == FileKey::Missing {
+            // The key of someone else.
+            continue;
+        }
+        let mut findings = Findings {
+            list,
+            area: Area::Age,
+            subject: key.name.clone(),
+        };
+        findings.exposed_key(store.private_path(&key.name)?);
+        if key.algorithm().strength() == Strength::Classical {
+            let problem = "Encryption is not post-quantum. Someone who records your files now \
+                           could read them with a future quantum computer.";
+            let solution = "Create a new key. Keep this one to open older files.";
+            findings.add(Severity::Warning, "not-post-quantum", problem, solution);
+        }
+        if key.private == FileKey::Unencrypted {
+            let problem = "It has no passphrase. Anyone who copies the file can use it.";
+            let solution = "Export the private key and import it under a new name with a \
+                            passphrase. Then delete this one and the exported file.";
+            findings.add(Severity::Warning, "no-passphrase", problem, solution);
+        }
+    }
+
+    let store = minisign_keys(paths);
+    let keys = store.listing()?;
+    let path = |name: &str| store.private_path(name);
+    damaged(&keys.damaged, Area::Minisign, path, list)?;
+    for key in keys.keys {
+        if key.private == FileKey::Missing {
+            continue;
+        }
+        let mut findings = Findings {
+            list,
+            area: Area::Minisign,
+            subject: key.name.clone(),
+        };
+        findings.exposed_key(store.private_path(&key.name)?);
+        if key.key.algorithm().strength() == Strength::Classical {
+            let problem = "Not post-quantum. A future quantum computer could forge your signature.";
+            let solution = "Create a new key with SLH-DSA, unless others still use minisign 0.12 \
+                            or older, which cannot read it.";
+            findings.add(Severity::Notice, "not-post-quantum", problem, solution);
+        }
+        if key.private == FileKey::Unencrypted {
+            let problem = "It has no passphrase. Anyone who copies the file can use it.";
+            let solution = "Create a new key with a passphrase, and give its public key to those \
+                            who check your signatures.";
+            findings.add(Severity::Warning, "no-passphrase", problem, solution);
+        }
+    }
+    Ok(())
+}
+
+/// Mentions keys for files that cannot be used. Others may still read them.
+fn damaged(
+    keys: &[Damaged],
+    area: Area,
+    private_path: impl Fn(&str) -> Result<PathBuf, km_files::Error>,
+    list: &mut Vec<Finding>,
+) -> Result<()> {
+    for key in keys {
+        let mut findings = Findings {
+            list,
+            area,
+            subject: key.name.clone(),
+        };
+        let problem = format!("It cannot be used: {}.", key.reason);
+        let solution = "Restore the file from a backup.";
+        findings.add(Severity::Serious, "damaged", problem, solution);
+        findings.exposed_key(private_path(&key.name)?);
+    }
+    Ok(())
 }
 
 /// The activity log is the only place that may know about backups.
@@ -712,6 +816,121 @@ mod tests {
             (Severity::Warning, "no-revocation"),
         ];
         assert_eq!(home.found(), expected);
+    }
+
+    #[test]
+    fn openpgp_key_with_an_open_subkey_is_not_fine() {
+        let home = home();
+        let store = PgpStore::new(home.paths.openpgp());
+        let key = store
+            .generate(PgpProfile::default(), "Me", None, Some(&home.secret))
+            .unwrap();
+        assert_eq!(home.found(), []);
+        let id = &key.info.fingerprint;
+        let mut secret = store.secret_key(id).unwrap();
+        let password = secrecy::ExposeSecret::expose_secret(&home.secret).into();
+        secret.secret_subkeys[0]
+            .key
+            .remove_password(&password)
+            .unwrap();
+        let path = home.paths.openpgp().join(format!("{id}.key.asc"));
+        let text = secret.to_armored_string(Default::default()).unwrap();
+        km_platform::fs::write_private(&path, text.as_bytes(), km_platform::fs::Existing::Replace)
+            .unwrap();
+        assert_eq!(home.found(), [(Severity::Warning, "no-passphrase")]);
+        store
+            .change_passphrase(id, Some(&home.secret), Some(&home.secret))
+            .unwrap();
+        assert_eq!(home.found(), []);
+    }
+
+    #[test]
+    fn age_and_minisign_keys_are_checked() {
+        use km_files::{age, minisign};
+        let home = home();
+        let (age_store, mini_store) = (age_keys(&home.paths), minisign_keys(&home.paths));
+        let secret = Some(&home.secret);
+        age_store
+            .generate("good", age::Algorithm::Hybrid, secret)
+            .unwrap();
+        mini_store
+            .generate("good", minisign::Algorithm::SlhDsa, secret)
+            .unwrap();
+        // Nothing is wrong with the keys of other people.
+        let other = tempfile::tempdir().unwrap();
+        let other = Paths::below(other.path());
+        let key = age_keys(&other)
+            .generate("x", age::Algorithm::X25519, None)
+            .unwrap();
+        age_store
+            .import("friend", &key.recipient.to_string(), None)
+            .unwrap();
+        assert_eq!(check(&home.paths).unwrap(), []);
+
+        age_store
+            .generate("old", age::Algorithm::X25519, None)
+            .unwrap();
+        mini_store
+            .generate("old", minisign::Algorithm::Ed25519, None)
+            .unwrap();
+        let list = check(&home.paths).unwrap();
+        assert!(list.iter().all(|finding| finding.subject == "old"));
+        let found: Vec<_> = list.iter().map(|f| (f.severity, f.area, f.check)).collect();
+        let expected = [
+            (Severity::Warning, Area::Age, "not-post-quantum"),
+            (Severity::Warning, Area::Age, "no-passphrase"),
+            (Severity::Warning, Area::Minisign, "no-passphrase"),
+            (Severity::Notice, Area::Minisign, "not-post-quantum"),
+        ];
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn damaged_age_and_minisign_keys_are_not_fine() {
+        let home = home();
+        let secret = Some(&home.secret);
+        let (age_store, mini_store) = (age_keys(&home.paths), minisign_keys(&home.paths));
+        age_store
+            .generate("a", km_files::age::Algorithm::Hybrid, secret)
+            .unwrap();
+        mini_store
+            .generate("m", km_files::minisign::Algorithm::SlhDsa, secret)
+            .unwrap();
+        let public = |path: PathBuf| path.with_extension("pub");
+        std::fs::write(public(age_store.private_path("a").unwrap()), "nonsense").unwrap();
+        std::fs::remove_file(public(mini_store.private_path("m").unwrap())).unwrap();
+        assert_eq!(home.found(), [(Severity::Serious, "damaged"); 2]);
+        // Something else in place of the folder.
+        let dir = age_store.private_path("a").unwrap();
+        let dir = dir.parent().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::write(dir, "").unwrap();
+        assert!(check(&home.paths).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exposed_age_and_minisign_keys_are_fixed() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = home();
+        let secret = Some(&home.secret);
+        let (age_store, mini_store) = (age_keys(&home.paths), minisign_keys(&home.paths));
+        age_store
+            .generate("a", km_files::age::Algorithm::Hybrid, secret)
+            .unwrap();
+        mini_store
+            .generate("m", km_files::minisign::Algorithm::SlhDsa, secret)
+            .unwrap();
+        for path in [age_store.private_path("a"), mini_store.private_path("m")] {
+            let readable = std::fs::Permissions::from_mode(0o644);
+            std::fs::set_permissions(path.unwrap(), readable).unwrap();
+        }
+        assert_eq!(home.found(), [(Severity::Serious, "permissions"); 2]);
+        for finding in check(&home.paths).unwrap() {
+            finding.fix.unwrap().apply(&home.paths).unwrap();
+        }
+        crate::activity::record(&home.paths, BACKED_UP, "x");
+        assert_eq!(home.found(), []);
     }
 
     #[test]
