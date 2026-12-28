@@ -19,17 +19,8 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
-  format:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component rustfmt
-      - run: cargo +stable fmt --check
-
-  # The tools come from the flake, like those for the tests.
+  # The same script and tools as on a developer's computer, so that nothing
+  # fails only here. New lints arrive with a new flake.lock.
   lint:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -43,13 +34,16 @@ jobs:
           # The compiler comes from Nix, so a new flake.lock needs a new cache.
           key: ${{ hashFiles('flake.lock') }}
           cmd-format: nix develop --command {0}
-      - run: nix develop --command cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      - run: nix develop --command actionlint
-      - run: nix develop --command bash -c 'shellcheck -x packaging/*.sh packaging/*/*.sh packaging/appimage/AppRun packaging/linux/services/runit/*/run'
+      - run: nix develop --command scripts/lint.sh
 
-  # Runs the full suite, including checks against GnuPG, Sequoia, OpenSSH and
+  # Runs all tests, including checks against GnuPG, Sequoia, OpenSSH and
   # OpenSSL in the versions pinned by the flake. A missing tool is an error.
-  interoperability:
+  # Each set of features has a suite.
+  features:
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [all-features, default, command-line]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -59,15 +53,12 @@ jobs:
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
-          key: ${{ hashFiles('flake.lock') }}
+          key: ${{ matrix.suite }}-${{ hashFiles('flake.lock') }}
           cmd-format: nix develop --command {0}
-      - run: nix develop --command cargo test --workspace --all-features --locked
+      - run: nix develop --command scripts/test.sh ${{ matrix.suite }}
 
-  # Reference tools on the runners vary in version, and many are too old for
-  # post-quantum keys, so the checks that need them belong to the job above.
+  # The checks that need reference tools belong to the job above.
   platforms:
-    env:
-      KM_REQUIRE_INTEROP: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -80,24 +71,7 @@ jobs:
           persist-credentials: false
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install --yes libpcsclite-dev
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-      - run: cargo +stable test --workspace --locked --lib --bins --no-fail-fast
-      # Also after a failure above, so that one run shows all problems.
-      - if: ${{ !cancelled() }}
-        run: cargo +stable test --package keymanager --locked --test '*' --no-fail-fast
-
-  command-line-only:
-    env:
-      KM_REQUIRE_INTEROP: "0"
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install --yes libpcsclite-dev
-      - run: rustup toolchain install stable --profile minimal --component clippy
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-      - run: cargo +stable clippy --package keymanager --all-targets --no-default-features --locked -- -D warnings
-      - run: cargo +stable test --package keymanager --no-default-features --locked --no-fail-fast
+      - run: scripts/test.sh platform
+        shell: bash

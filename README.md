@@ -139,8 +139,12 @@ The project has no licence yet, so nobody else may use or distribute it.
 ## Development
 
     nix develop
-    cargo test --workspace
-    cargo clippy --workspace --all-targets --all-features -- -D warnings
+    scripts/lint.sh
+    scripts/test.sh
+
+CI runs the same scripts with the same tools, from `flake.lock`. They check the program
+with every set of features: the default, all of them, and only the command line. CI also
+runs `scripts/test.sh platform` on Linux, macOS and Windows with the latest stable Rust.
 
 To see a change to the interface without opening a window, draw it into an image
 file. Release builds leave this feature out:
