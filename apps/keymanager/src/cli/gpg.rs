@@ -10,12 +10,15 @@ use crate::messages::printable;
 use crate::prompt;
 use anyhow::{Context as _, Result, anyhow, bail};
 use km_agent::client::Client;
+use km_agent::policy::Policy;
+use km_core::settings::Settings;
 use km_discovery::contacts::{Kind, Trust};
 use km_pgp::PublicKey;
 use km_pgp::info::{KeyInfo, Status, now};
 use km_pgp::message::{self, Checked, Details, Signer, Verdict};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart, StoreError};
 use km_platform::paths::Paths;
+use secrecy::SecretString;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs::File;
@@ -192,11 +195,14 @@ fn real(
 fn sign_here(key: &KeyEntry, data: &[u8], batch: bool, paths: &Paths) -> Result<String> {
     let id = &key.info.fingerprint;
     // The agent first, which may know the passphrase.
+    let mut agent = None;
     if let Ok(mut client) = Client::connect(&paths.agent_socket())
         && let Ok(status) = client.status()
-        && status.keys.iter().any(|held| held.fingerprint == *id)
     {
-        return Ok(client.sign_pgp(id, data)?);
+        if status.keys.iter().any(|held| held.fingerprint == *id) {
+            return Ok(client.sign_pgp(id, data)?);
+        }
+        agent = (!status.locked).then_some(client);
     }
     let secret = KeyStore::new(paths.openpgp()).secret_key(id)?;
     let passphrase = match key.secret {
@@ -205,7 +211,31 @@ fn sign_here(key: &KeyEntry, data: &[u8], batch: bool, paths: &Paths) -> Result<
         SecretPart::Missing | SecretPart::Unencrypted => None,
     };
     let signer = Signer::new(secret, passphrase.as_ref())?;
-    Ok(message::sign(&signer, data)?)
+    let signature = message::sign(&signer, data)?;
+    if let (Some(mut agent), Some(passphrase)) = (agent, passphrase) {
+        keep(&mut agent, key, &passphrase, paths);
+    }
+    Ok(signature)
+}
+
+/// Lets the agent keep a key that the user just unlocked, if the settings say
+/// so. The signature is there already, so a failure only means that the user is
+/// asked again next time.
+fn keep(agent: &mut Client, key: &KeyEntry, passphrase: &SecretString, paths: &Paths) {
+    let Ok(settings) = Settings::load(&paths.settings_file()) else {
+        return;
+    };
+    if !settings.agent.keep_openpgp {
+        return;
+    }
+    let policy = Policy {
+        lifetime: settings.agent.lifetime(),
+        ..Policy::default()
+    };
+    let added = agent.add_pgp(&key.info.fingerprint, Some(passphrase), policy);
+    if added.is_ok() {
+        crate::activity::record(paths, "Added a key to the agent", key.info.name());
+    }
 }
 
 fn sign(options: &Options, arguments: &[OsString], paths: &Paths) -> Result<ExitCode> {

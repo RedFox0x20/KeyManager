@@ -1,5 +1,6 @@
 //! Appearance, sections, shortcuts and default algorithms.
 
+use super::agent::{choice, describe_lifetime};
 use super::dashboard::CARDS;
 use super::parts::FileField;
 use super::{Group, Page, Shared};
@@ -14,7 +15,7 @@ use egui::{ComboBox, Event, Grid, Key, RichText, Slider, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm};
 use km_core::settings::{
-    Appearance, Defaults, Density, NamedTheme, Settings, SettingsError, Sidebar, ThemeMode,
+    Agent, Appearance, Defaults, Density, NamedTheme, Settings, SettingsError, Sidebar, ThemeMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -64,6 +65,8 @@ impl SettingsPage {
         card(ui, "Default algorithms", |ui| {
             defaults(ui, &mut settings.defaults);
         });
+        ui.add_space(4.0);
+        card(ui, "Agent", |ui| agent(ui, &mut settings.agent));
         ui.add_space(4.0);
         card(ui, "Terminal", |ui| terminal(ui, &mut settings.terminal));
         ui.add_space(4.0);
@@ -361,6 +364,31 @@ fn swap(sidebar: &mut Sidebar, moved: Group, from: usize, to: usize) {
         order.extend(pages.into_iter().map(|page| page.id().to_owned()));
     }
     sidebar.order = order;
+}
+
+/// How long the agent keeps keys.
+fn agent(ui: &mut Ui, agent: &mut Agent) {
+    let mut minutes = vec![15, 60, 4 * 60, 8 * 60, 24 * 60, 0];
+    // From a file that was edited by hand.
+    if !minutes.contains(&agent.forget_after_minutes) {
+        minutes.insert(0, agent.forget_after_minutes);
+    }
+    let texts = minutes.into_iter().map(|minutes| {
+        let choice = Agent {
+            forget_after_minutes: minutes,
+            ..Agent::default()
+        };
+        (minutes, describe_lifetime(choice.lifetime()))
+    });
+    let texts: Vec<_> = texts.collect();
+    let options: Vec<_> = texts.iter().map(|(m, text)| (*m, text.as_str())).collect();
+    let label = "Keep unlocked keys, unless you choose a time for a key";
+    choice(ui, label, &mut agent.forget_after_minutes, &options);
+    ui.label(RichText::new("A new time applies to keys that are added from now on.").weak());
+    let text = "Forget all keys when the screen is locked or the computer sleeps";
+    ui.checkbox(&mut agent.forget_on_lock, text);
+    let text = "Keep an OpenPGP key after I type its passphrase to sign in git";
+    ui.checkbox(&mut agent.keep_openpgp, text);
 }
 
 fn terminal(ui: &mut Ui, terminal: &mut Option<String>) {

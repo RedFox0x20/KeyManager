@@ -82,6 +82,7 @@ example those of OpenSSH, GnuPG or GNOME:
   limits of Key Manager apply only to the keys that you added to its own agent.
 - While Key Manager's agent is locked, it does not offer the other keys either. They can
   still be used through the other agent.
+- When the screen is locked, Key Manager forgets only the keys in its own agent.
 - `ssh-add` works as usual. Security keys, PKCS#11 tokens and keys limited to a destination
   (`ssh-add -h`) go to the first other agent that accepts them. `ssh-add -D` empties all.
 - For the keys of GnuPG, put `enable-ssh-support` into `gpg-agent.conf`. GnuPG does not

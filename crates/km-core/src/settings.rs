@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Settings could not be read or written.
 #[derive(Debug, thiserror::Error)]
@@ -142,15 +143,46 @@ impl Default for ActivityLog {
 }
 
 /// Our own agent.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Agent {
+    /// Minutes after which it forgets a key that was added without a time of
+    /// its own. Zero means that it keeps the key until it stops.
+    pub forget_after_minutes: u64,
+    /// Whether it forgets all keys when the screen is locked or the computer
+    /// goes to sleep.
+    pub forget_on_lock: bool,
+    /// Whether it keeps an OpenPGP key after the user typed the passphrase to
+    /// sign in git.
+    pub keep_openpgp: bool,
     /// Sockets of other SSH agents whose keys it offers as well.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub join: Vec<PathBuf>,
 }
 
+impl Default for Agent {
+    fn default() -> Self {
+        Self {
+            forget_after_minutes: 4 * 60,
+            forget_on_lock: true,
+            keep_openpgp: true,
+            join: Vec::new(),
+        }
+    }
+}
+
 impl Agent {
+    /// The longest time for a key, which is a year.
+    pub const MAX_MINUTES: u64 = 525_600;
+
+    /// How long it keeps a key that was added without a time of its own, or
+    /// `None` for as long as it runs.
+    #[must_use]
+    pub fn lifetime(&self) -> Option<Duration> {
+        let minutes = self.forget_after_minutes.min(Self::MAX_MINUTES);
+        (minutes > 0).then(|| Duration::from_secs(minutes * 60))
+    }
+
     /// Adds an agent. Returns whether it is new.
     pub fn add(&mut self, socket: &Path) -> bool {
         let new = !self.join.iter().any(|known| known == socket);
@@ -337,6 +369,17 @@ mod tests {
         let settings = load_text("[defaults]\nssh = \"ed25519\"\n").unwrap();
         assert_eq!(settings.defaults.ssh, SshAlgorithm::Ed25519);
         assert_eq!(settings.appearance, Appearance::default());
+    }
+
+    #[test]
+    fn agent_forgets_keys_unless_told_otherwise() {
+        let old = load_text("[agent]\njoin = [\"/run/other\"]\n").unwrap();
+        assert_eq!(old.agent.lifetime(), Some(Duration::from_secs(4 * 3600)));
+        assert!(old.agent.forget_on_lock);
+        let never = load_text("[agent]\nforget_after_minutes = 0\n").unwrap();
+        assert_eq!(never.agent.lifetime(), None);
+        let long = format!("[agent]\nforget_after_minutes = {}\n", i64::MAX);
+        assert!(load_text(&long).unwrap().agent.lifetime().is_some());
     }
 
     #[test]

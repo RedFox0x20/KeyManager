@@ -3,10 +3,11 @@
 use super::parts::{KeyList, SignerField, SigningKey, output_box};
 use super::{Shared, finish_work};
 use crate::activity::record;
+use crate::dates;
 use crate::gui::widgets::{SecretInput, card, page_header, primary_button, sentence};
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
-use crate::signing_setup::{describe_other, describe_policy};
+use crate::signing_setup::{MISSES_LOCK, describe_other, describe_policy};
 use anyhow::{Context as _, Result, bail};
 use egui::{ComboBox, RichText, Ui};
 use egui_phosphor::regular as icon;
@@ -41,19 +42,25 @@ const APPROVALS: [(Approval, &str); 4] = [
     (Approval::Always, "Allow without asking"),
 ];
 
-const LIFETIMES: [(Option<Duration>, &str); 4] = [
-    (None, "Until the agent stops"),
-    (Some(minutes(60)), "1 hour"),
-    (Some(minutes(8 * 60)), "8 hours"),
-    (Some(minutes(24 * 60)), "1 day"),
-];
+/// How long the agent keeps a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// As the settings say when the key is added.
+    Usual,
+    For(Option<Duration>),
+}
+
+/// Describes how long the agent keeps a key.
+pub(super) fn describe_lifetime(lifetime: Option<Duration>) -> String {
+    lifetime.map_or_else(|| "Until the agent stops".to_owned(), dates::span)
+}
 
 /// The form for a new key.
 struct NewKey {
     keys: KeyList,
     key: SignerField,
     approval: Approval,
-    lifetime: Option<Duration>,
+    keep: Keep,
     only_git: bool,
 }
 
@@ -63,7 +70,7 @@ impl Default for NewKey {
             keys: KeyList::default(),
             key: SignerField::default(),
             approval: Approval::Ask,
-            lifetime: None,
+            keep: Keep::Usual,
             only_git: false,
         }
     }
@@ -139,7 +146,12 @@ fn add(
 }
 
 /// Lets the user pick one of a few values.
-fn choice<T: PartialEq + Copy>(ui: &mut Ui, label: &str, value: &mut T, options: &[(T, &str)]) {
+pub(super) fn choice<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut T,
+    options: &[(T, &str)],
+) {
     let caption = ui.label(label);
     let current = options.iter().find(|(option, _)| option == value);
     ComboBox::from_id_salt(label)
@@ -240,6 +252,9 @@ impl Agent {
 
     fn running(&mut self, ui: &mut Ui, shared: &mut Shared, status: &Status) {
         let idle = self.work.is_none();
+        if status.misses_lock {
+            ui.label(format!("{}  {MISSES_LOCK}", icon::WARNING));
+        }
         if status.locked {
             ui.label(format!("{}  The agent is locked.", icon::LOCK));
             self.password.show(ui, "Password of the agent");
@@ -359,7 +374,16 @@ impl Agent {
         }
         let ready = form.key.show_passphrase(ui, "Passphrase of the key");
         choice(ui, "When a program uses it", &mut form.approval, &APPROVALS);
-        choice(ui, "Keep it", &mut form.lifetime, &LIFETIMES);
+        let usual = shared.settings.agent.lifetime();
+        let usual_text = format!("As usual ({})", describe_lifetime(usual).to_lowercase());
+        let lifetimes = [
+            (Keep::Usual, usual_text.as_str()),
+            (Keep::For(Some(minutes(60))), "1 hour"),
+            (Keep::For(Some(minutes(8 * 60))), "8 hours"),
+            (Keep::For(Some(minutes(24 * 60))), "24 hours"),
+            (Keep::For(None), "Until the agent stops"),
+        ];
+        choice(ui, "Keep it", &mut form.keep, &lifetimes);
         let is_ssh = matches!(form.key.chosen, Some(SigningKey::Ssh(_)));
         if is_ssh {
             ui.checkbox(&mut form.only_git, "Only for signing in git");
@@ -372,7 +396,10 @@ impl Agent {
         };
         let policy = Policy {
             approval: form.approval,
-            lifetime: form.lifetime,
+            lifetime: match form.keep {
+                Keep::Usual => usual,
+                Keep::For(time) => time,
+            },
             only: if is_ssh && form.only_git {
                 vec!["git".to_owned()]
             } else {

@@ -48,6 +48,7 @@ impl Home {
             .env("GIT_CONFIG_GLOBAL", self.path().join("config/gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("SSH_ASKPASS_REQUIRE", "never")
+            .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/no/such/bus")
             .stdin(Stdio::null());
         for name in [
             "DISPLAY",

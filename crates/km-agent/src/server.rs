@@ -1,5 +1,6 @@
 //! The agent itself. It speaks the protocol of the OpenSSH agent.
 
+use crate::away::Watch;
 use crate::others::Others;
 use crate::policy::{Approval, Approver, Policy, Purpose, Request};
 use crate::protocol::{Command, HeldKey, Reply, Status, pack, unpack, whole_seconds};
@@ -24,6 +25,7 @@ use ssh_key::public::{EcdsaPublicKey, KeyData};
 use ssh_key::{Certificate, HashAlg, PrivateKey, PublicKey, Signature};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 #[cfg(unix)]
@@ -32,6 +34,8 @@ use tokio::sync::Notify;
 
 /// How often keys whose time is over are erased.
 const CLEANING: Duration = Duration::from_secs(5);
+/// Wait before another attempt to find out when the screen is locked.
+const RETRY: Duration = Duration::from_secs(5);
 /// Wait after a wrong password for unlocking.
 const PENALTY: Duration = Duration::from_secs(1);
 
@@ -53,6 +57,21 @@ pub enum ServeError {
         source: io::Error,
     },
 }
+
+/// What the user wants for keys in general.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Preferences {
+    /// Time after which a key is forgotten that another program, such as
+    /// `ssh-add`, added without a limit.
+    pub lifetime: Option<Duration>,
+    /// Whether all keys are forgotten when the screen is locked or the computer
+    /// goes to sleep.
+    pub forget_on_lock: bool,
+}
+
+/// Reads the preferences. Called again each time they matter, so that changes
+/// apply to an agent that is running.
+pub type ReadPreferences = Box<dyn Fn() -> Preferences + Send + Sync>;
 
 /// A moment in the future. Of the two clocks, one stands still while the
 /// computer sleeps, and the other can be set back.
@@ -198,6 +217,9 @@ struct Shared {
     /// Other agents whose keys are offered as well.
     others: Mutex<Vec<PathBuf>>,
     approver: Arc<dyn Approver>,
+    preferences: ReadPreferences,
+    /// Whether the last attempt to find out about the screen lock failed.
+    misses_lock: AtomicBool,
     /// Held while the user is asked, so that questions come one by one.
     asking: tokio::sync::Mutex<()>,
     stop: Notify,
@@ -214,6 +236,25 @@ impl Shared {
 
     fn others(&self) -> MutexGuard<'_, Vec<PathBuf>> {
         self.others.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Forgets the keys each time the user leaves the computer. Never ends.
+    async fn forget_on_lock(&self, user: u32) {
+        loop {
+            if (self.preferences)().forget_on_lock {
+                let watch = Watch::open(user).await;
+                self.misses_lock.store(watch.is_none(), Ordering::Relaxed);
+                if let Some(mut watch) = watch {
+                    while watch.left().await.is_some() {
+                        // It may have been turned off in the meantime.
+                        if (self.preferences)().forget_on_lock {
+                            self.state().keys.clear();
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(RETRY).await;
+        }
     }
 
     /// The key, unless the agent is locked or the key has another purpose.
@@ -464,6 +505,8 @@ impl Connection {
                     locked,
                     keys: visible.map(Held::describe).collect(),
                     others: Vec::new(),
+                    misses_lock: (self.shared.preferences)().forget_on_lock
+                        && self.shared.misses_lock.load(Ordering::Relaxed),
                 }
             };
             if let Some(others) = self.others() {
@@ -529,8 +572,11 @@ impl Connection {
         self.check_control().map_err(|_| AgentError::Failure)
     }
 
-    fn add_credential(&self, identity: AddIdentity, policy: Policy) -> Result<(), AgentError> {
+    fn add_credential(&self, identity: AddIdentity, mut policy: Policy) -> Result<(), AgentError> {
         self.control()?;
+        policy.lifetime = policy
+            .lifetime
+            .or_else(|| (self.shared.preferences)().lifetime);
         let (pair, certificate, comment) = match identity.credential {
             PrivateCredential::Key { privkey, comment } => (privkey, None, comment),
             PrivateCredential::Cert {
@@ -874,6 +920,19 @@ async fn bind(socket: &Path) -> Result<Listener, ServeError> {
     })
 }
 
+/// The user who runs the agent, as a number.
+#[cfg(unix)]
+fn owner(socket: &Path) -> io::Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(socket.metadata()?.uid())
+}
+
+/// Users have no numbers here, and nothing needs one.
+#[cfg(windows)]
+fn owner(_: &Path) -> io::Result<u32> {
+    Ok(0)
+}
+
 /// Waits until the system or the user ends the program.
 async fn interrupted() {
     #[cfg(unix)]
@@ -896,6 +955,9 @@ async fn interrupted() {
 /// the sockets of other SSH agents whose keys are offered as well. `ready` is
 /// called once programs can connect.
 ///
+/// Our own [client](crate::client) always says how long a key is kept, so the
+/// lifetime among the `preferences` is only for other programs.
+///
 /// # Errors
 /// Fails when another agent is running or the socket cannot be used.
 pub fn run(
@@ -903,6 +965,7 @@ pub fn run(
     openpgp: PathBuf,
     others: Vec<PathBuf>,
     approver: Arc<dyn Approver>,
+    preferences: ReadPreferences,
     ready: impl FnOnce(),
 ) -> Result<(), ServeError> {
     let io_error = |source| ServeError::Io {
@@ -916,6 +979,7 @@ pub fn run(
         .map_err(io_error)?;
     let result = runtime.block_on(async {
         let listener = bind(socket).await?;
+        let user = owner(socket).map_err(io_error)?;
         ready();
         let shared = Arc::new(Shared {
             state: Mutex::default(),
@@ -923,6 +987,8 @@ pub fn run(
             socket: socket.to_owned(),
             others: Mutex::new(others_except(others, socket)),
             approver,
+            preferences,
+            misses_lock: AtomicBool::new(false),
             asking: tokio::sync::Mutex::default(),
             stop: Notify::new(),
         });
@@ -936,6 +1002,7 @@ pub fn run(
             result = listen(listener, Arc::clone(&shared)) => result.map_err(io_error),
             () = interrupted() => Ok(()),
             () = clean => Ok(()),
+            () = shared.forget_on_lock(user) => Ok(()),
             () = shared.stop.notified() => {
                 // Time for the answer to the program that asked for this.
                 tokio::time::sleep(Duration::from_millis(100)).await;

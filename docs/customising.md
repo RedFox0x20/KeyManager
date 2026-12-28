@@ -59,6 +59,10 @@ terminal = "kitty"
 [defaults]
 ssh = "ed25519"
 
+[agent]
+forget_after_minutes = 60  # see "Signing in git"
+forget_on_lock = true
+
 [sidebar]
 order = ["ssh-keys", "hosts", "git-signing"]
 hidden = ["hardware-keys"]

@@ -36,10 +36,39 @@ Possible limits:
 |---|---|
 | `--approval ask` | asks for every signature |
 | `--approval 15` | one approval holds for 15 minutes |
-| `--lifetime 60` | forgets the key after 60 minutes |
+| `--lifetime 60` | forgets the key after 60 minutes; `never` keeps it while the agent runs |
 | `--only git` | refuses other uses, such as logging in |
 
 `keymanager agent lock` stops all use until `unlock`.
+
+### When it forgets keys
+
+You type a passphrase once, and the key is then ready until one of these happens:
+
+- **Its time is over.** This is 4 hours after it was added, unless you chose another time for
+  the key. It applies to keys from `ssh-add` and from `AddKeysToAgent yes` in
+  `~/.ssh/config` too.
+- **You leave.** The agent forgets all keys when the screen is locked or the computer sleeps.
+- The agent stops.
+
+An OpenPGP key gets into the agent by itself: when git asks for its passphrase and the agent
+is running, the agent keeps the key.
+
+All of this is in *Settings*, or in the [settings file](customising.md#the-settings-file):
+
+```toml
+[agent]
+forget_after_minutes = 240  # 0 keeps keys while the agent runs
+forget_on_lock = true
+keep_openpgp = true         # after you typed the passphrase for git
+```
+
+Changes apply to an agent that is running. A new time counts for keys that are added later.
+
+The agent learns about the screen lock from logind, so this works only on Linux so far. The
+lock has to be known there: GNOME and KDE tell it, and so does `loginctl lock-session`. A
+program such as `hyprlock` or `swaylock` that you start directly does not. Without logind,
+`keymanager agent status` says that the lock cannot be noticed.
 
 SSH programs and git with SSH keys use the agent once your shell knows about it:
 

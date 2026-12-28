@@ -6,12 +6,13 @@ use super::{Context, Exit};
 use crate::activity::record;
 use crate::messages::printable;
 use crate::prompt::{self, User};
-use crate::signing_setup::{describe_other, describe_policy};
+use crate::signing_setup::{MISSES_LOCK, describe_other, describe_policy};
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
 use km_agent::client::{Client, ClientError, HeldKey};
 use km_agent::policy::{Approval, Policy};
-use km_core::settings::Settings;
+use km_agent::server::Preferences;
+use km_core::settings::{Agent as AgentSettings, Settings};
 use km_pgp::store::{KeyStore, SecretPart};
 use km_ssh::agent_client;
 use km_ssh::authority::certificate_for;
@@ -93,9 +94,10 @@ pub struct Add {
     /// `always`, `ask`, or for how many minutes a yes holds
     #[arg(long, value_name = "WHEN", default_value = "always", value_parser = parse_approval)]
     approval: Approval,
-    /// Forget the key after this many minutes
-    #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u64).range(1..=525_600))]
-    lifetime: Option<u64>,
+    /// Forget the key after this many minutes, or `never` while the agent runs;
+    /// by default as the settings say
+    #[arg(long, value_name = "MINUTES", value_parser = parse_lifetime)]
+    lifetime: Option<Lifetime>,
     /// Allow only this purpose: `login`, `git`, `file` or another namespace of
     /// SSH signatures; can be repeated
     #[arg(long, value_name = "PURPOSE", conflicts_with = "pgp")]
@@ -104,15 +106,37 @@ pub struct Add {
     source: Source,
 }
 
+/// How long the agent keeps a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lifetime {
+    /// As long as the agent runs.
+    Unlimited,
+    Limited(Duration),
+}
+
+/// Reads a number of minutes up to a year.
+fn parse_minutes(text: &str) -> Option<Duration> {
+    text.parse()
+        .ok()
+        .filter(|minutes| (1..=AgentSettings::MAX_MINUTES).contains(minutes))
+        .map(|minutes: u64| Duration::from_secs(minutes * 60))
+}
+
+fn parse_lifetime(text: &str) -> Result<Lifetime, String> {
+    if text == "never" {
+        return Ok(Lifetime::Unlimited);
+    }
+    parse_minutes(text)
+        .map(Lifetime::Limited)
+        .ok_or_else(|| "use `never`, or a number of minutes".to_owned())
+}
+
 fn parse_approval(text: &str) -> Result<Approval, String> {
     match text {
         "always" => Ok(Approval::Always),
         "ask" => Ok(Approval::Ask),
-        minutes => minutes
-            .parse()
-            .ok()
-            .filter(|minutes| (1..=525_600).contains(minutes))
-            .map(|minutes: u64| Approval::Remember(Duration::from_secs(minutes * 60)))
+        minutes => parse_minutes(minutes)
+            .map(Approval::Remember)
             .ok_or_else(|| "use `always`, `ask`, or a number of minutes".to_owned()),
     }
 }
@@ -162,6 +186,7 @@ struct StatusRow<'a> {
     locked: bool,
     keys: Vec<KeyRow<'a>>,
     others: Vec<OtherRow<'a>>,
+    misses_lock: bool,
 }
 
 fn status(socket: &Path, cx: &Context) -> Result<()> {
@@ -188,6 +213,10 @@ fn status(socket: &Path, cx: &Context) -> Result<()> {
     for other in &status.others {
         text += &format!("Also offered: {}\n", describe_other(other));
     }
+    if status.misses_lock {
+        text += MISSES_LOCK;
+        text.push('\n');
+    }
     let row = StatusRow {
         socket,
         locked: status.locked,
@@ -200,6 +229,7 @@ fn status(socket: &Path, cx: &Context) -> Result<()> {
                 keys: other.keys,
             })
             .collect(),
+        misses_lock: status.misses_lock,
     };
     cx.out.print(row, &text)
 }
@@ -207,9 +237,11 @@ fn status(socket: &Path, cx: &Context) -> Result<()> {
 fn add(args: &Add, client: &mut Client, cx: &Context) -> Result<()> {
     let policy = Policy {
         approval: args.approval,
-        lifetime: args
-            .lifetime
-            .map(|minutes| Duration::from_secs(minutes * 60)),
+        lifetime: match args.lifetime {
+            Some(Lifetime::Unlimited) => None,
+            Some(Lifetime::Limited(time)) => Some(time),
+            None => Settings::load(&cx.paths.settings_file())?.agent.lifetime(),
+        },
         only: args.only.clone(),
     };
     let name = match (&args.pgp, &args.name) {
@@ -347,9 +379,25 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 .agent
                 .join;
             others.extend(join.iter().cloned());
-            km_agent::server::run(&socket, cx.paths.openpgp(), others, Arc::new(user), || {
-                cx.message(&format!("The agent is ready at {}.", socket.display()));
-            })?;
+            let file = cx.paths.settings_file();
+            let preferences = Box::new(move || {
+                let agent = Settings::load(&file).unwrap_or_default().agent;
+                Preferences {
+                    lifetime: agent.lifetime(),
+                    forget_on_lock: agent.forget_on_lock,
+                }
+            });
+            let openpgp = cx.paths.openpgp();
+            km_agent::server::run(
+                &socket,
+                openpgp,
+                others,
+                Arc::new(user),
+                preferences,
+                || {
+                    cx.message(&format!("The agent is ready at {}.", socket.display()));
+                },
+            )?;
         }
         Command::Status => status(&socket, cx)?,
         Command::Add(args) => add(args, &mut Client::connect(&socket)?, cx)?,
@@ -409,6 +457,16 @@ mod tests {
         assert_eq!(parse_approval("60"), Ok(hour));
         for wrong in ["", "0", "-1", "sometimes", "99999999999999999999"] {
             assert!(parse_approval(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn lifetime_is_never_or_a_time() {
+        assert_eq!(parse_lifetime("never"), Ok(Lifetime::Unlimited));
+        let hour = Lifetime::Limited(Duration::from_secs(3600));
+        assert_eq!(parse_lifetime("60"), Ok(hour));
+        for wrong in ["", "0", "4h", "525601"] {
+            assert!(parse_lifetime(wrong).is_err(), "{wrong}");
         }
     }
 

@@ -31,6 +31,7 @@ eframe = { version = "0.38", default-features = false, features = ["accesskit", 
 egui = { version = "0.38", features = ["serde"] }
 egui-phosphor = "0.15"
 egui_kittest = "0.38"
+futures-util = { version = "0.3", default-features = false }
 instant-acme = { version = "0.8.6", default-features = false, features = ["aws-lc-rs", "hyper-rustls"] }
 jiff = "1"
 png = "0.18"
@@ -78,6 +79,9 @@ clap_mangen = "0.3"
 base64ct = { version = "1.8", features = ["alloc"] }
 der = { version = "0.8", features = ["derive", "oid", "pem", "std"] }
 ml-kem = { version = "0.3", features = ["zeroize"] }
+# With its usual runtime: the feature `tokio` would also change the copy that the
+# window uses, which runs outside of tokio.
+zbus = "5.19"
 webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["aws-lc-rs", "std"] }
 
 [workspace.lints.rust]

@@ -120,6 +120,10 @@ pub fn describe_other(other: &OtherAgent) -> String {
     }
 }
 
+/// Told when keys should be forgotten at the screen lock, but cannot be.
+pub const MISSES_LOCK: &str = "The agent cannot notice here when the screen is locked, so it \
+                               keeps keys until their time is over.";
+
 /// Describes the limits of a key in the agent.
 pub fn describe_policy(policy: &Policy) -> String {
     let mut text = match policy.approval {

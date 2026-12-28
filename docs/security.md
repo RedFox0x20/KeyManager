@@ -6,7 +6,9 @@
   written in full under another name and then put in place, so a crash leaves no half file.
 - Your passphrase protects the key in the file. There is no master password, and nobody can
   recover a passphrase.
-- The agent keeps unlocked keys only in memory.
+- The agent keeps unlocked keys only in memory. It forgets them after 4 hours, and on Linux
+  also when the screen is locked or the computer sleeps, unless you
+  [choose otherwise](git-signing.md#when-it-forgets-keys).
 - Decrypted contents are written after the whole message was checked.
 - Passphrases are never arguments of a command, because other programs could see them.
 - Other programs are started with separate arguments, never through a shell.

@@ -2,6 +2,7 @@
 //! setup of git to use it.
 #![deny(missing_docs)]
 
+mod away;
 pub mod client;
 pub mod git;
 mod others;

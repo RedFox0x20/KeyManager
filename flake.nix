@@ -83,6 +83,9 @@
               git
               # For smart cards.
               pcsclite
+              # A private bus and a terminal, for the tests of the agent.
+              dbus
+              util-linux
               # For the packages and the workflows.
               actionlint
               cargo-cyclonedx

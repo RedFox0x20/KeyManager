@@ -75,6 +75,9 @@ pub struct Status {
     pub keys: Vec<HeldKey>,
     /// Other agents whose keys are offered as well. Not told while locked.
     pub others: Vec<OtherAgent>,
+    /// Whether keys should be forgotten when the screen is locked, but the
+    /// agent cannot notice that on this system.
+    pub misses_lock: bool,
 }
 
 #[derive(Serialize, Deserialize)]

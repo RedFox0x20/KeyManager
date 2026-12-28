@@ -4,7 +4,7 @@
 
 use km_agent::client::{Client, ClientError};
 use km_agent::policy::{Approval, Approver, Policy, Purpose, Request};
-use km_agent::server;
+use km_agent::server::{self, Preferences};
 use km_core::algorithm::{PgpProfile, SshAlgorithm};
 use km_ssh::key::generate;
 use km_testkit::{Sandbox, have_tools};
@@ -44,6 +44,11 @@ impl Agent {
 
     /// Starts it together with other agents, which `prepare` starts.
     fn start_with(prepare: impl FnOnce(&Sandbox) -> Vec<PathBuf>) -> Self {
+        Self::start_as(prepare, Preferences::default())
+    }
+
+    /// By default, the preferences leave the logind of the developer alone.
+    fn start_as(prepare: impl FnOnce(&Sandbox) -> Vec<PathBuf>, preferences: Preferences) -> Self {
         let sandbox = Sandbox::new();
         let others = prepare(&sandbox);
         let user = Arc::new(User::default());
@@ -52,7 +57,9 @@ impl Agent {
         let keys = sandbox.path().join("openpgp");
         let approver = Arc::clone(&user);
         let thread = std::thread::spawn(move || {
-            server::run(&socket, keys, others, approver, || sender.send(()).unwrap()).unwrap();
+            let read = Box::new(move || preferences);
+            let ready = || sender.send(()).unwrap();
+            server::run(&socket, keys, others, approver, read, ready).unwrap();
         });
         ready.recv_timeout(Duration::from_secs(10)).unwrap();
         Self {
@@ -247,6 +254,34 @@ fn key_disappears_when_its_time_is_over() {
 }
 
 #[test]
+fn usual_time_applies_to_keys_that_come_without_one() {
+    if !have_tools(&["ssh-add"]) {
+        return;
+    }
+    let preferences = Preferences {
+        lifetime: Some(Duration::from_secs(1000)),
+        ..Preferences::default()
+    };
+    let agent = Agent::start_as(|_| Vec::new(), preferences);
+    let key = generate(SshAlgorithm::Ed25519, "laptop", None).unwrap();
+    agent
+        .sandbox
+        .write("id", key.to_openssh(LineEnding::LF).unwrap());
+    let left = |arguments: &str| {
+        let added = agent.run("ssh-add", arguments, b"");
+        assert!(added.status.success(), "{added:?}");
+        let held = agent.client().status().unwrap().keys;
+        held[0].policy.lifetime.map(|time| time.as_secs())
+    };
+    assert!(matches!(left("id"), Some(990..=1000)));
+    assert!(matches!(left("-t 5000 id"), Some(4990..=5000)));
+    // Our own programs decide themselves.
+    agent.add(SshAlgorithm::Ed25519, Policy::default());
+    let held = agent.client().status().unwrap().keys;
+    assert_eq!(held[1].policy.lifetime, None);
+}
+
+#[test]
 fn locked_agent_neither_signs_nor_tells_its_keys() {
     if !have_tools(&["ssh-keygen"]) {
         return;
@@ -298,7 +333,15 @@ fn openpgp_key_signs_without_handing_out_its_passphrase() {
 fn second_agent_does_not_replace_the_first() {
     let agent = Agent::start();
     let user = Arc::new(User::default());
-    let error = server::run(&agent.socket(), PathBuf::new(), Vec::new(), user, || {}).unwrap_err();
+    let error = server::run(
+        &agent.socket(),
+        PathBuf::new(),
+        Vec::new(),
+        user,
+        Box::new(Preferences::default),
+        || {},
+    )
+    .unwrap_err();
     assert!(matches!(error, server::ServeError::AlreadyRunning));
     agent.client().status().unwrap();
 }
@@ -314,6 +357,7 @@ fn agent_refuses_a_directory_that_others_can_open() {
         PathBuf::new(),
         Vec::new(),
         user,
+        Box::new(Preferences::default),
         || {},
     )
     .unwrap_err();
