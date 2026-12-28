@@ -39,6 +39,16 @@ in
         default = false;
         description = "Whether SSH programs use this agent instead of another one.";
       };
+
+      join = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "%t/gnupg/S.gpg-agent.ssh" ];
+        description = ''
+          Sockets of other SSH agents whose keys this agent offers as well. `%t`
+          stands for the runtime directory of the user.
+        '';
+      };
     };
 
     smartCards = lib.mkEnableOption "the service that OpenPGP cards need";
@@ -60,7 +70,7 @@ in
           # Keep the PATH of the user, as with the unit of the package.
           enableDefaultPath = false;
           serviceConfig = {
-            ExecStart = "${lib.getExe cfg.package} agent run";
+            ExecStart = "${lib.getExe cfg.package} agent run${lib.concatMapStrings (socket: " --join \"${socket}\"") cfg.agent.join}";
             Restart = "on-failure";
           };
         };

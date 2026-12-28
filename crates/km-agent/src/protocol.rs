@@ -4,6 +4,7 @@
 use crate::policy::Policy;
 use serde::{Deserialize, Serialize};
 use ssh_agent_lib::proto::Extension;
+use std::path::PathBuf;
 use std::time::Duration;
 
 const NAME: &str = "request@keymanager";
@@ -17,6 +18,8 @@ pub enum Command {
         name: String,
         /// An unlocked private key in the format of OpenSSH.
         key: String,
+        /// A certificate for the key, in the format of OpenSSH.
+        certificate: Option<String>,
         policy: Policy,
     },
     AddPgp {
@@ -31,6 +34,9 @@ pub enum Command {
     Remove {
         fingerprint: String,
     },
+    /// Offers the keys of another agent as well.
+    Join(PathBuf),
+    Leave(PathBuf),
     Stop,
 }
 
@@ -45,8 +51,19 @@ pub struct HeldKey {
     pub fingerprint: String,
     /// Whether this is an OpenPGP key.
     pub openpgp: bool,
+    /// What its certificate says that it is for, if this entry has one.
+    pub certificate: Option<String>,
     /// Limits on its use. The lifetime is what is left of it.
     pub policy: Policy,
+}
+
+/// Another agent whose keys ours offers as well.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtherAgent {
+    /// Where it is.
+    pub socket: PathBuf,
+    /// How many keys it has, or `None` when it does not answer.
+    pub keys: Option<usize>,
 }
 
 /// State of the agent.
@@ -56,6 +73,8 @@ pub struct Status {
     pub locked: bool,
     /// The keys, in the order in which they were added.
     pub keys: Vec<HeldKey>,
+    /// Other agents whose keys are offered as well. Not told while locked.
+    pub others: Vec<OtherAgent>,
 }
 
 #[derive(Serialize, Deserialize)]

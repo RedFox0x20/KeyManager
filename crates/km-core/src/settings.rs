@@ -141,6 +141,26 @@ impl Default for ActivityLog {
     }
 }
 
+/// Our own agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Agent {
+    /// Sockets of other SSH agents whose keys it offers as well.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub join: Vec<PathBuf>,
+}
+
+impl Agent {
+    /// Adds an agent. Returns whether it is new.
+    pub fn add(&mut self, socket: &Path) -> bool {
+        let new = !self.join.iter().any(|known| known == socket);
+        if new {
+            self.join.push(socket.to_owned());
+        }
+        new
+    }
+}
+
 /// Sections that the user moved or hid, by their identifiers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -229,6 +249,8 @@ pub struct Settings {
     pub defaults: Defaults,
     /// The record of what the application did.
     pub activity: ActivityLog,
+    /// Our own agent.
+    pub agent: Agent,
     /// Order and visibility of the sections.
     pub sidebar: Sidebar,
     /// Cards on the first page.
@@ -362,6 +384,8 @@ mod tests {
         settings.sidebar.hidden.insert("backup".to_owned());
         settings.dashboard.hidden.insert("system".to_owned());
         settings.shortcuts.insert("help".into(), String::new());
+        assert!(settings.agent.add(Path::new("/run/other agent")));
+        assert!(!settings.agent.add(Path::new("/run/other agent")));
         settings
             .themes
             .insert("My \"sea\"".into(), Appearance::default());

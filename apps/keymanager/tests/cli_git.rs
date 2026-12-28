@@ -388,3 +388,119 @@ fn git_signs_and_accepts_commits_with_a_certificate() {
         assert!(error(&checked).contains("BAD signature"), "{checked:?}");
     }
 }
+
+/// Prepares a program that sees only this home, with a keyring of GnuPG in the
+/// folder `gnupg`.
+fn with_gnupg(home: &Home, program: &str) -> Command {
+    let mut command = Command::new(program);
+    home.isolate(&mut command);
+    command.env("GNUPGHOME", home.path().join("gnupg"));
+    command
+}
+
+fn make_gnupg(home: &Home, usage: &str) {
+    let gnupg = home.path().join("gnupg");
+    std::fs::create_dir(&gnupg).unwrap();
+    std::fs::set_permissions(&gnupg, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::write(gnupg.join("gpg-agent.conf"), "enable-ssh-support\n").unwrap();
+    let make = "--batch --passphrase= --quick-generate-key other@example.org ed25519";
+    let mut command = with_gnupg(home, "gpg");
+    let command = command.args(make.split_whitespace()).arg(usage);
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+fn end_gnupg(home: &Home) {
+    let _ = with_gnupg(home, "gpgconf").args(["--kill", "all"]).output();
+}
+
+#[test]
+fn programs_that_expect_gpg_get_all_of_it() {
+    if !have_tools(&["gpg", "gpgconf"]) {
+        return;
+    }
+    let home = Home::new();
+    make_gnupg(&home, "default");
+    home.sandbox.write("note", "hello\n");
+    let run = |arguments: &str| {
+        let mut command = with_gnupg(&home, env!("CARGO_BIN_EXE_km-gpg"));
+        command.args(arguments.split_whitespace()).output().unwrap()
+    };
+    let outputs = [
+        "--batch --with-colons --list-secret-keys",
+        "--batch --clearsign -u other@example.org -o note.asc note",
+        "--batch --verify note.asc",
+        "--batch -bsa -o note.sig note",
+        "--batch --verify note.sig note",
+        "--batch --decrypt note.asc",
+    ]
+    .map(|arguments| {
+        let output = run(arguments);
+        assert!(output.status.success(), "{arguments}: {output:?}");
+        output.stdout
+    });
+    // Without the real one, the reason is ours.
+    let mut alone = with_gnupg(&home, env!("CARGO_BIN_EXE_km-gpg"));
+    let alone = alone.env("PATH", home.path()).arg("--clearsign");
+    let alone = alone.output().unwrap();
+    end_gnupg(&home);
+    assert!(String::from_utf8_lossy(&outputs[0]).contains("other@example.org"));
+    assert_eq!(outputs[5], b"hello\n");
+    assert_eq!(alone.status.code(), Some(2));
+    assert!(error(&alone).contains("not supported"), "{alone:?}");
+}
+
+#[test]
+fn keys_of_gnupg_are_offered_and_not_said_to_be_removed() {
+    if !have_tools(&["gpg", "gpgconf", "ssh-add"]) {
+        return;
+    }
+    let mut home = Home::new();
+    make_gnupg(&home, "cert,auth");
+    let gpg = |arguments: &[&str]| {
+        let output = with_gnupg(&home, "gpg").args(arguments).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let list = gpg(&["--batch", "--with-colons", "--with-keygrip", "-K"]);
+    let grip = list.lines().find_map(|line| line.strip_prefix("grp:"));
+    let grip = format!("{}\n", grip.unwrap().trim_matches(':'));
+    std::fs::write(home.path().join("gnupg/sshcontrol"), grip).unwrap();
+    std::fs::create_dir(home.path().join("ssh")).unwrap();
+    let id = list.lines().find_map(|line| line.strip_prefix("fpr:"));
+    let id = format!("{}!", id.unwrap().trim_matches(':'));
+    let public = gpg(&["--export-ssh-key", &id]);
+    std::fs::write(home.path().join("ssh/card.pub"), public).unwrap();
+    let socket = with_gnupg(&home, "gpgconf")
+        .args(["--list-dirs", "agent-ssh-socket"])
+        .output()
+        .unwrap();
+    let socket = String::from_utf8(socket.stdout).unwrap().trim().to_owned();
+
+    home.start_agent();
+    let run = |arguments: &str| {
+        let mut command = home.command(arguments);
+        command.env("SSH_AUTH_SOCK", &socket).output().unwrap()
+    };
+    let removed = run("ssh agent remove card");
+    let joined = run("agent join");
+    let status = home.json("agent status");
+    let itself = home.run(&format!(
+        "agent join {}",
+        home.path().join("run/agent.sock").display()
+    ));
+    let settings = std::fs::read_to_string(home.path().join("config/settings.toml")).unwrap();
+    let left = home.run(&format!("agent leave {socket}"));
+    let after = home.json("agent status");
+    end_gnupg(&home);
+
+    assert!(!removed.status.success(), "{removed:?}");
+    assert!(error(&removed).contains("sshcontrol"), "{removed:?}");
+    assert!(joined.status.success(), "{joined:?}");
+    assert_eq!(status["others"][0]["socket"], socket.as_str());
+    assert_eq!(status["others"][0]["keys"], 1);
+    assert!(!itself.status.success(), "{itself:?}");
+    assert!(settings.contains(&socket), "{settings}");
+    assert!(left.status.success(), "{left:?}");
+    assert_eq!(after["others"], serde_json::json!([]));
+}

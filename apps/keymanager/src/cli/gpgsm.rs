@@ -1,13 +1,13 @@
 //! Stands in for `gpgsm` when git signs or checks a commit with a certificate.
 //!
-//! Only what git uses is supported, and anything else is an error. Unlike
-//! `gpgsm`, this never fetches or trusts anything by itself.
+//! Only what git uses is done here, and everything else is left to the real
+//! `gpgsm`. Unlike that, this never fetches or trusts anything by itself.
 
-use super::gpg::{BAD_SIGNATURE, FAILURE, Options, read_input, report};
+use super::gpg::{BAD_SIGNATURE, FAILURE, Options, leave_to, read_input, report};
 use crate::messages::printable;
 use crate::smime::{find_signing, now, signer, trusted};
 use crate::{activity, prompt};
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use km_platform::paths::Paths;
 use km_x509::cms::{Placement, Signature, Verdict, mail, sign as sign_message, to_armor, verify};
 use km_x509::store::PrivatePart;
@@ -165,8 +165,12 @@ fn check(options: &Options, paths: &Paths) -> Result<ExitCode> {
 
 pub fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
     let run = || -> Result<ExitCode> {
-        let options = Options::parse(&arguments.collect::<Vec<_>>())?;
+        let arguments: Vec<_> = arguments.collect();
         let paths = Paths::for_user()?;
+        let options = match Options::parse(&arguments) {
+            Ok(options) => options,
+            Err(error) => return leave_to("gpgsm", &arguments, &paths, error),
+        };
         if options.version {
             println!("km-gpgsm {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
@@ -175,7 +179,8 @@ pub fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
         } else if options.detach {
             sign(&options, &paths)
         } else {
-            bail!("only --detach-sign and --verify are supported")
+            let reason = anyhow!("only --detach-sign and --verify are supported");
+            leave_to("gpgsm", &arguments, &paths, reason)
         }
     };
     run().unwrap_or_else(|error| {

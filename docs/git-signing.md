@@ -4,6 +4,10 @@
     keymanager git setup --ssh-key id_work --save
     keymanager git test                               # signs a commit that is not kept
 
+Programs that need more of `gpg` than signing and checking get it too: `km-gpg` and
+`km-gpgsm` leave everything else, and all keys that are not in Key Manager, to the real
+`gpg` and `gpgsm`.
+
 Git has to know your address first: `git config --global user.email me@example.org`.
 
 In the window, the section *Git signing* does the same. From then on, git signs every commit
@@ -40,6 +44,9 @@ Possible limits:
 SSH programs and git with SSH keys use the agent once your shell knows about it:
 
     eval "$(keymanager agent env)"
+
+If you already use another agent, see
+[Together with other agents](ssh.md#together-with-other-agents).
 
 ### Start it when you log in
 

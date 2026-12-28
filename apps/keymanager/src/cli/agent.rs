@@ -6,14 +6,18 @@ use super::{Context, Exit};
 use crate::activity::record;
 use crate::messages::printable;
 use crate::prompt::{self, User};
-use crate::signing_setup::describe_policy;
-use anyhow::{Result, bail};
+use crate::signing_setup::{describe_other, describe_policy};
+use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
-use km_agent::client::{Client, HeldKey};
+use km_agent::client::{Client, ClientError, HeldKey};
 use km_agent::policy::{Approval, Policy};
+use km_core::settings::Settings;
 use km_pgp::store::{KeyStore, SecretPart};
+use km_ssh::agent_client;
+use km_ssh::authority::certificate_for;
 use km_ssh::store::{KeyStore as SshKeyStore, PrivatePart};
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,7 +29,12 @@ pub enum Command {
     ///
     /// It keeps unlocked keys in memory only. Questions appear in this
     /// terminal, or in a window when there is no terminal.
-    Run,
+    Run {
+        /// Offer the keys of this SSH agent too, besides those that `join`
+        /// added; can be repeated
+        #[arg(long, value_name = "SOCKET")]
+        join: Vec<PathBuf>,
+    },
     /// Show the state of the agent and its keys
     Status,
     /// Let the agent use a key
@@ -47,6 +56,20 @@ pub enum Command {
     },
     /// Stop the agent, which forgets all keys
     Stop,
+    /// Offer the keys of another SSH agent too, such as that of GnuPG
+    ///
+    /// Programs then find all keys through this agent. The other agent keeps
+    /// its keys and decides about their use.
+    Join {
+        /// Socket of the other agent; by default the one that SSH programs use
+        /// now, from SSH_AUTH_SOCK
+        socket: Option<PathBuf>,
+    },
+    /// No longer offer the keys of another agent
+    Leave {
+        /// Socket of the other agent, as `status` shows it
+        socket: PathBuf,
+    },
     /// Print the shell command that makes SSH programs use this agent
     Env,
     /// Ask the user in a window, for the agent itself
@@ -103,6 +126,7 @@ struct KeyRow<'a> {
     remember_seconds: Option<u64>,
     seconds_left: Option<u64>,
     only: &'a [String],
+    certificate: Option<&'a str>,
 }
 
 impl<'a> From<&'a HeldKey> for KeyRow<'a> {
@@ -120,8 +144,16 @@ impl<'a> From<&'a HeldKey> for KeyRow<'a> {
             remember_seconds: remember,
             seconds_left: key.policy.lifetime.map(|time| time.as_secs()),
             only: &key.policy.only,
+            certificate: key.certificate.as_deref(),
         }
     }
+}
+
+#[derive(Serialize)]
+struct OtherRow<'a> {
+    socket: &'a Path,
+    /// `None` when the agent does not answer.
+    keys: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -129,6 +161,7 @@ struct StatusRow<'a> {
     socket: &'a Path,
     locked: bool,
     keys: Vec<KeyRow<'a>>,
+    others: Vec<OtherRow<'a>>,
 }
 
 fn status(socket: &Path, cx: &Context) -> Result<()> {
@@ -148,11 +181,25 @@ fn status(socket: &Path, cx: &Context) -> Result<()> {
             printable(&key.algorithm),
             describe_policy(&key.policy)
         );
+        if let Some(certificate) = &key.certificate {
+            text += &format!("  with the certificate `{}`\n", printable(certificate));
+        }
+    }
+    for other in &status.others {
+        text += &format!("Also offered: {}\n", describe_other(other));
     }
     let row = StatusRow {
         socket,
         locked: status.locked,
         keys: status.keys.iter().map(KeyRow::from).collect(),
+        others: status
+            .others
+            .iter()
+            .map(|other| OtherRow {
+                socket: &other.socket,
+                keys: other.keys,
+            })
+            .collect(),
     };
     cx.out.print(row, &text)
 }
@@ -177,14 +224,18 @@ fn add(args: &Add, client: &mut Client, cx: &Context) -> Result<()> {
         }
         (None, Some(name)) => {
             let keys = SshKeyStore::new(cx.paths.ssh());
-            let passphrase = match keys.get(name)?.private {
+            let entry = keys.get(name)?;
+            let passphrase = match entry.private {
                 PrivatePart::Encrypted => {
                     let text = format!("Passphrase of {name}: ");
                     Some(args.source.existing(&text, cx.batch)?)
                 }
                 _ => None,
             };
-            client.add_ssh(name, &keys.load(name, passphrase.as_ref())?, policy)?;
+            let key = keys.load(name, passphrase.as_ref())?;
+            let certificate = certificate_for(&entry, km_pgp::info::now());
+            let certificate = certificate.as_ref().map(|c| c.text.as_str());
+            client.add_ssh(name, &key, certificate, policy)?;
             name.clone()
         }
         (None, None) => bail!("name a key"),
@@ -195,7 +246,10 @@ fn add(args: &Add, client: &mut Client, cx: &Context) -> Result<()> {
 }
 
 fn remove(query: &str, client: &mut Client, cx: &Context) -> Result<()> {
-    let keys = client.status()?.keys;
+    let mut keys = client.status()?.keys;
+    // A key and its certificates have one fingerprint and go together.
+    let mut seen = BTreeSet::new();
+    keys.retain(|key| seen.insert(key.fingerprint.clone()));
     let mut found = keys.iter().filter(|key| {
         key.name == query || key.fingerprint == query || {
             // SSH keys are known by their file name too.
@@ -215,6 +269,59 @@ fn remove(query: &str, client: &mut Client, cx: &Context) -> Result<()> {
     }
 }
 
+/// Tells the agent, if it is running, about a change that is saved already.
+fn tell_agent(
+    cx: &Context,
+    order: impl FnOnce(&mut Client) -> Result<(), ClientError>,
+) -> Result<()> {
+    match Client::connect(&cx.paths.agent_socket()).and_then(|mut client| order(&mut client)) {
+        Ok(()) | Err(ClientError::NotRunning) => Ok(()),
+        Err(error) => {
+            Err(error).context("saved, but the running agent did not take the change over")
+        }
+    }
+}
+
+fn join(socket: Option<&Path>, cx: &Context) -> Result<()> {
+    let socket = match socket {
+        Some(socket) => std::path::absolute(socket)?,
+        None => agent_client::socket()
+            .context("SSH_AUTH_SOCK is not set; name the socket of the other agent")?,
+    };
+    if socket == cx.paths.agent_socket() {
+        bail!("this is the agent of Key Manager itself; name the socket of the other agent");
+    }
+    Client::connect(&socket)
+        .ok()
+        .with_context(|| format!("no agent answers at {}", socket.display()))?;
+    let file = cx.paths.settings_file();
+    let mut settings = Settings::load(&file)?;
+    if settings.agent.add(&socket) {
+        settings.save(&file)?;
+    }
+    tell_agent(cx, |client| client.join(&socket))?;
+    let socket = socket.display().to_string();
+    record(&cx.paths, "Joined another SSH agent", &socket);
+    cx.message(&format!("The agent also offers the keys of {socket}."));
+    Ok(())
+}
+
+fn leave(socket: &Path, cx: &Context) -> Result<()> {
+    let file = cx.paths.settings_file();
+    let mut settings = Settings::load(&file)?;
+    let before = settings.agent.join.len();
+    settings.agent.join.retain(|known| known != socket);
+    if settings.agent.join.len() == before {
+        bail!("the settings do not name {}", socket.display());
+    }
+    settings.save(&file)?;
+    tell_agent(cx, |client| client.leave(socket))?;
+    let socket = socket.display().to_string();
+    record(&cx.paths, "Left another SSH agent", &socket);
+    cx.message(&format!("The agent no longer offers the keys of {socket}."));
+    Ok(())
+}
+
 /// A path as a word for the shell.
 fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
@@ -223,7 +330,7 @@ fn shell_quote(path: &Path) -> String {
 pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
     let socket: PathBuf = cx.paths.agent_socket();
     match command {
-        Command::Run => {
+        Command::Run { join } => {
             let user = User {
                 terminal: !cx.batch && std::io::stdin().is_terminal(),
                 paths: cx.paths.clone(),
@@ -233,7 +340,14 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                     "There is no terminal or display, so keys that need approval are refused.",
                 );
             }
-            km_agent::server::run(&socket, cx.paths.openpgp(), Arc::new(user), || {
+            // A mistake in the settings must not leave the user without an agent.
+            let mut others = Settings::load(&cx.paths.settings_file())
+                .inspect_err(|error| cx.message(&format!("error: {error}")))
+                .unwrap_or_default()
+                .agent
+                .join;
+            others.extend(join.iter().cloned());
+            km_agent::server::run(&socket, cx.paths.openpgp(), others, Arc::new(user), || {
                 cx.message(&format!("The agent is ready at {}.", socket.display()));
             })?;
         }
@@ -258,6 +372,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             Client::connect(&socket)?.stop()?;
             cx.message("The agent has stopped.");
         }
+        Command::Join { socket } => join(socket.as_deref(), cx)?,
+        Command::Leave { socket } => leave(socket, cx)?,
         Command::Env => {
             // Understood by fish as well as by POSIX shells.
             let text = format!("export SSH_AUTH_SOCK={}\n", shell_quote(&socket));

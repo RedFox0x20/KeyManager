@@ -3,6 +3,7 @@
 
 use crate::messages::{allowed_signers_file, printable};
 use anyhow::{Context as _, Result, bail};
+use km_agent::client::OtherAgent;
 use km_agent::git::{self, GPG_PROGRAM, GPGSM_PROGRAM, Git, Plan, Scope};
 use km_agent::policy::{Approval, Policy};
 use km_pgp::store::KeyStore;
@@ -107,6 +108,16 @@ pub fn plan_certificate(paths: &Paths, scope: &Scope, query: &str) -> Result<Pla
     let key = git::Key::Certificate(own.name);
     let signers = allowed_signers_file(paths);
     Ok(git(paths).plan(scope, &key, &signing_program(GPGSM_PROGRAM)?, &signers)?)
+}
+
+/// Names another agent whose keys ours offers as well.
+pub fn describe_other(other: &OtherAgent) -> String {
+    let socket = other.socket.display();
+    match other.keys {
+        None => format!("{socket}, which does not answer"),
+        Some(1) => format!("{socket}, with 1 key"),
+        Some(keys) => format!("{socket}, with {keys} keys"),
+    }
 }
 
 /// Describes the limits of a key in the agent.

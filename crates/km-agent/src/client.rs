@@ -2,7 +2,7 @@
 
 use crate::policy::Policy;
 use crate::protocol::{Command, Reply, pack, unpack};
-pub use crate::protocol::{HeldKey, Status};
+pub use crate::protocol::{HeldKey, OtherAgent, Status};
 use secrecy::{ExposeSecret, SecretString};
 use ssh_agent_lib::blocking;
 use ssh_agent_lib::error::AgentError;
@@ -109,7 +109,8 @@ impl Client {
     }
 
     /// Hands over an unlocked SSH key. It replaces the same key with another
-    /// policy. The `name` is shown to the user when the key has no comment.
+    /// policy. The `name` is shown to the user when the key has no comment. With
+    /// a `certificate`, as one line, the key is offered with and without it.
     ///
     /// # Errors
     /// Fails when the agent refuses the key.
@@ -117,11 +118,31 @@ impl Client {
         &mut self,
         name: &str,
         key: &PrivateKey,
+        certificate: Option<&str>,
         policy: Policy,
     ) -> Result<(), ClientError> {
-        let key = key.to_openssh(LineEnding::LF)?.to_string();
-        let name = name.to_owned();
-        self.order(&Command::AddSsh { name, key, policy })
+        self.order(&Command::AddSsh {
+            name: name.to_owned(),
+            key: key.to_openssh(LineEnding::LF)?.to_string(),
+            certificate: certificate.map(str::to_owned),
+            policy,
+        })
+    }
+
+    /// Lets the agent offer the keys of another SSH agent as well.
+    ///
+    /// # Errors
+    /// Fails when the agent is locked.
+    pub fn join(&mut self, socket: &Path) -> Result<(), ClientError> {
+        self.order(&Command::Join(socket.to_owned()))
+    }
+
+    /// Ends what [`Self::join`] began.
+    ///
+    /// # Errors
+    /// Fails when the agent is locked.
+    pub fn leave(&mut self, socket: &Path) -> Result<(), ClientError> {
+        self.order(&Command::Leave(socket.to_owned()))
     }
 
     /// Lets the agent unlock one of the application's OpenPGP keys.

@@ -39,14 +39,20 @@ struct Agent {
 
 impl Agent {
     fn start() -> Self {
+        Self::start_with(|_| Vec::new())
+    }
+
+    /// Starts it together with other agents, which `prepare` starts.
+    fn start_with(prepare: impl FnOnce(&Sandbox) -> Vec<PathBuf>) -> Self {
         let sandbox = Sandbox::new();
+        let others = prepare(&sandbox);
         let user = Arc::new(User::default());
         let (sender, ready) = mpsc::channel();
         let socket = sandbox.path().join("run/agent.sock");
         let keys = sandbox.path().join("openpgp");
         let approver = Arc::clone(&user);
         let thread = std::thread::spawn(move || {
-            server::run(&socket, keys, approver, || sender.send(()).unwrap()).unwrap();
+            server::run(&socket, keys, others, approver, || sender.send(()).unwrap()).unwrap();
         });
         ready.recv_timeout(Duration::from_secs(10)).unwrap();
         Self {
@@ -66,7 +72,7 @@ impl Agent {
 
     fn add(&self, algorithm: SshAlgorithm, policy: Policy) -> PrivateKey {
         let key = generate(algorithm, "laptop", None).unwrap();
-        self.client().add_ssh("id", &key, policy).unwrap();
+        self.client().add_ssh("id", &key, None, policy).unwrap();
         self.sandbox
             .write("id.pub", key.public_key().to_openssh().unwrap());
         key
@@ -254,7 +260,7 @@ fn locked_agent_neither_signs_nor_tells_its_keys() {
     assert!(status.locked && status.keys.is_empty());
     assert!(!agent.signs("git"));
     let key = generate(SshAlgorithm::Ed25519, "", None).unwrap();
-    assert!(client.add_ssh("id", &key, Policy::default()).is_err());
+    assert!(client.add_ssh("id", &key, None, Policy::default()).is_err());
     assert!(client.unlock(&wrong).is_err());
     assert!(!agent.signs("git"));
     client.unlock(&right).unwrap();
@@ -292,7 +298,7 @@ fn openpgp_key_signs_without_handing_out_its_passphrase() {
 fn second_agent_does_not_replace_the_first() {
     let agent = Agent::start();
     let user = Arc::new(User::default());
-    let error = server::run(&agent.socket(), PathBuf::new(), user, || {}).unwrap_err();
+    let error = server::run(&agent.socket(), PathBuf::new(), Vec::new(), user, || {}).unwrap_err();
     assert!(matches!(error, server::ServeError::AlreadyRunning));
     agent.client().status().unwrap();
 }
@@ -303,7 +309,14 @@ fn agent_refuses_a_directory_that_others_can_open() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     let user = Arc::new(User::default());
-    let error = server::run(&dir.path().join("sock"), PathBuf::new(), user, || {}).unwrap_err();
+    let error = server::run(
+        &dir.path().join("sock"),
+        PathBuf::new(),
+        Vec::new(),
+        user,
+        || {},
+    )
+    .unwrap_err();
     assert!(matches!(error, server::ServeError::Exposed(_)), "{error}");
 }
 
@@ -317,49 +330,84 @@ fn stopped_agent_removes_its_socket() {
     assert!(matches!(error, ClientError::NotRunning));
 }
 
-/// Logs in to a throwaway server on the loopback interface, which runs only
-/// this command. Returns what the command printed.
-fn log_in(agent: &Agent, options: &str, command: &str) -> Output {
-    let dir = agent.sandbox.path().display().to_string();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let host = generate(SshAlgorithm::Ed25519, "", None).unwrap();
-    agent
-        .sandbox
-        .write("host", host.to_openssh(LineEnding::LF).unwrap().as_bytes());
-    let public = host.public_key().to_openssh().unwrap();
-    agent
-        .sandbox
-        .write("known", format!("[127.0.0.1]:{port} {public}\n"));
-    let config = format!(
-        "Port {port}\nListenAddress 127.0.0.1\nHostKey {dir}/host\nPidFile none\n\
-         AuthorizedKeysFile {dir}/id.pub\nStrictModes no\nUsePAM no\n\
-         PasswordAuthentication no\nKbdInteractiveAuthentication no\n\
-         PermitUserRC no\nForceCommand {command}\n"
-    );
-    agent.sandbox.write("sshd_config", config);
-    let program = km_testkit::find_tool("sshd").unwrap();
-    let mut server = std::process::Command::new(program.canonicalize().unwrap())
-        .args(["-D", "-e", "-f", &format!("{dir}/sshd_config")])
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+/// A throwaway server on the loopback interface, which runs only one command.
+/// The file `known` names its key.
+struct Server {
+    process: std::process::Child,
+    port: u16,
+}
+
+impl Server {
+    /// `accepts` says in the words of `sshd_config` who may log in.
+    fn start(agent: &Agent, accepts: &str, command: &str) -> Self {
+        let dir = agent.sandbox.path().display().to_string();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let host = generate(SshAlgorithm::Ed25519, "", None).unwrap();
+        agent
+            .sandbox
+            .write("host", host.to_openssh(LineEnding::LF).unwrap().as_bytes());
+        let public = host.public_key().to_openssh().unwrap();
+        agent
+            .sandbox
+            .write("known", format!("[127.0.0.1]:{port} {public}\n"));
+        let config = format!(
+            "Port {port}\nListenAddress 127.0.0.1\nHostKey {dir}/host\nPidFile none\n\
+             {accepts}\nStrictModes no\nUsePAM no\n\
+             PasswordAuthentication no\nKbdInteractiveAuthentication no\n\
+             PermitUserRC no\nForceCommand {command}\n"
+        );
+        agent.sandbox.write("sshd_config", config);
+        let program = km_testkit::find_tool("sshd").unwrap();
+        let process = std::process::Command::new(program.canonicalize().unwrap())
+            .args(["-D", "-e", "-f", &format!("{dir}/sshd_config")])
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let server = Self { process, port };
+        wait_until("sshd", || {
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+        });
+        server
+    }
+
+    /// Returns what the command printed.
+    fn log_in(&self, agent: &Agent, options: &str) -> Output {
+        let arguments = format!(
+            "-F none {options} -p {port} -o BatchMode=yes -o UserKnownHostsFile={dir}/known \
+             -o GlobalKnownHostsFile=/dev/null 127.0.0.1",
+            port = self.port,
+            dir = agent.sandbox.path().display(),
+        );
+        agent.run("ssh", &arguments, b"")
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+fn wait_until(what: &str, ready: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(std::time::Instant::now() < deadline, "sshd did not start");
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "{what} did not start");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let arguments = format!(
-        "-F none {options} -p {port} -o BatchMode=yes -o UserKnownHostsFile={dir}/known \
-         -o GlobalKnownHostsFile=/dev/null 127.0.0.1"
+}
+
+/// Logs in once with the key in the file `id.pub`.
+fn log_in(agent: &Agent, options: &str, command: &str) -> Output {
+    let accepts = format!(
+        "AuthorizedKeysFile {}/id.pub",
+        agent.sandbox.path().display()
     );
-    let output = agent.run("ssh", &arguments, b"");
-    server.kill().unwrap();
-    server.wait().unwrap();
-    output
+    Server::start(agent, &accepts, command).log_in(agent, options)
 }
 
 #[test]
@@ -408,4 +456,317 @@ fn other_computer_may_sign_through_us_but_not_change_the_agent() {
     let forwarded: Vec<_> = asked.iter().map(|request| request.forwarded).collect();
     assert_eq!(forwarded, [false, true], "{asked:?}");
     assert_eq!(agent.client().status().unwrap().keys.len(), 1);
+}
+
+/// Makes the files `id`, `id.pub` and `id-cert.pub`, and the authority `ca`.
+fn write_certified(agent: &Agent, algorithm: SshAlgorithm) {
+    let sandbox = &agent.sandbox;
+    let write = |name: &str, algorithm| {
+        let key = generate(algorithm, "laptop", None).unwrap();
+        sandbox.write(name, key.to_openssh(LineEnding::LF).unwrap().as_bytes());
+        let public = key.public_key().to_openssh().unwrap();
+        sandbox.write(&format!("{name}.pub"), public);
+    };
+    write("id", algorithm);
+    write("ca", SshAlgorithm::Ed25519);
+    let user = sandbox.run_ok("id", &["-un"], b"");
+    let user = String::from_utf8(user).unwrap();
+    let arguments = ["-q", "-s", "ca", "-I", "badge", "-n", user.trim(), "id.pub"];
+    sandbox.run_ok("ssh-keygen", &arguments, b"");
+}
+
+fn lines(output: &Output) -> usize {
+    String::from_utf8_lossy(&output.stdout).lines().count()
+}
+
+#[test]
+fn ssh_add_manages_certificates() {
+    if !have_tools(&["ssh-add", "ssh-keygen", "id"]) {
+        return;
+    }
+    for &algorithm in SshAlgorithm::ALL {
+        let agent = Agent::start();
+        write_certified(&agent, algorithm);
+        let complains = |output: &Output| {
+            let text = String::from_utf8_lossy(&output.stderr);
+            !output.status.success() || text.contains("refused") || text.contains("failed")
+        };
+        let added = agent.run("ssh-add", "-c id", b"");
+        assert!(!complains(&added), "{algorithm}: {added:?}");
+        assert_eq!(lines(&agent.run("ssh-add", "-L", b"")), 2, "{algorithm}");
+        let held = agent.client().status().unwrap().keys;
+        assert_eq!(held[1].certificate.as_deref(), Some("badge"));
+        // The limits of the key hold for its certificate too.
+        assert_eq!(held[1].policy.approval, Approval::Ask, "{algorithm}");
+        agent.user.agrees.store(true, Ordering::SeqCst);
+        let tested = agent.run("ssh-add", "-T id-cert.pub", b"");
+        assert!(tested.status.success(), "{algorithm}: {tested:?}");
+        let removed = agent.run("ssh-add", "-d id", b"");
+        assert!(!complains(&removed), "{algorithm}: {removed:?}");
+        assert!(agent.client().status().unwrap().keys.is_empty());
+    }
+}
+
+#[test]
+fn certificate_arrives_without_its_plain_key() {
+    if !have_tools(&["ssh-add", "ssh-keygen", "id"]) {
+        return;
+    }
+    for &algorithm in SshAlgorithm::ALL {
+        // The library cannot read this message, so it needs the plain key.
+        if algorithm == SshAlgorithm::MlDsa44Ed25519 {
+            continue;
+        }
+        let agent = Agent::start();
+        write_certified(&agent, algorithm);
+        let added = agent.run("ssh-add", "-C id", b"");
+        // It ends with 1 even when the agent of OpenSSH has accepted.
+        let text = String::from_utf8_lossy(&added.stderr);
+        assert!(text.contains("Certificate added"), "{algorithm}: {text}");
+        assert_eq!(lines(&agent.run("ssh-add", "-L", b"")), 1, "{algorithm}");
+        let tested = agent.run("ssh-add", "-T id-cert.pub", b"");
+        assert!(tested.status.success(), "{algorithm}: {tested:?}");
+    }
+}
+
+#[test]
+fn certificate_in_the_agent_logs_in() {
+    if !have_tools(&["ssh", "sshd", "ssh-keygen", "id"]) {
+        return;
+    }
+    let agent = Agent::start();
+    write_certified(&agent, SshAlgorithm::default());
+    let read = |name| std::fs::read_to_string(agent.sandbox.path().join(name)).unwrap();
+    let key = PrivateKey::from_openssh(read("id")).unwrap();
+    let certificate = read("id-cert.pub");
+    let accepts = format!(
+        "AuthorizedKeysFile none\nTrustedUserCAKeys {}/ca.pub",
+        agent.sandbox.path().display()
+    );
+    let server = Server::start(&agent, &accepts, "echo welcome");
+    let mut client = agent.client();
+    let mut add = |certificate, policy| client.add_ssh("id", &key, certificate, policy).unwrap();
+    add(Some(certificate.as_str()), Policy::default());
+    let output = server.log_in(&agent, "");
+    assert_eq!(output.stdout, b"welcome\n", "{output:?}");
+    // New limits replace those of the certificate as well.
+    add(Some(certificate.as_str()), only("git"));
+    assert!(!server.log_in(&agent, "").status.success());
+    add(None, Policy::default());
+    assert_eq!(agent.client().status().unwrap().keys.len(), 1);
+}
+
+#[test]
+fn certificate_for_another_key_is_refused() {
+    if !have_tools(&["ssh-keygen", "id"]) {
+        return;
+    }
+    let agent = Agent::start();
+    write_certified(&agent, SshAlgorithm::Ed25519);
+    let file = agent.sandbox.path().join("id-cert.pub");
+    let certificate = std::fs::read_to_string(file).unwrap();
+    let key = generate(SshAlgorithm::Ed25519, "", None).unwrap();
+    let mut client = agent.client();
+    let added = client.add_ssh("id", &key, Some(&certificate), Policy::default());
+    assert!(matches!(added, Err(ClientError::Refused(_))), "{added:?}");
+}
+
+/// The agent of OpenSSH, which ends with this value.
+struct OpenSshAgent {
+    process: std::process::Child,
+    socket: PathBuf,
+}
+
+impl OpenSshAgent {
+    fn start(sandbox: &Sandbox) -> Self {
+        let socket = sandbox.path().join("other.sock");
+        let mut command = sandbox.command("ssh-agent");
+        if let Some(provider) = std::env::var_os("KM_SK_DUMMY") {
+            command.arg("-P").arg(provider);
+        }
+        let process = command.arg("-D").arg("-a").arg(&socket);
+        let process = process.stdout(std::process::Stdio::null()).spawn().unwrap();
+        let agent = Self { process, socket };
+        wait_until("ssh-agent", || agent.socket.exists());
+        agent
+    }
+}
+
+impl Drop for OpenSshAgent {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// Our agent together with that of OpenSSH.
+fn joined() -> (OpenSshAgent, Agent) {
+    let mut other = None;
+    let agent = Agent::start_with(|sandbox| {
+        let started = other.insert(OpenSshAgent::start(sandbox));
+        vec![started.socket.clone(), sandbox.path().join("missing.sock")]
+    });
+    (other.unwrap(), agent)
+}
+
+/// Makes a key that only the other agent has. The file `id.pub` names it.
+fn give(other: &OpenSshAgent, agent: &Agent, algorithm: SshAlgorithm) -> PrivateKey {
+    let key = generate(algorithm, "elsewhere", None).unwrap();
+    let sandbox = &agent.sandbox;
+    sandbox.write("id", key.to_openssh(LineEnding::LF).unwrap().as_bytes());
+    sandbox.write("id.pub", key.public_key().to_openssh().unwrap());
+    let mut add = sandbox.command("ssh-add");
+    let add = add.env("SSH_AUTH_SOCK", &other.socket).args(["-q", "id"]);
+    assert!(add.status().unwrap().success());
+    // Or else `ssh-keygen` would do without an agent.
+    std::fs::remove_file(sandbox.path().join("id")).unwrap();
+    key
+}
+
+const AGENT_TOOLS: [&str; 5] = ["ssh", "sshd", "ssh-agent", "ssh-add", "ssh-keygen"];
+
+#[test]
+fn keys_of_another_agent_are_offered_too() {
+    if !have_tools(&AGENT_TOOLS) {
+        return;
+    }
+    let (other, agent) = joined();
+    for &algorithm in SshAlgorithm::ALL {
+        give(&other, &agent, algorithm);
+        let tested = agent.run("ssh-add", "-T id.pub", b"");
+        assert!(tested.status.success(), "{algorithm}: {tested:?}");
+        assert!(agent.signs("git"), "{algorithm}");
+        assert!(agent.run("ssh-add", "-d id", b"").status.success());
+        assert!(!agent.signs("git"), "{algorithm}");
+    }
+    give(&other, &agent, SshAlgorithm::default());
+    let output = log_in(&agent, "", "echo welcome");
+    assert_eq!(output.stdout, b"welcome\n", "{output:?}");
+    let mut client = agent.client();
+    let status = client.status().unwrap();
+    assert!(status.keys.is_empty());
+    let counts: Vec<_> = status.others.iter().map(|other| other.keys).collect();
+    assert_eq!(counts, [Some(1), None]);
+    client.leave(&other.socket).unwrap();
+    assert!(!agent.signs("git"));
+    client.join(&other.socket).unwrap();
+    client.join(&agent.socket()).unwrap();
+    assert_eq!(client.status().unwrap().others.len(), 2);
+    assert!(agent.signs("git"));
+    let password = SecretString::from("secret");
+    client.lock(&password).unwrap();
+    assert!(!agent.signs("git"));
+    assert!(client.status().unwrap().others.is_empty());
+    client.unlock(&password).unwrap();
+    assert!(agent.run("ssh-add", "-D", b"").status.success());
+    assert!(!agent.signs("git"));
+}
+
+#[test]
+fn another_agent_with_the_same_key_does_not_undo_a_limit() {
+    if !have_tools(&AGENT_TOOLS) {
+        return;
+    }
+    let (other, agent) = joined();
+    let key = give(&other, &agent, SshAlgorithm::Ed25519);
+    let mut policy = only("git");
+    policy.approval = Approval::Ask;
+    agent.client().add_ssh("id", &key, None, policy).unwrap();
+    assert_eq!(lines(&agent.run("ssh-add", "-L", b"")), 1);
+    assert!(!agent.signs("file"));
+    assert!(!agent.signs("git"), "the user refused");
+    agent.user.agrees.store(true, Ordering::SeqCst);
+    assert!(agent.signs("git"));
+}
+
+#[test]
+fn other_agent_learns_for_whom_a_connection_is() {
+    if !have_tools(&AGENT_TOOLS) {
+        return;
+    }
+    let (other, agent) = joined();
+    let key = generate(SshAlgorithm::Ed25519, "", None).unwrap();
+    let sandbox = &agent.sandbox;
+    sandbox.write("id", key.to_openssh(LineEnding::LF).unwrap().as_bytes());
+    sandbox.write("id.pub", key.public_key().to_openssh().unwrap());
+    let accepts = format!("AuthorizedKeysFile {}/id.pub", sandbox.path().display());
+    let server = Server::start(&agent, &accepts, "echo welcome");
+    let wrong = generate(SshAlgorithm::Ed25519, "", None).unwrap();
+    let wrong = wrong.public_key().to_openssh().unwrap();
+    sandbox.write("wrong", format!("example.org {wrong}\n"));
+    // Our agent cannot keep this limit, so the key goes to that of OpenSSH.
+    let limited = agent.run("ssh-add", "-H wrong -h example.org id", b"");
+    assert!(limited.status.success(), "{limited:?}");
+    assert!(agent.client().status().unwrap().keys.is_empty());
+    assert!(!server.log_in(&agent, "").status.success());
+    assert!(agent.run("ssh-add", "-D", b"").status.success());
+    let place = format!("[127.0.0.1]:{}", server.port);
+    let limited = agent.run("ssh-add", &format!("-H known -h {place} id"), b"");
+    assert!(limited.status.success(), "{limited:?}");
+    let output = server.log_in(&agent, "");
+    assert_eq!(output.stdout, b"welcome\n", "{output:?}");
+    drop(other);
+}
+
+#[test]
+fn security_key_is_left_to_an_agent_that_can_use_it() {
+    let provider = std::env::var_os("KM_SK_DUMMY");
+    let required = std::env::var_os("KM_REQUIRE_INTEROP").is_some_and(|value| value == "1");
+    assert!(provider.is_some() || !required, "KM_SK_DUMMY is not set");
+    let Some(provider) = provider else { return };
+    if !have_tools(&AGENT_TOOLS) {
+        return;
+    }
+    let (other, agent) = joined();
+    let run = |tool: &str, arguments: &[&str]| {
+        let mut command = agent.sandbox.command(tool);
+        command
+            .env("SSH_AUTH_SOCK", agent.socket())
+            .env("SSH_SK_PROVIDER", &provider)
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let make = ["-q", "-t", "ed25519-sk", "-N", "", "-f", "id_sk"];
+    let made = run("ssh-keygen", &make);
+    assert!(made.status.success(), "{made:?}");
+    let added = run("ssh-add", &["id_sk"]);
+    assert!(added.status.success(), "{added:?}");
+    assert!(agent.client().status().unwrap().keys.is_empty());
+    let tested = run("ssh-add", &["-T", "id_sk.pub"]);
+    assert!(tested.status.success(), "{tested:?}");
+    // Without help, a key that can never sign must not seem to be added.
+    agent.client().leave(&other.socket).unwrap();
+    assert!(!run("ssh-add", &["id_sk"]).status.success());
+}
+
+#[test]
+fn gnupg_key_logs_in_through_our_agent() {
+    if !have_tools(&["ssh", "sshd", "gpg", "gpgconf", "gpg-connect-agent"]) {
+        return;
+    }
+    let agent = Agent::start_with(|sandbox| {
+        sandbox.write("gpg-agent.conf", "enable-ssh-support\n");
+        let make = "--batch --passphrase= --quick-generate-key me@example.org ed25519 cert,auth";
+        let make: Vec<_> = make.split_whitespace().collect();
+        sandbox.run_ok("gpg", &make, b"");
+        let list = ["--batch", "--with-colons", "--with-keygrip", "-K"];
+        let list = String::from_utf8(sandbox.run_ok("gpg", &list, b"")).unwrap();
+        let grip = list.lines().find_map(|line| line.strip_prefix("grp:"));
+        sandbox.write(
+            "sshcontrol",
+            format!("{}\n", grip.unwrap().trim_matches(':')),
+        );
+        let id = list.lines().find_map(|line| line.strip_prefix("fpr:"));
+        let id = format!("{}!", id.unwrap().trim_matches(':'));
+        let public = sandbox.run_ok("gpg", &["--export-ssh-key", &id], b"");
+        sandbox.write("id.pub", public);
+        let socket = sandbox.run_ok("gpgconf", &["--list-dirs", "agent-ssh-socket"], b"");
+        vec![String::from_utf8(socket).unwrap().trim().into()]
+    });
+    let status = agent.client().status().unwrap();
+    assert_eq!(status.others[0].keys, Some(1), "{status:?}");
+    assert!(agent.signs("git"));
+    let output = log_in(&agent, "", "echo welcome");
+    assert_eq!(output.stdout, b"welcome\n", "{output:?}");
 }

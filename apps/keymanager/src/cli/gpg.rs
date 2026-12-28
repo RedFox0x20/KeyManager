@@ -1,13 +1,14 @@
 //! Stands in for `gpg` when git signs or checks a commit.
 //!
-//! Only what git and similar programs use is supported. Anything else is an
-//! error, since a wrong guess could look like a valid signature. Keys that are
-//! not here are left to the real `gpg`.
+//! Only what git and similar programs use is done here. Everything else, and all
+//! keys that are not here, are left to the real `gpg`, so that programs which
+//! expect `gpg` keep working. Nothing is guessed, since a wrong guess could look
+//! like a valid signature.
 
 use crate::contacts::open_book;
 use crate::messages::printable;
 use crate::prompt;
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use km_agent::client::Client;
 use km_discovery::contacts::{Kind, Trust};
 use km_pgp::PublicKey;
@@ -139,12 +140,37 @@ pub(super) fn report(status: Option<u32>, lines: &str) -> Result<()> {
     .context("cannot write to --status-fd")
 }
 
-/// Lets the real `gpg` do it. `input` is what was read already.
-fn real_gpg(arguments: &[OsString], input: Option<&[u8]>, paths: &Paths) -> Result<ExitCode> {
-    if std::env::var_os(GUARD).is_some() {
-        bail!("`gpg` leads back to this program");
+/// Whether the real program is there and would not lead back to us.
+fn has_real(program: &str) -> bool {
+    std::env::var_os(GUARD).is_none() && km_platform::tools::find_program(program).is_some()
+}
+
+/// Lets the real `gpg` or `gpgsm` do what we do not. If it is missing, the
+/// answer is the reason why we do not.
+pub(super) fn leave_to(
+    program: &str,
+    arguments: &[OsString],
+    paths: &Paths,
+    reason: anyhow::Error,
+) -> Result<ExitCode> {
+    if has_real(program) {
+        real(program, arguments, None, paths)
+    } else {
+        Err(reason)
     }
-    let mut command = Command::new("gpg");
+}
+
+/// Runs the real `gpg` or `gpgsm`. `input` is what was read already.
+fn real(
+    program: &str,
+    arguments: &[OsString],
+    input: Option<&[u8]>,
+    paths: &Paths,
+) -> Result<ExitCode> {
+    if std::env::var_os(GUARD).is_some() {
+        bail!("`{program}` leads back to this program");
+    }
+    let mut command = Command::new(program);
     command.args(arguments).env(GUARD, "1");
     if let Some(home) = paths.gnupg() {
         command.env("GNUPGHOME", home);
@@ -152,9 +178,9 @@ fn real_gpg(arguments: &[OsString], input: Option<&[u8]>, paths: &Paths) -> Resu
     if input.is_some() {
         command.stdin(Stdio::piped());
     }
-    let mut child = command
-        .spawn()
-        .context("the key is not in Key Manager, and gpg cannot be started")?;
+    let mut child = command.spawn().with_context(|| {
+        format!("the key is not in Key Manager, and {program} cannot be started")
+    })?;
     if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
         // When gpg stops early, its exit code says why.
         let _ = stdin.write_all(input);
@@ -183,21 +209,22 @@ fn sign_here(key: &KeyEntry, data: &[u8], batch: bool, paths: &Paths) -> Result<
 }
 
 fn sign(options: &Options, arguments: &[OsString], paths: &Paths) -> Result<ExitCode> {
+    let Some(query) = options.key.as_deref() else {
+        // The real one has a default key.
+        let reason = "name the key with --local-user; git takes it from user.signingkey";
+        return leave_to("gpg", arguments, paths, anyhow!(reason));
+    };
+    let key = match KeyStore::new(paths.openpgp()).find(query) {
+        Ok(key) if key.secret != SecretPart::Missing => key,
+        Ok(_) | Err(StoreError::NotFound(_)) => return real("gpg", arguments, None, paths),
+        Err(error) => return Err(error.into()),
+    };
     if !options.armor {
         bail!("only signatures as text are supported; add --armor");
     }
-    if !matches!(&options.files[..], [] | [_]) {
+    if options.files.len() > 1 {
         bail!("only one file can be signed");
     }
-    let query = options
-        .key
-        .as_deref()
-        .context("name the key with --local-user; git takes it from user.signingkey")?;
-    let key = match KeyStore::new(paths.openpgp()).find(query) {
-        Ok(key) if key.secret != SecretPart::Missing => key,
-        Ok(_) | Err(StoreError::NotFound(_)) => return real_gpg(arguments, None, paths),
-        Err(error) => return Err(error.into()),
-    };
     let data = match options.files.first() {
         Some(file) if file != Path::new("-") => bail!("only standard input can be signed"),
         _ => read_input()?,
@@ -283,7 +310,9 @@ fn status_lines(checked: &Checked, details: &Details, trust: &str) -> String {
 
 fn verify(options: &Options, arguments: &[OsString], paths: &Paths) -> Result<ExitCode> {
     let [signature_file, data_file] = &options.files[..] else {
-        bail!("--verify needs the signature and the signed file");
+        // A signature around its text, or next to a file of the same name.
+        let reason = anyhow!("--verify needs the signature and the signed file");
+        return leave_to("gpg", arguments, paths, reason);
     };
     let signature = std::fs::read(signature_file)
         .with_context(|| format!("cannot read {}", signature_file.display()))?;
@@ -310,9 +339,8 @@ fn verify(options: &Options, arguments: &[OsString], paths: &Paths) -> Result<Ex
         // Perhaps in a form that only gpg reads.
         Err(_) => true,
     };
-    let has_gpg = km_platform::tools::find_program("gpg").is_some();
-    if unknown && has_gpg && std::env::var_os(GUARD).is_none() {
-        return real_gpg(arguments, input.as_deref(), paths);
+    if unknown && has_real("gpg") {
+        return real("gpg", arguments, input.as_deref(), paths);
     }
     let checked = checked?;
     let details = message::details(&signature)?;
@@ -355,8 +383,11 @@ fn verify(options: &Options, arguments: &[OsString], paths: &Paths) -> Result<Ex
 pub fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
     let arguments: Vec<_> = arguments.collect();
     let run = || -> Result<ExitCode> {
-        let options = Options::parse(&arguments)?;
         let paths = Paths::for_user()?;
+        let options = match Options::parse(&arguments) {
+            Ok(options) => options,
+            Err(error) => return leave_to("gpg", &arguments, &paths, error),
+        };
         if options.version {
             println!("km-gpg {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
@@ -365,7 +396,8 @@ pub fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
         } else if options.detach {
             sign(&options, &arguments, &paths)
         } else {
-            bail!("only --detach-sign and --verify are supported")
+            let reason = anyhow!("only --detach-sign and --verify are supported");
+            leave_to("gpg", &arguments, &paths, reason)
         }
     };
     run().unwrap_or_else(|error| {

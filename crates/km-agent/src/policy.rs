@@ -1,5 +1,6 @@
 //! What a key in the agent may be used for, and who decides.
 
+use crate::wire::string;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::time::Duration;
@@ -44,15 +45,6 @@ pub enum Purpose {
     OpenPgp,
     /// Data in a format that is not known.
     Unknown,
-}
-
-/// Splits off a string as SSH encodes it: its length, then its bytes.
-fn string<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let (length, rest) = data.split_first_chunk::<4>()?;
-    let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
-    let (string, rest) = rest.split_at_checked(length)?;
-    *data = rest;
-    Some(string)
 }
 
 fn text(data: &mut &[u8]) -> Option<String> {

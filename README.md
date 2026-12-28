@@ -90,9 +90,12 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
   end after some time, or be limited to a purpose such as `git` or `login`. Without
   a terminal or display to ask in, keys that need approval are refused.
 - Git finds OpenPGP keys through the program `km-gpg`, which is installed next to
-  `keymanager`. It leaves keys that are not in Key Manager to the real `gpg`.
+  `keymanager`. It leaves everything but signing and checking, and keys that are not in
+  Key Manager, to the real `gpg`.
 - For SSH keys, git and `ssh` use the agent once your shell runs
   `eval "$(keymanager agent env)"`. It does not replace your SSH agent by itself.
+- With `keymanager agent join`, it also offers the keys of the agent that you use now, such
+  as those of OpenSSH or GnuPG. Its own limits do not apply to them.
 - To start the agent when you log in, enable the systemd user service
   `keymanager-agent.service`. It is off by default.
 - Through a connection with agent forwarding, another computer can ask for
@@ -109,7 +112,7 @@ Linux. The tests compare the results with other programs where one exists.
 |---|---|
 | SSH keys, hosts, configuration, certificates, rotation | OpenSSH |
 | OpenPGP keys, signatures, encryption | GnuPG, Sequoia |
-| Agent, and signing in git with SSH, OpenPGP and X.509 | OpenSSH, git |
+| Agent, and signing in git with SSH, OpenPGP and X.509 | OpenSSH, git, the agent of GnuPG |
 | Certificates, S/MIME, timestamps, PKCS#12, TLS check | OpenSSL |
 | ACME | Pebble, the test server of Let's Encrypt |
 | age and minisign, folders, releases | age, minisign, `sha256sum` |

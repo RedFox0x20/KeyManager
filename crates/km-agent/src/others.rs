@@ -1,0 +1,183 @@
+//! Other SSH agents of the user, whose keys our agent offers as well.
+//!
+//! So a program that knows only our agent still finds the keys in the agent of
+//! OpenSSH, GnuPG or the desktop. Those agents keep their keys and decide about
+//! their use; our limits apply only to our own keys.
+
+use crate::protocol::OtherAgent;
+use crate::wire::{self, Identity, REQUEST_IDENTITIES, SUCCESS};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[cfg(windows)]
+type Stream = tokio::net::windows::named_pipe::NamedPipeClient;
+#[cfg(unix)]
+type Stream = tokio::net::UnixStream;
+
+/// Time for an answer that needs nobody's approval. An agent that hangs must
+/// not keep the keys of the others from being used.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// More than a chain of connections ever needs; OpenSSH has the same limit.
+const MOST_BINDINGS: usize = 16;
+
+#[cfg_attr(
+    windows,
+    expect(clippy::unused_async, reason = "other systems wait here")
+)]
+async fn open(socket: &Path) -> io::Result<Stream> {
+    #[cfg(unix)]
+    return Stream::connect(socket).await;
+    #[cfg(windows)]
+    return tokio::net::windows::named_pipe::ClientOptions::new().open(socket);
+}
+
+async fn exchange(stream: &mut Stream, message: &[u8]) -> io::Result<Vec<u8>> {
+    wire::write(stream, message).await?;
+    wire::read(stream)
+        .await?
+        .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+}
+
+#[derive(Debug)]
+struct Other {
+    socket: PathBuf,
+    /// Kept, since agents remember for whom a connection was opened.
+    stream: Option<Stream>,
+}
+
+impl Other {
+    async fn open(&self, bindings: &[Vec<u8>]) -> io::Result<Stream> {
+        let mut stream = open(&self.socket).await?;
+        for binding in bindings {
+            // Agents that do not know this message refuse it. OpenSSH then
+            // refuses keys that need it.
+            exchange(&mut stream, binding).await?;
+        }
+        Ok(stream)
+    }
+
+    /// The answer, or `None` when the agent cannot be reached.
+    async fn ask(&mut self, message: &[u8], bindings: &[Vec<u8>]) -> Option<Vec<u8>> {
+        // Out of its place until the answer is there. If we stop waiting, a late
+        // answer cannot be taken for that to the next question.
+        if let Some(mut stream) = self.stream.take()
+            && let Ok(answer) = exchange(&mut stream, message).await
+        {
+            self.stream = Some(stream);
+            return Some(answer);
+        }
+        // Not open yet, or the agent was started again.
+        let mut stream = tokio::time::timeout(PATIENCE, self.open(bindings))
+            .await
+            .ok()?
+            .ok()?;
+        let answer = exchange(&mut stream, message).await.ok()?;
+        self.stream = Some(stream);
+        Some(answer)
+    }
+
+    async fn identities(&mut self, bindings: &[Vec<u8>]) -> Option<Vec<Identity>> {
+        let answer = self.ask(&[REQUEST_IDENTITIES], bindings);
+        let answer = tokio::time::timeout(PATIENCE, answer).await.ok()??;
+        wire::decode_identities(&answer)
+    }
+}
+
+/// Connections to the other agents, on behalf of one connection to ours.
+#[derive(Debug, Default)]
+pub struct Others {
+    agents: Vec<Other>,
+    /// Messages that tell for whom the connection was opened.
+    bindings: Vec<Vec<u8>>,
+    /// Whether nobody can be asked any more, because the other agents could not
+    /// be told for whom the connection was opened.
+    closed: bool,
+}
+
+impl Others {
+    /// Takes over a changed list.
+    pub fn choose(&mut self, sockets: &[PathBuf]) {
+        if self.closed {
+            self.agents.clear();
+        } else if !self.agents.iter().map(|a| &a.socket).eq(sockets) {
+            self.agents = sockets
+                .iter()
+                .map(|socket| Other {
+                    socket: socket.clone(),
+                    stream: None,
+                })
+                .collect();
+        }
+    }
+
+    /// Passes on for whom the connection was opened. Otherwise, the other agents
+    /// would take a request from another computer for one from here.
+    pub async fn bind(&mut self, message: Vec<u8>) {
+        if self.bindings.len() == MOST_BINDINGS {
+            self.closed = true;
+            return;
+        }
+        for agent in &mut self.agents {
+            if let Some(stream) = &mut agent.stream {
+                let answer = exchange(stream, &message);
+                if !matches!(tokio::time::timeout(PATIENCE, answer).await, Ok(Ok(_))) {
+                    agent.stream = None;
+                }
+            }
+        }
+        self.bindings.push(message);
+    }
+
+    pub async fn identities(&mut self) -> Vec<Identity> {
+        let mut all = Vec::new();
+        for agent in &mut self.agents {
+            all.extend(agent.identities(&self.bindings).await.unwrap_or_default());
+        }
+        all
+    }
+
+    /// Asks the agent that has this key. It may in turn ask the user, so there
+    /// is no limit to the time.
+    pub async fn ask_holder(&mut self, blob: &[u8], message: &[u8]) -> Option<Vec<u8>> {
+        for agent in &mut self.agents {
+            let held = agent.identities(&self.bindings).await.unwrap_or_default();
+            if held.iter().any(|identity| identity.blob == blob) {
+                return agent.ask(message, &self.bindings).await;
+            }
+        }
+        None
+    }
+
+    /// Asks one after the other until one of them agrees.
+    pub async fn ask_any(&mut self, message: &[u8]) -> Option<Vec<u8>> {
+        for agent in &mut self.agents {
+            let answer = agent.ask(message, &self.bindings).await;
+            if answer.as_ref().is_some_and(|a| a.first() == Some(&SUCCESS)) {
+                return answer;
+            }
+        }
+        None
+    }
+
+    pub async fn tell_all(&mut self, message: &[u8]) {
+        for agent in &mut self.agents {
+            // One that does not answer has nothing to tell the user either.
+            let answer = agent.ask(message, &self.bindings);
+            let _ = tokio::time::timeout(PATIENCE, answer).await;
+        }
+    }
+
+    pub async fn describe(&mut self) -> Vec<OtherAgent> {
+        let mut all = Vec::new();
+        for agent in &mut self.agents {
+            let keys = agent.identities(&self.bindings).await;
+            all.push(OtherAgent {
+                socket: agent.socket.clone(),
+                keys: keys.map(|keys| keys.len()),
+            });
+        }
+        all
+    }
+}

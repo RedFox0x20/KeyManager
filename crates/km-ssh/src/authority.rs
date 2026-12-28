@@ -269,6 +269,17 @@ pub fn certificate_path(key_file: &Path) -> PathBuf {
     path.into()
 }
 
+/// The certificate that `ssh` and `ssh-add` use together with a key, if there
+/// is one that a server could accept now.
+pub fn certificate_for(key: &crate::store::KeyEntry, now: u64) -> Option<Certificate> {
+    let text = std::fs::read_to_string(certificate_path(&key.path)).ok()?;
+    let certificate = Certificate::parse(&text).ok()?;
+    let fits = certificate.fingerprint == key.fingerprint
+        && certificate.kind == Kind::User
+        && certificate.status(now) != Status::Expired;
+    fits.then_some(certificate)
+}
+
 /// What a certificate says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Certificate {

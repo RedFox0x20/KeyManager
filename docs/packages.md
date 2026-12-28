@@ -40,6 +40,7 @@ A portable copy keeps its data where you want: set `KEYMANAGER_HOME` to a folder
     enable = true;
     agent.enable = true;       # starts the agent with the session
     agent.sshAuthSock = true;  # ssh and git use it
+    agent.join = [ "%t/gnupg/S.gpg-agent.ssh" ];  # also offer the keys of GnuPG
     smartCards = true;         # OpenPGP cards
   };
 }

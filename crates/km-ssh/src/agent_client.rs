@@ -4,7 +4,7 @@ use crate::key::KeyError;
 use km_platform::tools::background_command;
 use ssh_key::{HashAlg, LineEnding, PrivateKey, PublicKey};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
@@ -20,6 +20,12 @@ pub enum AgentError {
     /// The agent refused the operation.
     #[error("the SSH agent refused: {0}")]
     Refused(String),
+    /// The agent claims to have removed the key, but still offers it.
+    #[error(
+        "the SSH agent keeps this key; if it is the agent of GnuPG, remove the key from the file \
+         `sshcontrol` in the folder of GnuPG, or its smart card from the reader"
+    )]
+    Kept,
     /// The key cannot be encoded.
     #[error(transparent)]
     Key(#[from] KeyError),
@@ -36,6 +42,16 @@ pub struct AgentKey {
     pub comment: String,
     /// The public key as one line.
     pub public_key: String,
+}
+
+/// Where the agent is that SSH programs started from here use.
+pub fn socket() -> Option<PathBuf> {
+    match std::env::var_os("SSH_AUTH_SOCK").filter(|socket| !socket.is_empty()) {
+        Some(socket) => Some(socket.into()),
+        // The place that OpenSSH for Windows uses.
+        None if cfg!(windows) => Some(r"\\.\pipe\openssh-ssh-agent".into()),
+        None => None,
+    }
 }
 
 fn run(arguments: &[&str], input: &[u8]) -> Result<Output, AgentError> {
@@ -120,5 +136,12 @@ pub(crate) fn add_to(socket: &Path, key: &PrivateKey) -> Result<(), AgentError> 
 /// Fails when no agent is available or it does not hold the key.
 pub fn remove(public_key: &str) -> Result<(), AgentError> {
     let line = format!("{}\n", public_key.trim());
-    require_success(&run(&["-q", "-d", "-"], line.as_bytes())?)
+    require_success(&run(&["-q", "-d", "-"], line.as_bytes())?)?;
+    // The agent of GnuPG agrees to everything and does nothing.
+    let wanted = PublicKey::from_openssh(line.trim()).map_err(KeyError::from)?;
+    let wanted = wanted.fingerprint(HashAlg::Sha256).to_string();
+    if list()?.iter().any(|key| key.fingerprint == wanted) {
+        return Err(AgentError::Kept);
+    }
+    Ok(())
 }

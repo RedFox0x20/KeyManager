@@ -6,7 +6,7 @@ use crate::activity::record;
 use crate::gui::widgets::{SecretInput, card, page_header, primary_button, sentence};
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
-use crate::signing_setup::describe_policy;
+use crate::signing_setup::{describe_other, describe_policy};
 use anyhow::{Context as _, Result, bail};
 use egui::{ComboBox, RichText, Ui};
 use egui_phosphor::regular as icon;
@@ -15,6 +15,7 @@ use km_agent::policy::{Approval, Policy};
 use km_platform::paths::Paths;
 use km_platform::tools::background_command;
 use km_ssh::agent_client::{self, AgentKey};
+use km_ssh::authority::certificate_for;
 use secrecy::SecretString;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -122,8 +123,10 @@ fn add(
     let mut client = Client::connect(&paths.agent_socket())?;
     let name = match key {
         SigningKey::Ssh(name) => {
-            let key = km_ssh::store::KeyStore::new(paths.ssh()).load(name, passphrase)?;
-            client.add_ssh(name, &key, policy)?;
+            let store = km_ssh::store::KeyStore::new(paths.ssh());
+            let certificate = certificate_for(&store.get(name)?, km_pgp::info::now());
+            let certificate = certificate.as_ref().map(|c| c.text.as_str());
+            client.add_ssh(name, &store.load(name, passphrase)?, certificate, policy)?;
             name
         }
         SigningKey::Pgp(id) => {
@@ -254,6 +257,9 @@ impl Agent {
                 ui.separator();
                 ui.label(RichText::new(printable(&key.name)).strong());
                 ui.add(egui::Label::new(RichText::new(&key.fingerprint).monospace()).wrap());
+                if let Some(certificate) = &key.certificate {
+                    ui.label(format!("With the certificate {}", printable(certificate)));
+                }
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(describe_policy(&key.policy)).weak());
                     let button = egui::Button::new(format!("{}  Forget", icon::X));
@@ -270,6 +276,8 @@ impl Agent {
             }
             ui.separator();
             self.add_form(ui, shared);
+            ui.separator();
+            self.others(ui, shared, status);
             ui.separator();
             ui.label("Lock the agent while you are away. The password is only for this.");
             self.password.show(ui, "New password for the lock");
@@ -295,6 +303,48 @@ impl Agent {
         ui.label(text);
         let line = "eval \"$(keymanager agent env)\"";
         output_box(ui, "Use this agent for SSH", line, shared);
+    }
+
+    /// Other agents whose keys ours offers as well.
+    fn others(&mut self, ui: &mut Ui, shared: &mut Shared, status: &Status) {
+        ui.label(RichText::new("Keys of other agents").strong());
+        ui.label(
+            "Programs that use this agent can find the keys of your other SSH agents through it, \
+             for example those of GnuPG. The other agents decide about the use of their keys.",
+        );
+        let idle = self.work.is_none();
+        for other in &status.others {
+            ui.horizontal(|ui| {
+                ui.label(describe_other(other));
+                // The others were named when the agent was started.
+                if !shared.settings.agent.join.contains(&other.socket) {
+                    return;
+                }
+                let button = egui::Button::new(format!("{}  Leave out", icon::X));
+                if ui.add_enabled(idle, button).clicked() {
+                    let socket = other.socket.clone();
+                    let known = &mut shared.settings.agent.join;
+                    known.retain(|known| *known != socket);
+                    let done = "The agent no longer offers these keys.";
+                    self.order(ui, shared, done, move |client| client.leave(&socket));
+                }
+            });
+        }
+        let current = agent_client::socket().filter(|socket| {
+            *socket != shared.paths.agent_socket()
+                && status.others.iter().all(|other| other.socket != *socket)
+        });
+        if let Some(socket) = current {
+            let button = egui::Button::new(format!("{}  Add the agent in use now", icon::PLUS));
+            let button = ui.add_enabled(idle, button);
+            if button.on_hover_text(socket.display().to_string()).clicked() {
+                shared.settings.agent.add(&socket);
+                let done = "The agent offers the keys of the other agent too.";
+                self.order(ui, shared, done, move |client| client.join(&socket));
+            }
+        } else if status.others.is_empty() {
+            ui.label(RichText::new("No other agent is in use.").weak());
+        }
     }
 
     fn add_form(&mut self, ui: &mut Ui, shared: &Shared) {

@@ -66,6 +66,39 @@ them, use `--key`: it revokes all certificates for a public key. After restoring
 that is older than a revocation on another computer, revoke that certificate again.
 Servers refuse a certificate only once they have the new revocation list.
 
+## Together with other agents
+
+Programs talk to one SSH agent only, the one that `SSH_AUTH_SOCK` names. So that you do not
+have to choose, the agent of Key Manager can offer the keys of your other agents too, for
+example those of OpenSSH, GnuPG or GNOME:
+
+    keymanager agent join                 # the agent that you use now
+    eval "$(keymanager agent env)"        # from now on, use that of Key Manager
+    keymanager agent status               # its own keys, and the other agents
+
+`keymanager agent leave SOCKET` ends this. In the window, it is in the section *Agent*.
+
+- The other agent keeps its keys and decides about their use. Approval, purposes and time
+  limits of Key Manager apply only to the keys that you added to its own agent.
+- While Key Manager's agent is locked, it does not offer the other keys either. They can
+  still be used through the other agent.
+- `ssh-add` works as usual. Security keys, PKCS#11 tokens and keys limited to a destination
+  (`ssh-add -h`) go to the first other agent that accepts them. `ssh-add -D` empties all.
+- For the keys of GnuPG, put `enable-ssh-support` into `gpg-agent.conf`. GnuPG does not
+  remove keys on request: delete them from its file `sshcontrol`.
+- Agents that you start with `eval "$(ssh-agent)"` get a new socket each time, so join them
+  again, or start them with a fixed one: `ssh-agent -a SOCKET`.
+
+If the key has a certificate next to it (`id_work-cert.pub`), `keymanager agent add` and
+`ssh-add` add both. Certificates from other programs are accepted too.
+
+Programs that you start from the desktop may not know the variable from your shell. This line
+in `~/.ssh/config` tells `ssh`, and what uses it, where the agent is:
+
+    IdentityAgent ${XDG_RUNTIME_DIR}/keymanager/agent.sock
+
+It also takes precedence over an agent that was forwarded to this computer.
+
 ## Replacing a key
 
 *Key health* and `keymanager keys rotate id` replace a key on all servers that use it.
