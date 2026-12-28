@@ -388,6 +388,12 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             if *detached {
                 km_platform::process::leave_terminal().context("cannot leave the terminal")?;
             }
+            // Before the first key arrives.
+            if let Err(error) = km_platform::process::protect_memory() {
+                cx.message(&format!(
+                    "The keys in memory are not protected from other programs: {error}"
+                ));
+            }
             let user = User {
                 terminal: !cx.batch && std::io::stdin().is_terminal(),
                 paths: cx.paths.clone(),

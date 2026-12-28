@@ -7,11 +7,19 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-struct Home(Sandbox);
+/// A directory, and the program under a name of its own. The name tells our
+/// agents from others, since the system hides their variables.
+struct Home(Sandbox, PathBuf);
 
 impl Home {
     fn new() -> Self {
-        Self(Sandbox::new())
+        let sandbox = Sandbox::new();
+        let name = sandbox.path().file_name().unwrap();
+        // On the same file system as the program, so that a link is possible.
+        let program = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("keymanager-{}", name.display()));
+        std::fs::hard_link(env!("CARGO_BIN_EXE_keymanager"), &program).unwrap();
+        Self(sandbox, program)
     }
 
     fn socket(&self) -> PathBuf {
@@ -38,7 +46,7 @@ impl Home {
     }
 
     fn command(&self, arguments: &str) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_keymanager"));
+        let mut command = Command::new(&self.1);
         self.isolate(&mut command);
         command.args(arguments.split_whitespace());
         command
@@ -50,16 +58,13 @@ impl Home {
 
     /// The agents that run for this directory.
     fn agents(&self) -> Vec<u32> {
-        let own = format!("KEYMANAGER_HOME={}", self.0.path().display());
+        let own = format!("{}\0agent\0run\0--detached\0", self.1.display());
         let processes = std::fs::read_dir("/proc").unwrap().flatten();
         processes
             .filter_map(|entry| {
                 let id = entry.file_name().to_str()?.parse().ok()?;
                 let arguments = std::fs::read(entry.path().join("cmdline")).ok()?;
-                let variables = std::fs::read(entry.path().join("environ")).ok()?;
-                let is_agent = arguments.ends_with(b"\0agent\0run\0--detached\0");
-                (is_agent && variables.split(|b| *b == 0).any(|v| v == own.as_bytes()))
-                    .then_some(id)
+                (arguments == own.as_bytes()).then_some(id)
             })
             .collect()
     }
@@ -75,6 +80,7 @@ impl Drop for Home {
     fn drop(&mut self) {
         // Nobody else would end it if a test fails.
         self.run("agent stop");
+        let _ = std::fs::remove_file(&self.1);
     }
 }
 
@@ -156,13 +162,52 @@ fn agent_outlives_the_terminal_that_started_it() {
     let output = terminal
         .args(["-qec", line, "/dev/null"])
         .env("SHELL", "/bin/sh")
-        .env("PROGRAM", env!("CARGO_BIN_EXE_keymanager"))
+        .env("PROGRAM", &home.1)
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let agent = home.agent();
     assert_eq!(session(agent), (agent, 0), "has a terminal");
     assert!(home.run("agent status").status.success());
+}
+
+#[test]
+fn memory_of_the_agent_is_protected() {
+    let home = Home::new();
+    home.run("agent start");
+    let process = PathBuf::from(format!("/proc/{}", home.agent()));
+    let limits = std::fs::read_to_string(process.join("limits")).unwrap();
+    let core = limits.lines().find(|line| line.starts_with("Max core"));
+    let core: Vec<_> = core.unwrap().split_whitespace().collect();
+    assert_eq!(core[4..6], ["0", "0"], "{limits}");
+    // The system checks the same for this file as for the memory.
+    assert!(std::fs::read(process.join("environ")).is_err());
+}
+
+#[test]
+fn agent_survives_too_many_connections() {
+    let home = Home::new();
+    let mut shell = Command::new("sh");
+    home.isolate(&mut shell);
+    let mut agent = shell
+        .args(["-c", "ulimit -n 40; exec \"$0\" agent run"])
+        .arg(&home.1)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !home.run("agent status").status.success() {
+        assert!(Instant::now() < deadline, "the agent did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let connect = |_| std::os::unix::net::UnixStream::connect(home.socket()).unwrap();
+    let connections: Vec<_> = (0..80).map(connect).collect();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(agent.try_wait().unwrap().is_none(), "the agent ended");
+    drop(connections);
+    assert!(home.run("agent status").status.success());
+    home.run("agent stop");
+    agent.wait().unwrap();
 }
 
 #[test]
