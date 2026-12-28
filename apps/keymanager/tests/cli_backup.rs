@@ -206,8 +206,15 @@ fn page_never_replaces_the_backup() {
     std::fs::create_dir(&folder).unwrap();
     home.ok(&with_passphrase(&["backup", "create", "-o", "b"]));
     let before = home.read("b");
+    #[cfg(unix)]
     std::os::unix::fs::symlink("b", home.0.path().join("link")).unwrap();
-    for paper in ["b", "./b", "sub/../b", "link"] {
+    for paper in [
+        "b",
+        "./b",
+        "sub/../b",
+        #[cfg(unix)]
+        "link",
+    ] {
         let arguments = ["backup", "create", "--recovery", "--force", "-o", "b"];
         let output = home.run(&[&arguments[..], &["--paper", paper]].concat());
         assert_eq!(output.status.code(), Some(1), "{paper}: {output:?}");
@@ -248,6 +255,7 @@ fn restoring_brings_back_whose_keys_they_are() {
     new.ok(&["verify", "note.asc"]);
 }
 
+#[cfg(unix)]
 #[test]
 fn settings_that_cannot_be_written_do_not_stop_a_restore() {
     let (old, new) = (Home::new(), Home::empty());

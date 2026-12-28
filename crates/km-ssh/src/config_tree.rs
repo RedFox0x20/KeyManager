@@ -604,9 +604,10 @@ mod tests {
         let text = "Host a\n  IdentityFile KEY\nHost *\n  IdentityFile KEY\n";
         let world = World::new(&[("config", text)]);
         let tree = world.tree();
+        let replaced = format!("{}new\n", std::path::MAIN_SEPARATOR);
         let count = |everywhere| {
             let text = tree.files()[0].with_key(&world.key, "new", everywhere);
-            text.unwrap().unwrap().matches("/new\n").count()
+            text.unwrap().unwrap().matches(&replaced).count()
         };
         assert_eq!((count(false), count(true)), (1, 2));
         assert_eq!(tree.mentions(&world.key).len(), 2);

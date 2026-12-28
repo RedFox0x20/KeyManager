@@ -389,12 +389,10 @@ mod tests {
             assert!(error(line).is_err(), "{line}");
         }
         assert!(error("HASH *app\nHASH  ./sub/lib").is_ok());
-        assert!(
-            error("\\HASH  a\\nb\\\\c")
-                .unwrap()
-                .files
-                .contains_key("a\nb\\c")
-        );
+        let escaped = error("\\HASH  a\\nb\\\\c").unwrap();
+        // Windows has no names with a backslash; there it separates folders.
+        let name = if cfg!(windows) { "a\nb/c" } else { "a\nb\\c" };
+        assert!(escaped.files.contains_key(name), "{escaped:?}");
     }
 
     #[cfg(unix)]
