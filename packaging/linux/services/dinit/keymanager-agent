@@ -1,0 +1,5 @@
+# User service for dinit. It belongs into ~/.config/dinit.d, or into
+# /etc/dinit.d/user for all users.
+type = process
+command = /usr/bin/keymanager agent run
+restart = on-failure

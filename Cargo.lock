@@ -3433,6 +3433,7 @@ name = "km-platform"
 version = "0.1.0"
 dependencies = [
  "directories",
+ "rustix 1.1.7",
  "tempfile",
  "thiserror 2.0.24",
  "ureq",

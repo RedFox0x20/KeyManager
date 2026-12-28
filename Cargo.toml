@@ -42,6 +42,7 @@ rand = "0.10"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto", "pem", "x509-parser"] }
 rfd = "0.18"
 rpassword = "8"
+rustix = { version = "1", features = ["process"] }
 secrecy = "0.10"
 signature = "3"
 similar = "3"

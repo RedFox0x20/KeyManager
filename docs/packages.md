@@ -26,6 +26,10 @@ without a console. Use `keymanager.exe` on the command line.
 macOS and Windows have not been tested yet. Their programs are not signed by a known
 publisher, so the system warns when you open them.
 
+The packages for Linux contain the agent as a user service for systemd, and files for other
+service managers in `/usr/share/keymanager/services`. See
+[Start it when you log in](git-signing.md#start-it-when-you-log-in).
+
 A portable copy keeps its data where you want: set `KEYMANAGER_HOME` to a folder.
 
 ## NixOS

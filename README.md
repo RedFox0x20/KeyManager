@@ -29,7 +29,7 @@ Without Nix, use `cargo run --release`. On a server, build with
     keymanager verify report.pdf.asc
     keymanager encrypt report.pdf -r Alice --sign Me  # writes report.pdf.pgp
     keymanager decrypt report.pdf.pgp
-    keymanager agent run                              # agent for git and SSH
+    keymanager agent start                            # agent for git and SSH, in the background
     keymanager agent add id_work --only git --approval 15
     keymanager git setup --ssh-key id_work            # only shows the change
     keymanager git setup --ssh-key id_work --save
@@ -94,11 +94,13 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
   `keymanager`. It leaves everything but signing and checking, and keys that are not in
   Key Manager, to the real `gpg`.
 - For SSH keys, git and `ssh` use the agent once your shell runs
-  `eval "$(keymanager agent env)"`. It does not replace your SSH agent by itself.
+  `eval "$(keymanager agent start)"`, which also starts the agent unless it is running. It
+  does not replace your SSH agent by itself.
 - With `keymanager agent join`, it also offers the keys of the agent that you use now, such
   as those of OpenSSH or GnuPG. Its own limits do not apply to them.
-- To start the agent when you log in, enable the systemd user service
-  `keymanager-agent.service`. It is off by default.
+- To let a service manager start the agent when you log in, there are user services for
+  systemd, OpenRC, runit, s6 and dinit. They are off by default. See
+  [Start it when you log in](docs/git-signing.md#start-it-when-you-log-in).
 - Through a connection with agent forwarding, another computer can ask for
   signatures, but cannot add, remove or list keys with their limits.
 - The graphical toolkit handles typed passphrases in ordinary memory. They are

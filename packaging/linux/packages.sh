@@ -66,8 +66,8 @@ appimage() {
   rm -rf "$directory"
   mkdir -p "$directory"
   cp -r "$stage" "$directory/usr"
-  # The service would point into the image, which is mounted only while it runs.
-  rm -r "$directory/usr/lib/systemd"
+  # The services would point into the image, which is mounted only while it runs.
+  rm -r "$directory/usr/lib/systemd" "$directory/usr/share/keymanager"
   install -m755 "$root/packaging/appimage/AppRun" "$directory/AppRun"
   cp "$directory/usr/share/applications/keymanager.desktop" "$directory/"
   cp "$directory/usr/share/icons/hicolor/256x256/apps/keymanager.png" "$directory/"

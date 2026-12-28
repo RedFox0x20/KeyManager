@@ -73,7 +73,7 @@ have to choose, the agent of Key Manager can offer the keys of your other agents
 example those of OpenSSH, GnuPG or GNOME:
 
     keymanager agent join                 # the agent that you use now
-    eval "$(keymanager agent env)"        # from now on, use that of Key Manager
+    eval "$(keymanager agent start)"      # from now on, use that of Key Manager
     keymanager agent status               # its own keys, and the other agents
 
 `keymanager agent leave SOCKET` ends this. In the window, it is in the section *Agent*.

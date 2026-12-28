@@ -1,0 +1,11 @@
+#!/sbin/openrc-run
+# User service for OpenRC 0.60 or later. It belongs into ~/.config/rc/init.d,
+# or into /etc/user/init.d for all users, and has to be executable.
+#
+# To let the agent ask for approval in a window, ~/.config/rc/rc.conf needs:
+#   rc_env_allow="DISPLAY WAYLAND_DISPLAY XAUTHORITY"
+
+description="Agent of Key Manager, which signs for git and SSH"
+supervisor=supervise-daemon
+command=/usr/bin/keymanager
+command_args="agent run"

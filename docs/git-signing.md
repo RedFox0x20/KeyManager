@@ -26,7 +26,7 @@ If your git configuration is read-only, use the home-manager module described in
 Without an agent, git asks for the passphrase each time. The agent keeps the unlocked key in
 memory:
 
-    keymanager agent run                              # until you stop it
+    keymanager agent start                            # in the background, until `agent stop`
     keymanager agent add id_work --only git --approval 15
 
 This allows the key only for git, and asks for your approval at most every 15 minutes.
@@ -70,9 +70,17 @@ lock has to be known there: GNOME and KDE tell it, and so does `loginctl lock-se
 program such as `hyprlock` or `swaylock` that you start directly does not. Without logind,
 `keymanager agent status` says that the lock cannot be noticed.
 
-SSH programs and git with SSH keys use the agent once your shell knows about it:
+SSH programs and git with SSH keys use the agent once your shell knows about it. Put this
+line into the start file of your shell, such as `~/.bashrc`:
 
-    eval "$(keymanager agent env)"
+    eval "$(keymanager agent start)"
+
+It starts the agent unless it is running already, so all your shells share one. If a service
+starts the agent, use `agent env` instead, which only prints where the agent is.
+
+The agent stays when you close the terminal. It can show its questions in a window only if it
+was started inside of the desktop: one that was started on a text console or through SSH
+refuses keys that need approval. Stop it and start it again in the desktop to change that.
 
 If you already use another agent, see
 [Together with other agents](ssh.md#together-with-other-agents).
@@ -81,10 +89,57 @@ If you already use another agent, see
 
 It is off by default.
 
-- **Linux:** `systemctl --user enable --now keymanager-agent.service`
+- **Linux:** a user service, see below
 - **NixOS and home-manager:** the option `programs.keymanager.agent.enable`
 - **macOS:** the file `io.keymanager.agent.plist` inside of the application explains how
 - **Windows:** put a shortcut to `start-agent.vbs` into the startup folder
+
+#### Linux
+
+With systemd:
+
+    systemctl --user enable --now keymanager-agent.service
+
+This starts the agent with the desktop. On a computer without one, or if your desktop does not
+start `graphical-session.target`, use this instead:
+
+    systemctl --user add-wants default.target keymanager-agent.service
+    systemctl --user start keymanager-agent.service
+
+For other service managers, copy a file from `/usr/share/keymanager/services`. These services
+run as your own user, so your system has to be set up for user services first.
+
+OpenRC 0.60 or later:
+
+    install -Dm755 /usr/share/keymanager/services/openrc/keymanager-agent \
+        ~/.config/rc/init.d/keymanager-agent
+    rc-update --user add keymanager-agent default
+    rc-service --user keymanager-agent start
+
+OpenRC hides the display from its services, so the agent would refuse keys that need approval.
+This line in `~/.config/rc/rc.conf` lets it open a window:
+
+    rc_env_allow="DISPLAY WAYLAND_DISPLAY XAUTHORITY"
+
+runit, and s6 with the same file. Replace `~/.config/service` with the directory that your own
+`runsvdir` or `s6-svscan` watches:
+
+    install -Dm755 /usr/share/keymanager/services/runit/keymanager-agent/run \
+        ~/.config/service/keymanager-agent/run
+
+dinit:
+
+    install -Dm644 /usr/share/keymanager/services/dinit/keymanager-agent \
+        ~/.config/dinit.d/keymanager-agent
+    dinitctl --user enable keymanager-agent
+
+- Stop an agent that you started yourself first. Only one can run.
+- OpenRC, runit and s6 start the agent again after `keymanager agent stop`. Stop the service
+  instead, for example with `sv down`.
+- Services that start before the desktop do not know its display, so the agent refuses keys
+  that need approval. In that case, let the desktop run `keymanager agent start` when it
+  starts, instead of using a service.
+- The AppImage contains no services. Use `keymanager agent start`.
 
 ## How others check your signatures
 

@@ -3,27 +3,22 @@
 use super::parts::{KeyList, SignerField, SigningKey, output_box};
 use super::{Shared, finish_work};
 use crate::activity::record;
+use crate::agent_process;
 use crate::dates;
 use crate::gui::widgets::{SecretInput, card, page_header, primary_button, sentence};
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
 use crate::signing_setup::{MISSES_LOCK, describe_other, describe_policy};
-use anyhow::{Context as _, Result, bail};
+use anyhow::Result;
 use egui::{ComboBox, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_agent::client::{Client, ClientError, Status};
 use km_agent::policy::{Approval, Policy};
 use km_platform::paths::Paths;
-use km_platform::tools::background_command;
 use km_ssh::agent_client::{self, AgentKey};
 use km_ssh::authority::certificate_for;
 use secrecy::SecretString;
-use std::path::PathBuf;
-use std::process::Stdio;
-use std::time::{Duration, Instant};
-
-/// Time the agent gets to start.
-const START_TIME: Duration = Duration::from_secs(10);
+use std::time::Duration;
 
 const fn minutes(number: u64) -> Duration {
     Duration::from_secs(number * 60)
@@ -93,32 +88,6 @@ fn status(socket: &std::path::Path) -> Result<Option<Status>, String> {
         Err(ClientError::NotRunning) => Ok(None),
         Err(error) => Err(error.to_string()),
     }
-}
-
-/// Starts the agent as a program of its own, which stays when the window
-/// closes.
-fn start(socket: PathBuf) -> Result<String> {
-    let mut command = background_command(std::env::current_exe()?);
-    command
-        .args(["agent", "run"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // Not ended by Ctrl+C in the terminal that started the window.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    let mut agent = command.spawn().context("cannot start the agent")?;
-    let deadline = Instant::now() + START_TIME;
-    while Instant::now() < deadline {
-        if matches!(status(&socket), Ok(Some(_))) {
-            return Ok("The agent is running.".to_owned());
-        }
-        if agent.try_wait()?.is_some() {
-            bail!("The agent did not start. Try `keymanager agent run` in a terminal.");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    bail!("The agent does not answer.")
 }
 
 fn add(
@@ -237,9 +206,11 @@ impl Agent {
             Ok(None) => {
                 ui.label("It is not running.");
                 if primary_button(ui, "Start the agent", idle && shared.may_open_windows) {
-                    let socket = paths.agent_socket();
+                    let paths = paths.clone();
                     self.work = Some(Task::spawn(ui.ctx(), move || {
-                        start(socket).map_err(|error| format!("{error:#}"))
+                        agent_process::start(&paths)
+                            .map(|_| "The agent is running.".to_owned())
+                            .map_err(|error| sentence(&format!("{error:#}")))
                     }));
                 }
             }
@@ -313,10 +284,10 @@ impl Agent {
             }
         });
         let text = "Git finds OpenPGP keys in this agent by itself. For SSH keys, add this line \
-                    to the start file of your shell:";
+                    to the start file of your shell. It also starts the agent if necessary:";
         ui.add_space(4.0);
         ui.label(text);
-        let line = "eval \"$(keymanager agent env)\"";
+        let line = "eval \"$(keymanager agent start)\"";
         output_box(ui, "Use this agent for SSH", line, shared);
     }
 

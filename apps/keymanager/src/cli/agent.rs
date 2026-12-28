@@ -4,6 +4,7 @@ use super::passphrase::{self, Source};
 use super::pgp::current_passphrase;
 use super::{Context, Exit};
 use crate::activity::record;
+use crate::agent_process::{self, Started};
 use crate::messages::printable;
 use crate::prompt::{self, User};
 use crate::signing_setup::{MISSES_LOCK, describe_other, describe_policy};
@@ -26,15 +27,24 @@ use std::time::Duration;
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Run the agent until it is stopped
+    /// Start the agent in the background, unless it is running already
     ///
-    /// It keeps unlocked keys in memory only. Questions appear in this
-    /// terminal, or in a window when there is no terminal.
+    /// It keeps unlocked keys in memory only, and runs until `stop` or until
+    /// the computer is turned off. Prints the same shell command as `env`, so
+    /// the start file of a shell can contain `eval "$(keymanager agent start)"`.
+    Start,
+    /// Run the agent in the foreground, for service managers
+    ///
+    /// Questions appear in this terminal, or in a window when there is no
+    /// terminal.
     Run {
         /// Offer the keys of this SSH agent too, besides those that `join`
         /// added; can be repeated
         #[arg(long, value_name = "SOCKET")]
         join: Vec<PathBuf>,
+        /// Leave the terminal, for `start`
+        #[arg(long, hide = true)]
+        detached: bool,
     },
     /// Show the state of the agent and its keys
     Status,
@@ -359,10 +369,27 @@ fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
+/// Prints how SSH programs find the agent.
+fn print_env(socket: &Path, cx: &Context) -> Result<()> {
+    // Understood by fish as well as by POSIX shells.
+    let text = format!("export SSH_AUTH_SOCK={}\n", shell_quote(socket));
+    cx.out.print(socket, &text)
+}
+
 pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
     let socket: PathBuf = cx.paths.agent_socket();
     match command {
-        Command::Run { join } => {
+        Command::Start => {
+            match agent_process::start(&cx.paths)? {
+                Started::AlreadyRunning => cx.message("The agent is already running."),
+                Started::New(messages) => cx.message(&messages),
+            }
+            print_env(&socket, cx)?;
+        }
+        Command::Run { join, detached } => {
+            if *detached {
+                km_platform::process::leave_terminal().context("cannot leave the terminal")?;
+            }
             let user = User {
                 terminal: !cx.batch && std::io::stdin().is_terminal(),
                 paths: cx.paths.clone(),
@@ -422,11 +449,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         }
         Command::Join { socket } => join(socket.as_deref(), cx)?,
         Command::Leave { socket } => leave(socket, cx)?,
-        Command::Env => {
-            // Understood by fish as well as by POSIX shells.
-            let text = format!("export SSH_AUTH_SOCK={}\n", shell_quote(&socket));
-            cx.out.print(&socket, &text)?;
-        }
+        Command::Env => print_env(&socket, cx)?,
         #[cfg(feature = "gui")]
         Command::Ask {
             #[cfg(feature = "offscreen")]

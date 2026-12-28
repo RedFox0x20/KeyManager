@@ -45,7 +45,7 @@ jobs:
           cmd-format: nix develop --command {0}
       - run: nix develop --command cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: nix develop --command actionlint
-      - run: nix develop --command bash -c 'shellcheck -x packaging/*.sh packaging/*/*.sh packaging/appimage/AppRun'
+      - run: nix develop --command bash -c 'shellcheck -x packaging/*.sh packaging/*/*.sh packaging/appimage/AppRun packaging/linux/services/runit/*/run'
 
   # Runs the full suite, including checks against GnuPG, Sequoia, OpenSSH and
   # OpenSSL in the versions pinned by the flake. A missing tool is an error.

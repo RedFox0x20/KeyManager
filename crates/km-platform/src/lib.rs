@@ -4,5 +4,6 @@
 pub mod fs;
 pub mod http;
 pub mod paths;
+pub mod process;
 pub mod terminal;
 pub mod tools;

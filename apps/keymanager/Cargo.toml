@@ -41,6 +41,7 @@ secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 x509-parser.workspace = true
 zeroize.workspace = true
@@ -49,7 +50,6 @@ zeroize.workspace = true
 assert_cmd.workspace = true
 egui_kittest.workspace = true
 km-testkit.workspace = true
-tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 zbus.workspace = true
@@ -79,6 +79,7 @@ assets = [
     ["../../target/stage/share/bash-completion/completions/*", "usr/share/bash-completion/completions/", "644"],
     ["../../target/stage/share/fish/vendor_completions.d/*", "usr/share/fish/vendor_completions.d/", "644"],
     ["../../target/stage/share/icons/**/*", "usr/share/icons/", "644"],
+    ["../../target/stage/share/keymanager/**/*", "usr/share/keymanager/", "644"],
     ["../../target/stage/share/man/man1/*", "usr/share/man/man1/", "644"],
     # Debian has a place of its own for this one.
     ["../../target/stage/share/zsh/site-functions/*", "usr/share/zsh/vendor-completions/", "644"],

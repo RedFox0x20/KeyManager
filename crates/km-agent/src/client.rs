@@ -19,7 +19,7 @@ type Stream = std::fs::File;
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     /// No agent is running.
-    #[error("the agent of Key Manager is not running; start it with `keymanager agent run`")]
+    #[error("the agent of Key Manager is not running; start it with `keymanager agent start`")]
     NotRunning,
     /// The agent gave a reason.
     #[error("{0}")]
