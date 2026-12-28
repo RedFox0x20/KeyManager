@@ -4,7 +4,8 @@
 use crate::{RECOVERY_TEXT, passphrase};
 use jiff::Timestamp;
 use km_pgp::message::{self, MessageError, Options, Sealed};
-use km_platform::fs::{Access, Existing, Staged, WriteError, create_private_dir, write_private};
+use km_platform::batch::{Batch, BatchError};
+use km_platform::fs::{Access, Existing, Staged, TEMPORARY, WriteError};
 use km_platform::paths::Paths;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -31,8 +32,6 @@ const MANIFEST: &str = "manifest.json";
 /// Everything is held in memory, because nothing may be used before the end of
 /// the message was checked.
 const MAX_SIZE: u64 = 1024 * 1024 * 1024;
-/// Start of the names of files that are being written.
-const TEMPORARY: &str = ".keymanager-";
 
 /// Making or using a backup failed.
 #[derive(Debug, thiserror::Error)]
@@ -70,6 +69,10 @@ pub enum BackupError {
     /// A file could not be written.
     #[error(transparent)]
     Write(#[from] WriteError),
+    /// Restoring failed. Everything is as it was before, or else the error names
+    /// the files that are not.
+    #[error(transparent)]
+    Restore(#[from] BatchError),
     /// A file could not be read.
     #[error("cannot access {path}: {source}")]
     Io {
@@ -817,9 +820,13 @@ impl Backup {
     /// Before an SSH configuration is replaced, the old one is copied to the
     /// folder `backups` next to it.
     ///
+    /// Either all files are restored or none. Only a crash in the short moment
+    /// when they get their names can leave some of them; restoring once more
+    /// then finishes the work.
+    ///
     /// # Errors
-    /// Fails before anything is written when a file exists with other contents
-    /// and `existing` is [`Existing::Keep`].
+    /// Fails when a file exists with other contents and `existing` is
+    /// [`Existing::Keep`], or when something cannot be written.
     pub fn restore(
         &self,
         places: &Places,
@@ -892,29 +899,30 @@ impl Backup {
         if existing == Existing::Keep && !conflicts.is_empty() {
             return Err(BackupError::Exists(conflicts));
         }
-        let folders = self.create_folders(places, &changes, chosen)?;
+        let mut batch = Batch::default();
+        self.create_folders(places, &changes, chosen, &mut batch)?;
         for entry in changes {
             if conflicts.contains(&entry.path) {
-                keep_old_configuration(places, &entry.path)?;
+                keep_old_configuration(places, &entry.path, &mut batch)?;
             }
-            let path = places.locate(&entry.path);
-            write_private(&path, self.contents(&entry.path), existing)?;
-            set_mode(&path, entry.mode)?;
-            restored.written.push(entry.path.clone());
+            // Before the secret half, so that restoring once more finishes the
+            // work after a crash in between.
             if let Some(halves) = Halves::of(&entry.path)
                 && halves.secret == entry.path
                 && existing == Existing::Replace
                 && !entry.path.starts_with("data/certificates/")
                 && self.replaces_public(&halves, places)
             {
-                let public = places.locate(&halves.public);
-                std::fs::remove_file(&public).map_err(io_error(&public))?;
+                batch.remove(&places.locate(&halves.public));
             }
+            let path = places.locate(&entry.path);
+            let contents = self.contents(&entry.path);
+            batch
+                .write(&path, contents, existing, Some(entry.mode))
+                .map_err(BatchError::from)?;
+            restored.written.push(entry.path.clone());
         }
-        // Last, because a folder may forbid new files. The inner ones first.
-        for (path, mode) in folders.iter().rev() {
-            set_mode(path, *mode)?;
-        }
+        batch.commit()?;
         Ok(restored)
     }
 
@@ -934,14 +942,14 @@ impl Backup {
             && secret.is_some_and(|secret| self.file_state(secret, places) != State::Same)
     }
 
-    /// Creates the folders that are missing, and returns them with the
-    /// permissions they should get.
+    /// Creates the folders that are missing, with their permissions.
     fn create_folders(
         &self,
         places: &Places,
         changes: &[&Entry],
         chosen: impl Fn(&str) -> bool,
-    ) -> Result<Vec<(PathBuf, u32)>, BackupError> {
+        batch: &mut Batch,
+    ) -> Result<(), BatchError> {
         let mut needed = BTreeSet::new();
         for entry in changes {
             let mut path = entry.path.as_str();
@@ -950,16 +958,14 @@ impl Backup {
                 path = parent;
             }
         }
-        let mut created = Vec::new();
         for entry in self.entries.iter().filter(|entry| entry.is_folder()) {
             let path = places.locate(&entry.path);
             let wanted = needed.contains(entry.path.as_str()) || chosen(&entry.path);
-            if wanted && !path.is_dir() {
-                create_private_dir(&path).map_err(io_error(&path))?;
-                created.push((path, entry.mode));
+            if wanted {
+                batch.create_dir(&path, Some(entry.mode))?;
             }
         }
-        Ok(created)
+        Ok(())
     }
 }
 
@@ -979,7 +985,11 @@ fn blocked<'a>(states: &[(&'a Entry, State)], places: &Places) -> BTreeMap<&'a s
 }
 
 /// Copies an SSH configuration to the folder for its old versions.
-fn keep_old_configuration(places: &Places, path: &str) -> Result<(), BackupError> {
+fn keep_old_configuration(
+    places: &Places,
+    path: &str,
+    batch: &mut Batch,
+) -> Result<(), BackupError> {
     let name = match path {
         "ssh/config" => "config",
         "ssh/keymanager.conf" => "keymanager.conf",
@@ -988,30 +998,16 @@ fn keep_old_configuration(places: &Places, path: &str) -> Result<(), BackupError
     let file = places.locate(path);
     let old = std::fs::read(&file).map_err(io_error(&file))?;
     let folder = places.ssh.join("backups");
-    create_private_dir(&folder).map_err(io_error(&folder))?;
+    batch.create_dir(&folder, None).map_err(BatchError::from)?;
     let time = jiff::ZonedDateTime::now()
         .strftime("%Y-%m-%dT%H-%M-%S")
         .to_string();
     let copy = folder.join(format!("{name}.{time}"));
-    match write_private(&copy, &old, Existing::Keep) {
+    match batch.write(&copy, &old, Existing::Keep, None) {
         // Made in the same second, so there is a copy of it.
         Ok(()) | Err(WriteError::Exists(_)) => Ok(()),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(BatchError::from(error).into()),
     }
-}
-
-#[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) -> Result<(), BackupError> {
-    use std::os::unix::fs::PermissionsExt;
-    let permissions = std::fs::Permissions::from_mode(mode & 0o777);
-    std::fs::set_permissions(path, permissions).map_err(io_error(path))
-}
-
-/// Files are private to their owner already.
-#[cfg(not(unix))]
-#[expect(clippy::unnecessary_wraps, reason = "the Unix version can fail")]
-fn set_mode(_path: &Path, _mode: u32) -> Result<(), BackupError> {
-    Ok(())
 }
 
 #[cfg(test)]

@@ -45,6 +45,9 @@ Restoring skips links to files that cannot be written, such as settings that hom
 manages, and tells you which. Default settings that someone provides for you
 (`defaults.toml`) are not part of a backup and are never restored.
 
+Either all chosen files are restored or none: if one cannot be written, the others stay as
+they were. If the computer stops in the middle, restore once more to finish.
+
 You do not depend on this program: `keymanager backup explain` tells how to open a backup
 with other OpenPGP software.
 

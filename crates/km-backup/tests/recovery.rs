@@ -286,3 +286,63 @@ fn empty_home_is_not_backed_up() {
     assert!(matches!(error, BackupError::Empty), "{error}");
     assert!(!file.exists());
 }
+
+/// A filled home, and a backup of it.
+fn saved(sandbox: &Path) -> (Backup, Places) {
+    let home = sandbox.join("home");
+    fill(&home);
+    // Closed folders have a test of their own.
+    fs::set_permissions(home.join("data/openpgp"), Permissions::from_mode(0o700)).unwrap();
+    let file = sandbox.join("backup");
+    create(&places(&home), &password(), &file, Existing::Keep).unwrap();
+    let backup = Backup::open(&file, &password()).unwrap();
+    (backup, places(&home))
+}
+
+/// Replaces some files, so that restoring has something to do everywhere.
+fn change(home: &Path) {
+    for (name, contents) in [
+        ("ssh/id_a", "changed"),
+        ("ssh/config", "Host changed\n"),
+        ("data/certificates/ca \u{e9}/key.pem", "changed"),
+    ] {
+        write(home, name, contents.as_bytes(), 0o600);
+    }
+    fs::remove_file(home.join("ssh/id_a.pub")).unwrap();
+    fs::remove_dir_all(home.join("config")).unwrap();
+}
+
+#[test]
+fn failed_restore_changes_nothing() {
+    let sandbox = Sandbox::new();
+    let (backup, places) = saved(sandbox.path());
+    let home = sandbox.path().join("home");
+    change(&home);
+    // The last folder of all, so everything else is written before.
+    let closed = home.join("data/certificates/ca \u{e9}");
+    fs::set_permissions(&closed, Permissions::from_mode(0o500)).unwrap();
+    let before = tree(&home);
+    let error = backup.restore(&places, &[], Existing::Replace).unwrap_err();
+    assert!(matches!(error, BackupError::Restore(_)), "{error}");
+    assert!(error.to_string().contains("nothing was changed"), "{error}");
+    assert_eq!(tree(&home), before);
+    fs::set_permissions(&closed, Permissions::from_mode(0o700)).unwrap();
+    backup.restore(&places, &[], Existing::Replace).unwrap();
+    let states = backup.compare(&places).unwrap().files;
+    assert!(states.iter().all(|(_, state)| *state == State::Same));
+}
+
+#[test]
+fn restoring_again_finishes_an_interrupted_restore() {
+    let sandbox = Sandbox::new();
+    let (backup, places) = saved(sandbox.path());
+    let home = sandbox.path().join("home");
+    change(&home);
+    // As after a crash: some files are new, and temporary ones are left over.
+    write(&home, "ssh/id_a", b"private", 0o600);
+    write(&home, "ssh/.keymanager-old", b"changed", 0o600);
+    write(&home, "data/.keymanager-new", b"pem", 0o600);
+    backup.restore(&places, &[], Existing::Replace).unwrap();
+    let states = backup.compare(&places).unwrap().files;
+    assert!(states.iter().all(|(_, state)| *state == State::Same));
+}

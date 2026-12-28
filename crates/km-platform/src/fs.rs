@@ -29,6 +29,9 @@ pub enum WriteError {
     },
 }
 
+/// Start of the names of files that wait for their final name.
+pub const TEMPORARY: &str = ".keymanager-";
+
 /// Creates a directory, and its parents, that only the owner can open.
 ///
 /// The permissions of a directory that already exists are left alone.
@@ -102,7 +105,7 @@ impl Staged {
             _ => Path::new("."),
         };
         let mut builder = tempfile::Builder::new();
-        builder.prefix(".keymanager-");
+        builder.prefix(TEMPORARY);
         // Created with mode 0600 on Unix unless another one is requested, from
         // which the system removes what the user's defaults do not allow.
         #[cfg(unix)]
@@ -120,6 +123,16 @@ impl Staged {
             path: path.to_owned(),
             existing,
         })
+    }
+
+    /// Closes the file without giving it its final name, which is the second
+    /// part of the result.
+    pub(crate) fn close(self) -> Result<(tempfile::TempPath, PathBuf), WriteError> {
+        let Self { file, path, .. } = self;
+        match file.as_file().sync_all() {
+            Ok(()) => Ok((file.into_temp_path(), path)),
+            Err(source) => Err(WriteError::Io { path, source }),
+        }
     }
 
     /// Gives the file its final name.
