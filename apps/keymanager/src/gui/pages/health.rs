@@ -1,0 +1,489 @@
+//! The state of all keys, and replacing old SSH keys.
+
+use super::hosts::in_terminal;
+use super::{Page, Shared, finish_work};
+use crate::activity::record;
+use crate::gui::commands::Intent;
+use crate::gui::widgets::{
+    NewPassphrase, buttons, card, dialog, page_header, primary_button, strength_badge, text_field,
+};
+use crate::gui::worker::{Task, Work};
+use crate::health::{Area, Finding, Severity, check};
+use crate::messages::printable;
+use crate::rotation::{Successor, describe_step, start, successor_name, usage};
+use egui::{ComboBox, RichText, Ui};
+use egui_phosphor::regular as icon;
+use km_core::algorithm::SshAlgorithm;
+use km_platform::paths::Paths;
+use km_ssh::config::check_host_name;
+use km_ssh::rotation::{Rotation, Rotations, Step};
+use km_ssh::store::{KeyEntry, KeyStore, PrivatePart, check_name};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Everything that the page shows, read together.
+struct State {
+    findings: Vec<Finding>,
+    rotations: Vec<Rotation>,
+    /// For each old key, the parts of the configuration that may use it for
+    /// hosts that we do not know.
+    unresolved: BTreeMap<String, Vec<String>>,
+    /// SSH keys that can be replaced or take the place of another one.
+    keys: Vec<KeyEntry>,
+}
+
+struct Form {
+    old: String,
+    /// The successor, unless it is a new key.
+    existing: Option<String>,
+    name: String,
+    algorithm: SshAlgorithm,
+    passphrase: NewPassphrase,
+}
+
+#[derive(Default)]
+pub struct Health {
+    state: Option<Task<Result<State, String>>>,
+    form: Option<Form>,
+    /// A host to add, for each old key.
+    hosts: BTreeMap<String, String>,
+    /// Old keys that no server accepts, as the user says.
+    used_nowhere: BTreeSet<String>,
+    /// Old keys whose unresolved parts the user has checked.
+    checked: BTreeSet<String>,
+    work: Option<Work>,
+    /// Whether to ask which key to replace, once the keys are loaded.
+    replaces: bool,
+}
+
+fn load(paths: &Paths) -> anyhow::Result<State> {
+    let mut keys = KeyStore::new(paths.ssh()).list()?;
+    keys.retain(|key| key.private != PrivatePart::Missing);
+    let rotations = Rotations::new(paths.ssh_rotations()).list()?;
+    let mut unresolved = BTreeMap::new();
+    for rotation in &rotations {
+        if let Some(key) = keys.iter().find(|key| key.name == rotation.old) {
+            unresolved.insert(key.name.clone(), usage(paths, key)?.unresolved);
+        }
+    }
+    Ok(State {
+        findings: check(paths)?,
+        rotations,
+        unresolved,
+        keys,
+    })
+}
+
+const fn page_of(area: Area) -> Page {
+    match area {
+        Area::Ssh => Page::SshKeys,
+        Area::SshAuthority => Page::SshCa,
+        Area::Openpgp => Page::OpenPgp,
+        Area::Certificate => Page::Certificates,
+        Area::Backup => Page::Backup,
+    }
+}
+
+const GROUPS: [(Severity, &str, &str); 3] = [
+    (Severity::Serious, "Serious", icon::WARNING_OCTAGON),
+    (Severity::Warning, "Should be improved", icon::WARNING),
+    (Severity::Notice, "Good to know", icon::INFO),
+];
+
+impl Health {
+    /// Reads everything again the next time the page is visible.
+    pub fn refresh(&mut self) {
+        self.state = None;
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
+        page_header(
+            ui,
+            "Key health",
+            "Finds weak, unprotected and expiring keys, and helps to replace them.",
+        );
+        let request = shared.take_request(Page::Health);
+        self.replaces |= request.is_some_and(|request| request.intent == Intent::ReplaceSshKey);
+        // The user comes back from the terminal, where steps were done.
+        let returned = ui.input(|input| {
+            let focus = |event: &egui::Event| matches!(event, egui::Event::WindowFocused(true));
+            input.events.iter().any(focus)
+        });
+        if finish_work(&mut self.work, shared) || returned {
+            self.state = None;
+        }
+        // Taken out, so that the parts below can change the rest.
+        let mut task = self.state.take().unwrap_or_else(|| {
+            let paths = shared.paths.clone();
+            Task::spawn(ui.ctx(), move || {
+                load(&paths).map_err(|error| format!("{error:#}"))
+            })
+        });
+        task.poll();
+        let mut reload = false;
+        match &task {
+            Task::Running(_) => {
+                ui.spinner();
+            }
+            Task::Failed => {
+                ui.label("The keys could not be checked.");
+            }
+            Task::Done(Err(error)) => {
+                ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+            }
+            Task::Done(Ok(state)) => {
+                let button = format!("{}  Check again", icon::ARROWS_CLOCKWISE);
+                reload = ui.button(button).clicked();
+                ui.add_space(4.0);
+                self.findings(ui, state, shared);
+                card(ui, "Replace an SSH key", |ui| {
+                    self.rotations(ui, state, shared);
+                });
+                self.dialog(ui, state, shared);
+            }
+        }
+        if !reload {
+            self.state = Some(task);
+        }
+    }
+
+    fn findings(&mut self, ui: &mut Ui, state: &State, shared: &mut Shared) {
+        if state.findings.is_empty() {
+            card(ui, "Nothing to improve", |ui| {
+                ui.label(format!(
+                    "{}  All keys that were found are in good shape.",
+                    icon::CHECK_CIRCLE
+                ));
+            });
+            ui.add_space(4.0);
+        }
+        for (severity, title, symbol) in GROUPS {
+            let group = state.findings.iter().filter(|f| f.severity == severity);
+            let group: Vec<_> = group.collect();
+            if group.is_empty() {
+                continue;
+            }
+            card(ui, &format!("{symbol}  {title}"), |ui| {
+                for (number, finding) in group.into_iter().enumerate() {
+                    if number > 0 {
+                        ui.separator();
+                    }
+                    self.finding(ui, finding, state, shared);
+                }
+            });
+            ui.add_space(4.0);
+        }
+    }
+
+    fn finding(&mut self, ui: &mut Ui, finding: &Finding, state: &State, shared: &mut Shared) {
+        let color = match finding.severity {
+            Severity::Serious => ui.visuals().error_fg_color,
+            Severity::Warning => ui.visuals().warn_fg_color,
+            Severity::Notice => ui.visuals().strong_text_color(),
+        };
+        let title = format!("{} {}", finding.area.label(), printable(&finding.subject));
+        ui.label(RichText::new(title).strong().color(color));
+        ui.label(&finding.problem);
+        ui.label(RichText::new(&finding.solution).weak());
+        // Our own commands are for those who are not here.
+        let command = finding.command.as_deref();
+        if let Some(command) = command.filter(|command| !command.starts_with("keymanager")) {
+            ui.label(RichText::new(command).monospace());
+        }
+        ui.horizontal_wrapped(|ui| {
+            if let Some(fix) = &finding.fix {
+                let button = egui::Button::new(format!("{}  {}", icon::WRENCH, fix.label()));
+                if ui.add_enabled(self.work.is_none(), button).clicked() {
+                    let (fix, paths) = (fix.clone(), shared.paths.clone());
+                    self.work = Some(Task::spawn(ui.ctx(), move || {
+                        fix.apply(&paths)
+                            .map(|()| "Done.".to_owned())
+                            .map_err(|error| format!("{error:#}"))
+                    }));
+                }
+            }
+            let is_replaceable = finding.area == Area::Ssh
+                && matches!(finding.check, "not-post-quantum" | "weak-algorithm")
+                && state.rotations.iter().all(|r| r.old != finding.subject);
+            if is_replaceable {
+                let button = format!("{}  Replace key", icon::ARROWS_LEFT_RIGHT);
+                if ui.button(button).clicked() {
+                    self.form = Some(Form::new(&finding.subject, state, shared));
+                }
+            }
+            let page = page_of(finding.area);
+            let button = format!("{}  Open {}", icon::ARROW_RIGHT, page.title());
+            if ui.button(button).clicked() {
+                shared.requested = Some(page);
+            }
+        });
+    }
+
+    fn rotations(&mut self, ui: &mut Ui, state: &State, shared: &mut Shared) {
+        ui.label(
+            "Creates a new key, installs it on your servers and tests it. The old key is removed \
+             only after that, and nothing happens without a question.",
+        );
+        for rotation in &state.rotations {
+            ui.separator();
+            let unresolved = state.unresolved.get(&rotation.old);
+            let unresolved = unresolved.map_or(&[][..], Vec::as_slice);
+            self.rotation(ui, rotation, unresolved, shared);
+        }
+        ui.add_space(4.0);
+        let free = |key: &&KeyEntry| {
+            let mut rotations = state.rotations.iter();
+            rotations.all(|r| r.old != key.name && r.new != key.name)
+        };
+        let first = state.keys.iter().find(free);
+        let requested = std::mem::take(&mut self.replaces);
+        if state.keys.is_empty() {
+            ui.label("You have no SSH key that could be replaced.");
+        } else if let Some(first) = first {
+            let button = format!("{}  Replace a key", icon::ARROWS_LEFT_RIGHT);
+            let ready = self.work.is_none();
+            if primary_button(ui, button, ready) || (requested && ready) {
+                self.form = Some(Form::new(&first.name, state, shared));
+            }
+        }
+        if self.work.is_some() {
+            ui.spinner();
+        }
+    }
+
+    fn rotation(
+        &mut self,
+        ui: &mut Ui,
+        rotation: &Rotation,
+        unresolved: &[String],
+        shared: &mut Shared,
+    ) {
+        let title = format!("{}  {}  {}", rotation.old, icon::ARROW_RIGHT, rotation.new);
+        ui.label(RichText::new(title).strong());
+        step(ui, true, &format!("The new key {} exists.", rotation.new));
+        if rotation.hosts.is_empty() {
+            let text = "No host in your configuration uses the old key. Add the servers that \
+                        accept it.";
+            step(ui, false, text);
+        }
+        for host in &rotation.hosts {
+            let text = format!("{}: {}", host.name, describe_step(host.step));
+            step(ui, host.step == Step::Finished, &text);
+        }
+        step(ui, false, "Move the old key to the folder \"retired\".");
+        let mut unused = false;
+        if rotation.hosts.is_empty() {
+            let text = format!("No server accepts {}, so it can be retired", rotation.old);
+            unused = remembered(ui, &mut self.used_nowhere, &rotation.old, text);
+        }
+        let mut checked = false;
+        if !unresolved.is_empty() {
+            let text = format!(
+                "{} stays until you have checked these parts of the SSH configuration, which may \
+                 use it for other hosts:",
+                rotation.old
+            );
+            ui.colored_label(ui.visuals().warn_fg_color, text);
+            for part in unresolved {
+                ui.label(format!("{}  {}", icon::DOT_OUTLINE, printable(part)));
+            }
+            let text = format!("I checked them: no other server needs {}", rotation.old);
+            checked = remembered(ui, &mut self.checked, &rotation.old, text);
+        }
+        ui.horizontal_wrapped(|ui| {
+            let button = format!("{}  Continue in a terminal", icon::TERMINAL_WINDOW);
+            let hint = "Asks before each step, and connects to a server only after that";
+            let has_work = unused || !rotation.hosts.is_empty();
+            let ready = self.work.is_none() && has_work && shared.may_open_windows;
+            let button = egui::Button::new(button);
+            if ui.add_enabled(ready, button).on_hover_text(hint).clicked() {
+                let mut arguments = vec!["keys", "rotate", "--wait"];
+                if unused {
+                    arguments.push("--no-hosts");
+                }
+                if checked {
+                    arguments.push("--accept-unresolved");
+                }
+                arguments.extend(["--", &rotation.old]);
+                in_terminal(shared, &arguments);
+            }
+            let hint = "Both keys stay as they are, here and on the servers";
+            let button = ui.button(format!("{}  Stop", icon::X)).on_hover_text(hint);
+            if button.clicked() {
+                self.change(ui, shared, rotation, None);
+            }
+        });
+        let caption = "Another host that accepts the old key";
+        let entry = self.hosts.entry(rotation.old.clone()).or_default();
+        text_field(ui, caption, entry, "me@server.example.org");
+        let host = entry.trim().to_owned();
+        let ready = check_host_name(&host).is_ok() && self.work.is_none();
+        if ui
+            .add_enabled(ready, egui::Button::new("Add host"))
+            .clicked()
+        {
+            self.hosts.remove(&rotation.old);
+            self.change(ui, shared, rotation, Some(host));
+        }
+    }
+
+    /// Adds a host, or stops without one.
+    fn change(&mut self, ui: &Ui, shared: &Shared, rotation: &Rotation, host: Option<String>) {
+        let paths = shared.paths.clone();
+        let old = rotation.old.clone();
+        self.work = Some(Task::spawn(ui.ctx(), move || {
+            let rotations = Rotations::new(paths.ssh_rotations());
+            let result = if let Some(host) = host {
+                rotations
+                    .update(&old, |rotation| rotation.add_host(&host))
+                    .map(|_| format!("Added {host}."))
+            } else {
+                rotations.forget(&old).map(|()| {
+                    record(&paths, "Stopped replacing an SSH key", &old);
+                    "Stopped. Both keys stay, here and on the servers.".to_owned()
+                })
+            };
+            result.map_err(|e| e.to_string())
+        }));
+    }
+
+    fn dialog(&mut self, ui: &Ui, state: &State, shared: &Shared) {
+        let Some(form) = &mut self.form else { return };
+        let (dismissed, (cancel, submit)) = dialog(ui.ctx(), "rotate-key", 440.0, |ui| {
+            form.show(ui, state);
+            let problem = form.problem();
+            if let Some(problem) = &problem {
+                ui.label(RichText::new(problem).weak());
+            }
+            buttons(ui, "Start", problem.is_none())
+        });
+        if submit {
+            let paths = shared.paths.clone();
+            let old = form.old.clone();
+            let successor = form.successor();
+            self.work = Some(Task::spawn(ui.ctx(), move || {
+                start(&paths, &old, &successor)
+                    .map(|rotation| match rotation.hosts.len() {
+                        0 => format!("{} is ready.", rotation.new),
+                        1 => format!("{} is ready. One host uses {old}.", rotation.new),
+                        count => format!("{} is ready. {count} hosts use {old}.", rotation.new),
+                    })
+                    .map_err(|error| format!("{error:#}"))
+            }));
+        }
+        if submit || cancel || dismissed {
+            self.form = None;
+        }
+    }
+}
+
+/// Shows a checkbox for a key and remembers the choice.
+fn remembered(ui: &mut Ui, keys: &mut BTreeSet<String>, key: &str, text: String) -> bool {
+    let mut chosen = keys.contains(key);
+    if ui.checkbox(&mut chosen, text).changed() {
+        if chosen {
+            keys.insert(key.to_owned());
+        } else {
+            keys.remove(key);
+        }
+    }
+    chosen
+}
+
+fn step(ui: &mut Ui, done: bool, text: &str) {
+    let symbol = if done {
+        icon::CHECK_CIRCLE
+    } else {
+        icon::CIRCLE
+    };
+    ui.label(format!("{symbol}  {text}"));
+}
+
+impl Form {
+    fn new(old: &str, state: &State, shared: &Shared) -> Self {
+        let algorithm = shared.settings.defaults.ssh;
+        Self {
+            old: old.to_owned(),
+            existing: None,
+            name: successor_name(old, algorithm, &state.keys),
+            algorithm,
+            passphrase: NewPassphrase::default(),
+        }
+    }
+
+    fn problem(&self) -> Option<String> {
+        if self.existing.is_some() {
+            return None;
+        }
+        match check_name(&self.name) {
+            Err(error) => Some(error.to_string()),
+            Ok(()) => self.passphrase.problem().map(str::to_owned),
+        }
+    }
+
+    fn successor(&mut self) -> Successor {
+        match &self.existing {
+            Some(name) => Successor::Existing(name.clone()),
+            None => Successor::New {
+                name: self.name.clone(),
+                algorithm: self.algorithm,
+                passphrase: self.passphrase.take(),
+            },
+        }
+    }
+
+    fn show(&mut self, ui: &mut Ui, state: &State) {
+        ui.heading("Replace an SSH key");
+        let replaced = |name: &str| state.rotations.iter().any(|r| r.old == name);
+        let caption = ui.label("Old key");
+        ComboBox::from_id_salt("rotate-old")
+            .selected_text(&self.old)
+            .width(300.0)
+            .show_ui(ui, |ui| {
+                for key in state.keys.iter().filter(|key| !replaced(&key.name)) {
+                    ui.selectable_value(&mut self.old, key.name.clone(), &key.name);
+                }
+            })
+            .response
+            .labelled_by(caption.id);
+        if self.existing.as_ref() == Some(&self.old) {
+            self.existing = None;
+        }
+        let caption = ui.label("Replace it by");
+        ComboBox::from_id_salt("rotate-new")
+            .selected_text(self.existing.as_deref().unwrap_or("A new key"))
+            .width(300.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.existing, None, "A new key");
+                for key in state.keys.iter().filter(|key| key.name != self.old) {
+                    ui.selectable_value(&mut self.existing, Some(key.name.clone()), &key.name);
+                }
+            })
+            .response
+            .labelled_by(caption.id);
+        if self.existing.is_some() {
+            return;
+        }
+        text_field(ui, "Name of the new key", &mut self.name, "");
+        let caption = ui.label("Algorithm");
+        let before = self.algorithm;
+        ui.horizontal(|ui| {
+            ComboBox::from_id_salt("rotate-algorithm")
+                .selected_text(self.algorithm.label())
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    for algorithm in SshAlgorithm::ALL {
+                        ui.selectable_value(&mut self.algorithm, *algorithm, algorithm.label());
+                    }
+                })
+                .response
+                .labelled_by(caption.id);
+            strength_badge(ui, self.algorithm.strength());
+        });
+        // The name follows, unless the user chose another one.
+        if before != self.algorithm && self.name == successor_name(&self.old, before, &state.keys) {
+            self.name = successor_name(&self.old, self.algorithm, &state.keys);
+        }
+        ui.label(RichText::new(self.algorithm.note()).weak());
+        self.passphrase.show(ui);
+    }
+}

@@ -1,14 +1,17 @@
 //! What the pages for signing and for encryption have in common.
 
 use super::Shared;
+use crate::cards::{self, OnCard};
+use crate::gui::card_pin::{CardPin, Unlock};
 use crate::gui::widgets::SecretInput;
 use crate::gui::worker::Task;
-use crate::messages::{Outcome, Report, can_sign, printable};
+use crate::messages::{Outcome, Report, can_sign, can_sign_somehow, printable};
 use egui::{ComboBox, RichText, TextEdit, Ui};
 use egui_phosphor::regular as icon;
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::paths::Paths;
 use km_ssh::store::{KeyEntry as SshKeyEntry, KeyStore as SshKeyStore, PrivatePart};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -36,10 +39,12 @@ impl FileField {
         }
         let caption = ui.label(label);
         ui.horizontal(|ui| {
+            // Leaves space for the button in a narrow window.
+            let width = (ui.available_width() - 130.0).clamp(120.0, 420.0);
             ui.add(
                 TextEdit::singleline(&mut self.path)
                     .hint_text(hint)
-                    .desired_width(420.0),
+                    .desired_width(width),
             )
             .labelled_by(caption.id);
             let button = egui::Button::new(format!("{}  Browse", icon::FOLDER_OPEN));
@@ -68,6 +73,16 @@ impl FileField {
 pub enum Source {
     Text(Zeroizing<String>),
     File(PathBuf),
+}
+
+impl Source {
+    /// Names it without telling the contents.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Text(_) => "a text".to_owned(),
+            Self::File(path) => path.display().to_string(),
+        }
+    }
 }
 
 /// The text, or the path of the file.
@@ -143,16 +158,28 @@ impl Input {
     }
 }
 
-/// The file that the user just dropped on the window.
-pub fn dropped_file(ui: &Ui) -> Option<PathBuf> {
-    ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()))
-}
-
 /// The keys one can choose from.
 #[derive(Clone, Default)]
 pub struct Keys {
     pub pgp: Vec<KeyEntry>,
     pub ssh: Vec<SshKeyEntry>,
+    /// Keys that sign with a card, by fingerprint.
+    pub signing_cards: HashMap<String, OnCard>,
+}
+
+fn load_keys(pgp: &KeyStore, ssh: &SshKeyStore) -> anyhow::Result<Keys> {
+    let keys = pgp.list()?.keys;
+    let mut signing_cards = HashMap::new();
+    for key in &keys {
+        if let Some(place) = cards::signing_card(pgp, key)? {
+            signing_cards.insert(key.info.fingerprint.clone(), place);
+        }
+    }
+    Ok(Keys {
+        pgp: keys,
+        ssh: ssh.list()?,
+        signing_cards,
+    })
 }
 
 /// The keys, read in the background.
@@ -173,10 +200,7 @@ impl KeyList {
                 SshKeyStore::new(paths.ssh()),
             );
             Task::spawn(ui.ctx(), move || {
-                Ok(Keys {
-                    pgp: pgp.list().map_err(|e| e.to_string())?.keys,
-                    ssh: ssh.list().map_err(|e| e.to_string())?,
-                })
+                load_keys(&pgp, &ssh).map_err(|error| format!("{error:#}"))
             })
         });
         task.poll();
@@ -212,17 +236,29 @@ pub struct SignerField {
     /// Whether the chosen key has a passphrase.
     locked: bool,
     passphrase: SecretInput,
+    /// The card that holds the chosen key.
+    place: Option<OnCard>,
+    pub card: CardPin,
 }
 
 struct Choice {
     key: SigningKey,
     label: String,
     locked: bool,
+    place: Option<OnCard>,
 }
 
-fn choices(keys: &Keys, with_ssh: bool) -> Vec<Choice> {
-    let pgp = keys.pgp.iter().filter(|key| can_sign(key)).map(|key| {
+fn choices(keys: &Keys, with_ssh: bool, with_cards: bool) -> Vec<Choice> {
+    let usable = |key: &&KeyEntry| {
+        if with_cards && keys.signing_cards.contains_key(&key.info.fingerprint) {
+            can_sign_somehow(key)
+        } else {
+            can_sign(key)
+        }
+    };
+    let pgp = keys.pgp.iter().filter(usable).map(|key| {
         let id = &key.info.fingerprint;
+        let place = keys.signing_cards.get(id).filter(|_| with_cards).cloned();
         Choice {
             key: SigningKey::Pgp(id.clone()),
             label: format!(
@@ -231,7 +267,8 @@ fn choices(keys: &Keys, with_ssh: bool) -> Vec<Choice> {
                 printable(key.info.name()),
                 &id[..id.len().min(8)]
             ),
-            locked: key.secret == SecretPart::Encrypted,
+            locked: place.is_none() && key.secret == SecretPart::Encrypted,
+            place,
         }
     });
     let ssh = keys.ssh.iter().filter(|key| {
@@ -245,6 +282,7 @@ fn choices(keys: &Keys, with_ssh: bool) -> Vec<Choice> {
         key: SigningKey::Ssh(key.name.clone()),
         label: format!("{}  SSH key {}", icon::KEY, key.name),
         locked: key.private == PrivatePart::Encrypted,
+        place: None,
     });
     pgp.chain(ssh).collect()
 }
@@ -253,8 +291,25 @@ impl SignerField {
     /// Shows the choice. `none` is the label for not signing, if that is
     /// possible. Returns whether everything needed is filled in.
     pub fn show(&mut self, ui: &mut Ui, keys: &Keys, none: Option<&str>, with_ssh: bool) -> bool {
-        self.show_choice(ui, "Sign with", keys, none, with_ssh)
-            && self.show_passphrase(ui, "Passphrase of the signing key")
+        self.show_as(ui, ("Sign with", "signing key"), keys, none, with_ssh)
+    }
+
+    /// Like [`Self::show`], with a label and a name for the key.
+    pub fn show_as(
+        &mut self,
+        ui: &mut Ui,
+        (label, name): (&str, &str),
+        keys: &Keys,
+        none: Option<&str>,
+        with_ssh: bool,
+    ) -> bool {
+        if !self.choose(ui, label, choices(keys, with_ssh, true), none) {
+            return false;
+        }
+        match &self.place {
+            Some(place) => self.card.show(ui, &place.card),
+            None => self.show_passphrase(ui, &format!("Passphrase of the {name}")),
+        }
     }
 
     /// Shows the field for the passphrase if the chosen key has one. Returns
@@ -266,8 +321,8 @@ impl SignerField {
         !self.locked || !self.passphrase.is_empty()
     }
 
-    /// Shows only the choice, without the passphrase. Returns whether there is
-    /// anything to choose.
+    /// Shows only the choice, without the passphrase and without keys on cards.
+    /// Returns whether there is anything to choose.
     pub fn show_choice(
         &mut self,
         ui: &mut Ui,
@@ -276,7 +331,16 @@ impl SignerField {
         none: Option<&str>,
         with_ssh: bool,
     ) -> bool {
-        let choices = choices(keys, with_ssh);
+        self.choose(ui, label, choices(keys, with_ssh, false), none)
+    }
+
+    fn choose(
+        &mut self,
+        ui: &mut Ui,
+        label: &str,
+        choices: Vec<Choice>,
+        none: Option<&str>,
+    ) -> bool {
         if !choices.iter().any(|c| Some(&c.key) == self.chosen.as_ref()) {
             // Signing is the purpose where it is not optional.
             let first = choices.first().filter(|_| none.is_none());
@@ -304,10 +368,20 @@ impl SignerField {
             })
             .response
             .labelled_by(caption.id);
-        self.locked = choices
-            .iter()
-            .any(|c| c.locked && Some(&c.key) == self.chosen.as_ref());
+        let chosen = choices
+            .into_iter()
+            .find(|c| Some(&c.key) == self.chosen.as_ref());
+        self.locked = chosen.as_ref().is_some_and(|choice| choice.locked);
+        self.place = chosen.and_then(|choice| choice.place);
         true
+    }
+
+    /// Hands over the passphrase or PIN and clears the fields.
+    pub fn take_unlock(&mut self, ctx: &egui::Context) -> Unlock {
+        Unlock {
+            passphrase: self.take_passphrase(),
+            card: self.place.clone().map(|place| self.card.take(ctx, place)),
+        }
     }
 
     /// Hands over the passphrase and clears the field.

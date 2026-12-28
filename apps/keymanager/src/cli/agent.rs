@@ -3,6 +3,7 @@
 use super::passphrase::{self, Source};
 use super::pgp::current_passphrase;
 use super::{Context, Exit};
+use crate::activity::record;
 use crate::messages::printable;
 use crate::prompt::{self, User};
 use crate::signing_setup::describe_policy;
@@ -188,6 +189,7 @@ fn add(args: &Add, client: &mut Client, cx: &Context) -> Result<()> {
         }
         (None, None) => bail!("name a key"),
     };
+    record(&cx.paths, "Added a key to the agent", &name);
     cx.message(&format!("The agent now holds {}.", printable(&name)));
     Ok(())
 }
@@ -204,6 +206,7 @@ fn remove(query: &str, client: &mut Client, cx: &Context) -> Result<()> {
     match (found.next(), found.next()) {
         (Some(key), None) => {
             client.remove(&key.fingerprint)?;
+            record(&cx.paths, "Removed a key from the agent", &key.name);
             cx.message(&format!("The agent forgot {}.", printable(&key.name)));
             Ok(())
         }
@@ -223,6 +226,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Run => {
             let user = User {
                 terminal: !cx.batch && std::io::stdin().is_terminal(),
+                paths: cx.paths.clone(),
             };
             if !user.terminal && !prompt::has_window() {
                 cx.message(

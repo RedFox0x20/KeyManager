@@ -1,0 +1,345 @@
+//! What the command line and the graphical interface have in common when they
+//! back up and recover keys.
+
+use crate::activity;
+use crate::dates;
+use crate::messages::printable;
+use crate::own;
+use anyhow::{Context as _, Result, bail};
+use km_backup::archive::{Backup, Created, Places, Restored};
+use km_backup::paper::{self, Page};
+use km_backup::shares::{MAX_SHARES, Share, combine, read_all};
+use km_pgp::store::{KeyStore, SecretPart};
+use km_platform::fs::{Existing, is_same_file, write_private};
+use km_platform::paths::Paths;
+use km_ssh::authority::Authorities;
+use km_ssh::key::KeyError;
+use km_ssh::store::PrivatePart;
+use secrecy::{ExposeSecret, SecretString};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use zeroize::Zeroizing;
+
+/// How many shares to make, and how many of them are enough.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Parts {
+    pub threshold: u8,
+    pub count: u8,
+}
+
+impl FromStr for Parts {
+    type Err = String;
+
+    /// Reads a text such as `3/5`.
+    fn from_str(text: &str) -> Result<Self, String> {
+        let numbers = text.split_once('/').and_then(|(threshold, count)| {
+            Some(Self {
+                threshold: threshold.trim().parse().ok()?,
+                count: count.trim().parse().ok()?,
+            })
+        });
+        numbers
+            .filter(|parts| (2..=parts.count).contains(&parts.threshold))
+            .filter(|parts| parts.count <= MAX_SHARES)
+            .ok_or_else(|| {
+                "write it like 3/5: any 3 of 5 shares are enough. At least 2 must be needed"
+                    .to_owned()
+            })
+    }
+}
+
+const fn existing(replace: bool) -> Existing {
+    if replace {
+        Existing::Replace
+    } else {
+        Existing::Keep
+    }
+}
+
+/// Refuses to write the page with the passphrase over the backup.
+pub fn check_outputs(backup: &Path, paper: Option<&Path>) -> Result<()> {
+    match paper {
+        Some(paper) if is_same_file(backup, paper) => bail!(
+            "the backup and the page to print are the same file, {}; choose another name for one",
+            paper.display()
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// Makes a backup of everything and reads it again to be sure that it works.
+pub fn create(
+    paths: &Paths,
+    passphrase: &SecretString,
+    file: &Path,
+    replace: bool,
+) -> Result<Created> {
+    let places = Places::of(paths);
+    let created = km_backup::archive::create(&places, passphrase, file, existing(replace))?;
+    Backup::open(file, passphrase).context("the new backup cannot be read again")?;
+    activity::record(paths, activity::BACKED_UP, &file.display().to_string());
+    Ok(created)
+}
+
+/// Where files from a backup go.
+#[derive(Debug, Clone)]
+pub enum Target {
+    /// Folders `ssh`, `config` and `data` below this one.
+    Folder(PathBuf),
+    /// Where the files belong.
+    InPlace,
+}
+
+pub fn restore(
+    paths: &Paths,
+    backup: &Backup,
+    target: &Target,
+    items: &[String],
+    replace: bool,
+) -> Result<Restored> {
+    let places = match target {
+        Target::Folder(folder) => Places::below(folder),
+        Target::InPlace => Places::of(paths),
+    };
+    let own = own::own_ssh(paths)?;
+    let restored = backup.restore(&places, &with_records(backup, items), existing(replace));
+    if matches!(target, Target::InPlace) {
+        // An older backup does not withdraw what the user confirmed here.
+        for fingerprint in &own {
+            own::claim_ssh(paths, fingerprint)?;
+        }
+        // An older list would allow certificates that were revoked since. If this
+        // fails, the next use of the authority tries again.
+        let _ = Authorities::new(paths.ssh_authorities()).refresh_lists();
+    }
+    let restored = restored?;
+    let subject = match target {
+        Target::Folder(folder) => folder.display().to_string(),
+        Target::InPlace => format!("{} files in place", restored.written.len()),
+    };
+    activity::record(paths, "Restored from a backup", &subject);
+    Ok(restored)
+}
+
+/// The items to restore, with the records of unconfirmed SSH keys if there are
+/// SSH keys among them.
+fn with_records(backup: &Backup, items: &[String]) -> Vec<String> {
+    let mut all = items.to_vec();
+    if items
+        .iter()
+        .any(|item| item.split('/').next() == Some("ssh"))
+    {
+        let paths = backup.entries().iter().map(|entry| &entry.path);
+        all.extend(paths.filter(|path| path.starts_with(own::RECORDS)).cloned());
+    }
+    all
+}
+
+/// Describes a share in one line, and gives its text in the next one.
+pub fn describe_share(share: &Share, count: Option<usize>) -> Zeroizing<String> {
+    let of = count.map_or_else(String::new, |count| format!(" of {count}"));
+    Zeroizing::new(format!(
+        "Share {}{of}, set {}. Any {} shares are enough.\n{}\n",
+        share.number(),
+        share.set(),
+        share.threshold(),
+        share.to_text().expose_secret()
+    ))
+}
+
+/// Gets a passphrase back from texts with shares.
+pub fn combine_text(text: &str) -> Result<SecretString> {
+    let mut shares = Vec::new();
+    for (index, share) in read_all(text).into_iter().enumerate() {
+        shares.push(share.with_context(|| format!("share {} in the text", index + 1))?);
+    }
+    Ok(combine(&shares)?)
+}
+
+fn today() -> String {
+    dates::format(km_pgp::info::now())
+}
+
+/// One page for each share.
+pub fn share_pages(shares: &[Share]) -> Vec<Page> {
+    let count = shares.len();
+    let pages = shares.iter().map(|share| Page {
+        title: format!("Key Manager: share {} of {count}", share.number()),
+        text: vec![
+            format!(
+                "Set {}, made on {}. Any {} of the {count} shares together give back the \
+                 passphrase of a backup. Fewer reveal nothing.",
+                share.set(),
+                today(),
+                share.threshold()
+            ),
+            "Keep each share in a different place or with a different person. To use them, run \
+             `keymanager backup combine`, or enter them on the page Backup."
+                .to_owned(),
+        ],
+        secret: Zeroizing::new(share.to_text().expose_secret().to_owned()),
+        ..Page::default()
+    });
+    pages.collect()
+}
+
+/// A page with the passphrase of a backup.
+pub fn passphrase_page(passphrase: &SecretString) -> Page {
+    Page {
+        title: "Key Manager: passphrase of a backup".to_owned(),
+        text: vec![format!(
+            "Made on {}. Keep this page apart from the backup file.",
+            today()
+        )],
+        warning: Some("Whoever has this page and the backup file has all your keys.".to_owned()),
+        secret: Zeroizing::new(passphrase.expose_secret().to_owned()),
+        long: false,
+    }
+}
+
+/// A secret key to put on paper.
+#[derive(Debug, Clone)]
+pub enum PaperKey {
+    Ssh(String),
+    /// Fingerprint, or a part of the name.
+    Pgp(String),
+    /// A text file, such as an identity for age.
+    File(PathBuf),
+}
+
+/// Makes a page with one secret key.
+pub fn key_page(paths: &Paths, key: &PaperKey) -> Result<Page> {
+    let (title, text, protected) = match key {
+        PaperKey::Ssh(name) => {
+            let entry = km_ssh::store::KeyStore::new(paths.ssh()).get(name)?;
+            let (text, protected) = read_key(&entry.path)?;
+            (format!("SSH key {name}"), text, protected)
+        }
+        PaperKey::Pgp(query) => {
+            let store = KeyStore::new(paths.openpgp());
+            let entry = store.find(query)?;
+            let text = store.export_secret(&entry.info.fingerprint)?;
+            (
+                format!("OpenPGP key of {}", printable(entry.info.name())),
+                Zeroizing::new(text.expose_secret().to_owned()),
+                entry.secret == SecretPart::Encrypted,
+            )
+        }
+        PaperKey::File(path) => {
+            let (text, protected) = read_key(path)?;
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            (format!("Secret key {}", printable(&name)), text, protected)
+        }
+    };
+    let clean: Vec<_> = text.lines().map(str::trim_end).collect();
+    let mut secret = Zeroizing::new(clean.join("\n"));
+    secret.push('\n');
+    if paper::read_listing(&paper::listing(&secret)).ok().as_ref() != Some(&secret) {
+        bail!("this file contains text that cannot be typed from paper");
+    }
+    let warning = if protected {
+        "The key is protected by its passphrase, which is not on this page. Without it, the page \
+         is useless."
+    } else {
+        "This page IS the key: nothing protects it. Whoever sees or photographs the page can use \
+         the key. Lock it away."
+    };
+    Ok(Page {
+        title,
+        text: vec![
+            format!("Made on {}.", today()),
+            "Scan the code to get the key file. Or type the lines with their numbers and checks \
+             into a text file, and run `keymanager backup from-paper FILE`. It finds mistakes and \
+             makes the key file, which you can then import."
+                .to_owned(),
+        ],
+        warning: Some(warning.to_owned()),
+        secret,
+        long: true,
+    })
+}
+
+/// Reads a secret key, and tells whether it is certainly protected.
+fn read_key(path: &Path) -> Result<(Zeroizing<String>, bool)> {
+    let text = std::fs::read_to_string(path).map(Zeroizing::new);
+    let text = text.with_context(|| format!("cannot read {}", path.display()))?;
+    if text.trim().is_empty() {
+        bail!("{} is empty", path.display());
+    }
+    let protected = matches!(
+        km_ssh::key::unlock(text.as_bytes(), None),
+        Err(KeyError::PassphraseNeeded)
+    ) || text.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----")
+        || text.starts_with("-----BEGIN AGE ENCRYPTED FILE-----");
+    Ok((text, protected))
+}
+
+/// Writes pages for printing into a file that only the owner can read. The
+/// file is never opened.
+pub fn write_paper(paths: &Paths, pages: &[Page], file: &Path, replace: bool) -> Result<()> {
+    let html = paper::html(pages)?;
+    write_private(file, html.as_bytes(), existing(replace))?;
+    activity::record(paths, "Made pages to print", &file.display().to_string());
+    Ok(())
+}
+
+/// Saves a key that someone typed from paper. Returns whether it is an SSH key
+/// that nobody confirmed, among those that ssh uses.
+pub fn type_in(paths: &Paths, typed: &str, file: &Path, replace: bool) -> Result<bool> {
+    let text = paper::read_listing(typed)?;
+    let own = own::own_ssh(paths)?;
+    write_private(file, text.as_bytes(), existing(replace))?;
+    let keys = km_ssh::store::KeyStore::new(paths.ssh()).list()?;
+    let new = keys.iter().find(|key| {
+        key.private != PrivatePart::Missing && is_same_file(&paths.ssh().join(&key.name), file)
+    });
+    let doubtful = new.filter(|key| !own.contains(&key.fingerprint));
+    if let Some(key) = doubtful {
+        own::doubt_ssh(paths, key)?;
+    }
+    let subject = file.display().to_string();
+    activity::record(paths, "Typed in a key from paper", &subject);
+    Ok(doubtful.is_some())
+}
+
+/// What to do with the file for printing.
+pub const PAPER_HINT: &str = "Open the file in a browser and print it, then delete the file. Some \
+                              printers keep copies of what they print.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_of_shares_are_read() {
+        let parts = Parts {
+            threshold: 3,
+            count: 5,
+        };
+        assert_eq!("3/5".parse(), Ok(parts));
+        for text in ["", "3", "1/5", "6/5", "3/200", "a/b", "-1/3"] {
+            assert!(text.parse::<Parts>().is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn paper_warns_about_a_key_without_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let store = km_ssh::store::KeyStore::new(paths.ssh());
+        let algorithm = km_core::algorithm::SshAlgorithm::Ed25519;
+        let secret = SecretString::from("pw");
+        store.generate("open", algorithm, "", None).unwrap();
+        store
+            .generate("locked", algorithm, "", Some(&secret))
+            .unwrap();
+        let warning = |name: &str| {
+            let page = key_page(&paths, &PaperKey::Ssh(name.to_owned())).unwrap();
+            let typed = paper::listing(&page.secret);
+            assert_eq!(*paper::read_listing(&typed).unwrap(), *page.secret);
+            page.warning.unwrap()
+        };
+        assert!(warning("open").contains("IS the key"));
+        assert!(warning("locked").contains("protected by its passphrase"));
+    }
+}

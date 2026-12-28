@@ -1,8 +1,11 @@
 //! `keymanager git`: signed commits and tags.
 
 use super::{Context, Exit};
+use crate::activity::record;
 use crate::messages::{can_sign, printable};
-use crate::signing_setup::{git, plan_pgp, plan_ssh, program_warning};
+use crate::signing_setup::{
+    describe_scope, git, plan_certificate, plan_pgp, plan_ssh, program_warning,
+};
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
 use km_agent::git::{Plan, Scope, to_home_manager};
@@ -22,6 +25,9 @@ pub enum Command {
         /// Sign with this OpenPGP key: fingerprint, key ID or a part of the name
         #[arg(long, value_name = "KEY")]
         key: Option<String>,
+        /// Sign with this certificate: name, fingerprint or mail address
+        #[arg(long, value_name = "NAME", conflicts_with_all = ["ssh_key", "key"])]
+        certificate: Option<String>,
         #[command(flatten)]
         place: Place,
         /// Write the change
@@ -77,7 +83,7 @@ fn only_key(cx: &Context) -> Result<String> {
     let keys = KeyStore::new(cx.paths.openpgp()).list()?.keys;
     match &keys.iter().filter(|key| can_sign(key)).collect::<Vec<_>>()[..] {
         [key] => Ok(key.info.fingerprint.clone()),
-        _ => bail!("choose a key with --ssh-key or --key"),
+        _ => bail!("choose a key with --ssh-key, --key or --certificate"),
     }
 }
 
@@ -95,7 +101,8 @@ fn setup(plan: &Plan, scope: &Scope, save: bool, nix: bool, cx: &Context) -> Res
         return cx.out.raw(to_home_manager(plan).as_bytes());
     }
     if save {
-        git(&cx.paths).apply(scope, plan)?;
+        crate::signing_setup::apply(&cx.paths, scope, plan)?;
+        record(&cx.paths, "Set up signing in git", &describe_scope(scope));
     }
     let row = PlanRow {
         changes: plan
@@ -142,15 +149,17 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Setup {
             ssh_key,
             key,
+            certificate,
             place,
             save,
             nix,
         } => {
             let scope = place.scope();
-            let plan = match (ssh_key, key) {
-                (Some(name), _) => plan_ssh(&cx.paths, &scope, name)?,
-                (None, Some(query)) => plan_pgp(&cx.paths, &scope, query)?,
-                (None, None) => plan_pgp(&cx.paths, &scope, &only_key(cx)?)?,
+            let plan = match (ssh_key, key, certificate) {
+                (Some(name), _, _) => plan_ssh(&cx.paths, &scope, name)?,
+                (None, Some(query), _) => plan_pgp(&cx.paths, &scope, query)?,
+                (None, None, Some(name)) => plan_certificate(&cx.paths, &scope, name)?,
+                (None, None, None) => plan_pgp(&cx.paths, &scope, &only_key(cx)?)?,
             };
             setup(&plan, &scope, *save, *nix, cx)?;
         }

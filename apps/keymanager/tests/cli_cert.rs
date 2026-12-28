@@ -1,0 +1,303 @@
+//! Manages certificates from scripts.
+#![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
+
+use assert_cmd::Command;
+use km_testkit::pebble::Pebble;
+use km_testkit::{Sandbox, have_tools};
+use serde_json::Value;
+use std::process::Output;
+
+struct Home(Sandbox);
+
+impl Home {
+    fn new() -> Self {
+        let sandbox = Sandbox::new();
+        sandbox.write("pw", "secret\n");
+        sandbox.write("bad", "wrong\n");
+        Self(sandbox)
+    }
+
+    fn run_with(&self, arguments: &str, input: &[u8]) -> Output {
+        Command::cargo_bin("keymanager")
+            .unwrap()
+            .current_dir(self.0.path())
+            .env("KEYMANAGER_HOME", self.0.path())
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .arg("cert")
+            .args(arguments.split_whitespace())
+            .write_stdin(input)
+            .output()
+            .unwrap()
+    }
+
+    fn run(&self, arguments: &str) -> Output {
+        self.run_with(arguments, b"")
+    }
+
+    fn code(&self, arguments: &str) -> Option<i32> {
+        self.run(arguments).status.code()
+    }
+
+    fn ok(&self, arguments: &str) -> String {
+        let output = self.run(arguments);
+        assert!(output.status.success(), "{arguments}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn json(&self, arguments: &str) -> Value {
+        let text = self.ok(&format!("{arguments} --json"));
+        serde_json::from_str::<Value>(&text).unwrap()["data"].take()
+    }
+
+    /// A root and an authority below it, both without passphrases.
+    fn with_authorities() -> Self {
+        let home = Self::new();
+        home.ok("authority create root --no-passphrase");
+        home.ok("authority create ca --issuer root --no-passphrase");
+        home
+    }
+}
+
+const WEB: &str = "issue web --issuer ca --for www.example.org --no-passphrase";
+
+#[test]
+fn authority_is_post_quantum_and_protected_by_default() {
+    let home = Home::new();
+    let output = home.run("authority create root");
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let root = home.json("authority create root --passphrase-file pw");
+    assert_eq!(root["kind"], "authority");
+    assert_eq!(root["private_key"], "encrypted");
+    assert_eq!(root["certificate"]["key"]["strength"], "post-quantum");
+    let issue = "issue web --issuer root --for example.org --no-passphrase";
+    assert_eq!(home.code(issue), Some(5));
+    assert_eq!(
+        home.code(&format!("{issue} --issuer-passphrase-file bad")),
+        Some(5)
+    );
+    home.ok(&format!("{issue} --issuer-passphrase-file pw"));
+}
+
+#[test]
+fn verify_has_a_code_for_each_result() {
+    let home = Home::with_authorities();
+    home.ok(WEB);
+    assert_eq!(home.json("verify --stored web")["result"], "trusted");
+    let chain = home.ok("export web");
+    home.0.write("web.pem", &chain);
+    assert_eq!(
+        home.code("verify web.pem --for www.example.org --usage server"),
+        Some(0)
+    );
+    assert_eq!(home.code("verify web.pem --for example.org"), Some(3));
+
+    let stranger = Home::new();
+    stranger.0.write("web.pem", &chain);
+    stranger.0.write("root.pem", home.ok("export root"));
+    assert_eq!(stranger.code("verify web.pem"), Some(4));
+    assert_eq!(stranger.code("verify web.pem --ca root.pem"), Some(0));
+    assert_eq!(stranger.code("verify missing.pem"), Some(1));
+    assert_eq!(stranger.code("verify"), Some(2));
+}
+
+#[test]
+fn revoke_needs_confirmation_and_prints_a_list() {
+    let home = Home::with_authorities();
+    home.ok(WEB);
+    assert_eq!(home.code("revoke web"), Some(1));
+    assert_eq!(home.code("verify --stored web"), Some(0));
+    let list = home.ok("revoke web --reason key-compromise --yes");
+    assert!(list.starts_with("-----BEGIN X509 CRL-----"));
+    assert_eq!(home.code("verify --stored web"), Some(3));
+    assert_eq!(home.ok("crl ca --latest"), list);
+    let info = home.0.write("list.pem", home.ok("crl ca"));
+    let info = home.json(&format!("inspect {}", info.display()));
+    assert_eq!(info[0]["type"], "revocation-list");
+    assert_eq!(info[0]["number"], "2");
+    assert_eq!(info[0]["revoked"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn request_travels_to_an_authority_and_back() {
+    let (ours, theirs) = (Home::with_authorities(), Home::new());
+    let request = theirs.ok("request web --for www.example.org --no-passphrase");
+    let command = "sign-request - --name theirs --issuer ca --usage client";
+    let answer = ours.run_with(command, request.as_bytes());
+    assert!(answer.status.success(), "{answer:?}");
+    assert!(String::from_utf8_lossy(&answer.stderr).contains("www.example.org"));
+    theirs.0.write("answer.pem", &answer.stdout);
+    let info = theirs.json("import web answer.pem");
+    assert_eq!(info["kind"], "certificate");
+    assert_eq!(info["private_key"], "unencrypted");
+    let kept = ours.json("show theirs");
+    assert_eq!(kept["private_key"], "missing");
+
+    let mut damaged = request.into_bytes();
+    let at = damaged.len() / 2;
+    damaged[at] = if damaged[at] == b'A' { b'B' } else { b'A' };
+    let command = "sign-request - --name other --issuer ca";
+    assert_eq!(ours.run_with(command, &damaged).status.code(), Some(1));
+}
+
+#[test]
+fn an_unexpected_name_in_a_request_is_not_taken_over() {
+    let (ours, theirs) = (Home::with_authorities(), Home::new());
+    let request =
+        theirs.ok("request web --subject Boss --for m@example.org --usage email --no-passphrase");
+    let sign = |options: &str| {
+        let command = format!("sign-request - --issuer ca --usage email {options}");
+        let answer = ours.run_with(&command, request.as_bytes());
+        assert!(answer.status.success(), "{answer:?}");
+        String::from_utf8(answer.stderr).unwrap()
+    };
+    let chosen = sign("--name chosen --for mallory@example.org");
+    assert!(
+        chosen.contains("Subject: CN=mallory@example.org"),
+        "{chosen}"
+    );
+    let taken = sign("--name taken");
+    assert!(taken.contains("Subject: CN=Boss"), "{taken}");
+}
+
+#[test]
+fn import_asks_for_the_passphrase_of_the_key() {
+    let home = Home::with_authorities();
+    home.ok("issue web --issuer ca --for a.example.org --passphrase-file pw");
+    home.0.write("web.pem", home.ok("export web"));
+    home.0.write("web.key", home.ok("export web --key"));
+    let import = "import copy web.pem --key web.key --passphrase-file";
+    assert_eq!(home.code(&format!("{import} bad")), Some(5));
+    assert_eq!(
+        home.json(&format!("{import} pw"))["private_key"],
+        "encrypted"
+    );
+    assert_eq!(
+        home.code(&format!("{import} pw")),
+        Some(1),
+        "the name is taken"
+    );
+    assert_eq!(
+        home.code("import x web.pem --key web.pem --no-passphrase"),
+        Some(1)
+    );
+}
+
+#[test]
+fn delete_and_list_agree() {
+    let home = Home::with_authorities();
+    assert_eq!(home.code("delete ca"), Some(1));
+    home.ok("delete ca --yes");
+    let names: Vec<_> = home
+        .json("list")
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].clone())
+        .collect();
+    assert_eq!(names, ["root"]);
+    assert_eq!(home.code("show ca"), Some(1));
+    assert_eq!(home.code("show ../root"), Some(1));
+}
+
+#[test]
+fn shortened_lifetime_is_mentioned() {
+    let home = Home::new();
+    home.ok("authority create root --expires 30d --no-passphrase");
+    let output = home.run("issue web --issuer root --for example.org --no-passphrase");
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("because its authority does"));
+}
+
+/// Starts Pebble with a certificate from our own authority.
+fn pebble(home: &Home) -> Option<(Pebble, String)> {
+    if !have_tools(&["pebble", "pebble-challtestsrv"]) {
+        return None;
+    }
+    let own = Home::new();
+    own.ok("authority create root --algorithm ecdsa-p256 --no-passphrase");
+    own.ok("issue acme --issuer root --for 127.0.0.1 --algorithm ecdsa-p256 --no-passphrase");
+    home.0.write("root.pem", own.ok("export root"));
+    let pebble = Pebble::start(
+        &home.0,
+        &own.ok("export acme"),
+        &own.ok("export acme --key"),
+    );
+    let options = format!(
+        "--server {} --server-root root.pem --http-port {} --http-address 127.0.0.1",
+        pebble.url(),
+        pebble.http_port
+    );
+    Some((pebble, options))
+}
+
+#[test]
+fn acme_order_is_renewed_without_questions() {
+    let home = Home::new();
+    let Some((_pebble, options)) = pebble(&home) else {
+        return;
+    };
+    let order = |name: &str| format!("acme issue {name} --for a.example.org {options}");
+    let early = home.run(&format!("{} --no-passphrase", order("web")));
+    assert_eq!(early.status.code(), Some(1));
+    let messages = String::from_utf8_lossy(&early.stderr).into_owned();
+    assert!(messages.contains("Contacting 127.0.0.1") && messages.contains("--agree-terms"));
+
+    let web = home.json(&format!("{} --no-passphrase --agree-terms", order("web")));
+    assert_eq!(web["certificate"]["key"]["name"], "ECDSA P-256");
+    assert_eq!(web["renewal_due"], false);
+    assert!(
+        web["acme"]["server"]["url"]
+            .as_str()
+            .unwrap()
+            .contains("127.0.0.1")
+    );
+    home.ok(&format!("{} --passphrase-file pw", order("locked")));
+
+    let serial = |name: &str| home.json(&format!("show {name}"))["certificate"]["serial"].clone();
+    let (web, locked) = (serial("web"), serial("locked"));
+    let rows = home.json("acme renew --batch");
+    assert_eq!(rows[0]["result"], "not-due");
+    assert_eq!(serial("web"), web);
+
+    // One that needs a passphrase fails, and the other one is renewed.
+    let output = home.run("acme renew --batch --early --json");
+    assert_eq!(output.status.code(), Some(1));
+    let rows: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows["data"][0]["result"], "failed");
+    assert_eq!(rows["data"][1]["result"], "renewed");
+    assert_ne!(serial("web"), web);
+    assert_eq!(serial("locked"), locked);
+    home.ok("acme renew locked --early --passphrase-file pw");
+    assert_ne!(serial("locked"), locked);
+}
+
+#[test]
+fn acme_refuses_what_cannot_work_before_contacting_anyone() {
+    let home = Home::new();
+    let order = "acme issue web --no-passphrase --agree-terms";
+    // Nobody outside is contacted even if a check fails to work.
+    let nobody = "--server https://127.0.0.1:1/dir";
+    let program = home.0.path().join("missing").display().to_string();
+    let output = home.run(&format!(
+        "{order} {nobody} --for example.org --dns-hook ./missing"
+    ));
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains(&program), "{message}");
+    assert!(!message.contains("Contacting"), "{message}");
+    for wrong in [
+        "--for *.example.org",
+        "--for example.org --algorithm mldsa65",
+        "--for example.org --webroot missing",
+        "--for 10.0.0.1 --dns",
+    ] {
+        let output = home.run(&format!("{order} {nobody} {wrong}"));
+        assert_eq!(output.status.code(), Some(1), "{wrong}");
+        let messages = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!messages.contains("Contacting"), "{wrong}: {messages}");
+    }
+    let insecure = "--for example.org --server http://127.0.0.1:1/dir";
+    assert_eq!(home.code(&format!("{order} {insecure}")), Some(1));
+    let both = "--for example.org --production --server https://127.0.0.1:1/dir";
+    assert_eq!(home.code(&format!("{order} {both}")), Some(2));
+}

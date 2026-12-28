@@ -475,6 +475,66 @@ impl Document {
             )
     }
 
+    /// Adds a value to an option of a host that can have several, after those
+    /// that are there.
+    ///
+    /// # Errors
+    /// Fails when there is no such host, or the option or value is not valid.
+    pub fn add_value(&mut self, host: &str, option: &str, value: &str) -> Result<(), EditError> {
+        check_option(option)?;
+        check_value(value)?;
+        let section = self.require_host(host)?;
+        let line = format!(
+            "{}{option} {}",
+            self.indent(&section),
+            format_value(option, value.trim())
+        );
+        self.insert_line(section.lines.end, &line);
+        Ok(())
+    }
+
+    /// The names of all files to include, with the sections that name them.
+    pub fn includes(&self) -> Vec<(Scope, Vec<String>)> {
+        let mut found = Vec::new();
+        for section in self.sections() {
+            for index in self.option_lines(&section, "Include") {
+                let line = &self.lines[index];
+                if let Some(directive) = parse_line(line) {
+                    let names = split_words(&line[directive.value]);
+                    found.push((section.scope.clone(), names));
+                }
+            }
+        }
+        found
+    }
+
+    /// Changes the values of an option in the whole file, for which `change`
+    /// returns a new one. It gets the section too. Returns how many there were.
+    ///
+    /// # Errors
+    /// Fails when a new value is not valid.
+    pub fn replace_values(
+        &mut self,
+        option: &str,
+        change: impl Fn(&Scope, &str) -> Option<String>,
+    ) -> Result<usize, EditError> {
+        let mut count = 0;
+        for section in self.sections() {
+            for index in self.option_lines(&section, option) {
+                let line = &mut self.lines[index];
+                let Some(range) = parse_line(line).map(|directive| directive.value) else {
+                    continue;
+                };
+                if let Some(value) = change(&section.scope, unquote(&line[range.clone()])) {
+                    check_value(&value)?;
+                    line.replace_range(range, &format_value(option, &value));
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
+    }
+
     /// Whether a section runs a program to decide if it applies.
     pub fn runs_programs(&self) -> bool {
         self.sections().iter().any(|s| {

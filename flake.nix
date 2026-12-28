@@ -27,6 +27,23 @@
             cargoCheckNoDefaultFeatures = true;
             cargoCheckFeatures = [ "crypto-openssl" ];
           });
+          # Version 2 added post-quantum keys. Its own name lets the tests
+          # also use minisign 0.12, which many people still have.
+          minisign2 = pkgs.minisign.overrideAttrs (old: {
+            pname = "minisign2";
+            version = "2.0.1";
+            src = pkgs.fetchFromGitHub {
+              owner = "jedisct1";
+              repo = "minisign";
+              rev = "2.0.1";
+              hash = "sha256-0QenZ45LXv8Y1Bct9tTgAblsFHpohS8855Y7Ose45lU=";
+            };
+            postInstall = (old.postInstall or "") + ''
+              mv $out/bin/minisign $out/bin/minisign2
+              rm -rf $out/share/man
+            '';
+          });
+          sk-dummy = pkgs.callPackage ./packaging/nix/sk-dummy.nix { };
           # Loaded with dlopen by winit, wgpu and glow.
           guiLibs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (
             with pkgs;
@@ -61,14 +78,24 @@
               sequoia-sq-pqc
               age
               minisign
+              minisign2
               pebble
               git
+              # For smart cards.
+              pcsclite
+              # For the packages and the workflows.
+              actionlint
+              cargo-cyclonedx
+              cargo-deb
+              shellcheck
             ];
             buildInputs = guiLibs;
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiLibs;
             LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
             # A missing reference tool is an error in here, never a silent skip.
             KM_REQUIRE_INTEROP = "1";
+            # A security key in software, for the tests.
+            KM_SK_DUMMY = "${sk-dummy}/lib/sk-dummy.so";
           };
         }
       );
@@ -76,6 +103,18 @@
         default = keymanager;
         keymanager = pkgs.callPackage ./packaging/nix/package.nix { };
         keymanager-cli = keymanager.override { withGui = false; };
+      });
+      overlays.default = final: _: {
+        keymanager = final.callPackage ./packaging/nix/package.nix { };
+        keymanager-cli = final.keymanager.override { withGui = false; };
+      };
+      nixosModules.default = import ./packaging/nix/nixos-module.nix self;
+      homeManagerModules.default = import ./packaging/nix/home-manager-module.nix self;
+      checks = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (system: {
+        nixos = import ./packaging/nix/test.nix {
+          inherit self;
+          pkgs = nixpkgs.legacyPackages.${system};
+        };
       });
       formatter = forAllSystems (pkgs: pkgs.nixfmt);
     };

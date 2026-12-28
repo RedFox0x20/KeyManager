@@ -1,11 +1,13 @@
 //! Signed commits and tags.
 
 use super::parts::{KeyList, SignerField, SigningKey, output_box};
+use super::smime::{CertificateField, CertificateList};
 use super::{Page, Shared, finish_work};
+use crate::activity::record;
 use crate::gui::widgets::{card, page_header, primary_button};
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
-use crate::signing_setup::{git, plan_pgp, plan_ssh, program_warning};
+use crate::signing_setup::{git, plan_certificate, plan_pgp, plan_ssh, program_warning};
 use egui::{Grid, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_agent::git::{Current, Plan, Scope, to_home_manager};
@@ -18,21 +20,33 @@ struct Preview {
     read_only: Option<PathBuf>,
 }
 
+/// What commits are signed with.
+#[derive(Clone, PartialEq, Eq)]
+enum Signer {
+    Key(SigningKey),
+    /// Name of a stored certificate.
+    Certificate(String),
+}
+
 #[derive(Default)]
 pub struct GitSigning {
     current: Option<Task<Result<Current, String>>>,
     keys: KeyList,
     key: SignerField,
+    with_certificate: bool,
+    certificates: CertificateList,
+    certificate: CertificateField,
     /// The key that the preview is for.
-    previewed: Option<SigningKey>,
+    previewed: Option<Signer>,
     preview: Option<Task<Result<Preview, String>>>,
     work: Option<Work>,
 }
 
-fn preview(paths: &Paths, key: &SigningKey) -> anyhow::Result<Preview> {
+fn preview(paths: &Paths, key: &Signer) -> anyhow::Result<Preview> {
     let plan = match key {
-        SigningKey::Ssh(name) => plan_ssh(paths, &Scope::Global, name)?,
-        SigningKey::Pgp(id) => plan_pgp(paths, &Scope::Global, id)?,
+        Signer::Key(SigningKey::Ssh(name)) => plan_ssh(paths, &Scope::Global, name)?,
+        Signer::Key(SigningKey::Pgp(id)) => plan_pgp(paths, &Scope::Global, id)?,
+        Signer::Certificate(name) => plan_certificate(paths, &Scope::Global, name)?,
     };
     let read_only = git(paths).read_only(&Scope::Global)?;
     Ok(Preview { plan, read_only })
@@ -43,6 +57,7 @@ impl GitSigning {
     pub fn refresh(&mut self) {
         self.current = None;
         self.keys.refresh();
+        self.certificates.refresh();
         self.preview = None;
     }
 
@@ -120,14 +135,29 @@ impl GitSigning {
         }
     }
 
-    fn setup(&mut self, ui: &mut Ui, shared: &mut Shared) {
-        let Some(keys) = self.keys.show(ui, &shared.paths) else {
-            return;
-        };
-        if !self.key.show_choice(ui, "Key", &keys, None, true) {
-            return;
+    /// Lets the user choose a key or a certificate.
+    fn choose(&mut self, ui: &mut Ui, shared: &Shared) -> Option<Signer> {
+        ui.horizontal(|ui| {
+            let choice = &mut self.with_certificate;
+            ui.selectable_value(choice, false, "OpenPGP or SSH key");
+            ui.selectable_value(choice, true, "Certificate");
+        });
+        if self.with_certificate {
+            let all = self.certificates.show(ui, &shared.paths)?;
+            let own: Vec<_> = all.iter().filter(|c| c.can_sign()).collect();
+            self.certificate
+                .show_choice(ui, "Certificate for git", &own, None);
+            return self.certificate.chosen.clone().map(Signer::Certificate);
         }
-        let Some(key) = self.key.chosen.clone() else {
+        let keys = self.keys.show(ui, &shared.paths)?;
+        if !self.key.show_choice(ui, "Key", &keys, None, true) {
+            return None;
+        }
+        self.key.chosen.clone().map(Signer::Key)
+    }
+
+    fn setup(&mut self, ui: &mut Ui, shared: &mut Shared) {
+        let Some(key) = self.choose(ui, shared) else {
             return;
         };
         if self.previewed.as_ref() != Some(&key) {
@@ -192,19 +222,25 @@ impl GitSigning {
         ui.add(egui::Label::new(text).wrap());
         ui.horizontal(|ui| {
             if primary_button(ui, "Save changes", self.work.is_none()) {
-                let (git, plan) = (git(&shared.paths), plan.clone());
+                let plan = plan.clone();
+                let paths = shared.paths.clone();
                 self.work = Some(Task::spawn(ui.ctx(), move || {
-                    git.apply(&Scope::Global, &plan)
+                    crate::signing_setup::apply(&paths, &Scope::Global, &plan)
+                        .inspect(|()| record(&paths, "Set up signing in git", "all repositories"))
                         .map(|()| "Git now signs all commits and tags.".to_owned())
                         .map_err(|e| e.to_string())
                 }));
             }
-            if ui.button("Add the key to the agent").clicked() {
+            // The agent holds no certificates.
+            if !self.with_certificate && ui.button("Add the key to the agent").clicked() {
                 shared.requested = Some(Page::Agent);
             }
         });
-        let note = "With a passphrase on the key, git asks for it each time unless an agent holds \
-                    the key.";
+        let note = if self.with_certificate {
+            "With a passphrase on the key, git asks for it each time."
+        } else {
+            "With a passphrase on the key, git asks for it each time unless an agent holds the key."
+        };
         ui.label(RichText::new(note).weak());
     }
 }

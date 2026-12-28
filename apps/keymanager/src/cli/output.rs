@@ -1,5 +1,6 @@
 //! Results for people and for scripts.
 
+use crate::messages::printable_lines;
 use anyhow::Result;
 use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm, Strength};
 use km_core::settings::{Defaults, Settings};
@@ -65,6 +66,7 @@ impl Output {
         Ok(())
     }
 
+    /// Prints the data as JSON, or else the text without control characters.
     pub fn print(&self, data: impl Serialize, text: &str) -> Result<()> {
         if self.json {
             let document = Document {
@@ -77,7 +79,7 @@ impl Output {
             json.push(b'\n');
             self.raw(&json)
         } else {
-            self.raw(text.as_bytes())
+            self.raw(printable_lines(text).as_bytes())
         }
     }
 

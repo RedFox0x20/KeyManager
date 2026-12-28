@@ -1,12 +1,22 @@
 //! Key manager with a graphical interface and a command line for scripts.
 
+mod activity;
+mod backups;
+mod cards;
+mod certificates;
 mod cli;
+mod contacts;
 mod dates;
+mod files;
 #[cfg(feature = "gui")]
 mod gui;
+mod health;
 mod messages;
+mod own;
 mod prompt;
+mod rotation;
 mod signing_setup;
+mod smime;
 
 use std::process::ExitCode;
 

@@ -59,3 +59,11 @@ fn drawing_is_refused_for_the_users_own_files() {
     command.env_remove("KEYMANAGER_HOME").assert().failure();
     assert!(!home.path().join("window.png").exists());
 }
+
+#[test]
+fn shortcuts_and_dropped_files_can_be_tried() {
+    let home = tempfile::tempdir().unwrap();
+    let drop = format!("drop:{}", home.path().display());
+    let steps = ["key:Ctrl+K", "key:Escape", drop.as_str(), "click:Cancel"];
+    render(home.path(), &steps).assert().success();
+}

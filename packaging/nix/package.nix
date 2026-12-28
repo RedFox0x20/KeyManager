@@ -5,6 +5,7 @@
   cmake,
   installShellFiles,
   makeWrapper,
+  pkg-config,
   libGL,
   libxkbcommon,
   wayland,
@@ -13,6 +14,7 @@
   libxi,
   libxrandr,
   libxcb,
+  pcsclite,
   withGui ? true,
 }:
 
@@ -28,9 +30,10 @@ let
     libxrandr
     libxcb
   ];
+  canRun = stdenv.buildPlatform.canExecute stdenv.hostPlatform;
 in
 rustPlatform.buildRustPackage {
-  pname = "keymanager";
+  pname = if withGui then "keymanager" else "keymanager-cli";
   version = (lib.importTOML ../../Cargo.toml).workspace.package.version;
 
   src = lib.fileset.toSource {
@@ -41,7 +44,9 @@ rustPlatform.buildRustPackage {
       ../../clippy.toml
       ../../apps
       ../../crates
+      ../../packaging/icons
       ../../packaging/linux
+      ../../packaging/stage.sh
     ];
   };
   cargoLock.lockFile = ../../Cargo.lock;
@@ -61,24 +66,22 @@ rustPlatform.buildRustPackage {
     cmake
     installShellFiles
     makeWrapper
+    pkg-config
   ];
+  buildInputs = lib.optional stdenv.hostPlatform.isLinux pcsclite;
   # cmake is for a dependency; the project itself has no CMakeLists.txt.
   dontUseCmakeConfigure = true;
 
+  # nixpkgs asks for its own copy of AWS-LC. Its version may lack the
+  # post-quantum functions that Cargo.lock expects, so build the matching one.
+  preBuild = "unset AWS_LC_SYS_USE_SYSTEM";
+
+  # Completions and manual pages come from the program itself.
   postInstall =
-    lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
-      installShellCompletion --cmd keymanager \
-        --bash <($out/bin/keymanager completions bash) \
-        --fish <($out/bin/keymanager completions fish) \
-        --zsh <($out/bin/keymanager completions zsh)
-    ''
-    + lib.optionalString stdenv.hostPlatform.isLinux ''
-      install -Dm644 packaging/linux/keymanager-agent.service -t $out/share/systemd/user
-      substituteInPlace $out/share/systemd/user/keymanager-agent.service \
-        --replace-fail /usr/bin/keymanager $out/bin/keymanager
+    lib.optionalString canRun ''
+      bash packaging/stage.sh $out/bin $out $out
     ''
     + lib.optionalString (withGui && stdenv.hostPlatform.isLinux) ''
-      install -Dm644 packaging/linux/keymanager.desktop -t $out/share/applications
       wrapProgram $out/bin/keymanager \
         --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath guiLibs}
     '';

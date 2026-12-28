@@ -3,7 +3,7 @@
 //! A key describes itself through signatures. Every change replaces the newest
 //! of them with a new one that keeps everything else it said.
 
-use crate::info::{Seconds, direct_signature, inspect, now, subkey_signature, user_signature};
+use crate::info::{Seconds, direct_signature, hex, inspect, now, subkey_signature, user_signature};
 use crate::key::{KeyError, check_user_id};
 use pgp::armor::{self, BlockType};
 use pgp::composed::{
@@ -113,6 +113,27 @@ pub(crate) fn secret_halves(key: &SignedSecretKey) -> impl Iterator<Item = &dyn 
     std::iter::once(primary as &dyn SecretHalf)
         .chain(subkeys)
         .filter(|half| half.is_here())
+}
+
+/// The primary key or a subkey, with its secret half.
+#[derive(Debug, Clone)]
+pub enum SecretPacket {
+    /// The primary key.
+    Primary(SecretKey),
+    /// A subkey.
+    Subkey(SecretSubkey),
+}
+
+/// Finds a part by its fingerprint, if its secret is here.
+pub(crate) fn secret_packet(key: &SignedSecretKey, part: &str) -> Option<SecretPacket> {
+    let primary: &SecretKey = &key.primary_key;
+    if primary.is_here() && hex(primary) == part {
+        return Some(SecretPacket::Primary(primary.clone()));
+    }
+    key.secret_subkeys
+        .iter()
+        .find(|subkey| subkey.key.is_here() && hex(&subkey.key) == part)
+        .map(|subkey| SecretPacket::Subkey(subkey.key.clone()))
 }
 
 /// Checks the passphrase and turns it into the form the library needs.

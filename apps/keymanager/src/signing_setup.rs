@@ -2,21 +2,22 @@
 //! set up git and the agent.
 
 use crate::messages::{allowed_signers_file, printable};
-use anyhow::{Result, bail};
-use km_agent::git::{self, GPG_PROGRAM, Git, Plan, Scope};
+use anyhow::{Context as _, Result, bail};
+use km_agent::git::{self, GPG_PROGRAM, GPGSM_PROGRAM, Git, Plan, Scope};
 use km_agent::policy::{Approval, Policy};
 use km_pgp::store::KeyStore;
+use km_platform::fs::lock;
 use km_platform::paths::Paths;
 use km_platform::tools::find_program;
 use km_ssh::store::KeyStore as SshKeyStore;
 
-/// The command for git to make OpenPGP signatures.
-fn gpg_program() -> Result<String> {
-    if find_program(GPG_PROGRAM).is_some() {
+/// The command for git to make signatures with one of our programs.
+fn signing_program(name: &str) -> Result<String> {
+    if find_program(name).is_some() {
         // Stays right when an update moves the program.
-        return Ok(GPG_PROGRAM.to_owned());
+        return Ok(name.to_owned());
     }
-    let name = format!("{GPG_PROGRAM}{}", std::env::consts::EXE_SUFFIX);
+    let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let file = std::env::current_exe()?.with_file_name(name);
     if !file.is_file() {
         bail!(
@@ -29,18 +30,44 @@ fn gpg_program() -> Result<String> {
 
 /// Warns when the command may stop working.
 pub fn program_warning(plan: &Plan) -> Option<String> {
-    let change = plan.changes.iter().find(|c| c.name == "gpg.program")?;
-    change.new.starts_with("/nix/store/").then(|| {
-        format!(
-            "{} is not installed, so git would use a copy that Nix may remove. Install Key \
-             Manager first.",
-            GPG_PROGRAM
-        )
-    })
+    let (_, name) = [
+        ("gpg.program", GPG_PROGRAM),
+        ("gpg.x509.program", GPGSM_PROGRAM),
+    ]
+    .into_iter()
+    .find(|(option, _)| {
+        let is_copy = |c: &git::Change| c.name == *option && c.new.starts_with("/nix/store/");
+        plan.changes.iter().any(is_copy)
+    })?;
+    Some(format!(
+        "{name} is not installed, so git would use a copy that Nix may remove. Install Key \
+         Manager first."
+    ))
 }
 
 pub fn git(paths: &Paths) -> Git {
     Git::new(paths.git_config())
+}
+
+/// Keeps other processes from changing the list of allowed signers. The lock
+/// file is not next to the list, which is among the files of OpenSSH.
+pub fn lock_signers(paths: &Paths) -> Result<std::fs::File> {
+    let file = paths.data().join("allowed_signers.lock");
+    lock(&file).context("cannot wait for other changes to the allowed signers")
+}
+
+/// Changes the settings of git and the list of allowed signers.
+pub fn apply(paths: &Paths, scope: &Scope, plan: &Plan) -> Result<()> {
+    let _lock = lock_signers(paths)?;
+    Ok(git(paths).apply(scope, plan)?)
+}
+
+/// Names what a setup is for.
+pub fn describe_scope(scope: &Scope) -> String {
+    match scope {
+        Scope::Global => "all repositories".to_owned(),
+        Scope::Repository(directory) => directory.display().to_string(),
+    }
 }
 
 /// Plans to sign with an SSH key from `~/.ssh`.
@@ -67,7 +94,19 @@ pub fn plan_pgp(paths: &Paths, scope: &Scope, query: &str) -> Result<Plan> {
     }
     let key = git::Key::OpenPgp(key.info.fingerprint);
     let signers = allowed_signers_file(paths);
-    Ok(git(paths).plan(scope, &key, &gpg_program()?, &signers)?)
+    Ok(git(paths).plan(scope, &key, &signing_program(GPG_PROGRAM)?, &signers)?)
+}
+
+/// Plans to sign with one of the stored certificates.
+pub fn plan_certificate(paths: &Paths, scope: &Scope, query: &str) -> Result<Plan> {
+    let own = crate::smime::find_signing(paths, query)?;
+    if !own.can_sign() {
+        bail!("the certificate `{}` cannot sign", own.name);
+    }
+    crate::smime::check_revoked(paths, &crate::smime::find(paths, &own.name)?)?;
+    let key = git::Key::Certificate(own.name);
+    let signers = allowed_signers_file(paths);
+    Ok(git(paths).plan(scope, &key, &signing_program(GPGSM_PROGRAM)?, &signers)?)
 }
 
 /// Describes the limits of a key in the agent.

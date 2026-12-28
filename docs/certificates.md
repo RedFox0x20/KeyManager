@@ -1,0 +1,70 @@
+# Certificates
+
+## Your own authority
+
+For servers and devices that you control. Every device must trust the certificate of the
+authority once.
+
+    keymanager cert authority create home
+    keymanager cert issue web --issuer home --for www.example.org
+    keymanager cert export web > web.pem               # with the authorities above it
+    keymanager cert list
+    keymanager cert revoke web --reason superseded
+    keymanager cert crl home > home.crl                # list of revoked certificates
+
+Keys use ML-DSA-65, which is post-quantum. Browsers and older programs do not accept such
+certificates yet; choose `--algorithm ecdsa-p256` for them, also for the authority.
+
+## Requests
+
+    keymanager cert request shop --for shop.example.org > shop.csr
+    keymanager cert import shop answer.pem             # the answer of the other authority
+    keymanager cert sign-request other.csr --name other --issuer home > other.pem
+
+## Certificates that browsers trust
+
+    keymanager cert acme issue site --for www.example.org --agree-terms
+    keymanager cert acme issue site --for www.example.org --agree-terms --production
+    keymanager cert acme renew
+
+Without `--production`, the order goes to the test server of Let's Encrypt, because the real
+one has strict limits. **These certificates are classical:** public authorities offer no
+post-quantum ones yet.
+
+The program does not renew certificates in the background. Run `renew` from a daily timer; it
+does something only when less than a third of the lifetime is left. The key must have no
+passphrase for that.
+
+## Look at certificates
+
+    keymanager cert inspect web.pem
+    keymanager cert verify web.pem --for www.example.org --usage server
+    keymanager tls check www.example.org
+    keymanager tls check mail.example.org:587 --starttls smtp
+
+`tls check` connects to that server only. It shows the certificates, how long they last, and
+whether the key exchange is post-quantum.
+
+## S/MIME
+
+Signs and encrypts files with certificates, as many mail programs do.
+
+    keymanager cert issue me --issuer home --for me@example.org --usage email
+    keymanager smime sign report.pdf --certificate me           # writes report.pdf.p7s
+    keymanager smime verify report.pdf.p7s
+    keymanager smime encrypt report.pdf -r recipient.pem        # writes report.pdf.p7m
+    keymanager smime decrypt report.pdf.p7m
+    keymanager smime export me -o me.p12                        # for other programs
+    keymanager smime import me.p12 --name copy
+
+Encryption needs a recipient whose certificate can receive it: RSA, ECDSA or ML-KEM. It is
+post-quantum only with ML-KEM, which few programs know. `keymanager smime trust FILE` accepts
+signers of another authority.
+
+## Timestamps
+
+    keymanager timestamp get report.pdf --server http://timestamp.digicert.com
+    keymanager timestamp verify report.pdf.tsr
+
+This proves that a file existed at a time. The server receives only a hash. No public server
+signs in a post-quantum way yet.

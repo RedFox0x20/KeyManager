@@ -1,0 +1,654 @@
+//! Looks at the certificate and the encryption of a server.
+//!
+//! The connection is made even if the certificate is not trusted, so that the
+//! user can see what is wrong with it. Nothing else is ever sent over it.
+
+use crate::chain::{Certificate, Purpose, Trust, apply, check as check_trust};
+use crate::trust::{Revocation, Trusted};
+use km_core::algorithm::Strength;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::aws_lc_rs::{self as provider, kx_group};
+use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{
+    AlertDescription, CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct,
+    Error as TlsError, PeerIncompatible, SignatureScheme,
+};
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+/// Usual warning time in days before a certificate expires.
+pub const WARN_DAYS: u32 = 14;
+const DAY: u64 = 24 * 60 * 60;
+
+/// A server could not be checked at all.
+#[derive(Debug, thiserror::Error)]
+pub enum CheckError {
+    /// The name cannot belong to a server.
+    #[error("`{0}` is not a host name or network address, optionally with :PORT")]
+    Address(String),
+    /// There was no connection.
+    #[error("cannot connect to {address}: {reason}")]
+    Connect {
+        /// The server.
+        address: String,
+        /// The underlying error.
+        reason: io::Error,
+    },
+    /// The mail server does not offer encryption.
+    #[error("{address} does not offer encryption: {reason}")]
+    NoStartTls {
+        /// The server.
+        address: String,
+        /// What it said or did.
+        reason: String,
+    },
+    /// The server supports nothing that is secure today.
+    #[error("{0} offers only versions of TLS before 1.2, which are not secure")]
+    TooOld(String),
+    /// The server did something wrong or unexpected.
+    #[error("no secure connection to {address}: {reason}")]
+    Handshake {
+        /// The server.
+        address: String,
+        /// What went wrong.
+        reason: String,
+    },
+}
+
+/// How the encryption begins.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Start {
+    /// At once, as for web servers.
+    #[default]
+    Direct,
+    /// After a command, on a server that receives mail.
+    Smtp,
+    /// After a command, on a server where people read mail.
+    Imap,
+}
+
+impl Start {
+    const fn port(self) -> u16 {
+        match self {
+            Self::Direct => 443,
+            Self::Smtp => 587,
+            Self::Imap => 143,
+        }
+    }
+}
+
+/// The server to look at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    host: String,
+    port: Option<u16>,
+    /// How the encryption begins.
+    pub start: Start,
+}
+
+impl FromStr for Target {
+    type Err = CheckError;
+
+    fn from_str(text: &str) -> Result<Self, CheckError> {
+        let wrong = || CheckError::Address(text.to_owned());
+        // People paste addresses from the browser.
+        let short = text.trim();
+        let short = short.strip_prefix("https://").unwrap_or(short);
+        let short = short.split('/').next().unwrap_or_default();
+        let (host, port) = if let Some(rest) = short.strip_prefix('[') {
+            let (host, rest) = rest.split_once(']').ok_or_else(wrong)?;
+            (host, rest.strip_prefix(':'))
+        } else if short.matches(':').count() == 1 {
+            let (host, port) = short.split_once(':').ok_or_else(wrong)?;
+            (host, Some(port))
+        } else {
+            (short, None)
+        };
+        let port = match port {
+            Some(port) => Some(port.parse().ok().filter(|&p| p != 0).ok_or_else(wrong)?),
+            None => None,
+        };
+        ServerName::try_from(host).map_err(|_| wrong())?;
+        Ok(Self {
+            host: host.to_owned(),
+            port,
+            start: Start::Direct,
+        })
+    }
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let port = self.port.unwrap_or_else(|| self.start.port());
+        if self.host.contains(':') {
+            write!(f, "[{}]:{port}", self.host)
+        } else {
+            write!(f, "{}:{port}", self.host)
+        }
+    }
+}
+
+/// What was found out about a server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// Host and port.
+    pub address: String,
+    /// Version of TLS.
+    pub protocol: String,
+    /// Cipher of the connection.
+    pub cipher: String,
+    /// How both sides agreed on a key.
+    pub key_exchange: String,
+    /// Whether recorded connections stay secret when there are quantum
+    /// computers.
+    pub strength: Strength,
+    /// The certificates that the server sent, its own first.
+    pub chain: Vec<Certificate>,
+    /// Whether an authority vouches for the certificate and the name.
+    pub is_trusted: bool,
+    /// What is known about the revocation of the certificate.
+    pub revocation: Revocation,
+    /// Days until the first certificate expires, negative if it has.
+    pub days_left: i64,
+    /// What is wrong, in sentences.
+    pub problems: Vec<String>,
+    /// What could be better but is no fault.
+    pub notes: Vec<String>,
+}
+
+/// What a certificate is compared with.
+#[derive(Debug, Clone, Copy)]
+pub struct Options<'a> {
+    /// Whom to trust, and what is known about revoked certificates.
+    pub trusted: &'a Trusted,
+    /// Trust the authorities of the system instead of those in `trusted`.
+    pub system: bool,
+    /// Report a certificate that expires in fewer days than this.
+    pub warn_days: u32,
+    /// The current time in seconds since 1970.
+    pub now: u64,
+}
+
+/// Remembers the certificates instead of judging them. The proof that the
+/// server has the private key is still checked.
+#[derive(Debug)]
+struct Recorder {
+    provider: Arc<CryptoProvider>,
+    chain: Mutex<Vec<CertificateDer<'static>>>,
+}
+
+impl ServerCertVerifier for Recorder {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        let chain = std::iter::once(end_entity)
+            .chain(intermediates)
+            .map(|certificate| certificate.clone().into_owned())
+            .collect();
+        *self.chain.lock().unwrap_or_else(PoisonError::into_inner) = chain;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        let algorithms = &self.provider.signature_verification_algorithms;
+        verify_tls12_signature(message, certificate, signature, algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        let algorithms = &self.provider.signature_verification_algorithms;
+        verify_tls13_signature(message, certificate, signature, algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// A connection that ends at a fixed time, however slowly the server answers.
+struct Deadline {
+    stream: TcpStream,
+    end: Instant,
+}
+
+impl Deadline {
+    fn left(&self) -> io::Result<Duration> {
+        self.end
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "the server is too slow"))
+    }
+}
+
+impl Read for Deadline {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.left()?))?;
+        self.stream
+            .read(buffer)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::WouldBlock => {
+                    io::Error::new(io::ErrorKind::TimedOut, "the server does not answer")
+                }
+                _ => error,
+            })
+    }
+}
+
+impl Write for Deadline {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.left()?))?;
+        self.stream.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+fn connect(target: &Target) -> io::Result<Deadline> {
+    let port = target.port.unwrap_or_else(|| target.start.port());
+    let end = Instant::now() + TIMEOUT;
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "the name is not known");
+    for address in (target.host.as_str(), port).to_socket_addrs()? {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&address, left) {
+            Ok(stream) => return Ok(Deadline { stream, end }),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+/// Reads a line byte by byte, so that nothing of the encryption is swallowed.
+fn read_line(stream: &mut impl Read) -> io::Result<String> {
+    let mut line = Vec::new();
+    let mut byte = [0];
+    while line.len() < 2048 {
+        stream.read_exact(&mut byte)?;
+        if byte == *b"\n" {
+            return Ok(String::from_utf8_lossy(&line).trim_end().to_owned());
+        }
+        line.push(byte[0]);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "it sends lines that are too long",
+    ))
+}
+
+/// Reads an answer of a mail server, which can have several lines.
+fn smtp_answer(stream: &mut impl Read, code: &str) -> io::Result<()> {
+    for _ in 0..100 {
+        let line = read_line(stream)?;
+        if !line.starts_with(code) {
+            return Err(io::Error::other(format!("it said `{line}`")));
+        }
+        if line.as_bytes().get(3) != Some(&b'-') {
+            return Ok(());
+        }
+    }
+    Err(io::Error::other("its answer does not end"))
+}
+
+fn start_tls(stream: &mut (impl Read + Write), start: Start) -> io::Result<()> {
+    match start {
+        Start::Direct => Ok(()),
+        Start::Smtp => {
+            smtp_answer(stream, "220")?;
+            // Says nothing about this computer.
+            stream.write_all(b"EHLO localhost\r\n")?;
+            smtp_answer(stream, "250")?;
+            stream.write_all(b"STARTTLS\r\n")?;
+            smtp_answer(stream, "220")
+        }
+        Start::Imap => {
+            let greeting = read_line(stream)?;
+            if !greeting.starts_with("* ") {
+                return Err(io::Error::other(format!("it said `{greeting}`")));
+            }
+            stream.write_all(b"a1 STARTTLS\r\n")?;
+            for _ in 0..100 {
+                let line = read_line(stream)?;
+                if let Some(answer) = line.strip_prefix("a1 ") {
+                    return if answer.to_ascii_uppercase().starts_with("OK") {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other(format!("it said `{answer}`")))
+                    };
+                }
+            }
+            Err(io::Error::other("its answer does not end"))
+        }
+    }
+}
+
+fn explain(address: String, error: io::Error) -> CheckError {
+    let cause = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<TlsError>());
+    let reason = match cause {
+        Some(
+            TlsError::AlertReceived(AlertDescription::ProtocolVersion)
+            | TlsError::PeerIncompatible(
+                PeerIncompatible::ServerDoesNotSupportTls12Or13
+                | PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig,
+            ),
+        ) => return CheckError::TooOld(address),
+        Some(TlsError::AlertReceived(AlertDescription::HandshakeFailure)) => {
+            "the server refused. It may offer only old and insecure methods".to_owned()
+        }
+        Some(TlsError::InvalidMessage(_)) => {
+            "the server does not speak TLS on this port".to_owned()
+        }
+        Some(error) => error.to_string(),
+        None if error.kind() == io::ErrorKind::UnexpectedEof => {
+            "the server closed the connection".to_owned()
+        }
+        None => error.to_string(),
+    };
+    CheckError::Handshake { address, reason }
+}
+
+fn new_provider() -> Arc<CryptoProvider> {
+    let mut provider = provider::default_provider();
+    provider.kx_groups = vec![
+        kx_group::X25519MLKEM768,
+        kx_group::SECP256R1MLKEM768,
+        kx_group::SECP384R1MLKEM1024,
+        kx_group::MLKEM768,
+        kx_group::MLKEM1024,
+        kx_group::X25519,
+        kx_group::SECP256R1,
+        kx_group::SECP384R1,
+    ];
+    Arc::new(provider)
+}
+
+/// Asks the system whether it trusts the certificates.
+fn system_trust(
+    chain: &[Certificate],
+    name: &ServerName<'_>,
+    provider: &Arc<CryptoProvider>,
+    now: u64,
+) -> Result<Trust, String> {
+    let list: Vec<_> = chain
+        .iter()
+        .map(|c| CertificateDer::from(c.der()))
+        .collect();
+    let [end, others @ ..] = &list[..] else {
+        return Ok(Trust::Unknown);
+    };
+    let verifier = rustls_platform_verifier::Verifier::new(provider.clone())
+        .map_err(|_| "The authorities that this system trusts cannot be read.".to_owned())?;
+    let now = UnixTime::since_unix_epoch(Duration::from_secs(now));
+    Ok(
+        match verifier.verify_server_cert(end, others, name, &[], now) {
+            Ok(_) => Trust::Trusted,
+            Err(TlsError::InvalidCertificate(error)) => match error {
+                // The name is compared separately, after everything else.
+                CertificateError::NotValidForName
+                | CertificateError::NotValidForNameContext { .. } => Trust::Trusted,
+                CertificateError::Expired | CertificateError::ExpiredContext { .. } => {
+                    Trust::Expired
+                }
+                CertificateError::UnknownIssuer => Trust::Unknown,
+                CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. } => {
+                    Trust::Refused("it is not valid yet".to_owned())
+                }
+                CertificateError::Revoked => Trust::Refused("it was revoked".to_owned()),
+                other => Trust::Refused(other.to_string()),
+            },
+            Err(error) => Trust::Refused(error.to_string()),
+        },
+    )
+}
+
+fn is_for(certificate: &Certificate, name: &ServerName<'_>) -> bool {
+    let der = CertificateDer::from(certificate.der());
+    webpki::EndEntityCert::try_from(&der)
+        .is_ok_and(|end| end.verify_is_valid_for_subject_name(name).is_ok())
+}
+
+fn days(count: u64) -> String {
+    match count {
+        1 => "1 day".to_owned(),
+        count => format!("{count} days"),
+    }
+}
+
+/// Describes why nobody vouches for the certificate.
+fn explain_unknown(chain: &[Certificate], end: &Certificate) -> String {
+    if end.is_self_issued {
+        return "The certificate was signed by the server itself, so anyone could have made it."
+            .to_owned();
+    }
+    let has_issuer = chain.iter().skip(1).any(|c| c.subject == end.issuer);
+    if has_issuer {
+        "The certificate comes from an authority that is not trusted here.".to_owned()
+    } else {
+        format!(
+            "The certificate comes from {}, which is not trusted here. If that is an \
+             intermediate authority, the server forgets to send its certificate.",
+            end.issuer
+        )
+    }
+}
+
+/// Finds everything that is wrong with the certificates. Returns also whether
+/// they are trusted for this server.
+fn judge(
+    chain: &[Certificate],
+    end: &Certificate,
+    name: &ServerName<'_>,
+    trust: Result<Trust, String>,
+    options: &Options<'_>,
+) -> (bool, Vec<String>) {
+    let mut problems = Vec::new();
+    let now = options.now;
+    let is_current = chain.iter().all(|c| c.is_valid_at(now)) || end.is_valid_at(now);
+    if now > end.not_after {
+        let since = days((now - end.not_after) / DAY);
+        problems.push(format!("The certificate expired {since} ago."));
+    } else if now < end.not_before {
+        problems.push("The certificate is not valid yet.".to_owned());
+    } else if (end.not_after - now) / DAY < options.warn_days.into() {
+        let left = days((end.not_after - now) / DAY);
+        problems.push(format!("The certificate expires in {left}."));
+    }
+    let is_named = is_for(end, name);
+    if !is_named {
+        let names = match &end.hosts[..] {
+            [] => "It names no server.".to_owned(),
+            hosts => format!("It is for {}.", hosts.join(", ")),
+        };
+        let wanted = name.to_str();
+        problems.push(format!("The certificate is not for {wanted}. {names}"));
+    }
+    let is_trusted = trust == Ok(Trust::Trusted);
+    match trust {
+        Ok(Trust::Trusted) => {}
+        Ok(Trust::Unknown) => problems.push(explain_unknown(chain, end)),
+        Ok(Trust::Expired) if is_current && end.is_valid_at(now) => {
+            problems.push("The certificate of an authority above it has expired.".to_owned());
+        }
+        Ok(Trust::Expired) => {}
+        Ok(Trust::Revoked(reason)) => {
+            problems.push(format!("The certificate must not be used: {reason}."));
+        }
+        Ok(Trust::Refused(_)) if now < end.not_before => {}
+        Ok(Trust::Refused(reason)) => {
+            problems.push(format!("The certificate must not be used: {reason}."));
+        }
+        Err(reason) => problems.push(reason),
+    }
+    if let Some(bits) = end.algorithm.strip_prefix("RSA ")
+        && bits.parse::<u32>().is_ok_and(|bits| bits < 2048)
+    {
+        problems.push(format!("The key of the server is too short ({bits} bits)."));
+    }
+    (is_trusted && is_named && end.is_valid_at(now), problems)
+}
+
+/// Connects to a server and describes what it finds.
+///
+/// # Errors
+/// Fails when there is no encrypted connection at all. Everything that is
+/// wrong with the certificate is in the report instead.
+pub fn check(target: &Target, options: &Options<'_>) -> Result<Report, CheckError> {
+    let address = target.to_string();
+    let name = ServerName::try_from(target.host.clone())
+        .map_err(|_| CheckError::Address(target.host.clone()))?;
+    let mut stream = connect(target).map_err(|reason| CheckError::Connect {
+        address: address.clone(),
+        reason,
+    })?;
+    start_tls(&mut stream, target.start).map_err(|error| CheckError::NoStartTls {
+        address: address.clone(),
+        reason: error.to_string(),
+    })?;
+    let provider = new_provider();
+    let recorder = Arc::new(Recorder {
+        provider: provider.clone(),
+        chain: Mutex::default(),
+    });
+    let failed = |error: TlsError| CheckError::Handshake {
+        address: address.clone(),
+        reason: error.to_string(),
+    };
+    let config = ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .map_err(failed)?
+        .dangerous()
+        .with_custom_certificate_verifier(recorder.clone())
+        .with_no_client_auth();
+    let mut connection = ClientConnection::new(Arc::new(config), name.clone()).map_err(failed)?;
+    while connection.is_handshaking() {
+        connection
+            .complete_io(&mut stream)
+            .map_err(|error| explain(address.clone(), error))?;
+    }
+    connection.send_close_notify();
+    // The answer is complete, so it does not matter whether this arrives.
+    let _ = connection.write_tls(&mut stream);
+
+    let chain = recorder
+        .chain
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let chain: Result<Vec<_>, _> = chain.iter().map(|der| Certificate::from_der(der)).collect();
+    let chain = chain.map_err(|error| CheckError::Handshake {
+        address: address.clone(),
+        reason: error.to_string(),
+    })?;
+    let Some(end) = chain.first() else {
+        return Err(failed(TlsError::NoCertificatesPresented));
+    };
+    let (trust, revocation) = if options.system {
+        let revocation = options.trusted.revocation(end, &chain, options.now);
+        let trust = system_trust(&chain, &name, &provider, options.now);
+        // Being revoked counts even if the system could not be asked.
+        let trust = match (&revocation, trust) {
+            (Revocation::Revoked(reason), Err(_)) => Ok(Trust::Revoked(reason.clone())),
+            (revocation, trust) => trust.map(|trust| apply(revocation, trust)),
+        };
+        (trust, revocation)
+    } else {
+        let trusted = options.trusted;
+        let (trust, revocation) = check_trust(end, &chain, trusted, Purpose::Server, options.now);
+        (Ok(trust), revocation)
+    };
+    let (is_trusted, problems) = judge(&chain, end, &name, trust, options);
+
+    let version = connection.protocol_version();
+    let group = connection.negotiated_key_exchange_group();
+    let key_exchange = group.map_or_else(|| "unknown".to_owned(), |g| format!("{:?}", g.name()));
+    let strength = match key_exchange.find("MLKEM") {
+        Some(0) => Strength::PostQuantum,
+        // Together with a classical one.
+        Some(_) => Strength::Hybrid,
+        None => Strength::Classical,
+    };
+    let mut notes = Vec::new();
+    if !strength.is_quantum_safe() {
+        notes.push(
+            "The key exchange is not post-quantum. Someone who records connections now could \
+             read them with a future quantum computer."
+                .to_owned(),
+        );
+    }
+    if version == Some(rustls::ProtocolVersion::TLSv1_2) {
+        notes.push("The server does not offer TLS 1.3.".to_owned());
+    }
+    let seconds_left = i64::try_from(end.not_after).unwrap_or(i64::MAX)
+        - i64::try_from(options.now).unwrap_or(i64::MAX);
+    Ok(Report {
+        address,
+        protocol: match version {
+            Some(rustls::ProtocolVersion::TLSv1_3) => "TLS 1.3".to_owned(),
+            Some(rustls::ProtocolVersion::TLSv1_2) => "TLS 1.2".to_owned(),
+            _ => "unknown".to_owned(),
+        },
+        cipher: connection.negotiated_cipher_suite().map_or_else(
+            || "unknown".to_owned(),
+            |suite| format!("{:?}", suite.suite()).replace("TLS13_", "TLS_"),
+        ),
+        key_exchange,
+        strength,
+        days_left: seconds_left.div_euclid(i64::try_from(DAY).unwrap_or(1)),
+        is_trusted,
+        revocation,
+        problems,
+        notes,
+        chain: chain.clone(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_are_understood_as_people_write_them() {
+        for (text, expected) in [
+            ("example.org", "example.org:443"),
+            ("example.org:8443", "example.org:8443"),
+            ("https://example.org/path?x=1:2", "example.org:443"),
+            ("192.0.2.1:25", "192.0.2.1:25"),
+            ("[2001:db8::1]:25", "[2001:db8::1]:25"),
+            ("2001:db8::1", "[2001:db8::1]:443"),
+        ] {
+            assert_eq!(text.parse::<Target>().unwrap().to_string(), expected);
+        }
+        let mut mail: Target = "example.org".parse().unwrap();
+        mail.start = Start::Imap;
+        assert_eq!(mail.to_string(), "example.org:143");
+        for text in ["", "a b", "example.org:0", "example.org:x", "[::1", "-x y"] {
+            assert!(text.parse::<Target>().is_err(), "{text}");
+        }
+    }
+}

@@ -8,6 +8,7 @@ use pgp::composed::{SignedPublicKey, SignedPublicSubKey};
 use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::crypto::public_key::PublicKeyAlgorithm;
 use pgp::packet::{PublicKey, RevocationCode, Signature, SignatureType};
+use pgp::ser::Serialize;
 use pgp::types::{KeyDetails, KeyVersion, PublicParams, SignedUser, Tag, Timestamp};
 
 /// Seconds since 1970.
@@ -102,6 +103,25 @@ pub fn now() -> Seconds {
 
 pub(crate) fn hex(key: &impl KeyDetails) -> String {
     format!("{:X}", key.fingerprint())
+}
+
+/// Size of the smallest RSA key among the primary key and the subkeys.
+pub fn rsa_bits(key: &SignedPublicKey) -> Option<u32> {
+    let subkeys = key
+        .public_subkeys
+        .iter()
+        .map(|subkey| subkey.key.public_params());
+    subkeys
+        .chain([key.primary_key.public_params()])
+        .filter_map(|params| match params {
+            // The modulus comes first, and starts with its length in bits.
+            PublicParams::RSA(rsa) => match rsa.to_bytes().ok()?[..] {
+                [high, low, ..] => Some(u32::from(u16::from_be_bytes([high, low]))),
+                _ => None,
+            },
+            _ => None,
+        })
+        .min()
 }
 
 const fn strength(algorithm: PublicKeyAlgorithm) -> Option<Strength> {

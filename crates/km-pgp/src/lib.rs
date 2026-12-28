@@ -1,6 +1,8 @@
 //! OpenPGP keys and messages.
 #![deny(missing_docs)]
 
+pub mod card;
+pub mod certificate;
 pub mod edit;
 pub mod gnupg;
 pub mod info;
@@ -9,6 +11,8 @@ pub mod message;
 pub mod store;
 mod transfer;
 
+/// The primary key or a subkey, together with its secret half.
+pub use edit::SecretPacket;
 /// A key without its secret half.
 pub use pgp::composed::SignedPublicKey as PublicKey;
 /// A key with its secret half.

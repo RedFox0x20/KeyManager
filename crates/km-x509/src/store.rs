@@ -1,0 +1,446 @@
+//! Certificates with their private keys, one directory for each.
+
+use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
+use pkcs8::der::Document;
+use pkcs8::der::pem::LineEnding;
+use pkcs8::{EncryptedPrivateKeyInfoRef, PrivateKeyInfoRef, SecretDocument};
+use secrecy::{ExposeSecret, SecretString};
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
+
+const CERTIFICATE: &str = "certificate.pem";
+/// Backups leave out files with such names.
+const LOCK: &str = ".keymanager-lock";
+/// Name of the file with the private key.
+pub const KEY: &str = "key.pem";
+const PLAIN: &str = "PRIVATE KEY";
+const ENCRYPTED: &str = "ENCRYPTED PRIVATE KEY";
+
+/// An operation on the stored certificates failed.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// The name cannot be used for a directory.
+    #[error("`{0}` is not a usable name; use letters, digits and . _ - only")]
+    InvalidName(String),
+    /// Nothing has this name.
+    #[error("there is no certificate named `{0}`")]
+    NotFound(String),
+    /// The name belongs to another certificate.
+    #[error("there is already something named `{0}`")]
+    NameTaken(String),
+    /// The private key is not here.
+    #[error("`{0}` has no private key here")]
+    NoPrivateKey(String),
+    /// An empty passphrase would leave the key unprotected by accident.
+    #[error("the passphrase is empty")]
+    EmptyPassphrase,
+    /// The key is encrypted and no passphrase was given.
+    #[error("the key needs a passphrase")]
+    PassphraseNeeded,
+    /// The passphrase does not match.
+    #[error("the passphrase is wrong")]
+    WrongPassphrase,
+    /// The key is in a format that cannot be read.
+    #[error("the private key cannot be read: {0}")]
+    Key(String),
+    /// A file could not be written.
+    #[error(transparent)]
+    Write(#[from] WriteError),
+    /// A file could not be read or removed.
+    #[error("cannot access {path}: {source}")]
+    Io {
+        /// The file.
+        path: PathBuf,
+        /// The underlying error.
+        source: io::Error,
+    },
+}
+
+/// Protection of a private key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivatePart {
+    /// Only the certificate is here.
+    Missing,
+    /// Protected by a passphrase.
+    Encrypted,
+    /// Readable by anyone who obtains the file.
+    Unencrypted,
+}
+
+/// A stored certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// Name of its directory.
+    pub name: String,
+    /// The certificate, followed by those of its issuers, as PEM. The root is
+    /// left out, unless this is the root. It is empty while a request waits for
+    /// its certificate.
+    pub chain: String,
+    /// Protection of the private key.
+    pub private: PrivatePart,
+}
+
+/// The stored certificates. Each has a directory with `certificate.pem` and
+/// `key.pem`; other modules can keep more files there.
+#[derive(Debug, Clone)]
+pub struct Store {
+    dir: PathBuf,
+}
+
+fn io_error(path: &Path) -> impl FnOnce(io::Error) -> StoreError {
+    let path = path.to_owned();
+    move |source| StoreError::Io { path, source }
+}
+
+/// Checks a name for a new certificate.
+///
+/// # Errors
+/// Fails when the name could lead out of the directory or confuse programs.
+pub fn check_name(name: &str) -> Result<(), StoreError> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    if name.is_empty()
+        || name.len() > 100
+        || name.starts_with(['.', '-'])
+        || !name.chars().all(plain)
+    {
+        return Err(StoreError::InvalidName(name.to_owned()));
+    }
+    Ok(())
+}
+
+impl Store {
+    /// Uses the certificates in `dir`.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// Directory of a certificate, which need not exist.
+    ///
+    /// # Errors
+    /// Fails when the name is unusable.
+    pub fn directory(&self, name: &str) -> Result<PathBuf, StoreError> {
+        check_name(name)?;
+        Ok(self.dir.join(name))
+    }
+
+    /// Lists everything, sorted by name.
+    ///
+    /// # Errors
+    /// Fails when the directory exists but cannot be read.
+    pub fn list(&self) -> Result<Vec<Entry>, StoreError> {
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(io_error(&self.dir)(e)),
+        };
+        let mut names: Vec<_> = entries
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| check_name(name).is_ok())
+            .collect();
+        names.sort_unstable();
+        Ok(names
+            .iter()
+            .filter_map(|name| self.get(name).ok())
+            .collect())
+    }
+
+    /// Finds a certificate by name.
+    ///
+    /// # Errors
+    /// Fails when there is none.
+    pub fn get(&self, name: &str) -> Result<Entry, StoreError> {
+        let chain = self.read(name, CERTIFICATE)?;
+        let key = self.read(name, KEY)?.map(Zeroizing::new);
+        if chain.is_none() && key.is_none() {
+            return Err(StoreError::NotFound(name.to_owned()));
+        }
+        let private = match key {
+            None => PrivatePart::Missing,
+            Some(key) if key.contains(ENCRYPTED) => PrivatePart::Encrypted,
+            Some(_) => PrivatePart::Unencrypted,
+        };
+        Ok(Entry {
+            name: name.to_owned(),
+            chain: chain.unwrap_or_default(),
+            private,
+        })
+    }
+
+    /// Makes sure that a name can be used for something new.
+    ///
+    /// # Errors
+    /// Fails when it is unusable or taken.
+    pub fn check_free(&self, name: &str) -> Result<(), StoreError> {
+        match self.get(name) {
+            Err(StoreError::NotFound(_)) => Ok(()),
+            Ok(_) => Err(StoreError::NameTaken(name.to_owned())),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Keeps other processes from changing anything until the result is dropped.
+    /// The functions of this type that change more than one file take the lock
+    /// themselves.
+    ///
+    /// # Errors
+    /// Fails when the directory cannot be written.
+    pub fn lock(&self) -> Result<File, StoreError> {
+        create_private_dir(&self.dir).map_err(io_error(&self.dir))?;
+        let path = self.dir.join(LOCK);
+        km_platform::fs::lock(&path).map_err(io_error(&path))
+    }
+
+    /// Stores a new certificate, followed by those of its issuers, as PEM, and
+    /// its private key in PKCS#8 form if it is here.
+    ///
+    /// # Errors
+    /// Fails when the name is taken or the passphrase is empty.
+    pub fn add(
+        &self,
+        name: &str,
+        chain: &str,
+        key: Option<&[u8]>,
+        passphrase: Option<&SecretString>,
+    ) -> Result<(), StoreError> {
+        let _lock = self.lock()?;
+        self.check_free(name)?;
+        if let Some(key) = key {
+            self.save_key(name, key, passphrase)?;
+        }
+        self.save_chain(name, chain)
+    }
+
+    /// Stores a new private key in PKCS#8 form.
+    ///
+    /// # Errors
+    /// Fails when the name is taken or the passphrase is empty.
+    pub fn save_key(
+        &self,
+        name: &str,
+        key: &[u8],
+        passphrase: Option<&SecretString>,
+    ) -> Result<(), StoreError> {
+        self.write_key(name, key, passphrase, Existing::Keep)
+    }
+
+    fn write_key(
+        &self,
+        name: &str,
+        key: &[u8],
+        passphrase: Option<&SecretString>,
+        existing: Existing,
+    ) -> Result<(), StoreError> {
+        let directory = self.directory(name)?;
+        let pem = encrypt_key(key, passphrase)?;
+        create_private_dir(&directory).map_err(io_error(&directory))?;
+        Ok(write_private(
+            &directory.join(KEY),
+            pem.as_bytes(),
+            existing,
+        )?)
+    }
+
+    /// Replaces a private key and its certificate, as for a renewal.
+    ///
+    /// # Errors
+    /// Fails when there is no such certificate any more, or a file cannot be
+    /// written. The old key is back in place then.
+    pub fn replace(
+        &self,
+        name: &str,
+        key: &[u8],
+        passphrase: Option<&SecretString>,
+        chain: &str,
+    ) -> Result<(), StoreError> {
+        let _lock = self.lock()?;
+        self.get(name)?;
+        let old = self.read(name, KEY)?.map(Zeroizing::new);
+        self.write_key(name, key, passphrase, Existing::Replace)?;
+        self.save_chain(name, chain).inspect_err(|_| {
+            if let Some(old) = old {
+                // The first error is the one to report.
+                let _ = self.write(name, KEY, &old);
+            }
+        })
+    }
+
+    /// Reads one of the files kept with a certificate, if it exists.
+    ///
+    /// # Errors
+    /// Fails when it exists but cannot be read.
+    pub fn read(&self, name: &str, file: &str) -> Result<Option<String>, StoreError> {
+        let path = self.directory(name)?.join(file);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(io_error(&path)(error)),
+        }
+    }
+
+    /// Writes a file that is kept with a certificate, for its owner only.
+    ///
+    /// # Errors
+    /// Fails when it cannot be written.
+    pub fn write(&self, name: &str, file: &str, text: &str) -> Result<(), StoreError> {
+        let directory = self.directory(name)?;
+        create_private_dir(&directory).map_err(io_error(&directory))?;
+        let path = directory.join(file);
+        Ok(write_private(&path, text.as_bytes(), Existing::Replace)?)
+    }
+
+    /// Stores a certificate, followed by those of its issuers, as PEM. It
+    /// replaces an earlier one of this name.
+    ///
+    /// # Errors
+    /// Fails when the file cannot be written.
+    pub fn save_chain(&self, name: &str, chain: &str) -> Result<(), StoreError> {
+        let directory = self.directory(name)?;
+        create_private_dir(&directory).map_err(io_error(&directory))?;
+        let file = directory.join(CERTIFICATE);
+        Ok(write_private(&file, chain.as_bytes(), Existing::Replace)?)
+    }
+
+    /// Reads a private key in PKCS#8 form, decrypting it if necessary.
+    ///
+    /// # Errors
+    /// Fails when the passphrase is missing or wrong.
+    pub fn load_key(
+        &self,
+        name: &str,
+        passphrase: Option<&SecretString>,
+    ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+        let entry = self.get(name)?;
+        if entry.private == PrivatePart::Missing {
+            return Err(StoreError::NoPrivateKey(name.to_owned()));
+        }
+        let file = self.directory(name)?.join(KEY);
+        let text = std::fs::read_to_string(&file).map_err(io_error(&file))?;
+        decrypt_key(&Zeroizing::new(text), passphrase)
+    }
+
+    /// Deletes a certificate with its private key. This cannot be undone.
+    ///
+    /// # Errors
+    /// Fails when there is none or it cannot be removed.
+    pub fn delete(&self, name: &str) -> Result<(), StoreError> {
+        let _lock = self.lock()?;
+        self.get(name)?;
+        let directory = self.directory(name)?;
+        std::fs::remove_dir_all(&directory).map_err(io_error(&directory))
+    }
+}
+
+/// Writes a private key as PEM text in PKCS#8 form, encrypted if there is a
+/// passphrase.
+///
+/// # Errors
+/// Fails when the passphrase is empty or the key is in another format.
+pub fn encrypt_key(
+    key: &[u8],
+    passphrase: Option<&SecretString>,
+) -> Result<Zeroizing<String>, StoreError> {
+    let wrong = |error: pkcs8::Error| StoreError::Key(error.to_string());
+    let info = PrivateKeyInfoRef::try_from(key).map_err(wrong)?;
+    match passphrase.map(ExposeSecret::expose_secret) {
+        Some("") => return Err(StoreError::EmptyPassphrase),
+        Some(passphrase) => info
+            .encrypt_with_rng(&mut rand::rng(), passphrase)
+            .map_err(wrong)?
+            .to_pem(ENCRYPTED, LineEnding::LF),
+        None => SecretDocument::try_from(key)
+            .and_then(|document| document.to_pem(PLAIN, LineEnding::LF)),
+    }
+    .map_err(|error| StoreError::Key(error.to_string()))
+}
+
+/// Reads a private key from PEM text in PKCS#8 form.
+///
+/// # Errors
+/// Fails when it is something else, or the passphrase is missing or wrong.
+pub fn decrypt_key(
+    pem: &str,
+    passphrase: Option<&SecretString>,
+) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    let unreadable = |error: pkcs8::der::Error| StoreError::Key(error.to_string());
+    if !pem.contains(ENCRYPTED) {
+        let (_, key) = SecretDocument::from_pem(pem).map_err(unreadable)?;
+        return Ok(Zeroizing::new(key.as_bytes().to_vec()));
+    }
+    let passphrase = passphrase.ok_or(StoreError::PassphraseNeeded)?;
+    let (_, document) = Document::from_pem(pem).map_err(unreadable)?;
+    let info = EncryptedPrivateKeyInfoRef::try_from(document.as_bytes())
+        .map_err(|error| StoreError::Key(error.to_string()))?;
+    let key = info
+        .decrypt(passphrase.expose_secret())
+        .map_err(|_| StoreError::WrongPassphrase)?;
+    Ok(Zeroizing::new(key.as_bytes().to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ca::generate_key;
+    use km_core::algorithm::CertAlgorithm;
+
+    #[test]
+    fn stored_key_needs_its_passphrase() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let (right, wrong) = (SecretString::from("secret"), SecretString::from("guess"));
+        for (number, &algorithm) in CertAlgorithm::SIGNING.iter().enumerate() {
+            let name = format!("key{number}");
+            let key = generate_key(algorithm).unwrap().serialize_der();
+            store.save_key(&name, &key, Some(&right)).unwrap();
+            assert_eq!(store.get(&name).unwrap().private, PrivatePart::Encrypted);
+            assert_eq!(*store.load_key(&name, Some(&right)).unwrap(), key);
+            assert!(matches!(
+                store.load_key(&name, Some(&wrong)),
+                Err(StoreError::WrongPassphrase)
+            ));
+            assert!(matches!(
+                store.load_key(&name, None),
+                Err(StoreError::PassphraseNeeded)
+            ));
+            assert!(store.save_key(&name, &key, None).is_err());
+        }
+    }
+
+    #[test]
+    fn replacing_a_key_that_cannot_be_completed_keeps_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let new_key = || {
+            generate_key(CertAlgorithm::EcdsaP256)
+                .unwrap()
+                .serialize_der()
+        };
+        let (old, new) = (new_key(), new_key());
+        store.save_key("web", &old, None).unwrap();
+        // A directory in the way of the certificate.
+        std::fs::create_dir_all(dir.path().join("web/certificate.pem/x")).unwrap();
+        assert!(store.replace("web", &new, None, "chain").is_err());
+        let text = store.read("web", KEY).unwrap().unwrap();
+        assert_eq!(*decrypt_key(&text, None).unwrap(), old);
+    }
+
+    #[test]
+    fn a_taken_name_is_not_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        assert!(store.check_free("web").is_ok());
+        store.save_chain("web", "certificate").unwrap();
+        assert!(matches!(
+            store.check_free("web"),
+            Err(StoreError::NameTaken(_))
+        ));
+    }
+
+    #[test]
+    fn names_cannot_leave_the_directory() {
+        for name in ["", "..", "a/b", "-x", ".hidden", "a b"] {
+            assert!(check_name(name).is_err(), "{name}");
+        }
+    }
+}

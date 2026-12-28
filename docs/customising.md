@@ -1,0 +1,75 @@
+# Customising
+
+All of this is in the section *Settings*. Changes apply and are saved at once.
+
+## Appearance
+
+Light, dark or as the desktop; accent colour, spacing, text size and corners. The program
+tells you when the accent colour is hard to see, and suggests a similar one.
+
+Save an appearance under a name to come back to it. *Export* writes it to a file that others
+can import:
+
+```toml
+name = "Sea"
+
+[appearance]
+theme = "dark"          # system, light, dark
+accent = [0, 140, 160]  # red, green, blue
+density = "compact"     # comfortable, compact
+corner_radius = 4       # 0 to 20
+font_size = 15.0        # 10 to 24
+```
+
+Values that are missing have their usual setting.
+
+## Sidebar and dashboard
+
+Hide sections that you do not need, and move the others within their group. A hidden section
+still opens through `Ctrl+K`. The settings themselves are always visible.
+
+## Shortcuts
+
+Choose a shortcut in the list, then press the new keys. `Escape` cancels. A shortcut needs
+`Ctrl`, `Alt` or a function key. The list shows when two actions share one.
+
+The usual ones:
+
+| Keys | Action |
+|---|---|
+| `Ctrl+K` | search for a section or an action |
+| `F1` or `?` | show the shortcuts |
+| `Ctrl+PageDown`, `Ctrl+PageUp` | next and previous section |
+| `Ctrl+1` to `Ctrl+8` | important sections |
+| `Ctrl+N` | new SSH key |
+| `Ctrl+,` | settings |
+
+On macOS, use the command key instead of `Ctrl`.
+
+Everything works without a mouse: `Tab` and `Shift+Tab` move between controls, `Space` uses
+them, and a frame shows where you are. Controls have names for screen readers.
+
+## The settings file
+
+`keymanager settings --path` prints where it is. You can edit it while the program is closed:
+
+```toml
+terminal = "kitty"
+
+[defaults]
+ssh = "ed25519"
+
+[sidebar]
+order = ["ssh-keys", "hosts", "git-signing"]
+hidden = ["hardware-keys"]
+
+[dashboard]
+hidden = ["first-steps"]
+
+[shortcuts]
+sign = "Ctrl+Shift+S"
+help = ""                # no shortcut
+```
+
+`keymanager settings` prints all settings in use. If the file has a mistake, the program says
+so and does not overwrite it.

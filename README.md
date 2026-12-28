@@ -1,9 +1,11 @@
 # Key Manager
 
-Manages SSH and OpenPGP keys, hosts and SSH configuration, with a graphical interface and a
-command line for scripts. New keys use post-quantum algorithms by default.
+Manages SSH and OpenPGP keys, certificates, signatures and encryption, with a graphical
+interface and a command line for scripts. New keys use post-quantum algorithms by default
+wherever the format allows it.
 
-This is work in progress; see [Status](#status) for what works and what is missing.
+The [guide](docs/README.md) explains each area. See [Status](#status) for what was tested
+and what was not.
 
 ## Run
 
@@ -32,7 +34,22 @@ Without Nix, use `cargo run --release`. On a server, build with
     keymanager git setup --ssh-key id_work            # only shows the change
     keymanager git setup --ssh-key id_work --save
     keymanager git test                               # signs a commit, not kept
+    keymanager keys health                            # weak, exposed or expiring keys
+    keymanager keys rotate id_old                     # replaces a key on all servers
+    keymanager cert authority create home             # private certificate authority
+    keymanager cert issue web --issuer home --for web.example.org
+    keymanager cert acme issue site --for www.example.org   # test server of Let's Encrypt
+    keymanager tls check www.example.org
+    keymanager age generate mine
+    keymanager age encrypt folder -r mine             # writes folder.age
+    keymanager release sign dist --key Me --ssh-key id_work
+    keymanager release verify dist
+    keymanager contacts find alice@example.org        # asks the server of the domain
+    keymanager backup create --recovery --split 3/5   # any 3 of 5 shares open it
     keymanager --json ssh list
+
+`keymanager help` lists all commands. In the graphical interface, Ctrl+K finds every page and
+action, F1 shows the shortcuts, and files can be dropped onto the window.
 
 In scripts, add `--batch` so that a missing value is an error instead of a
 question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
@@ -43,11 +60,14 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
 | 1 | Failure |
 | 2 | Wrong usage |
 | 3 | Signature wrong, or missing |
-| 4 | Signature made with an unknown key |
+| 4 | Signature valid, but nobody confirmed whose key made it |
 | 5 | Passphrase missing or wrong |
 
 ## Good to know
 
+- A signature counts as good only if the key is yours or you confirmed whose it is, for
+  example with `keymanager contacts trust`. Otherwise `verify` ends with 4.
+- The program contacts a server only when you ask for it, and names the server first.
 - The default SSH key type, `ssh-mldsa44-ed25519`, needs OpenSSH 10.6 or
   compatible software on both ends. GnuPG 2.4 cannot use post-quantum keys.
 - OpenPGP keys are kept in the data folder of the application, apart from GnuPG. A
@@ -82,22 +102,32 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
 
 ## Status
 
-| Area | State |
-|---|---|
-| SSH keys, hosts, configuration with backups | Works |
-| OpenPGP keys, exchange with GnuPG | Works |
-| Signing and encryption of files and text | Works |
-| Agent and signing in git, with SSH and OpenPGP keys | Works |
-| Certificates: private authority, requests, inspection, ACME | Library for issuing only |
-| age, folders, minisign, S/MIME, timestamps, PKCS#12, TLS check | Missing |
-| SSH certificates, key health and rotation, activity log | Missing |
-| Encrypted backup, recovery shares, key discovery | Missing |
-| Hardware keys | Missing |
-| Command palette, shortcuts, man pages | Missing |
-| Packages | Nix only; deb, rpm, Arch, AppImage, macOS and Windows are missing |
+Every area below works in the graphical interface and on the command line, and was tested on
+Linux. The tests compare the results with other programs where one exists.
 
-Git cannot sign with X.509 certificates yet. macOS and Windows have never been
-tested.
+| Area | Compared with |
+|---|---|
+| SSH keys, hosts, configuration, certificates, rotation | OpenSSH |
+| OpenPGP keys, signatures, encryption | GnuPG, Sequoia |
+| Agent, and signing in git with SSH, OpenPGP and X.509 | OpenSSH, git |
+| Certificates, S/MIME, timestamps, PKCS#12, TLS check | OpenSSL |
+| ACME | Pebble, the test server of Let's Encrypt |
+| age and minisign, folders, releases | age, minisign, `sha256sum` |
+| Encrypted backup | Sequoia, GNU tar |
+| Recovery shares | nothing else; only our own tests |
+| Security keys and smart cards | simulated devices and OpenSSH |
+
+Not tested yet:
+
+- macOS and Windows, and the packages for them.
+- Real security keys and smart cards.
+- Real public servers: Let's Encrypt, key servers, time servers, GitHub and GitLab.
+- The packages for Debian, Fedora, Arch and the AppImage were not installed on such systems.
+
+Not post-quantum, because the formats or servers do not allow it: ACME certificates, security
+keys and smart cards, and minisign keys unless you choose SLH-DSA, which needs minisign 2.
+
+The project has no licence yet, so nobody else may use or distribute it.
 
 ## Development
 
@@ -112,6 +142,8 @@ file. Release builds leave this feature out:
         cargo run --features offscreen -- gui --render hosts.png --step click:Hosts
 
 The application is in `apps/`, its libraries are in `crates/`. Tests compare our
-results with OpenSSH, GnuPG, Sequoia and OpenSSL. In the development shell a
+results with the programs named above. In the development shell a
 missing reference tool is an error; elsewhere those tests are skipped with a
-message. All tests use temporary directories instead of your own keys.
+message. All tests use temporary directories instead of your own keys. One test of agent
+forwarding makes `sshd` create a socket in `~/.ssh/agent` for a moment, because its place
+cannot be changed.

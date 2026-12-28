@@ -85,3 +85,25 @@ fn completions_are_available_for_bash() {
         .unwrap();
     assert!(String::from_utf8_lossy(&output.stdout).contains("keymanager"));
 }
+
+#[test]
+fn manual_pages_cover_every_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = Command::cargo_bin("keymanager").unwrap();
+    let command = command.args(["man", "--dir"]).arg(dir.path());
+    command.assert().success();
+    for name in ["keymanager", "keymanager-ssh-generate", "keymanager-sign"] {
+        let page = std::fs::read_to_string(dir.path().join(format!("{name}.1"))).unwrap();
+        assert!(page.contains(".SH NAME"), "{name}");
+    }
+    assert!(!dir.path().join("keymanager-man.1").exists());
+}
+
+#[test]
+fn manual_pages_need_an_existing_directory() {
+    let mut command = Command::cargo_bin("keymanager").unwrap();
+    command
+        .args(["man", "--dir", "/nonexistent/dir"])
+        .assert()
+        .code(1);
+}

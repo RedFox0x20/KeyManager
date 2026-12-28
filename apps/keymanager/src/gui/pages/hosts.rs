@@ -5,10 +5,10 @@ use super::{Page, Shared};
 use crate::cli::ssh::{client, explain};
 use crate::gui::widgets::{card, page_header, primary_button, text_field};
 use crate::gui::worker::Task;
+use crate::rotation::user_files;
 use egui::{ComboBox, RichText, Ui};
 use egui_phosphor::regular as icon;
-use km_ssh::config::{Document, Scope, check_host_name};
-use km_ssh::config_file::ConfigFile;
+use km_ssh::config::{Scope, check_host_name};
 use km_ssh::session::{Outcome, TestReport};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -31,9 +31,8 @@ pub struct Hosts {
 
 fn load(shared: &Shared) -> Result<Vec<HostRow>, String> {
     let mut rows = Vec::new();
-    for path in [shared.paths.ssh_config(), shared.paths.ssh_hosts()] {
-        let file = ConfigFile::open(path).map_err(|e| e.to_string())?;
-        for section in Document::parse(file.text()).sections() {
+    for file in user_files(&shared.paths).map_err(|e| e.to_string())? {
+        for section in file.document.sections() {
             let Scope::Host(names) = &section.scope else {
                 continue;
             };
@@ -58,7 +57,7 @@ fn load(shared: &Shared) -> Result<Vec<HostRow>, String> {
 }
 
 /// Runs one of our own commands in a terminal, where it can ask for passwords.
-fn in_terminal(shared: &mut Shared, arguments: &[&str]) {
+pub(super) fn in_terminal(shared: &mut Shared, arguments: &[&str]) {
     if !shared.may_open_windows {
         shared
             .notices
@@ -85,13 +84,17 @@ impl Hosts {
             "Hosts",
             "Sessions open in your terminal and use OpenSSH.",
         );
+        let is_requested = shared.take_request(Page::Hosts).is_some();
         card(ui, "Connect", |ui| {
-            text_field(
+            let field = text_field(
                 ui,
                 "Host or user@host",
                 &mut self.quick,
                 "me@server.example.org",
             );
+            if is_requested {
+                field.request_focus();
+            }
             let ready = check_host_name(self.quick.trim()).is_ok();
             ui.horizontal(|ui| {
                 if primary_button(ui, format!("{}  Connect", icon::TERMINAL_WINDOW), ready) {
@@ -133,14 +136,16 @@ impl Hosts {
             }
             self.key_exists = names.contains(&self.key);
             if !names.is_empty() {
-                ui.label("Key to install");
+                let caption = ui.label("Key to install");
                 ComboBox::from_id_salt("deploy-key")
                     .selected_text(&self.key)
                     .show_ui(ui, |ui| {
                         for name in names {
                             ui.selectable_value(&mut self.key, name.clone(), name);
                         }
-                    });
+                    })
+                    .response
+                    .labelled_by(caption.id);
             }
         });
 
@@ -150,7 +155,9 @@ impl Hosts {
                 ui.label(error);
             }
             Ok(rows) if rows.is_empty() => {
-                ui.label("Your configuration names no hosts yet.");
+                card(ui, "No hosts yet", |ui| {
+                    ui.label("Add the servers that you use on the page SSH config.");
+                });
             }
             Ok(rows) => {
                 for row in rows {

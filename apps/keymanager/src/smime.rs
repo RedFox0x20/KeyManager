@@ -1,0 +1,742 @@
+//! What the command line, the graphical interface and the program for git have
+//! in common when they use certificates.
+
+use crate::dates;
+use crate::messages::printable;
+use anyhow::{Context as _, Result, bail};
+use km_platform::paths::Paths;
+use km_x509::chain::{Authorities, Certificate, Purpose, Trust, check as check_trust};
+use km_x509::cms::{
+    self, Cipher, CmsError, Envelope, Kind, Placement, Recipient, Signer, Verdict, mail,
+    mail::Format,
+};
+use km_x509::inspect::read_revocation_lists;
+use km_x509::store::{Entry, PrivatePart, Store};
+use km_x509::timestamp::Timestamp;
+use km_x509::trust::{Revocation, Trusted};
+use secrecy::SecretString;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
+
+/// The current time in seconds since 1970.
+pub fn now() -> u64 {
+    let time = SystemTime::now().duration_since(UNIX_EPOCH);
+    time.map_or(0, |time| time.as_secs())
+}
+
+/// Shows a time to the second, in the user's time zone.
+pub fn exact_time(seconds: u64) -> String {
+    let time = i64::try_from(seconds).ok();
+    time.and_then(|time| jiff::Timestamp::from_second(time).ok())
+        .map_or_else(
+            || "unknown".to_owned(),
+            |time| {
+                let time = time.to_zoned_datetime(jiff::tz::TimeZone::system());
+                time.strftime("%Y-%m-%d %H:%M:%S %Z").to_string()
+            },
+        )
+}
+
+/// What a signature or timestamp means for the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Outcome {
+    /// Genuine, and a trusted authority vouches for the signer.
+    Trusted,
+    /// Intact, but nobody trusted vouches for the signer.
+    UnknownSigner,
+    /// Intact, but a certificate has expired.
+    Expired,
+    /// Not to be relied on.
+    Invalid,
+}
+
+/// The result of checking a signature or timestamp, in words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Report {
+    pub outcome: Outcome,
+    pub summary: String,
+    /// Name in the certificate of the signer.
+    pub signer: Option<String>,
+    pub issuer: Option<String>,
+    /// Fingerprint of the certificate.
+    pub fingerprint: Option<String>,
+    /// Time in seconds since 1970. Only a timestamp proves it; a signature
+    /// merely states it.
+    pub time: Option<u64>,
+    /// What is known about the revocation of the certificate.
+    pub revocation: Option<String>,
+    /// Mail addresses that the certificate confirms. `None` for timestamps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emails: Option<Vec<String>>,
+    /// What the user should notice about the sender of a mail.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// Whether the signature fits the contents.
+    #[serde(skip)]
+    pub intact: bool,
+}
+
+impl Report {
+    fn new(certificate: Option<&Certificate>, outcome: Outcome, summary: String) -> Self {
+        Self {
+            outcome,
+            summary,
+            signer: certificate.map(|c| printable(&c.name)),
+            issuer: certificate.map(|c| printable(&c.issuer)),
+            fingerprint: certificate.map(Certificate::fingerprint),
+            time: None,
+            revocation: None,
+            emails: None,
+            warning: None,
+            intact: false,
+        }
+    }
+
+    /// Everything below the summary.
+    pub fn details(&self) -> String {
+        match &self.warning {
+            Some(warning) => format!("Warning: {warning}\n{}", self.facts()),
+            None => self.facts(),
+        }
+    }
+
+    /// The certificate and the time.
+    pub fn facts(&self) -> String {
+        let mut lines = Vec::new();
+        if let Some(emails) = &self.emails {
+            let list = if emails.is_empty() {
+                "none".to_owned()
+            } else {
+                emails.join(", ")
+            };
+            lines.push(format!("Certified addresses: {list}"));
+        }
+        if let Some(time) = self.time {
+            lines.push(format!("Time: {}", exact_time(time)));
+        }
+        if let Some(issuer) = &self.issuer {
+            lines.push(format!("Issued by: {issuer}"));
+        }
+        if let Some(fingerprint) = &self.fingerprint {
+            lines.push(format!("Certificate: {fingerprint}"));
+        }
+        if let Some(revocation) = &self.revocation {
+            lines.push(format!("Revocation: {revocation}"));
+        }
+        lines.join("\n")
+    }
+
+    /// Compares the certificate with the sender whom a mail names. Anyone can
+    /// write any sender, and most programs show only that one.
+    fn check_sender(&mut self, sender: &[String]) {
+        let Some(emails) = self.emails.as_ref().filter(|_| self.intact) else {
+            return;
+        };
+        let is_certified = |address: &String| {
+            let address = printable(address);
+            emails.iter().any(|own| own.eq_ignore_ascii_case(&address))
+        };
+        if !sender.is_empty() && sender.iter().all(is_certified) {
+            return;
+        }
+        let names: Vec<_> = sender
+            .iter()
+            .filter(|address| !address.is_empty())
+            .map(|address| printable(address))
+            .collect();
+        self.warning = Some(if names.is_empty() {
+            "the sender of the mail cannot be read, so it may be someone else than the signer."
+                .to_owned()
+        } else {
+            format!(
+                "the mail claims to come from {}, which the certificate does not confirm.",
+                names.join(", ")
+            )
+        });
+        if self.outcome == Outcome::Trusted {
+            self.outcome = Outcome::UnknownSigner;
+            let name = self.signer.as_deref().unwrap_or("someone unknown");
+            self.summary = format!("Signed by {name}, who is not the sender of the mail.");
+        }
+    }
+}
+
+/// Combines several signatures: one wrong signature spoils the result, and one
+/// that is trusted is enough.
+pub fn overall(reports: &[Report]) -> Outcome {
+    let has = |outcome| reports.iter().any(|report| report.outcome == outcome);
+    if reports.is_empty() || has(Outcome::Invalid) {
+        Outcome::Invalid
+    } else if has(Outcome::Trusted) {
+        Outcome::Trusted
+    } else if has(Outcome::Expired) {
+        Outcome::Expired
+    } else {
+        Outcome::UnknownSigner
+    }
+}
+
+/// Says whether there was any information about revocation. A revoked
+/// certificate is a result of its own.
+pub fn describe_revocation(revocation: &Revocation) -> Option<String> {
+    match revocation {
+        Revocation::NotRevoked => Some("not revoked".to_owned()),
+        Revocation::Unknown => Some("no list to check".to_owned()),
+        Revocation::UnknownAuthority(name) => Some(format!(
+            "no list to check for the authority {}",
+            printable(name)
+        )),
+        Revocation::Revoked(_) => Some("revoked".to_owned()),
+        Revocation::Outdated => Some("the list is out of date".to_owned()),
+        Revocation::NotApplicable | Revocation::TooManyIssuers => None,
+    }
+}
+
+fn name_of(certificate: Option<&Certificate>) -> String {
+    certificate.map_or_else(|| "someone unknown".to_owned(), |c| printable(&c.name))
+}
+
+fn describe(signature: &cms::Signature) -> Report {
+    let certificate = signature.certificate.as_ref();
+    let name = name_of(certificate);
+    let (outcome, summary) = match &signature.verdict {
+        Verdict::Trusted => (Outcome::Trusted, format!("Valid signature by {name}.")),
+        Verdict::UnknownSigner => (
+            Outcome::UnknownSigner,
+            format!("Intact, but no authority that you trust vouches for {name}."),
+        ),
+        Verdict::Expired { when_signed: true } => (
+            Outcome::Expired,
+            format!(
+                "Intact, but the certificate of {name} has expired since. Only the signer says \
+                 that it was made before that."
+            ),
+        ),
+        Verdict::Expired { when_signed: false } => (
+            Outcome::Expired,
+            format!("Made with the certificate of {name} after it had expired."),
+        ),
+        Verdict::Revoked(reason) | Verdict::Invalid(reason) => (
+            Outcome::Invalid,
+            format!("NOT VALID: {}.", printable(reason)),
+        ),
+    };
+    Report {
+        emails: certificate.map(|c| c.emails.iter().map(|email| printable(email)).collect()),
+        revocation: certificate.and_then(|_| describe_revocation(&signature.revocation)),
+        time: signature.time,
+        intact: signature.intact,
+        ..Report::new(certificate, outcome, summary)
+    }
+}
+
+/// Puts the result of checking a timestamp in words.
+pub fn describe_timestamp(timestamp: &Timestamp) -> Report {
+    let certificate = timestamp.certificate.as_ref();
+    let name = name_of(certificate);
+    let time = exact_time(timestamp.time);
+    let (outcome, summary) = match &timestamp.verdict {
+        Verdict::Trusted => (
+            Outcome::Trusted,
+            format!("The file existed on {time}. {name} confirms it."),
+        ),
+        Verdict::UnknownSigner => (
+            Outcome::UnknownSigner,
+            format!(
+                "{name} states that the file existed on {time}, but no authority that you trust \
+                 vouches for that server."
+            ),
+        ),
+        Verdict::Expired { when_signed } => (
+            Outcome::Expired,
+            format!(
+                "{name} states that the file existed on {time}. Its certificate {}, so this is \
+                 no longer proof.",
+                if *when_signed {
+                    "has expired since"
+                } else {
+                    "was not valid then"
+                }
+            ),
+        ),
+        Verdict::Revoked(reason) | Verdict::Invalid(reason) => (
+            Outcome::Invalid,
+            format!("NOT VALID: {}.", printable(reason)),
+        ),
+    };
+    Report {
+        revocation: certificate.and_then(|_| describe_revocation(&timestamp.revocation)),
+        time: Some(timestamp.time),
+        intact: outcome != Outcome::Invalid,
+        ..Report::new(certificate, outcome, summary)
+    }
+}
+
+pub fn store(paths: &Paths) -> Store {
+    Store::new(paths.certificates())
+}
+
+/// The list of authorities that the user trusts for signatures.
+pub fn authorities(paths: &Paths) -> Authorities {
+    Authorities::below(paths.data())
+}
+
+/// Reads the certificates in a file.
+pub fn read_file(file: &Path) -> Result<Vec<Certificate>> {
+    let data = std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+    Certificate::read_all(&data).with_context(|| format!("cannot use {}", file.display()))
+}
+
+/// Finds a certificate and those of its issuers by the name under which it is
+/// stored, or else in a file.
+pub fn find(paths: &Paths, name: &str) -> Result<Vec<Certificate>> {
+    match store(paths).get(name) {
+        Ok(entry) if !entry.chain.is_empty() => Ok(Certificate::read_all(entry.chain.as_bytes())?),
+        Ok(_) => bail!("`{name}` is only a request and has no certificate yet"),
+        Err(_) if Path::new(name).is_file() => read_file(Path::new(name)),
+        Err(_) => bail!("there is neither a stored certificate nor a file named `{name}`"),
+    }
+}
+
+/// A stored certificate.
+#[derive(Debug, Clone)]
+pub struct Stored {
+    /// Name in the store.
+    pub name: String,
+    pub certificate: Certificate,
+    pub private: PrivatePart,
+}
+
+impl Stored {
+    /// Whether signatures can be made with it now.
+    pub fn can_sign(&self) -> bool {
+        self.private != PrivatePart::Missing
+            && !self.certificate.is_authority
+            && self.certificate.is_valid_at(now())
+            && self.certificate.check_use(Purpose::Message).is_ok()
+            && ["ML-DSA", "ECDSA", "RSA"]
+                .iter()
+                .any(|kind| self.certificate.algorithm.starts_with(kind))
+    }
+}
+
+fn read_entry(entry: Entry) -> Option<Stored> {
+    let mut chain = Certificate::read_all(entry.chain.as_bytes()).ok()?;
+    Some(Stored {
+        name: entry.name,
+        certificate: chain.remove(0),
+        private: entry.private,
+    })
+}
+
+/// All stored certificates, without requests that wait for theirs.
+pub fn stored(paths: &Paths) -> Result<Vec<Stored>> {
+    let entries = store(paths).list()?;
+    Ok(entries.into_iter().filter_map(read_entry).collect())
+}
+
+/// Finds one's own certificate by its stored name, fingerprint or address.
+pub fn find_own(paths: &Paths, query: &str) -> Result<Stored> {
+    find_suitable(paths, query, Ok)
+}
+
+/// Like [`find_own`], but if several certificates have the address, only those
+/// that can sign now count.
+pub fn find_signing(paths: &Paths, query: &str) -> Result<Stored> {
+    find_suitable(paths, query, |found| keep_signing(paths, found))
+}
+
+/// Drops the certificates that cannot sign now, and also revoked ones if there
+/// is a choice.
+fn keep_signing(paths: &Paths, mut own: Vec<Stored>) -> Result<Vec<Stored>> {
+    own.retain(Stored::can_sign);
+    if own.len() > 1 {
+        let known = revocations(paths, &[])?;
+        own.retain(|own| {
+            let state = known.revocation(&own.certificate, &[], now());
+            !matches!(state, Revocation::Revoked(_))
+        });
+    }
+    Ok(own)
+}
+
+fn find_suitable(
+    paths: &Paths,
+    query: &str,
+    narrow: impl FnOnce(Vec<Stored>) -> Result<Vec<Stored>>,
+) -> Result<Stored> {
+    let all = stored(paths)?;
+    let own = || all.iter().filter(|c| c.private != PrivatePart::Missing);
+    if let Some(found) = own().find(|c| c.name == query) {
+        return Ok(found.clone());
+    }
+    let digits: String = query.chars().filter(|c| *c != ':').collect();
+    let digits = digits.to_ascii_uppercase();
+    let found = own().filter(|c| {
+        let certificate = &c.certificate;
+        (digits.len() >= 8 && certificate.fingerprint().starts_with(&digits))
+            || certificate
+                .emails
+                .iter()
+                .any(|own| own.eq_ignore_ascii_case(query))
+    });
+    let mut found: Vec<_> = found.cloned().collect();
+    if found.len() > 1 {
+        found = narrow(found)?;
+    }
+    let mut found = found.into_iter();
+    match (found.next(), found.next()) {
+        (Some(found), None) => Ok(found),
+        (None, _) => bail!("there is no certificate of yours named `{query}`"),
+        (Some(_), Some(_)) => bail!("several certificates match `{query}`; use the name"),
+    }
+}
+
+/// The certificate to sign with: the one asked for, or the only one.
+pub fn signing_certificate(paths: &Paths, query: Option<&str>) -> Result<Stored> {
+    if let Some(query) = query {
+        return find_signing(paths, query);
+    }
+    let mut own = keep_signing(paths, stored(paths)?)?.into_iter();
+    match (own.next(), own.next()) {
+        (Some(own), None) => Ok(own),
+        (None, _) => {
+            bail!(
+                "you have no certificate to sign with; create one with `keymanager cert issue` or \
+                 import one with `keymanager smime import`"
+            )
+        }
+        (Some(_), Some(_)) => bail!("you have several certificates; name one"),
+    }
+}
+
+/// What our own authorities and the lists in the files revoked, without
+/// trusting anyone.
+pub fn revocations(paths: &Paths, lists: &[PathBuf]) -> Result<Trusted> {
+    let mut trusted = Trusted::from_store(&store(paths))
+        .context("cannot find out which certificates were revoked")?;
+    for file in lists {
+        let data =
+            std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+        let found = read_revocation_lists(&data)
+            .with_context(|| format!("cannot use {}", file.display()))?;
+        trusted.lists.extend(found);
+    }
+    Ok(trusted)
+}
+
+/// Everyone who may vouch for signers: the user's list, the given files, and
+/// certificates whose private keys are here. Also what is known about revoked
+/// certificates, with the lists in the files.
+pub fn trusted(paths: &Paths, files: &[PathBuf], lists: &[PathBuf]) -> Result<Trusted> {
+    let mut result = revocations(paths, lists)?;
+    let mut trusted = authorities(paths).list()?;
+    for file in files {
+        trusted.extend(read_file(file)?);
+    }
+    let own = stored(paths)?.into_iter();
+    trusted.extend(
+        own.filter(|c| c.private != PrivatePart::Missing)
+            .map(|c| c.certificate),
+    );
+    result.authorities = trusted;
+    Ok(result)
+}
+
+/// Fails if a certificate, or an authority above it, was revoked.
+pub fn check_revoked(paths: &Paths, chain: &[Certificate]) -> Result<()> {
+    let Some(own) = chain.first() else {
+        return Ok(());
+    };
+    let known = revocations(paths, &[])?;
+    if let Revocation::Revoked(reason) = known.revocation(own, chain, now()) {
+        bail!("{}, so nobody should accept it", printable(&reason));
+    }
+    Ok(())
+}
+
+/// Loads a stored key for signing. Revoked certificates are refused.
+pub fn signer(paths: &Paths, name: &str, passphrase: Option<&SecretString>) -> Result<Signer> {
+    let store = store(paths);
+    let chain = find(paths, name)?;
+    if let Some(Err(reason)) = chain.first().map(|own| own.check_use(Purpose::Message)) {
+        bail!("cannot sign with the certificate `{name}`: {reason}");
+    }
+    check_revoked(paths, &chain)?;
+    let key = store.load_key(name, passphrase)?;
+    Ok(Signer::new(&store.get(name)?.chain, &key)?)
+}
+
+/// Makes a signature. In a mail, the data becomes a readable part of it unless
+/// it is `Attached`.
+pub fn sign(signer: &Signer, data: &[u8], placement: Placement, format: Format) -> Result<Vec<u8>> {
+    if format == Format::Mail {
+        return sign_mail(signer, &mail::part(data), placement);
+    }
+    let message = cms::sign(signer, data, placement, now())?;
+    encode(message, format)
+}
+
+fn sign_mail(signer: &Signer, part: &[u8], placement: Placement) -> Result<Vec<u8>> {
+    let message = cms::sign(signer, part, placement, now())?;
+    Ok(match placement {
+        Placement::Detached => mail::write_signed(part, &message, signer.mail_hash()),
+        Placement::Attached => mail::write(&message)?.into_bytes(),
+    })
+}
+
+fn encode(message: Vec<u8>, format: Format) -> Result<Vec<u8>> {
+    Ok(match format {
+        Format::Der => message,
+        Format::Pem => cms::to_pem(&message).into_bytes(),
+        Format::Mail => mail::write(&message)?.into_bytes(),
+    })
+}
+
+/// A message whose signatures were checked.
+pub struct Checked {
+    pub reports: Vec<Report>,
+    /// What was signed, if it was in the message.
+    pub contents: Option<Zeroizing<Vec<u8>>>,
+}
+
+/// Checks the signatures of a message. `file` is what was signed if that is
+/// separate.
+pub fn verify(data: &[u8], file: Option<&[u8]>, trusted: &Trusted) -> Result<Checked> {
+    verify_from(data, file, None, trusted)
+}
+
+/// Like [`verify`]. `sender` is what the mail around an encrypted message says.
+fn verify_from(
+    data: &[u8],
+    file: Option<&[u8]>,
+    sender: Option<&[String]>,
+    trusted: &Trusted,
+) -> Result<Checked> {
+    let found = mail::read(data)?;
+    if cms::kind(&found.message) == Some(Kind::Encrypted) {
+        bail!("this message is encrypted, so it has to be decrypted first");
+    }
+    if file.is_some() && found.content.is_some() {
+        bail!("this mail already contains what was signed");
+    }
+    let detached = found.content.as_deref().or(file);
+    let signed = cms::verify(&found.message, detached, trusted, now())?;
+    let contents = signed.content.or(found.content).map(|contents| {
+        let unpacked = match found.format {
+            Format::Mail => mail::contents(&contents),
+            Format::Der | Format::Pem => None,
+        };
+        Zeroizing::new(unpacked.unwrap_or(contents))
+    });
+    let mut reports: Vec<_> = signed.signatures.iter().map(describe).collect();
+    let senders: Vec<_> = [sender, found.sender.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    if !senders.is_empty() {
+        let sender = senders.concat();
+        for report in &mut reports {
+            report.check_sender(&sender);
+        }
+    }
+    Ok(Checked { reports, contents })
+}
+
+/// Finds the certificate of a recipient, with warnings about its use.
+pub fn recipient(paths: &Paths, name: &str) -> Result<(Recipient, Vec<String>)> {
+    let mut chain = find(paths, name)?;
+    let recipient = match Recipient::new(chain.remove(0)) {
+        Err(error @ CmsError::CannotEncrypt { .. }) => bail!(
+            "{error}. Your own authority can issue one with `keymanager cert issue NAME --issuer \
+             AUTHORITY --for ADDRESS --usage email --algorithm ml-kem-768`, \
+             or on the page Certificates of the application"
+        ),
+        result => result?,
+    };
+    let certificate = recipient.certificate();
+    let owner = printable(&certificate.name);
+    let mut warnings = Vec::new();
+    let trusted = trusted(paths, &[], &[])?;
+    let (trust, _) = check_trust(certificate, &chain, &trusted, Purpose::Encryption, now());
+    match trust {
+        Trust::Trusted => {}
+        Trust::Unknown => warnings.push(format!(
+            "No authority that you trust vouches for the certificate of {owner}. Compare its \
+             fingerprint with the owner: {}",
+            certificate.fingerprint()
+        )),
+        Trust::Expired => warnings.push(format!("The certificate of {owner} has expired.")),
+        Trust::Revoked(reason) => bail!(
+            "cannot encrypt for {owner}: {}. Ask for a new certificate",
+            printable(&reason)
+        ),
+        Trust::Refused(reason) => bail!("the certificate of {owner} cannot be used: {reason}"),
+    }
+    if !recipient.is_meant_for_encryption() {
+        warnings.push(format!(
+            "The certificate of {owner} does not allow encryption, so other programs may refuse \
+             to open the message."
+        ));
+    }
+    if !recipient.strength().is_quantum_safe() {
+        warnings.push(format!(
+            "Not post-quantum, because of the {} key of {owner}. Someone who records this \
+             message now could read it with a future quantum computer.",
+            certificate.algorithm
+        ));
+    }
+    Ok((recipient, warnings))
+}
+
+/// What is wrong with encryption for older software.
+pub const NO_PROTECTION: &str = "This older encryption does not protect against changes. Someone \
+                                 could alter the message without anyone noticing.";
+
+/// Encrypts data, and signs it before if there is a signer.
+pub fn encrypt(
+    recipients: &[Recipient],
+    signer: Option<&Signer>,
+    data: &[u8],
+    cipher: Cipher,
+    format: Format,
+) -> Result<Vec<u8>> {
+    let inner = Zeroizing::new(match (format, signer) {
+        (Format::Mail, None) => mail::part(data),
+        (Format::Mail, Some(signer)) => sign_mail(signer, &mail::part(data), Placement::Detached)?,
+        (_, None) => data.to_vec(),
+        (_, Some(signer)) => cms::sign(signer, data, Placement::Attached, now())?,
+    });
+    encode(cms::encrypt(recipients, &inner, cipher)?, format)
+}
+
+/// An encrypted message.
+pub struct Sealed {
+    envelope: Envelope,
+    format: Format,
+    /// Who sent the mail, according to itself.
+    sender: Option<Vec<String>>,
+}
+
+/// What an encrypted message contained.
+pub struct Opened {
+    pub contents: Zeroizing<Vec<u8>>,
+    /// `None` if it was not signed.
+    pub reports: Option<Vec<Report>>,
+}
+
+impl Sealed {
+    pub fn read(data: &[u8]) -> Result<Self> {
+        let found = mail::read(data)?;
+        if cms::kind(&found.message) == Some(Kind::Signed) {
+            bail!("this message is only signed and not encrypted");
+        }
+        Ok(Self {
+            envelope: Envelope::read(&found.message)?,
+            format: found.format,
+            sender: found.sender,
+        })
+    }
+
+    pub const fn is_authenticated(&self) -> bool {
+        self.envelope.is_authenticated()
+    }
+
+    /// Finds one's own certificate that opens the message.
+    pub fn find_own(&self, paths: &Paths, query: Option<&str>) -> Result<Stored> {
+        if let Some(query) = query {
+            return find_suitable(paths, query, |mut found| {
+                found.retain(|c| self.envelope.is_for(&c.certificate));
+                Ok(found)
+            });
+        }
+        stored(paths)?
+            .into_iter()
+            .find(|c| c.private != PrivatePart::Missing && self.envelope.is_for(&c.certificate))
+            .context("you do not have a certificate that opens this message")
+    }
+
+    /// Decrypts the message. With `unpack`, a signed message inside is checked
+    /// and replaced by its contents.
+    pub fn open(
+        &self,
+        own: &Stored,
+        passphrase: Option<&SecretString>,
+        unpack: bool,
+        paths: &Paths,
+    ) -> Result<Opened> {
+        let key = store(paths).load_key(&own.name, passphrase)?;
+        let contents = self.envelope.open(&own.certificate, &key)?;
+        if !unpack {
+            return Ok(Opened {
+                contents,
+                reports: None,
+            });
+        }
+        let is_signed = mail::read(&contents)
+            .is_ok_and(|found| cms::kind(&found.message) == Some(Kind::Signed));
+        if is_signed {
+            let trusted = trusted(paths, &[], &[])?;
+            match verify_from(&contents, None, self.sender.as_deref(), &trusted) {
+                Ok(Checked {
+                    reports,
+                    contents: Some(contents),
+                }) => {
+                    return Ok(Opened {
+                        contents,
+                        reports: Some(reports),
+                    });
+                }
+                // Only a signature was sent, without the file.
+                Ok(_) => {}
+                Err(error) if matches!(error.downcast_ref(), Some(CmsError::ContentNeeded)) => {}
+                Err(error) => {
+                    return Err(error.context("the signature in this message cannot be checked"));
+                }
+            }
+        }
+        let unpacked = match self.format {
+            Format::Mail => mail::contents(&contents).map(Zeroizing::new),
+            Format::Der | Format::Pem => None,
+        };
+        Ok(Opened {
+            contents: unpacked.unwrap_or(contents),
+            reports: None,
+        })
+    }
+}
+
+/// The signature because of which decrypted contents must be withheld.
+pub fn forged(reports: &[Report]) -> Option<&Report> {
+    reports.iter().find(|report| !report.intact)
+}
+
+/// Removes the extension that signing or encrypting added.
+pub fn without_extension(path: &Path) -> Option<PathBuf> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    matches!(extension.as_str(), "p7s" | "p7m" | "tsr").then(|| path.with_extension(""))
+}
+
+/// The usual extension of a message.
+pub const fn extension(format: Format, is_detached: bool) -> &'static str {
+    match format {
+        Format::Mail => "eml",
+        Format::Der | Format::Pem if is_detached => "p7s",
+        Format::Der | Format::Pem => "p7m",
+    }
+}
+
+/// One line about how long a certificate is valid.
+pub fn validity(certificate: &Certificate) -> String {
+    let end = dates::format(certificate.not_after);
+    if certificate.is_valid_at(now()) {
+        format!("valid until {end}")
+    } else if now() > certificate.not_after {
+        format!("expired on {end}")
+    } else {
+        format!("not valid before {}", dates::format(certificate.not_before))
+    }
+}

@@ -1,0 +1,1076 @@
+//! The dialogs that create, sign, store, export, revoke and delete.
+
+use super::{Places, load, scrolling, show_parts};
+use crate::certificates::{last_second, request_parts};
+use crate::dates;
+use crate::gui::pages::{Shared, parts};
+use crate::gui::widgets::{
+    Action, NewPassphrase, SecretInput, buttons, strength_badge, text_field,
+};
+use crate::gui::worker::Task;
+use crate::messages::{printable, write_file};
+use anyhow::{Context as _, Result, bail};
+use egui::{ComboBox, RichText, Ui};
+use km_core::algorithm::CertAlgorithm;
+use km_platform::fs::Access;
+use km_x509::inspect::{self, RequestInfo};
+use km_x509::issue::{self, Issued, Subject, Template, Usage};
+use km_x509::kem;
+use km_x509::manage::{self, Kind, NewKey, Stored};
+use km_x509::name::Name;
+use km_x509::revocation::{self, DEFAULT_LIST_DAYS, MAX_LIST_DAYS, Reason};
+use km_x509::store::{KEY, PrivatePart, Store, StoreError, check_name};
+use secrecy::SecretString;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
+
+const ROOT_LIFETIME: &str = "10y";
+const BELOW_ROOT_LIFETIME: &str = "5y";
+
+/// What a form creates.
+pub enum Purpose {
+    Authority,
+    Certificate,
+    Request,
+    /// A certificate for the request of someone else.
+    Sign(Vec<u8>, Box<RequestInfo>),
+}
+
+/// The passphrase of an authority, if it has one.
+pub struct Unlock {
+    needed: bool,
+    passphrase: SecretInput,
+}
+
+impl Unlock {
+    fn new(authority: &Stored) -> Self {
+        Self {
+            needed: authority.entry.private == PrivatePart::Encrypted,
+            passphrase: SecretInput::default(),
+        }
+    }
+
+    fn show(&mut self, ui: &mut Ui) {
+        if self.needed {
+            self.passphrase.show(ui, "Passphrase of the authority");
+        }
+    }
+
+    fn problem(&self) -> Option<String> {
+        let missing = self.needed && self.passphrase.is_empty();
+        missing.then(|| "Enter the passphrase of the authority.".to_owned())
+    }
+
+    fn take(&mut self) -> Option<SecretString> {
+        self.needed.then(|| self.passphrase.take())
+    }
+}
+
+pub struct Form {
+    purpose: Purpose,
+    name: String,
+    names: String,
+    usages: Vec<Usage>,
+    issuer: Option<String>,
+    unlock: SecretInput,
+    /// How many levels of authorities may follow. `None` is no limit.
+    levels: Option<u8>,
+    expires: String,
+    algorithm: CertAlgorithm,
+    passphrase: NewPassphrase,
+    main_name: String,
+    organization: String,
+    country: String,
+    list_address: String,
+}
+
+pub struct ImportForm {
+    name: String,
+    /// Whether this answers a request that is stored here.
+    answers: bool,
+    certificate: parts::Input,
+    key: parts::FileField,
+    old_passphrase: SecretInput,
+    new_passphrase: NewPassphrase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Content {
+    Chain,
+    Single,
+    Binary,
+    Request,
+    List,
+    Key,
+}
+
+impl Content {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Chain => "Certificate with its issuers",
+            Self::Single => "Only the certificate",
+            Self::Binary => "Only the certificate, in binary form",
+            Self::Request => "Request, to send to an authority",
+            Self::List => "Latest revocation list",
+            Self::Key => "Private key",
+        }
+    }
+
+    fn choices(stored: &Stored) -> Vec<Self> {
+        let mut choices = match stored.kind {
+            Kind::Request => vec![Self::Request],
+            _ => vec![Self::Chain, Self::Single, Self::Binary],
+        };
+        if stored.can_issue() {
+            choices.push(Self::List);
+        }
+        if stored.entry.private != PrivatePart::Missing {
+            choices.push(Self::Key);
+        }
+        choices
+    }
+
+    fn read(self, store: &Store, name: &str) -> Result<Zeroizing<Vec<u8>>> {
+        let first = || -> Result<Vec<u8>> {
+            let chain = store.get(name)?.chain;
+            Ok(inspect::read_certificates(chain.as_bytes())?.swap_remove(0))
+        };
+        Ok(Zeroizing::new(match self {
+            Self::Chain => store.get(name)?.chain.into_bytes(),
+            Self::Single => issue::certificate_pem(&first()?).into_bytes(),
+            Self::Binary => first()?,
+            Self::Request => manage::request_of(store, name)?
+                .context("the request is missing")?
+                .into_bytes(),
+            Self::List => revocation::latest(store, name)?
+                .context("this authority has no revocation list yet")?
+                .into_bytes(),
+            Self::Key => store
+                .read(name, KEY)?
+                .ok_or_else(|| StoreError::NoPrivateKey(name.to_owned()))?
+                .into_bytes(),
+        }))
+    }
+}
+
+/// The request that was read, and what it says.
+type ReadRequest = Task<Result<(Vec<u8>, Box<RequestInfo>), String>>;
+
+pub enum Dialog {
+    Create(Box<Form>),
+    /// Asks for the request of someone else, before the form is shown.
+    ReadRequest {
+        issuer: String,
+        input: parts::Input,
+        work: Option<ReadRequest>,
+    },
+    Import(Box<ImportForm>),
+    Revoke {
+        name: String,
+        chain: String,
+        authority: String,
+        reason: Reason,
+        days: String,
+        unlock: Unlock,
+    },
+    RevocationList {
+        authority: String,
+        days: String,
+        unlock: Unlock,
+    },
+    Export {
+        name: String,
+        choices: Vec<Content>,
+        content: Content,
+        encrypted: bool,
+        path: String,
+    },
+    Delete {
+        name: String,
+        kind: Kind,
+        has_key: bool,
+        typed: String,
+    },
+}
+
+impl Dialog {
+    pub fn create(purpose: Purpose, algorithm: CertAlgorithm, all: &[Stored]) -> Self {
+        // A certificate from an authority is better than one nobody vouches for,
+        // and a root should be used as rarely as possible.
+        let is_root = |stored: &&Stored| {
+            let info = stored.certificate.as_ref();
+            info.is_none_or(|info| info.self_signed)
+        };
+        let first = all
+            .iter()
+            .filter(|stored| is_issuer(stored))
+            .min_by_key(is_root);
+        let issuer = matches!(purpose, Purpose::Certificate)
+            .then(|| first.map(|stored| stored.entry.name.clone()))
+            .flatten();
+        let expires = match purpose {
+            Purpose::Authority => ROOT_LIFETIME,
+            _ => "1y",
+        };
+        Self::Create(Box::new(Form {
+            purpose,
+            name: String::new(),
+            names: String::new(),
+            usages: vec![Usage::Server],
+            issuer,
+            unlock: SecretInput::default(),
+            levels: None,
+            expires: expires.to_owned(),
+            algorithm,
+            passphrase: NewPassphrase::default(),
+            main_name: String::new(),
+            organization: String::new(),
+            country: String::new(),
+            list_address: String::new(),
+        }))
+    }
+
+    /// Continues with the form once the request was read.
+    fn sign(issuer: &str, der: Vec<u8>, info: Box<RequestInfo>, all: &[Stored]) -> Self {
+        let names = info.names.join(", ");
+        let main_name = info.common_name.clone().unwrap_or_default();
+        let asks_for = |usage: &Usage| {
+            let label = usage.label();
+            info.usages
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(label))
+        };
+        let usages: Vec<_> = Usage::ALL.into_iter().filter(asks_for).collect();
+        let purpose = Purpose::Sign(der, info);
+        let mut dialog = Self::create(purpose, CertAlgorithm::default(), all);
+        if let Self::Create(form) = &mut dialog {
+            form.issuer = Some(issuer.to_owned());
+            form.names = names;
+            form.main_name = main_name;
+            if !usages.is_empty() {
+                form.usages = usages;
+            }
+        }
+        dialog
+    }
+
+    pub fn read_request(issuer: &str) -> Self {
+        Self::ReadRequest {
+            issuer: issuer.to_owned(),
+            input: parts::Input::default(),
+            work: None,
+        }
+    }
+
+    /// Stores a certificate. `answers` names the request that it answers.
+    pub fn import(answers: Option<String>, file: Option<&Path>) -> Self {
+        let mut certificate = parts::Input::default();
+        if let Some(file) = file {
+            certificate.choose(file);
+        }
+        Self::Import(Box::new(ImportForm {
+            answers: answers.is_some(),
+            name: answers.unwrap_or_default(),
+            certificate,
+            key: parts::FileField::default(),
+            old_passphrase: SecretInput::default(),
+            new_passphrase: NewPassphrase::default(),
+        }))
+    }
+
+    pub fn revoke(stored: &Stored, authority: &Stored) -> Self {
+        Self::Revoke {
+            name: stored.entry.name.clone(),
+            chain: stored.entry.chain.clone(),
+            authority: authority.entry.name.clone(),
+            reason: Reason::default(),
+            days: DEFAULT_LIST_DAYS.to_string(),
+            unlock: Unlock::new(authority),
+        }
+    }
+
+    pub fn revocation_list(authority: &Stored) -> Self {
+        Self::RevocationList {
+            authority: authority.entry.name.clone(),
+            days: DEFAULT_LIST_DAYS.to_string(),
+            unlock: Unlock::new(authority),
+        }
+    }
+
+    pub fn export(stored: &Stored) -> Self {
+        let choices = Content::choices(stored);
+        Self::Export {
+            name: stored.entry.name.clone(),
+            content: choices[0],
+            choices,
+            encrypted: stored.entry.private == PrivatePart::Encrypted,
+            path: String::new(),
+        }
+    }
+
+    pub fn delete(stored: &Stored) -> Self {
+        Self::Delete {
+            name: stored.entry.name.clone(),
+            kind: stored.kind,
+            has_key: stored.entry.private != PrivatePart::Missing,
+            typed: String::new(),
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        all: &[Stored],
+        shared: &mut Shared,
+        places: &Places,
+    ) -> Action {
+        match self {
+            Self::Create(form) => form.show(ui, all, places),
+            Self::ReadRequest {
+                issuer,
+                input,
+                work,
+            } => match read_request(ui, issuer, input, work, shared) {
+                Ok((der, info)) => {
+                    let next = Self::sign(issuer, der, info, all);
+                    *self = next;
+                    Action::None
+                }
+                Err(action) => action,
+            },
+            Self::Import(form) => form.show(ui, shared, places),
+            Self::Revoke {
+                name,
+                chain,
+                authority,
+                reason,
+                days,
+                unlock,
+            } => revoke(ui, [name, chain, authority], reason, days, unlock, places),
+            Self::RevocationList {
+                authority,
+                days,
+                unlock,
+            } => new_list(ui, authority, days, unlock, places),
+            Self::Export {
+                name,
+                choices,
+                content,
+                encrypted,
+                path,
+            } => {
+                show_export_choice(ui, name, choices, content, *encrypted);
+                export(ui, name, *content, path, shared, places)
+            }
+            Self::Delete {
+                name,
+                kind,
+                has_key,
+                typed,
+            } => delete(ui, name, *kind, *has_key, typed, places),
+        }
+    }
+}
+
+/// Whether new certificates can come from this entry.
+fn is_issuer(stored: &Stored) -> bool {
+    stored.can_issue() && stored.revoked.is_none()
+}
+
+/// Reads names that are separated by commas or spaces.
+pub fn read_names(text: &str) -> Result<Vec<Name>, String> {
+    text.split([',', ';', ' ', '\n', '\t'])
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse::<Name>().map_err(|e| format!("{e}.")))
+        .collect()
+}
+
+/// A choice of the kind of key, with its strength and a note.
+pub fn choose_algorithm(ui: &mut Ui, chosen: &mut CertAlgorithm, choices: &[CertAlgorithm]) {
+    let caption = ui.label("Algorithm");
+    ComboBox::from_id_salt("certificate-algorithm")
+        .selected_text(chosen.label())
+        .width(260.0)
+        // Enough for all of them, since hardly anyone would scroll here.
+        .height(400.0)
+        .show_ui(ui, |ui| {
+            for algorithm in choices {
+                ui.selectable_value(chosen, *algorithm, algorithm.label());
+            }
+        })
+        .response
+        .labelled_by(caption.id);
+    ui.horizontal_wrapped(|ui| {
+        strength_badge(ui, chosen.strength());
+        ui.label(RichText::new(chosen.note()).weak());
+    });
+}
+
+/// Tells when the authority ends earlier than the user asked for.
+fn lifetime_note(issued: &Issued) -> String {
+    if issued.shortened {
+        let end = dates::format(issued.not_after);
+        format!(" It ends on {end}, because its authority does.")
+    } else {
+        String::new()
+    }
+}
+
+fn read_days(text: &str) -> Result<u32, String> {
+    let days = text.trim().parse().ok();
+    days.filter(|days| (1..=MAX_LIST_DAYS).contains(days))
+        .ok_or_else(|| format!("Enter the days until the next list, from 1 to {MAX_LIST_DAYS}."))
+}
+
+impl Form {
+    const fn heading(&self) -> &'static str {
+        match self.purpose {
+            Purpose::Authority => "New authority",
+            Purpose::Certificate => "New certificate",
+            Purpose::Request => "New certificate request",
+            Purpose::Sign(..) => "Sign request",
+        }
+    }
+
+    const fn button(&self) -> &'static str {
+        match self.purpose {
+            Purpose::Authority => "Create authority",
+            Purpose::Certificate => "Create certificate",
+            Purpose::Request => "Create request",
+            Purpose::Sign(..) => "Sign",
+        }
+    }
+
+    fn subject(&self) -> Subject {
+        let main = self.main_name.trim();
+        let main = match self.purpose {
+            Purpose::Authority if main.is_empty() => self.name.trim(),
+            _ => main,
+        };
+        Subject {
+            common_name: main.to_owned(),
+            organization: self.organization.trim().to_owned(),
+            country: self.country.trim().to_owned(),
+        }
+    }
+
+    fn template(&self) -> Result<Template, String> {
+        let is_authority = matches!(self.purpose, Purpose::Authority);
+        let not_after = match self.purpose {
+            Purpose::Request => 0,
+            _ => last_second(&self.expires).map_err(|error| format!("Expiry: {error}."))?,
+        };
+        let address = self.list_address.trim();
+        let template = Template {
+            subject: self.subject(),
+            names: if is_authority {
+                Vec::new()
+            } else {
+                read_names(&self.names)?
+            },
+            usages: if is_authority {
+                Vec::new()
+            } else {
+                self.usages.clone()
+            },
+            not_after,
+            revocation_list: (!address.is_empty()).then(|| address.to_owned()),
+        };
+        if !is_authority && template.usages.is_empty() {
+            return Err("Choose what the certificate is used for.".to_owned());
+        }
+        template
+            .check()
+            .map_err(|e| super::sentence(&format!("{e}.")))?;
+        Ok(template)
+    }
+
+    fn needs_passphrase(&self, all: &[Stored]) -> bool {
+        all.iter().any(|stored| {
+            self.issuer.as_ref() == Some(&stored.entry.name)
+                && stored.entry.private == PrivatePart::Encrypted
+        })
+    }
+
+    /// Explains why the form cannot be submitted yet.
+    fn problem(&self, all: &[Stored]) -> Option<String> {
+        if self.name.trim().is_empty() {
+            return Some("Enter a short name for the list here.".to_owned());
+        }
+        if let Err(error) = check_name(self.name.trim()) {
+            return Some(super::sentence(&format!("{error}.")));
+        }
+        if let Err(problem) = self.template() {
+            return Some(problem);
+        }
+        if self.needs_passphrase(all) && self.unlock.is_empty() {
+            return Some("Enter the passphrase of the authority.".to_owned());
+        }
+        match self.purpose {
+            Purpose::Sign(..) => None,
+            _ => self.passphrase.problem().map(str::to_owned),
+        }
+    }
+
+    fn show(&mut self, ui: &mut Ui, all: &[Stored], places: &Places) -> Action {
+        ui.heading(self.heading());
+        scrolling(ui, |ui| self.show_fields(ui, all));
+        let problem = self.problem(all);
+        if let Some(problem) = &problem {
+            ui.label(RichText::new(printable(problem)).weak());
+        }
+        match buttons(ui, self.button(), problem.is_none()) {
+            (true, _) => Action::Close,
+            (_, true) => self.submit(ui, all, places),
+            _ => Action::None,
+        }
+    }
+
+    fn show_fields(&mut self, ui: &mut Ui, all: &[Stored]) {
+        if let Purpose::Sign(_, info) = &self.purpose {
+            ui.label("The request holds this. Only the key is taken over as it is.");
+            show_parts(ui, "request", &request_parts(info));
+            ui.add_space(8.0);
+        }
+        let hint = match self.purpose {
+            Purpose::Authority => "home-authority",
+            _ => "web-server",
+        };
+        text_field(ui, "Name in this list", &mut self.name, hint);
+        match self.purpose {
+            Purpose::Authority => {}
+            _ => self.show_names(ui),
+        }
+        if !matches!(self.purpose, Purpose::Request) {
+            self.show_issuer(ui, all);
+        }
+        if matches!(self.purpose, Purpose::Authority) {
+            self.show_levels(ui);
+        }
+        if !matches!(self.purpose, Purpose::Request) {
+            let hint = "1y, 90d or a date";
+            text_field(ui, "Expires", &mut self.expires, hint);
+        }
+        if !matches!(self.purpose, Purpose::Sign(..)) {
+            self.show_algorithm(ui);
+            self.passphrase.show(ui);
+        }
+        self.show_more(ui);
+    }
+
+    fn show_algorithm(&mut self, ui: &mut Ui) {
+        let is_issued = matches!(self.purpose, Purpose::Certificate) && self.issuer.is_some();
+        let issued_for = is_issued.then_some(&self.usages[..]);
+        let choices: Vec<_> = CertAlgorithm::ALL
+            .iter()
+            .copied()
+            .filter(|algorithm| kem::check(*algorithm, issued_for).is_ok())
+            .collect();
+        if !choices.contains(&self.algorithm) {
+            // The use or the issuer was changed.
+            self.algorithm = CertAlgorithm::default();
+        }
+        choose_algorithm(ui, &mut self.algorithm, &choices);
+    }
+
+    fn show_names(&mut self, ui: &mut Ui) {
+        let hint = "www.example.org, 10.0.0.1";
+        let changed = text_field(ui, "Valid for", &mut self.names, hint)
+            .on_hover_text("Host names, IP addresses or email addresses")
+            .changed();
+        if let Purpose::Sign(_, info) = &self.purpose {
+            // The name in the request belongs to the names in the request.
+            if changed && info.common_name.as_deref() == Some(self.main_name.as_str()) {
+                self.main_name.clear();
+            }
+            let hint = "The first of the names above";
+            text_field(ui, "Name of the owner", &mut self.main_name, hint);
+        }
+        ui.label("Used for");
+        ui.horizontal_wrapped(|ui| {
+            for usage in Usage::ALL {
+                let mut chosen = self.usages.contains(&usage);
+                if ui.checkbox(&mut chosen, usage.label()).changed() {
+                    self.usages.retain(|other| *other != usage);
+                    if chosen {
+                        self.usages.push(usage);
+                    }
+                }
+            }
+        });
+    }
+
+    fn show_issuer(&mut self, ui: &mut Ui, all: &[Stored]) {
+        let none = match self.purpose {
+            Purpose::Authority => Some("Nobody, this is a root"),
+            Purpose::Certificate => Some("Itself, so nobody vouches for it"),
+            _ => None,
+        };
+        let caption = ui.label("Signed by");
+        let before = self.issuer.clone();
+        let current = self.issuer.as_deref().or(none).unwrap_or_default();
+        ComboBox::from_id_salt("certificate-issuer")
+            .selected_text(current)
+            .width(260.0)
+            .show_ui(ui, |ui| {
+                if let Some(none) = none {
+                    ui.selectable_value(&mut self.issuer, None, none);
+                }
+                for stored in all.iter().filter(|stored| is_issuer(stored)) {
+                    let name = &stored.entry.name;
+                    ui.selectable_value(&mut self.issuer, Some(name.clone()), name);
+                }
+            })
+            .response
+            .labelled_by(caption.id);
+        if self.issuer != before {
+            self.unlock = SecretInput::default();
+            if matches!(self.purpose, Purpose::Authority) {
+                self.suggest_limits();
+            }
+        }
+        if self.needs_passphrase(all) {
+            self.unlock.show(ui, "Passphrase of the authority");
+        }
+    }
+
+    /// Fits the suggestions to a root, or to an authority below one.
+    fn suggest_limits(&mut self) {
+        let (old, new, levels) = if self.issuer.is_some() {
+            (ROOT_LIFETIME, BELOW_ROOT_LIFETIME, Some(0))
+        } else {
+            (BELOW_ROOT_LIFETIME, ROOT_LIFETIME, None)
+        };
+        if self.expires.trim() == old {
+            new.clone_into(&mut self.expires);
+        }
+        self.levels = levels;
+    }
+
+    fn show_levels(&mut self, ui: &mut Ui) {
+        let label = |levels| match levels {
+            None => "Any number of levels".to_owned(),
+            Some(0) => "None, it signs only certificates".to_owned(),
+            Some(1) => "One level".to_owned(),
+            Some(levels) => format!("Up to {levels} levels"),
+        };
+        let caption = ui.label("Authorities below it");
+        let is_root = self.issuer.is_none();
+        ComboBox::from_id_salt("certificate-levels")
+            .selected_text(label(self.levels))
+            .width(260.0)
+            .show_ui(ui, |ui| {
+                let limits = is_root.then_some(None).into_iter();
+                for levels in limits.chain((0..=3).map(Some)) {
+                    ui.selectable_value(&mut self.levels, levels, label(levels));
+                }
+            })
+            .response
+            .labelled_by(caption.id);
+    }
+
+    fn show_more(&mut self, ui: &mut Ui) {
+        ui.add_space(4.0);
+        ui.collapsing("More details", |ui| {
+            if !matches!(self.purpose, Purpose::Sign(..)) {
+                text_field(ui, "Name of the owner", &mut self.main_name, "Optional");
+            }
+            text_field(ui, "Organization", &mut self.organization, "Optional");
+            text_field(ui, "Country", &mut self.country, "Two letters, optional");
+            if self.issuer.is_some() && !matches!(self.purpose, Purpose::Authority) {
+                text_field(
+                    ui,
+                    "Address of the revocation list",
+                    &mut self.list_address,
+                    "http://pki.example.org/crl.pem",
+                );
+            }
+        });
+    }
+
+    fn submit(&mut self, ui: &Ui, all: &[Stored], places: &Places) -> Action {
+        let Ok(template) = self.template() else {
+            return Action::None;
+        };
+        let name = self.name.trim().to_owned();
+        let subject = name.clone();
+        let issuer = self.issuer.clone();
+        let unlock = self.needs_passphrase(all).then(|| self.unlock.take());
+        let open = move |store: &Store| {
+            let issuer = issuer.as_deref();
+            issuer
+                .map(|issuer| manage::open_authority(store, issuer, unlock.as_ref()))
+                .transpose()
+        };
+        if let Purpose::Sign(der, _) = &self.purpose {
+            let der = der.clone();
+            return places.run(ui, "Signed a certificate request", subject, move |store| {
+                let issuer = open(store)?.context("choose an authority")?;
+                let issued = manage::sign_request(store, &name, &issuer, &template, &der)?;
+                Ok(format!(
+                    "Signed the request for {}. Export {name} and send it back.{}",
+                    printable(&manage::subject_of(&issued)?),
+                    lifetime_note(&issued)
+                ))
+            });
+        }
+        let (algorithm, passphrase) = (self.algorithm, self.passphrase.take());
+        let levels = self.levels;
+        let action = match self.purpose {
+            Purpose::Authority => "Created a certificate authority",
+            Purpose::Request => "Created a certificate request",
+            _ if self.issuer.is_some() => "Issued a certificate",
+            _ => "Created a self-signed certificate",
+        };
+        let is_authority = matches!(self.purpose, Purpose::Authority);
+        let is_request = matches!(self.purpose, Purpose::Request);
+        places.run(ui, action, subject, move |store| {
+            let key = NewKey {
+                name: &name,
+                algorithm,
+                passphrase: passphrase.as_ref(),
+            };
+            if is_request {
+                manage::create_request(store, &key, &template)?;
+                return Ok(format!(
+                    "Created the request {name}. Export it, and send it to an authority."
+                ));
+            }
+            let issuer = open(store)?;
+            let issued = if is_authority {
+                let end = template.not_after;
+                manage::create_authority(
+                    store,
+                    &key,
+                    issuer.as_ref(),
+                    &template.subject,
+                    end,
+                    levels,
+                )?
+            } else {
+                manage::create_certificate(store, &key, issuer.as_ref(), &template)?
+            };
+            Ok(format!("Created {name}.{}", lifetime_note(&issued)))
+        })
+    }
+}
+
+/// Asks for a request. Returns it once it was read, and otherwise what to do.
+fn read_request(
+    ui: &mut Ui,
+    issuer: &str,
+    input: &mut parts::Input,
+    work: &mut Option<ReadRequest>,
+    shared: &mut Shared,
+) -> Result<(Vec<u8>, Box<RequestInfo>), Action> {
+    ui.heading("Sign request");
+    ui.label(format!(
+        "Someone else created a key and sent a request. {issuer} will sign it."
+    ));
+    input.show(ui, "Request", shared);
+    if let Some(running) = work {
+        running.poll();
+        match running {
+            Task::Running(_) => {
+                ui.spinner();
+            }
+            Task::Done(Ok(found)) => {
+                return Ok((std::mem::take(&mut found.0), found.1.clone()));
+            }
+            Task::Done(Err(error)) => {
+                ui.colored_label(ui.visuals().error_fg_color, printable(error));
+            }
+            Task::Failed => {
+                ui.colored_label(ui.visuals().error_fg_color, "The request cannot be read.");
+            }
+        }
+    }
+    let ready = !input.is_empty() && !matches!(work, Some(Task::Running(_)));
+    match buttons(ui, "Continue", ready) {
+        (true, _) => return Err(Action::Close),
+        (_, true) => {
+            let source = input.source();
+            *work = Some(Task::spawn(ui.ctx(), move || {
+                let read = || -> Result<_> {
+                    let der = inspect::read_request(&load(source)?)?;
+                    let info = inspect::request(&der)?;
+                    if !info.signature_valid {
+                        bail!("the signature of the request is wrong, so nobody may sign it");
+                    }
+                    Ok((der, Box::new(info)))
+                };
+                read().map_err(|error| super::sentence(&format!("{error:#}.")))
+            }));
+        }
+        _ => {}
+    }
+    Err(Action::None)
+}
+
+impl ImportForm {
+    fn problem(&self) -> Option<String> {
+        if let Err(error) = check_name(self.name.trim()) {
+            return Some(if self.name.trim().is_empty() {
+                "Enter a short name for the list here.".to_owned()
+            } else {
+                super::sentence(&format!("{error}."))
+            });
+        }
+        if self.certificate.is_empty() {
+            return Some("Paste the certificate or choose its file.".to_owned());
+        }
+        if self.key.is_empty() {
+            return None;
+        }
+        self.new_passphrase.problem().map(str::to_owned)
+    }
+
+    fn show(&mut self, ui: &mut Ui, shared: &Shared, places: &Places) -> Action {
+        if self.answers {
+            ui.heading(format!("Add the certificate for {}", self.name));
+            ui.label("It has to be for the key that was created with the request.");
+        } else {
+            ui.heading("Import certificate");
+            text_field(ui, "Name in this list", &mut self.name, "web-server");
+        }
+        scrolling(ui, |ui| self.show_files(ui, shared));
+        let problem = self.problem();
+        if let Some(problem) = &problem {
+            ui.label(RichText::new(printable(problem)).weak());
+        }
+        match buttons(ui, "Import", problem.is_none()) {
+            (true, _) => Action::Close,
+            (_, true) => self.submit(ui, places),
+            _ => Action::None,
+        }
+    }
+
+    fn show_files(&mut self, ui: &mut Ui, shared: &Shared) {
+        self.certificate.show(ui, "Certificate", shared);
+        if !self.answers {
+            let hint = "Optional, in PKCS#8 form";
+            self.key.show(ui, "Private key", hint, shared);
+            if !self.key.is_empty() {
+                self.old_passphrase
+                    .show(ui, "Passphrase of the key file, if it has one");
+                ui.label(RichText::new("How to store the key here").weak());
+                self.new_passphrase.show(ui);
+            }
+        }
+    }
+
+    fn submit(&mut self, ui: &Ui, places: &Places) -> Action {
+        let name = self.name.trim().to_owned();
+        let source = self.certificate.source();
+        let done = format!("Stored {name}.");
+        let subject = name.clone();
+        if self.answers || self.key.is_empty() {
+            let answers = self.answers;
+            return places.run(ui, "Imported a certificate", subject, move |store| {
+                let certificates = inspect::read_certificates(&load(source)?)?;
+                if answers {
+                    manage::complete_request(store, &name, certificates)?;
+                } else {
+                    manage::import(store, &name, certificates, None, None)?;
+                }
+                Ok(done)
+            });
+        }
+        let path = self.key.path();
+        let old = (!self.old_passphrase.is_empty()).then(|| self.old_passphrase.take());
+        let new = self.new_passphrase.take();
+        let action = "Imported a certificate and its key";
+        places.run(ui, action, subject, move |store| {
+            let certificates = inspect::read_certificates(&load(source)?)?;
+            let text = Zeroizing::new(load(parts::Source::File(path))?);
+            let text = std::str::from_utf8(&text).context("the key is not a text file")?;
+            let key = manage::read_key(text, old.as_ref())?;
+            manage::import(store, &name, certificates, Some(&key), new.as_ref())?;
+            Ok(done)
+        })
+    }
+}
+
+fn days_field(ui: &mut Ui, days: &mut String) {
+    let hint = "30";
+    text_field(ui, "Days until the next revocation list", days, hint)
+        .on_hover_text("Others reject a list that is older");
+}
+
+/// `parts` are the name, the certificate and the name of the authority.
+fn revoke(
+    ui: &mut Ui,
+    parts: [&str; 3],
+    reason: &mut Reason,
+    days: &mut String,
+    unlock: &mut Unlock,
+    places: &Places,
+) -> Action {
+    let [name, chain, authority] = parts;
+    ui.heading(format!("Revoke {name}?"));
+    ui.label(format!(
+        "This cannot be undone. Others notice it when you publish the new revocation list of \
+         {authority}."
+    ));
+    let caption = ui.label("Reason");
+    ComboBox::from_id_salt("certificate-reason")
+        .selected_text(super::sentence(reason.label()))
+        .width(320.0)
+        .show_ui(ui, |ui| {
+            for choice in Reason::ALL {
+                ui.selectable_value(reason, choice, super::sentence(choice.label()));
+            }
+        })
+        .response
+        .labelled_by(caption.id);
+    days_field(ui, days);
+    unlock.show(ui);
+    let problem = read_days(days).err().or_else(|| unlock.problem());
+    if let Some(problem) = &problem {
+        ui.label(RichText::new(problem).weak());
+    }
+    match (buttons(ui, "Revoke", problem.is_none()), read_days(days)) {
+        ((true, _), _) => Action::Close,
+        ((_, true), Ok(days)) => {
+            let (chain, authority) = (chain.to_owned(), authority.to_owned());
+            let (reason, passphrase) = (*reason, unlock.take());
+            let done = format!("Revoked {name}. Export the new revocation list of {authority}.");
+            places.run(ui, "Revoked a certificate", name.to_owned(), move |store| {
+                let der = inspect::read_certificates(chain.as_bytes())?.swap_remove(0);
+                let issuer = manage::open_to_revoke(store, &authority, passphrase.as_ref())?;
+                manage::revoke(store, &issuer, &der, reason, days)?;
+                Ok(done)
+            })
+        }
+        _ => Action::None,
+    }
+}
+
+fn new_list(
+    ui: &mut Ui,
+    authority: &str,
+    days: &mut String,
+    unlock: &mut Unlock,
+    places: &Places,
+) -> Action {
+    ui.heading("New revocation list");
+    ui.label(format!(
+        "{authority} signs a list of everything it revoked. Publish a new one before the old one \
+         is out of date."
+    ));
+    days_field(ui, days);
+    unlock.show(ui);
+    let problem = read_days(days).err().or_else(|| unlock.problem());
+    if let Some(problem) = &problem {
+        ui.label(RichText::new(problem).weak());
+    }
+    match (buttons(ui, "Sign list", problem.is_none()), read_days(days)) {
+        ((true, _), _) => Action::Close,
+        ((_, true), Ok(days)) => {
+            let (name, passphrase) = (authority.to_owned(), unlock.take());
+            let done = format!("Signed a new list. Export it from {authority}.");
+            let subject = name.clone();
+            places.run(ui, "Signed a revocation list", subject, move |store| {
+                let issuer = manage::open_to_revoke(store, &name, passphrase.as_ref())?;
+                manage::renew_list(store, &issuer, days)?;
+                Ok(done)
+            })
+        }
+        _ => Action::None,
+    }
+}
+
+fn show_export_choice(
+    ui: &mut Ui,
+    name: &str,
+    choices: &[Content],
+    content: &mut Content,
+    encrypted: bool,
+) {
+    ui.heading(format!("Export {name}"));
+    for choice in choices {
+        ui.radio_value(content, *choice, choice.label());
+    }
+    if *content == Content::Key {
+        let warning = if encrypted {
+            "Keep this file to yourself. It has the same passphrase as the key here."
+        } else {
+            "Keep this file to yourself. Anyone who gets it can use the key."
+        };
+        ui.colored_label(ui.visuals().warn_fg_color, warning);
+    }
+}
+
+fn export(
+    ui: &mut Ui,
+    name: &str,
+    content: Content,
+    path: &mut String,
+    shared: &mut Shared,
+    places: &Places,
+) -> Action {
+    let is_text = !matches!(content, Content::Key | Content::Binary);
+    if is_text && ui.button("Copy").clicked() {
+        let text = content.read(&places.store, name);
+        match text.map(|text| String::from_utf8_lossy(&text).into_owned()) {
+            Ok(text) => {
+                ui.ctx().copy_text(text);
+                shared.notices.success("Copied.");
+            }
+            Err(error) => shared.notices.error(format!("{error:#}")),
+        }
+    }
+    text_field(ui, "File", path, "/path/to/file.pem");
+    match buttons(ui, "Save", !path.trim().is_empty()) {
+        (true, _) => Action::Close,
+        (_, true) => {
+            let (name, path) = (name.to_owned(), PathBuf::from(path.trim()));
+            let (action, access) = if content == Content::Key {
+                ("Exported a private key", Access::Private)
+            } else {
+                ("Exported a certificate", Access::Default)
+            };
+            places.run(ui, action, name.clone(), move |store| {
+                let data = content.read(store, &name)?;
+                write_file(&path, false, access, |output| Ok(output.write_all(&data)?))?;
+                Ok(format!("Saved {}.", path.display()))
+            })
+        }
+        _ => Action::None,
+    }
+}
+
+fn delete(
+    ui: &mut Ui,
+    name: &str,
+    kind: Kind,
+    has_key: bool,
+    typed: &mut String,
+    places: &Places,
+) -> Action {
+    ui.heading(format!("Delete {name}?"));
+    ui.label(match (kind, has_key) {
+        (Kind::Authority, true) => {
+            "This deletes the private key and the record of revoked certificates. The authority \
+             can never issue or revoke anything again."
+        }
+        (_, true) => "This deletes the certificate and its private key permanently.",
+        _ => "This deletes the copy of the certificate that is stored here.",
+    });
+    let confirmed = !has_key || {
+        text_field(ui, "Type the name to confirm", typed, "");
+        typed.trim() == name
+    };
+    match buttons(ui, "Delete permanently", confirmed) {
+        (true, _) => Action::Close,
+        (_, true) => {
+            let name = name.to_owned();
+            places.run(ui, "Deleted a certificate", name.clone(), move |store| {
+                store.delete(&name)?;
+                Ok(format!("Deleted {name}."))
+            })
+        }
+        _ => Action::None,
+    }
+}

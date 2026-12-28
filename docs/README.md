@@ -1,0 +1,26 @@
+# Documentation of Key Manager
+
+- [First steps](first-steps.md): install, open, create the first keys
+- [SSH](ssh.md): keys, hosts, configuration
+- [OpenPGP](openpgp.md): keys, signing, encryption, exchange with GnuPG
+- [Contacts](contacts.md): find keys of other people, and whom to trust
+- [Signing in git](git-signing.md): the agent, commits and tags
+- [Certificates](certificates.md): own authority, S/MIME, server check
+- [Files and releases](files.md): age, minisign, signed downloads
+- [Hardware keys](hardware.md): security keys and smart cards
+- [Key care](key-care.md): health check, replacing keys, activity
+- [Backup and recovery](backup.md)
+- [Security](security.md): how secrets are kept, and what the program cannot do
+- [Customising](customising.md): appearance, sidebar, shortcuts, settings file
+- [Packages](packages.md): install and build them, options for NixOS
+
+- [All commands](commands.md): overview, scripts, exit codes
+
+## Limits
+
+- GnuPG 2.4 cannot read the post-quantum output, nor use the post-quantum keys.
+- Certificates from public authorities (ACME) and hardware keys are classical.
+- The default SSH key needs OpenSSH 10.6 or compatible software on both sides.
+- macOS and Windows are not tested yet.
+
+[Security](security.md#limits) lists what the program cannot protect against.

@@ -1,7 +1,10 @@
 //! Editor for the OpenSSH configuration. It writes only when asked to.
 
 use super::Shared;
-use crate::gui::widgets::{card, dialog, page_header, primary_button, text_field};
+use crate::activity::record;
+use crate::gui::widgets::{
+    card, dialog, icon_button, name_for_screen_readers, page_header, primary_button, text_field,
+};
 use egui::{RichText, TextEdit, Ui};
 use egui_phosphor::regular as icon;
 use km_ssh::config::{Document, Scope, to_home_manager};
@@ -156,7 +159,7 @@ impl SshConfig {
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
         page_header(
             ui,
-            "SSH configuration",
+            "SSH config",
             "Changes stay in this window until you save them. Every save makes a dated backup.",
         );
         ui.horizontal(|ui| {
@@ -215,7 +218,9 @@ fn editor_ui(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) -> bool {
             .desired_width(f32::INFINITY)
             .desired_rows(14)
             .interactive(!managed);
-        if ui.add(edit).changed() {
+        let field = ui.add(edit);
+        name_for_screen_readers(&field, "File contents");
+        if field.changed() {
             editor.remember(previous);
             editor.load_fields();
         }
@@ -268,20 +273,12 @@ fn toolbar(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) -> bool {
         ) {
             editor.reviewing = true;
         }
-        let undo = egui::Button::new(icon::ARROW_U_UP_LEFT);
-        if ui
-            .add_enabled(!editor.undo.is_empty(), undo)
-            .on_hover_text("Undo")
-            .clicked()
-        {
+        let undo = !editor.undo.is_empty();
+        if icon_button(ui, icon::ARROW_U_UP_LEFT, "Undo", undo).clicked() {
             editor.step_back();
         }
-        let redo = egui::Button::new(icon::ARROW_U_UP_RIGHT);
-        if ui
-            .add_enabled(!editor.redo.is_empty(), redo)
-            .on_hover_text("Redo")
-            .clicked()
-        {
+        let redo = !editor.redo.is_empty();
+        if icon_button(ui, icon::ARROW_U_UP_RIGHT, "Redo", redo).clicked() {
             editor.step_forward();
         }
         let label = if changed {
@@ -309,14 +306,18 @@ fn host_form(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) {
                 _ => None,
             })
             .collect();
-        ui.horizontal_wrapped(|ui| {
-            for name in names {
-                let selected = editor.host.as_ref() == Some(&name);
-                if ui.selectable_label(selected, &name).clicked() {
-                    editor.select((!selected).then_some(name));
+        if names.is_empty() {
+            ui.label("This file names no hosts yet.");
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                for name in names {
+                    let selected = editor.host.as_ref() == Some(&name);
+                    if ui.selectable_label(selected, &name).clicked() {
+                        editor.select((!selected).then_some(name));
+                    }
                 }
-            }
-        });
+            });
+        }
         ui.horizontal(|ui| {
             text_field(ui, "New host", &mut editor.new_host, "server");
             if ui.button(format!("{}  Add", icon::PLUS)).clicked() {
@@ -420,10 +421,14 @@ fn review(ui: &Ui, editor: &mut Editor, shared: &mut Shared) {
         editor.reviewing = false;
         let text = editor.text.clone();
         shared.notices.result(match editor.file.save(&text) {
-            Ok(saved) => Ok(saved.backup.map_or_else(
-                || "Saved.".to_owned(),
-                |path| format!("Saved. Backup: {}", file_name(&path)),
-            )),
+            Ok(saved) => {
+                let path = editor.file.path().display().to_string();
+                record(&shared.paths, "Changed the SSH configuration", &path);
+                Ok(saved.backup.map_or_else(
+                    || "Saved.".to_owned(),
+                    |path| format!("Saved. Backup: {}", file_name(&path)),
+                ))
+            }
             Err(error) => Err(error.to_string()),
         });
     }

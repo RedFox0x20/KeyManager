@@ -4,6 +4,7 @@
 use crate::messages::printable;
 use anyhow::{Context as _, Result, bail};
 use km_agent::policy::{Approver, Request};
+use km_platform::paths::Paths;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::io::{IsTerminal, Write as _};
@@ -16,6 +17,32 @@ pub enum Prompt {
     Approve(Request),
     /// The passphrase of the key with this name.
     Passphrase(String),
+    /// The PIN of a security key, with the words of OpenSSH.
+    Pin(String),
+    /// Tells the user to touch the security key. OpenSSH closes the window.
+    Touch(String),
+}
+
+/// Answers `ssh-keygen`, which starts this program again to ask for the PIN of a
+/// security key, or for a touch.
+#[cfg(feature = "gui")]
+pub fn answer_openssh(question: &str) -> Result<bool> {
+    let question = printable(question.trim());
+    let only_informs = std::env::var_os("SSH_ASKPASS_PROMPT").is_some_and(|kind| kind == "none");
+    let prompt = if only_informs {
+        Prompt::Touch(question)
+    } else {
+        Prompt::Pin(question)
+    };
+    // In this process, since OpenSSH ends it after the touch.
+    let paths = km_platform::paths::Paths::for_user()?;
+    let Some(answer) = crate::gui::prompt::run(&paths, prompt)? else {
+        return Ok(false);
+    };
+    let mut output = std::io::stdout();
+    output.write_all(answer.as_bytes())?;
+    output.write_all(b"\n")?;
+    Ok(true)
 }
 
 /// Whether a window can be opened.
@@ -68,6 +95,8 @@ pub fn duration(request: &Request) -> String {
 pub struct User {
     /// Whether to ask in the terminal.
     pub terminal: bool,
+    /// Where the answers are recorded.
+    pub paths: Paths,
 }
 
 impl User {
@@ -91,7 +120,15 @@ impl Approver for User {
         } else {
             Ok(false)
         };
-        answer.unwrap_or(false)
+        let allowed = answer.unwrap_or(false);
+        let action = if allowed {
+            "Allowed the use of a key"
+        } else {
+            "Refused the use of a key"
+        };
+        let subject = format!("{}, to {}", request.key, request.purpose);
+        crate::activity::record(&self.paths, action, &subject);
+        allowed
     }
 }
 

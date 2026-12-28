@@ -1,0 +1,1303 @@
+//! `keymanager cert`: certificate authorities, certificates and requests.
+
+use super::passphrase::{self, Source};
+use super::{Context, Exit};
+use crate::messages::printable;
+use crate::{activity, dates};
+use anyhow::{Context as _, Result, bail};
+use clap::{Args, Subcommand, ValueEnum};
+use km_core::algorithm::CertAlgorithm;
+use km_core::settings::Settings;
+use km_x509::acme::{self, AcmeError, Client, DnsRecord, Method, Observer, Server};
+use km_x509::ca::CertError;
+use km_x509::inspect::{self, CertificateInfo, Item, RequestInfo, RevocationListInfo};
+use km_x509::issue::{self, Issued, Issuer, Subject, Template};
+use km_x509::kem;
+use km_x509::manage::{self, Kind, NewKey, Stored};
+use km_x509::name::Name;
+use km_x509::revocation::{self, DEFAULT_LIST_DAYS, MAX_LIST_DAYS, Revoked};
+use km_x509::store::{KEY, PrivatePart, Store, StoreError};
+use km_x509::verify::{Outcome, Report, Revocation};
+use secrecy::SecretString;
+use serde::Serialize;
+use std::fmt::Write as _;
+use std::io::{IsTerminal, Read, Write as _};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+
+/// NAME is what a certificate is called here, which is also the name of its
+/// folder.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// List authorities, certificates and requests
+    List,
+    /// Show everything about a stored certificate
+    Show { name: String },
+    /// Manage certificate authorities
+    #[command(subcommand)]
+    Authority(AuthorityCommand),
+    /// Create a certificate, signed by an authority of yours
+    Issue {
+        /// New name for the certificate here
+        name: String,
+        /// Name of the authority that signs
+        #[arg(long, value_name = "NAME")]
+        issuer: String,
+        #[command(flatten)]
+        contents: Contents,
+        #[command(flatten)]
+        lifetime: Lifetime,
+        #[command(flatten)]
+        key: KeyOptions,
+        #[command(flatten)]
+        unlock: Unlock,
+    },
+    /// Create a certificate that nobody vouches for
+    SelfSigned {
+        /// New name for the certificate here
+        name: String,
+        #[command(flatten)]
+        contents: Contents,
+        #[command(flatten)]
+        lifetime: Lifetime,
+        #[command(flatten)]
+        key: KeyOptions,
+    },
+    /// Create a key, and print a request that another authority can sign
+    Request {
+        /// New name for the request here
+        name: String,
+        #[command(flatten)]
+        contents: Contents,
+        #[command(flatten)]
+        key: KeyOptions,
+    },
+    /// Sign the request of someone else, and print the certificate
+    ///
+    /// Only the key and the names come from the request. You decide about the
+    /// use and the lifetime.
+    SignRequest {
+        /// The request, or `-` for standard input
+        file: PathBuf,
+        /// What to call the copy of the certificate that is kept here
+        #[arg(long)]
+        name: String,
+        /// Name of the authority that signs
+        #[arg(long, value_name = "NAME")]
+        issuer: String,
+        #[command(flatten)]
+        contents: Contents,
+        #[command(flatten)]
+        lifetime: Lifetime,
+        #[command(flatten)]
+        unlock: Unlock,
+    },
+    /// Withdraw a certificate that an authority of yours issued
+    Revoke {
+        /// A stored certificate
+        #[arg(required_unless_present = "file")]
+        name: Option<String>,
+        /// A certificate that is not stored here
+        #[arg(long, conflicts_with = "name")]
+        file: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = Reason::Unspecified)]
+        reason: Reason,
+        #[command(flatten)]
+        list: ListOptions,
+        #[command(flatten)]
+        unlock: Unlock,
+    },
+    /// Print a new list of the certificates that an authority revoked
+    Crl {
+        /// Name of the authority
+        authority: String,
+        /// Print the latest list instead of signing a new one
+        #[arg(long)]
+        latest: bool,
+        #[command(flatten)]
+        list: ListOptions,
+        #[command(flatten)]
+        unlock: Unlock,
+    },
+    /// Show what is in a certificate, request or revocation list
+    Inspect {
+        /// A PEM or DER file, or `-` for standard input
+        file: PathBuf,
+    },
+    /// Check a certificate and the authorities above it
+    ///
+    /// Ends with 0 if it is trusted, 3 if something is wrong, and 4 if nothing
+    /// is wrong but its authority is not known. Stored roots are trusted.
+    Verify(Verify),
+    /// Store a certificate from elsewhere, or the answer to a request
+    Import {
+        /// New name, or the name of the request that is answered
+        name: String,
+        /// The certificate, if possible with those of its issuers
+        file: PathBuf,
+        /// Its private key, in PKCS#8 form
+        #[arg(long, value_name = "FILE")]
+        key: Option<PathBuf>,
+        #[command(flatten)]
+        source: Source,
+        /// Store the key without protection
+        #[arg(long)]
+        no_passphrase: bool,
+    },
+    /// Print a certificate with those of its issuers
+    Export {
+        /// Name of the certificate
+        name: String,
+        /// Print the private key, still protected by its passphrase
+        #[arg(long, conflicts_with_all = ["single", "der"])]
+        key: bool,
+        /// Leave out the certificates of the issuers
+        #[arg(long)]
+        single: bool,
+        /// Print only the certificate, in binary form
+        #[arg(long)]
+        der: bool,
+    },
+    /// Delete a certificate and its private key
+    Delete { name: String },
+    /// Get certificates from Let's Encrypt and other public authorities
+    #[command(subcommand)]
+    Acme(AcmeCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuthorityCommand {
+    /// Create a root authority, or one below another authority
+    Create {
+        /// New name for the authority here
+        name: String,
+        /// Name in the certificate; the same as NAME if left out
+        #[arg(long)]
+        subject: Option<String>,
+        #[arg(long, default_value = "", hide_default_value = true)]
+        organization: String,
+        /// Two letters, such as DE
+        #[arg(long, default_value = "", hide_default_value = true)]
+        country: String,
+        /// Authority above this one; without it, this is a root
+        #[arg(long, value_name = "NAME")]
+        issuer: Option<String>,
+        /// How many levels of authorities may follow below this one
+        ///
+        /// Without it, a root has no limit and other authorities allow none.
+        #[arg(long, value_name = "NUMBER")]
+        path_length: Option<u8>,
+        /// A lifetime such as 6m or 10y, or the last day of use [default: 10y
+        /// for a root, 5y for others]
+        #[arg(long, value_parser = last_second)]
+        expires: Option<u64>,
+        #[command(flatten)]
+        key: KeyOptions,
+        #[command(flatten)]
+        unlock: Unlock,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AcmeCommand {
+    /// Order a certificate
+    ///
+    /// Without --production or --server, it comes from the test server of Let's
+    /// Encrypt, and browsers do not trust it.
+    Issue(Box<Order>),
+    /// Order certificates again when less than a third of their lifetime is left
+    ///
+    /// With --batch, this can run from a timer. Only certificates with a key
+    /// that has no passphrase can be renewed that way.
+    Renew {
+        /// Only these certificates
+        names: Vec<String>,
+        /// Renew them even if they are not due yet
+        #[arg(long)]
+        early: bool,
+        #[command(flatten)]
+        source: Source,
+    },
+    /// List the ordered certificates and when they end
+    List,
+}
+
+#[derive(Debug, Args)]
+pub struct Order {
+    /// New name for the certificate here
+    name: String,
+    /// Host name or IP address; can be repeated
+    #[arg(long = "for", value_name = "NAME", required = true)]
+    names: Vec<Name>,
+    /// Use the real server of Let's Encrypt, which browsers trust
+    #[arg(long, conflicts_with_all = ["server", "server_root"])]
+    production: bool,
+    /// Use another ACME server, given by the address of its directory
+    #[arg(long, value_name = "URL")]
+    server: Option<String>,
+    /// Root certificate of a private ACME server
+    #[arg(long, value_name = "FILE", requires = "server")]
+    server_root: Option<PathBuf>,
+    #[command(flatten)]
+    proof: Proof,
+    /// Accept the terms of service of the server
+    #[arg(long)]
+    agree_terms: bool,
+    /// Email address for the account at the server
+    #[arg(
+        long,
+        value_name = "ADDRESS",
+        default_value = "",
+        hide_default_value = true
+    )]
+    contact: String,
+    /// ecdsa-p256 or ecdsa-p384; there is no post-quantum choice yet
+    #[arg(long, default_value_t = CertAlgorithm::EcdsaP256)]
+    algorithm: CertAlgorithm,
+    #[command(flatten)]
+    source: Source,
+    /// Store the key without protection, which renewal from a timer needs
+    #[arg(long, conflicts_with_all = ["passphrase_file", "passphrase_fd"])]
+    no_passphrase: bool,
+}
+
+/// How to prove that the names are yours. The default is to answer at port 80.
+#[derive(Debug, Args)]
+struct Proof {
+    /// Answer the server at this port; port 80 must lead to it
+    #[arg(long, value_name = "PORT", default_value_t = 80)]
+    http_port: u16,
+    /// Listen only at this address
+    #[arg(long, value_name = "ADDRESS")]
+    http_address: Option<IpAddr>,
+    /// Put the answer into the directory of a running web server
+    #[arg(long, value_name = "DIRECTORY", conflicts_with_all = ["dns", "dns_hook"])]
+    webroot: Option<PathBuf>,
+    /// Show DNS records, and wait until you have added them
+    #[arg(long, conflicts_with = "dns_hook")]
+    dns: bool,
+    /// Program that changes DNS records: `PROGRAM add|remove NAME VALUE`
+    #[arg(long, value_name = "PROGRAM")]
+    dns_hook: Option<String>,
+    /// Argument for the program before `add`; can be repeated
+    #[arg(
+        long,
+        value_name = "ARGUMENT",
+        requires = "dns_hook",
+        allow_hyphen_values = true
+    )]
+    dns_hook_arg: Vec<String>,
+    /// Seconds until all name servers know the new records
+    #[arg(long, value_name = "SECONDS", default_value_t = 30)]
+    dns_wait: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct Contents {
+    /// Host name, IP address or email address that the certificate is valid
+    /// for; can be repeated
+    #[arg(long = "for", value_name = "NAME")]
+    names: Vec<Name>,
+    /// Main name of the owner; the first other name if left out
+    #[arg(long, default_value = "", hide_default_value = true)]
+    subject: String,
+    #[arg(long, default_value = "", hide_default_value = true)]
+    organization: String,
+    /// Two letters, such as DE
+    #[arg(long, default_value = "", hide_default_value = true)]
+    country: String,
+    /// What it is used for; can be repeated
+    #[arg(long, value_enum, default_values_t = [Usage::Server])]
+    usage: Vec<Usage>,
+}
+
+#[derive(Debug, Args)]
+pub struct Lifetime {
+    /// A lifetime such as 90d, 6m or 3y, or the last day of use
+    #[arg(long, default_value = "1y", value_parser = last_second)]
+    expires: u64,
+    /// Address where you publish the revocation list of the authority
+    #[arg(long, value_name = "URL")]
+    crl_url: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct KeyOptions {
+    /// Kind of the key; see `keymanager algorithms`
+    #[arg(long)]
+    algorithm: Option<CertAlgorithm>,
+    /// Passphrase of the new key
+    #[command(flatten)]
+    source: Source,
+    /// Store the key without protection
+    #[arg(long, conflicts_with_all = ["passphrase_file", "passphrase_fd"])]
+    no_passphrase: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct Unlock {
+    /// Read the passphrase of the authority from the first line of a file
+    #[arg(long, value_name = "FILE")]
+    issuer_passphrase_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct ListOptions {
+    /// Days until others need a newer revocation list
+    #[arg(long, value_name = "DAYS", default_value_t = DEFAULT_LIST_DAYS,
+        value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_LIST_DAYS)))]
+    list_days: u32,
+}
+
+#[derive(Debug, Args)]
+pub struct Verify {
+    /// A PEM or DER file, or `-` for standard input. Other certificates in it
+    /// may lead to an authority, but are not trusted
+    #[arg(required_unless_present = "stored")]
+    file: Option<PathBuf>,
+    /// Check a stored certificate
+    #[arg(long, value_name = "NAME", conflicts_with = "file")]
+    stored: Option<String>,
+    /// Trust the certificates in this file too; can be repeated
+    #[arg(long, value_name = "FILE")]
+    ca: Vec<PathBuf>,
+    /// Use this revocation list; can be repeated
+    #[arg(long, value_name = "FILE")]
+    crl: Vec<PathBuf>,
+    /// Host name, IP address or email address that it has to be valid for
+    #[arg(long = "for", value_name = "NAME")]
+    name: Option<Name>,
+    /// What it has to be good for
+    #[arg(long, value_enum)]
+    usage: Option<Usage>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Usage {
+    Server,
+    Client,
+    Email,
+    CodeSigning,
+}
+
+impl From<Usage> for issue::Usage {
+    fn from(usage: Usage) -> Self {
+        match usage {
+            Usage::Server => Self::Server,
+            Usage::Client => Self::Client,
+            Usage::Email => Self::Email,
+            Usage::CodeSigning => Self::CodeSigning,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Reason {
+    Unspecified,
+    /// Someone else may have the key
+    KeyCompromise,
+    /// Someone else may have the key of the authority
+    AuthorityCompromise,
+    /// The name or organisation of the owner changed
+    AffiliationChanged,
+    /// Another certificate takes its place
+    Superseded,
+    /// It is no longer needed
+    CessationOfOperation,
+    /// The owner may no longer use it
+    PrivilegeWithdrawn,
+}
+
+impl From<Reason> for revocation::Reason {
+    fn from(reason: Reason) -> Self {
+        match reason {
+            Reason::Unspecified => Self::Unspecified,
+            Reason::KeyCompromise => Self::KeyCompromise,
+            Reason::AuthorityCompromise => Self::AuthorityCompromise,
+            Reason::AffiliationChanged => Self::AffiliationChanged,
+            Reason::Superseded => Self::Superseded,
+            Reason::CessationOfOperation => Self::CessationOfOperation,
+            Reason::PrivilegeWithdrawn => Self::PrivilegeWithdrawn,
+        }
+    }
+}
+
+fn last_second(text: &str) -> Result<u64, String> {
+    crate::certificates::last_second(text)
+}
+
+/// Whether the passphrase of a certificate key is missing or wrong.
+pub fn is_passphrase_problem(error: &anyhow::Error) -> bool {
+    let store = error.downcast_ref::<StoreError>();
+    let cert = error.downcast_ref::<CertError>();
+    let cert = cert.or(match error.downcast_ref() {
+        Some(AcmeError::Cert(error)) => Some(error),
+        _ => None,
+    });
+    let store = store.or(match cert {
+        Some(CertError::Store(error)) => Some(error),
+        _ => None,
+    });
+    matches!(
+        store,
+        Some(
+            StoreError::EmptyPassphrase
+                | StoreError::PassphraseNeeded
+                | StoreError::WrongPassphrase
+        )
+    )
+}
+
+/// Dates are in seconds since 1970.
+#[derive(Serialize)]
+struct Row<'a> {
+    name: &'a str,
+    kind: &'static str,
+    private_key: &'static str,
+    certificate: Option<&'a CertificateInfo>,
+    request: Option<&'a RequestInfo>,
+    revoked: Option<&'a Revoked>,
+    acme: Option<&'a acme::Settings>,
+    renewal_due: bool,
+}
+
+const fn private_state(private: PrivatePart) -> &'static str {
+    match private {
+        PrivatePart::Missing => "missing",
+        PrivatePart::Encrypted => "encrypted",
+        PrivatePart::Unencrypted => "unencrypted",
+    }
+}
+
+const fn kind(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Authority => "authority",
+        Kind::Certificate => "certificate",
+        Kind::Request => "request",
+        Kind::Unreadable => "unreadable",
+    }
+}
+
+fn is_due(stored: &Stored) -> bool {
+    let info = stored
+        .certificate
+        .as_ref()
+        .filter(|_| stored.order.is_some());
+    info.is_some_and(|info| acme::is_due(info, issue::now()))
+}
+
+impl<'a> From<&'a Stored> for Row<'a> {
+    fn from(stored: &'a Stored) -> Self {
+        Self {
+            name: &stored.entry.name,
+            kind: kind(stored.kind),
+            private_key: private_state(stored.entry.private),
+            certificate: stored.certificate.as_ref(),
+            request: stored.request.as_ref(),
+            revoked: stored.revoked.as_ref(),
+            acme: stored.order.as_ref(),
+            renewal_due: is_due(stored),
+        }
+    }
+}
+
+fn line(stored: &Stored) -> String {
+    let (algorithm, end) = match (&stored.certificate, &stored.request) {
+        (Some(info), _) => (&*info.key.name, dates::format(info.not_after)),
+        (None, Some(info)) => (&*info.key.name, "waiting".to_owned()),
+        _ => ("", String::new()),
+    };
+    let state = crate::certificates::state(stored);
+    format!(
+        "{:<24} {:<12} {algorithm:<12} {end:<11} {:<12} {state}\n",
+        stored.entry.name,
+        kind(stored.kind),
+        private_state(stored.entry.private),
+    )
+}
+
+/// Adds a line for each part of a description.
+fn describe(text: &mut String, parts: &[(&str, String)]) {
+    for (label, value) in parts.iter().filter(|(_, value)| !value.is_empty()) {
+        // Writing to a string cannot fail.
+        let _ = writeln!(text, "{label:<13}{}", printable(value));
+    }
+}
+
+fn details(stored: &Stored) -> String {
+    let mut text = String::new();
+    describe(&mut text, &[("Name", stored.entry.name.clone())]);
+    if let Some(info) = &stored.certificate {
+        describe(&mut text, &crate::certificates::certificate_parts(info));
+    }
+    if let Some(info) = &stored.request {
+        describe(&mut text, &crate::certificates::request_parts(info));
+    }
+    describe(
+        &mut text,
+        &[
+            (
+                "Private key",
+                private_state(stored.entry.private).to_owned(),
+            ),
+            ("Status", crate::certificates::state(stored)),
+        ],
+    );
+    if let Some(order) = &stored.order {
+        describe(&mut text, &[("Ordered from", order.server.description())]);
+    }
+    text
+}
+
+fn item_text(item: &Item) -> String {
+    let mut text = String::new();
+    match item {
+        Item::Certificate(info) => {
+            text += "Certificate\n";
+            describe(&mut text, &crate::certificates::certificate_parts(info));
+        }
+        Item::Request(info) => {
+            text += "Certificate request\n";
+            describe(&mut text, &crate::certificates::request_parts(info));
+        }
+        Item::RevocationList(info) => {
+            text += "Revocation list\n";
+            describe(&mut text, &crate::certificates::list_parts(info));
+            text += &revoked_lines(info);
+        }
+        Item::PrivateKey => text += "Private key, not shown\n",
+    }
+    text
+}
+
+fn revoked_lines(info: &RevocationListInfo) -> String {
+    let entries = info.revoked.iter();
+    entries
+        .map(|entry| {
+            let day = dates::format(entry.time);
+            format!("  {} {day} {}\n", entry.serial, entry.reason)
+        })
+        .collect()
+}
+
+fn read(file: &Path) -> Result<Vec<u8>> {
+    if file == Path::new("-") {
+        let mut data = Vec::new();
+        std::io::stdin().read_to_end(&mut data)?;
+        return Ok(data);
+    }
+    std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))
+}
+
+fn read_text(file: &Path) -> Result<zeroize::Zeroizing<String>> {
+    let text = String::from_utf8(read(file)?);
+    let text = text.map_err(|_| anyhow::anyhow!("{} is not a text file", file.display()))?;
+    Ok(zeroize::Zeroizing::new(text))
+}
+
+/// Everything that the commands need.
+struct Session<'a> {
+    store: Store,
+    cx: &'a Context,
+}
+
+impl KeyOptions {
+    /// Refuses a key that cannot do what is asked, before anything else needs
+    /// an answer. `issued_for` is `None` if the key has to sign by itself.
+    fn check(&self, issued_for: Option<&[issue::Usage]>, cx: &Context) -> Result<()> {
+        Ok(kem::check(self.algorithm(cx)?, issued_for)?)
+    }
+
+    fn algorithm(&self, cx: &Context) -> Result<CertAlgorithm> {
+        Ok(match self.algorithm {
+            Some(algorithm) => algorithm,
+            None => {
+                Settings::load(&cx.paths.settings_file())?
+                    .defaults
+                    .certificate
+            }
+        })
+    }
+
+    fn passphrase(&self, cx: &Context) -> Result<Option<SecretString>> {
+        if self.no_passphrase {
+            return Ok(None);
+        }
+        self.source.new_one(cx.batch).map(Some)
+    }
+}
+
+impl Contents {
+    fn template(&self, lifetime: Option<&Lifetime>) -> Template {
+        let mut usages = Vec::new();
+        for usage in &self.usage {
+            let usage = (*usage).into();
+            if !usages.contains(&usage) {
+                usages.push(usage);
+            }
+        }
+        Template {
+            subject: Subject {
+                common_name: self.subject.clone(),
+                organization: self.organization.clone(),
+                country: self.country.clone(),
+            },
+            names: self.names.clone(),
+            usages,
+            not_after: lifetime.map_or(0, |lifetime| lifetime.expires),
+            revocation_list: lifetime.and_then(|lifetime| lifetime.crl_url.clone()),
+        }
+    }
+}
+
+impl Session<'_> {
+    fn show(&self, name: &str) -> Result<()> {
+        let stored = manage::find(&self.store, name)?;
+        self.cx.out.print(Row::from(&stored), &details(&stored))
+    }
+
+    fn record(&self, action: &str, name: &str) {
+        activity::record(&self.cx.paths, action, name);
+    }
+
+    /// Unlocks an authority to issue something.
+    fn open(&self, name: &str, unlock: &Unlock) -> Result<Issuer> {
+        // Checked before asking for a passphrase.
+        manage::check_not_revoked(&self.store, name)?;
+        self.open_to_revoke(name, unlock)
+    }
+
+    /// Unlocks an authority to sign a list, even if it was revoked itself.
+    fn open_to_revoke(&self, name: &str, unlock: &Unlock) -> Result<Issuer> {
+        let passphrase = match (
+            self.store.get(name)?.private,
+            &unlock.issuer_passphrase_file,
+        ) {
+            (PrivatePart::Encrypted, Some(file)) => Some(passphrase::read_file(file)?),
+            (PrivatePart::Encrypted, None) => {
+                let text = format!("Passphrase of the authority {name}: ");
+                Some(passphrase::ask(&text, self.cx.batch)?)
+            }
+            _ => None,
+        };
+        Ok(manage::open_to_revoke(
+            &self.store,
+            name,
+            passphrase.as_ref(),
+        )?)
+    }
+
+    /// Creates something with a new key, and shows it.
+    fn create(
+        &self,
+        name: &str,
+        options: &KeyOptions,
+        action: &str,
+        create: impl FnOnce(&NewKey) -> Result<Issued, CertError>,
+    ) -> Result<()> {
+        // Checked before asking for a passphrase twice.
+        self.store.check_free(name)?;
+        let passphrase = options.passphrase(self.cx)?;
+        let key = NewKey {
+            name,
+            algorithm: options.algorithm(self.cx)?,
+            passphrase: passphrase.as_ref(),
+        };
+        self.mention(&create(&key)?);
+        self.record(action, name);
+        self.show(name)
+    }
+
+    fn mention(&self, issued: &Issued) {
+        if issued.shortened {
+            self.cx.message(&format!(
+                "The certificate ends on {}, because its authority does.",
+                dates::format(issued.not_after)
+            ));
+        }
+    }
+}
+
+pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
+    let session = Session {
+        store: Store::new(cx.paths.certificates()),
+        cx,
+    };
+    let store = &session.store;
+    match command {
+        Command::List => {
+            let all = manage::list(store)?;
+            let rows: Vec<_> = all.iter().map(Row::from).collect();
+            let text: String = all.iter().map(line).collect();
+            cx.out.print(&rows, &text)?;
+        }
+        Command::Show { name } => session.show(name)?,
+        Command::Authority(command) => session.create_authority(command)?,
+        Command::Issue {
+            name,
+            issuer,
+            contents,
+            lifetime,
+            key,
+            unlock,
+        } => {
+            let template = contents.template(Some(lifetime));
+            template.check()?;
+            key.check(Some(&template.usages), cx)?;
+            store.check_free(name)?;
+            let issuer = session.open(issuer, unlock)?;
+            session.create(name, key, "Issued a certificate", |key| {
+                manage::create_certificate(store, key, Some(&issuer), &template)
+            })?;
+        }
+        Command::SelfSigned {
+            name,
+            contents,
+            lifetime,
+            key,
+        } => {
+            let template = contents.template(Some(lifetime));
+            template.check()?;
+            key.check(None, cx)?;
+            session.create(name, key, "Created a self-signed certificate", |key| {
+                manage::create_certificate(store, key, None, &template)
+            })?;
+        }
+        Command::Request {
+            name,
+            contents,
+            key,
+        } => {
+            let template = contents.template(None);
+            template.check()?;
+            key.check(None, cx)?;
+            store.check_free(name)?;
+            let passphrase = key.passphrase(cx)?;
+            let key = NewKey {
+                name,
+                algorithm: key.algorithm(cx)?,
+                passphrase: passphrase.as_ref(),
+            };
+            let request = manage::create_request(store, &key, &template)?;
+            session.record("Created a certificate request", name);
+            cx.message(&format!(
+                "Send this request to an authority. Store its answer with `keymanager cert import \
+                 {name} FILE`."
+            ));
+            cx.out.print(&request, &request)?;
+        }
+        Command::SignRequest {
+            file,
+            name,
+            issuer,
+            contents,
+            lifetime,
+            unlock,
+        } => {
+            let request = inspect::read_request(&read(file)?)?;
+            let mut template = contents.template(Some(lifetime));
+            manage::fill_from_request(&mut template, &request)?;
+            template.check()?;
+            store.check_free(name)?;
+            let issuer = session.open(issuer, unlock)?;
+            let issued = manage::sign_request(store, name, &issuer, &template, &request)?;
+            session.mention(&issued);
+            session.record("Signed a certificate request", name);
+            let names: Vec<_> = template.names.iter().map(ToString::to_string).collect();
+            cx.message(&format!(
+                "Signed for {}.\nSubject: {}",
+                printable(&names.join(", ")),
+                printable(&manage::subject_of(&issued)?)
+            ));
+            cx.out.print(&issued.chain, &issued.chain)?;
+        }
+        Command::Revoke {
+            name,
+            file,
+            reason,
+            list,
+            unlock,
+        } => session.revoke(name.as_deref(), file.as_deref(), *reason, list, unlock)?,
+        Command::Crl {
+            authority,
+            latest,
+            list,
+            unlock,
+        } => {
+            let text = if *latest {
+                revocation::latest(store, authority)?
+                    .with_context(|| format!("{authority} has no revocation list yet"))?
+            } else {
+                let issuer = session.open_to_revoke(authority, unlock)?;
+                let text = manage::renew_list(store, &issuer, list.list_days)?;
+                session.record("Signed a revocation list", authority);
+                text
+            };
+            cx.out.print(&text, &text)?;
+        }
+        Command::Inspect { file } => {
+            let items = inspect::inspect(&read(file)?)?;
+            let text: Vec<_> = items.iter().map(item_text).collect();
+            cx.out.print(&items, &text.join("\n"))?;
+        }
+        Command::Verify(arguments) => return session.verify(arguments),
+        Command::Import {
+            name,
+            file,
+            key,
+            source,
+            no_passphrase,
+        } => session.import(name, file, key.as_deref(), source, *no_passphrase)?,
+        Command::Export {
+            name,
+            key,
+            single,
+            der,
+        } => session.export(name, *key, *single, *der)?,
+        Command::Delete { name } => {
+            let stored = manage::find(store, name)?;
+            let note = match stored.kind {
+                Kind::Authority => " It can never issue or revoke certificates again.",
+                _ => "",
+            };
+            cx.confirm(&format!("Delete {name} with its private key?{note}"))?;
+            store.delete(name)?;
+            session.record("Deleted a certificate", name);
+            cx.message(&format!("Deleted {name}."));
+        }
+        Command::Acme(AcmeCommand::Issue(order)) => session.order(order)?,
+        Command::Acme(AcmeCommand::Renew {
+            names,
+            early,
+            source,
+        }) => return session.renew(names, *early, source),
+        Command::Acme(AcmeCommand::List) => {
+            let mut all = manage::list(store)?;
+            all.retain(|stored| stored.order.is_some());
+            let rows: Vec<_> = all.iter().map(Row::from).collect();
+            let text: String = all
+                .iter()
+                .map(|stored| {
+                    let end = stored
+                        .certificate
+                        .as_ref()
+                        .map(|info| dates::format(info.not_after));
+                    let host = stored.order.as_ref().map(|order| order.server.host());
+                    format!(
+                        "{:<24} {:<11} {:<8} {}\n",
+                        stored.entry.name,
+                        end.unwrap_or_default(),
+                        if is_due(stored) { "due" } else { "" },
+                        printable(host.unwrap_or_default())
+                    )
+                })
+                .collect();
+            cx.out.print(&rows, &text)?;
+        }
+    }
+    Ok(Exit::Success)
+}
+
+#[derive(Serialize)]
+struct LinkRow<'a> {
+    subject: &'a str,
+    fingerprint: &'a str,
+    problems: Vec<String>,
+    revocation: &'static str,
+}
+
+#[derive(Serialize)]
+struct ReportRow<'a> {
+    result: &'static str,
+    missing_issuer: Option<&'a str>,
+    certificates: Vec<LinkRow<'a>>,
+}
+
+const fn revocation_id(state: Revocation) -> &'static str {
+    match state {
+        Revocation::NotApplicable => "not-applicable",
+        Revocation::Unknown => "unknown",
+        Revocation::NotListed => "not-revoked",
+        Revocation::Problem => "problem",
+    }
+}
+
+fn report_row(report: &Report) -> ReportRow<'_> {
+    ReportRow {
+        result: match report.outcome() {
+            Outcome::Trusted => "trusted",
+            Outcome::UnknownAuthority => "unknown-authority",
+            Outcome::Invalid => "invalid",
+        },
+        missing_issuer: report.missing_issuer.as_deref(),
+        certificates: report
+            .links
+            .iter()
+            .map(|link| LinkRow {
+                subject: &link.subject,
+                fingerprint: &link.fingerprint,
+                problems: link.problems.iter().map(ToString::to_string).collect(),
+                revocation: revocation_id(link.revocation),
+            })
+            .collect(),
+    }
+}
+
+impl Session<'_> {
+    fn create_authority(&self, command: &AuthorityCommand) -> Result<()> {
+        let AuthorityCommand::Create {
+            name,
+            subject,
+            organization,
+            country,
+            issuer,
+            path_length,
+            expires,
+            key,
+            unlock,
+        } = command;
+        key.check(None, self.cx)?;
+        let subject = Subject {
+            common_name: subject.clone().unwrap_or_else(|| name.clone()),
+            organization: organization.clone(),
+            country: country.clone(),
+        };
+        self.store.check_free(name)?;
+        let default = if issuer.is_some() { "5y" } else { "10y" };
+        let end = expires.map_or_else(|| last_second(default), Ok);
+        let end = end.map_err(anyhow::Error::msg)?;
+        let issuer = issuer
+            .as_ref()
+            .map(|issuer| self.open(issuer, unlock))
+            .transpose()?;
+        self.create(name, key, "Created a certificate authority", |key| {
+            manage::create_authority(
+                &self.store,
+                key,
+                issuer.as_ref(),
+                &subject,
+                end,
+                *path_length,
+            )
+        })
+    }
+
+    fn revoke(
+        &self,
+        name: Option<&str>,
+        file: Option<&Path>,
+        reason: Reason,
+        list: &ListOptions,
+        unlock: &Unlock,
+    ) -> Result<()> {
+        let data = match (name, file) {
+            (Some(name), _) => self.store.get(name)?.chain.into_bytes(),
+            (_, Some(file)) => read(file)?,
+            _ => bail!("name a certificate"),
+        };
+        let der = inspect::read_certificates(&data)?.swap_remove(0);
+        let info = inspect::certificate(&der)?;
+        let authority = manage::issuer_of(&self.store, &der)?;
+        self.cx.confirm(&format!(
+            "Revoke {} ({}) permanently?",
+            printable(&info.subject),
+            info.serial
+        ))?;
+        let issuer = self.open_to_revoke(&authority, unlock)?;
+        let text = manage::revoke(&self.store, &issuer, &der, reason.into(), list.list_days)?;
+        self.record("Revoked a certificate", name.unwrap_or(&info.serial));
+        self.cx.message(&format!(
+            "Revoked. Publish this new list of {authority}, so that others notice."
+        ));
+        self.cx.out.print(&text, &text)
+    }
+
+    fn verify(&self, arguments: &Verify) -> Result<Exit> {
+        let data = match (&arguments.file, &arguments.stored) {
+            (Some(file), _) => read(file)?,
+            (None, Some(name)) => self.store.get(name)?.chain.into_bytes(),
+            (None, None) => bail!("name a certificate"),
+        };
+        let mut check = manage::check(&self.store, inspect::read_certificates(&data)?)?;
+        for file in &arguments.ca {
+            check
+                .trusted
+                .extend(inspect::read_certificates(&read(file)?)?);
+        }
+        for file in &arguments.crl {
+            check
+                .lists
+                .extend(inspect::read_revocation_lists(&read(file)?)?);
+        }
+        check.name.clone_from(&arguments.name);
+        check.usage = arguments.usage.map(Into::into);
+        let report = check.run()?;
+        let text = crate::certificates::report_lines(&report).join("\n") + "\n";
+        self.cx.out.print(report_row(&report), &text)?;
+        Ok(match report.outcome() {
+            Outcome::Trusted => Exit::Success,
+            Outcome::UnknownAuthority => Exit::UnknownSigner,
+            Outcome::Invalid => Exit::BadSignature,
+        })
+    }
+
+    fn import(
+        &self,
+        name: &str,
+        file: &Path,
+        key: Option<&Path>,
+        source: &Source,
+        no_passphrase: bool,
+    ) -> Result<()> {
+        let certificates = inspect::read_certificates(&read(file)?)?;
+        let Some(key) = key else {
+            if manage::find(&self.store, name).is_ok_and(|found| found.kind == Kind::Request) {
+                manage::complete_request(&self.store, name, certificates)?;
+            } else {
+                manage::import(&self.store, name, certificates, None, None)?;
+            }
+            self.record("Imported a certificate", name);
+            return self.show(name);
+        };
+        self.store.check_free(name)?;
+        let text = read_text(key)?;
+        let encrypted = text.contains("ENCRYPTED PRIVATE KEY");
+        let old = encrypted
+            .then(|| source.existing("Passphrase of the key file: ", self.cx.batch))
+            .transpose()?;
+        let der = manage::read_key(&text, old.as_ref())?;
+        let new = match old {
+            _ if no_passphrase => None,
+            Some(old) => Some(old),
+            None => Some(source.new_one(self.cx.batch)?),
+        };
+        manage::import(&self.store, name, certificates, Some(&der), new.as_ref())?;
+        self.record("Imported a certificate and its key", name);
+        self.show(name)
+    }
+
+    fn export(&self, name: &str, key: bool, single: bool, der: bool) -> Result<()> {
+        let entry = self.store.get(name)?;
+        if key {
+            let text = self.store.read(name, KEY)?;
+            let text = text.ok_or_else(|| StoreError::NoPrivateKey(name.to_owned()))?;
+            let text = zeroize::Zeroizing::new(text);
+            if entry.private == PrivatePart::Unencrypted {
+                self.cx
+                    .message("Anyone who reads this key can use it. It has no passphrase.");
+            }
+            self.record("Exported a private key", name);
+            return self.cx.out.print(&*text, &text);
+        }
+        if entry.chain.is_empty() {
+            let request = manage::request_of(&self.store, name)?.unwrap_or_default();
+            self.cx
+                .message("There is no certificate yet, so this is the request.");
+            return self.cx.out.print(&request, &request);
+        }
+        let first = inspect::read_certificates(entry.chain.as_bytes())?.swap_remove(0);
+        if der {
+            return self.cx.out.raw(&first);
+        }
+        let text = if single {
+            issue::certificate_pem(&first)
+        } else {
+            entry.chain
+        };
+        self.cx.out.print(&text, &text)
+    }
+}
+
+/// Follows an order in the terminal.
+struct Terminal<'a>(&'a Context);
+
+impl Observer for Terminal<'_> {
+    fn note(&mut self, text: &str) {
+        self.0.message(&printable(text));
+    }
+
+    fn add_records(&mut self, records: &[DnsRecord]) -> bool {
+        self.0.message("Add these TXT records to your DNS zone:");
+        for record in records {
+            let text = format!("  {}  TXT  {}", record.name, record.value);
+            self.0.message(&printable(&text));
+        }
+        if self.0.batch || !std::io::stdin().is_terminal() {
+            self.0
+                .message("Nobody can confirm them here. Use --dns-hook for that.");
+            return false;
+        }
+        eprint!("Press Enter when they are in place, or type `q` to stop. ");
+        let mut answer = String::new();
+        let asked = std::io::stderr()
+            .flush()
+            .and_then(|()| std::io::stdin().read_line(&mut answer));
+        asked.is_ok_and(|length| length > 0) && answer.trim().is_empty()
+    }
+}
+
+impl Order {
+    fn server(&self) -> Result<Server> {
+        let Some(url) = &self.server else {
+            return Ok(if self.production {
+                Server::production()
+            } else {
+                Server::staging()
+            });
+        };
+        let root = self.server_root.as_deref().map(read_text).transpose()?;
+        Ok(Server::custom(url, root.map(|root| root.to_string()))?)
+    }
+}
+
+impl Proof {
+    fn method(&self) -> Result<Method> {
+        Ok(if let Some(directory) = &self.webroot {
+            // Renewal can start in another place.
+            let directory = std::path::absolute(directory)?;
+            Method::Webroot { directory }
+        } else if self.dns {
+            Method::DnsManual
+        } else if let Some(program) = &self.dns_hook {
+            let program = if acme::depends_on_place(program) {
+                let program = std::path::absolute(program)?;
+                program.into_os_string().into_string().map_err(|_| {
+                    anyhow::anyhow!("the path of the program has unusual characters")
+                })?
+            } else {
+                program.clone()
+            };
+            let mut command = vec![program];
+            command.extend(self.dns_hook_arg.iter().cloned());
+            Method::DnsHook {
+                command,
+                wait: self.dns_wait,
+            }
+        } else {
+            Method::Listen {
+                port: self.http_port,
+                address: self.http_address,
+            }
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct RenewalRow<'a> {
+    name: &'a str,
+    result: &'static str,
+    error: Option<String>,
+}
+
+impl Session<'_> {
+    fn client(&self) -> Client {
+        crate::certificates::client(&self.cx.paths)
+    }
+
+    /// Makes sure that the user accepted the terms of service of the server.
+    fn accept_terms(&self, client: &Client, order: &Order, server: &Server) -> Result<()> {
+        if client.has_account(server) {
+            return Ok(());
+        }
+        let cx = self.cx;
+        cx.message(&format!("Contacting {}.", printable(&server.description())));
+        if !order.agree_terms {
+            let terms = client.terms(server)?;
+            let terms = terms.unwrap_or_else(|| "The server names no terms of service.".to_owned());
+            cx.message(&format!("Terms of service: {}", printable(&terms)));
+            if cx.batch || !std::io::stdin().is_terminal() {
+                bail!("read the terms of service, and add --agree-terms to accept them");
+            }
+            // Not the usual confirmation, which --yes would answer.
+            eprint!("Do you accept them? [y/N] ");
+            std::io::stderr().flush()?;
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                bail!("cancelled");
+            }
+        }
+        Ok(client.accept_terms(server, &order.contact)?)
+    }
+
+    fn order(&self, order: &Order) -> Result<()> {
+        let settings = acme::Settings {
+            server: order.server()?,
+            names: order.names.clone(),
+            algorithm: order.algorithm,
+            method: order.proof.method()?,
+        };
+        settings.check()?;
+        self.store.check_free(&order.name)?;
+        self.cx.message(acme::NOT_POST_QUANTUM);
+        let passphrase = if order.no_passphrase {
+            None
+        } else {
+            self.cx.message(
+                "A key with a passphrase cannot be renewed by a timer; use --no-passphrase for \
+                 that.",
+            );
+            Some(order.source.new_one(self.cx.batch)?)
+        };
+        let client = self.client();
+        self.accept_terms(&client, order, &settings.server)?;
+        let mut terminal = Terminal(self.cx);
+        client.obtain(&order.name, &settings, passphrase.as_ref(), &mut terminal)?;
+        self.record("Ordered a certificate", &order.name);
+        self.show(&order.name)
+    }
+
+    fn renew_one(&self, client: &Client, stored: &Stored, source: &Source) -> Result<()> {
+        let name = &stored.entry.name;
+        let passphrase = match stored.entry.private {
+            PrivatePart::Encrypted => {
+                let text = format!("Passphrase of {name}: ");
+                Some(source.existing(&text, self.cx.batch)?)
+            }
+            _ => None,
+        };
+        client.renew(name, passphrase.as_ref(), &mut Terminal(self.cx))?;
+        self.record("Renewed a certificate", name);
+        Ok(())
+    }
+
+    /// Renews what is due. One failure does not stop the others.
+    fn renew(&self, names: &[String], early: bool, source: &Source) -> Result<Exit> {
+        for name in names {
+            if manage::find(&self.store, name)?.order.is_none() {
+                return Err(AcmeError::NotOrdered(name.clone()).into());
+            }
+        }
+        let mut all = manage::list(&self.store)?;
+        all.retain(|stored| {
+            stored.order.is_some() && (names.is_empty() || names.contains(&stored.entry.name))
+        });
+        let client = self.client();
+        let mut rows = Vec::new();
+        for stored in &all {
+            let (result, error) = if !early && !is_due(stored) {
+                ("not-due", None)
+            } else {
+                match self.renew_one(&client, stored, source) {
+                    Ok(()) => ("renewed", None),
+                    Err(error) => ("failed", Some(format!("{error:#}"))),
+                }
+            };
+            rows.push(RenewalRow {
+                name: &stored.entry.name,
+                result,
+                error,
+            });
+        }
+        let text: String = rows
+            .iter()
+            .map(|row| {
+                let error = row.error.as_deref().map(printable).unwrap_or_default();
+                format!("{:<24} {:<8} {error}\n", row.name, row.result)
+            })
+            .collect();
+        self.cx.out.print(&rows, &text)?;
+        let failed = rows.iter().any(|row| row.error.is_some());
+        Ok(if failed { Exit::Failure } else { Exit::Success })
+    }
+}

@@ -1,0 +1,501 @@
+//! Signs, encrypts and checks with certificates that OpenSSL issued, through
+//! the command line only.
+#![cfg(unix)]
+#![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
+
+use km_testkit::{Sandbox, have_tools};
+use serde_json::Value;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::process::{Child, Command, Output, Stdio};
+
+const SIGNING: &str = "keyUsage=critical,digitalSignature
+extendedKeyUsage=emailProtection
+subjectAltName=email:alice@example.org
+";
+const ENCRYPTION: &str = "keyUsage=critical,keyEncipherment,keyAgreement\n";
+const SERVER: &str = "extendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n";
+const TIMESTAMP: &str = "keyUsage=critical,digitalSignature
+extendedKeyUsage=critical,timeStamping
+";
+
+struct Home(Sandbox);
+
+impl Home {
+    fn new() -> Self {
+        let home = Self(Sandbox::new());
+        home.0.write("pw", "secret\n");
+        home.0.write("exchange", "exchange\n");
+        home.0.write("letter", "Dear Bob\n");
+        home.openssl("genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out root.key");
+        home.openssl(
+            "req -x509 -new -key root.key -subj /CN=Root -days 90 -out root.pem \
+             -addext keyUsage=critical,keyCertSign",
+        );
+        home
+    }
+
+    fn openssl(&self, arguments: &str) -> Vec<u8> {
+        let arguments: Vec<_> = arguments.split_whitespace().collect();
+        self.0.run_ok("openssl", &arguments, b"")
+    }
+
+    /// Makes a key and a certificate, which are not stored yet.
+    fn issue(&self, name: &str, algorithm: &str, extensions: &str, validity: &str) {
+        self.0.write("extensions", extensions);
+        self.openssl(&format!("genpkey -algorithm {algorithm} -out {name}.key"));
+        self.openssl(&format!("pkey -in {name}.key -pubout -out {name}.pub"));
+        self.openssl(&format!(
+            "x509 -new -force_pubkey {name}.pub -subj /CN={name} -CA root.pem -CAkey root.key \
+             {validity} -extfile extensions -out {name}.pem"
+        ));
+    }
+
+    /// Issues a certificate and stores it under its name.
+    fn import(&self, name: &str, algorithm: &str, extensions: &str) {
+        self.issue(name, algorithm, extensions, "-days 30");
+        self.openssl(&format!(
+            "pkcs12 -export -in {name}.pem -inkey {name}.key -certfile root.pem \
+             -passout pass:exchange -out {name}.p12"
+        ));
+        self.ok(&format!(
+            "smime import {name}.p12 --name {name} --password-file exchange --passphrase-file pw"
+        ));
+    }
+
+    fn command(&self, arguments: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_keymanager"));
+        command
+            .args(arguments.split_whitespace())
+            .current_dir(self.0.path())
+            .env("KEYMANAGER_HOME", self.0.path())
+            .env("HOME", self.0.path())
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn run(&self, arguments: &str) -> Output {
+        self.command(arguments).output().unwrap()
+    }
+
+    fn ok(&self, arguments: &str) -> String {
+        let output = self.run(arguments);
+        assert!(output.status.success(), "{arguments}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Runs a command that ends with the given code. Returns its messages.
+    fn fails(&self, code: i32, arguments: &str) -> String {
+        let output = self.run(arguments);
+        assert_eq!(output.status.code(), Some(code), "{arguments}: {output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    }
+
+    fn read(&self, name: &str) -> String {
+        String::from_utf8(std::fs::read(self.0.path().join(name)).unwrap()).unwrap()
+    }
+}
+
+#[test]
+fn signatures_are_made_and_judged_with_different_exit_codes() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.import("alice", "ML-DSA-65", SIGNING);
+    home.ok("smime sign letter --passphrase-file pw");
+    home.openssl(
+        "cms -verify -binary -inform DER -in letter.p7s -content letter -CAfile root.pem \
+         -out checked",
+    );
+    // One's own certificate is trusted, that of somebody else is not.
+    home.ok("smime verify letter.p7s");
+    let other = Home::new();
+    for name in ["letter.p7s", "root.pem"] {
+        std::fs::copy(home.0.path().join(name), other.0.path().join(name)).unwrap();
+    }
+    other.fails(4, "smime verify letter.p7s");
+    other.ok("smime verify letter.p7s --ca root.pem");
+    let refused = other.fails(1, "--batch smime trust root.pem");
+    assert!(refused.contains("--yes"), "{refused}");
+    let fingerprint = other.ok("--yes smime trust root.pem");
+    let result = other.ok("--json smime verify letter.p7s letter");
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["data"]["outcome"], "trusted");
+    assert_eq!(result["data"]["signatures"][0]["signer"], "alice");
+    assert!(other.ok("smime trusted").contains(fingerprint.trim()));
+    other.ok(&format!("smime distrust {}", &fingerprint[..16]));
+    other.fails(4, "smime verify letter.p7s");
+
+    other.0.write("letter", "Dear Eve\n");
+    let result = other.run("--json smime verify letter.p7s --ca root.pem");
+    assert_eq!(result.status.code(), Some(3));
+    let result: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(result["data"]["outcome"], "invalid");
+    std::fs::remove_file(other.0.path().join("letter")).unwrap();
+    other.fails(1, "smime verify letter.p7s");
+}
+
+#[test]
+fn expired_certificates_are_told_apart() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.issue(
+        "old",
+        "ML-DSA-65",
+        SIGNING,
+        "-not_before 20200101000000Z -not_after 20210101000000Z",
+    );
+    home.openssl(
+        "cms -sign -binary -in letter -signer old.pem -inkey old.key -md sha512 -outform DER \
+         -out letter.p7s",
+    );
+    // Trusted itself, so that it does not matter how old its authority is.
+    let result = home.run("--json smime verify letter.p7s --ca old.pem");
+    assert_eq!(result.status.code(), Some(3), "{result:?}");
+    let result: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(result["data"]["outcome"], "expired");
+}
+
+#[test]
+fn problems_with_passphrases_have_their_own_exit_code() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.import("alice", "ML-DSA-65", SIGNING);
+    home.0.write("wrong", "wrong\n");
+    home.fails(5, "smime sign letter --passphrase-file wrong");
+    home.fails(5, "--batch smime sign letter");
+    let import = "smime import alice.p12 --name again --passphrase-file pw --password-file";
+    home.fails(5, &format!("{import} wrong"));
+    home.fails(
+        1,
+        "smime import alice.p12 --name alice --passphrase-file pw --password-file exchange",
+    );
+    home.ok(&format!("{import} exchange"));
+    home.ok("smime export alice --passphrase-file pw --password-file exchange -o out.p12");
+    home.openssl("pkcs12 -in out.p12 -passin pass:exchange -nodes -out out.pem");
+    assert!(home.read("out.pem").contains("PRIVATE KEY"));
+}
+
+#[test]
+fn messages_are_encrypted_signed_and_opened_again() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.import("alice", "ML-DSA-65", SIGNING);
+    home.import("bob", "ML-KEM-768", ENCRYPTION);
+    home.import("carol", "RSA", ENCRYPTION);
+    let message = home.fails(1, "smime encrypt letter -r alice");
+    assert!(message.contains("only for signatures"), "{message}");
+
+    home.ok("smime encrypt letter -r bob --sign alice --passphrase-file pw");
+    std::fs::remove_file(home.0.path().join("letter")).unwrap();
+    let output = home.run("smime decrypt letter.p7m --passphrase-file pw");
+    assert!(output.status.success(), "{output:?}");
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(messages.contains("Valid signature by alice."), "{messages}");
+    assert_eq!(home.read("letter"), "Dear Bob\n");
+    home.fails(1, "smime decrypt letter.p7m --passphrase-file pw");
+
+    // Mail, and what other software makes of it.
+    let mail = home.run("smime encrypt letter -r bob -r ./carol.pem --format mail");
+    let messages = String::from_utf8(mail.stderr).unwrap();
+    assert_eq!(
+        messages.matches("Not post-quantum").count(),
+        1,
+        "{messages}"
+    );
+    home.ok("smime encrypt letter -r carol --format mail --for-old-software -o old.eml");
+    for mail in ["letter.eml", "old.eml"] {
+        let opened = home.openssl(&format!(
+            "cms -decrypt -in {mail} -recip carol.pem -inkey carol.key"
+        ));
+        assert!(opened.ends_with(b"Dear Bob\r\n"));
+        let opened = home.ok(&format!("smime decrypt {mail} --passphrase-file pw -o -"));
+        assert_eq!(opened, "Dear Bob\n");
+    }
+
+    let mut bad = std::fs::read(home.0.path().join("letter.p7m")).unwrap();
+    let last = bad.len() - 30;
+    bad[last] ^= 1;
+    home.0.write("bad.p7m", bad);
+    home.fails(1, "smime decrypt bad.p7m --passphrase-file pw");
+    assert!(!home.0.path().join("bad").exists());
+}
+
+#[test]
+fn contents_with_a_forged_signature_are_withheld() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.import("alice", "ML-DSA-65", SIGNING);
+    home.import("bob", "ML-KEM-768", ENCRYPTION);
+    home.ok("smime sign letter --attached --format mail --passphrase-file pw -o signed.eml");
+    home.ok("smime verify signed.eml -o contents");
+    assert_eq!(home.read("contents"), "Dear Bob\n");
+    home.ok("smime sign letter --format mail --passphrase-file pw -o signed.eml --force");
+    let forged = home.read("signed.eml").replace("Dear Bob", "Dear Eve");
+    home.0.write("forged.eml", forged);
+    home.fails(3, "smime verify forged.eml");
+    home.fails(3, "smime verify forged.eml -o stolen");
+    home.ok("smime encrypt forged.eml -r bob");
+    let decrypt = "smime decrypt forged.eml.p7m --passphrase-file pw -o stolen";
+    home.fails(3, decrypt);
+    assert!(!home.0.path().join("stolen").exists());
+    home.ok(&format!("{decrypt} --raw"));
+    assert!(home.read("stolen").contains("Dear Eve"));
+}
+
+/// Serves one timestamp made by `openssl ts` on this computer.
+fn serve_timestamp(home: &Home, listener: &TcpListener) {
+    let (mut stream, _) = listener.accept().unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let line = line.trim_end().to_ascii_lowercase();
+        if let Some(value) = line.strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap();
+        }
+        if line.is_empty() {
+            break;
+        }
+    }
+    let mut request = vec![0; length];
+    reader.read_exact(&mut request).unwrap();
+    home.0.write("query", request);
+    home.openssl("ts -reply -config tsa.cnf -queryfile query -out answer");
+    let answer = std::fs::read(home.0.path().join("answer")).unwrap();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        answer.len()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(&answer).unwrap();
+}
+
+#[test]
+fn timestamps_are_obtained_and_checked() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.issue(
+        "tsa",
+        "EC -pkeyopt ec_paramgen_curve:P-256",
+        TIMESTAMP,
+        "-days 30",
+    );
+    home.0.write("serial", "01\n");
+    home.0.write(
+        "tsa.cnf",
+        "[tsa]\ndefault_tsa = own\n[own]\nserial = serial\nsigner_cert = tsa.pem\n\
+         signer_key = tsa.key\nsigner_digest = sha256\ndefault_policy = 1.2.3\n\
+         digests = sha256, sha512\n",
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let get = format!("timestamp get letter --server {server} --ca root.pem");
+    let output = std::thread::scope(|scope| {
+        let client = scope.spawn(|| home.run(&get));
+        serve_timestamp(&home, &listener);
+        client.join().unwrap()
+    });
+    assert!(output.status.success(), "{output:?}");
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(messages.contains(&server), "{messages}");
+    home.ok("timestamp verify letter.tsr --ca root.pem");
+    home.fails(4, "timestamp verify letter.tsr");
+    home.fails(3, "timestamp verify letter.tsr pw --ca root.pem");
+    home.ok("timestamp request letter --hash sha512");
+    home.openssl("ts -reply -config tsa.cnf -queryfile letter.tsq -out other.tsr");
+    home.ok("timestamp verify other.tsr letter --request letter.tsq --ca root.pem");
+    let error = home.fails(
+        1,
+        "timestamp verify letter.tsr --request letter.tsq --ca root.pem",
+    );
+    assert!(error.contains("does not fit the request"), "{error}");
+    home.fails(1, "timestamp verify letter pw");
+    home.fails(1, "timestamp get letter --server file:///etc/passwd -o x");
+    home.fails(2, "timestamp get letter");
+}
+
+/// `openssl s_server`, stopped at the end of the test.
+struct Server(Child, u16);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn start_server(home: &Home) -> Server {
+    let mut process = home
+        .0
+        .command("openssl")
+        .args("s_server -accept 127.0.0.1:0 -cert server.pem -key server.key".split(' '))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let output = BufReader::new(process.stdout.take().unwrap());
+    let mut lines = output.lines().map(Result::unwrap);
+    let port = lines
+        .find_map(|line| {
+            line.strip_prefix("ACCEPT ")?
+                .rsplit(':')
+                .next()?
+                .parse()
+                .ok()
+        })
+        .unwrap();
+    std::thread::spawn(move || lines.for_each(drop));
+    Server(process, port)
+}
+
+#[test]
+fn servers_are_checked_against_the_system_or_a_given_authority() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.issue("server", "ML-DSA-65", SERVER, "-days 30");
+    let server = start_server(&home);
+    let port = server.1;
+    let check = |arguments: &str, authority: &str| {
+        let mut command = home.command(&format!("--json tls check localhost:{port} {arguments}"));
+        // Stands in for the authorities of the system.
+        command.env("SSL_CERT_FILE", home.0.path().join(authority));
+        command.env_remove("SSL_CERT_DIR");
+        let output = command.output().unwrap();
+        let result: Value = serde_json::from_slice(&output.stdout).expect("JSON");
+        (output.status.code().unwrap(), result["data"].clone())
+    };
+    let (code, report) = check("", "root.pem");
+    assert_eq!((code, &report["trusted"]), (0, &true.into()), "{report}");
+    assert_eq!(report["post_quantum"], true);
+    assert_eq!(report["chain"][0]["hosts"][0], "localhost");
+    home.issue("stranger", "ML-DSA-65", SERVER, "-days 30");
+    home.openssl("req -x509 -new -key root.key -subj /CN=Other -days 90 -out other.pem");
+    let (code, report) = check("", "other.pem");
+    assert_eq!((code, &report["trusted"]), (3, &false.into()), "{report}");
+    assert_eq!(check("--ca root.pem", "other.pem").0, 0);
+    let (code, report) = check("--ca root.pem --warn-days 60", "other.pem");
+    assert_eq!(code, 3);
+    assert!(report["problems"][0].as_str().unwrap().contains("expires"));
+    drop(server);
+    home.fails(1, &format!("tls check localhost:{port} --ca root.pem"));
+    home.fails(2, "tls check localhost:port");
+}
+
+#[test]
+fn mail_from_somebody_else_than_the_signer_is_not_trusted() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.import("alice", "ML-DSA-65", SIGNING);
+    home.import("bob", "ML-KEM-768", ENCRYPTION);
+    let mail = |sender: &str| {
+        home.openssl(&format!(
+            "cms -sign -text -in letter -signer alice.pem -inkey alice.key -md sha512 \
+             -from {sender} -subject pay -out mail.eml"
+        ));
+    };
+    mail("Alice@Example.org");
+    let good = home.ok("smime verify mail.eml");
+    assert!(
+        good.contains("Certified addresses: alice@example.org"),
+        "{good}"
+    );
+    mail("boss@example.org");
+    let bad = home.run("--json smime verify mail.eml");
+    assert_eq!(bad.status.code(), Some(4), "{bad:?}");
+    let bad: Value = serde_json::from_slice(&bad.stdout).unwrap();
+    let report = &bad["data"]["signatures"][0];
+    assert_eq!(report["outcome"], "unknown-signer");
+    assert_eq!(report["emails"][0], "alice@example.org");
+    let warning = report["warning"].as_str().unwrap();
+    assert!(warning.contains("boss@example.org"), "{warning}");
+
+    // The sender of an encrypted mail stands outside of it.
+    home.ok("smime encrypt letter -r bob --sign alice --passphrase-file pw --format mail");
+    for (sender, warns) in [("boss@example.org", true), ("alice@example.org", false)] {
+        let mail = home.read("letter.eml");
+        home.0
+            .write("sealed.eml", format!("From: {sender}\r\n{mail}"));
+        let output = home.run("smime decrypt sealed.eml --passphrase-file pw -o -");
+        assert!(output.status.success(), "{output:?}");
+        let messages = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(
+            messages.contains("Warning: the mail claims"),
+            warns,
+            "{messages}"
+        );
+    }
+}
+
+#[test]
+fn certificates_for_other_purposes_do_not_sign() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.import("web", "ML-DSA-65", SERVER);
+    home.fails(1, "smime sign letter --passphrase-file pw");
+    let refused = home.fails(
+        1,
+        "smime sign letter --certificate web --passphrase-file pw",
+    );
+    assert!(refused.contains("another purpose"), "{refused}");
+    // The other one is found without naming it.
+    home.import("alice", "ML-DSA-65", SIGNING);
+    home.ok("smime sign letter --passphrase-file pw");
+}
+
+#[test]
+fn an_import_is_refused_before_it_asks_for_passwords() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.import("alice", "ML-DSA-65", SIGNING);
+    home.ok("cert import root root.pem");
+    let refused = home.fails(
+        1,
+        "--batch smime import alice.p12 --name root --no-passphrase",
+    );
+    assert!(!refused.contains("assword"), "{refused}");
+    assert!(home.ok("cert show root").contains("CN=Root"));
+}
+
+#[test]
+fn text_from_a_server_cannot_control_the_terminal() {
+    let home = Home(Sandbox::new());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let check = format!("tls check 127.0.0.1:{port} --starttls smtp");
+    let error = std::thread::scope(|scope| {
+        let client = scope.spawn(|| home.run(&check));
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .write_all(b"554 \x1b[2J\x1b]0;x\x07 go away\r\n")
+            .unwrap();
+        client.join().unwrap()
+    });
+    let error = String::from_utf8(error.stderr).unwrap();
+    assert!(error.contains("go away"), "{error}");
+    let is_clean = |c: char| c == '\n' || !c.is_control();
+    assert!(error.chars().all(is_clean), "{error:?}");
+}

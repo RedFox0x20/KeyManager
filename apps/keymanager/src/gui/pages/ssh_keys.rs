@@ -1,17 +1,22 @@
 //! SSH keys: list, create, import, protect and delete.
 
 use super::{Page, Shared, finish_work};
+use crate::activity::record;
+use crate::cards::describe_security_key;
+use crate::gui::commands::Intent;
 use crate::gui::widgets::{
     Action, NewPassphrase, SecretInput, buttons, card, dialog as dialog_window, page_header,
-    primary_button, strength_badge, text_field,
+    primary_button, search_field, strength_badge, text_field,
 };
 use crate::gui::worker::{Task, Work};
+use crate::own;
 use egui::{ComboBox, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::SshAlgorithm;
+use km_platform::paths::Paths;
 use km_ssh::agent_client;
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart, check_name};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 struct CreateForm {
@@ -58,7 +63,9 @@ enum Dialog {
     Import {
         path: String,
         name: String,
+        mine: bool,
     },
+    Claim(KeyEntry),
     Passphrase {
         key: KeyEntry,
         old: SecretInput,
@@ -104,6 +111,7 @@ impl SshKeys {
         if finish_work(&mut self.work, shared) {
             self.list = None;
         }
+        self.take_request(ui, shared);
         self.toolbar(ui, shared);
         ui.add_space(4.0);
         self.table(ui, shared);
@@ -113,18 +121,13 @@ impl SshKeys {
     fn toolbar(&mut self, ui: &mut Ui, shared: &Shared) {
         ui.horizontal_wrapped(|ui| {
             if primary_button(ui, format!("{}  New key", icon::PLUS), true) {
-                let algorithm = shared.settings.defaults.ssh;
-                let form = CreateForm::new(algorithm, self.loaded(ui, shared));
-                self.dialog = Some(Dialog::Create(form));
+                self.open_create(ui, shared);
             }
             if ui
                 .button(format!("{}  Import", icon::DOWNLOAD_SIMPLE))
                 .clicked()
             {
-                self.dialog = Some(Dialog::Import {
-                    path: String::new(),
-                    name: String::new(),
-                });
+                self.dialog = Some(import_dialog(Path::new("")));
             }
             if ui
                 .button(format!("{}  Refresh", icon::ARROWS_CLOCKWISE))
@@ -132,17 +135,28 @@ impl SshKeys {
             {
                 self.list = None;
             }
-            let caption = ui.label(icon::MAGNIFYING_GLASS);
-            ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search"))
-                .labelled_by(caption.id);
+            search_field(ui, &mut self.search);
             if self.work.is_some() {
                 ui.spinner();
             }
         });
-        // Dropping a file on the window offers to import it.
-        let dropped = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()));
-        if let Some(path) = dropped {
-            self.dialog = Some(import_dialog(&path));
+    }
+
+    fn open_create(&mut self, ui: &Ui, shared: &Shared) {
+        let algorithm = shared.settings.defaults.ssh;
+        let form = CreateForm::new(algorithm, self.loaded(ui, shared));
+        self.dialog = Some(Dialog::Create(form));
+    }
+
+    /// Does what was started elsewhere, or by dropping a file on the window.
+    fn take_request(&mut self, ui: &Ui, shared: &mut Shared) {
+        let Some(request) = shared.take_request(Page::SshKeys) else {
+            return;
+        };
+        if request.intent == Intent::NewSshKey {
+            self.open_create(ui, shared);
+        } else {
+            self.dialog = Some(import_dialog(&request.file.unwrap_or_default()));
         }
     }
 
@@ -204,6 +218,10 @@ impl SshKeys {
                 PrivatePart::Unsupported => (icon::FILE, "Older file format"),
             };
             ui.label(symbol).on_hover_text(state);
+            if let Some(device) = &key.security_key {
+                ui.label(icon::USB)
+                    .on_hover_text(describe_security_key(device));
+            }
             ui.label(RichText::new(&key.comment).weak());
         });
         if open {
@@ -213,7 +231,12 @@ impl SshKeys {
 
     fn details(&mut self, ui: &mut Ui, key: &KeyEntry, shared: &mut Shared) {
         ui.label(RichText::new(&key.fingerprint).monospace());
+        if let Some(device) = &key.security_key {
+            ui.label(describe_security_key(device));
+        }
         match key.private {
+            // The file alone is useless.
+            PrivatePart::Unencrypted if key.security_key.is_some() => {}
             PrivatePart::Unencrypted => {
                 ui.label("This key has no passphrase. Anyone who copies the file can use it.");
             }
@@ -256,6 +279,15 @@ impl SshKeys {
                     });
                 }
             }
+            if key.private != PrivatePart::Missing
+                && !own::is_own_ssh(&shared.paths, &key.fingerprint)
+                && ui
+                    .button(format!("{}  This is my key", icon::USER_CHECK))
+                    .on_hover_text("Signatures by your own keys count as trusted")
+                    .clicked()
+            {
+                self.dialog = Some(Dialog::Claim(key.clone()));
+            }
             if ui
                 .button(format!("{}  Use for a host", icon::DESKTOP_TOWER))
                 .clicked()
@@ -276,23 +308,24 @@ impl SshKeys {
         let Some(dialog) = &mut self.dialog else {
             return;
         };
-        let store = KeyStore::new(shared.paths.ssh());
+        let paths = &shared.paths;
         let (dismissed, action) =
             dialog_window(ui.ctx(), "ssh-key-dialog", 420.0, |ui| match dialog {
-                Dialog::Create(form) => create(ui, form, store),
-                Dialog::Import { path, name } => import(ui, path, name, store),
+                Dialog::Create(form) => create(ui, form, paths),
+                Dialog::Import { path, name, mine } => import(ui, path, name, mine, paths),
+                Dialog::Claim(key) => claim(ui, key, paths),
                 Dialog::Passphrase {
                     key,
                     old,
                     new,
                     repeat,
-                } => change_passphrase(ui, key, [old, new, repeat], store),
+                } => change_passphrase(ui, key, [old, new, repeat], paths),
                 Dialog::AddToAgent {
                     key,
                     passphrase,
                     minutes,
-                } => add_to_agent(ui, key, passphrase, minutes, store),
-                Dialog::Delete { key, typed } => delete(ui, key, typed, store),
+                } => add_to_agent(ui, key, passphrase, minutes, paths),
+                Dialog::Delete { key, typed } => delete(ui, key, typed, paths),
             });
         match action {
             Action::Run(work) => {
@@ -306,17 +339,40 @@ impl SshKeys {
     }
 }
 
-fn import_dialog(path: &std::path::Path) -> Dialog {
+fn import_dialog(path: &Path) -> Dialog {
     Dialog::Import {
         name: path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
         path: path.display().to_string(),
+        mine: false,
     }
 }
 
-fn create(ui: &mut Ui, form: &mut CreateForm, store: KeyStore) -> Action {
+fn claim(ui: &mut Ui, key: &KeyEntry, paths: &Paths) -> Action {
+    ui.heading("Is this your own key?");
+    ui.label(&key.name);
+    ui.label(RichText::new(&key.fingerprint).monospace());
+    ui.label(
+        "Signatures by your own keys count as trusted. Say no if somebody sent you this key: they \
+         have it too.",
+    );
+    match buttons(ui, "It is my key", true) {
+        (true, _) => Action::Close,
+        (_, true) => {
+            let (key, paths) = (key.clone(), paths.clone());
+            Action::Run(Task::spawn(ui.ctx(), move || {
+                own::claim_ssh(&paths, &key.fingerprint).map_err(|e| format!("{e:#}"))?;
+                record(&paths, "Confirmed an own SSH key", &key.name);
+                Ok(format!("{} is your own key now.", key.name))
+            }))
+        }
+        _ => Action::None,
+    }
+}
+
+fn create(ui: &mut Ui, form: &mut CreateForm, paths: &Paths) -> Action {
     ui.heading("New SSH key");
     text_field(ui, "File name", &mut form.name, "id_mldsa44_ed25519");
     text_field(
@@ -325,7 +381,7 @@ fn create(ui: &mut Ui, form: &mut CreateForm, store: KeyStore) -> Action {
         &mut form.comment,
         "For example your email address",
     );
-    ui.label("Algorithm");
+    let caption = ui.label("Algorithm");
     ui.horizontal(|ui| {
         ComboBox::from_id_salt("ssh-algorithm")
             .selected_text(form.algorithm.label())
@@ -334,7 +390,9 @@ fn create(ui: &mut Ui, form: &mut CreateForm, store: KeyStore) -> Action {
                 for algorithm in SshAlgorithm::ALL {
                     ui.selectable_value(&mut form.algorithm, *algorithm, algorithm.label());
                 }
-            });
+            })
+            .response
+            .labelled_by(caption.id);
         strength_badge(ui, form.algorithm.strength());
     });
     ui.label(RichText::new(form.algorithm.note()).weak());
@@ -358,11 +416,13 @@ fn create(ui: &mut Ui, form: &mut CreateForm, store: KeyStore) -> Action {
     }
     let passphrase = form.passphrase.take();
     let (name, comment, algorithm) = (form.name.clone(), form.comment.clone(), form.algorithm);
+    let (store, paths) = (KeyStore::new(paths.ssh()), paths.clone());
     let fallback = form.fallback && algorithm.strength().is_quantum_safe();
     Action::Run(Task::spawn(ui.ctx(), move || {
         let create = |name: &str, algorithm| {
             store
                 .generate(name, algorithm, &comment, passphrase.as_ref())
+                .inspect(|_| record(&paths, "Created an SSH key", name))
                 .map_err(|e| e.to_string())
         };
         create(&name, algorithm)?;
@@ -376,21 +436,33 @@ fn create(ui: &mut Ui, form: &mut CreateForm, store: KeyStore) -> Action {
     }))
 }
 
-fn import(ui: &mut Ui, path: &mut String, name: &mut String, store: KeyStore) -> Action {
+fn import(
+    ui: &mut Ui,
+    path: &mut String,
+    name: &mut String,
+    mine: &mut bool,
+    paths: &Paths,
+) -> Action {
     ui.heading("Import SSH key");
     ui.label(RichText::new("You can also drop a key file on the window.").weak());
     text_field(ui, "Private key file", path, "/path/to/key");
     text_field(ui, "Name of the new key", name, "id_imported");
+    ui.checkbox(mine, "This is my own key");
     let ready = !path.trim().is_empty() && check_name(name).is_ok();
     match buttons(ui, "Import", ready) {
         (true, _) => Action::Close,
         (_, true) => {
-            let (path, name) = (PathBuf::from(path.trim()), name.clone());
+            let (path, name, mine) = (PathBuf::from(path.trim()), name.clone(), *mine);
+            let paths = paths.clone();
             Action::Run(Task::spawn(ui.ctx(), move || {
-                store
-                    .import(&path, &name)
-                    .map(|key| format!("Imported {}.", key.name))
-                    .map_err(|e| e.to_string())
+                let key = own::import_ssh(&paths, &path, &name).map_err(|e| format!("{e:#}"))?;
+                record(&paths, "Imported an SSH key", &name);
+                if mine {
+                    own::claim_ssh(&paths, &key.fingerprint).map_err(|e| format!("{e:#}"))?;
+                } else if !own::is_own_ssh(&paths, &key.fingerprint) {
+                    return Ok(format!("Imported {name}. {}", own::SSH_HINT));
+                }
+                Ok(format!("Imported {name}."))
             }))
         }
         _ => Action::None,
@@ -401,7 +473,7 @@ fn change_passphrase(
     ui: &mut Ui,
     key: &KeyEntry,
     [old, new, repeat]: [&mut SecretInput; 3],
-    store: KeyStore,
+    paths: &Paths,
 ) -> Action {
     ui.heading(format!("Change the passphrase of {}", key.name));
     let encrypted = key.private == PrivatePart::Encrypted;
@@ -415,11 +487,13 @@ fn change_passphrase(
         (true, _) => Action::Close,
         (_, true) => {
             let name = key.name.clone();
+            let (store, paths) = (KeyStore::new(paths.ssh()), paths.clone());
             let old = encrypted.then(|| old.take());
             let new = new.take();
             Action::Run(Task::spawn(ui.ctx(), move || {
                 store
                     .change_passphrase(&name, old.as_ref(), Some(&new))
+                    .inspect(|()| record(&paths, "Changed a passphrase", &name))
                     .map(|()| format!("Changed the passphrase of {name}."))
                     .map_err(|e| e.to_string())
             }))
@@ -433,7 +507,7 @@ fn add_to_agent(
     key: &KeyEntry,
     passphrase: &mut SecretInput,
     minutes: &mut u64,
-    store: KeyStore,
+    paths: &Paths,
 ) -> Action {
     ui.heading(format!("Add {} to the agent", key.name));
     ui.label("The agent keeps the key unlocked, so you do not need to type the passphrase again.");
@@ -455,6 +529,7 @@ fn add_to_agent(
         (true, _) => Action::Close,
         (_, true) => {
             let name = key.name.clone();
+            let (store, paths) = (KeyStore::new(paths.ssh()), paths.clone());
             let passphrase = encrypted.then(|| passphrase.take());
             let lifetime = (*minutes > 0).then(|| Duration::from_secs(*minutes * 60));
             Action::Run(Task::spawn(ui.ctx(), move || {
@@ -462,6 +537,7 @@ fn add_to_agent(
                     .load(&name, passphrase.as_ref())
                     .map_err(|e| e.to_string())?;
                 agent_client::add(&key, lifetime).map_err(|e| e.to_string())?;
+                record(&paths, "Added a key to the SSH agent", &name);
                 Ok(format!("Added {name} to the agent."))
             }))
         }
@@ -469,7 +545,7 @@ fn add_to_agent(
     }
 }
 
-fn delete(ui: &mut Ui, key: &KeyEntry, typed: &mut String, store: KeyStore) -> Action {
+fn delete(ui: &mut Ui, key: &KeyEntry, typed: &mut String, paths: &Paths) -> Action {
     ui.heading(format!("Delete {}?", key.name));
     ui.label(
         "This deletes the private and the public key permanently. You lose access to every system \
@@ -480,10 +556,13 @@ fn delete(ui: &mut Ui, key: &KeyEntry, typed: &mut String, store: KeyStore) -> A
     match buttons(ui, "Delete permanently", *typed == key.name) {
         (true, _) => Action::Close,
         (_, true) => {
-            let name = key.name.clone();
+            let (name, id) = (key.name.clone(), key.fingerprint.clone());
+            let (store, paths) = (KeyStore::new(paths.ssh()), paths.clone());
             Action::Run(Task::spawn(ui.ctx(), move || {
                 store
                     .delete(&name)
+                    .inspect(|()| drop(own::forget_ssh(&paths, &id)))
+                    .inspect(|()| record(&paths, "Deleted an SSH key", &name))
                     .map(|()| format!("Deleted {name}."))
                     .map_err(|e| e.to_string())
             }))

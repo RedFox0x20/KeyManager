@@ -1,0 +1,185 @@
+//! Walks through all pages and dialogs, and looks for controls that a screen
+//! reader could not name.
+
+use super::*;
+use egui::Role;
+use egui::accesskit::Action;
+use egui_kittest::kittest::NodeT;
+use std::collections::BTreeSet;
+
+/// Runs command lines that fill a home with something for every page.
+fn fill(dir: &tempfile::TempDir) {
+    let paths = Paths::below(dir.path());
+    let work = dir.path().join("w");
+    std::fs::create_dir_all(work.join("release")).unwrap();
+    std::fs::write(work.join("pw"), "pw\n").unwrap();
+    std::fs::write(work.join("release/a.txt"), "a").unwrap();
+    let file = |name: &str| work.join(name).display().to_string();
+    let run = |line: &str| {
+        let words: Vec<_> = line
+            .split(' ')
+            .map(|word| word.strip_prefix('@').map_or_else(|| word.to_owned(), file))
+            .collect();
+        let words: Vec<_> = words.iter().map(String::as_str).collect();
+        crate::cli::run_for_test(&paths, &words)
+            .unwrap_or_else(|error| panic!("{line}: {error:#}"));
+    };
+    for line in [
+        "ssh generate id_open --algorithm ed25519 --no-passphrase",
+        "ssh generate id_safe --passphrase-file @pw",
+        "pgp generate Me --no-passphrase",
+        "pgp generate Anna --passphrase-file @pw --algorithm gnupg-compatible",
+        "cert authority create root --no-passphrase",
+        "cert issue web --issuer root --for www.example.org --no-passphrase",
+        "cert issue me --issuer root --for me@example.org --usage email --no-passphrase",
+        "cert request waiting --for b.example.org --no-passphrase",
+        "age generate one --no-passphrase",
+        "minisign generate two --no-passphrase",
+        "ssh-ca create staff --no-passphrase",
+        "ssh-ca user staff --key id_open --principal alice",
+        "contacts import Anna @../ssh/id_safe.pub",
+        "backup create -o @all.tar.pgp --passphrase-file @pw",
+    ] {
+        run(line);
+    }
+    let config = "Host server\n  HostName 127.0.0.1\n";
+    std::fs::write(dir.path().join("ssh/config"), config).unwrap();
+}
+
+/// Gives background work the time to finish.
+fn settle(harness: &mut Harness<'static, App>) {
+    for _ in 0..12 {
+        harness.run_steps(1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Things to click that lead further. Left out is what would talk to a device,
+/// a server or another program, or write a file.
+fn is_safe(label: &str) -> bool {
+    if label.ends_with("Look for cards") {
+        // Never a real one. Set this to include the pages of a card.
+        return cfg!(feature = "offscreen")
+            && std::env::var_os("KEYMANAGER_SIMULATED_CARD").is_some();
+    }
+    ![
+        "Connect",
+        "Test",
+        "Start the agent",
+        "Stop the agent",
+        "Forget",
+        "Remove from agent",
+        "Create backup",
+        "Make page",
+        "Save key",
+        "Install key",
+        "Check again",
+    ]
+    .iter()
+    .any(|word| label.ends_with(word))
+}
+
+/// The names of what can be clicked on the page, or in the dialog above it.
+fn choices(harness: &Harness<'static, App>) -> Vec<(Role, String)> {
+    harness
+        .root()
+        .children_recursive()
+        .filter_map(|node| {
+            let access = node.accesskit_node();
+            let role = access.role();
+            let kind = matches!(role, Role::Button | Role::RadioButton | Role::CheckBox);
+            let active = access.data().supports_action(Action::Click) && !access.is_disabled();
+            // The sidebar has its own test.
+            (kind && active && node.rect().left() > 200.0)
+                .then(|| access.label())
+                .flatten()
+                .map(|l| (role, l))
+        })
+        .filter(|(_, label)| is_safe(label))
+        .collect()
+}
+
+fn click(harness: &mut Harness<'static, App>, role: Role, label: &str) {
+    if let Some(node) = harness.query_all_by_role_and_label(role, label).next() {
+        node.click_accesskit();
+    }
+    settle(harness);
+}
+
+fn has_dialog(harness: &Harness<'static, App>) -> bool {
+    let page = egui::LayerId::background();
+    !harness.ctx.memory(|memory| memory.allows_interaction(page))
+}
+
+/// Clicks everything on a page once, also what appears on the way.
+fn walk(dir: &tempfile::TempDir, page: Page) -> (Vec<String>, usize) {
+    let mut harness = harness(dir);
+    let mut problems = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    open(&mut harness, page);
+    settle(&mut harness);
+    for _ in 0..200 {
+        let place = format!("{page:?}");
+        let mut check = |harness: &Harness<'static, App>, after: &str| {
+            for control in unnamed_controls(harness) {
+                problems.insert(format!("{place}, after {after:?}: {control}"));
+            }
+        };
+        check(&harness, "opening");
+        let next = choices(&harness)
+            .into_iter()
+            .find(|(_, label)| !seen.contains(label));
+        let Some((role, label)) = next else { break };
+        seen.insert(label.clone());
+        click(&mut harness, role, &label);
+        check(&harness, &label);
+        if has_dialog(&harness) {
+            // Only what changes the form: its buttons would carry it out.
+            let mut tried = BTreeSet::new();
+            while let Some((role, option)) = choices(&harness).into_iter().find(|(role, option)| {
+                matches!(role, Role::RadioButton | Role::CheckBox) && !tried.contains(option)
+            }) {
+                click(&mut harness, role, &option);
+                check(&harness, &format!("{label} > {option}"));
+                tried.insert(option);
+            }
+        }
+        for _ in 0..3 {
+            if has_dialog(&harness) {
+                press_key(&mut harness, egui::Modifiers::NONE, Key::Escape);
+            }
+        }
+        assert!(!has_dialog(&harness), "{label:?} on {page:?} stays open");
+        if harness.state().page != page {
+            open(&mut harness, page);
+            settle(&mut harness);
+        }
+    }
+    (problems.into_iter().collect(), seen.len())
+}
+
+fn walk_all(dir: &tempfile::TempDir) -> usize {
+    let mut problems = Vec::new();
+    let mut clicked = 0;
+    for &page in Page::ALL {
+        let (found, count) = walk(dir, page);
+        problems.extend(found);
+        clicked += count;
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    clicked
+}
+
+#[test]
+fn every_control_of_an_empty_home_has_a_name() {
+    let dir = tempfile::tempdir().unwrap();
+    walk_all(&dir);
+}
+
+#[test]
+fn every_control_of_a_filled_home_has_a_name() {
+    let dir = tempfile::tempdir().unwrap();
+    fill(&dir);
+    let clicked = walk_all(&dir);
+    assert!(clicked > 200, "only {clicked} controls were tried");
+}

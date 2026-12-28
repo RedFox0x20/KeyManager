@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use crate::config::Document;
+use crate::config_tree::Tree;
 
 /// A configuration file could not be read or saved.
 #[derive(Debug, thiserror::Error)]
@@ -212,7 +212,9 @@ impl ConfigFile {
 /// # Errors
 /// Fails when OpenSSH rejects the configuration.
 pub fn check(text: &str) -> Result<bool, ConfigError> {
-    if Document::parse(text).runs_programs() {
+    // The check reads the included files as well.
+    let base = std::env::home_dir().unwrap_or_default().join(".ssh");
+    if Tree::of_text(text, &base).runs_programs() {
         return Ok(false);
     }
     let Ok(file) = tempfile::NamedTempFile::new() else {

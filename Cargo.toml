@@ -10,13 +10,19 @@ publish = false
 
 [workspace.dependencies]
 km-agent = { path = "crates/km-agent" }
+km-backup = { path = "crates/km-backup" }
 km-core = { path = "crates/km-core" }
+km-discovery = { path = "crates/km-discovery" }
+km-files = { path = "crates/km-files" }
+km-hardware = { path = "crates/km-hardware" }
 km-pgp = { path = "crates/km-pgp" }
 km-platform = { path = "crates/km-platform" }
 km-ssh = { path = "crates/km-ssh" }
 km-testkit = { path = "crates/km-testkit" }
+km-x509 = { path = "crates/km-x509" }
 
 anyhow = "1"
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 assert_cmd = "2"
 clap = { version = "4.5", features = ["derive"] }
 clap_complete = "4.5"
@@ -25,12 +31,14 @@ eframe = { version = "0.38", default-features = false, features = ["accesskit", 
 egui = { version = "0.38", features = ["serde"] }
 egui-phosphor = "0.15"
 egui_kittest = "0.38"
+instant-acme = { version = "0.8.6", default-features = false, features = ["aws-lc-rs", "hyper-rustls"] }
 jiff = "1"
 png = "0.18"
+pkcs8 = { version = "0.11", features = ["encryption", "pem", "std"] }
 pollster = "1"
 pgp = { version = "0.23.1", features = ["pqc"] }
 rand = "0.10"
-rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto", "pem", "x509-parser"] }
 rfd = "0.18"
 rpassword = "8"
 secrecy = "0.10"
@@ -38,6 +46,7 @@ signature = "3"
 similar = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha1 = "0.11"
 sha2 = "0.11"
 ssh-agent-lib = "=0.7.0-rc.0"
 ssh-key = { version = "0.7.1", features = ["crypto", "encryption", "mldsa44-ed25519"] }
@@ -45,7 +54,31 @@ tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "1"
+x509-parser = { version = "0.18", features = ["verify-aws"] }
 zeroize = "1"
+ureq = { version = "3.6", default-features = false, features = ["platform-verifier", "rustls"] }
+age = { version = "0.13", features = ["armor"] }
+minisign = "0.11"
+tar = "0.4"
+blahaj = "0.7"
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
+x509-cert = "=0.3.2"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
+cms = "=0.3.0-rc.2"
+x509-tsp = "=0.2.0-rc.0"
+p12-keystore = "0.4"
+openpgp-card = "0.8"
+openpgp-card-rpgp = "0.11"
+card-backend = "0.2"
+card-backend-pcsc = "0.5"
+ed25519-dalek = "3"
+x25519-dalek = { version = "3", features = ["getrandom", "static_secrets"] }
+clap_mangen = "0.3"
+base64ct = { version = "1.8", features = ["alloc"] }
+der = { version = "0.8", features = ["derive", "oid", "pem", "std"] }
+ml-kem = { version = "0.3", features = ["zeroize"] }
+webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["aws-lc-rs", "std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

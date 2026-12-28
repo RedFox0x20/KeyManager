@@ -1,12 +1,15 @@
 //! OpenPGP keys: list, create, change, and exchange with others and GnuPG.
 
-use super::{Shared, finish_work};
+use super::{Page, Shared, finish_work};
+use crate::activity::record;
 use crate::dates;
+use crate::gui::commands::Intent;
 use crate::gui::widgets::{
     Action, NewPassphrase, SecretInput, buttons, card, dialog as dialog_window, page_header,
-    primary_button, strength_badge, text_field,
+    primary_button, search_field, strength_badge, text_field,
 };
 use crate::gui::worker::{Task, Work};
+use crate::own::PGP_HINT;
 use egui::{ComboBox, Grid, RichText, ScrollArea, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::PgpProfile;
@@ -15,6 +18,7 @@ use km_pgp::gnupg::{Gnupg, GnupgKey};
 use km_pgp::info::{Status, now};
 use km_pgp::key::{KeyError, check_user_id};
 use km_pgp::store::{Import, KeyEntry, KeyStore, Listing, SecretPart, StoreError};
+use km_platform::paths::Paths;
 use secrecy::{ExposeSecret, SecretString};
 use std::path::PathBuf;
 
@@ -73,7 +77,9 @@ enum Dialog {
     Import {
         path: String,
         text: String,
+        mine: bool,
     },
+    Claim(KeyEntry),
     Change {
         key: KeyEntry,
         change: Change,
@@ -98,6 +104,7 @@ enum Dialog {
         list: Task<Result<Vec<GnupgKey>, String>>,
         selected: Option<GnupgKey>,
         secret: bool,
+        mine: bool,
         passphrase: SecretInput,
     },
     Delete {
@@ -109,6 +116,7 @@ enum Dialog {
 /// Where the keys are.
 #[derive(Clone)]
 struct Places {
+    paths: Paths,
     store: KeyStore,
     gnupg: Gnupg,
 }
@@ -133,9 +141,17 @@ impl OpenPgp {
             self.list = None;
         }
         let places = Places {
+            paths: shared.paths.clone(),
             store: KeyStore::new(shared.paths.openpgp()),
             gnupg: Gnupg::new(shared.paths.gnupg()),
         };
+        if let Some(request) = shared.take_request(Page::OpenPgp) {
+            self.dialog = Some(if request.intent == Intent::NewPgpKey {
+                create_dialog(shared)
+            } else {
+                import_dialog(request.file)
+            });
+        }
         self.toolbar(ui, shared, &places);
         ui.add_space(4.0);
         self.table(ui, shared, &places);
@@ -145,22 +161,13 @@ impl OpenPgp {
     fn toolbar(&mut self, ui: &mut Ui, shared: &Shared, places: &Places) {
         ui.horizontal_wrapped(|ui| {
             if primary_button(ui, format!("{}  New key", icon::PLUS), true) {
-                self.dialog = Some(Dialog::Create(CreateForm {
-                    name: String::new(),
-                    address: String::new(),
-                    profile: shared.settings.defaults.pgp,
-                    expires: dates::DEFAULT_LIFETIME.to_owned(),
-                    passphrase: NewPassphrase::default(),
-                }));
+                self.dialog = Some(create_dialog(shared));
             }
             if ui
                 .button(format!("{}  Import", icon::DOWNLOAD_SIMPLE))
                 .clicked()
             {
-                self.dialog = Some(Dialog::Import {
-                    path: String::new(),
-                    text: String::new(),
-                });
+                self.dialog = Some(import_dialog(None));
             }
             if ui
                 .button(format!("{}  From GnuPG", icon::ARROW_SQUARE_IN))
@@ -171,6 +178,7 @@ impl OpenPgp {
                     list: Task::spawn(ui.ctx(), move || gnupg.list().map_err(|e| e.to_string())),
                     selected: None,
                     secret: false,
+                    mine: false,
                     passphrase: SecretInput::default(),
                 });
             }
@@ -180,20 +188,11 @@ impl OpenPgp {
             {
                 self.list = None;
             }
-            let caption = ui.label(icon::MAGNIFYING_GLASS);
-            ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search"))
-                .labelled_by(caption.id);
+            search_field(ui, &mut self.search);
             if self.work.is_some() {
                 ui.spinner();
             }
         });
-        let dropped = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()));
-        if let Some(path) = dropped {
-            self.dialog = Some(Dialog::Import {
-                path: path.display().to_string(),
-                text: String::new(),
-            });
-        }
     }
 
     fn table(&mut self, ui: &mut Ui, shared: &mut Shared, places: &Places) {
@@ -232,7 +231,7 @@ impl OpenPgp {
             .keys
             .iter()
             .filter(|key| matches_search(key, &search))
-            .partition(|key| key.secret != SecretPart::Missing);
+            .partition(|key| key.own);
         for (title, keys) in [("Your keys", own), ("Other people", others)] {
             if keys.is_empty() {
                 continue;
@@ -276,6 +275,9 @@ impl OpenPgp {
             let (symbol, state) = match key.secret {
                 SecretPart::Encrypted => (icon::LOCK_KEY, "Protected by a passphrase"),
                 SecretPart::Unencrypted => (icon::LOCK_KEY_OPEN, "No passphrase"),
+                SecretPart::Missing if !key.on_card.is_empty() => {
+                    (icon::USB, "The secret key is on a card")
+                }
                 SecretPart::Missing => (icon::USER, "Public key only"),
             };
             ui.label(symbol).on_hover_text(state);
@@ -342,6 +344,15 @@ impl OpenPgp {
                 });
             }
         });
+        if key.has_secret() && !key.own {
+            ui.label("Its secret key is here, but nobody confirmed that it is yours.");
+            if ui
+                .button(format!("{}  This is my key", icon::USER_CHECK))
+                .clicked()
+            {
+                next = Some(Dialog::Claim(key.clone()));
+            }
+        }
         if key.secret != SecretPart::Missing {
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -407,7 +418,8 @@ impl OpenPgp {
         let (dismissed, action) =
             dialog_window(ui.ctx(), "openpgp-dialog", 460.0, |ui| match dialog {
                 Dialog::Create(form) => create(ui, form, places),
-                Dialog::Import { path, text } => import(ui, path, text, places),
+                Dialog::Import { path, text, mine } => import(ui, path, text, mine, places),
+                Dialog::Claim(key) => claim(ui, key, places),
                 Dialog::Change {
                     key,
                     change,
@@ -425,8 +437,9 @@ impl OpenPgp {
                     list,
                     selected,
                     secret,
+                    mine,
                     passphrase,
-                } => from_gnupg(ui, list, selected, secret, passphrase, places),
+                } => from_gnupg(ui, list, selected, [secret, mine], passphrase, places),
                 Dialog::Delete { key, typed } => delete(ui, key, typed, places),
             });
         match action {
@@ -438,6 +451,59 @@ impl OpenPgp {
             Action::None if dismissed => self.dialog = None,
             Action::None => {}
         }
+    }
+}
+
+fn create_dialog(shared: &Shared) -> Dialog {
+    Dialog::Create(CreateForm {
+        name: String::new(),
+        address: String::new(),
+        profile: shared.settings.defaults.pgp,
+        expires: dates::DEFAULT_LIFETIME.to_owned(),
+        passphrase: NewPassphrase::default(),
+    })
+}
+
+fn import_dialog(file: Option<PathBuf>) -> Dialog {
+    Dialog::Import {
+        path: file.unwrap_or_default().display().to_string(),
+        text: String::new(),
+        mine: false,
+    }
+}
+
+/// Imports keys. A secret key counts as the user's own only if they say so.
+fn import_keys(store: &KeyStore, data: &[u8], mine: bool) -> Result<Import, StoreError> {
+    let mut import = store.import(data)?;
+    if mine {
+        for imported in import.keys.iter_mut().filter(|i| i.key.has_secret()) {
+            imported.key = store.claim(&imported.key.info.fingerprint)?;
+        }
+    }
+    Ok(import)
+}
+
+fn claim(ui: &mut Ui, key: &KeyEntry, places: &Places) -> Action {
+    ui.heading("Is this your own key?");
+    ui.label(key.info.name());
+    ui.label(RichText::new(grouped(&key.info.fingerprint)).monospace());
+    ui.label(
+        "Signatures by your own keys count as trusted. Say no if somebody sent you this key: they \
+         have it too.",
+    );
+    match buttons(ui, "It is my key", true) {
+        (true, _) => Action::Close,
+        (_, true) => {
+            let (store, id) = (places.store.clone(), key.info.fingerprint.clone());
+            run(
+                ui,
+                places,
+                ("Confirmed an own OpenPGP key", key.info.name().to_owned()),
+                move || store.claim(&id),
+                |key| format!("{} is your own key now.", key.info.name()),
+            )
+        }
+        _ => Action::None,
     }
 }
 
@@ -489,6 +555,13 @@ fn details(ui: &mut Ui, key: &KeyEntry) {
                 }
             }
             line("Algorithm", &info.algorithm);
+            if let Some(part) = key
+                .on_card
+                .iter()
+                .find(|p| p.fingerprint == info.fingerprint)
+            {
+                line("Card", &part.card_name());
+            }
             line("Created", &dates::format(info.created));
             line("Expires", &dates::format_expiry(info.expires));
             for subkey in &info.subkeys {
@@ -499,20 +572,35 @@ fn details(ui: &mut Ui, key: &KeyEntry) {
                 };
                 let state = if subkey.revoked { ", revoked" } else { "" };
                 let created = dates::format(subkey.created);
-                let text = format!("{}, created {created}{state}", subkey.algorithm);
+                let place = match key
+                    .on_card
+                    .iter()
+                    .find(|p| p.fingerprint == subkey.fingerprint)
+                {
+                    Some(part) => format!(", on the card {}", part.card_name()),
+                    None => String::new(),
+                };
+                let text = format!("{}, created {created}{state}{place}", subkey.algorithm);
                 line(title, &text);
             }
         });
 }
 
-/// Runs a change of the stored keys in the background.
+/// Runs a change of the stored keys in the background. `entry` is what the
+/// activity log says about it.
 fn run<T: 'static>(
     ui: &Ui,
+    places: &Places,
+    entry: (&'static str, String),
     work: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
     message: impl FnOnce(T) -> String + Send + 'static,
 ) -> Action {
+    let paths = places.paths.clone();
     Action::Run(Task::spawn(ui.ctx(), move || {
-        work().map(message).map_err(|e| e.to_string())
+        work()
+            .inspect(|_| record(&paths, entry.0, &entry.1))
+            .map(message)
+            .map_err(|e| e.to_string())
     }))
 }
 
@@ -520,7 +608,7 @@ fn create(ui: &mut Ui, form: &mut CreateForm, places: &Places) -> Action {
     ui.heading("New OpenPGP key");
     text_field(ui, "Name", &mut form.name, "Your name");
     text_field(ui, "Email address", &mut form.address, "you@example.org");
-    ui.label("Algorithms");
+    let caption = ui.label("Algorithms");
     ComboBox::from_id_salt("openpgp-profile")
         .selected_text(form.profile.label())
         .width(360.0)
@@ -528,7 +616,9 @@ fn create(ui: &mut Ui, form: &mut CreateForm, places: &Places) -> Action {
             for profile in PgpProfile::ALL {
                 ui.selectable_value(&mut form.profile, *profile, profile.label());
             }
-        });
+        })
+        .response
+        .labelled_by(caption.id);
     ui.horizontal_wrapped(|ui| {
         strength_badge(ui, form.profile.strength());
         ui.label(RichText::new(form.profile.note()).weak());
@@ -549,6 +639,8 @@ fn create(ui: &mut Ui, form: &mut CreateForm, places: &Places) -> Action {
             let passphrase = form.passphrase.take();
             run(
                 ui,
+                places,
+                ("Created an OpenPGP key", user_id.clone()),
                 move || store.generate(profile, &user_id, expires, passphrase.as_ref()),
                 |key| format!("Created the key for {}.", key.info.name()),
             )
@@ -574,12 +666,22 @@ fn describe_import(import: Import) -> String {
                 format!("Updated {name}.")
             }
         })
+        .chain(import.keys.iter().filter_map(|item| {
+            let unclaimed = item.key.has_secret() && !item.key.own;
+            unclaimed.then(|| format!("{} is not verified. {PGP_HINT}", item.key.info.name()))
+        }))
         .chain(skipped)
         .collect();
     lines.join("\n")
 }
 
-fn import(ui: &mut Ui, path: &mut String, text: &mut String, places: &Places) -> Action {
+fn import(
+    ui: &mut Ui,
+    path: &mut String,
+    text: &mut String,
+    mine: &mut bool,
+    places: &Places,
+) -> Action {
     ui.heading("Import OpenPGP keys");
     ui.label(
         RichText::new("Also reads revocations. You can drop a file on the window as well.").weak(),
@@ -595,13 +697,19 @@ fn import(ui: &mut Ui, path: &mut String, text: &mut String, places: &Places) ->
         )
         .labelled_by(caption.id);
     });
+    ui.checkbox(mine, "If there is a secret key in it, it is my own");
     let ready = !path.trim().is_empty() || !text.trim().is_empty();
     match buttons(ui, "Import", ready) {
         (true, _) => Action::Close,
         (_, true) => {
-            let store = places.store.clone();
+            let (store, mine) = (places.store.clone(), *mine);
             let path = PathBuf::from(path.trim());
             let text = zeroize::Zeroizing::new(std::mem::take(text));
+            let source = if text.trim().is_empty() {
+                path.display().to_string()
+            } else {
+                "from a text".to_owned()
+            };
             let read = move || {
                 if text.trim().is_empty() {
                     let data = std::fs::read(&path);
@@ -610,7 +718,14 @@ fn import(ui: &mut Ui, path: &mut String, text: &mut String, places: &Places) ->
                     Ok(text.as_bytes().to_vec())
                 }
             };
-            run(ui, move || store.import(&read()?), describe_import)
+            let entry = ("Imported an OpenPGP key", source);
+            run(
+                ui,
+                places,
+                entry,
+                move || import_keys(&store, &read()?, mine),
+                describe_import,
+            )
         }
         _ => Action::None,
     }
@@ -673,7 +788,7 @@ fn change_key(
                 "This cannot be undone. You can still read old messages, but nobody should use the \
                  key any more.",
             );
-            ui.label("Reason");
+            let caption = ui.label("Reason");
             let current = REASONS.iter().find(|(value, _)| value == reason);
             ComboBox::from_id_salt("revocation-reason")
                 .selected_text(current.map_or("", |(_, label)| label))
@@ -682,7 +797,9 @@ fn change_key(
                     for (value, label) in REASONS {
                         ui.selectable_value(reason, value, label);
                     }
-                });
+                })
+                .response
+                .labelled_by(caption.id);
             text_field(ui, "Explanation that everyone can read", message, "");
             ("Revoke permanently", true)
         }
@@ -694,7 +811,8 @@ fn change_key(
             let store = places.store.clone();
             let id = key.info.fingerprint.clone();
             let secret = take_passphrase(key, passphrase);
-            apply(ui, change, move |edit| {
+            let name = key.info.name().to_owned();
+            apply(ui, places, name, change, move |edit| {
                 store.edit(&id, secret.as_ref(), edit)
             })
         }
@@ -707,9 +825,18 @@ type Edit =
 
 fn apply(
     ui: &Ui,
+    places: &Places,
+    name: String,
     change: &Change,
     store: impl FnOnce(Edit) -> Result<KeyEntry, StoreError> + Send + 'static,
 ) -> Action {
+    let action = match change {
+        Change::Expiry(_) => "Changed the expiry of an OpenPGP key",
+        Change::AddName(_) => "Added a name to an OpenPGP key",
+        Change::RevokeName(_) => "Withdrew a name from an OpenPGP key",
+        Change::RotateEncryption => "Added an encryption subkey",
+        Change::Revoke { .. } => "Revoked an OpenPGP key",
+    };
     let (edit, message): (Edit, &'static str) = match change {
         Change::Expiry(date) => {
             let Ok(date) = dates::parse_expiry(date) else {
@@ -741,6 +868,8 @@ fn apply(
     };
     run(
         ui,
+        places,
+        (action, name),
         move || store(edit),
         move |_| format!("{message} Others need your public key again to see it."),
     )
@@ -768,6 +897,8 @@ fn change_passphrase(
             let (old, new) = (encrypted.then(|| old.take()), new.take());
             run(
                 ui,
+                places,
+                ("Changed a passphrase", key.info.name().to_owned()),
                 move || store.change_passphrase(&id, old.as_ref(), Some(&new)),
                 |key| format!("Changed the passphrase of {}.", key.info.name()),
             )
@@ -803,8 +934,15 @@ fn export(
             let (store, id) = (places.store.clone(), key.info.fingerprint.clone());
             let (path, secret) = (PathBuf::from(path.trim()), *secret);
             let shown = path.display().to_string();
+            let action = if secret {
+                "Exported a secret OpenPGP key"
+            } else {
+                "Exported an OpenPGP key"
+            };
             run(
                 ui,
+                places,
+                (action, key.info.name().to_owned()),
                 move || {
                     let text = if secret {
                         store.export_secret(&id)?
@@ -831,11 +969,13 @@ fn to_gnupg(ui: &mut Ui, key: &KeyEntry, secret: &mut bool, places: &Places) -> 
     match buttons(ui, "Copy", true) {
         (true, _) => Action::Close,
         (_, true) => {
-            let (places, key, secret) = (places.clone(), key.clone(), *secret);
+            let (own, key, secret) = (places.clone(), key.clone(), *secret);
             let name = key.info.name().to_owned();
             run(
                 ui,
-                move || places.store.copy_to_gnupg(&places.gnupg, &key, secret),
+                places,
+                ("Copied a key to GnuPG", name.clone()),
+                move || own.store.copy_to_gnupg(&own.gnupg, &key, secret),
                 move |()| format!("Copied {name} to GnuPG."),
             )
         }
@@ -847,7 +987,7 @@ fn from_gnupg(
     ui: &mut Ui,
     list: &mut Task<Result<Vec<GnupgKey>, String>>,
     selected: &mut Option<GnupgKey>,
-    secret: &mut bool,
+    [secret, mine]: [&mut bool; 2],
     passphrase: &mut SecretInput,
     places: &Places,
 ) -> Action {
@@ -888,21 +1028,25 @@ fn from_gnupg(
         ui.checkbox(secret, "Copy the secret key too");
         if *secret {
             passphrase.show(ui, "Passphrase in GnuPG, if it has one");
+            ui.checkbox(mine, "This is my own key");
         }
     }
     match (buttons(ui, "Copy", selected.is_some()), &selected) {
         ((true, _), _) => Action::Close,
         ((_, true), Some(key)) => {
-            let (places, id) = (places.clone(), key.fingerprint.clone());
+            let (own, id) = (places.clone(), key.fingerprint.clone());
             let passphrase = (*secret && key.secret).then(|| passphrase.take());
+            let mine = *mine;
             run(
                 ui,
+                places,
+                ("Imported an OpenPGP key", "from GnuPG".to_owned()),
                 move || match passphrase {
                     Some(passphrase) => {
-                        let key = places.gnupg.export_secret(&id, Some(&passphrase))?;
-                        places.store.import(key.expose_secret().as_bytes())
+                        let key = own.gnupg.export_secret(&id, Some(&passphrase))?;
+                        import_keys(&own.store, key.expose_secret().as_bytes(), mine)
                     }
-                    None => places.store.import(&places.gnupg.export_public(&id)?),
+                    None => own.store.import(&own.gnupg.export_public(&id)?),
                 },
                 describe_import,
             )
@@ -934,6 +1078,8 @@ fn delete(ui: &mut Ui, key: &KeyEntry, typed: &mut String, places: &Places) -> A
             let name = key.info.name().to_owned();
             run(
                 ui,
+                places,
+                ("Deleted an OpenPGP key", name.clone()),
                 move || store.delete(&id),
                 move |()| format!("Deleted the key of {name}."),
             )

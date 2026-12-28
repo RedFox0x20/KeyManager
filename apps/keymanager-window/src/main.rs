@@ -1,0 +1,29 @@
+//! Opens the window of `keymanager.exe` next to this program.
+//!
+//! Windows opens a console for `keymanager.exe`, since it is also a command
+//! line. This small program has none, and starts the other one without it.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use std::io;
+use std::process::{Command, ExitCode};
+
+fn main() -> ExitCode {
+    match start() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+fn start() -> io::Result<()> {
+    let name = format!("keymanager{}", std::env::consts::EXE_SUFFIX);
+    let mut command = Command::new(std::env::current_exe()?.with_file_name(name));
+    command.arg("gui");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        /// The program runs with a console that nobody sees.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command.spawn().map(drop)
+}

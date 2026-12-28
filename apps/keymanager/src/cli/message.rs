@@ -1,14 +1,19 @@
 //! `keymanager sign`, `verify`, `encrypt` and `decrypt`.
 
+use super::hardware::{pin_for, touch_now};
 use super::passphrase::{self, PassphraseError, Source};
 use super::pgp::current_passphrase;
 use super::{Context, Exit};
+use crate::activity::record;
+use crate::cards;
+use crate::contacts::refuse_rejected;
 use crate::messages::{
-    DEFAULT_NAMESPACE, KnownKeys, Outcome, Report, can_sign, forged, keys_for, overall, printable,
-    quantum_warning, with_extension, without_extension, write_file,
+    DEFAULT_NAMESPACE, KnownKeys, Outcome, Report, can_sign_somehow, forged, keys_for, overall,
+    printable, quantum_warning, with_extension, without_extension, write_file,
 };
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
+use km_hardware::fido::Prompts;
 use km_pgp::key::KeyError;
 use km_pgp::message::{
     self, Kind, MessageError, Opener, Options, Recipient, Sealed, Signer, detect,
@@ -28,17 +33,17 @@ use zeroize::Zeroizing;
 /// The contents were withheld because a signature is wrong.
 #[derive(Debug, thiserror::Error)]
 #[error("{0} Nothing was written.")]
-pub struct BadSignature(String);
+pub struct BadSignature(pub(super) String);
 
 /// Where the result goes.
 #[derive(Debug, Args)]
 pub struct Target {
     /// Write the result to this file, or `-` for standard output
     #[arg(short, long, value_name = "FILE")]
-    output: Option<PathBuf>,
+    pub(super) output: Option<PathBuf>,
     /// Replace the file if it exists
     #[arg(long)]
-    force: bool,
+    pub(super) force: bool,
 }
 
 #[derive(Debug, Args)]
@@ -122,7 +127,7 @@ pub struct Decrypt {
     password_file: Option<PathBuf>,
     #[command(flatten)]
     target: Target,
-    /// Passphrase of the key
+    /// Passphrase of the key, or PIN of the card that holds it
     #[command(flatten)]
     source: Source,
 }
@@ -140,15 +145,15 @@ struct Verified<'a> {
     signatures: &'a [Report],
 }
 
-fn is_stream(path: &Path) -> bool {
+pub(super) fn is_stream(path: &Path) -> bool {
     path == Path::new("-")
 }
 
 /// A file or standard input.
-trait Input: BufRead + Debug + Send {}
+pub(super) trait Input: BufRead + Debug + Send {}
 impl<T: BufRead + Debug + Send> Input for T {}
 
-fn open(path: &Path) -> Result<Box<dyn Input>> {
+pub(super) fn open(path: &Path) -> Result<Box<dyn Input>> {
     if is_stream(path) {
         return Ok(Box::new(BufReader::new(io::stdin())));
     }
@@ -156,7 +161,7 @@ fn open(path: &Path) -> Result<Box<dyn Input>> {
     Ok(Box::new(BufReader::new(file)))
 }
 
-fn read(path: &Path) -> Result<Vec<u8>> {
+pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     open(path)?
         .read_to_end(&mut data)
@@ -166,7 +171,12 @@ fn read(path: &Path) -> Result<Vec<u8>> {
 
 impl Target {
     /// The output file, or `None` for standard output.
-    fn file(&self, input: &Path, usual: Option<PathBuf>, cx: &Context) -> Result<Option<PathBuf>> {
+    pub(super) fn file(
+        &self,
+        input: &Path,
+        usual: Option<PathBuf>,
+        cx: &Context,
+    ) -> Result<Option<PathBuf>> {
         let file = match &self.output {
             Some(path) if is_stream(path) => None,
             Some(path) => Some(path.clone()),
@@ -183,7 +193,7 @@ impl Target {
     }
 
     /// Writes the result of `write` once it is complete.
-    fn write<T>(
+    pub(super) fn write<T>(
         &self,
         file: Option<&Path>,
         access: Access,
@@ -201,7 +211,11 @@ impl Target {
     }
 }
 
-fn say_where(file: Option<&Path>, signatures: Option<&[Report]>, cx: &Context) -> Result<()> {
+pub(super) fn say_where(
+    file: Option<&Path>,
+    signatures: Option<&[Report]>,
+    cx: &Context,
+) -> Result<()> {
     let Some(output) = file else { return Ok(()) };
     let text = format!("{}\n", output.display());
     cx.out.print(Written { output, signatures }, &text)
@@ -212,7 +226,7 @@ fn signing_key(keys: &KeyStore, query: Option<&str>) -> Result<KeyEntry> {
     if let Some(query) = query {
         return Ok(keys.find(query)?);
     }
-    let mut own = keys.list()?.keys.into_iter().filter(can_sign);
+    let mut own = keys.list()?.keys.into_iter().filter(can_sign_somehow);
     match (own.next(), own.next()) {
         (Some(key), None) => Ok(key),
         (None, _) => {
@@ -223,6 +237,10 @@ fn signing_key(keys: &KeyStore, query: Option<&str>) -> Result<KeyEntry> {
 }
 
 fn signer(keys: &KeyStore, key: &KeyEntry, source: &Source, cx: &Context) -> Result<Signer> {
+    if let Some(place) = cards::signing_card(keys, key)? {
+        let pin = pin_for(&place, cx, |text| source.existing(text, cx.batch))?;
+        return cards::signer(keys, key, &place, &pin, touch_now());
+    }
     let secret = keys.secret_key(&key.info.fingerprint)?;
     let passphrase = current_passphrase(key, source, cx)?;
     Ok(Signer::new(secret, passphrase.as_ref())?)
@@ -242,7 +260,8 @@ pub fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
             _ => None,
         };
         let key = keys.load(name, passphrase.as_ref())?;
-        ssh_signature::sign(&key, &args.namespace, open(&args.file)?)?
+        let prompts = || Ok(Prompts::Terminal);
+        cards::sign_ssh(&key, &args.namespace, open(&args.file)?, prompts)?
     } else {
         let keys = KeyStore::new(cx.paths.openpgp());
         let key = signing_key(&keys, args.key.as_deref())?;
@@ -259,11 +278,12 @@ pub fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
     args.target.write(file, Access::Default, cx, |output| {
         Ok(output.write_all(signature.as_bytes())?)
     })?;
+    record(&cx.paths, "Signed", &args.file.display().to_string());
     say_where(file, None, cx)?;
     Ok(Exit::Success)
 }
 
-fn describe(reports: &[Report]) -> String {
+pub(super) fn describe(reports: &[Report]) -> String {
     let mut text = String::new();
     for report in reports {
         // Writing to a string cannot fail.
@@ -379,6 +399,7 @@ pub fn encrypt(args: &Encrypt, cx: &Context) -> Result<Exit> {
     let mut recipients = Vec::new();
     for query in &args.recipients {
         let key = keys.find(query)?;
+        refuse_rejected(&cx.paths, &key.info.fingerprint)?;
         recipients.push(Recipient::new(&keys.public_key(&key.info.fingerprint)?)?);
     }
     if recipients.is_empty() && !args.password && args.password_file.is_none() {
@@ -410,6 +431,7 @@ pub fn encrypt(args: &Encrypt, cx: &Context) -> Result<Exit> {
     args.target.write(file, Access::Default, cx, |output| {
         Ok(message::encrypt(&options, input, output)?)
     })?;
+    record(&cx.paths, "Encrypted", &args.file.display().to_string());
     say_where(file, None, cx)?;
     Ok(Exit::Success)
 }
@@ -427,6 +449,14 @@ fn find_hidden_opener(
     let given = args.source.given()?;
     let mut any_unlocked = false;
     for entry in candidates {
+        if cards::opening_card(sealed, keys, entry)?.is_some() {
+            // The passphrase of another key must not use up a try of the PIN.
+            let name = printable(entry.info.name());
+            cx.message(&format!(
+                "Skipping the card of {name}; choose it with --key."
+            ));
+            continue;
+        }
         let passphrase = match &given {
             Some(passphrase) => Some(passphrase.clone()),
             None => current_passphrase(entry, &args.source, cx)?,
@@ -466,6 +496,11 @@ fn find_opener(
         None => keys_for(sealed, keys)?,
     };
     if let [entry] = &candidates[..] {
+        if let Some(place) = cards::opening_card(sealed, keys, entry)? {
+            let pin = pin_for(&place, cx, |text| args.source.existing(text, cx.batch))?;
+            let opener = cards::opener(keys, entry, &place, &pin, touch_now())?;
+            return Ok((vec![opener], Vec::new()));
+        }
         let key = keys.secret_key(&entry.info.fingerprint)?;
         if !sealed.is_for(&key) {
             return Err(MessageError::CannotOpen.into());
@@ -512,11 +547,17 @@ pub fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
         }
         Ok(reports)
     })?;
+    record(&cx.paths, "Decrypted", &args.file.display().to_string());
     if reports.is_empty() {
         cx.message("The message is not signed, so anyone could have written it.");
     } else {
         cx.message(describe(&reports).trim_end());
     }
     say_where(file, Some(&reports), cx)?;
-    Ok(Exit::Success)
+    let is_invalid = |report: &Report| report.outcome == Outcome::Invalid;
+    Ok(if reports.iter().any(is_invalid) {
+        Exit::BadSignature
+    } else {
+        Exit::Success
+    })
 }

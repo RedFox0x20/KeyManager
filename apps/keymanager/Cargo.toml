@@ -12,21 +12,27 @@ default = ["gui"]
 # Without this feature the binary offers only the command line.
 gui = ["dep:eframe", "dep:egui", "dep:egui-phosphor", "dep:pollster", "dep:rfd"]
 # Developer tool: `gui --render FILE` draws the window into an image file.
-offscreen = ["gui", "dep:png"]
+offscreen = ["gui", "dep:png", "km-hardware/simulation"]
 
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
+clap_mangen.workspace = true
 eframe = { workspace = true, optional = true }
 egui = { workspace = true, optional = true }
 egui-phosphor = { workspace = true, optional = true }
 jiff.workspace = true
 km-agent.workspace = true
+km-backup.workspace = true
 km-core.workspace = true
+km-discovery.workspace = true
+km-files.workspace = true
+km-hardware.workspace = true
 km-pgp.workspace = true
 km-platform.workspace = true
 km-ssh.workspace = true
+km-x509.workspace = true
 png = { workspace = true, optional = true }
 pollster = { workspace = true, optional = true }
 rfd = { workspace = true, optional = true }
@@ -36,6 +42,7 @@ serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true
 thiserror.workspace = true
+x509-parser.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
@@ -46,3 +53,51 @@ tempfile.workspace = true
 
 [lints]
 workspace = true
+
+# The files come from `packaging/stage.sh`; `packaging/linux/packages.sh` runs
+# everything in the right order.
+[package.metadata.deb]
+name = "keymanager"
+maintainer = "Key Manager <keymanager@localhost>"
+section = "utils"
+priority = "optional"
+depends = "$auto"
+# Loaded when a window opens, so servers do without them.
+recommends = "openssh-client, git, libgl1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libxcb1, libegl1"
+suggests = "gnupg, pcscd"
+extended-description = """\
+Creates and uses SSH and OpenPGP keys and certificates, signs and encrypts \
+files, and runs an agent that signs for git and SSH. New keys use \
+post-quantum algorithms by default."""
+assets = [
+    ["../../target/stage/bin/*", "usr/bin/", "755"],
+    ["../../target/stage/lib/**/*", "usr/lib/", "644"],
+    ["../../target/stage/share/applications/*", "usr/share/applications/", "644"],
+    ["../../target/stage/share/bash-completion/completions/*", "usr/share/bash-completion/completions/", "644"],
+    ["../../target/stage/share/fish/vendor_completions.d/*", "usr/share/fish/vendor_completions.d/", "644"],
+    ["../../target/stage/share/icons/**/*", "usr/share/icons/", "644"],
+    ["../../target/stage/share/man/man1/*", "usr/share/man/man1/", "644"],
+    # Debian has a place of its own for this one.
+    ["../../target/stage/share/zsh/site-functions/*", "usr/share/zsh/vendor-completions/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "keymanager"
+summary = "Manage SSH and OpenPGP keys, certificates, signing and encryption"
+assets = [
+    { source = "target/stage/bin/*", dest = "/usr/bin/", mode = "755" },
+    { source = "target/stage/lib/systemd/user/*", dest = "/usr/lib/systemd/user/", mode = "644" },
+    { source = "target/stage/share/**/*", dest = "/usr/share/", mode = "644" },
+]
+
+[package.metadata.generate-rpm.recommends]
+openssh-clients = "*"
+git = "*"
+libglvnd-glx = "*"
+libxkbcommon = "*"
+libxkbcommon-x11 = "*"
+libwayland-client = "*"
+libX11-xcb = "*"
+libXcursor = "*"
+libXi = "*"
+libXrandr = "*"

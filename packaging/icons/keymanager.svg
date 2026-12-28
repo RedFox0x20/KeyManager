@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <title>Key Manager</title>
+  <rect x="24" y="24" width="464" height="464" rx="104" fill="#22283c"/>
+  <path d="M256 84 400 132v116c0 90-58 150-144 184-86-34-144-94-144-184V132Z" fill="#5e81f4"/>
+  <path d="M256 84 400 132v116c0 90-58 150-144 184Z" fill="#4a69d0"/>
+  <circle cx="256" cy="208" r="44" fill="none" stroke="#fff" stroke-width="28"/>
+  <path d="M256 252v112M256 312h44M256 352h32" fill="none" stroke="#fff" stroke-width="28" stroke-linecap="round"/>
+</svg>

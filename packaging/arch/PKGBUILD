@@ -1,0 +1,48 @@
+# Builds from the working copy that contains this file:
+#
+#   cd packaging/arch && makepkg
+#
+# There is no public source archive and no licence yet. Before this goes to a
+# repository, add `source` with a checksum, and `license`.
+pkgname=keymanager
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Manage SSH and OpenPGP keys, certificates, signing and encryption'
+arch=(x86_64 aarch64)
+depends=(gcc-libs glibc pcsclite)
+makedepends=(cargo clang cmake pkgconf)
+optdepends=(
+  'git: signing commits and tags'
+  'gnupg: exchanging keys with GnuPG'
+  'openssh: SSH connections and git signing with SSH keys'
+  'libglvnd: graphical interface'
+  'libxkbcommon: graphical interface'
+  'libxkbcommon-x11: graphical interface on X11'
+  'wayland: graphical interface on Wayland'
+  'libxcursor: graphical interface on X11'
+  'libxi: graphical interface on X11'
+  'libxrandr: graphical interface on X11'
+)
+# The C code inside does not support link-time optimisation by makepkg.
+options=(!lto)
+
+_root=$(cd "$startdir/../.." && pwd)
+
+prepare() {
+  cd "$_root"
+  cargo fetch --locked
+}
+
+build() {
+  cd "$_root"
+  cargo build --package keymanager --release --frozen --target-dir "$srcdir/target"
+}
+
+check() {
+  cd "$_root"
+  cargo test --package keymanager --release --frozen --target-dir "$srcdir/target"
+}
+
+package() {
+  "$_root/packaging/stage.sh" "$srcdir/target/release" "$pkgdir/usr"
+}

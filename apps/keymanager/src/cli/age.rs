@@ -1,0 +1,385 @@
+//! `keymanager age`: keys, files and folders in the format of age.
+
+use super::message::{Target, is_stream, open, say_where};
+use super::passphrase::{self, Source};
+use super::{Context, Exit};
+use crate::activity;
+use crate::files::{
+    age_keys, decrypted_name, encrypt_path, encrypted_name, is_folder_name, private_state, unpack,
+};
+use anyhow::{Context as _, Result, bail};
+use clap::{Args, Subcommand};
+use km_files::PrivatePart;
+use km_files::age::{Algorithm, Audience, Opener, Recipient, Sealed, encrypt};
+use km_files::identities::{Entry, Identities, is_private, is_protected};
+use km_files::progress::Progress;
+use km_platform::fs::Access;
+use secrecy::SecretString;
+use serde::Serialize;
+use std::io::{self, IsTerminal, Read};
+use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// List your keys, and those of other people
+    List,
+    /// Create a key, post-quantum by default
+    Generate(Generate),
+    /// Store a key from a file: a private one, or the public one of someone else
+    Import(Import),
+    /// Print the public key, which others need to encrypt for you
+    Export {
+        name: String,
+        /// Print the private key, still protected by its passphrase
+        #[arg(long)]
+        secret: bool,
+    },
+    /// Delete a key
+    Delete { name: String },
+    /// Encrypt a file or a folder for people, or with a password
+    Encrypt(Encrypt),
+    /// Decrypt a file or a folder
+    Decrypt(Decrypt),
+}
+
+fn algorithm(name: &str) -> Result<Algorithm, String> {
+    let ids = Algorithm::ALL.iter().map(|a| a.id());
+    let found = Algorithm::ALL.iter().find(|a| a.id() == name);
+    found
+        .copied()
+        .ok_or_else(|| format!("expected one of: {}", ids.collect::<Vec<_>>().join(", ")))
+}
+
+#[derive(Debug, Args)]
+pub struct Generate {
+    /// Name of the key
+    name: String,
+    /// `mlkem768-x25519`, or `x25519` for older software
+    #[arg(long, value_parser = algorithm, default_value = Algorithm::Hybrid.id())]
+    algorithm: Algorithm,
+    #[command(flatten)]
+    source: Source,
+    /// Store the key without protection
+    #[arg(long, conflicts_with_all = ["passphrase_file", "passphrase_fd"])]
+    no_passphrase: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct Import {
+    /// Name for the key
+    name: String,
+    /// The file, or `-` for standard input
+    file: PathBuf,
+    /// Passphrase that opens a private key, or will protect it
+    #[command(flatten)]
+    source: Source,
+    /// Store a private key without protection
+    #[arg(long, conflicts_with_all = ["passphrase_file", "passphrase_fd"])]
+    no_passphrase: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct Encrypt {
+    /// The file or folder, or `-` for standard input
+    file: PathBuf,
+    /// Someone who can open the result: a stored name or an `age1…` key; can
+    /// be repeated
+    #[arg(short, long = "recipient", value_name = "KEY")]
+    recipients: Vec<String>,
+    /// File with one `age1…` key per line; can be repeated
+    #[arg(short = 'R', long, value_name = "FILE")]
+    recipients_file: Vec<PathBuf>,
+    /// Ask for a password that opens the result, instead of keys
+    #[arg(long, conflicts_with_all = ["password_file", "recipients", "recipients_file"])]
+    password: bool,
+    /// Read such a password from the first line of a file
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["recipients", "recipients_file"])]
+    password_file: Option<PathBuf>,
+    /// Produce text instead of binary data
+    #[arg(long)]
+    armor: bool,
+    #[command(flatten)]
+    target: Target,
+}
+
+#[derive(Debug, Args)]
+pub struct Decrypt {
+    /// The file, or `-` for standard input
+    file: PathBuf,
+    /// Use this key instead of trying each of yours
+    #[arg(long, value_name = "NAME")]
+    key: Option<String>,
+    /// Read the password of the file from the first line of a file
+    #[arg(long, value_name = "FILE", conflicts_with = "key")]
+    password_file: Option<PathBuf>,
+    /// Unpack an encrypted folder. `--output` names the folder to put it in,
+    /// and `--force` replaces files there
+    #[arg(long)]
+    unpack: bool,
+    #[command(flatten)]
+    target: Target,
+    /// Passphrase of the key
+    #[command(flatten)]
+    source: Source,
+}
+
+#[derive(Serialize)]
+struct Row<'a> {
+    name: &'a str,
+    algorithm: &'static str,
+    strength: &'static str,
+    public_key: String,
+    private_key: &'static str,
+}
+
+impl<'a> From<&'a Entry> for Row<'a> {
+    fn from(entry: &'a Entry) -> Self {
+        Self {
+            name: &entry.name,
+            algorithm: entry.algorithm().id(),
+            strength: entry.algorithm().strength().id(),
+            public_key: entry.recipient.to_string(),
+            private_key: private_state(entry.private),
+        }
+    }
+}
+
+fn line(entry: &Entry) -> String {
+    format!(
+        "{:<20} {:<16} {:<10} {}\n",
+        entry.name,
+        entry.algorithm().id(),
+        entry.algorithm().strength().label(),
+        private_state(entry.private)
+    )
+}
+
+pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
+    let keys = age_keys(&cx.paths);
+    match command {
+        Command::List => {
+            let list = keys.list()?;
+            let rows: Vec<_> = list.iter().map(Row::from).collect();
+            let text: String = list.iter().map(line).collect();
+            cx.out.print(&rows, &text)?;
+        }
+        Command::Generate(args) => {
+            // Checked before asking for a passphrase twice.
+            keys.check_free(&args.name)?;
+            let secret = if args.no_passphrase {
+                None
+            } else {
+                Some(args.source.new_one(cx.batch)?)
+            };
+            let key = keys.generate(&args.name, args.algorithm, secret.as_ref())?;
+            activity::record(&cx.paths, "Created an age key", &key.name);
+            show(&key, cx)?;
+        }
+        Command::Import(args) => {
+            let key = import(args, &keys, cx)?;
+            activity::record(&cx.paths, "Imported an age key", &key.name);
+            show(&key, cx)?;
+        }
+        Command::Export { name, secret } => {
+            if *secret {
+                let text = keys.export_private(name)?;
+                cx.out.print(&*text, &text)?;
+                activity::record(&cx.paths, "Exported a private age key", name);
+            } else {
+                let text = keys.get(name)?.recipient.to_string();
+                cx.out.print(&text, &format!("{text}\n"))?;
+            }
+        }
+        Command::Delete { name } => {
+            let key = keys.get(name)?;
+            let loss = if key.private == PrivatePart::Missing {
+                ""
+            } else {
+                " Files encrypted for it can then not be opened any more."
+            };
+            cx.confirm(&format!("Delete the age key {name} permanently?{loss}"))?;
+            keys.delete(name)?;
+            activity::record(&cx.paths, "Deleted an age key", name);
+            cx.message(&format!("Deleted {name}."));
+        }
+        Command::Encrypt(args) => encrypt_file(args, &keys, cx)?,
+        Command::Decrypt(args) => decrypt_file(args, &keys, cx)?,
+    }
+    Ok(Exit::Success)
+}
+
+/// Prints the public key, or everything as JSON.
+fn show(key: &Entry, cx: &Context) -> Result<()> {
+    cx.out
+        .print(Row::from(key), &format!("{}\n", key.recipient))
+}
+
+fn import(args: &Import, keys: &Identities, cx: &Context) -> Result<Entry> {
+    keys.check_free(&args.name)?;
+    let mut text = Zeroizing::new(String::new());
+    open(&args.file)?
+        .read_to_string(&mut text)
+        .with_context(|| format!("cannot read {}", args.file.display()))?;
+    let secret = if is_protected(&text) {
+        Some(args.source.existing("Passphrase of the key: ", cx.batch)?)
+    } else if is_private(&text) && !args.no_passphrase {
+        Some(args.source.new_one(cx.batch)?)
+    } else {
+        None
+    };
+    Ok(keys.import(&args.name, &text, secret.as_ref())?)
+}
+
+fn audience(args: &Encrypt, keys: &Identities, cx: &Context) -> Result<Audience> {
+    if let Some(file) = &args.password_file {
+        return Ok(Audience::Password(passphrase::read_file(file)?));
+    }
+    if args.password {
+        return Ok(Audience::Password(passphrase::ask_new(cx.batch)?));
+    }
+    let mut recipients = Vec::new();
+    for key in &args.recipients {
+        recipients.push(keys.recipient(key)?);
+    }
+    for file in &args.recipients_file {
+        let cannot = || format!("cannot use {}", file.display());
+        let text = std::fs::read_to_string(file).with_context(cannot)?;
+        recipients.extend(Recipient::parse_all(&text).with_context(cannot)?);
+    }
+    if recipients.is_empty() {
+        return Err(km_files::Error::NoRecipient.into());
+    }
+    Ok(Audience::Recipients(recipients))
+}
+
+fn encrypt_file(args: &Encrypt, keys: &Identities, cx: &Context) -> Result<()> {
+    let usual = encrypted_name(&args.file);
+    let target = args.target.file(&args.file, Some(usual), cx)?;
+    let file = target.as_deref();
+    let audience = audience(args, keys, cx)?;
+    if !audience.is_quantum_safe() {
+        cx.message(
+            "warning: Not post-quantum, because the recipients have X25519 keys. Someone who \
+             records this file now could read it with a future quantum computer.",
+        );
+    }
+    // Binary data would garble a terminal.
+    let armor = args.armor || (file.is_none() && io::stdout().is_terminal());
+    args.target.write(file, Access::Default, cx, |mut output| {
+        if is_stream(&args.file) {
+            return Ok(encrypt(&audience, armor, open(&args.file)?, &mut output)?);
+        }
+        encrypt_path(&args.file, &audience, armor, output, &Progress::default())
+    })?;
+    record(&cx.paths, "Encrypted with age", &args.file);
+    say_where(file, None, cx)
+}
+
+fn record(paths: &km_platform::paths::Paths, action: &str, file: &Path) {
+    activity::record(paths, action, &file.display().to_string());
+}
+
+/// Finds the key that opens the file, or asks for its password.
+fn find_opener(
+    args: &Decrypt,
+    sealed: &Sealed<impl Read>,
+    keys: &Identities,
+    cx: &Context,
+) -> Result<Opener> {
+    if sealed.needs_password() {
+        if args.key.is_some() {
+            bail!("this file opens with a password, not with a key");
+        }
+        let password = match &args.password_file {
+            Some(file) => passphrase::read_file(file)?,
+            None => args.source.existing("Password of the file: ", cx.batch)?,
+        };
+        return Ok(Opener::Password(password));
+    }
+    if args.password_file.is_some() {
+        bail!("this file opens with a key, not with a password");
+    }
+    let mut candidates = match &args.key {
+        Some(name) => vec![keys.get(name)?],
+        None => keys.list()?,
+    };
+    candidates.retain(|key| key.private != PrivatePart::Missing && sealed.accepts(key.algorithm()));
+    // Those that need no question come first.
+    candidates.sort_by_key(|key| key.private == PrivatePart::Encrypted);
+    // A pipe can be read only once.
+    let given = args.source.given()?;
+    let mut wrong = None;
+    for key in &candidates {
+        let passphrase: Option<SecretString> = match (&given, key.private) {
+            (_, PrivatePart::Unencrypted) => None,
+            (Some(given), _) => Some(given.clone()),
+            (None, _) => {
+                let text = format!("Passphrase of {}: ", key.name);
+                Some(args.source.existing(&text, cx.batch)?)
+            }
+        };
+        match keys.load(&key.name, passphrase.as_ref()) {
+            Ok(identity) if sealed.opens_with(&identity)? => {
+                return Ok(Opener::Identity(identity));
+            }
+            Ok(_) => {}
+            Err(error) if error.is_passphrase() && candidates.len() > 1 => {
+                if given.is_none() {
+                    cx.message(&format!("Wrong passphrase; skipping {}.", key.name));
+                }
+                wrong = Some(error);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    match wrong {
+        Some(error) => Err(error.into()),
+        None => bail!("you do not have a key that opens this file"),
+    }
+}
+
+fn decrypt_file(args: &Decrypt, keys: &Identities, cx: &Context) -> Result<()> {
+    if args.unpack {
+        return unpack_file(args, keys, cx);
+    }
+    let usual = decrypted_name(&args.file);
+    let target = args.target.file(&args.file, usual, cx)?;
+    let file = target.as_deref();
+    let sealed = Sealed::read(open(&args.file)?)?;
+    let opener = find_opener(args, &sealed, keys, cx)?;
+    args.target.write(file, Access::Private, cx, |mut output| {
+        Ok(sealed.open(&opener, &mut output)?)
+    })?;
+    record(&cx.paths, "Decrypted with age", &args.file);
+    if is_folder_name(&args.file) {
+        cx.message("This is a folder in one file. Use --unpack to get its contents.");
+    }
+    say_where(file, None, cx)
+}
+
+fn unpack_file(args: &Decrypt, keys: &Identities, cx: &Context) -> Result<()> {
+    let folder = match (&args.target.output, args.file.parent()) {
+        (Some(folder), _) if is_stream(folder) => bail!("a folder cannot go to standard output"),
+        (Some(folder), _) => folder.clone(),
+        (None, Some(parent)) if !parent.as_os_str().is_empty() => parent.to_owned(),
+        (None, _) => PathBuf::from("."),
+    };
+    if !folder.is_dir() {
+        bail!("{} is not a folder; create it first", folder.display());
+    }
+    let sealed = Sealed::read(open(&args.file)?)?;
+    let opener = find_opener(args, &sealed, keys, cx)?;
+    let created = unpack(sealed, &opener, &folder, args.target.force)?;
+    record(&cx.paths, "Decrypted with age", &args.file);
+    let text: String = created
+        .iter()
+        .map(|path| {
+            format!(
+                "{}\n",
+                crate::messages::printable(&path.display().to_string())
+            )
+        })
+        .collect();
+    cx.out.print(&created, &text)
+}

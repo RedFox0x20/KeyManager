@@ -4,6 +4,8 @@ use crate::key::{self, KeyError};
 use km_core::algorithm::{SshAlgorithm, Strength};
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
 use secrecy::SecretString;
+use ssh_key::private::KeypairData;
+use ssh_key::public::KeyData;
 use ssh_key::{Algorithm, EcdsaCurve, HashAlg, LineEnding, PrivateKey, PublicKey};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -81,6 +83,41 @@ pub struct KeyEntry {
     pub public_key: String,
     /// Protection of the private key.
     pub private: PrivatePart,
+    /// The hardware that the key needs, if any.
+    pub security_key: Option<SecurityKey>,
+}
+
+/// Properties of a key that works only together with a FIDO2 security key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecurityKey {
+    /// What the key is for, normally `ssh:`.
+    pub application: String,
+    /// Whether it needs a touch, or `None` while the file is locked.
+    pub touch: Option<bool>,
+    /// Whether it needs the PIN each time, or `None` while the file is locked.
+    pub pin: Option<bool>,
+}
+
+/// Bits in the private key file, as defined by OpenSSH.
+const NEEDS_TOUCH: u8 = 0x01;
+const NEEDS_PIN: u8 = 0x04;
+
+fn security_key(public: &PublicKey, private: Option<&PrivateKey>) -> Option<SecurityKey> {
+    let application = match public.key_data() {
+        KeyData::SkEd25519(key) => key.application(),
+        KeyData::SkEcdsaSha2NistP256(key) => key.application(),
+        _ => return None,
+    };
+    let flags = private.and_then(|key| match key.key_data() {
+        KeypairData::SkEd25519(key) => Some(key.flags()),
+        KeypairData::SkEcdsaSha2NistP256(key) => Some(key.flags()),
+        _ => None,
+    });
+    Some(SecurityKey {
+        application: application.to_owned(),
+        touch: flags.map(|flags| flags & NEEDS_TOUCH != 0),
+        pin: flags.map(|flags| flags & NEEDS_PIN != 0),
+    })
 }
 
 /// State of the private half of a key.
@@ -117,6 +154,8 @@ pub(crate) fn algorithm_name(algorithm: &Algorithm) -> String {
         Algorithm::Ed25519 => "Ed25519".to_owned(),
         Algorithm::MlDsa44Ed25519 => "ML-DSA-44 + Ed25519".to_owned(),
         Algorithm::Rsa { .. } => "RSA".to_owned(),
+        Algorithm::SkEd25519 => "Ed25519 on a security key".to_owned(),
+        Algorithm::SkEcdsaSha2NistP256 => "ECDSA P-256 on a security key".to_owned(),
         other => other.as_str().to_owned(),
     }
 }
@@ -213,7 +252,7 @@ impl KeyStore {
         };
         // An encrypted private key hides its comment, so prefer the .pub file.
         // It counts only if both belong together.
-        let own = parsed.map(|key| key.public_key().clone());
+        let own = parsed.as_ref().map(|key| key.public_key().clone());
         let public = read_small(&self.public_path(name))
             .and_then(|text| PublicKey::from_openssh(text.trim()).ok())
             .filter(|public| {
@@ -229,6 +268,7 @@ impl KeyStore {
             strength: strength(&algorithm),
             fingerprint: public.fingerprint(HashAlg::Sha256).to_string(),
             comment: public.comment().to_string(),
+            security_key: security_key(&public, parsed.as_ref()),
             public_key: public.to_openssh().ok()?,
             private,
         })
@@ -252,6 +292,30 @@ impl KeyStore {
             &key::generate(algorithm, comment, passphrase)?,
             comment,
         )
+    }
+
+    /// Stores a key that was made elsewhere.
+    ///
+    /// # Errors
+    /// Fails when the name is unusable or taken, or the passphrase is empty.
+    pub fn add(
+        &self,
+        name: &str,
+        key: PrivateKey,
+        comment: &str,
+        passphrase: Option<&SecretString>,
+    ) -> Result<KeyEntry, StoreError> {
+        self.check_new(name)?;
+        self.save_new(name, &key::protect(key, passphrase)?, comment)
+    }
+
+    /// Checks that a new key can have this name.
+    ///
+    /// # Errors
+    /// Fails when the name is unusable or taken.
+    pub fn check_new(&self, name: &str) -> Result<(), StoreError> {
+        check_name(name)?;
+        self.check_free(name)
     }
 
     /// Copies a private key from elsewhere into the directory.
@@ -367,7 +431,7 @@ impl KeyStore {
     }
 }
 
-fn read_small(path: &Path) -> Option<String> {
+pub(crate) fn read_small(path: &Path) -> Option<String> {
     let metadata = path.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_KEY_SIZE {
         return None;
@@ -375,7 +439,7 @@ fn read_small(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
-fn is_private_key(text: &str) -> bool {
+pub(crate) fn is_private_key(text: &str) -> bool {
     text.trim_start()
         .lines()
         .next()

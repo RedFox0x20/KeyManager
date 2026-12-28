@@ -1,0 +1,205 @@
+//! `keymanager timestamp`: proof of when a file existed.
+
+use super::message::{Target, is_stream, read};
+use super::smime::{describe, exit};
+use super::{Context, Exit};
+use crate::activity;
+use crate::messages::with_extension;
+use crate::smime::{Outcome, Report, describe_timestamp, now, trusted, without_extension};
+use anyhow::{Context as _, Result, bail};
+use clap::{Args, Subcommand, ValueEnum};
+use km_platform::fs::Access;
+use km_x509::timestamp::{self, Request, SERVERS};
+use km_x509::trust::Trusted;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Get a timestamp for a file from a server. It receives only a hash
+    #[command(after_help = suggestions())]
+    Get(Get),
+    /// Write a request to send to a server in another way
+    Request {
+        /// The file, or `-` for standard input
+        file: PathBuf,
+        /// Hash that represents the file
+        #[arg(long, value_enum, default_value_t)]
+        hash: Hash,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Check a timestamp
+    Verify {
+        /// The timestamp, or the answer of a server that contains it
+        timestamp: PathBuf,
+        /// The file, or `-` for standard input. Default: the name of the
+        /// timestamp without its extension
+        file: Option<PathBuf>,
+        /// The request that it must answer
+        #[arg(long, value_name = "FILE")]
+        request: Option<PathBuf>,
+        /// Also trust the authorities in this file; can be repeated
+        #[arg(long, value_name = "FILE")]
+        ca: Vec<PathBuf>,
+        /// Also use the revocation lists in this file; can be repeated
+        #[arg(long, value_name = "FILE")]
+        crl: Vec<PathBuf>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct Get {
+    /// The file, or `-` for standard input
+    file: PathBuf,
+    /// Address of the time server
+    #[arg(long, value_name = "URL")]
+    server: String,
+    /// Hash that represents the file
+    #[arg(long, value_enum, default_value_t)]
+    hash: Hash,
+    /// Also trust the authorities in this file; can be repeated
+    #[arg(long, value_name = "FILE")]
+    ca: Vec<PathBuf>,
+    /// Also use the revocation lists in this file; can be repeated
+    #[arg(long, value_name = "FILE")]
+    crl: Vec<PathBuf>,
+    #[command(flatten)]
+    target: Target,
+}
+
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+pub enum Hash {
+    #[default]
+    Sha256,
+    Sha512,
+}
+
+impl From<Hash> for timestamp::Hash {
+    fn from(hash: Hash) -> Self {
+        match hash {
+            Hash::Sha256 => Self::Sha256,
+            Hash::Sha512 => Self::Sha512,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Row<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<&'a Path>,
+    #[serde(flatten)]
+    report: &'a Report,
+    serial: &'a str,
+    policy: &'a str,
+}
+
+fn suggestions() -> String {
+    let list = SERVERS
+        .iter()
+        .map(|(name, url)| format!("  {url}  ({name})\n"));
+    format!(
+        "Public servers, for example:\n{}Timestamps are not post-quantum yet, because no public \
+         server signs that way.",
+        list.collect::<String>()
+    )
+}
+
+fn get(args: &Get, cx: &Context) -> Result<Exit> {
+    let usual = with_extension(&args.file, "tsr");
+    let target = args.target.file(&args.file, Some(usual), cx)?;
+    let trusted = trusted(&cx.paths, &args.ca, &args.crl)?;
+    let data = read(&args.file)?;
+    let request = Request::new(&data, args.hash.into())?;
+    cx.message(&format!(
+        "Sending a hash of the file to {} ...",
+        args.server
+    ));
+    let answer = timestamp::fetch(&args.server, &request)?;
+    let timestamp = timestamp::verify(&answer, &data, Some(&request), &trusted, now())?;
+    let report = describe_timestamp(&timestamp);
+    if matches!(report.outcome, Outcome::Invalid | Outcome::Expired) {
+        bail!("the server sent an unusable timestamp. {}", report.summary);
+    }
+    let file = target.as_deref();
+    args.target.write(file, Access::Default, cx, |output| {
+        Ok(output.write_all(&answer)?)
+    })?;
+    activity::record(&cx.paths, "Obtained a timestamp", &args.server);
+    let text = describe(std::slice::from_ref(&report));
+    cx.message(text.trim_end());
+    if let Some(file) = file {
+        let row = Row {
+            output: Some(file),
+            report: &report,
+            serial: &timestamp.serial,
+            policy: &timestamp.policy,
+        };
+        cx.out.print(row, &format!("{}\n", file.display()))?;
+    }
+    Ok(Exit::Success)
+}
+
+fn verify(
+    timestamp: &Path,
+    file: Option<&Path>,
+    request: Option<&Path>,
+    trusted: &Trusted,
+    cx: &Context,
+) -> Result<Exit> {
+    let usual = without_extension(timestamp);
+    let file = file
+        .or(usual.as_deref())
+        .context("name the file after the timestamp")?;
+    if is_stream(timestamp) && is_stream(file) {
+        bail!("only one of the two files can come from standard input");
+    }
+    let request = match request {
+        Some(request) => Some(Request::read(&read(request)?).context("cannot use the request")?),
+        None => None,
+    };
+    let checked = timestamp::verify(
+        &read(timestamp)?,
+        &read(file)?,
+        request.as_ref(),
+        trusted,
+        now(),
+    )?;
+    let report = describe_timestamp(&checked);
+    let row = Row {
+        output: None,
+        report: &report,
+        serial: &checked.serial,
+        policy: &checked.policy,
+    };
+    cx.out
+        .print(row, &describe(std::slice::from_ref(&report)))?;
+    Ok(exit(report.outcome))
+}
+
+pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
+    match command {
+        Command::Get(args) => get(args, cx),
+        Command::Request { file, hash, target } => {
+            let output = target.file(file, Some(with_extension(file, "tsq")), cx)?;
+            let request = Request::new(&read(file)?, (*hash).into())?.to_der()?;
+            target.write(output.as_deref(), Access::Default, cx, |output| {
+                Ok(output.write_all(&request)?)
+            })?;
+            if let Some(output) = output {
+                cx.out.path(&output)?;
+            }
+            Ok(Exit::Success)
+        }
+        Command::Verify {
+            timestamp,
+            file,
+            request,
+            ca,
+            crl,
+        } => {
+            let trusted = trusted(&cx.paths, ca, crl)?;
+            verify(timestamp, file.as_deref(), request.as_deref(), &trusted, cx)
+        }
+    }
+}

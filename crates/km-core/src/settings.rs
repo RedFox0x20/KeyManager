@@ -3,6 +3,7 @@
 use crate::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm};
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -25,6 +26,17 @@ pub enum SettingsError {
         /// The underlying error.
         source: Box<toml::de::Error>,
     },
+    /// The file does not hold a theme.
+    #[error("{path} is not a theme: {source}")]
+    ParseTheme {
+        /// The theme file.
+        path: PathBuf,
+        /// The underlying error.
+        source: Box<toml::de::Error>,
+    },
+    /// The name of a theme is empty, too long or unreadable.
+    #[error("the theme has no usable name")]
+    ThemeName,
     /// The settings cannot be expressed as TOML.
     #[error("cannot encode the settings: {0}")]
     Encode(#[from] toml::ser::Error),
@@ -115,6 +127,95 @@ pub struct Defaults {
     pub certificate: CertAlgorithm,
 }
 
+/// The record of what the application did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ActivityLog {
+    /// Whether new entries are added.
+    pub enabled: bool,
+}
+
+impl Default for ActivityLog {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+/// Sections that the user moved or hid, by their identifiers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sidebar {
+    /// Preferred order. Sections that are not listed keep their usual place.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
+    /// Sections that are not shown.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub hidden: BTreeSet<String>,
+}
+
+/// Cards on the first page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Dashboard {
+    /// Cards that are not shown, by their identifiers.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub hidden: BTreeSet<String>,
+}
+
+/// An appearance with a name, as it is exchanged in a file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NamedTheme {
+    /// What the user calls it.
+    pub name: String,
+    /// The appearance.
+    pub appearance: Appearance,
+}
+
+impl NamedTheme {
+    /// Longest name of a theme, in characters.
+    const LONGEST_NAME: usize = 60;
+
+    /// Whether a theme can have this name.
+    #[must_use]
+    pub fn is_valid_name(name: &str) -> bool {
+        !name.trim().is_empty()
+            && name.chars().count() <= Self::LONGEST_NAME
+            && !name.chars().any(char::is_control)
+    }
+
+    /// Reads a theme file.
+    ///
+    /// # Errors
+    /// Fails when the file is unreadable or not a theme.
+    pub fn load(path: &Path) -> Result<Self, SettingsError> {
+        let text = std::fs::read_to_string(path).map_err(|source| SettingsError::Read {
+            path: path.to_owned(),
+            source,
+        })?;
+        let mut theme: Self =
+            toml::from_str(&text).map_err(|source| SettingsError::ParseTheme {
+                path: path.to_owned(),
+                source: Box::new(source),
+            })?;
+        if !Self::is_valid_name(&theme.name) {
+            return Err(SettingsError::ThemeName);
+        }
+        theme.name = theme.name.trim().to_owned();
+        theme.appearance.clamp();
+        Ok(theme)
+    }
+
+    /// Writes a theme file. A file that exists already is kept.
+    ///
+    /// # Errors
+    /// Fails when the file exists or cannot be written.
+    pub fn save(&self, path: &Path) -> Result<(), SettingsError> {
+        let text = toml::to_string_pretty(self)?;
+        write_private(path, text.as_bytes(), Existing::Keep)?;
+        Ok(())
+    }
+}
+
 /// All user settings.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -126,6 +227,19 @@ pub struct Settings {
     pub appearance: Appearance,
     /// Default algorithms.
     pub defaults: Defaults,
+    /// The record of what the application did.
+    pub activity: ActivityLog,
+    /// Order and visibility of the sections.
+    pub sidebar: Sidebar,
+    /// Cards on the first page.
+    pub dashboard: Dashboard,
+    /// Keyboard shortcuts that differ from the usual ones, such as `Ctrl+K`.
+    /// An empty text turns a shortcut off.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub shortcuts: BTreeMap<String, String>,
+    /// Appearances that the user saved, by their names.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub themes: BTreeMap<String, Appearance>,
 }
 
 impl Settings {
@@ -150,6 +264,7 @@ impl Settings {
             source: Box::new(e),
         })?;
         settings.appearance.clamp();
+        settings.themes.values_mut().for_each(Appearance::clamp);
         Ok(settings)
     }
 
@@ -223,5 +338,65 @@ mod tests {
         settings.appearance.accent = [1, 2, 3];
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path).unwrap(), settings);
+    }
+
+    #[test]
+    fn settings_of_the_first_version_still_load() {
+        let text = "terminal = \"kitty\"\n[appearance]\ntheme = \"dark\"\naccent = [1, 2, 3]\n\
+                    density = \"compact\"\ncorner_radius = 4\nfont_size = 16.0\n[defaults]\n\
+                    ssh = \"ed25519\"\npgp = \"gnupg-compatible\"\n";
+        let settings = load_text(text).unwrap();
+        assert_eq!(settings.appearance.corner_radius, 4);
+        assert_eq!(settings.sidebar, Sidebar::default());
+    }
+
+    #[test]
+    fn customised_settings_load_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let mut settings = Settings {
+            terminal: Some("kitty".to_owned()),
+            ..Settings::default()
+        };
+        settings.sidebar.order.push("hosts".to_owned());
+        settings.sidebar.hidden.insert("backup".to_owned());
+        settings.dashboard.hidden.insert("system".to_owned());
+        settings.shortcuts.insert("help".into(), String::new());
+        settings
+            .themes
+            .insert("My \"sea\"".into(), Appearance::default());
+        settings.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap(), settings);
+    }
+
+    #[test]
+    fn theme_files_are_exchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sea.toml");
+        let theme = NamedTheme {
+            name: "Sea".to_owned(),
+            appearance: Appearance {
+                accent: [0, 120, 140],
+                ..Appearance::default()
+            },
+        };
+        theme.save(&path).unwrap();
+        assert_eq!(NamedTheme::load(&path).unwrap(), theme);
+        assert!(theme.save(&path).is_err(), "a file was overwritten");
+    }
+
+    #[test]
+    fn theme_files_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("theme.toml");
+        let load = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            NamedTheme::load(&path)
+        };
+        assert!(load("[appearance]\nfont_size = 12.0\n").is_err());
+        assert!(load("name = \" \"\n[appearance]\n").is_err());
+        assert!(load("name = \"a\\nb\"\n[appearance]\n").is_err());
+        let extreme = load("name = \"Big\"\n[appearance]\nfont_size = 900.0\n").unwrap();
+        assert_eq!(extreme.appearance.font_size, *Appearance::FONT_SIZES.end());
     }
 }

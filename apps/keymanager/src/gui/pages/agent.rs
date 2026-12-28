@@ -2,7 +2,8 @@
 
 use super::parts::{KeyList, SignerField, SigningKey, output_box};
 use super::{Shared, finish_work};
-use crate::gui::widgets::{SecretInput, card, page_header, primary_button};
+use crate::activity::record;
+use crate::gui::widgets::{SecretInput, card, page_header, primary_button, sentence};
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
 use crate::signing_setup::describe_policy;
@@ -119,13 +120,18 @@ fn add(
     policy: Policy,
 ) -> Result<String> {
     let mut client = Client::connect(&paths.agent_socket())?;
-    match key {
+    let name = match key {
         SigningKey::Ssh(name) => {
             let key = km_ssh::store::KeyStore::new(paths.ssh()).load(name, passphrase)?;
             client.add_ssh(name, &key, policy)?;
+            name
         }
-        SigningKey::Pgp(id) => client.add_pgp(id, passphrase, policy)?,
-    }
+        SigningKey::Pgp(id) => {
+            client.add_pgp(id, passphrase, policy)?;
+            id
+        }
+    };
+    record(paths, "Added a key to the agent", name);
     Ok("The agent now holds the key.".to_owned())
 }
 
@@ -169,7 +175,7 @@ impl Agent {
         }
         card(ui, "Agent of Key Manager", |ui| self.own(ui, shared));
         ui.add_space(4.0);
-        card(ui, "SSH agent in use", |ui| self.system(ui));
+        card(ui, "SSH agent in use", |ui| self.system(ui, shared));
     }
 
     /// Runs an order to the agent in the background.
@@ -211,7 +217,7 @@ impl Agent {
         let idle = self.work.is_none();
         match status {
             Err(error) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
+                ui.colored_label(ui.visuals().error_fg_color, sentence(&error));
             }
             Ok(None) => {
                 ui.label("It is not running.");
@@ -252,9 +258,12 @@ impl Agent {
                     ui.label(RichText::new(describe_policy(&key.policy)).weak());
                     let button = egui::Button::new(format!("{}  Forget", icon::X));
                     if ui.add_enabled(idle, button).clicked() {
-                        let id = key.fingerprint.clone();
+                        let (id, paths) = (key.fingerprint.clone(), shared.paths.clone());
+                        let name = key.name.clone();
                         self.order(ui, shared, "The agent forgot the key.", move |client| {
-                            client.remove(&id)
+                            client
+                                .remove(&id)
+                                .inspect(|()| record(&paths, "Removed a key from the agent", &name))
                         });
                     }
                 });
@@ -328,7 +337,7 @@ impl Agent {
     }
 
     /// The agent that `SSH_AUTH_SOCK` points to, which may be another program.
-    fn system(&mut self, ui: &mut Ui) {
+    fn system(&mut self, ui: &mut Ui, shared: &Shared) {
         ui.label("The agent that SSH programs started from here use.");
         if ui
             .button(format!("{}  Refresh", icon::ARROWS_CLOCKWISE))
@@ -369,8 +378,12 @@ impl Agent {
                     });
                     if remove {
                         let public_key = key.public_key.clone();
+                        let (paths, id) = (shared.paths.clone(), key.fingerprint.clone());
                         self.removal = Some(Task::spawn(ui.ctx(), move || {
                             agent_client::remove(&public_key)
+                                .inspect(|()| {
+                                    record(&paths, "Removed a key from the SSH agent", &id);
+                                })
                                 .map(|()| "Removed the key from the agent.".to_owned())
                                 .map_err(|e| e.to_string())
                         }));

@@ -4,12 +4,14 @@
 //! error, since a wrong guess could look like a valid signature. Keys that are
 //! not here are left to the real `gpg`.
 
+use crate::contacts::open_book;
 use crate::messages::printable;
 use crate::prompt;
 use anyhow::{Context as _, Result, bail};
 use km_agent::client::Client;
+use km_discovery::contacts::{Kind, Trust};
 use km_pgp::PublicKey;
-use km_pgp::info::{Status, now};
+use km_pgp::info::{KeyInfo, Status, now};
 use km_pgp::message::{self, Checked, Details, Signer, Verdict};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart, StoreError};
 use km_platform::paths::Paths;
@@ -25,24 +27,25 @@ pub const COMMAND: &str = "gpg-program";
 /// Set for the real `gpg`, in case that name leads back here.
 const GUARD: &str = "KEYMANAGER_GPG";
 
-const BAD_SIGNATURE: u8 = 1;
-const FAILURE: u8 = 2;
+pub(super) const BAD_SIGNATURE: u8 = 1;
+pub(super) const FAILURE: u8 = 2;
 
+/// Arguments in the manner of `gpg` and `gpgsm`.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Options {
-    status: Option<u32>,
-    detach: bool,
-    armor: bool,
-    verify: bool,
-    version: bool,
-    key: Option<String>,
+pub(super) struct Options {
+    pub(super) status: Option<u32>,
+    pub(super) detach: bool,
+    pub(super) armor: bool,
+    pub(super) verify: bool,
+    pub(super) version: bool,
+    pub(super) key: Option<String>,
     /// Never ask questions.
-    batch: bool,
-    files: Vec<PathBuf>,
+    pub(super) batch: bool,
+    pub(super) files: Vec<PathBuf>,
 }
 
 impl Options {
-    fn parse(arguments: &[OsString]) -> Result<Self> {
+    pub(super) fn parse(arguments: &[OsString]) -> Result<Self> {
         let mut options = Self::default();
         let mut rest = arguments.iter();
         while let Some(argument) = rest.next() {
@@ -119,7 +122,7 @@ fn value<'a>(rest: &mut impl Iterator<Item = &'a OsString>, name: &str) -> Resul
 }
 
 /// Writes lines for the calling program.
-fn report(status: Option<u32>, lines: &str) -> Result<()> {
+pub(super) fn report(status: Option<u32>, lines: &str) -> Result<()> {
     let text: String = lines
         .lines()
         .map(|line| format!("[GNUPG:] {line}\n"))
@@ -202,6 +205,7 @@ fn sign(options: &Options, arguments: &[OsString], paths: &Paths) -> Result<Exit
     let signature = sign_here(&key, &data, options.batch, paths)?;
     let details = message::details(signature.as_bytes())?;
     let details = details.first().context("the signature is empty")?;
+    crate::activity::record(paths, "Signed for git", key.info.name());
     io::stdout().write_all(signature.as_bytes())?;
     io::stdout().flush()?;
     let lines = format!(
@@ -215,7 +219,7 @@ fn sign(options: &Options, arguments: &[OsString], paths: &Paths) -> Result<Exit
     Ok(ExitCode::SUCCESS)
 }
 
-fn read_input() -> Result<Vec<u8>> {
+pub(super) fn read_input() -> Result<Vec<u8>> {
     let mut data = Vec::new();
     io::stdin()
         .read_to_end(&mut data)
@@ -234,7 +238,7 @@ fn key_id(fingerprint: &str) -> &str {
 }
 
 /// The result of one signature, in the words of `gpg`.
-fn status_lines(checked: &Checked, details: &Details, own: bool) -> String {
+fn status_lines(checked: &Checked, details: &Details, trust: &str) -> String {
     let signing_key = details.issuer.as_deref().unwrap_or_default();
     let id = key_id(signing_key);
     let mut lines = String::from("NEWSIG\n");
@@ -272,8 +276,6 @@ fn status_lines(checked: &Checked, details: &Details, own: bool) -> String {
         signer.fingerprint
     );
     if word == "GOODSIG" {
-        // Whether a key really belongs to the person is known only for one's own.
-        let trust = if own { "ULTIMATE" } else { "UNDEFINED" };
         let _ = writeln!(lines, "TRUST_{trust} 0 pgp");
     }
     lines
@@ -314,19 +316,29 @@ fn verify(options: &Options, arguments: &[OsString], paths: &Paths) -> Result<Ex
     }
     let checked = checked?;
     let details = message::details(&signature)?;
+    let contacts = open_book(paths)?;
+    let trust = |signer: &KeyInfo| {
+        let id = &signer.fingerprint;
+        let contact = contacts.owner(Kind::OpenPgp, id);
+        let is_own = |key: &KeyEntry| key.info.fingerprint == *id && key.own;
+        match contact.map(|(_, key)| key.trust) {
+            Some(Trust::Rejected) => "NEVER",
+            _ if entries.iter().any(is_own) => "ULTIMATE",
+            Some(Trust::Verified) => "FULLY",
+            // Nobody has confirmed that the key belongs to the person.
+            _ => "UNDEFINED",
+        }
+    };
     let mut code = 0;
     for (checked, details) in checked.iter().zip(&details) {
-        let own = checked.signer.as_ref().is_some_and(|signer| {
-            entries.iter().any(|key| {
-                key.info.fingerprint == signer.fingerprint && key.secret != SecretPart::Missing
-            })
-        });
-        report(options.status, &status_lines(checked, details, own))?;
+        let trust = checked.signer.as_ref().map_or("UNDEFINED", trust);
+        report(options.status, &status_lines(checked, details, trust))?;
         let name = checked
             .signer
             .as_ref()
             .map_or_else(|| "unknown".to_owned(), |signer| printable(signer.name()));
         let (text, result) = match checked.verdict {
+            Verdict::Valid if trust == "NEVER" => ("You REJECTED the key of", BAD_SIGNATURE),
             Verdict::Valid => ("Good signature from", 0),
             Verdict::Revoked => ("The key was revoked:", BAD_SIGNATURE),
             Verdict::Expired => ("The signature or key had expired:", BAD_SIGNATURE),
@@ -357,7 +369,7 @@ pub fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
         }
     };
     run().unwrap_or_else(|error| {
-        eprintln!("km-gpg: {error:#}");
+        super::print_error("km-gpg", &error);
         ExitCode::from(FAILURE)
     })
 }

@@ -1,18 +1,26 @@
 //! Connects to hosts with the system's OpenSSH.
 
 use crate::config::{InvalidHost, check_host_name};
+use crate::login::{Login, try_login};
 use km_platform::tools::background_command;
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// Adds the key on standard input to the account's authorized keys once.
 ///
 /// Contains no single quotes, because the remote shell gets it as `sh -c '…'`.
 const INSTALL_KEY: &str = "umask 077; mkdir -p ~/.ssh && f=~/.ssh/authorized_keys && touch $f && \
-    k=$(cat) && if ! grep -qxF -- \"$k\" $f; then \
-    if [ -n \"$(tail -c1 $f)\" ]; then echo >> $f; fi; echo \"$k\" >> $f; fi";
+    IFS= read -r k && if ! grep -qxF -- \"$k\" $f; then \
+    if [ -n \"$(tail -c1 $f)\" ]; then echo >> $f; fi; printf \"%s\\n\" \"$k\" >> $f; fi && \
+    echo keymanager-end";
+
+/// Whether one of our scripts came to its end. A server that runs something else
+/// can end without an error, but does not print this.
+pub(crate) fn is_complete(output: &str) -> bool {
+    output.lines().any(|line| line == "keymanager-end")
+}
 
 /// A connection could not be made.
 #[derive(Debug, thiserror::Error)]
@@ -23,9 +31,25 @@ pub enum SessionError {
     /// OpenSSH could not be started.
     #[error("cannot run ssh: {0}")]
     Start(#[from] io::Error),
+    /// The login failed. OpenSSH may have shown its messages already.
+    #[error("the login failed{}", explanation(.0))]
+    Login(String),
+    /// The key that logged in may run only one command.
+    #[error(
+        "the key that logs in there may run only one command, so nothing was sent to the server"
+    )]
+    ForcedCommand,
     /// The remote command failed.
-    #[error("installing the key failed; see the messages from ssh above")]
-    Install,
+    #[error("installing the key failed{}", explanation(.0))]
+    Install(String),
+}
+
+fn explanation(messages: &str) -> String {
+    if messages.is_empty() {
+        String::new()
+    } else {
+        format!(": {messages}")
+    }
 }
 
 /// Starts OpenSSH with the right configuration.
@@ -50,7 +74,7 @@ impl Client {
         }
     }
 
-    fn arguments(&self, host: &str) -> Result<Vec<OsString>, SessionError> {
+    pub(crate) fn arguments(&self, host: &str) -> Result<Vec<OsString>, SessionError> {
         check_host_name(host)?;
         let mut arguments = Vec::new();
         if let Some(config) = &self.config {
@@ -70,45 +94,49 @@ impl Client {
         Ok(command)
     }
 
-    /// Adds a public key to the user's account on a host.
-    ///
-    /// OpenSSH asks for a password on the terminal if it needs one.
-    ///
-    /// # Errors
-    /// Fails when the host name is not usable, or the connection or the remote
-    /// command fails.
-    pub fn deploy_key(&self, host: &str, public_key: &str) -> Result<(), SessionError> {
-        let mut child = self
-            .connect(host)?
-            .arg(format!("sh -c '{INSTALL_KEY}'"))
-            .stdin(Stdio::piped())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            // If ssh has already failed, its exit status says so.
-            let _ = writeln!(stdin, "{}", public_key.trim());
-        }
-        if child.wait()?.success() {
-            Ok(())
-        } else {
-            Err(SessionError::Install)
-        }
-    }
-
     /// Tries to log in without asking any questions.
     ///
-    /// Takes until the server answers, so call it outside the user interface.
+    /// Runs no command there, since a key that may run only one command would run
+    /// that one, with all its effects. Takes until the server answers, so call it
+    /// outside the user interface.
     ///
     /// # Errors
     /// Fails when the host name is not usable or OpenSSH cannot be started.
     pub fn test(&self, host: &str) -> Result<TestReport, SessionError> {
-        let output = background_command("ssh")
-            .args(["-v", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
-            .args(self.arguments(host)?)
-            .arg("exit 0")
-            .stdin(Stdio::null())
-            .output()?;
-        let log = String::from_utf8_lossy(&output.stderr);
-        Ok(TestReport::parse(output.status.code(), &log))
+        let mut command = background_command("ssh");
+        command.args(["-v", "-T", "-N"]);
+        for option in [
+            "BatchMode=yes",
+            "ConnectTimeout=10",
+            // An open connection would make every test succeed.
+            "ControlMaster=no",
+            "ControlPath=none",
+            "ClearAllForwardings=yes",
+            "RemoteCommand=none",
+        ] {
+            command.args(["-o", option]);
+        }
+        command.args(self.arguments(host)?);
+        let (code, log) = try_login(&mut command)?;
+        Ok(TestReport::parse(code, &log))
+    }
+}
+
+impl Login {
+    /// Adds a public key to the authorized keys of the account.
+    ///
+    /// # Errors
+    /// Fails when the server does not run the script that does this.
+    pub fn install_key(&self, public_key: &str) -> Result<(), SessionError> {
+        let result = self.run(INSTALL_KEY, &format!("{}\n", public_key.trim()))?;
+        if result.code == Some(0) && is_complete(&result.output) {
+            return Ok(());
+        }
+        Err(SessionError::Install(if result.messages.is_empty() {
+            "the server did not run the command that was sent".to_owned()
+        } else {
+            result.messages
+        }))
     }
 }
 
@@ -144,9 +172,21 @@ impl TestReport {
             .map(|kex| kex.contains("mlkem") || kex.contains("sntrup"))
     }
 
+    /// Whether `ssh -v` prints a line only because of `-v`.
+    pub(crate) fn is_debugging(line: &str) -> bool {
+        let starts = [
+            "debug1:",
+            "OpenSSH_",
+            "Authenticated to ",
+            "Transferred:",
+            "Bytes per second:",
+        ];
+        starts.iter().any(|start| line.starts_with(start))
+    }
+
     /// `code` is the exit code of OpenSSH, which is 255 for its own errors and
     /// otherwise the one of the remote command.
-    fn parse(code: Option<i32>, log: &str) -> Self {
+    pub(crate) fn parse(code: Option<i32>, log: &str) -> Self {
         let find = |text: &str| log.contains(text);
         let count = |text: &str| log.lines().filter(|line| line.starts_with(text)).count();
         // Some servers, such as GitHub, accept the key but run no commands, and
@@ -169,13 +209,7 @@ impl TestReport {
                 .map(|name| name.trim().to_owned()),
             messages: log
                 .lines()
-                .filter(|line| {
-                    !line.starts_with("debug1:")
-                        && !line.starts_with("OpenSSH_")
-                        && !line.starts_with("Authenticated to ")
-                        && !line.starts_with("Transferred:")
-                        && !line.starts_with("Bytes per second:")
-                })
+                .filter(|line| !Self::is_debugging(line))
                 .collect::<Vec<_>>()
                 .join("\n"),
         }
@@ -185,6 +219,8 @@ impl TestReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::{io::Write as _, process::Stdio};
 
     #[test]
     fn connect_rejects_a_host_that_looks_like_an_option() {
@@ -212,6 +248,7 @@ mod tests {
                 .args(["-c", INSTALL_KEY])
                 .env("HOME", home.path())
                 .stdin(Stdio::piped())
+                .stdout(Stdio::null())
                 .spawn()
                 .unwrap();
             let mut stdin = child.stdin.take().unwrap();

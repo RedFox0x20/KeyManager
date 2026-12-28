@@ -1,8 +1,9 @@
 //! Creating SSH key pairs.
 
-use km_core::algorithm::SshAlgorithm;
+use crate::store::{algorithm_name, strength};
+use km_core::algorithm::{SshAlgorithm, Strength};
 use secrecy::{ExposeSecret, SecretString};
-use ssh_key::{Algorithm, EcdsaCurve, PrivateKey};
+use ssh_key::{Algorithm, EcdsaCurve, HashAlg, PrivateKey, PublicKey};
 
 /// An SSH key operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -77,6 +78,39 @@ pub fn unlock(text: &[u8], passphrase: Option<&SecretString>) -> Result<PrivateK
     // damaged contents.
     key.decrypt(passphrase.expose_secret())
         .map_err(|_| KeyError::WrongPassphrase)
+}
+
+/// Description of a public key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicInfo {
+    /// The key as one line, without its comment.
+    pub public_key: String,
+    /// Comment behind the key.
+    pub comment: String,
+    /// SHA-256 fingerprint.
+    pub fingerprint: String,
+    /// Algorithm name.
+    pub algorithm: String,
+    /// Resistance to quantum computers, or `None` for an unknown algorithm.
+    pub strength: Option<Strength>,
+}
+
+/// Reads a public key from one line, as in a `.pub` file.
+///
+/// # Errors
+/// Fails when the line is something else.
+pub fn describe_public(line: &str) -> Result<PublicInfo, KeyError> {
+    let mut key = PublicKey::from_openssh(line.trim())?;
+    let comment = key.comment().to_string();
+    key.set_comment("");
+    let algorithm = key.algorithm();
+    Ok(PublicInfo {
+        public_key: key.to_openssh()?.trim().to_owned(),
+        comment,
+        fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+        algorithm: algorithm_name(&algorithm),
+        strength: strength(&algorithm),
+    })
 }
 
 #[cfg(test)]

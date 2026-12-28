@@ -2,9 +2,17 @@
 #![deny(missing_docs)]
 
 pub mod agent_client;
+pub mod authority;
+pub mod authorized_keys;
 pub mod config;
 pub mod config_file;
+pub mod config_tree;
+pub mod health;
 pub mod key;
+pub mod login;
+pub mod rotation;
 pub mod session;
 pub mod signature;
 pub mod store;
+
+pub use ssh_key::PrivateKey;

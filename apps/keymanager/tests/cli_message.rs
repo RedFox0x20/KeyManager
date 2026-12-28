@@ -81,7 +81,16 @@ fn signature_is_checked_with_distinct_exit_codes() {
     other.write("note.asc", me.read("note.asc"));
     assert_eq!(other.code(&["verify", "note.asc"]), 4);
     other.meet(&me, "Me");
-    assert_eq!(other.code(&["verify", "note.asc"]), 0);
+    // The name on a key proves nothing yet.
+    assert_eq!(other.code(&["verify", "note.asc"]), 4);
+    other.ok(&["contacts", "import", "My friend", "other.asc"]);
+    assert_eq!(other.code(&["verify", "note.asc"]), 4);
+    other.ok(&["contacts", "trust", "friend", "--yes"]);
+    let text = String::from_utf8(other.ok(&["verify", "note.asc"])).unwrap();
+    assert!(
+        text.contains("by My friend, whose key you verified"),
+        "{text}"
+    );
     assert_eq!(
         other
             .run_with(&["verify", "note.asc", "-"], b"hello\n")
@@ -89,6 +98,13 @@ fn signature_is_checked_with_distinct_exit_codes() {
             .code(),
         Some(0)
     );
+    other.ok(&["contacts", "reject", "friend"]);
+    let output = other.run(&["verify", "note.asc"]);
+    assert_eq!(output.status.code(), Some(3));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("that you rejected"), "{text}");
+    assert_eq!(other.code(&["encrypt", "note", "-r", "Me"]), 1);
+    other.ok(&["contacts", "trust", "friend", "--yes"]);
     other.write("note", "changed\n");
     assert_eq!(other.code(&["verify", "note.asc"]), 3);
     assert_eq!(other.code(&["verify", "note"]), 1);
@@ -185,6 +201,16 @@ fn public_ssh_key_of_someone_else_is_not_taken_for_an_own_one() {
     other.write("ssh/friend.pub", me.read("ssh/id_me.pub"));
     other.write("note.sig", me.read("note.sig"));
     assert_eq!(other.code(&["verify", "note.sig"]), 4);
+    other.ok(&["contacts", "import", "Friend", "ssh/friend.pub"]);
+    assert_eq!(other.code(&["verify", "note.sig"]), 4);
+    other.ok(&["contacts", "trust", "Friend", "--yes"]);
+    assert_eq!(other.code(&["verify", "note.sig"]), 0);
+    // A list of signers that the user names is the only one that counts.
+    other.write("nobody", "");
+    let args = ["verify", "note.sig", "--allowed-signers", "nobody"];
+    assert_eq!(other.code(&args), 4);
+    other.ok(&["contacts", "reject", "Friend"]);
+    assert_eq!(other.code(&["verify", "note.sig"]), 3);
 }
 
 #[test]
@@ -198,6 +224,7 @@ fn message_stays_readable_after_its_signer_revoked_the_key() {
     other.write("in.pgp", me.read("note.pgp"));
     let output = other.run(&with_passphrase(&["decrypt", "in.pgp", "-o", "-"]));
     assert_eq!(output.stdout, b"hello\n", "{output:?}");
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
     let messages = String::from_utf8(output.stderr).unwrap();
     assert!(messages.contains("Do not rely on"), "{messages}");
 }
@@ -293,4 +320,92 @@ fn encryption_without_a_recipient_is_refused_and_a_weak_one_is_named() {
         warning.contains("Not post-quantum, because of the key of Old"),
         "{warning}"
     );
+}
+
+#[test]
+fn imported_secret_key_is_trusted_only_after_a_confirmation() {
+    let (me, stranger) = (Home::new("Me"), Home::new("Stranger"));
+    stranger.ok(&["pgp", "generate", "Open", "--no-passphrase"]);
+    stranger.ok(&with_passphrase(&["sign", "note", "--key", "Stranger"]));
+    me.write("note.asc", stranger.read("note.asc"));
+    let secret = ["pgp", "export", "Stranger", "--secret"];
+    me.write("secret.asc", stranger.ok(&secret));
+
+    // Not even --yes answers whether the key is one's own.
+    let output = me.run(&["--yes", "pgp", "import", "secret.asc"]);
+    assert!(output.status.success(), "{output:?}");
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("is not verified"), "{message}");
+    let output = me.run(&["verify", "note.asc"]);
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("keymanager pgp claim"), "{text}");
+
+    assert_eq!(me.code(&["pgp", "claim", "Stranger"]), 1);
+    me.ok(&["--yes", "pgp", "claim", "Stranger"]);
+    me.ok(&["verify", "note.asc"]);
+    // The key that was created here never needed it.
+    me.ok(&with_passphrase(&[
+        "sign", "note", "--key", "Me", "--force",
+    ]));
+    me.ok(&["verify", "note.asc"]);
+
+    let other = Home::new("Other");
+    other.write("note.asc", stranger.read("note.asc"));
+    other.write("secret.asc", me.read("secret.asc"));
+    other.ok(&["pgp", "import", "secret.asc", "--mine"]);
+    other.ok(&["verify", "note.asc"]);
+}
+
+#[test]
+fn imported_private_ssh_key_is_trusted_only_after_a_confirmation() {
+    let (me, stranger) = (Home::new("Me"), Home::new("Stranger"));
+    stranger.ok(&["ssh", "generate", "id", "--no-passphrase"]);
+    stranger.ok(&["sign", "note", "--ssh-key", "id"]);
+    me.write("note.sig", stranger.read("note.sig"));
+    me.write("sent", stranger.read("ssh/id"));
+    let output = me.run(&["ssh", "import", "sent", "--name", "sent"]);
+    assert!(output.status.success(), "{output:?}");
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("is not verified"), "{message}");
+    assert_eq!(me.code(&["verify", "note.sig"]), 4);
+    me.ok(&["--yes", "ssh", "claim", "sent"]);
+    me.ok(&["verify", "note.sig"]);
+    // A second copy of an own key is no news.
+    me.ok(&["ssh", "import", "sent", "--name", "copy"]);
+    me.ok(&["verify", "note.sig"]);
+    me.ok(&["--yes", "ssh", "delete", "copy"]);
+    // The confirmation goes with the key.
+    me.ok(&["--yes", "ssh", "delete", "sent"]);
+    me.ok(&["ssh", "import", "sent", "--name", "again"]);
+    assert_eq!(me.code(&["verify", "note.sig"]), 4);
+    me.ok(&["--yes", "ssh", "delete", "again"]);
+    me.ok(&["ssh", "import", "sent", "--name", "mine", "--mine"]);
+    me.ok(&["verify", "note.sig"]);
+}
+
+#[test]
+fn private_ssh_keys_in_the_folder_of_ssh_are_the_users_own() {
+    let (me, computer) = (Home::new("Me"), Home::new("Other"));
+    computer.ok(&["ssh", "generate", "id", "--no-passphrase"]);
+    computer.ok(&["sign", "note", "--ssh-key", "id"]);
+    me.write("note.sig", computer.read("note.sig"));
+    std::fs::create_dir_all(me.0.path().join("ssh")).unwrap();
+    me.write("ssh/id", computer.read("ssh/id"));
+    me.write("ssh/id.pub", computer.read("ssh/id.pub"));
+    let text = String::from_utf8(me.ok(&["verify", "note.sig"])).unwrap();
+    assert!(text.contains("your SSH key id"), "{text}");
+}
+
+#[test]
+fn unconfirmed_ssh_key_stays_so_until_its_last_copy_is_deleted() {
+    let (me, stranger) = (Home::new("Me"), Home::new("Stranger"));
+    stranger.ok(&["ssh", "generate", "id", "--no-passphrase"]);
+    stranger.ok(&["sign", "note", "--ssh-key", "id"]);
+    me.write("note.sig", stranger.read("note.sig"));
+    me.write("sent", stranger.read("ssh/id"));
+    me.ok(&["ssh", "import", "sent", "--name", "one"]);
+    me.ok(&["ssh", "import", "sent", "--name", "two"]);
+    me.ok(&["--yes", "ssh", "delete", "one"]);
+    assert_eq!(me.code(&["verify", "note.sig"]), 4);
 }

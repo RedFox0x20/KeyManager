@@ -1,0 +1,12 @@
+#!/bin/sh
+# Starts the program in the image. Called through a link with the name of a
+# companion, such as km-gpg, it starts that one.
+here=$(dirname "$(readlink -f "$0")")
+# The copy in the image is a fallback, so the library of the system comes first.
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}/usr/lib64:/usr/lib/x86_64-linux-gnu:/usr/lib/aarch64-linux-gnu:/usr/lib:$here/usr/lib"
+name=$(basename "${ARGV0:-keymanager}")
+case $name in
+  km-*) [ -x "$here/usr/bin/$name" ] || name=keymanager ;;
+  *) name=keymanager ;;
+esac
+exec "$here/usr/bin/$name" "$@"

@@ -1,22 +1,26 @@
 //! Making and checking signatures.
 
-use super::Shared;
 use super::parts::{
-    FileField, Input, KeyList, SignerField, SigningKey, Source, Subject, collect, dropped_file,
-    output_box, reports,
+    FileField, Input, KeyList, SignerField, SigningKey, Source, Subject, collect, output_box,
+    reports,
 };
-use crate::gui::widgets::{card, page_header, primary_button};
+use super::{Page, Shared};
+use crate::activity::record;
+use crate::cards;
+use crate::gui::card_pin::Unlock;
+use crate::gui::commands::Intent;
+use crate::gui::widgets::{card, page_header, primary_button, scroll_to_card};
 use crate::gui::worker::Task;
 use crate::messages::{
     DEFAULT_NAMESPACE, KnownKeys, Report, with_extension, without_extension, write_file,
 };
 use anyhow::{Context as _, Result, bail};
 use egui::Ui;
-use km_pgp::message::{self, Kind, Sealed, Signer, detect};
+use km_pgp::message::{self, Kind, Sealed, detect};
+use km_pgp::store::KeyStore;
 use km_platform::fs::Access;
 use km_platform::paths::Paths;
 use km_ssh::signature as ssh_signature;
-use secrecy::SecretString;
 use std::fs::File;
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -31,6 +35,9 @@ struct Verified {
     /// The signed text, if it came together with the signature.
     text: Option<String>,
 }
+
+const SIGN: &str = "Sign";
+const CHECK: &str = "Check a signature";
 
 #[derive(Default)]
 pub struct Signing {
@@ -52,7 +59,7 @@ pub struct Signing {
 fn sign(
     paths: &Paths,
     key: &SigningKey,
-    passphrase: Option<&SecretString>,
+    unlock: Unlock,
     source: &Source,
     replace: bool,
 ) -> Result<Signed> {
@@ -69,17 +76,18 @@ fn sign(
     };
     match key {
         SigningKey::Ssh(name) => {
-            let key = km_ssh::store::KeyStore::new(paths.ssh()).load(name, passphrase)?;
-            let sign =
-                |data: &mut dyn std::io::Read| ssh_signature::sign(&key, DEFAULT_NAMESPACE, data);
+            let key =
+                km_ssh::store::KeyStore::new(paths.ssh()).load(name, unlock.passphrase.as_ref())?;
+            let sign = |data: &mut dyn std::io::Read| {
+                cards::sign_ssh(&key, DEFAULT_NAMESPACE, data, cards::window_prompts)
+            };
             match source {
                 Source::Text(text) => Ok(Signed::Text(sign(&mut text.as_bytes())?)),
                 Source::File(file) => save(file, "sig", sign(&mut open(file)?)?),
             }
         }
         SigningKey::Pgp(id) => {
-            let key = km_pgp::store::KeyStore::new(paths.openpgp()).secret_key(id)?;
-            let signer = Signer::new(key, passphrase)?;
+            let signer = unlock.signer(&KeyStore::new(paths.openpgp()), id)?;
             match source {
                 Source::Text(text) => Ok(Signed::Text(message::sign_text(&signer, text)?)),
                 Source::File(file) => save(file, "asc", message::sign(&signer, open(file)?)?),
@@ -160,13 +168,16 @@ impl Signing {
             "Sign & verify",
             "Prove that a text or file comes from you, or check where one comes from.",
         );
-        if let Some(path) = dropped_file(ui) {
-            // A signature is there to be checked, anything else to be signed.
-            if without_extension(&path).is_some() {
-                self.check.choose(&path);
-                self.data.path.clear();
-            } else {
-                self.input.choose(&path);
+        if let Some(request) = shared.take_request(Page::Signing) {
+            let checks = request.intent == Intent::Verify;
+            scroll_to_card(ui, if checks { CHECK } else { SIGN });
+            if let Some(path) = request.file {
+                if checks {
+                    self.check.choose(&path);
+                    self.data.path.clear();
+                } else {
+                    self.input.choose(&path);
+                }
             }
         }
         match collect(&mut self.signing, shared) {
@@ -180,9 +191,9 @@ impl Signing {
         if let Some(verified) = collect(&mut self.checking, shared) {
             self.verified = Some(verified);
         }
-        card(ui, "Sign", |ui| self.sign_card(ui, shared));
+        card(ui, SIGN, |ui| self.sign_card(ui, shared));
         ui.add_space(8.0);
-        card(ui, "Check a signature", |ui| self.check_card(ui, shared));
+        card(ui, CHECK, |ui| self.check_card(ui, shared));
     }
 
     fn sign_card(&mut self, ui: &mut Ui, shared: &mut Shared) {
@@ -203,14 +214,17 @@ impl Signing {
             {
                 self.signed = None;
                 let paths = shared.paths.clone();
-                let passphrase = self.signer.take_passphrase();
+                let unlock = self.signer.take_unlock(ui.ctx());
                 let (source, replace) = (self.input.source(), self.replace);
                 self.signing = Some(Task::spawn(ui.ctx(), move || {
-                    sign(&paths, &key, passphrase.as_ref(), &source, replace)
+                    let signed = sign(&paths, &key, unlock, &source, replace)?;
+                    record(&paths, "Signed", &source.describe());
+                    Ok(signed)
                 }));
             }
             if self.signing.is_some() {
                 ui.spinner();
+                self.signer.card.light.show(ui);
             }
         });
         if let Some(text) = &self.signed {

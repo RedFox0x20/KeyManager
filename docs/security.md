@@ -1,0 +1,49 @@
+# Security
+
+## How secrets are kept
+
+- Private files belong to you alone (mode 0600, or an access list on Windows). They are
+  written in full under another name and then put in place, so a crash leaves no half file.
+- Your passphrase protects the key in the file. There is no master password, and nobody can
+  recover a passphrase.
+- The agent keeps unlocked keys only in memory.
+- Decrypted contents are written after the whole message was checked.
+- Passphrases are never arguments of a command, because other programs could see them.
+- Other programs are started with separate arguments, never through a shell.
+
+## The network
+
+The program connects only when you ask for it, and names the server first. It has no
+telemetry and does not look for updates. The keys and hosts you use are not sent anywhere.
+
+## Post-quantum algorithms
+
+A large quantum computer could break the classical algorithms of today. Data that someone
+records now could be read then, which is why encryption should change first. The new
+algorithms are younger and less tested. Wherever the format allows it, the program therefore
+combines both kinds, and an attacker must break both.
+
+The badge next to an algorithm says where you stand:
+
+| Badge | Meaning |
+|---|---|
+| Post-quantum | only new algorithms |
+| Hybrid | a new and a classical one together |
+| Classical | secure today, not against a quantum computer |
+
+## Limits
+
+- **A program that runs as you can do what you can.** It can read your files, record
+  keystrokes, and ask the agent for signatures. Approval for each use helps, but the name of
+  the requesting program is only information, not proof.
+- **Typed passphrases** pass through the memory of the graphical toolkit. They are erased as
+  far as possible, but copies cannot be ruled out.
+- **Swap and hibernation** can write memory to the disk. Encrypt the disk.
+- **Agent forwarding** lets the administrator of the other computer use your keys while you
+  are connected, within the limits you set.
+- **Deleting a file** does not erase it from backups, snapshots or flash storage.
+- **The program has not been reviewed** by an independent party. Its results are tested
+  against OpenSSH, GnuPG, Sequoia and OpenSSL, which finds mistakes in formats but not every
+  weakness.
+- The default key type for SSH and post-quantum OpenPGP are recent. Keep a classical key for
+  systems that you cannot do without.

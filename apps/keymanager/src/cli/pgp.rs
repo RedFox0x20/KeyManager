@@ -1,9 +1,12 @@
 //! `keymanager pgp`: OpenPGP keys and their exchange with GnuPG.
 
+use super::output::Output;
 use super::passphrase::{self, Source};
 use super::{Context, Exit};
+use crate::activity::record;
 use crate::dates;
 use crate::messages::printable;
+use crate::own::PGP_HINT;
 use anyhow::{Context as _, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use km_core::algorithm::PgpProfile;
@@ -31,7 +34,13 @@ pub enum Command {
     Import {
         /// The file, or `-` for standard input
         file: PathBuf,
+        /// A secret key in it is your own. Otherwise signatures by it count as
+        /// not verified
+        #[arg(long)]
+        mine: bool,
     },
+    /// Confirm that a key is your own, so that its signatures are trusted
+    Claim { key: String },
     /// Print a key as text
     Export {
         key: String,
@@ -128,6 +137,9 @@ pub enum Exchange {
         /// Copy the secret key too
         #[arg(long)]
         secret: bool,
+        /// The secret key is your own
+        #[arg(long, requires = "secret")]
+        mine: bool,
         #[command(flatten)]
         source: Source,
     },
@@ -186,6 +198,9 @@ struct SubkeyRow<'a> {
     revoked: bool,
     encrypts: bool,
     signs: bool,
+    /// The card that holds the secret.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    card: Option<String>,
 }
 
 /// Times are in seconds since 1970.
@@ -200,8 +215,23 @@ struct KeyRow<'a> {
     expires: Option<u64>,
     revocation: Option<&'a str>,
     secret_key: &'static str,
+    /// Whether it is recorded as the user's own.
+    own: bool,
+    /// The card that holds the secret primary key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    card: Option<String>,
     names: Vec<NameRow<'a>>,
     subkeys: Vec<SubkeyRow<'a>>,
+}
+
+/// The card that holds the secret of a primary key or subkey.
+fn card_of(key: &KeyEntry, part: &str) -> Option<String> {
+    let part = key.on_card.iter().find(|p| p.fingerprint == part)?;
+    Some(part.card_name())
+}
+
+pub fn print_key(key: &KeyEntry, out: &Output) -> Result<()> {
+    out.print(KeyRow::from(key), &details(key))
 }
 
 const fn secret_state(secret: SecretPart) -> &'static str {
@@ -234,6 +264,8 @@ impl<'a> From<&'a KeyEntry> for KeyRow<'a> {
             expires: info.expires,
             revocation: info.revoked.as_deref(),
             secret_key: secret_state(key.secret),
+            own: key.own,
+            card: card_of(key, &info.fingerprint),
             names: info
                 .user_ids
                 .iter()
@@ -254,9 +286,17 @@ impl<'a> From<&'a KeyEntry> for KeyRow<'a> {
                     revoked: subkey.revoked,
                     encrypts: subkey.encrypts,
                     signs: subkey.signs,
+                    card: card_of(key, &subkey.fingerprint),
                 })
                 .collect(),
         }
+    }
+}
+
+const fn list_state(key: &KeyEntry) -> &'static str {
+    match key.secret {
+        SecretPart::Missing if !key.on_card.is_empty() => "on card",
+        secret => secret_state(secret),
     }
 }
 
@@ -268,7 +308,7 @@ fn line(key: &KeyEntry) -> String {
         info.fingerprint,
         strength,
         status(info.status(now())),
-        secret_state(key.secret),
+        list_state(key),
         printable(info.name())
     )
 }
@@ -294,7 +334,13 @@ fn details(key: &KeyEntry) -> String {
     } else {
         ""
     };
-    let _ = writeln!(text, "Secret key   {}{note}", secret_state(key.secret));
+    let _ = writeln!(text, "Secret key   {}{note}", list_state(key));
+    if key.has_secret() && !key.own {
+        let _ = writeln!(text, "Owner        not confirmed to be you");
+    }
+    if let Some(card) = card_of(key, &info.fingerprint) {
+        let _ = writeln!(text, "Card         {card}");
+    }
     for subkey in &info.subkeys {
         let mut uses = Vec::new();
         if subkey.encrypts {
@@ -314,6 +360,9 @@ fn details(key: &KeyEntry) -> String {
             uses.join(", "),
             dates::format_expiry(subkey.expires)
         );
+        if let Some(card) = card_of(key, &subkey.fingerprint) {
+            let _ = writeln!(text, "             on the card {card}");
+        }
     }
     text
 }
@@ -343,11 +392,12 @@ pub fn current_passphrase(
 
 pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
     let keys = KeyStore::new(cx.paths.openpgp());
-    let show = |key: &KeyEntry| cx.out.print(KeyRow::from(key), &details(key));
-    let change = |query: &str, source: &Source, change: Change| -> Result<()> {
+    let show = |key: &KeyEntry| print_key(key, &cx.out);
+    let change = |query: &str, source: &Source, action: &str, change: Change| -> Result<()> {
         let key = keys.find(query)?;
         let passphrase = current_passphrase(&key, source, cx)?;
         let key = keys.edit(&key.info.fingerprint, passphrase.as_ref(), change)?;
+        record(&cx.paths, action, key.info.name());
         show(&key)
     };
     match command {
@@ -374,6 +424,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 Some(args.source.new_one(cx.batch)?)
             };
             let key = keys.generate(algorithm, &args.name, args.expires.0, secret.as_ref())?;
+            record(&cx.paths, "Created an OpenPGP key", key.info.name());
             let revocation = keys.revocation_path(&key.info.fingerprint);
             cx.message(&format!(
                 "If you ever lose the key, publish this revocation: {}",
@@ -381,16 +432,28 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             ));
             show(&key)?;
         }
-        Command::Import { file } => {
-            let imported = report_import(keys.import(&read(file)?)?, cx);
+        Command::Import { file, mine } => {
+            let imported = report_import(keys.import(&read(file)?)?, *mine, &keys, cx)?;
             let rows: Vec<_> = imported.iter().map(|i| KeyRow::from(&i.key)).collect();
             let text: String = imported.iter().map(|i| line(&i.key)).collect();
             cx.out.print(&rows, &text)?;
+        }
+        Command::Claim { key } => {
+            let key = keys.find(key)?;
+            cx.confirm(&format!(
+                "Is the key {} of {} your own?",
+                key.info.fingerprint,
+                printable(key.info.name())
+            ))?;
+            let key = keys.claim(&key.info.fingerprint)?;
+            record(&cx.paths, "Confirmed an own OpenPGP key", key.info.name());
+            show(&key)?;
         }
         Command::Export { key, secret } => {
             let id = keys.find(key)?.info.fingerprint;
             if *secret {
                 let text = keys.export_secret(&id)?;
+                record(&cx.paths, "Exported a secret OpenPGP key", &id);
                 cx.out.print(text.expose_secret(), text.expose_secret())?;
             } else {
                 let text = keys.export_public(&id)?;
@@ -411,27 +474,38 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 None => Some(passphrase::ask_new(cx.batch)?),
             };
             keys.change_passphrase(&key.info.fingerprint, old.as_ref(), new.as_ref())?;
+            record(&cx.paths, "Changed a passphrase", key.info.name());
             cx.message("Passphrase changed.");
         }
         Command::Expire { key, date, source } => {
             let date = date.0;
             let set = move |key: &mut _, password: &_| edit::set_expiry(key, password, date);
-            change(key, source, Box::new(set))?;
+            change(
+                key,
+                source,
+                "Changed the expiry of an OpenPGP key",
+                Box::new(set),
+            )?;
         }
         Command::AddName { key, name, source } => {
             let name = name.clone();
             let add = move |key: &mut _, password: &_| edit::add_user_id(key, password, &name);
-            change(key, source, Box::new(add))?;
+            change(key, source, "Added a name to an OpenPGP key", Box::new(add))?;
         }
         Command::RevokeName { key, name, source } => {
             let name = name.clone();
             let revoke =
                 move |key: &mut _, password: &_| edit::revoke_user_id(key, password, &name);
-            change(key, source, Box::new(revoke))?;
+            change(
+                key,
+                source,
+                "Withdrew a name from an OpenPGP key",
+                Box::new(revoke),
+            )?;
         }
         Command::RotateEncryption { key, source } => {
             let add = |key: &mut _, password: &_| edit::add_encryption_subkey(key, password, None);
-            change(key, source, Box::new(add))?;
+            change(key, source, "Added an encryption subkey", Box::new(add))?;
         }
         Command::Revoke {
             key,
@@ -443,12 +517,15 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             cx.confirm(&question("Revoke", &key))?;
             let passphrase = current_passphrase(&key, source, cx)?;
             let id = &key.info.fingerprint;
-            show(&keys.revoke(id, passphrase.as_ref(), (*reason).into(), message)?)?;
+            let key = keys.revoke(id, passphrase.as_ref(), (*reason).into(), message)?;
+            record(&cx.paths, "Revoked an OpenPGP key", key.info.name());
+            show(&key)?;
         }
         Command::Delete { key } => {
             let key = keys.find(key)?;
             cx.confirm(&question("Delete", &key))?;
             keys.delete(&key.info.fingerprint)?;
+            record(&cx.paths, "Deleted an OpenPGP key", key.info.name());
             cx.message(&format!("Deleted {}.", key.info.fingerprint));
         }
         Command::Gnupg(command) => exchange(command, &keys, cx)?,
@@ -457,7 +534,14 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
 }
 
 /// Mentions what the user might not expect, and returns the stored keys.
-fn report_import(import: Import, cx: &Context) -> Vec<Imported> {
+///
+/// A secret key counts as the user's own only after a confirmation.
+fn report_import(
+    mut import: Import,
+    mine: bool,
+    keys: &KeyStore,
+    cx: &Context,
+) -> Result<Vec<Imported>> {
     for skipped in &import.skipped {
         cx.message(&format!("warning: {}", printable(&skipped.to_string())));
     }
@@ -467,7 +551,23 @@ fn report_import(import: Import, cx: &Context) -> Vec<Imported> {
             "The key of {name} now has the passphrase of the imported file."
         ));
     }
-    import.keys
+    for imported in &import.keys {
+        let name = imported.key.info.name();
+        record(&cx.paths, "Imported an OpenPGP key", name);
+    }
+    for imported in &mut import.keys {
+        let key = &mut imported.key;
+        if !key.has_secret() || key.own {
+            continue;
+        }
+        let name = printable(key.info.name());
+        if mine || cx.is_mine(&name)? {
+            *key = keys.claim(&key.info.fingerprint)?;
+        } else {
+            cx.message(&format!("The key of {name} is not verified. {PGP_HINT}"));
+        }
+    }
+    Ok(import.keys)
 }
 
 type Change =
@@ -518,6 +618,7 @@ fn exchange(command: &Exchange, keys: &KeyStore, cx: &Context) -> Result<()> {
         Exchange::Import {
             key,
             secret,
+            mine,
             source,
         } => {
             let imported = if *secret {
@@ -528,7 +629,7 @@ fn exchange(command: &Exchange, keys: &KeyStore, cx: &Context) -> Result<()> {
             } else {
                 keys.import(&gnupg.export_public(key)?)?
             };
-            for imported in &report_import(imported, cx) {
+            for imported in &report_import(imported, *mine, keys, cx)? {
                 cx.out
                     .print(KeyRow::from(&imported.key), &details(&imported.key))?;
             }
@@ -536,6 +637,7 @@ fn exchange(command: &Exchange, keys: &KeyStore, cx: &Context) -> Result<()> {
         Exchange::Export { key, secret } => {
             let key = keys.find(key)?;
             keys.copy_to_gnupg(&gnupg, &key, *secret)?;
+            record(&cx.paths, "Copied a key to GnuPG", key.info.name());
             cx.message(&format!("Copied {} to GnuPG.", key.info.fingerprint));
         }
     }

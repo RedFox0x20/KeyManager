@@ -1,0 +1,497 @@
+//! Checks keys, replaces an old one on a throwaway server, and keeps a log.
+#![cfg(unix)]
+#![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
+
+use assert_cmd::Command;
+use km_testkit::{find_tool, have_tools};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Output};
+use std::time::{Duration, Instant};
+
+struct Home(tempfile::TempDir);
+
+impl Home {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        let file = self.file(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.file(name)).unwrap()
+    }
+
+    fn run(&self, arguments: &str) -> Output {
+        Command::cargo_bin("keymanager")
+            .unwrap()
+            .env("KEYMANAGER_HOME", self.0.path())
+            .env_remove("SSH_AUTH_SOCK")
+            .args(arguments.split_whitespace())
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, arguments: &str) -> String {
+        let output = self.run(arguments);
+        assert!(output.status.success(), "{arguments}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// The exit code and the messages.
+    fn fail(&self, arguments: &str) -> (i32, String) {
+        let output = self.run(arguments);
+        assert!(!output.status.success(), "{arguments}: {output:?}");
+        let messages = String::from_utf8(output.stderr).unwrap();
+        (output.status.code().unwrap(), messages)
+    }
+}
+
+struct Server {
+    process: Child,
+    port: u16,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// Starts a server on the loopback interface, whose sessions use a home
+/// directory of their own.
+fn serve(home: &Home) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let dir = home.0.path().display();
+    home.write(
+        "sshd_config",
+        &format!(
+            "Port {port}\nListenAddress 127.0.0.1\nPidFile none\nStrictModes no\nUsePAM no\n\
+             PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitUserRC no\n\
+             PerSourcePenalties no\nHostKey {dir}/host/ssh/host\n\
+             AuthorizedKeysFile {dir}/remote/.ssh/authorized_keys\n\
+             ExposeAuthInfo yes\nForceCommand sh {dir}/session\n"
+        ),
+    );
+    // Sessions run as the developer's own account, so nothing may run in the
+    // real home. A command in the list of keys is only noted.
+    home.write(
+        "session",
+        &format!(
+            "export HOME={dir}/remote\nread -r _ _ key < \"$SSH_USER_AUTH\"\n\
+             case $(grep -F -- \"$key\" \"$HOME/.ssh/authorized_keys\") in\n\
+             *command=*) touch \"$HOME/ran\";;\n\
+             *) exec sh -c \"$SSH_ORIGINAL_COMMAND\";;\nesac\n"
+        ),
+    );
+    let program = find_tool("sshd").unwrap().canonicalize().unwrap();
+    let process = std::process::Command::new(program)
+        .args(["-D", "-e", "-f"])
+        .arg(home.file("sshd_config"))
+        .stderr(std::fs::File::create(home.file("log")).unwrap())
+        .spawn()
+        .unwrap();
+    let server = Server { process, port };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(Instant::now() < deadline, "sshd did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    server
+}
+
+/// A home with the key `id`, and a server that accepts it with the given
+/// options. The key `admin` is accepted without any, but only used when the
+/// configuration names it.
+fn world(options: &str, keys: &[&str]) -> (Home, Server) {
+    let home = Home::new();
+    home.ok("ssh generate id --algorithm ed25519 --no-passphrase");
+    home.ok("ssh generate admin --algorithm ed25519 --no-passphrase");
+    // The host key lives in a home of its own.
+    let host_key = Command::cargo_bin("keymanager")
+        .unwrap()
+        .env("KEYMANAGER_HOME", home.file("host"))
+        .args(["ssh", "generate", "host", "--no-passphrase"])
+        .output()
+        .unwrap();
+    assert!(host_key.status.success(), "{host_key:?}");
+    let list = format!(
+        "{}{options}{}",
+        home.ok("ssh public admin"),
+        home.ok("ssh public id")
+    );
+    home.write("remote/.ssh/authorized_keys", &list);
+    let server = serve(&home);
+    let dir = home.0.path().display();
+    let host_key = home.read("host/ssh/host.pub");
+    home.write("known", &format!("test {host_key}"));
+    let files: String = keys
+        .iter()
+        .map(|key| format!("  IdentityFile {dir}/ssh/{key}\n"))
+        .collect();
+    home.write(
+        "ssh/config",
+        &format!(
+            "Host test\n  HostName 127.0.0.1\n  HostKeyAlias test\n  Port {}\n{files}  \
+             IdentitiesOnly yes\n  IdentityAgent none\n  UserKnownHostsFile {dir}/known\n  \
+             GlobalKnownHostsFile /dev/null\n",
+            server.port
+        ),
+    );
+    home.write("pass", "correct horse\n");
+    (home, server)
+}
+
+const TOOLS: [&str; 4] = ["ssh", "sshd", "ssh-agent", "ssh-add"];
+const LIST: &str = "remote/.ssh/authorized_keys";
+
+#[test]
+fn restrictions_of_the_old_key_are_carried_over() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let options = r#"restrict,from="127.0.0.1,!192.0.2.1",environment="A=\"b, c\\n\"" "#;
+    let (home, _server) = world(options, &["id"]);
+    let before = home.read(LIST);
+    let admin = before.lines().next().unwrap();
+    home.ok("keys rotate id --to next --no-passphrase --yes");
+    let new = home.ok("ssh public next");
+    assert_eq!(home.read(LIST), format!("{before}{options}{new}"));
+    home.ok("keys rotate id --yes --finish");
+    assert_eq!(home.read(LIST), format!("{admin}\n{options}{new}"));
+}
+
+#[test]
+fn restriction_that_shuts_us_out_keeps_the_old_key() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    // The configured administrator can log in, but neither of the others.
+    let (home, _server) = world("from=\"192.0.2.1\" ", &["admin", "id"]);
+    let rotate = "keys rotate id --to next --no-passphrase --yes --finish";
+    let (code, messages) = home.fail(rotate);
+    assert_eq!(code, 1);
+    assert!(messages.contains("does not accept"), "{messages}");
+    assert_eq!(home.read(LIST).matches("from=\"192.0.2.1\" ").count(), 2);
+    assert!(home.file("ssh/id").exists());
+}
+
+#[test]
+fn key_for_one_command_is_replaced_through_another_login() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let options = "command=\"backup --all\",no-pty ";
+    let (home, _server) = world(options, &["admin", "id"]);
+    let admin = home.ok("ssh public admin");
+    home.ok("keys rotate id --to next --no-passphrase --yes --finish");
+    let new = home.ok("ssh public next");
+    assert_eq!(home.read(LIST), format!("{admin}{options}{new}"));
+    // Testing the new key must not start a backup.
+    assert!(!home.file("remote/ran").exists());
+    assert!(home.file("ssh/retired/id").exists());
+}
+
+#[test]
+fn unreadable_restrictions_stop_the_work_on_a_host() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let rotate = "keys rotate id --to next --no-passphrase --yes --finish";
+    // Its only login runs the forced command, which ends without an error.
+    let (home, _server) = world("command=\"backup\" ", &["id"]);
+    let before = home.read(LIST);
+    let (code, messages) = home.fail(rotate);
+    assert_eq!(code, 1);
+    assert!(messages.contains("only one command"), "{messages}");
+    let new = home.ok("ssh public next");
+    assert!(messages.contains(new.trim()), "{messages}");
+    assert_eq!(home.read(LIST), before);
+    assert!(home.file("ssh/id").exists());
+    // Not even once.
+    assert!(!home.file("remote/ran").exists());
+
+    // Added by hand, but without the restriction.
+    let (home, _server) = world("no-pty ", &["id"]);
+    home.ok("ssh generate next --no-passphrase");
+    let before = home.read(LIST) + &home.ok("ssh public next");
+    home.write(LIST, &before);
+    let (_, messages) = home.fail(rotate.replace(" --no-passphrase", "").as_str());
+    assert!(messages.contains("restrictions differ"), "{messages}");
+    assert_eq!(home.read(LIST), before);
+    assert!(home.file("ssh/id").exists());
+}
+
+#[test]
+fn key_without_known_hosts_is_retired_only_on_request() {
+    if !have_tools(&["ssh"]) {
+        return;
+    }
+    let home = Home::new();
+    home.ok("ssh generate id --algorithm ed25519 --no-passphrase");
+    let dir = home.0.path().display().to_string();
+    home.write(
+        "ssh/config",
+        &format!("Host *\n  IdentityFile {dir}/ssh/id\n"),
+    );
+    let rotate = "keys rotate id --to next --no-passphrase --yes --finish";
+    let (code, messages) = home.fail(rotate);
+    assert_eq!(code, 1);
+    assert!(messages.contains("--no-hosts"), "{messages}");
+    assert!(home.file("ssh/id").exists());
+    assert!(home.ok("keys rotations").contains("id -> next"));
+    assert_eq!(home.fail("keys rotate id --no-hosts --host web --yes").0, 2);
+
+    // Other hosts may need it, which is a question of its own.
+    let (_, messages) = home.fail("keys rotate id --no-hosts --yes --finish");
+    assert!(messages.contains("`Host *`"), "{messages}");
+    assert!(messages.contains("--accept-unresolved"), "{messages}");
+    assert!(home.read("ssh/config").contains("/ssh/id\n"));
+    assert!(home.file("ssh/id").exists());
+
+    home.ok("keys rotate id --no-hosts --accept-unresolved --yes --finish");
+    assert!(home.file("ssh/retired/id").exists());
+    assert!(home.read("ssh/config").contains("/ssh/next\n"));
+
+    home.write(
+        "ssh/config",
+        &format!("Host web\n  IdentityFile {dir}/ssh/next\n"),
+    );
+    let (_, messages) =
+        home.fail("keys rotate next --to third --no-passphrase --no-hosts --yes --finish");
+    assert!(messages.contains("web"), "{messages}");
+    assert!(home.file("ssh/next").exists());
+}
+
+#[test]
+fn commands_never_run_with_a_key_for_one_command() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let (home, _server) = world("command=\"backup\" ", &["id"]);
+    home.ok("ssh generate next --no-passphrase");
+    let before = home.read(LIST);
+    home.ok("ssh host test test --yes");
+    let (code, messages) = home.fail("ssh host deploy-key test --key next --yes");
+    assert_eq!(code, 1);
+    assert!(messages.contains("only one command"), "{messages}");
+    assert_eq!(home.read(LIST), before);
+    assert!(!home.file("remote/ran").exists());
+}
+
+#[test]
+fn hosts_in_included_files_keep_their_key() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let (home, _server) = world("", &["id"]);
+    let dir = home.0.path().display().to_string();
+    // Nothing listens there.
+    home.write(
+        "ssh/conf.d/hidden.conf",
+        &format!("Host hidden\n  HostName 127.0.0.1\n  Port 1\n  IdentityFile {dir}/ssh/id\n"),
+    );
+    let config = home.read("ssh/config");
+    home.write(
+        "ssh/config",
+        &format!("Include {dir}/ssh/conf.d/*\n{config}"),
+    );
+    assert!(home.ok("ssh host list").contains("hidden"));
+    let (code, messages) = home.fail("keys rotate id --to next --no-passphrase --yes --finish");
+    assert_eq!(code, 1);
+    assert!(messages.contains("hidden: "), "{messages}");
+    assert!(home.file("ssh/id").exists());
+    assert!(home.read("ssh/conf.d/hidden.conf").contains("/ssh/id\n"));
+
+    // Without that host, everything is replaced, also in the included file.
+    home.ok("keys rotate id --skip hidden --yes --finish");
+    assert!(home.file("ssh/retired/id").exists());
+    assert!(home.read("ssh/conf.d/hidden.conf").contains("/ssh/next\n"));
+}
+
+#[test]
+fn unresolved_parts_of_the_configuration_keep_the_key() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    for (part, name) in [
+        ("Host *.corp\n  IdentityFile KEY\n", "`Host *.corp`"),
+        (
+            "Match user deploy\n  IdentityFile KEY\n",
+            "`Match user deploy`",
+        ),
+        ("Host x\n  Include DIR/%h.conf\n", "`Include"),
+    ] {
+        let (home, _server) = world("", &["id"]);
+        let dir = home.0.path().display().to_string();
+        let part = part.replace("KEY", &format!("{dir}/ssh/id"));
+        let config = home.read("ssh/config") + &part.replace("DIR", &dir);
+        home.write("ssh/config", &config);
+        let (code, messages) = home.fail("keys rotate id --to next --no-passphrase --yes --finish");
+        assert_eq!(code, 1);
+        assert!(messages.contains(name), "{messages}");
+        assert!(home.file("ssh/id").exists());
+        // Hosts that only accept the old key can still be reached.
+        assert!(
+            home.read("ssh/config")
+                .ends_with(&config[config.len() - part.len()..])
+        );
+
+        home.ok("keys rotate id --accept-unresolved --yes --finish");
+        assert!(home.file("ssh/retired/id").exists());
+    }
+}
+
+#[test]
+fn a_key_is_replaced_in_two_steps() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let (home, _server) = world("", &["id"]);
+    let dir = home.0.path().display();
+    let old = home.read(LIST);
+
+    // Nothing is done on a server without an agreement.
+    let rotate = format!("keys rotate id --passphrase-file {dir}/pass");
+    let (_, messages) = home.fail(&rotate);
+    assert!(messages.contains("--yes"), "{messages}");
+    assert_eq!(home.read("remote/.ssh/authorized_keys"), old);
+    let listed = home.ok("keys rotations");
+    assert!(
+        listed.contains("test") && listed.contains("waits"),
+        "{listed}"
+    );
+
+    home.ok(&format!("{rotate} --yes"));
+    let installed = home.read("remote/.ssh/authorized_keys");
+    assert_eq!(installed.lines().count(), 3, "{installed}");
+    let config = home.read("ssh/config");
+    assert!(!config.contains("/ssh/id\n"), "{config}");
+    assert!(home.file("ssh/id").exists());
+    let state = home.ok("--json keys rotations");
+    assert!(state.contains("verified"), "{state}");
+
+    let done = home.ok(&format!("--json {rotate} --yes --finish"));
+    assert!(done.contains("retired"), "{done}");
+    let left = home.read("remote/.ssh/authorized_keys");
+    let new = left.lines().nth(1).unwrap();
+    assert!(new.starts_with("ssh-mldsa44-ed25519 "), "{left}");
+    assert_eq!(left.lines().count(), 2);
+    assert!(!home.file("ssh/id").exists());
+    assert!(home.file("ssh/retired/id").exists());
+    assert_eq!(home.ok("keys rotations"), "");
+
+    let log = home.ok("log show");
+    for action in [
+        "Installed an SSH key",
+        "Removed an SSH key",
+        "Retired an SSH key",
+    ] {
+        assert!(log.contains(action), "{log}");
+    }
+}
+
+#[test]
+fn unreachable_server_leaves_everything_as_it_was() {
+    if !have_tools(&["ssh"]) {
+        return;
+    }
+    let home = Home::new();
+    home.ok("ssh generate id --algorithm ed25519 --no-passphrase");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    home.write(
+        "ssh/config",
+        &format!("Host test\n  HostName 127.0.0.1\n  Port {port}\n  IdentityFile ~/unused\n"),
+    );
+    let (code, messages) =
+        home.fail("keys rotate id --to next --no-passphrase --host test --yes --finish");
+    assert_eq!(code, 1, "{messages}");
+    assert!(messages.contains("Not finished yet"), "{messages}");
+    assert!(home.file("ssh/id").exists() && home.file("ssh/next").exists());
+    home.ok("keys cancel-rotation id");
+    assert!(home.file("ssh/id").exists() && home.file("ssh/next").exists());
+    home.fail("keys cancel-rotation id");
+}
+
+#[test]
+fn rotation_refuses_what_makes_no_sense() {
+    if !have_tools(&["ssh"]) {
+        return;
+    }
+    let home = Home::new();
+    home.fail("keys rotate missing --no-passphrase");
+    home.ok("ssh generate id --no-passphrase");
+    home.fail("keys rotate id --to id --yes");
+    home.fail("keys rotate id --to ../x --no-passphrase --yes");
+    home.fail("keys rotate id --to next --no-passphrase --yes --host=-oProxyCommand=x");
+    assert_eq!(home.fail("keys rotate id --to other").0, 5);
+    assert_eq!(home.ok("keys rotations"), "");
+
+    home.ok("keys rotate id --to next --no-passphrase --yes");
+    let (_, messages) = home.fail("keys rotate id --to other --no-passphrase --yes");
+    assert!(messages.contains("by next"), "{messages}");
+}
+
+#[test]
+fn health_tells_how_serious_the_state_is() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = Home::new();
+    home.ok("keys health");
+    home.write("pass", "correct horse\n");
+    let file = home.file("pass");
+    home.ok(&format!(
+        "ssh generate good --passphrase-file {}",
+        file.display()
+    ));
+    home.ok("keys health");
+    home.ok("ssh generate id --algorithm ed25519 --no-passphrase");
+    let text = home.ok("keys health");
+    assert!(text.contains("keymanager keys rotate id"), "{text}");
+
+    let open = std::fs::Permissions::from_mode(0o644);
+    std::fs::set_permissions(home.file("ssh/good"), open).unwrap();
+    let output = home.run("--json keys health");
+    assert_eq!(output.status.code(), Some(3));
+    let json = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        json.contains("\"permissions\"") && json.contains("\"serious\""),
+        "{json}"
+    );
+    home.ok("keys health --fix");
+    let mode = std::fs::metadata(home.file("ssh/good")).unwrap();
+    assert_eq!(mode.permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn log_can_be_searched_cleared_and_turned_off() {
+    let home = Home::new();
+    assert_eq!(home.ok("log show"), "");
+    home.ok("ssh generate first --no-passphrase");
+    home.ok("pgp generate Someone --no-passphrase");
+    assert_eq!(home.ok("log show").lines().count(), 2);
+    let found = home.ok("log show --filter first");
+    assert_eq!(found.lines().count(), 1, "{found}");
+    assert!(home.ok("--json log show --last 1").contains("Someone"));
+
+    let (_, messages) = home.fail("log clear");
+    assert!(messages.contains("--yes"), "{messages}");
+    home.ok("log clear --yes");
+    assert_eq!(home.ok("log show"), "");
+
+    home.write("config/settings.toml", "[activity]\nenabled = false\n");
+    home.ok("ssh generate second --no-passphrase");
+    assert_eq!(home.ok("log show"), "");
+}

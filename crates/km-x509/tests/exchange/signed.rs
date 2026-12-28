@@ -1,0 +1,310 @@
+use crate::authority::{Authority, ENCRYPTION, SIGNING, TIMESTAMP, now};
+use km_testkit::have_tools;
+use km_x509::cms::{Placement, Verdict, mail, sign, verify};
+use km_x509::trust::Trusted;
+
+const MESSAGE: &[u8] = b"Pay 10 euros\nto Bob\n";
+const ALGORITHMS: &[&str] = &[
+    "ML-DSA-65",
+    "ML-DSA-44",
+    "ML-DSA-87",
+    "P-256",
+    "P-384",
+    "RSA",
+];
+
+fn verdict(authority: &Authority, message: &[u8], content: Option<&[u8]>) -> Verdict {
+    let trusted = authority.trusted();
+    let mut signed = verify(message, content, &trusted, now()).unwrap();
+    assert_eq!(signed.signatures.len(), 1);
+    signed.signatures.remove(0).verdict
+}
+
+#[test]
+fn openssl_accepts_our_signatures() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    authority.sandbox.write("message", MESSAGE);
+    authority
+        .sandbox
+        .write("changed", b"Pay 99 euros\nto Bob\n");
+    for name in ALGORITHMS {
+        authority.issue(name, name, SIGNING);
+        let signer = authority.signer(name);
+        let detached = sign(&signer, MESSAGE, Placement::Detached, now()).unwrap();
+        authority.sandbox.write("detached", &detached);
+        let check = "cms -verify -binary -CAfile root.pem -inform DER -in";
+        assert!(
+            authority.accepts(&format!("{check} detached -content message")),
+            "{name}"
+        );
+        assert!(
+            !authority.accepts(&format!("{check} detached -content changed")),
+            "{name}"
+        );
+        assert_eq!(
+            verdict(&authority, &detached, Some(MESSAGE)),
+            Verdict::Trusted,
+            "{name}"
+        );
+
+        let attached = sign(&signer, MESSAGE, Placement::Attached, now()).unwrap();
+        authority.sandbox.write("attached", &attached);
+        assert_eq!(
+            authority.openssl(&format!("{check} attached")),
+            MESSAGE,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn signatures_of_openssl_are_accepted_and_changes_noticed() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    authority.sandbox.write("message", MESSAGE);
+    for (name, options) in [
+        ("ML-DSA-65", "-md sha512"),
+        ("P-256", "-md sha256"),
+        ("P-384", "-md sha384"),
+        ("RSA", "-md sha256"),
+        ("RSA", "-md sha512 -keyopt rsa_padding_mode:pss"),
+        ("P-256", "-md sha256 -noattr"),
+        ("P-256", "-md sha256 -keyid"),
+        // In pieces and without lengths.
+        ("P-256", "-md sha256 -nodetach -stream"),
+        ("ML-DSA-65", "-md sha512 -nodetach"),
+    ] {
+        authority.issue(name, name, SIGNING);
+        let message = authority.openssl(&format!(
+            "cms -sign -binary -in message -signer {name}.pem -inkey {name}.key {options} \
+             -outform DER"
+        ));
+        let is_attached = options.contains("nodetach");
+        let content = (!is_attached).then_some(MESSAGE);
+        let label = format!("{name} {options}");
+        assert_eq!(
+            verdict(&authority, &message, content),
+            Verdict::Trusted,
+            "{label}"
+        );
+        if is_attached {
+            let signed = verify(&message, None, &Trusted::default(), now()).unwrap();
+            assert_eq!(signed.content.as_deref(), Some(MESSAGE), "{label}");
+            assert_eq!(signed.signatures[0].verdict, Verdict::UnknownSigner);
+        }
+        let changed = verdict(&authority, &message, Some(b"Pay 99 euros\nto Bob\n"));
+        assert!(
+            matches!(changed, Verdict::Invalid(_)),
+            "{label}: {changed:?}"
+        );
+    }
+}
+
+#[test]
+fn no_single_changed_byte_is_accepted() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    authority.issue("P-256", "P-256", SIGNING);
+    let trusted = authority.trusted();
+    let good = sign(
+        &authority.signer("P-256"),
+        MESSAGE,
+        Placement::Attached,
+        now(),
+    )
+    .unwrap();
+    for position in 0..good.len() {
+        let mut bad = good.clone();
+        bad[position] ^= 1;
+        let Ok(signed) = verify(&bad, None, &trusted, now()) else {
+            continue;
+        };
+        let is_accepted = signed
+            .signatures
+            .iter()
+            .any(|signature| signature.verdict == Verdict::Trusted);
+        // Some bytes say nothing about the message, such as a version number.
+        assert!(
+            !is_accepted || signed.content.as_deref() == Some(MESSAGE),
+            "byte {position}"
+        );
+    }
+}
+
+#[test]
+fn certificates_must_be_trusted_current_and_meant_for_signing() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    let make = |name: &str| {
+        let signer = authority.signer(name);
+        sign(&signer, MESSAGE, Placement::Attached, now()).unwrap()
+    };
+    authority.make_root("stranger");
+    authority.issue("signer", "P-256", SIGNING);
+    authority.certify("signer", "stranger", SIGNING, "-days 30");
+    let result = verdict(&authority, &make("signer"), None);
+    assert_eq!(result, Verdict::UnknownSigner);
+
+    let past = "-not_before 20200101000000Z -not_after 20210101000000Z";
+    authority.certify("signer", "root", SIGNING, past);
+    let expected = Verdict::Expired { when_signed: false };
+    assert_eq!(verdict(&authority, &make("signer"), None), expected);
+    let old = sign(
+        &authority.signer("signer"),
+        MESSAGE,
+        Placement::Attached,
+        1_600_000_000,
+    );
+    let expected = Verdict::Expired { when_signed: true };
+    assert_eq!(verdict(&authority, &old.unwrap(), None), expected);
+
+    for extensions in [ENCRYPTION, TIMESTAMP] {
+        authority.certify("signer", "root", extensions, "-days 30");
+        let result = verdict(&authority, &make("signer"), None);
+        assert!(matches!(result, Verdict::Invalid(_)), "{result:?}");
+    }
+}
+
+#[test]
+fn an_ordinary_certificate_cannot_vouch_for_others() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    authority.issue("mallory", "P-256", SIGNING);
+    authority.issue("alice", "P-256", SIGNING);
+    authority.certify("alice", "mallory", SIGNING, "-days 30");
+    let chain = [authority.read("alice.pem"), authority.read("mallory.pem")].concat();
+    let signer = km_x509::cms::Signer::new(
+        std::str::from_utf8(&chain).unwrap(),
+        &authority.key("alice"),
+    );
+    let message = sign(&signer.unwrap(), MESSAGE, Placement::Attached, now()).unwrap();
+    assert_ne!(verdict(&authority, &message, None), Verdict::Trusted);
+}
+
+#[test]
+fn signed_mail_is_exchanged_with_openssl() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    let trusted = authority.trusted();
+    for (name, hash) in [("ML-DSA-65", "sha512"), ("P-256", "sha256")] {
+        authority.issue(name, name, SIGNING);
+        let signer = authority.signer(name);
+        let part = mail::part(MESSAGE);
+        let signature = sign(&signer, &part, Placement::Detached, now()).unwrap();
+        let mail = mail::write_signed(&part, &signature, signer.mail_hash());
+        authority.sandbox.write("mail", &mail);
+        for program in ["cms", "smime"] {
+            if program == "smime" && name == "ML-DSA-65" {
+                // The older command knows nothing about ML-DSA.
+                continue;
+            }
+            let output = authority.openssl(&format!("{program} -verify -CAfile root.pem -in mail"));
+            assert_eq!(output, part, "{program} {name}");
+        }
+
+        authority.sandbox.write("message", MESSAGE);
+        for options in ["", "-nodetach"] {
+            let mail = authority.openssl(&format!(
+                "cms -sign -text -in message -signer {name}.pem -inkey {name}.key -md {hash} \
+                 {options}"
+            ));
+            let found = mail::read(&mail).unwrap();
+            let signed = verify(&found.message, found.content.as_deref(), &trusted, now()).unwrap();
+            assert_eq!(
+                signed.signatures[0].verdict,
+                Verdict::Trusted,
+                "{name} {options}"
+            );
+            let text = mail::contents(&signed.content.or(found.content).unwrap()).unwrap();
+            assert_eq!(
+                String::from_utf8(text)
+                    .unwrap()
+                    .replace("\r\n", "\n")
+                    .as_bytes(),
+                MESSAGE
+            );
+        }
+    }
+}
+
+const VOUCHING: &str = "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n";
+
+/// Signs as `alice`, whose certificate `middle` issued. OpenSSL must agree with
+/// the verdict.
+fn verdict_below(authority: &Authority, root: &str, middle: &str) -> Verdict {
+    authority.certify("root", "root", root, "-days 90");
+    authority.certify("middle", "root", middle, "-days 60");
+    authority.certify("alice", "middle", SIGNING, "-days 30");
+    let chain = [authority.read("alice.pem"), authority.read("middle.pem")].concat();
+    let chain = std::str::from_utf8(&chain).unwrap();
+    let signer = km_x509::cms::Signer::new(chain, &authority.key("alice")).unwrap();
+    let message = sign(&signer, MESSAGE, Placement::Attached, now()).unwrap();
+    authority.sandbox.write("message.p7m", &message);
+    let accepted = authority
+        .accepts("cms -verify -inform DER -in message.p7m -binary -CAfile root.pem -out read");
+    let verdict = verdict(authority, &message, None);
+    assert_eq!(accepted, verdict == Verdict::Trusted, "{root}{middle}");
+    verdict
+}
+
+#[test]
+fn authorities_vouch_only_for_what_their_certificates_allow() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    authority.issue("middle", "P-256", VOUCHING);
+    authority.issue("alice", "P-256", SIGNING);
+    let limited = |length| format!("basicConstraints=critical,CA:TRUE,pathlen:{length}\n");
+    assert_eq!(
+        verdict_below(&authority, VOUCHING, VOUCHING),
+        Verdict::Trusted
+    );
+    let root = limited(1);
+    assert_eq!(
+        verdict_below(&authority, &root, &limited(0)),
+        Verdict::Trusted
+    );
+    let no_signing = "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature\n";
+    for (root, middle) in [
+        (VOUCHING, no_signing),
+        (no_signing, VOUCHING),
+        (&limited(0), VOUCHING),
+    ] {
+        let verdict = verdict_below(&authority, root, middle);
+        assert!(matches!(verdict, Verdict::Invalid(_)), "{verdict:?}");
+    }
+}
+
+#[test]
+fn trusting_a_certificate_does_not_extend_its_purpose() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    authority.issue("server", "P-256", "extendedKeyUsage=serverAuth\n");
+    let signer = authority.signer("server");
+    let message = sign(&signer, MESSAGE, Placement::Attached, now()).unwrap();
+    let trusted = Trusted {
+        authorities: vec![authority.certificate("server")],
+        ..Trusted::default()
+    };
+    let signed = verify(&message, None, &trusted, now()).unwrap();
+    let Verdict::Invalid(reason) = &signed.signatures[0].verdict else {
+        panic!("{signed:?}");
+    };
+    assert!(reason.contains("meant for another purpose"), "{reason}");
+}

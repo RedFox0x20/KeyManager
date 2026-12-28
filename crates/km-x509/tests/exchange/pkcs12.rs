@@ -1,0 +1,116 @@
+use crate::authority::{Authority, SIGNING};
+use km_testkit::have_tools;
+use km_x509::pkcs12::{Pkcs12Error, export, read};
+use km_x509::store::{PrivatePart, Store, StoreError};
+use secrecy::SecretString;
+
+fn secret(text: &str) -> SecretString {
+    SecretString::from(text)
+}
+
+#[test]
+fn files_are_exchanged_with_openssl() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    let store = Store::new(authority.sandbox.path().join("store"));
+    for name in ["ML-DSA-65", "ML-KEM-768", "P-256", "RSA"] {
+        authority.issue(name, name, SIGNING);
+        let file = authority.openssl(&format!(
+            "pkcs12 -export -in {name}.pem -inkey {name}.key -certfile root.pem -name Alice \
+             -passout pass:exchange"
+        ));
+        let contents = read(&file, &secret("exchange")).unwrap();
+        assert_eq!(contents.name.as_deref(), Some("Alice"));
+        let expected = [authority.certificate(name), authority.certificate("root")];
+        assert_eq!(contents.chain, expected, "{name}");
+        contents
+            .store(&store, name, Some(&secret("stored")))
+            .unwrap();
+
+        let wrong = export(&store, name, Some(&secret("wrong")), &secret("new"));
+        assert!(matches!(wrong, Err(Pkcs12Error::Store(_))));
+        let file = export(&store, name, Some(&secret("stored")), &secret("new")).unwrap();
+        authority.sandbox.write("ours.p12", file);
+        authority.openssl("pkcs12 -in ours.p12 -passin pass:new -nodes -nocerts -out ours.key");
+        let key = |file: &str| authority.openssl(&format!("pkey -in {file} -pubout"));
+        assert_eq!(key("ours.key"), key(&format!("{name}.key")), "{name}");
+        let certificates = authority.openssl("pkcs12 -in ours.p12 -passin pass:new -nokeys");
+        let certificates = String::from_utf8(certificates).unwrap();
+        assert_eq!(certificates.matches("BEGIN CERTIFICATE").count(), 2);
+        assert!(!authority.accepts("pkcs12 -in ours.p12 -passin pass:other -nokeys"));
+        let description = authority.sandbox.run(
+            "openssl",
+            &[
+                "pkcs12", "-in", "ours.p12", "-passin", "pass:new", "-info", "-noout",
+            ],
+            b"",
+        );
+        let description = String::from_utf8(description.stderr).unwrap();
+        assert!(description.contains("MAC: sha256"), "{description}");
+        assert!(description.contains("AES-256-CBC"), "{description}");
+    }
+}
+
+#[test]
+fn unusable_files_are_refused_with_the_reason() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    authority.issue("alice", "P-256", SIGNING);
+    let make = "pkcs12 -export -in alice.pem -passout pass:exchange";
+    let file = authority.openssl(&format!("{make} -inkey alice.key"));
+    let failure = |data: &[u8], password: &str| read(data, &secret(password)).err().unwrap();
+    assert!(matches!(
+        failure(&file, "wrong"),
+        Pkcs12Error::WrongPassword
+    ));
+    let mut damaged = file;
+    damaged[200] ^= 1;
+    failure(&damaged, "exchange");
+    let certificate_only = authority.openssl(&format!("{make} -nokeys"));
+    assert!(matches!(
+        failure(&certificate_only, "exchange"),
+        Pkcs12Error::NoKey
+    ));
+    failure(b"something else", "exchange");
+}
+
+#[test]
+fn files_of_older_programs_can_be_read() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    authority.issue("alice", "RSA", SIGNING);
+    let file = authority.openssl(
+        "pkcs12 -export -in alice.pem -inkey alice.key -passout pass:exchange \
+         -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1",
+    );
+    let contents = read(&file, &secret("exchange")).unwrap();
+    assert_eq!(contents.chain, [authority.certificate("alice")]);
+}
+
+#[test]
+fn a_key_file_replaces_nothing_that_is_stored() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    let store = Store::new(authority.sandbox.path().join("store"));
+    // Has no private key, so that only the certificate itself is in the way.
+    let old = String::from_utf8(authority.read("root.pem")).unwrap();
+    store.save_chain("taken", &old).unwrap();
+    authority.issue("alice", "P-256", SIGNING);
+    let file = authority.openssl("pkcs12 -export -in alice.pem -inkey alice.key -passout pass:pw");
+    let contents = read(&file, &secret("pw")).unwrap();
+    let result = contents.store(&store, "taken", None);
+    assert!(matches!(
+        result,
+        Err(Pkcs12Error::Store(StoreError::NameTaken(_)))
+    ));
+    let entry = store.get("taken").unwrap();
+    assert_eq!((entry.chain, entry.private), (old, PrivatePart::Missing));
+}

@@ -1,5 +1,7 @@
 //! Short messages in the corner of the window.
 
+use super::widgets::icon_button;
+use crate::messages::printable_lines;
 use egui::{Align2, Id, RichText, Ui};
 use egui_phosphor::regular as icon;
 use std::time::{Duration, Instant};
@@ -19,14 +21,14 @@ pub struct Notices(Vec<Notice>);
 impl Notices {
     pub fn success(&mut self, text: impl Into<String>) {
         self.0.push(Notice {
-            text: text.into(),
+            text: printable_lines(&text.into()),
             expires: Some(Instant::now() + SUCCESS_TIME),
         });
     }
 
     pub fn error(&mut self, text: impl Into<String>) {
         self.0.push(Notice {
-            text: text.into(),
+            text: printable_lines(&text.into()),
             expires: None,
         });
     }
@@ -61,7 +63,7 @@ impl Notices {
                                 let color = ui.visuals().error_fg_color;
                                 ui.label(RichText::new(icon::WARNING).color(color));
                             }
-                            if ui.button(icon::X).on_hover_text("Close message").clicked() {
+                            if icon_button(ui, icon::X, "Close message", true).clicked() {
                                 closed = Some(index);
                             }
                             ui.add(egui::Label::new(&notice.text).wrap());

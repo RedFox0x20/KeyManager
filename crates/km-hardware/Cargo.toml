@@ -1,0 +1,38 @@
+[package]
+name = "km-hardware"
+description = "Keys on security keys and smart cards"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# A simulated OpenPGP card, for tests and for pictures of the interface.
+simulation = ["dep:ed25519-dalek", "dep:serde", "dep:serde_json", "dep:x25519-dalek"]
+
+[dependencies]
+card-backend.workspace = true
+ed25519-dalek = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+x25519-dalek = { workspace = true, optional = true }
+pgp.workspace = true
+card-backend-pcsc.workspace = true
+openpgp-card-rpgp.workspace = true
+openpgp-card.workspace = true
+km-pgp.workspace = true
+km-ssh.workspace = true
+km-core.workspace = true
+km-platform.workspace = true
+secrecy.workspace = true
+ssh-key.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# The tests always have the simulated card.
+km-hardware = { path = ".", features = ["simulation"] }
+km-testkit.workspace = true

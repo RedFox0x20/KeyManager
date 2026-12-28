@@ -162,6 +162,51 @@ impl Write for Staged {
     }
 }
 
+/// Waits until no other process holds this lock, a file that stays empty.
+///
+/// Hold it from reading a file until the new contents are written, so that no
+/// change of another process gets lost. The lock ends when the result is
+/// dropped. Locking the same file twice in one thread never returns.
+///
+/// # Errors
+/// Fails when the file cannot be created or locked.
+pub fn lock(path: &Path) -> io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        create_private_dir(parent)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Whether two paths name the same file, also through links and other
+/// spellings. The files need not exist.
+pub fn is_same_file(a: &Path, b: &Path) -> bool {
+    let resolve = |path: &Path| {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        path.canonicalize().unwrap_or_else(|_| {
+            // Only the folder exists, or a link that leads to a new file.
+            let path = match path.read_link() {
+                Ok(target) => path.parent().unwrap_or(&path).join(target),
+                Err(_) => path,
+            };
+            match (path.parent().map(Path::canonicalize), path.file_name()) {
+                (Some(Ok(parent)), Some(name)) => parent.join(name),
+                _ => path,
+            }
+        })
+    };
+    let (a, b) = (resolve(a), resolve(b));
+    // Usual disks of these systems ignore the case.
+    a == b
+        || cfg!(any(windows, target_os = "macos"))
+            && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
 /// Writes a file that only the owner can read.
 ///
 /// # Errors
@@ -174,6 +219,39 @@ pub fn write_private(path: &Path, contents: &[u8], existing: Existing) -> Result
         source,
     })?;
     file.commit()
+}
+
+/// Whether other users of the system can use a file or directory in any way.
+///
+/// Windows has no such simple answer, so nothing counts as exposed there.
+///
+/// # Errors
+/// Fails when the file is missing or cannot be examined.
+pub fn is_exposed(path: &Path) -> io::Result<bool> {
+    let metadata = path.metadata()?;
+    #[cfg(unix)]
+    let exposed = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o077 != 0;
+    #[cfg(not(unix))]
+    let exposed = {
+        drop(metadata);
+        false
+    };
+    Ok(exposed)
+}
+
+/// Makes an existing file or directory accessible to its owner only.
+///
+/// # Errors
+/// Fails when the file belongs to someone else or is on a read-only disk.
+pub fn make_private(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Keeps what the owner may do.
+        let mode = path.metadata()?.permissions().mode() & 0o700;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    }
+    restrict_to_owner(path)
 }
 
 /// Unix modes are set when a file is created, so nothing is left to do.
@@ -221,6 +299,19 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn make_private_removes_the_access_of_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(is_exposed(&path).unwrap());
+        make_private(&path).unwrap();
+        assert!(!is_exposed(&path).unwrap());
+    }
+
     #[test]
     fn write_private_replaces_a_file_on_request() {
         let dir = tempfile::tempdir().unwrap();
@@ -263,6 +354,24 @@ mod tests {
         let path = dir.path().join("key");
         write_private(&path, b"secret", Existing::Keep).unwrap();
         assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn same_file_is_recognised_before_it_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        std::fs::create_dir(path("sub")).unwrap();
+        assert!(is_same_file(&path("a"), &path("sub/../a")));
+        assert!(!is_same_file(&path("a"), &path("b")));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("sub", path("link")).unwrap();
+            std::os::unix::fs::symlink("sub/new", path("new")).unwrap();
+            assert!(is_same_file(&path("link/a"), &path("sub/a")));
+            assert!(is_same_file(&path("new"), &path("sub/new")));
+            std::fs::write(path("sub/new"), "").unwrap();
+            assert!(is_same_file(&path("new"), &path("link/new")));
+        }
     }
 
     #[test]

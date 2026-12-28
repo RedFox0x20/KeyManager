@@ -1,12 +1,13 @@
 //! The application's own OpenPGP keys, one file for each key.
 
-use crate::edit::{self, Reason, SecretHalf};
+use crate::card::{self, CardId, CardPart};
+use crate::edit::{self, Reason, SecretHalf, SecretPacket};
 use crate::gnupg::{Gnupg, GnupgError};
 use crate::info::{KeyInfo, Seconds, inspect};
 use crate::key::{self, KeyError};
 use crate::transfer::{self, merge, to_public};
 use km_core::algorithm::PgpProfile;
-use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
+use km_platform::fs::{Existing, WriteError, create_private_dir, lock, write_private};
 use pgp::composed::{ArmorOptions, PublicOrSecret, SignedPublicKey, SignedSecretKey};
 use pgp::types::Password;
 use secrecy::SecretString;
@@ -15,6 +16,11 @@ use std::{fmt, io};
 
 const SECRET: &str = ".key.asc";
 const PUBLIC: &str = ".pub.asc";
+/// Folder with one file for each key that belongs to the user, named after its
+/// fingerprint.
+const OWN: &str = "own";
+/// Taken from reading a key until the changed one is written.
+const LOCK: &str = ".lock";
 
 /// An operation on the stored keys failed.
 #[derive(Debug, thiserror::Error)]
@@ -105,6 +111,19 @@ pub struct KeyEntry {
     /// Whether only secret subkeys are here. Changing names, dates or subkeys
     /// needs the primary key, which some people keep offline.
     pub offline_primary: bool,
+    /// Parts whose secret is on a smart card.
+    pub on_card: Vec<CardPart>,
+    /// Whether the key belongs to the user. Having the secret proves nothing:
+    /// anyone can send a file with one. So this is recorded when a key is
+    /// created here, when a card holds it, or when the user says so.
+    pub own: bool,
+}
+
+impl KeyEntry {
+    /// Whether a secret is here, or on a card that this key names.
+    pub const fn has_secret(&self) -> bool {
+        !matches!(self.secret, SecretPart::Missing) || !self.on_card.is_empty()
+    }
 }
 
 /// All stored keys.
@@ -173,11 +192,17 @@ fn describe(key: &PublicOrSecret) -> Option<KeyEntry> {
             SecretPart::Unencrypted
         };
     }
+    let on_card = match key {
+        PublicOrSecret::Secret(key) => card::parts(key),
+        PublicOrSecret::Public(_) => Vec::new(),
+    };
     let info = inspect(&to_public(key))?;
     Some(KeyEntry {
         info,
         secret,
         offline_primary,
+        on_card,
+        own: false,
     })
 }
 
@@ -198,6 +223,44 @@ impl KeyStore {
             .join(format!("{fingerprint}.asc"))
     }
 
+    fn lock(&self) -> Result<std::fs::File, StoreError> {
+        let path = self.dir.join(LOCK);
+        lock(&path).map_err(StoreError::io(&path))
+    }
+
+    fn describe(&self, key: &PublicOrSecret) -> Option<KeyEntry> {
+        let mut entry = describe(key)?;
+        let id = &entry.info.fingerprint;
+        // Versions without the record prepared a revocation for the keys that
+        // they created, and for no others.
+        entry.own = entry.has_secret()
+            && (self.dir.join(OWN).join(id).is_file() || self.revocation_path(id).is_file());
+        Some(entry)
+    }
+
+    fn record_own(&self, fingerprint: &str) -> Result<(), StoreError> {
+        let dir = self.dir.join(OWN);
+        create_private_dir(&dir).map_err(StoreError::io(&dir))?;
+        match write_private(&dir.join(fingerprint), b"", Existing::Keep) {
+            Ok(()) | Err(WriteError::Exists(_)) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Records that a key belongs to the user, who has to confirm this.
+    ///
+    /// # Errors
+    /// Fails when its secret is not here.
+    pub fn claim(&self, fingerprint: &str) -> Result<KeyEntry, StoreError> {
+        let key = self.load(fingerprint)?;
+        let entry = describe(&key).ok_or(StoreError::Unproven)?;
+        if !entry.has_secret() {
+            return Err(StoreError::NoSecretKey(fingerprint.to_owned()));
+        }
+        self.record_own(fingerprint)?;
+        self.describe(&key).ok_or(StoreError::Unproven)
+    }
+
     fn load_file(path: &Path) -> Result<Option<PublicOrSecret>, StoreError> {
         let data = match std::fs::read(path) {
             Ok(data) => data,
@@ -215,16 +278,28 @@ impl KeyStore {
     }
 
     fn load(&self, fingerprint: &str) -> Result<PublicOrSecret, StoreError> {
-        for suffix in [SECRET, PUBLIC] {
-            if let Some(key) = Self::load_file(&self.path(fingerprint, suffix))? {
-                return Ok(key);
-            }
+        let public = self.path(fingerprint, PUBLIC);
+        match Self::load_file(&self.path(fingerprint, SECRET))? {
+            Some(key) => Ok(Self::with_public(key, &public)),
+            None => Self::load_file(&public)?
+                .ok_or_else(|| StoreError::NotFound(fingerprint.to_owned())),
         }
-        Err(StoreError::NotFound(fingerprint.to_owned()))
+    }
+
+    /// Adds what the public file of the same key knows, if there is one.
+    /// Copying files by hand can leave both.
+    fn with_public(key: PublicOrSecret, public: &Path) -> PublicOrSecret {
+        let id = |key: &PublicOrSecret| crate::info::hex(&to_public(key).primary_key);
+        match Self::load_file(public) {
+            Ok(Some(other @ PublicOrSecret::Public(_))) if id(&other) == id(&key) => {
+                merge(key.clone(), other).map_or(key, |merged| merged.key)
+            }
+            _ => key,
+        }
     }
 
     fn save(&self, key: &PublicOrSecret) -> Result<KeyEntry, StoreError> {
-        let entry = describe(key).ok_or(StoreError::Unproven)?;
+        let entry = self.describe(key).ok_or(StoreError::Unproven)?;
         create_private_dir(&self.dir).map_err(StoreError::io(&self.dir))?;
         let text = zeroize::Zeroizing::new(key.to_armored_string(ArmorOptions::default())?);
         let public_file = self.path(&entry.info.fingerprint, PUBLIC);
@@ -255,8 +330,18 @@ impl KeyStore {
             if !name.ends_with(SECRET) && !name.ends_with(PUBLIC) {
                 continue;
             }
+            if let Some(id) = name.strip_suffix(PUBLIC)
+                && self.path(id, SECRET).is_file()
+            {
+                // Read together with the secret half.
+                continue;
+            }
             let key = Self::load_file(&path).ok().flatten();
-            match key.as_ref().and_then(describe) {
+            let key = key.map(|key| match name.strip_suffix(SECRET) {
+                Some(id) => Self::with_public(key, &self.path(id, PUBLIC)),
+                None => key,
+            });
+            match key.as_ref().and_then(|key| self.describe(key)) {
                 Some(entry) => listing.keys.push(entry),
                 None => listing.damaged.push(path),
             }
@@ -339,16 +424,18 @@ impl KeyStore {
             create_private_dir(dir).map_err(StoreError::io(dir))?;
         }
         write_private(&path, revocation.as_bytes(), Existing::Keep)?;
-        Ok(entry)
+        self.claim(&entry.info.fingerprint)
     }
 
     /// Adds keys and revocations from a file, or updates the ones already here.
+    /// A new secret key does not count as the user's own until [`Self::claim`].
     ///
     /// # Errors
     /// Fails when nothing in the file is usable, or a file cannot be written.
     /// Keys that could be imported before an error stay.
     pub fn import(&self, data: &[u8]) -> Result<Import, StoreError> {
         let contents = transfer::read(data);
+        let _lock = self.lock()?;
         let mut keys = Vec::new();
         let mut skipped: Vec<_> = contents
             .problems
@@ -472,6 +559,7 @@ impl KeyStore {
         old: Option<&SecretString>,
         new: Option<&SecretString>,
     ) -> Result<KeyEntry, StoreError> {
+        let _lock = self.lock()?;
         let mut key = self.secret_key(fingerprint)?;
         edit::change_passphrase(&mut key, old, new)?;
         self.save(&PublicOrSecret::Secret(key))
@@ -488,6 +576,7 @@ impl KeyStore {
         passphrase: Option<&SecretString>,
         change: impl FnOnce(&mut SignedSecretKey, &Password) -> Result<(), KeyError>,
     ) -> Result<KeyEntry, StoreError> {
+        let _lock = self.lock()?;
         let mut key = self.secret_key(fingerprint)?;
         let password = edit::unlock_primary(&key, passphrase)?;
         change(&mut key, &password)?;
@@ -509,6 +598,72 @@ impl KeyStore {
         self.edit(fingerprint, passphrase, |key, password| {
             edit::revoke(key, password, reason, explanation)
         })
+    }
+
+    /// Notes that a card holds the secret of some parts of a key. A secret that
+    /// is here as well stays. This also proves that the key is the user's own,
+    /// unless the card has just an encryption subkey.
+    ///
+    /// # Errors
+    /// Fails when there is no such key.
+    pub fn link_card(
+        &self,
+        fingerprint: &str,
+        card: &CardId,
+        parts: &[String],
+    ) -> Result<KeyEntry, StoreError> {
+        self.mark_card(fingerprint, card, parts, false)
+    }
+
+    /// Removes the secret of some parts of a key, because a card holds them now.
+    /// This cannot be undone.
+    ///
+    /// # Errors
+    /// Fails when there is no such key.
+    pub fn move_to_card(
+        &self,
+        fingerprint: &str,
+        card: &CardId,
+        parts: &[String],
+    ) -> Result<KeyEntry, StoreError> {
+        self.mark_card(fingerprint, card, parts, true)
+    }
+
+    fn mark_card(
+        &self,
+        fingerprint: &str,
+        card: &CardId,
+        parts: &[String],
+        replace: bool,
+    ) -> Result<KeyEntry, StoreError> {
+        let _lock = self.lock()?;
+        let mut key = match self.load(fingerprint)? {
+            PublicOrSecret::Secret(key) => key,
+            PublicOrSecret::Public(key) => card::without_secrets(key)?,
+        };
+        card::mark(&mut key, card, parts, replace)?;
+        // Anyone can add an encryption subkey of the user to another key, so
+        // finding that one on the card proves nothing.
+        let entry = self.describe(&PublicOrSecret::Secret(key.clone()));
+        let proven = entry.is_some_and(|entry| {
+            let mut subkeys = entry.info.subkeys.iter();
+            parts.contains(&entry.info.fingerprint)
+                || subkeys.any(|subkey| subkey.signs && parts.contains(&subkey.fingerprint))
+        });
+        // A secret that was here and goes to the card needs no other proof.
+        if replace || proven {
+            self.record_own(fingerprint)?;
+        }
+        self.save(&PublicOrSecret::Secret(key))
+    }
+
+    /// One part of a secret key, still protected by its passphrase.
+    ///
+    /// # Errors
+    /// Fails when the secret of this part is not here.
+    pub fn secret_part(&self, fingerprint: &str, part: &str) -> Result<SecretPacket, StoreError> {
+        let key = self.secret_key(fingerprint)?;
+        edit::secret_packet(&key, part).ok_or_else(|| StoreError::NoSecretKey(part.to_owned()))
     }
 
     /// Copies a key to GnuPG.
@@ -541,6 +696,7 @@ impl KeyStore {
     /// # Errors
     /// Fails when there is no such key or a file cannot be removed.
     pub fn delete(&self, fingerprint: &str) -> Result<(), StoreError> {
+        let _lock = self.lock()?;
         let mut found = false;
         for suffix in [SECRET, PUBLIC] {
             let path = self.path(fingerprint, suffix);
@@ -551,7 +707,11 @@ impl KeyStore {
             }
         }
         if found {
-            Ok(())
+            let own = self.dir.join(OWN).join(fingerprint);
+            match std::fs::remove_file(&own) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(StoreError::io(&own)(e)),
+                _ => Ok(()),
+            }
         } else {
             Err(StoreError::NotFound(fingerprint.to_owned()))
         }
@@ -594,6 +754,84 @@ mod tests {
     #[test]
     fn list_is_empty_when_the_directory_is_missing() {
         assert!(store().1.list().unwrap().keys.is_empty());
+    }
+
+    #[test]
+    fn only_created_and_confirmed_keys_are_the_users_own() {
+        let ((_a, mine), (_b, theirs)) = (store(), store());
+        let own = mine.generate(FAST, ME, None, None).unwrap();
+        assert!(own.own);
+        let key = theirs.generate(FAST, "Mallory", None, None).unwrap();
+        let text = theirs.export_secret(id(&key)).unwrap();
+        let data = secrecy::ExposeSecret::expose_secret(&text).as_bytes();
+        let imported = mine.import(data).unwrap().keys.remove(0).key;
+        assert!(!imported.own);
+        let stored: Vec<_> = mine.list().unwrap().keys.into_iter().collect();
+        assert_eq!(stored.iter().filter(|key| key.own).count(), 1);
+        assert!(mine.claim(id(&key)).unwrap().own);
+        assert!(mine.find("Mallory").unwrap().own);
+        // Forgotten together with the key.
+        mine.delete(id(&key)).unwrap();
+        assert!(!mine.import(data).unwrap().keys[0].key.own);
+        mine.delete(id(&key)).unwrap();
+        let public = theirs.export_public(id(&key)).unwrap();
+        mine.import(public.as_bytes()).unwrap();
+        assert!(matches!(
+            mine.claim(id(&key)),
+            Err(StoreError::NoSecretKey(_))
+        ));
+    }
+
+    /// Earlier versions kept no record, but prepared a revocation.
+    #[test]
+    fn keys_created_by_earlier_versions_stay_the_users_own() {
+        let (_dir, store) = store();
+        let key = store.generate(FAST, ME, None, None).unwrap();
+        std::fs::remove_dir_all(store.dir.join(OWN)).unwrap();
+        assert!(store.list().unwrap().keys[0].own);
+        std::fs::remove_file(store.revocation_path(id(&key))).unwrap();
+        assert!(!store.list().unwrap().keys[0].own);
+    }
+
+    #[test]
+    fn both_files_of_a_key_count_as_one() {
+        let (_dir, store) = store();
+        let key = store.generate(FAST, ME, None, None).unwrap();
+        // A copy that knows a name which the secret file lacks.
+        let old = std::fs::read(store.path(id(&key), SECRET)).unwrap();
+        let add = |key: &mut _, password: &_| edit::add_user_id(key, password, "Second");
+        store.edit(id(&key), None, add).unwrap();
+        let public = store.export_public(id(&key)).unwrap();
+        std::fs::write(store.path(id(&key), PUBLIC), public).unwrap();
+        std::fs::write(store.path(id(&key), SECRET), old).unwrap();
+        let keys = store.list().unwrap().keys;
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].secret, SecretPart::Unencrypted);
+        assert_eq!(keys[0].info.user_ids.len(), 2);
+        assert_eq!(store.find(id(&key)).unwrap(), keys[0]);
+        // The next change leaves one file.
+        store
+            .change_passphrase(id(&key), None, Some(&secret("pw")))
+            .unwrap();
+        assert!(!store.path(id(&key), PUBLIC).exists());
+        assert_eq!(store.list().unwrap().keys[0].info.user_ids.len(), 2);
+    }
+
+    #[test]
+    fn simultaneous_changes_are_all_kept() {
+        let (_dir, store) = store();
+        let key = store.generate(FAST, ME, None, None).unwrap();
+        std::thread::scope(|scope| {
+            for number in 0..8 {
+                let (store, key) = (&store, &key);
+                scope.spawn(move || {
+                    let name = format!("Name {number}");
+                    let add = |key: &mut _, password: &_| edit::add_user_id(key, password, &name);
+                    store.edit(id(key), None, add).unwrap();
+                });
+            }
+        });
+        assert_eq!(store.list().unwrap().keys[0].info.user_ids.len(), 9);
     }
 
     #[test]
@@ -814,6 +1052,7 @@ mod tests {
         let secret = mine.export_secret(id(&key)).unwrap();
         let text = secrecy::ExposeSecret::expose_secret(&secret);
         theirs.import(text.as_bytes()).unwrap();
+        theirs.claim(id(&key)).unwrap();
         assert_eq!(theirs.list().unwrap().keys, [key]);
     }
 

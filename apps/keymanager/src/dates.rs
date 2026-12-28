@@ -75,6 +75,20 @@ pub fn format(seconds: u64) -> String {
         )
 }
 
+/// Shows a time to the minute in the user's time zone.
+pub fn format_time(seconds: u64) -> String {
+    i64::try_from(seconds)
+        .ok()
+        .and_then(|seconds| Timestamp::from_second(seconds).ok())
+        .map_or_else(
+            || "unknown".to_owned(),
+            |time| {
+                let time = time.to_zoned_datetime(TimeZone::system());
+                time.strftime("%Y-%m-%d %H:%M").to_string()
+            },
+        )
+}
+
 /// Shows the last day on which something can be used.
 pub fn format_expiry(seconds: Option<u64>) -> String {
     seconds.map_or_else(|| "never".to_owned(), |end| format(end.saturating_sub(1)))

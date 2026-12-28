@@ -3,13 +3,17 @@
 use super::output::Output;
 use super::passphrase::{self, Source};
 use super::{Context, Exit};
+use crate::activity::{INSTALLED_SSH_KEY, record};
 use crate::messages::printable;
+use crate::own;
+use crate::rotation::user_files;
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use km_core::algorithm::SshAlgorithm;
 use km_core::settings::Settings;
 use km_ssh::config::{Document, Scope, to_home_manager};
 use km_ssh::config_file::{self, ConfigFile};
+use km_ssh::login::Login;
 use km_ssh::session::{Client, Outcome};
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart};
 use km_ssh::{agent_client, store};
@@ -32,7 +36,12 @@ pub enum Command {
         /// Name of the new key
         #[arg(long)]
         name: String,
+        /// The key is your own. Otherwise signatures by it count as not verified
+        #[arg(long)]
+        mine: bool,
     },
+    /// Confirm that an imported key is your own, so that its signatures are trusted
+    Claim { name: String },
     /// Change, add or remove the passphrase of a key
     Passwd {
         name: String,
@@ -202,6 +211,16 @@ struct KeyRow<'a> {
     comment: &'a str,
     private_key: &'static str,
     public_key: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    security_key: Option<SecurityKeyRow<'a>>,
+}
+
+/// Unknown properties are null, because the file is locked.
+#[derive(Serialize)]
+struct SecurityKeyRow<'a> {
+    application: &'a str,
+    needs_touch: Option<bool>,
+    needs_pin: Option<bool>,
 }
 
 const fn private_state(private: PrivatePart) -> &'static str {
@@ -223,13 +242,27 @@ impl<'a> From<&'a KeyEntry> for KeyRow<'a> {
             comment: &key.comment,
             private_key: private_state(key.private),
             public_key: &key.public_key,
+            security_key: key.security_key.as_ref().map(|device| SecurityKeyRow {
+                application: &device.application,
+                needs_touch: device.touch,
+                needs_pin: device.pin,
+            }),
         }
     }
 }
 
+pub fn print_key(key: &KeyEntry, out: &Output) -> Result<()> {
+    out.print(KeyRow::from(key), &describe(key))
+}
+
+pub fn print_keys(keys: &[KeyEntry], out: &Output) -> Result<()> {
+    let rows: Vec<_> = keys.iter().map(KeyRow::from).collect();
+    out.print(rows, &keys.iter().map(describe).collect::<String>())
+}
+
 fn describe(key: &KeyEntry) -> String {
     let strength = key.strength.map_or("Unknown", |s| s.label());
-    format!(
+    let mut text = format!(
         "{:<20} {:<21} {:<10} {:<12} {} {}\n",
         printable(&key.name),
         printable(&key.algorithm),
@@ -237,7 +270,13 @@ fn describe(key: &KeyEntry) -> String {
         private_state(key.private),
         key.fingerprint,
         printable(&key.comment)
-    )
+    );
+    if let Some(device) = &key.security_key {
+        let note = crate::cards::describe_security_key(device);
+        // Writing to a string cannot fail.
+        let _ = writeln!(text, "{:<20} {note}", "");
+    }
+    text
 }
 
 pub fn client(paths: &km_platform::paths::Paths) -> Client {
@@ -259,8 +298,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
     match command {
         Command::List => {
             let list = keys.list()?;
-            let rows: Vec<_> = list.iter().map(KeyRow::from).collect();
-            out.print(&rows, &list.iter().map(describe).collect::<String>())?;
+            print_keys(&list, out)?;
         }
         Command::Generate(args) => {
             // Checked before asking for a passphrase twice.
@@ -275,11 +313,32 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 Some(args.source.new_one(cx.batch)?)
             };
             let key = keys.generate(&args.name, algorithm, &args.comment, secret.as_ref())?;
-            out.print(KeyRow::from(&key), &describe(&key))?;
+            record(&cx.paths, "Created an SSH key", &key.name);
+            print_key(&key, out)?;
         }
-        Command::Import { file, name } => {
-            let key = keys.import(file, name)?;
-            out.print(KeyRow::from(&key), &describe(&key))?;
+        Command::Import { file, name, mine } => {
+            let key = own::import_ssh(&cx.paths, file, name)?;
+            record(&cx.paths, "Imported an SSH key", &key.name);
+            let known = own::is_own_ssh(&cx.paths, &key.fingerprint);
+            if !known && (*mine || cx.is_mine(&key.name)?) {
+                own::claim_ssh(&cx.paths, &key.fingerprint)?;
+            } else if !known {
+                cx.message(&format!("{} is not verified. {}", key.name, own::SSH_HINT));
+            }
+            print_key(&key, out)?;
+        }
+        Command::Claim { name } => {
+            let key = keys.get(name)?;
+            if key.private == PrivatePart::Missing {
+                bail!("only the public part of {name} is here");
+            }
+            cx.confirm(&format!(
+                "Is the key {name} ({}) your own?",
+                key.fingerprint
+            ))?;
+            own::claim_ssh(&cx.paths, &key.fingerprint)?;
+            record(&cx.paths, "Confirmed an own SSH key", name);
+            cx.message(&format!("{name} counts as your own key now."));
         }
         Command::Passwd {
             name,
@@ -297,6 +356,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 None => Some(passphrase::ask_new(cx.batch)?),
             };
             keys.change_passphrase(name, old.as_ref(), new.as_ref())?;
+            record(&cx.paths, "Changed a passphrase", name);
             cx.message("Passphrase changed.");
         }
         Command::Delete { name } => {
@@ -304,6 +364,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             let question = format!("Delete {} ({}) permanently?", key.name, key.fingerprint);
             cx.confirm(&question)?;
             keys.delete(name)?;
+            own::forget_ssh(&cx.paths, &key.fingerprint)?;
+            record(&cx.paths, "Deleted an SSH key", name);
             cx.message(&format!("Deleted {name}."));
         }
         Command::Public { name } => {
@@ -355,11 +417,13 @@ fn agent(command: &Agent, keys: &KeyStore, cx: &Context) -> Result<()> {
             let key = keys.load(name, secret.as_ref())?;
             let lifetime = lifetime.map(|minutes| Duration::from_secs(minutes * 60));
             agent_client::add(&key, lifetime)?;
+            record(&cx.paths, "Added a key to the SSH agent", name);
             cx.message(&format!("Added {name} to the agent."));
             Ok(())
         }
         Agent::Remove { name } => {
             agent_client::remove(&keys.get(name)?.public_key)?;
+            record(&cx.paths, "Removed a key from the SSH agent", name);
             cx.message(&format!("Removed {name} from the agent."));
             Ok(())
         }
@@ -367,7 +431,7 @@ fn agent(command: &Agent, keys: &KeyStore, cx: &Context) -> Result<()> {
 }
 
 /// Keeps a terminal window open so that messages can be read.
-fn wait_for_enter() {
+pub fn wait_for_enter() {
     if std::io::stdin().is_terminal() {
         eprint!("\nPress Enter to close this window. ");
         let _ = std::io::stdin().read_line(&mut String::new());
@@ -387,9 +451,8 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
                 file: PathBuf,
             }
             let mut rows = Vec::new();
-            for path in [cx.paths.ssh_config(), cx.paths.ssh_hosts()] {
-                let file = ConfigFile::open(path)?;
-                for section in Document::parse(file.text()).sections() {
+            for file in user_files(&cx.paths)? {
+                for section in file.document.sections() {
                     let Scope::Host(names) = &section.scope else {
                         continue;
                     };
@@ -402,7 +465,7 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
                         host_name: get("HostName"),
                         user: get("User"),
                         port: get("Port"),
-                        file: file.path().to_owned(),
+                        file: file.path.clone(),
                     }));
                 }
             }
@@ -474,10 +537,13 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
         }
         Host::DeployKey { host, key, wait } => {
             let public_key = keys.get(key)?.public_key;
-            let result = client.deploy_key(host, &public_key);
+            let result = deploy(&client, host, &public_key, cx);
             match &result {
-                Ok(()) => cx.message(&format!("{key} can now log in to {host}.")),
-                Err(error) if *wait => eprintln!("error: {error}"),
+                Ok(()) => {
+                    record(&cx.paths, INSTALLED_SSH_KEY, &format!("{key} on {host}"));
+                    cx.message(&format!("{key} can now log in to {host}."));
+                }
+                Err(error) if *wait => cx.message(&format!("error: {error}")),
                 Err(_) => {}
             }
             if *wait {
@@ -487,6 +553,15 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
         }
     }
     Ok(Exit::Success)
+}
+
+/// Adds a key to the account on a host.
+fn deploy(client: &Client, host: &str, public_key: &str, cx: &Context) -> Result<()> {
+    let login = Login::open(client, host)?;
+    if !super::keys::may_run_commands(&login, host, cx)? {
+        bail!("nothing was sent to {host}; add the key there in another way");
+    }
+    Ok(login.install_key(public_key)?)
 }
 
 /// One sentence about the outcome of a connection test.
@@ -612,6 +687,8 @@ fn finish(
         return Ok(());
     }
     let saved = file.save(text)?;
+    let path = file.path().display().to_string();
+    record(&cx.paths, "Changed the SSH configuration", &path);
     out.print(
         Row {
             diff: diff.clone(),

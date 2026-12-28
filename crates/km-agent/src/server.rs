@@ -385,6 +385,14 @@ impl Connection {
                 if key.is_encrypted() {
                     return Err("the key is locked".to_owned());
                 }
+                if matches!(
+                    key.algorithm(),
+                    ssh_key::Algorithm::SkEd25519 | ssh_key::Algorithm::SkEcdsaSha2NistP256
+                ) {
+                    let text = "this agent cannot use security keys; `ssh` and the agent of \
+                                OpenSSH work with them directly";
+                    return Err(text.to_owned());
+                }
                 self.add_ssh(name, key, policy);
             }
             Command::AddPgp {

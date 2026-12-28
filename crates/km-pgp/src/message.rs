@@ -11,7 +11,8 @@ use km_core::algorithm::Strength;
 use pgp::armor::{BlockType, Dearmor};
 use pgp::composed::{
     ArmorOptions, CleartextSignedMessage, DecryptionOptions, DetachedSignature, Encryption, Esk,
-    Message, MessageBuilder, SignedPublicKey, SignedPublicSubKey, SignedSecretKey, TheRing,
+    Message, MessageBuilder, PlainSessionKey, SignedPublicKey, SignedPublicSubKey, SignedSecretKey,
+    TheRing,
 };
 use pgp::crypto::aead::{AeadAlgorithm, ChunkSize};
 use pgp::crypto::hash::HashAlgorithm;
@@ -54,6 +55,9 @@ pub enum MessageError {
     /// No key or password opens the message.
     #[error("none of the given keys or passwords opens this message")]
     CannotOpen,
+    /// A key outside this process, such as on a smart card, did not work.
+    #[error("the card did not open the message: {0}")]
+    Outside(String),
     /// The older format cannot tell these two cases apart.
     #[error("the password is wrong, or the beginning of the message is damaged")]
     WrongPassword,
@@ -148,14 +152,42 @@ impl Recipient {
     }
 }
 
+/// A key that signs outside this process, such as on a smart card.
+pub type OutsideSigningKey = Box<dyn SigningKey + Send + Sync>;
+/// A key that opens messages outside this process, such as on a smart card.
+pub type OutsideDecryptionKey = Box<dyn DecryptionKey + Send + Sync>;
+
+/// Fingerprints of the parts of a key that can sign now, the best one first.
+///
+/// # Errors
+/// Fails when the key has expired or was revoked.
+pub fn signing_parts(key: &SignedPublicKey) -> Result<Vec<String>, MessageError> {
+    let info = describe_valid(key)?;
+    let valid =
+        |s: &&info::SubkeyInfo| s.signs && !s.revoked && s.expires.is_none_or(|time| time > now());
+    let mut subkeys: Vec<_> = info.subkeys.iter().filter(valid).collect();
+    subkeys.sort_by_key(|subkey| std::cmp::Reverse(subkey.created));
+    let mut parts: Vec<_> = subkeys.iter().map(|s| s.fingerprint.clone()).collect();
+    if info::primary_signs(key) {
+        parts.push(info.fingerprint);
+    }
+    Ok(parts)
+}
+
+#[derive(Debug)]
+enum SignerKind {
+    Here {
+        key: Box<SignedSecretKey>,
+        passphrase: Option<SecretString>,
+        /// The signing subkey, or `None` for the primary key.
+        subkey: Option<usize>,
+    },
+    Outside(OutsideSigningKey),
+}
+
 /// A key that is ready to sign.
 #[derive(Debug)]
-pub struct Signer {
-    key: SignedSecretKey,
-    passphrase: Option<SecretString>,
-    /// The signing subkey, or `None` for the primary key.
-    subkey: Option<usize>,
-}
+pub struct Signer(SignerKind);
 
 impl Signer {
     /// Chooses the part of a key that signs, and unlocks it.
@@ -180,26 +212,48 @@ impl Signer {
             None if info::primary_signs(&public) => crate::edit::unlock_primary(&key, passphrase)?,
             None => return Err(MessageError::CannotSign(info.name().to_owned())),
         };
-        Ok(Self {
-            key,
+        Ok(Self(SignerKind::Here {
+            key: Box::new(key),
             passphrase: passphrase.cloned(),
             subkey,
-        })
+        }))
+    }
+
+    /// Uses a secret that is not in this process. `key` says to whom it belongs.
+    ///
+    /// # Errors
+    /// Fails when `outside` is not a part of the key that can sign now.
+    pub fn outside(
+        key: &SignedPublicKey,
+        outside: OutsideSigningKey,
+    ) -> Result<Self, MessageError> {
+        if !signing_parts(key)?.contains(&format!("{:X}", outside.fingerprint())) {
+            let name = describe_valid(key)?.name().to_owned();
+            return Err(MessageError::CannotSign(name));
+        }
+        Ok(Self(SignerKind::Outside(outside)))
     }
 
     fn signing_key(&self) -> &dyn SigningKey {
-        match self.subkey.and_then(|i| self.key.secret_subkeys.get(i)) {
-            Some(subkey) => &subkey.key,
-            None => &self.key.primary_key,
+        match &self.0 {
+            SignerKind::Here { key, subkey, .. } => {
+                match subkey.and_then(|index| key.secret_subkeys.get(index)) {
+                    Some(subkey) => &subkey.key,
+                    None => &key.primary_key,
+                }
+            }
+            SignerKind::Outside(key) => &**key,
         }
     }
 
     fn password(&self) -> Password {
-        self.passphrase
-            .as_ref()
-            .map_or_else(Password::empty, |passphrase| {
-                passphrase.expose_secret().into()
-            })
+        match &self.0 {
+            SignerKind::Here {
+                passphrase: Some(passphrase),
+                ..
+            } => passphrase.expose_secret().into(),
+            _ => Password::empty(),
+        }
     }
 
     fn is_modern(&self) -> bool {
@@ -672,12 +726,18 @@ pub fn detect(start: &[u8]) -> Option<Kind> {
 #[derive(Debug)]
 pub struct Sealed<'a>(Message<'a>);
 
+#[derive(Debug)]
+enum OpenerKind {
+    Here {
+        key: Box<SignedSecretKey>,
+        password: Password,
+    },
+    Outside(OutsideDecryptionKey),
+}
+
 /// A key that opens messages.
 #[derive(Debug)]
-pub struct Opener {
-    key: SignedSecretKey,
-    password: Password,
-}
+pub struct Opener(OpenerKind);
 
 impl Opener {
     /// Unlocks a key.
@@ -690,7 +750,46 @@ impl Opener {
     ) -> Result<Self, MessageError> {
         // An expired or revoked key still opens old messages.
         let password = unlock(&key, passphrase)?;
-        Ok(Self { key, password })
+        let key = Box::new(key);
+        Ok(Self(OpenerKind::Here { key, password }))
+    }
+
+    /// Uses a secret that is not in this process.
+    pub fn outside(key: OutsideDecryptionKey) -> Self {
+        Self(OpenerKind::Outside(key))
+    }
+}
+
+/// Lets a key outside this process open the message.
+fn open_outside(
+    esk: &PublicKeyEncryptedSessionKey,
+    key: &OutsideDecryptionKey,
+) -> Option<Result<PlainSessionKey, MessageError>> {
+    if !matches_outside(esk, key) {
+        return None;
+    }
+    let kind = esk_type(esk)?;
+    let failed = |error: pgp::errors::Error| MessageError::Outside(error.to_string());
+    Some(
+        esk.values()
+            .and_then(|values| key.decrypt(&Password::empty(), values, kind).flatten())
+            .map_err(failed),
+    )
+}
+
+fn matches_outside(esk: &PublicKeyEncryptedSessionKey, key: &OutsideDecryptionKey) -> bool {
+    hides_recipient(esk)
+        || esk.id().is_ok_and(|id| *id == key.legacy_key_id())
+        || esk
+            .fingerprint()
+            .is_ok_and(|id| id.is_some_and(|id| *id == key.fingerprint()))
+}
+
+fn esk_type(esk: &PublicKeyEncryptedSessionKey) -> Option<EskType> {
+    match esk.version() {
+        PkeskVersion::V3 => Some(EskType::V3_4),
+        PkeskVersion::V6 => Some(EskType::V6),
+        PkeskVersion::Other(_) => None,
     }
 }
 
@@ -744,19 +843,57 @@ impl<'a> Sealed<'a> {
             .any(|esk| !hides_recipient(esk) && matching_parts(esk, key).next().is_some())
     }
 
+    /// Fingerprints of the parts of a key that the message says it is for.
+    pub fn named_parts(&self, key: &SignedPublicKey) -> Vec<String> {
+        let mut parts = Vec::new();
+        for esk in self.sealed_keys().filter(|esk| !hides_recipient(esk)) {
+            if esk.match_identity(&key.primary_key) {
+                parts.push(hex(&key.primary_key));
+            }
+            let subkeys = key.public_subkeys.iter();
+            let subkeys = subkeys.filter(|subkey| esk.match_identity(&subkey.key));
+            parts.extend(subkeys.map(|subkey| hex(&subkey.key)));
+        }
+        parts
+    }
+
+    /// Whether the message does not say for whom it is.
+    pub fn hides_recipient(&self) -> bool {
+        self.sealed_keys().any(hides_recipient)
+    }
+
     /// Tries whether a key opens the message.
     pub fn opens_with(&self, opener: &Opener) -> bool {
-        self.sealed_keys().any(|esk| {
-            let kind = match esk.version() {
-                PkeskVersion::V3 => EskType::V3_4,
-                PkeskVersion::V6 => EskType::V6,
-                PkeskVersion::Other(_) => return false,
-            };
-            esk.values().is_ok_and(|values| {
-                matching_parts(esk, &opener.key)
-                    .any(|part| matches!(part.decrypt(&opener.password, values, kind), Ok(Ok(_))))
-            })
+        self.sealed_keys().any(|esk| match &opener.0 {
+            OpenerKind::Outside(key) => matches!(open_outside(esk, key), Some(Ok(_))),
+            OpenerKind::Here { key, password } => esk_type(esk).is_some_and(|kind| {
+                esk.values().is_ok_and(|values| {
+                    matching_parts(esk, key)
+                        .any(|part| matches!(part.decrypt(password, values, kind), Ok(Ok(_))))
+                })
+            }),
         })
+    }
+
+    /// Lets the keys outside this process open the message.
+    fn outside_session_keys(
+        &self,
+        openers: &[Opener],
+    ) -> Result<Vec<PlainSessionKey>, MessageError> {
+        let mut failure = None;
+        for opener in openers {
+            let OpenerKind::Outside(key) = &opener.0 else {
+                continue;
+            };
+            for esk in self.sealed_keys() {
+                match open_outside(esk, key) {
+                    Some(Ok(session_key)) => return Ok(vec![session_key]),
+                    Some(Err(error)) => failure = Some(error),
+                    None => {}
+                }
+            }
+        }
+        failure.map_or_else(|| Ok(Vec::new()), Err)
     }
 
     /// Decrypts the message if necessary, writes its contents and checks its
@@ -772,6 +909,13 @@ impl<'a> Sealed<'a> {
         keys: &[SignedPublicKey],
         output: &mut impl Write,
     ) -> Result<Vec<Checked>, MessageError> {
+        let session_keys = self.outside_session_keys(openers)?;
+        let here = || {
+            openers.iter().filter_map(|opener| match &opener.0 {
+                OpenerKind::Here { key, password } => Some((&**key, password)),
+                OpenerKind::Outside(_) => None,
+            })
+        };
         let mut message = self.0;
         if matches!(message, Message::Encrypted { .. }) {
             let passwords: Vec<Password> = passwords
@@ -779,10 +923,10 @@ impl<'a> Sealed<'a> {
                 .map(|password| password.expose_secret().into())
                 .collect();
             let ring = TheRing {
-                secret_keys: openers.iter().map(|opener| &opener.key).collect(),
-                key_passwords: openers.iter().map(|opener| &opener.password).collect(),
+                secret_keys: here().map(|(key, _)| key).collect(),
+                key_passwords: here().map(|(_, password)| password).collect(),
                 message_password: passwords.iter().collect(),
-                session_keys: Vec::new(),
+                session_keys,
                 decrypt_options: DecryptionOptions::new()
                     // GnuPG 2.4 uses its own format between its own keys.
                     .enable_gnupg_aead()

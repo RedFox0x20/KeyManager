@@ -16,6 +16,8 @@ pub struct Paths {
     gnupg: Option<PathBuf>,
     /// Directory that only lasts while the user is logged in.
     runtime: PathBuf,
+    /// Where the user keeps files.
+    home: PathBuf,
     relocated: bool,
 }
 
@@ -42,6 +44,7 @@ impl Paths {
                 None => own.data_dir().join("run"),
             },
             gnupg: None,
+            home: base.home_dir().to_owned(),
             relocated: false,
         })
     }
@@ -54,6 +57,7 @@ impl Paths {
             data: root.join("data"),
             runtime: root.join("run"),
             gnupg: Some(root.join("gnupg")),
+            home: root.to_owned(),
             relocated: true,
         }
     }
@@ -74,6 +78,11 @@ impl Paths {
         self.ssh.join("keymanager.conf")
     }
 
+    /// Directory to suggest for files that the user takes elsewhere.
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     /// Whether the files are somewhere other than in the usual places.
     pub const fn is_relocated(&self) -> bool {
         self.relocated
@@ -87,6 +96,26 @@ impl Paths {
     /// Directory with the application's own OpenPGP keys.
     pub fn openpgp(&self) -> PathBuf {
         self.data.join("openpgp")
+    }
+
+    /// Directory with certificates and their private keys.
+    pub fn certificates(&self) -> PathBuf {
+        self.data.join("certificates")
+    }
+
+    /// Directory with the certificate authorities for SSH.
+    pub fn ssh_authorities(&self) -> PathBuf {
+        self.data.join("ssh-ca")
+    }
+
+    /// Progress of replacing SSH keys.
+    pub fn ssh_rotations(&self) -> PathBuf {
+        self.data.join("ssh-rotations")
+    }
+
+    /// Record of what the application did.
+    pub fn activity_log(&self) -> PathBuf {
+        self.data.join("activity.jsonl")
     }
 
     /// Directory of GnuPG, or `None` for the place that GnuPG chooses itself.

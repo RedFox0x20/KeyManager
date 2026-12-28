@@ -17,6 +17,10 @@ pub enum PassphraseError {
     Empty,
     #[error("the passphrases do not match")]
     Mismatch,
+    #[error("a PIN is needed; name a file that holds it when no terminal is available")]
+    NoPin,
+    #[error("the PINs do not match")]
+    PinMismatch,
     #[error("the password is wrong")]
     Wrong,
 }
@@ -44,7 +48,8 @@ pub fn read_file(path: &Path) -> Result<SecretString> {
     Ok(SecretString::from(text.lines().next().unwrap_or_default()))
 }
 
-fn prompt(text: &str, batch: bool) -> Result<SecretString> {
+/// Asks for a passphrase once.
+pub fn ask(text: &str, batch: bool) -> Result<SecretString> {
     if batch || !std::io::stdin().is_terminal() {
         return Err(PassphraseError::NoTerminal.into());
     }
@@ -66,7 +71,7 @@ impl Source {
 
     /// The passphrase of an existing key.
     pub fn existing(&self, text: &str, batch: bool) -> Result<SecretString> {
-        self.given()?.map_or_else(|| prompt(text, batch), Ok)
+        self.given()?.map_or_else(|| ask(text, batch), Ok)
     }
 
     /// A passphrase for a new key, typed twice.
@@ -85,13 +90,31 @@ impl Source {
 
 /// Asks for a new passphrase twice.
 pub fn ask_new(batch: bool) -> Result<SecretString> {
-    let first = prompt("New passphrase: ", batch)?;
+    let first = ask("New passphrase: ", batch)?;
     if first.expose_secret().is_empty() {
         return Err(PassphraseError::Empty.into());
     }
-    let second = prompt("Repeat the passphrase: ", batch)?;
+    let second = ask("Repeat the passphrase: ", batch)?;
     if first.expose_secret() != second.expose_secret() {
         return Err(PassphraseError::Mismatch.into());
+    }
+    Ok(first)
+}
+
+/// Asks for the PIN of a card.
+pub fn ask_pin(text: &str, batch: bool) -> Result<SecretString> {
+    if batch || !std::io::stdin().is_terminal() {
+        return Err(PassphraseError::NoPin.into());
+    }
+    ask(text, batch)
+}
+
+/// Asks for a new PIN twice.
+pub fn ask_new_pin(batch: bool) -> Result<SecretString> {
+    let first = ask_pin("New PIN: ", batch)?;
+    let second = ask_pin("Repeat the new PIN: ", batch)?;
+    if first.expose_secret() != second.expose_secret() {
+        return Err(PassphraseError::PinMismatch.into());
     }
     Ok(first)
 }

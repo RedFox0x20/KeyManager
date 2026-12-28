@@ -1,9 +1,12 @@
 //! What the command line and the graphical interface have in common when they
 //! sign, check, encrypt and decrypt.
 
-use crate::dates;
+use crate::contacts::open_book;
+use crate::own::{PGP_HINT, SSH_HINT, is_own_ssh};
+use crate::{cards, dates};
 use anyhow::{Context as _, Result};
 use km_core::algorithm::Strength;
+use km_discovery::contacts::{Book, Kind, Trust};
 use km_pgp::PublicKey;
 use km_pgp::info::{Status, now};
 use km_pgp::message::{self, Opener, Recipient, Verdict};
@@ -24,22 +27,50 @@ pub fn printable(text: &str) -> String {
         .collect()
 }
 
+/// Like [`printable`], for text that may have several lines.
+pub fn printable_lines(text: &str) -> String {
+    let is_kept = |c: char| matches!(c, '\n' | '\t') || !c.is_control();
+    text.replace("\r\n", "\n")
+        .chars()
+        .map(|c| if is_kept(c) { c } else { '\u{fffd}' })
+        .collect()
+}
+
 /// What a signature means for the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Outcome {
-    /// Genuine, and made with a key that is known here.
+    /// Genuine, and made with a trusted key: one's own, one that the user
+    /// verified, or one in the list of allowed signers.
     Valid,
-    /// Made with a key that is not known here.
+    /// Nobody confirmed whose key this is, or the key is not here at all.
     UnknownKey,
     /// Not to be relied on.
     Invalid,
+}
+
+/// Why the key of a signature is trusted or not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Standing {
+    Own,
+    /// The user compared the fingerprint with the owner.
+    Verified,
+    /// In the list of allowed signers.
+    Allowed,
+    /// Known, but nobody confirmed whose key it is.
+    Unverified,
+    /// The user decided against the key.
+    Rejected,
+    /// The key is not here.
+    Unknown,
 }
 
 /// The result of checking a signature, in words.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Report {
     pub outcome: Outcome,
+    pub trust: Standing,
     pub summary: String,
     /// Fingerprint or ID of the key.
     pub key: Option<String>,
@@ -89,53 +120,45 @@ pub fn forged(reports: &[Report]) -> Option<&Report> {
         .find(|report| report.outcome == Outcome::Invalid && !report.intact)
 }
 
-fn describe_pgp(checked: &message::Checked) -> Report {
-    let info = checked.signer.as_ref();
-    let name = info.map_or_else(String::new, |info| printable(info.name()));
-    let (outcome, summary) = match checked.verdict {
-        Verdict::Valid => {
-            let expired = info.is_some_and(|i| i.status(now()) == Status::Expired);
-            let note = if expired {
-                " The key has expired since."
-            } else {
-                ""
-            };
-            (Outcome::Valid, format!("Valid signature by {name}.{note}"))
+/// Describes an intact signature by a key that is here.
+fn describe_valid(trust: Standing, name: &str) -> (Outcome, String) {
+    match trust {
+        Standing::Own | Standing::Allowed => {
+            (Outcome::Valid, format!("Valid signature by {name}."))
         }
-        Verdict::UnknownKey => {
-            let text = "Cannot be checked: the key of the signer is not among your OpenPGP keys.";
-            (Outcome::UnknownKey, text.to_owned())
+        Standing::Verified => {
+            let text = format!("Valid signature by {name}, whose key you verified.");
+            (Outcome::Valid, text)
         }
-        Verdict::Revoked => {
-            let text = format!("The key of {name} was revoked. Do not rely on this signature.");
+        Standing::Unverified | Standing::Unknown => {
+            let text = format!(
+                "Valid signature by {name}, but you have not verified that the key is theirs."
+            );
+            (Outcome::UnknownKey, text)
+        }
+        Standing::Rejected => {
+            let text = format!(
+                "WARNING: made with a key of {name} that you rejected. Do not rely on this \
+                 signature."
+            );
             (Outcome::Invalid, text)
         }
-        Verdict::Expired => {
-            let text = format!("The signature by {name}, or the key when it signed, had expired.");
-            (Outcome::Invalid, text)
-        }
-        Verdict::Invalid => {
-            let text = format!("WRONG signature. {name} did not sign this, or it was changed.");
-            (Outcome::Invalid, text)
-        }
-    };
-    Report {
-        outcome,
-        summary,
-        key: info
-            .map(|info| info.fingerprint.clone())
-            .or_else(|| checked.issuer.clone()),
-        created: checked.created,
-        intact: matches!(
-            checked.verdict,
-            Verdict::Valid | Verdict::Revoked | Verdict::Expired
-        ),
     }
 }
 
 /// The keys that signatures are compared with.
 pub struct KnownKeys {
     pgp: Vec<PublicKey>,
+    /// Fingerprints of the user's own OpenPGP keys.
+    own: Vec<String>,
+    /// Those of keys whose secret half is here although nobody confirmed that
+    /// they are the user's.
+    unclaimed: Vec<String>,
+    paths: Paths,
+    contacts: Book,
+    /// Whether verified contacts may sign with SSH. They may not when the user
+    /// named a list of signers.
+    contacts_sign: bool,
     ssh: km_ssh::store::KeyStore,
     /// People allowed to sign, with the file that says so.
     allowed: AllowedSigners,
@@ -151,9 +174,14 @@ impl KnownKeys {
     /// SSH signatures are accepted.
     pub fn load(paths: &Paths, allowed_signers: Option<&Path>) -> Result<Self> {
         let store = KeyStore::new(paths.openpgp());
-        let mut pgp = Vec::new();
+        let (mut pgp, mut own, mut unclaimed) = (Vec::new(), Vec::new(), Vec::new());
         for key in store.list()?.keys {
             pgp.push(store.public_key(&key.info.fingerprint)?);
+            if key.own {
+                own.push(key.info.fingerprint);
+            } else if key.has_secret() {
+                unclaimed.push(key.info.fingerprint);
+            }
         }
         let usual = allowed_signers_file(paths);
         let file = allowed_signers.unwrap_or(&usual);
@@ -168,20 +196,116 @@ impl KnownKeys {
         };
         Ok(Self {
             pgp,
+            own,
+            unclaimed,
+            paths: paths.clone(),
+            contacts: open_book(paths)?,
+            contacts_sign: allowed_signers.is_none(),
             ssh: km_ssh::store::KeyStore::new(paths.ssh()),
             allowed,
         })
     }
 
+    /// Whom a key belongs to according to the contacts, and its trust.
+    fn contact(&self, kind: Kind, id: &str) -> Option<(String, Trust)> {
+        let (contact, key) = self.contacts.owner(kind, id)?;
+        Some((printable(&contact.name), key.trust))
+    }
+
+    fn describe_pgp(&self, checked: &message::Checked) -> Report {
+        let info = checked.signer.as_ref();
+        let id = info.map_or("", |info| &info.fingerprint);
+        let contact = self.contact(Kind::OpenPgp, id);
+        let trust = match &contact {
+            _ if info.is_none() => Standing::Unknown,
+            Some((_, Trust::Rejected)) => Standing::Rejected,
+            _ if self.own.iter().any(|own| own == id) => Standing::Own,
+            Some((_, Trust::Verified)) => Standing::Verified,
+            _ => Standing::Unverified,
+        };
+        let name = match contact {
+            // The name on a key can be anything; this one is from the user.
+            Some((name, _)) => name,
+            None => info.map_or_else(String::new, |info| printable(info.name())),
+        };
+        let (outcome, summary) = match checked.verdict {
+            Verdict::Valid => {
+                let expired = info.is_some_and(|i| i.status(now()) == Status::Expired);
+                let note = if expired {
+                    " The key has expired since."
+                } else {
+                    ""
+                };
+                let (outcome, text) = describe_valid(trust, &name);
+                let is_unclaimed = self.unclaimed.iter().any(|key| key == id);
+                let hint = if trust == Standing::Unverified && is_unclaimed {
+                    format!(" {PGP_HINT}")
+                } else {
+                    String::new()
+                };
+                (outcome, text + note + &hint)
+            }
+            Verdict::UnknownKey => {
+                let text =
+                    "Cannot be checked: the key of the signer is not among your OpenPGP keys.";
+                (Outcome::UnknownKey, text.to_owned())
+            }
+            Verdict::Revoked => {
+                let text = format!("The key of {name} was revoked. Do not rely on this signature.");
+                (Outcome::Invalid, text)
+            }
+            Verdict::Expired => {
+                let text =
+                    format!("The signature by {name}, or the key when it signed, had expired.");
+                (Outcome::Invalid, text)
+            }
+            Verdict::Invalid => {
+                let text = format!("WRONG signature. {name} did not sign this, or it was changed.");
+                (Outcome::Invalid, text)
+            }
+        };
+        Report {
+            outcome,
+            trust,
+            summary,
+            key: info
+                .map(|info| info.fingerprint.clone())
+                .or_else(|| checked.issuer.clone()),
+            created: checked.created,
+            intact: matches!(
+                checked.verdict,
+                Verdict::Valid | Verdict::Revoked | Verdict::Expired
+            ),
+        }
+    }
+
     fn describe_ssh(&self, checked: &ssh_signature::Checked, expected: &str) -> Result<Report> {
         let names = self.allowed.names(checked);
-        let own = self
+        let here = self
             .ssh
             .list()?
             .into_iter()
             // The public keys of others can be in the same folder.
             .filter(|key| key.private != PrivatePart::Missing)
             .find(|key| key.fingerprint == checked.fingerprint);
+        let is_own = is_own_ssh(&self.paths, &checked.fingerprint);
+        let is_unconfirmed = here.is_some() && !is_own;
+        let contact = self.contact(Kind::Ssh, &checked.fingerprint);
+        let (trust, name) = match (contact, names.first(), here) {
+            (Some((name, Trust::Rejected)), ..) => (Standing::Rejected, name),
+            (_, Some(name), _) => (Standing::Allowed, printable(name)),
+            (_, _, Some(key)) if is_own => {
+                let name = format!("your SSH key {}", printable(&key.name));
+                (Standing::Own, name)
+            }
+            (Some((name, Trust::Verified)), ..) if self.contacts_sign => (Standing::Verified, name),
+            (Some((name, _)), ..) => (Standing::Unverified, name),
+            (None, _, Some(key)) => {
+                let name = format!("the SSH key {}", printable(&key.name));
+                (Standing::Unverified, name)
+            }
+            _ => (Standing::Unknown, String::new()),
+        };
         let (outcome, summary) = if !checked.valid && checked.namespace != expected {
             let made_for = printable(&checked.namespace);
             let text = format!("Made for the purpose `{made_for}`, not `{expected}`.");
@@ -189,18 +313,18 @@ impl KnownKeys {
         } else if !checked.valid {
             let text = "WRONG signature. This was changed, or another file was signed.";
             (Outcome::Invalid, text.to_owned())
-        } else if let Some(name) = names.first() {
-            let text = format!("Valid signature by {}.", printable(name));
-            (Outcome::Valid, text)
-        } else if let Some(key) = own {
-            let text = format!("Valid signature by your SSH key {}.", printable(&key.name));
-            (Outcome::Valid, text)
-        } else {
+        } else if trust == Standing::Unknown {
             let text = "Intact, but the key is neither yours nor in your list of allowed signers.";
             (Outcome::UnknownKey, text.to_owned())
+        } else if trust == Standing::Unverified && is_unconfirmed {
+            let text = format!("Valid signature by {name}, but it is not verified. {SSH_HINT}");
+            (Outcome::UnknownKey, text)
+        } else {
+            describe_valid(trust, &name)
         };
         Ok(Report {
             outcome,
+            trust,
             summary,
             key: Some(checked.fingerprint.clone()),
             created: None,
@@ -222,13 +346,13 @@ impl KnownKeys {
             return Ok(vec![self.describe_ssh(&checked, namespace)?]);
         }
         let checked = message::verify(signature, open, &self.pgp)?;
-        Ok(checked.iter().map(describe_pgp).collect())
+        Ok(checked.iter().map(|c| self.describe_pgp(c)).collect())
     }
 
     /// Checks readable text with a signature below it. Returns the text.
     pub fn verify_text(&self, text: &str) -> Result<(Vec<Report>, String)> {
         let (checked, text) = message::verify_text(text, &self.pgp)?;
-        Ok((checked.iter().map(describe_pgp).collect(), text))
+        Ok((checked.iter().map(|c| self.describe_pgp(c)).collect(), text))
     }
 
     /// Opens a message and checks the signatures in it. The output must be
@@ -241,7 +365,7 @@ impl KnownKeys {
         output: &mut impl Write,
     ) -> Result<Vec<Report>> {
         let checked = sealed.open(openers, passwords, &self.pgp, output)?;
-        Ok(checked.iter().map(describe_pgp).collect())
+        Ok(checked.iter().map(|c| self.describe_pgp(c)).collect())
     }
 }
 
@@ -252,7 +376,20 @@ impl KnownKeys {
 pub fn keys_for(sealed: &message::Sealed<'_>, keys: &KeyStore) -> Result<Vec<KeyEntry>> {
     let mut locked = Vec::new();
     let mut open = None;
+    let mut on_card = None;
     for entry in keys.list()?.keys {
+        if let Some(place) = cards::opening_card(sealed, keys, &entry)? {
+            let id = &entry.info.fingerprint;
+            if sealed
+                .named_parts(&keys.public_key(id)?)
+                .contains(&place.part)
+            {
+                on_card.get_or_insert(entry);
+            } else {
+                locked.push(entry);
+            }
+            continue;
+        }
         if entry.secret == SecretPart::Missing {
             continue;
         }
@@ -271,12 +408,18 @@ pub fn keys_for(sealed: &message::Sealed<'_>, keys: &KeyStore) -> Result<Vec<Key
             open = Some(entry);
         }
     }
-    Ok(open.map_or(locked, |entry| vec![entry]))
+    // A key that is here is less work than a card.
+    Ok(open.or(on_card).map_or(locked, |entry| vec![entry]))
 }
 
-/// Whether a key can sign now.
+/// Whether a key can sign now, with a secret that is stored here.
 pub fn can_sign(key: &KeyEntry) -> bool {
     key.secret != SecretPart::Missing && key.info.status(now()) == Status::Valid
+}
+
+/// Whether a key can sign now, perhaps with a card.
+pub fn can_sign_somehow(key: &KeyEntry) -> bool {
+    can_sign(key) || (!key.on_card.is_empty() && key.info.status(now()) == Status::Valid)
 }
 
 /// Purpose of SSH signatures when the user does not name one.
@@ -338,9 +481,18 @@ pub fn write_file<T>(
 mod tests {
     use super::*;
 
+    #[test]
+    fn text_from_others_cannot_control_the_terminal() {
+        assert_eq!(printable("a\u{1b}[2J\n"), "a\u{fffd}[2J\u{fffd}");
+        let lines = "one\r\n\ttwo\rthree\u{1b}]0;\u{7}\u{9b}\n";
+        let expected = "one\n\ttwo\u{fffd}three\u{fffd}]0;\u{fffd}\u{fffd}\n";
+        assert_eq!(printable_lines(lines), expected);
+    }
+
     fn report(outcome: Outcome) -> Report {
         Report {
             outcome,
+            trust: Standing::Unknown,
             summary: String::new(),
             key: None,
             created: None,

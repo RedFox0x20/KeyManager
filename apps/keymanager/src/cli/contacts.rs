@@ -1,0 +1,443 @@
+//! `keymanager contacts`: other people, their keys, and whom to trust.
+
+use super::{Context, Exit};
+use crate::contacts::{
+    Candidate, Notice, Search, add, allow_signing, compare, export, grouped, is_allowed_signer,
+    open_book, publish, read_candidates, remove, set_trust,
+};
+use crate::dates;
+use crate::messages::printable;
+use anyhow::{Context as _, Result, bail};
+use clap::{ArgGroup, Args, Subcommand};
+use km_core::algorithm::Strength;
+use km_discovery::contacts::{Contact, ContactKey, Kind, Trust};
+use km_discovery::forge::{GITHUB, GITLAB};
+use km_discovery::server::Server;
+use km_pgp::store::KeyStore;
+use serde::Serialize;
+use std::fmt::Write as _;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+/// CONTACT is a name, a mail address, or a part of them. KEY is a complete
+/// fingerprint; it can be left out when there is only one key.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// List all people with their keys
+    List,
+    /// Show a person with all keys
+    Show { contact: String },
+    /// Add a person, or more details to one
+    Add {
+        name: String,
+        /// Mail address; can be repeated
+        #[arg(long = "address", value_name = "ADDRESS")]
+        addresses: Vec<String>,
+        /// Recipient for files in the format of age; can be repeated
+        #[arg(long = "age", value_name = "RECIPIENT", allow_hyphen_values = false)]
+        recipients: Vec<String>,
+    },
+    /// Look for keys on a server
+    Find(Find),
+    /// Add public keys from a file to a person, who is created if necessary
+    Import {
+        name: String,
+        /// OpenPGP keys, SSH keys or age recipients, or `-` for standard input
+        file: PathBuf,
+    },
+    /// State that you compared a fingerprint with its owner
+    Trust {
+        contact: String,
+        key: Option<String>,
+        /// The fingerprint as you got it from the owner. It must be the same
+        #[arg(long, value_name = "FINGERPRINT", conflicts_with = "key")]
+        fingerprint: Option<String>,
+        /// Also let git and ssh-keygen accept signatures by this SSH key
+        #[arg(long)]
+        allow_signing: bool,
+        /// Take the statement back
+        #[arg(long, conflicts_with_all = ["fingerprint", "allow_signing"])]
+        withdraw: bool,
+    },
+    /// Warn about everything that is signed with a key
+    Reject {
+        contact: String,
+        key: Option<String>,
+    },
+    /// Remove a person, or only one key
+    Remove {
+        contact: String,
+        /// Fingerprint of the key
+        #[arg(long)]
+        key: Option<String>,
+    },
+    /// Send your own public OpenPGP key to a server, which cannot be undone
+    Publish {
+        /// Fingerprint, key ID or a part of the name
+        key: String,
+        /// The server, such as keys.openpgp.org
+        #[arg(long, value_name = "HOST")]
+        server: Server,
+    },
+    /// Print the public keys of a person
+    Export { contact: String },
+}
+
+/// Nothing is stored without `--import`.
+#[derive(Debug, Args)]
+#[command(group = ArgGroup::new("what").required(true).args(["query", "github", "gitlab", "account"]))]
+pub struct Find {
+    /// A mail address, which asks its own domain, or a fingerprint
+    query: Option<String>,
+    /// SSH keys of a GitHub account
+    #[arg(long, value_name = "USER", conflicts_with = "server")]
+    github: Option<String>,
+    /// SSH keys of a GitLab account
+    #[arg(long, value_name = "USER", conflicts_with = "server")]
+    gitlab: Option<String>,
+    /// SSH keys of an account on another server of this kind
+    #[arg(long, value_name = "USER", requires = "server")]
+    account: Option<String>,
+    /// Ask this server. For fingerprints the default is keys.openpgp.org
+    #[arg(long, value_name = "HOST")]
+    server: Option<Server>,
+    /// Add what was found to the contacts
+    #[arg(long)]
+    import: bool,
+    /// Name of the contact. Default: the name on the key
+    #[arg(long, value_name = "CONTACT", requires = "import")]
+    name: Option<String>,
+    /// Add only the key with this fingerprint
+    #[arg(long, value_name = "FINGERPRINT", requires = "import")]
+    key: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CandidateRow<'a> {
+    kind: Kind,
+    id: &'a str,
+    name: Option<&'a str>,
+    algorithm: Option<&'a str>,
+    strength: Option<&'static str>,
+    source: &'a str,
+    problem: Option<&'a str>,
+    warning: Option<String>,
+}
+
+fn describe_key(key: &ContactKey, cx: &Context) -> String {
+    let mut text = format!(
+        "{:<8} {}\n         {}",
+        key.kind.label(),
+        grouped(key),
+        key.trust.label()
+    );
+    // Writing to a string cannot fail.
+    if !key.source.is_empty() {
+        let source = printable(&key.source);
+        let _ = write!(text, ", from {source} on {}", dates::format(key.added));
+    }
+    if is_allowed_signer(&cx.paths, key) {
+        text += ", in the list of allowed signers";
+    }
+    text + "\n"
+}
+
+fn describe(contact: &Contact, cx: &Context) -> String {
+    let mut text = format!("{}\n", printable(&contact.name));
+    for address in &contact.addresses {
+        let _ = writeln!(text, "Address  {}", printable(address));
+    }
+    for key in &contact.keys {
+        text += &describe_key(key, cx);
+    }
+    if contact.keys.is_empty() {
+        text += "No keys yet\n";
+    }
+    text
+}
+
+fn show(name: &str, cx: &Context) -> Result<()> {
+    let book = open_book(&cx.paths)?;
+    let contact = book.find(name)?;
+    cx.out.print(contact, &describe(contact, cx))
+}
+
+fn describe_candidate(candidate: &Candidate) -> String {
+    let key = &candidate.key;
+    let mut text = format!("{:<8} {}\n", key.kind.label(), grouped(key));
+    if let Some(name) = &candidate.name {
+        let _ = writeln!(text, "         {}", printable(name));
+    }
+    let strength = candidate.strength.map_or("Unknown", Strength::label);
+    let algorithm = candidate.algorithm.as_deref().unwrap_or("algorithm");
+    let _ = writeln!(text, "         {algorithm}, {strength}");
+    if let Some(problem) = &candidate.problem {
+        let _ = writeln!(text, "         {problem}");
+    }
+    text
+}
+
+/// Shows what was found, and tells whether any of it is suspicious.
+fn preview(
+    candidates: &[Candidate],
+    name: Option<&str>,
+    print: bool,
+    cx: &Context,
+) -> Result<bool> {
+    let book = open_book(&cx.paths)?;
+    let notices: Vec<_> = candidates.iter().map(|c| compare(&book, name, c)).collect();
+    if print {
+        let rows = candidates.iter().zip(&notices).map(|(candidate, notice)| {
+            let key = &candidate.key;
+            CandidateRow {
+                kind: key.kind,
+                id: &key.id,
+                name: candidate.name.as_deref(),
+                algorithm: candidate.algorithm.as_deref(),
+                strength: candidate.strength.map(Strength::id),
+                source: &key.source,
+                problem: candidate.problem.as_deref(),
+                warning: match notice {
+                    Some(Notice::Warning(text)) => Some(text.clone()),
+                    _ => None,
+                },
+            }
+        });
+        let rows: Vec<_> = rows.collect();
+        let text: String = candidates.iter().map(describe_candidate).collect();
+        cx.out.print(&rows, &text)?;
+    } else {
+        for candidate in candidates {
+            cx.message(describe_candidate(candidate).trim_end());
+        }
+    }
+    for notice in notices.iter().flatten() {
+        match notice {
+            Notice::Known(text) => cx.message(text),
+            Notice::Warning(text) => cx.message(&format!("WARNING: {text}")),
+        }
+    }
+    Ok(notices
+        .iter()
+        .any(|n| matches!(n, Some(Notice::Warning(_)))))
+}
+
+fn find(args: &Find, cx: &Context) -> Result<()> {
+    let account = |host: &str, user: &str| -> Result<Search> {
+        Ok(Search::Account(host.parse()?, user.to_owned()))
+    };
+    let search = match (&args.query, &args.github, &args.gitlab, &args.account) {
+        (Some(query), ..) => Search::new(query, args.server.clone())?,
+        (_, Some(user), ..) => account(GITHUB, user)?,
+        (_, _, Some(user), _) => account(GITLAB, user)?,
+        (_, _, _, Some(user)) => {
+            let server = args
+                .server
+                .clone()
+                .context("name the server with --server")?;
+            Search::Account(server, user.clone())
+        }
+        _ => bail!("say what to look for"),
+    };
+    cx.message(&format!("Asking {}…", search.servers()?));
+    let mut found = search.run()?;
+    if let Some(wanted) = &args.key {
+        let wanted: String = wanted.split_whitespace().collect();
+        found.retain(|candidate| candidate.key.id.eq_ignore_ascii_case(&wanted));
+        if found.is_empty() {
+            bail!("no key with this fingerprint was found");
+        }
+    }
+    if !args.import {
+        preview(&found, None, true, cx)?;
+        cx.message("Nothing was stored. Add --import to keep it.");
+        return Ok(());
+    }
+    // Different OpenPGP keys for one address: only one of them can be right.
+    if args.key.is_none() && found.iter().filter(|c| c.key.kind == Kind::OpenPgp).count() > 1 {
+        preview(&found, None, false, cx)?;
+        bail!("several keys were found; choose one with --key");
+    }
+    let suggested = found.first().map(Candidate::suggested_name);
+    let name = args.name.clone().or_else(|| {
+        // An existing person keeps the name that the user gave.
+        let book = open_book(&cx.paths).ok()?;
+        let owner = book.with_address(found.first()?.address.as_deref()?)?;
+        Some(owner.name.clone())
+    });
+    let name = name
+        .or(suggested.filter(|name| !name.is_empty()))
+        .context("the key has no name; choose one with --name")?;
+    preview(&found, Some(&name), false, cx)?;
+    cx.confirm(&format!("Add this to the contact {}?", printable(&name)))?;
+    store(&name, &[], &found, cx)
+}
+
+fn store(name: &str, addresses: &[String], found: &[Candidate], cx: &Context) -> Result<()> {
+    let added = add(&cx.paths, name, addresses, found)?;
+    if added.iter().any(|added| added.key.trust == Trust::Unknown) {
+        cx.message(
+            "Now compare the fingerprint with the owner, in person or by phone, and then run \
+             `keymanager contacts trust`.",
+        );
+    }
+    show(name, cx)
+}
+
+fn read(file: &Path) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    if file == Path::new("-") {
+        std::io::stdin().read_to_end(&mut data)?;
+    } else {
+        data = std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+    }
+    Ok(data)
+}
+
+/// The names of a person and the ID of a key.
+fn select(contact: &str, key: Option<&str>, cx: &Context) -> Result<(String, ContactKey)> {
+    let book = open_book(&cx.paths)?;
+    let contact = book.find(contact)?;
+    Ok((contact.name.clone(), contact.key(key)?.clone()))
+}
+
+fn trust(
+    contact: &str,
+    key: Option<&str>,
+    fingerprint: Option<&str>,
+    sign: bool,
+    cx: &Context,
+) -> Result<()> {
+    let (name, key) = select(contact, fingerprint.or(key), cx)?;
+    if key.trust != Trust::Verified {
+        if fingerprint.is_none() {
+            cx.message(&format!("{} key: {}", key.kind.label(), grouped(&key)));
+            let question = format!(
+                "Did {} confirm exactly this to you, in person or by phone?",
+                printable(&name)
+            );
+            cx.confirm(&question)?;
+        }
+        set_trust(&cx.paths, &name, &key.id, Trust::Verified)?;
+    }
+    if sign {
+        allow_signing(&cx.paths, &name, &key.id)?;
+    }
+    show(&name, cx)
+}
+
+pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
+    match command {
+        Command::List => {
+            let book = open_book(&cx.paths)?;
+            let texts: Vec<_> = book.contacts().iter().map(|c| describe(c, cx)).collect();
+            cx.out.print(book.contacts(), &texts.join("\n"))?;
+        }
+        Command::Show { contact } => show(contact, cx)?,
+        Command::Add {
+            name,
+            addresses,
+            recipients,
+        } => {
+            let keys = recipients.iter().map(|text| Candidate::age(text, "typed"));
+            let keys = keys.collect::<Result<Vec<_>>>()?;
+            preview(&keys, Some(name), false, cx)?;
+            add(&cx.paths, name, addresses, &keys)?;
+            show(name, cx)?;
+        }
+        Command::Find(args) => find(args, cx)?,
+        Command::Import { name, file } => {
+            let source = if file == Path::new("-") {
+                "standard input".to_owned()
+            } else {
+                file.display().to_string()
+            };
+            let keys = read_candidates(&read(file)?, &source)?;
+            if preview(&keys, Some(name), false, cx)? {
+                cx.confirm("Add it anyway?")?;
+            }
+            store(name, &[], &keys, cx)?;
+        }
+        Command::Trust {
+            contact,
+            key,
+            withdraw: true,
+            ..
+        } => {
+            let (name, key) = select(contact, key.as_deref(), cx)?;
+            set_trust(&cx.paths, &name, &key.id, Trust::Unknown)?;
+            warn_about_list(&key, cx);
+            show(&name, cx)?;
+        }
+        Command::Trust {
+            contact,
+            key,
+            fingerprint,
+            allow_signing,
+            ..
+        } => trust(
+            contact,
+            key.as_deref(),
+            fingerprint.as_deref(),
+            *allow_signing,
+            cx,
+        )?,
+        Command::Reject { contact, key } => {
+            let (name, key) = select(contact, key.as_deref(), cx)?;
+            set_trust(&cx.paths, &name, &key.id, Trust::Rejected)?;
+            warn_about_list(&key, cx);
+            show(&name, cx)?;
+        }
+        Command::Remove { contact, key } => {
+            let book = open_book(&cx.paths)?;
+            let contact = book.find(contact)?;
+            let what = match key {
+                Some(key) => format!("the key {} of {}", contact.key(Some(key))?.id, contact.name),
+                None => contact.name.clone(),
+            };
+            cx.confirm(&format!("Remove {}?", printable(&what)))?;
+            remove(&cx.paths, &contact.name, key.as_deref())?;
+            cx.message(&format!("Removed {}.", printable(&what)));
+            if contact.keys.iter().any(|key| key.kind == Kind::OpenPgp) {
+                cx.message("OpenPGP keys stay in the key list; see `keymanager pgp delete`.");
+            }
+        }
+        Command::Publish { key, server } => {
+            let key = KeyStore::new(cx.paths.openpgp()).find(key)?;
+            let names: Vec<_> = key
+                .info
+                .user_ids
+                .iter()
+                .map(|u| printable(&u.name))
+                .collect();
+            cx.message(&format!("{}\n{}", key.info.fingerprint, names.join("\n")));
+            cx.confirm(&format!(
+                "Send this key with its names and addresses to {server}? Everyone can see them \
+                 there, for good."
+            ))?;
+            cx.message(&format!("Contacting {server}…"));
+            publish(&cx.paths, server, &key.info.fingerprint)?;
+            cx.message(&format!(
+                "{server} accepted the key. Some servers show your name only after you confirm \
+                 your address there."
+            ));
+        }
+        Command::Export { contact } => {
+            let book = open_book(&cx.paths)?;
+            let text = export(&cx.paths, book.find(contact)?)?;
+            cx.out.print(&text, &text)?;
+        }
+    }
+    Ok(Exit::Success)
+}
+
+/// Other programs do not know what the user thinks of a key.
+fn warn_about_list(key: &ContactKey, cx: &Context) {
+    if is_allowed_signer(&cx.paths, key) {
+        let file = crate::messages::allowed_signers_file(&cx.paths);
+        cx.message(&format!(
+            "WARNING: git still accepts this key. Remove its line from {}.",
+            file.display()
+        ));
+    }
+}

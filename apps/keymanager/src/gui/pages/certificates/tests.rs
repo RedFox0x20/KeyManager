@@ -1,0 +1,391 @@
+//! Uses the page the way a person does, without a window.
+
+use super::super::{Page, Pages};
+use egui::{Key, Modifiers, OutputCommand, Role};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use km_core::algorithm::CertAlgorithm;
+use km_core::settings::Settings;
+use km_platform::paths::Paths;
+use km_testkit::pebble::Pebble;
+use km_testkit::{Sandbox, have_tools};
+use km_x509::issue::{Issuer, Subject, Template, Usage, now, root};
+use km_x509::manage::{self, NewKey, Stored};
+use km_x509::store::{PrivatePart, Store};
+
+struct Window {
+    harness: Harness<'static, Pages>,
+    store: Store,
+}
+
+impl Window {
+    fn new(sandbox: &Sandbox) -> Self {
+        let paths = Paths::below(sandbox.path());
+        let store = Store::new(paths.certificates());
+        let harness = Harness::builder()
+            .with_size([1100.0, 2000.0])
+            .with_max_steps(200)
+            .with_context_setup(crate::gui::theme::install_fonts)
+            .build_ui_state(
+                |ui, pages: &mut Pages| pages.show(ui, Page::Certificates),
+                Pages::new(paths, Settings::default()),
+            );
+        let mut window = Self { harness, store };
+        window.wait_for_label("Certificate to inspect");
+        window
+    }
+
+    #[track_caller]
+    fn wait(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        for _ in 0..3000 {
+            self.harness.run_steps(1);
+            if done(self) {
+                // Lets the new contents find their places.
+                self.harness.run_steps(3);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let nodes = self.harness.query_all_by(|node| node.value().is_some());
+        let texts: Vec<_> = nodes.filter_map(|n| n.accesskit_node().value()).collect();
+        panic!("this did not happen: {what}\n{}", texts.join("\n"));
+    }
+
+    #[track_caller]
+    fn wait_for_label(&mut self, text: &str) {
+        self.wait(text, |window| window.shows(text));
+    }
+
+    fn shows(&self, text: &str) -> bool {
+        self.harness
+            .query_all_by_label_contains(text)
+            .next()
+            .is_some()
+    }
+
+    /// Presses the button whose text ends like this, after its symbol.
+    #[track_caller]
+    fn press(&mut self, label: &str) {
+        let has_label = |node: &egui_kittest::Node<'_>| {
+            let text = node.accesskit_node().label().unwrap_or_default();
+            text.rsplit("  ").next() == Some(label)
+        };
+        // The last one is on top, in the dialog.
+        self.harness
+            .query_all_by_role(Role::Button)
+            .rfind(has_label)
+            .unwrap_or_else(|| panic!("no button {label}"))
+            .click();
+        self.harness.run_steps(3);
+    }
+
+    /// Replaces the text of a field.
+    #[track_caller]
+    fn fill(&mut self, label: &str, text: &str) {
+        let field = |harness: &Harness<'static, Pages>, act: &dyn Fn(egui_kittest::Node<'_>)| {
+            let mut nodes = harness.query_all_by_label(label);
+            let is_field = |node: &egui_kittest::Node<'_>| {
+                let role = node.accesskit_node().role();
+                matches!(
+                    role,
+                    Role::TextInput | Role::MultilineTextInput | Role::PasswordInput
+                )
+            };
+            act(nodes
+                .rfind(is_field)
+                .unwrap_or_else(|| panic!("no field {label}")));
+        };
+        field(&self.harness, &|node| node.focus());
+        self.harness.run_steps(2);
+        self.harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        self.harness.run_steps(1);
+        field(&self.harness, &|node| node.type_text(text));
+        // A dialog needs some frames to fit its new contents.
+        self.harness.run_steps(6);
+    }
+
+    fn choose(&mut self, label: &str) {
+        self.harness.get_by_label(label).click();
+        self.harness.run_steps(3);
+    }
+
+    fn stored(&self, name: &str) -> Option<Stored> {
+        manage::find(&self.store, name).ok()
+    }
+
+    /// Creates a certificate and waits until it is there.
+    fn create(&mut self, open: &str, submit: &str, name: &str, fields: &[(&str, &str)]) {
+        self.press(open);
+        self.fill("Name in this list", name);
+        for (label, text) in fields {
+            self.fill(label, text);
+        }
+        self.press(submit);
+        self.wait(name, |window| {
+            window.shows(&format!("  {name}")) && window.stored(name).is_some()
+        });
+    }
+}
+
+fn key<'a>(name: &'a str) -> NewKey<'a> {
+    NewKey {
+        name,
+        algorithm: CertAlgorithm::EcdsaP256,
+        passphrase: None,
+    }
+}
+
+fn template(name: &str) -> Template {
+    Template {
+        names: vec![name.parse().unwrap()],
+        usages: vec![Usage::Server],
+        not_after: now() + 86_400 * 30,
+        ..Template::default()
+    }
+}
+
+/// Creates an authority without a passphrase.
+fn authority(store: &Store) -> Issuer {
+    let subject = Subject {
+        common_name: "Test root".to_owned(),
+        ..Subject::default()
+    };
+    let end = now() + 86_400 * 365;
+    manage::create_authority(store, &key("root"), None, &subject, end, None).unwrap();
+    manage::open_authority(store, "root", None).unwrap()
+}
+
+#[test]
+fn own_authority_issues_and_revokes_a_certificate() {
+    let sandbox = Sandbox::new();
+    let mut window = Window::new(&sandbox);
+    let secret = [("Passphrase", "one"), ("Repeat the passphrase", "one")];
+    window.create("New authority", "Create authority", "home", &secret);
+    let home = window.stored("home").unwrap();
+    assert!(home.can_issue());
+    assert_eq!(home.entry.private, PrivatePart::Encrypted);
+
+    // The authority is suggested as the issuer, and its passphrase is needed.
+    let fields = [
+        ("Valid for", "www.example.org, 10.0.0.1"),
+        ("Passphrase of the authority", "one"),
+        ("Passphrase", "two"),
+        ("Repeat the passphrase", "two"),
+    ];
+    window.create("New certificate", "Create certificate", "web", &fields);
+    let web = window.stored("web").unwrap();
+    let info = web.certificate.unwrap();
+    assert_eq!(info.issuer, home.certificate.unwrap().subject);
+    assert_eq!(info.names, ["www.example.org", "10.0.0.1"]);
+    assert!(info.key.strength.unwrap().is_quantum_safe());
+
+    window.press("web");
+    window.press("Check");
+    window.wait_for_label("Trusted.");
+    window.press("Revoke");
+    window.fill("Passphrase of the authority", "wrong");
+    window.press("Revoke");
+    window.wait("the work ends", |w| {
+        w.harness.state().certificates.work.is_none()
+    });
+    assert!(window.stored("web").unwrap().revoked.is_none());
+    window.wait_for_label("  Revoke");
+    window.press("Revoke");
+    window.fill("Passphrase of the authority", "one");
+    window.press("Revoke");
+    window.wait("revoked", |w| w.stored("web").unwrap().revoked.is_some());
+    window.wait_for_label("Revoked: ");
+    window.press("Check");
+    window.wait_for_label("NOT valid.");
+}
+
+#[test]
+fn time_until_the_next_list_is_limited() {
+    let sandbox = Sandbox::new();
+    authority(&Store::new(Paths::below(sandbox.path()).certificates()));
+    let mut window = Window::new(&sandbox);
+    window.wait_for_label("  root");
+    window.press("root");
+    window.press("New revocation list");
+    window.fill("Days until the next revocation list", "4294967295");
+    assert!(window.shows("from 1 to 3650"));
+    window.fill("Days until the next revocation list", "3650");
+    assert!(!window.shows("from 1 to 3650"));
+}
+
+#[test]
+fn deleting_a_key_needs_its_name() {
+    let sandbox = Sandbox::new();
+    authority(&Store::new(Paths::below(sandbox.path()).certificates()));
+    let mut window = Window::new(&sandbox);
+    window.wait_for_label("  root");
+    window.press("root");
+    window.press("Delete");
+    window.press("Delete permanently");
+    assert!(window.stored("root").is_some());
+    window.fill("Type the name to confirm", "root");
+    window.press("Delete permanently");
+    window.wait("deleted", |w| w.stored("root").is_none());
+}
+
+#[test]
+fn request_is_signed_and_its_certificate_added() {
+    let sandbox = Sandbox::new();
+    let theirs = Store::new(sandbox.path().join("theirs"));
+    let mut asked = template("a.example.org");
+    asked.subject.common_name = "Boss".to_owned();
+    let request = manage::create_request(&theirs, &key("web"), &asked).unwrap();
+    authority(&Store::new(Paths::below(sandbox.path()).certificates()));
+    let mut window = Window::new(&sandbox);
+    window.wait_for_label("  root");
+    window.press("root");
+    window.press("Sign request");
+    window.fill("Request", &request);
+    window.press("Continue");
+    window.wait_for_label("The request holds this.");
+    window.fill("Name in this list", "guest");
+    window.fill("Valid for", "b.example.org");
+    window.press("Sign");
+    window.wait("signed", |w| w.stored("guest").is_some());
+    let guest = window.stored("guest").unwrap();
+    assert_eq!(guest.entry.private, PrivatePart::Missing);
+    // The name in the request is not taken over silently with other names.
+    let subject = &guest.certificate.as_ref().unwrap().subject;
+    assert_eq!(subject, "CN=b.example.org");
+    let certificates = km_x509::inspect::read_certificates(guest.entry.chain.as_bytes()).unwrap();
+    manage::complete_request(&theirs, "web", certificates).unwrap();
+}
+
+#[test]
+fn pasted_certificate_is_shown_and_checked() {
+    let sandbox = Sandbox::new();
+    let store = Store::new(Paths::below(sandbox.path()).certificates());
+    let issuer = authority(&store);
+    let made = manage::create_certificate(&store, &key("web"), Some(&issuer), &template("b.org"));
+    let mut window = Window::new(&sandbox);
+    window.fill("Certificate to inspect", &made.unwrap().chain);
+    window.fill("Has to be valid for", "b.org");
+    window.press("Inspect");
+    window.wait_for_label("Trusted.");
+    assert!(window.shows("ECDSA P-256"));
+    // The result is not about the new name.
+    window.fill("Has to be valid for", "c.org");
+    assert!(!window.shows("Trusted."));
+    window.press("Inspect");
+    window.wait_for_label("NOT valid.");
+}
+
+/// Starts Pebble and enters it as the server of a new order.
+fn order(sandbox: &Sandbox, window: &mut Window, name: &str) -> Option<Pebble> {
+    if !have_tools(&["pebble", "pebble-challtestsrv"]) {
+        return None;
+    }
+    let pair = km_x509::ca::generate_key(CertAlgorithm::EcdsaP256).unwrap();
+    let subject = Subject {
+        common_name: "Pebble root".to_owned(),
+        ..Subject::default()
+    };
+    let made = root(&subject, &pair, now() + 86_400 * 30, None).unwrap();
+    let root = sandbox.write("root.pem", &made.chain);
+    let issuer = Issuer::new("root", &made.chain, pair.serialized_der()).unwrap();
+    let pair = km_x509::ca::generate_key(CertAlgorithm::EcdsaP256).unwrap();
+    let server = issuer.issue(&template("127.0.0.1"), &pair).unwrap();
+    let pebble = Pebble::start(sandbox, &server.chain, &pair.serialize_pem());
+    window.press("Order from public authority");
+    // Nobody is contacted before the user names a certificate.
+    assert!(window.shows("Let's Encrypt staging"));
+    window.choose("Another server");
+    window.fill("Address of its directory", &pebble.url());
+    window.fill("Root certificate", root.to_str().unwrap());
+    window.fill("Name in this list", name);
+    window.fill("Valid for", "a.example.org");
+    window.choose("Store without a passphrase (less secure)");
+    assert!(window.shows("The next step contacts 127.0.0.1"));
+    Some(pebble)
+}
+
+/// Presses the button that names the server.
+fn contact(window: &mut Window) {
+    let button = window.harness.get_by_label_contains("Contact 127.0.0.1");
+    button.click();
+    window.harness.run_steps(3);
+}
+
+fn accept(window: &mut Window) {
+    contact(window);
+    window.wait_for_label("step 2 of 3");
+    window.press("Order certificate");
+    assert!(window.shows("step 2 of 3"), "the terms were not accepted");
+    window.choose("I accept the terms of service");
+    window.press("Order certificate");
+}
+
+#[test]
+fn certificate_is_ordered_and_renewed_over_http() {
+    let sandbox = Sandbox::new();
+    let mut window = Window::new(&sandbox);
+    let Some(pebble) = order(&sandbox, &mut window, "shop") else {
+        return;
+    };
+    window.fill("Port", &pebble.http_port.to_string());
+    window.fill("Listen only at", "127.0.0.1");
+    accept(&mut window);
+    window.wait("ordered", |w| {
+        w.harness.state().certificates.order.is_none()
+    });
+    let serial = |window: &Window| window.stored("shop").unwrap().certificate.unwrap().serial;
+    let old = serial(&window);
+    window.wait_for_label("Ordered from 127.0.0.1");
+    window.press("Renew");
+    window.press("Renew now");
+    window.wait("renewed", |w| {
+        w.harness.state().certificates.order.is_none()
+    });
+    assert_ne!(serial(&window), old);
+}
+
+#[test]
+fn dns_records_are_shown_and_awaited() {
+    let sandbox = Sandbox::new();
+    let mut window = Window::new(&sandbox);
+    let Some(pebble) = order(&sandbox, &mut window, "shop") else {
+        return;
+    };
+    window
+        .harness
+        .get_by_role_and_label(Role::ComboBox, "How to prove that the names are yours")
+        .click();
+    window.harness.run_steps(3);
+    window.press("I add DNS records");
+    accept(&mut window);
+    window.wait_for_label("Add these TXT records");
+    window.press("Give up");
+    window.wait_for_label("step 1 of 3");
+    assert!(window.stored("shop").is_none());
+
+    // There is an account now, so the terms are not shown again.
+    contact(&mut window);
+    window.wait_for_label("Add these TXT records");
+    let mut copied = Vec::new();
+    for label in ["Copy name", "Copy value"] {
+        let button = window.harness.get_by_label_contains(label);
+        button.click();
+        for _ in 0..5 {
+            window.harness.step();
+            let commands = &window.harness.output().platform_output.commands;
+            copied.extend(commands.iter().filter_map(|command| match command {
+                OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            }));
+        }
+    }
+    let [name, value] = &copied[..] else {
+        panic!("{copied:?}");
+    };
+    pebble.add_record(name, value);
+    window.press("The records are in place");
+    window.wait("ordered", |w| {
+        w.harness.state().certificates.order.is_none()
+    });
+    assert!(window.stored("shop").unwrap().order.is_some());
+}

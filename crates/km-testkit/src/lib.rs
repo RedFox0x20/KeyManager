@@ -8,6 +8,8 @@
     reason = "test support should fail loudly"
 )]
 
+pub mod pebble;
+
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -100,9 +102,17 @@ impl Sandbox {
             .stderr(Stdio::piped())
             .spawn()
             .expect("tool starts");
-        // A tool that rejects its input may exit before reading all of it.
-        let _ = child.stdin.take().unwrap().write_all(stdin);
-        child.wait_with_output().unwrap()
+        let mut input = child.stdin.take().unwrap();
+        // Written while the output is read: a tool that answers before its
+        // input ends would block once a pipe is full, and so would we.
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // A tool that rejects its input may exit before reading all of
+                // it.
+                let _ = input.write_all(stdin);
+            });
+            child.wait_with_output().unwrap()
+        })
     }
 
     /// Runs a tool that must succeed and returns its standard output.
@@ -128,5 +138,20 @@ impl Drop for Sandbox {
         if self.path().join("private-keys-v1.d").exists() && find_tool("gpgconf").is_some() {
             let _ = self.command("gpgconf").args(["--kill", "all"]).output();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_input_passes_through_a_tool() {
+        if !have_tools(&["cat"]) {
+            return;
+        }
+        let input: Vec<u8> = (0..=u8::MAX).cycle().take(1024 * 1024).collect();
+        let output = Sandbox::new().run_ok::<&str>("cat", &[], &input);
+        assert!(output == input, "cat returned {} bytes", output.len());
     }
 }

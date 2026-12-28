@@ -11,6 +11,8 @@ use std::process::{Command, Stdio};
 
 /// Name of the program that git calls for OpenPGP signatures.
 pub const GPG_PROGRAM: &str = "km-gpg";
+/// Name of the program that git calls for signatures with certificates.
+pub const GPGSM_PROGRAM: &str = "km-gpgsm";
 
 /// Git could not be set up.
 #[derive(Debug, thiserror::Error)]
@@ -61,6 +63,8 @@ pub enum Key {
     },
     /// An OpenPGP key, by its fingerprint.
     OpenPgp(String),
+    /// A certificate, by its name in the store.
+    Certificate(String),
 }
 
 /// A setting that differs from what is needed.
@@ -220,7 +224,8 @@ impl Git {
 
     /// Finds out what has to change so that git signs with this key.
     ///
-    /// `program` is the command for OpenPGP signatures. `signers` is the usual
+    /// `program` is the command that makes and checks signatures, which SSH keys
+    /// do not need. `signers` is the usual
     /// list of people whose SSH signatures are accepted, which is used unless
     /// git has another one.
     ///
@@ -255,6 +260,11 @@ impl Git {
                 if self.get(scope, "gpg.openpgp.program")?.is_some() {
                     set("gpg.openpgp.program", program)?;
                 }
+            }
+            Key::Certificate(name) => {
+                set("gpg.format", "x509")?;
+                set("user.signingkey", name)?;
+                set("gpg.x509.program", program)?;
             }
             Key::Ssh { file, public_key } => {
                 set("gpg.format", "ssh")?;

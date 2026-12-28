@@ -11,8 +11,12 @@ struct Palette {
     card: Color32,
     hover: Color32,
     border: Color32,
+    /// Outline of buttons, fields and boxes to tick.
+    control: Color32,
     text: Color32,
     muted: Color32,
+    warning: Color32,
+    error: Color32,
 }
 
 const DARK: Palette = Palette {
@@ -21,8 +25,11 @@ const DARK: Palette = Palette {
     card: Color32::from_rgb(30, 34, 46),
     hover: Color32::from_rgb(41, 46, 62),
     border: Color32::from_rgb(48, 54, 72),
+    control: Color32::from_rgb(104, 113, 140),
     text: Color32::from_rgb(226, 230, 240),
     muted: Color32::from_rgb(160, 168, 188),
+    warning: Color32::from_rgb(245, 190, 100),
+    error: Color32::from_rgb(255, 128, 128),
 };
 
 const LIGHT: Palette = Palette {
@@ -31,8 +38,11 @@ const LIGHT: Palette = Palette {
     card: Color32::from_rgb(255, 255, 255),
     hover: Color32::from_rgb(228, 232, 242),
     border: Color32::from_rgb(212, 217, 230),
+    control: Color32::from_rgb(128, 136, 158),
     text: Color32::from_rgb(30, 34, 46),
     muted: Color32::from_rgb(88, 96, 117),
+    warning: Color32::from_rgb(124, 62, 0),
+    error: Color32::from_rgb(180, 20, 32),
 };
 
 const fn palette(dark: bool) -> &'static Palette {
@@ -108,9 +118,8 @@ pub fn accent(appearance: &Appearance) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-/// Black or white, whichever is easier to read on `background`.
-pub fn readable_on(background: Color32) -> Color32 {
-    // Relative luminance as defined by WCAG 2.
+/// Relative luminance as defined by WCAG 2.
+fn luminance(color: Color32) -> f32 {
     let channel = |value: u8| {
         let value = f32::from(value) / 255.0;
         if value <= 0.04045 {
@@ -119,15 +128,75 @@ pub fn readable_on(background: Color32) -> Color32 {
             ((value + 0.055) / 1.055).powf(2.4)
         }
     };
-    let luminance = 0.2126 * channel(background.r())
-        + 0.7152 * channel(background.g())
-        + 0.0722 * channel(background.b());
+    0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
+}
+
+/// Contrast between two colours as defined by WCAG 2, from 1 to 21.
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Contrast that symbols and borders need, according to WCAG 2.
+pub const ENOUGH_CONTRAST: f32 = 3.0;
+
+/// Lowest contrast between a colour and the backgrounds of one theme.
+pub fn contrast_in_theme(color: Color32, dark: bool) -> f32 {
+    let colors = palette(dark);
+    [colors.window, colors.panel, colors.card]
+        .into_iter()
+        .map(|background| contrast(color, background))
+        .fold(f32::INFINITY, f32::min)
+}
+
+/// The most similar shade of a colour that is easy to see in light and dark.
+pub fn readable_shade(color: Color32) -> Color32 {
+    let fits = |color| {
+        contrast_in_theme(color, true) >= ENOUGH_CONTRAST
+            && contrast_in_theme(color, false) >= ENOUGH_CONTRAST
+    };
+    let mixes = (0..=100_u8).flat_map(|percent| {
+        let share = f32::from(percent) / 100.0;
+        [Color32::BLACK, Color32::WHITE].map(|end| color.lerp_to_gamma(end, share))
+    });
+    mixes.into_iter().find(|&mix| fits(mix)).unwrap_or(color)
+}
+
+/// Black or white, whichever is easier to read on `background`.
+pub fn readable_on(background: Color32) -> Color32 {
     // At this luminance the contrast with black and with white is the same.
-    if luminance > 0.179 {
+    if luminance(background) > 0.179 {
         Color32::BLACK
     } else {
         Color32::WHITE
     }
+}
+
+/// Draws a frame around the control that has the keyboard focus. The colour of
+/// text stands out from every background and accent colour.
+pub fn show_focus(ctx: &egui::Context) {
+    let by_keyboard = ctx.memory(|memory| {
+        memory
+            .focused_via()
+            .is_some_and(|direction| direction != egui::FocusDirection::None)
+    });
+    let focused = ctx.memory(|memory| memory.focused());
+    let Some(control) = focused
+        .filter(|_| by_keyboard)
+        .and_then(|id| ctx.read_response(id))
+    else {
+        return;
+    };
+    let style = ctx.global_style();
+    let visible = control.interact_rect.expand(3.0);
+    ctx.layer_painter(control.layer_id)
+        .with_clip_rect(visible)
+        .rect_stroke(
+            control.rect,
+            style.visuals.widgets.inactive.corner_radius,
+            Stroke::new(2.0, style.visuals.strong_text_color()),
+            egui::StrokeKind::Outside,
+        );
 }
 
 fn visuals(dark: bool, appearance: &Appearance) -> Visuals {
@@ -148,6 +217,8 @@ fn visuals(dark: bool, appearance: &Appearance) -> Visuals {
     visuals.extreme_bg_color = colors.window;
     visuals.faint_bg_color = colors.card;
     visuals.weak_text_color = Some(colors.muted);
+    visuals.warn_fg_color = colors.warning;
+    visuals.error_fg_color = colors.error;
     visuals.hyperlink_color = accent;
     visuals.selection.bg_fill = accent;
     visuals.selection.stroke = Stroke::new(1.0, readable_on(accent));
@@ -156,10 +227,10 @@ fn visuals(dark: bool, appearance: &Appearance) -> Visuals {
     let widgets = &mut visuals.widgets;
     for (widget, fill, border) in [
         (&mut widgets.noninteractive, colors.panel, colors.border),
-        (&mut widgets.inactive, colors.card, colors.border),
+        (&mut widgets.inactive, colors.card, colors.control),
         (&mut widgets.hovered, colors.hover, accent),
         (&mut widgets.active, colors.hover, accent),
-        (&mut widgets.open, colors.hover, colors.border),
+        (&mut widgets.open, colors.hover, colors.control),
     ] {
         widget.bg_fill = fill;
         widget.weak_bg_fill = fill;
@@ -181,7 +252,7 @@ pub fn strength_colors(strength: Strength, visuals: &Visuals) -> (Color32, Color
     let (dark, light) = match strength {
         Strength::PostQuantum => ((94, 224, 160), (14, 104, 62)),
         Strength::Hybrid => ((120, 200, 255), (10, 88, 146)),
-        Strength::Classical => ((245, 190, 100), (130, 76, 0)),
+        Strength::Classical => ((245, 190, 100), (124, 62, 0)),
     };
     let (r, g, b) = if visuals.dark_mode { dark } else { light };
     let text = Color32::from_rgb(r, g, b);
@@ -200,6 +271,71 @@ mod tests {
     #[test]
     fn text_on_a_dark_accent_is_white() {
         assert_eq!(readable_on(Color32::from_rgb(30, 40, 120)), Color32::WHITE);
+    }
+
+    #[test]
+    fn black_and_white_have_the_highest_contrast() {
+        assert!((contrast(Color32::BLACK, Color32::WHITE) - 21.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn suggested_shades_are_visible_in_both_themes() {
+        for (r, g, b) in [
+            (255, 255, 0),
+            (0, 0, 60),
+            (255, 255, 255),
+            (0, 0, 0),
+            (9, 200, 90),
+        ] {
+            let shade = readable_shade(Color32::from_rgb(r, g, b));
+            for dark in [true, false] {
+                let contrast = contrast_in_theme(shade, dark);
+                assert!(contrast >= ENOUGH_CONTRAST, "{shade:?}: {contrast}");
+            }
+        }
+    }
+
+    #[test]
+    fn usual_accent_needs_no_change() {
+        let usual = accent(&Appearance::default());
+        assert_eq!(readable_shade(usual), usual);
+    }
+
+    #[test]
+    fn text_is_readable_in_both_themes() {
+        for colors in [&DARK, &LIGHT] {
+            for background in [colors.window, colors.panel, colors.card] {
+                assert!(contrast(colors.text, background) >= 7.0);
+                // Thin orange text looks paler than its contrast says.
+                assert!(contrast(colors.warning, background) >= 7.0);
+                for text in [colors.muted, colors.warning, colors.error] {
+                    assert!(contrast(text, background) >= 4.5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn controls_have_a_visible_outline() {
+        for colors in [&DARK, &LIGHT] {
+            for background in [colors.window, colors.panel, colors.card] {
+                assert!(contrast(colors.control, background) >= ENOUGH_CONTRAST);
+            }
+        }
+    }
+
+    #[test]
+    fn badges_are_readable_in_both_themes() {
+        for visuals in [Visuals::dark(), Visuals::light()] {
+            let colors = palette(visuals.dark_mode);
+            for strength in [Strength::PostQuantum, Strength::Hybrid, Strength::Classical] {
+                let (text, fill) = strength_colors(strength, &visuals);
+                for background in [colors.window, colors.panel, colors.card] {
+                    let contrast = contrast(text, background.blend(fill));
+                    assert!(contrast >= 4.5, "{strength:?}: {contrast}");
+                }
+            }
+        }
     }
 
     #[test]

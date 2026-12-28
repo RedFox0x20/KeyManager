@@ -1,0 +1,40 @@
+//! Remembers what the program did, on this computer only.
+
+use km_core::activity::Log;
+use km_core::settings::Settings;
+use km_platform::paths::Paths;
+
+/// The action that stands for a backup of all keys.
+pub const BACKED_UP: &str = "Created a backup";
+/// The action that stands for a key that a server now accepts.
+pub const INSTALLED_SSH_KEY: &str = "Installed an SSH key";
+
+/// Notes an action, such as `Created an SSH key`, and what it was done to.
+///
+/// Never pass secrets or the contents of messages. A failure to write is not
+/// reported, since it must not stop the action itself.
+pub fn record(paths: &Paths, action: &str, subject: &str) {
+    // Unreadable settings may say that nothing should be recorded.
+    let enabled = Settings::load(&paths.settings_file()).is_ok_and(|s| s.activity.enabled);
+    if enabled {
+        let _ = Log::new(paths.activity_log()).record(action, subject);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_recorded_once_it_is_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        record(&paths, "Created a key", "one");
+        let mut settings = Settings::default();
+        settings.activity.enabled = false;
+        settings.save(&paths.settings_file()).unwrap();
+        record(&paths, "Created a key", "two");
+        let entries = Log::new(paths.activity_log()).entries().unwrap();
+        assert_eq!(entries.len(), 1);
+    }
+}

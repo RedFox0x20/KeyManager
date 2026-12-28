@@ -1,4 +1,4 @@
-//! The small window in which the agent and `km-gpg` ask the user.
+//! The small window in which the agent, `km-gpg` and `ssh-keygen` ask the user.
 
 use super::theme;
 use super::widgets::{SecretInput, buttons, primary_button};
@@ -37,6 +37,32 @@ pub struct Dialog {
 enum Decision {
     Refused,
     Allowed(Option<SecretString>),
+}
+
+/// Asks for a passphrase or PIN. The labels are the title, the explanation, the
+/// name of the field and the button.
+fn ask_secret(
+    ui: &mut Ui,
+    input: &mut SecretInput,
+    focused: &mut bool,
+    [title, text, name, button]: [&str; 4],
+) -> Option<Decision> {
+    ui.heading(title);
+    ui.label(text);
+    ui.add_space(8.0);
+    let field = input.show(ui, name);
+    if !*focused {
+        field.request_focus();
+        *focused = true;
+    }
+    let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let ready = !input.is_empty();
+    let (cancel, go_on) = buttons(ui, button, ready);
+    if cancel || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        Some(Decision::Refused)
+    } else {
+        ((go_on || entered) && ready).then(|| Decision::Allowed(Some(input.take())))
+    }
 }
 
 impl Dialog {
@@ -82,24 +108,27 @@ impl Dialog {
                     .inner
                 }
                 Prompt::Passphrase(name) => {
-                    ui.heading("Passphrase needed");
-                    ui.label(format!("A signature with the key of {name} was requested."));
+                    let text = format!("A signature with the key of {name} was requested.");
+                    let field = &mut self.passphrase;
+                    let labels = ["Passphrase needed", &text, "Passphrase", "Sign"];
+                    ask_secret(ui, field, &mut self.focused, labels)
+                }
+                Prompt::Pin(question) => {
+                    let labels = ["PIN of the security key", question, "PIN", "Continue"];
+                    let decision = ask_secret(ui, &mut self.passphrase, &mut self.focused, labels);
                     ui.add_space(8.0);
-                    let field = self.passphrase.show(ui, "Passphrase");
-                    if !self.focused {
-                        field.request_focus();
-                        self.focused = true;
-                    }
-                    let entered =
-                        field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let ready = !self.passphrase.is_empty();
-                    let (cancel, sign) = buttons(ui, "Sign", ready);
-                    if cancel || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        Some(Decision::Refused)
-                    } else {
-                        ((sign || entered) && ready)
-                            .then(|| Decision::Allowed(Some(self.passphrase.take())))
-                    }
+                    let note = "After 8 wrong PINs in total, a security key blocks itself.";
+                    ui.label(RichText::new(note).weak());
+                    decision
+                }
+                Prompt::Touch(question) => {
+                    ui.heading("Touch your security key");
+                    ui.label(question);
+                    ui.add_space(8.0);
+                    let note = "This window closes by itself after the touch.";
+                    ui.label(RichText::new(note).weak());
+                    ui.add_space(8.0);
+                    ui.button("Close").clicked().then_some(Decision::Refused)
                 }
             };
         });

@@ -1,0 +1,783 @@
+//! Replaces an SSH key by a new one without losing access anywhere.
+//!
+//! The old key is removed from a server only after a login there with nothing
+//! but the new key. Progress is kept in a file without secrets, so the work
+//! can continue later.
+
+use crate::agent_client::{self, AgentError};
+use crate::authorized_keys::blob;
+use crate::config::{Document, EditError, Scope};
+use crate::login::{Login, path_option, try_login};
+use crate::session::{Client, Outcome, SessionError, TestReport, is_complete};
+use crate::store::{KeyEntry, StoreError, check_name};
+use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
+use km_platform::tools::background_command;
+use serde::{Deserialize, Serialize};
+use ssh_key::PrivateKey;
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::time::{Duration, Instant};
+
+/// Version of the file with the progress.
+const VERSION: u32 = 1;
+/// Folder next to the keys for those that are no longer used.
+const RETIRED: &str = "retired";
+/// How long to wait for `ssh-agent`.
+const AGENT_START: Duration = Duration::from_secs(5);
+
+/// Exit code of the script below when the new key is not in the file.
+const NEW_KEY_MISSING: i32 = 3;
+/// Removes the key on the first line of standard input from the account's
+/// authorized keys, if the one on the second line is there.
+///
+/// Contains no single quotes, because the remote shell gets it as `sh -c '…'`.
+const REMOVE_KEY: &str = "umask 077; f=~/.ssh/authorized_keys; \
+    if [ -L \"$f\" ]; then f=$(readlink -f \"$f\"); fi; \
+    read -r old && read -r new && [ -n \"$old\" ] && [ -n \"$new\" ] || exit 4; \
+    grep -qF -- \"$new\" \"$f\" || exit 3; \
+    t=$(mktemp \"$f.XXXXXX\") || exit 5; \
+    cp -p \"$f\" \"$t\" && { grep -vF -- \"$old\" \"$f\" > \"$t\"; [ $? -le 1 ]; } && \
+    grep -qF -- \"$new\" \"$t\" && mv -f \"$t\" \"$f\" || { rm -f \"$t\"; exit 5; }; echo keymanager-end";
+
+/// A step of a rotation failed.
+#[derive(Debug, thiserror::Error)]
+pub enum RotationError {
+    /// Nothing was started for this key.
+    #[error("no replacement of `{0}` is in progress")]
+    NotFound(String),
+    /// Both names lead to the same key.
+    #[error("the old and the new key are the same")]
+    SameKey,
+    /// The key is not the one the rotation was started with.
+    #[error("`{0}` is no longer the key that this replacement was started with")]
+    KeyChanged(String),
+    /// The file with the progress cannot be used.
+    #[error("cannot read {0}; it is damaged or from a newer version")]
+    Unreadable(PathBuf),
+    /// The server does not list the new key, so the old one stays.
+    #[error("the new key is not in the authorized keys on the server, so the old one stays there")]
+    NewKeyMissing,
+    /// The server ran something else than what we sent.
+    #[error(
+        "the server did not run the command that was sent, perhaps because the key may run only \
+         one command, or because the account offers no shell"
+    )]
+    NoCommand,
+    /// The list of keys on the server cannot be used.
+    #[error("~/.ssh/authorized_keys on the server cannot be read or changed")]
+    ListUnusable,
+    /// The old key is not where its restrictions could be read.
+    #[error(
+        "the old key is not in ~/.ssh/authorized_keys on the server, so its restrictions are \
+         unknown"
+    )]
+    OldKeyMissing,
+    /// Another file has the old key too.
+    #[error("the old key is in ~/.ssh/authorized_keys2 on the server, which is not supported")]
+    SecondList,
+    /// A line has a form that we do not know.
+    #[error("this line in the authorized keys on the server is not understood: {0}")]
+    LineNotUnderstood(String),
+    /// The remote command failed.
+    #[error("the old key could not be removed: {0}")]
+    Remove(String),
+    /// `ssh-agent` does not work.
+    #[error("cannot run ssh-agent: {0}")]
+    Agent(String),
+    /// The key at fault.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The host or OpenSSH is at fault.
+    #[error(transparent)]
+    Session(#[from] SessionError),
+    /// The configuration cannot hold the new name.
+    #[error(transparent)]
+    Config(#[from] EditError),
+    /// A file could not be written.
+    #[error(transparent)]
+    Write(#[from] WriteError),
+    /// A file could not be used.
+    #[error("cannot access {path}: {source}")]
+    Io {
+        /// The file.
+        path: PathBuf,
+        /// The underlying error.
+        source: io::Error,
+    },
+}
+
+impl From<AgentError> for RotationError {
+    fn from(error: AgentError) -> Self {
+        Self::Agent(error.to_string())
+    }
+}
+
+fn io_error(path: &Path) -> impl FnOnce(io::Error) -> RotationError {
+    let path = path.to_owned();
+    move |source| RotationError::Io { path, source }
+}
+
+/// How far the work on a host is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Step {
+    /// Nothing was done yet.
+    Waiting,
+    /// The new key was sent to the host, but not tried yet.
+    Installed,
+    /// Logging in with only the new key works.
+    Verified,
+    /// The old key is gone from the host.
+    Finished,
+}
+
+/// A host that accepts the old key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Host {
+    /// Name in the configuration, or `user@host`.
+    pub name: String,
+    /// How far the work is.
+    pub step: Step,
+}
+
+/// The replacement of one key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rotation {
+    version: u32,
+    /// Name of the key to replace.
+    pub old: String,
+    /// Its public key as one line.
+    pub old_public_key: String,
+    /// Name of its successor.
+    pub new: String,
+    /// The public key of the successor as one line.
+    pub new_public_key: String,
+    /// The hosts to work on.
+    pub hosts: Vec<Host>,
+    /// Hosts that the user wants to be left alone.
+    #[serde(default)]
+    skipped: Vec<String>,
+}
+
+impl Rotation {
+    /// Adds a host that was found, unless the user left it out.
+    pub fn add_found(&mut self, name: &str) {
+        if self.skipped.iter().all(|skipped| skipped != name) {
+            self.add_host(name);
+        }
+    }
+
+    /// Leaves a host out, also when it is found again.
+    pub fn skip_host(&mut self, name: &str) {
+        self.hosts.retain(|host| host.name != name);
+        if self.skipped.iter().all(|skipped| skipped != name) {
+            self.skipped.push(name.to_owned());
+        }
+    }
+
+    /// Adds a host, unless it is there already.
+    pub fn add_host(&mut self, name: &str) {
+        self.skipped.retain(|skipped| skipped != name);
+        if self.hosts.iter().all(|host| host.name != name) {
+            self.hosts.push(Host {
+                name: name.to_owned(),
+                step: Step::Waiting,
+            });
+        }
+    }
+
+    /// Notes how far the work on a host is.
+    pub fn set_step(&mut self, name: &str, step: Step) {
+        if let Some(host) = self.hosts.iter_mut().find(|host| host.name == name) {
+            host.step = step;
+        }
+    }
+
+    /// Whether every host works without the old key. Without any host, nobody
+    /// knows, so this is false.
+    pub fn is_finished(&self) -> bool {
+        !self.hosts.is_empty() && self.hosts.iter().all(|host| host.step == Step::Finished)
+    }
+
+    /// Makes sure that a stored key still is the one from the beginning.
+    ///
+    /// # Errors
+    /// Fails when it was replaced.
+    pub fn check_successor(&self, key: &KeyEntry) -> Result<(), RotationError> {
+        if blob(&key.public_key) == blob(&self.new_public_key) {
+            Ok(())
+        } else {
+            Err(RotationError::KeyChanged(self.new.clone()))
+        }
+    }
+}
+
+/// The replacements in progress, one file for each.
+#[derive(Debug, Clone)]
+pub struct Rotations {
+    dir: PathBuf,
+}
+
+impl Rotations {
+    /// Keeps the files in `dir`.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    fn path(&self, old: &str) -> Result<PathBuf, RotationError> {
+        check_name(old)?;
+        Ok(self.dir.join(format!("{old}.json")))
+    }
+
+    /// Starts to replace a key by another one that exists already.
+    ///
+    /// # Errors
+    /// Fails when both are the same, or the old one is being replaced already.
+    pub fn start(&self, old: &KeyEntry, new: &KeyEntry) -> Result<Rotation, RotationError> {
+        if blob(&old.public_key) == blob(&new.public_key) {
+            return Err(RotationError::SameKey);
+        }
+        let rotation = Rotation {
+            version: VERSION,
+            old: old.name.clone(),
+            old_public_key: old.public_key.clone(),
+            new: new.name.clone(),
+            new_public_key: new.public_key.clone(),
+            hosts: Vec::new(),
+            skipped: Vec::new(),
+        };
+        self.write(&rotation, Existing::Keep)?;
+        Ok(rotation)
+    }
+
+    fn write(&self, rotation: &Rotation, existing: Existing) -> Result<(), RotationError> {
+        let path = self.path(&rotation.old)?;
+        create_private_dir(&self.dir).map_err(io_error(&self.dir))?;
+        let text = serde_json::to_vec_pretty(rotation)
+            .map_err(io::Error::from)
+            .map_err(io_error(&path))?;
+        Ok(write_private(&path, &text, existing)?)
+    }
+
+    /// Changes what is stored, and returns the result. The window and the command
+    /// line may work on the same replacement, so this never writes back something
+    /// that was read earlier.
+    ///
+    /// # Errors
+    /// Fails when there is none or the file cannot be written.
+    pub fn update(
+        &self,
+        old: &str,
+        change: impl FnOnce(&mut Rotation),
+    ) -> Result<Rotation, RotationError> {
+        self.get(old)?;
+        // Ends when the file is closed.
+        let _lock = km_platform::fs::lock(&self.dir.join(".lock")).map_err(io_error(&self.dir))?;
+        let mut rotation = self.get(old)?;
+        change(&mut rotation);
+        self.write(&rotation, Existing::Replace)?;
+        Ok(rotation)
+    }
+
+    /// Finds the replacement of a key.
+    ///
+    /// # Errors
+    /// Fails when there is none or its file is damaged.
+    pub fn get(&self, old: &str) -> Result<Rotation, RotationError> {
+        let path = self.path(old)?;
+        let text = match std::fs::read(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(RotationError::NotFound(old.to_owned()));
+            }
+            Err(error) => return Err(io_error(&path)(error)),
+        };
+        serde_json::from_slice::<Rotation>(&text)
+            .ok()
+            .filter(|rotation| rotation.version == VERSION && rotation.old == old)
+            .ok_or(RotationError::Unreadable(path))
+    }
+
+    /// Lists all replacements, sorted by the name of the old key.
+    ///
+    /// # Errors
+    /// Fails when a file is damaged.
+    pub fn list(&self) -> Result<Vec<Rotation>, RotationError> {
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(io_error(&self.dir)(error)),
+        };
+        let mut names: Vec<_> = entries
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter_map(|name| name.strip_suffix(".json").map(str::to_owned))
+            .filter(|name| check_name(name).is_ok())
+            .collect();
+        names.sort_unstable();
+        names.iter().map(|name| self.get(name)).collect()
+    }
+
+    /// Forgets the progress. Both keys stay as they are.
+    ///
+    /// # Errors
+    /// Fails when there is none or the file cannot be removed.
+    pub fn forget(&self, old: &str) -> Result<(), RotationError> {
+        self.get(old)?;
+        let _lock = km_platform::fs::lock(&self.dir.join(".lock")).map_err(io_error(&self.dir))?;
+        let path = self.path(old)?;
+        std::fs::remove_file(&path).map_err(io_error(&path))
+    }
+}
+
+/// Replaces `~` and `%d` like OpenSSH does.
+fn expand(value: &str) -> PathBuf {
+    let home = std::env::home_dir().unwrap_or_default();
+    let rest = value.strip_prefix("~/").or(value.strip_prefix("%d/"));
+    rest.map_or_else(|| PathBuf::from(value), |rest| home.join(rest))
+}
+
+/// Whether the value of `IdentityFile` stands for this key. It may also name
+/// the public file, when an agent has the private key.
+pub(crate) fn means_key(value: &str, key: &Path) -> bool {
+    let value = value.strip_suffix(".pub").unwrap_or(value);
+    let file = expand(value);
+    let real = |path: &Path| path.canonicalize().ok();
+    file == key || real(&file).is_some_and(|file| Some(file) == real(key))
+}
+
+/// Finds out for which of the hosts OpenSSH would use a key. This only reads
+/// the configuration and connects nowhere.
+///
+/// # Errors
+/// Fails when a name is not usable or OpenSSH cannot be started.
+pub fn hosts_with_key(
+    client: &Client,
+    hosts: &[String],
+    key: &Path,
+) -> Result<Vec<String>, RotationError> {
+    let mut found = Vec::new();
+    for host in hosts {
+        let output = background_command("ssh")
+            .arg("-G")
+            .args(client.arguments(host)?)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(SessionError::Start)?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut files = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("identityfile "));
+        if files.any(|file| means_key(file.trim(), key)) {
+            found.push(host.clone());
+        }
+    }
+    Ok(found)
+}
+
+/// Replaces the old key in a configuration file, in the sections for which
+/// `include` is true. Returns how often.
+pub(crate) fn replace_key(
+    document: &mut Document,
+    old: &KeyEntry,
+    new_name: &str,
+    include: impl Fn(&Scope) -> bool,
+) -> Result<usize, RotationError> {
+    let count = document.replace_values("IdentityFile", |scope, value| {
+        if !include(scope) || !means_key(value, &old.path) {
+            return None;
+        }
+        let (path, ending) = match value.strip_suffix(".pub") {
+            Some(path) => (path, ".pub"),
+            None => (value, ""),
+        };
+        // Keeps the way in which the folder was written.
+        let folder = path.strip_suffix(old.name.as_str())?;
+        Some(format!("{folder}{new_name}{ending}"))
+    })?;
+    Ok(count)
+}
+
+/// An `ssh-agent` of our own that holds one key and ends with this value.
+#[derive(Debug)]
+struct PrivateAgent {
+    process: Child,
+    /// Only the owner can open it.
+    directory: tempfile::TempDir,
+}
+
+impl PrivateAgent {
+    fn start(key: &PrivateKey) -> Result<Self, RotationError> {
+        let failed = |error: io::Error| RotationError::Agent(error.to_string());
+        let directory = tempfile::Builder::new()
+            .prefix("km-")
+            .tempdir()
+            .map_err(failed)?;
+        let socket = directory.path().join("agent");
+        let process = background_command("ssh-agent")
+            .arg("-D")
+            .arg("-a")
+            .arg(&socket)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(failed)?;
+        // From here on, dropping the value ends the process.
+        let agent = Self { process, directory };
+        let deadline = Instant::now() + AGENT_START;
+        while !socket.exists() {
+            if Instant::now() > deadline {
+                return Err(RotationError::Agent("it does not start".to_owned()));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        agent_client::add_to(&socket, key)?;
+        Ok(agent)
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.directory.path().join("agent")
+    }
+}
+
+impl Drop for PrivateAgent {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// The new key, ready for logging in with nothing else.
+#[derive(Debug)]
+pub struct Identity {
+    file: PathBuf,
+    fingerprint: String,
+    agent: Option<PrivateAgent>,
+}
+
+/// Result of a login with only one key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyTest {
+    /// What OpenSSH reported.
+    pub report: TestReport,
+    /// Whether the login succeeded, and with this key.
+    pub works: bool,
+}
+
+/// Fingerprint of the last key that a server agreed to. Servers on the way
+/// come first.
+fn accepted_key(log: &str) -> Option<&str> {
+    log.lines()
+        .filter_map(|line| line.strip_prefix("debug1: Server accepts key: "))
+        .next_back()?
+        .split_whitespace()
+        .find(|word| word.starts_with("SHA256:"))
+}
+
+impl Identity {
+    /// Prepares a key. `unlocked` is needed when its file has a passphrase; it
+    /// goes to an agent that nobody else knows and that ends with this value.
+    ///
+    /// # Errors
+    /// Fails when `ssh-agent` does not work.
+    pub fn new(key: &KeyEntry, unlocked: Option<&PrivateKey>) -> Result<Self, RotationError> {
+        Ok(Self {
+            file: key.path.clone(),
+            fingerprint: key.fingerprint.clone(),
+            agent: unlocked.map(PrivateAgent::start).transpose()?,
+        })
+    }
+
+    /// Options with which `ssh` offers this key first and asks no questions.
+    fn options(&self) -> Vec<OsString> {
+        let agent = self.agent.as_ref().map_or_else(
+            || OsString::from("IdentityAgent=none"),
+            |agent| path_option("IdentityAgent", &agent.socket()),
+        );
+        vec![
+            path_option("IdentityFile", &self.file),
+            agent,
+            "IdentitiesOnly=yes".into(),
+            "PreferredAuthentications=publickey".into(),
+            "BatchMode=yes".into(),
+            "ConnectTimeout=10".into(),
+        ]
+    }
+
+    /// Logs in with this key, and checks that the server accepted no other.
+    ///
+    /// Runs no command there, since a key that may run only one command would
+    /// run that one, with all its effects.
+    ///
+    /// # Errors
+    /// Fails when the host name is not usable or OpenSSH cannot be started.
+    pub fn test(&self, client: &Client, host: &str) -> Result<KeyTest, RotationError> {
+        let mut command = background_command("ssh");
+        command.args(["-T", "-v", "-N"]);
+        let more = [
+            // An open connection would make every test succeed.
+            "ControlMaster=no",
+            "ControlPath=none",
+            "ClearAllForwardings=yes",
+            "RemoteCommand=none",
+        ];
+        for option in self.options().into_iter().chain(more.map(OsString::from)) {
+            command.arg("-o").arg(option);
+        }
+        command.args(client.arguments(host)?);
+        let (code, log) = try_login(&mut command).map_err(SessionError::Start)?;
+        let report = TestReport::parse(code, &log);
+        // The configuration may name more keys, and those are tried later.
+        let own = accepted_key(&log) == Some(self.fingerprint.as_str());
+        Ok(KeyTest {
+            works: own && report.outcome == Outcome::Success,
+            report,
+        })
+    }
+
+    /// Opens a connection with this key. The configuration may name more keys,
+    /// so test this one before.
+    ///
+    /// # Errors
+    /// Fails when the login fails.
+    pub fn log_in(&self, client: &Client, host: &str) -> Result<Login, RotationError> {
+        Ok(Login::with(client, host, &self.options(), false)?)
+    }
+}
+
+/// Removes the old key from the account in which somebody logged in.
+///
+/// # Errors
+/// Fails when the new key is not in the list there. The list stays as it is
+/// then.
+pub fn remove_old_key(login: &Login, rotation: &Rotation) -> Result<(), RotationError> {
+    let (old, new) = (&rotation.old_public_key, &rotation.new_public_key);
+    let input = format!("{}\n{}\n", blob(old), blob(new));
+    let result = login.run(REMOVE_KEY, &input)?;
+    check_removal(result.code, &result.output, &result.messages)
+}
+
+/// Judges the end of [`REMOVE_KEY`]. Something else can end in the same way, but
+/// does not print the same.
+fn check_removal(code: Option<i32>, output: &str, messages: &str) -> Result<(), RotationError> {
+    match code {
+        Some(0) if is_complete(output) => Ok(()),
+        Some(NEW_KEY_MISSING) => Err(RotationError::NewKeyMissing),
+        Some(4 | 5 | 255) => Err(RotationError::Remove(if messages.is_empty() {
+            "the connection or the change on the server failed".to_owned()
+        } else {
+            messages.to_owned()
+        })),
+        _ => Err(RotationError::NoCommand),
+    }
+}
+
+/// Moves a key into the folder `retired` next to it, where OpenSSH no longer
+/// finds it. Returns the new path of the private key.
+///
+/// # Errors
+/// Fails when a file cannot be moved.
+pub fn retire(key: &KeyEntry) -> Result<PathBuf, RotationError> {
+    let folder = key.path.with_file_name(RETIRED);
+    create_private_dir(&folder).map_err(io_error(&folder))?;
+    let endings = ["", ".pub", "-cert.pub"];
+    let with = |path: &Path, ending: &str| {
+        let mut path = path.as_os_str().to_owned();
+        path.push(ending);
+        PathBuf::from(path)
+    };
+    let is_free = |path: &PathBuf| {
+        let taken = |ending| with(path, ending).symlink_metadata().is_ok();
+        !endings.into_iter().any(taken)
+    };
+    let first = folder.join(&key.name);
+    let target = std::iter::once(first.clone())
+        .chain((2..).map(|number| with(&first, &format!(".{number}"))))
+        .find(is_free)
+        .unwrap_or(first);
+    for ending in endings {
+        let (from, to) = (with(&key.path, ending), with(&target, ending));
+        if from.symlink_metadata().is_ok() {
+            std::fs::rename(&from, &to).map_err(io_error(&from))?;
+        }
+    }
+    Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::KeyStore;
+    use km_core::algorithm::SshAlgorithm;
+    #[cfg(unix)]
+    use std::{io::Write as _, process::Command};
+
+    fn keys(dir: &Path) -> (KeyStore, KeyEntry, KeyEntry) {
+        let store = KeyStore::new(dir.join("ssh"));
+        let make = |name| {
+            store
+                .generate(name, SshAlgorithm::Ed25519, "", None)
+                .unwrap()
+        };
+        let (old, new) = (make("old"), make("new"));
+        (store, old, new)
+    }
+
+    #[test]
+    fn progress_can_be_continued_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, old, new) = keys(dir.path());
+        let rotations = Rotations::new(dir.path().join("rotations"));
+        assert_eq!(rotations.list().unwrap(), []);
+        let mut rotation;
+        rotations.start(&old, &new).unwrap();
+        let added = rotations.update("old", |rotation| {
+            rotation.add_host("web");
+            rotation.add_host("web");
+        });
+        assert_eq!(added.unwrap().hosts.len(), 1);
+        // Based on the file, not on what was read before.
+        let changed = rotations.update("old", |rotation| rotation.set_step("web", Step::Verified));
+        rotation = changed.unwrap();
+        assert_eq!(rotation.hosts[0].step, Step::Verified);
+        assert_eq!(rotations.list().unwrap(), [rotation.clone()]);
+        assert!(!rotation.is_finished());
+        rotation.set_step("web", Step::Finished);
+        assert!(rotation.is_finished());
+        rotation.hosts.clear();
+        assert!(!rotation.is_finished());
+        assert!(rotations.start(&old, &new).is_err());
+        assert!(rotation.check_successor(&new).is_ok());
+        assert!(rotation.check_successor(&old).is_err());
+        rotations.forget("old").unwrap();
+        assert!(matches!(
+            rotations.get("old"),
+            Err(RotationError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn a_key_cannot_replace_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, old, _) = keys(dir.path());
+        let result = Rotations::new(dir.path()).start(&old, &old);
+        assert!(matches!(result, Err(RotationError::SameKey)));
+    }
+
+    #[test]
+    fn configuration_names_the_new_key_afterwards() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, old, _) = keys(dir.path());
+        let folder = dir.path().join("ssh");
+        let folder = folder.display();
+        let text = format!(
+            "# IdentityFile {folder}/old\nHost a\n  IdentityFile {folder}/old # main\n\
+             Host b\n  identityfile={folder}/old.pub\nHost c\n  IdentityFile {folder}/older\n"
+        );
+        let expected = format!(
+            "# IdentityFile {folder}/old\nHost a\n  IdentityFile {folder}/new # main\n\
+             Host b\n  identityfile={folder}/new.pub\nHost c\n  IdentityFile {folder}/older\n"
+        );
+        let mut document = Document::parse(&text);
+        let replace = |document: &mut Document| replace_key(document, &old, "new", |_| true);
+        assert_eq!(replace(&mut document).unwrap(), 2);
+        assert_eq!(document.to_string(), expected);
+        assert_eq!(replace(&mut document).unwrap(), 0);
+    }
+
+    #[test]
+    fn retired_keys_are_kept_apart_and_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, old, _) = keys(dir.path());
+        let first = retire(&old).unwrap();
+        assert!(first.ends_with("retired/old"));
+        assert!(store.get("old").is_err());
+        let again = store
+            .generate("old", SshAlgorithm::Ed25519, "", None)
+            .unwrap();
+        let second = retire(&again).unwrap();
+        assert_ne!(first, second);
+        for path in [first, second] {
+            assert!(path.exists());
+            assert!(PathBuf::from(format!("{}.pub", path.display())).exists());
+        }
+    }
+
+    #[test]
+    fn last_accepted_key_belongs_to_the_target() {
+        let log = "debug1: Server accepts key: /k/jump ED25519 SHA256:aaa explicit\n\
+                   debug1: Server accepts key: /k/a b ED25519 SHA256:bbb explicit agent\n";
+        assert_eq!(accepted_key(log), Some("SHA256:bbb"));
+        assert_eq!(accepted_key("Permission denied"), None);
+    }
+
+    #[test]
+    fn forced_command_is_not_mistaken_for_a_removal() {
+        let check = |code, output: &str| check_removal(Some(code), output, "");
+        assert!(check(0, "Welcome\nkeymanager-end\n").is_ok());
+        for code in [0, 1] {
+            let result = check(code, "all done\n");
+            assert!(matches!(result, Err(RotationError::NoCommand)));
+        }
+        let result = check(3, "");
+        assert!(matches!(result, Err(RotationError::NewKeyMissing)));
+    }
+
+    #[cfg(unix)]
+    fn remove(home: &Path, input: &str) -> Option<i32> {
+        assert!(!REMOVE_KEY.contains('\''));
+        let mut child = Command::new("sh")
+            .args(["-c", REMOVE_KEY])
+            .env("HOME", home)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        drop(stdin);
+        child.wait().unwrap().code()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_script_removes_only_the_old_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join(".ssh");
+        std::fs::create_dir(&folder).unwrap();
+        let file = folder.join("authorized_keys");
+        let all = "ssh-rsa OTHER x\nfrom=\"192.0.2.0/24\" ssh-ed25519 OLD me\nssh-x NEW me\n";
+        std::fs::write(&file, all).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        assert_eq!(remove(home.path(), "OLD\nABSENT\n"), Some(3));
+        assert_eq!(remove(home.path(), "\nNEW\n"), Some(4));
+        assert_eq!(remove(home.path(), "OLD\n"), Some(4));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), all);
+
+        for _ in 0..2 {
+            assert_eq!(remove(home.path(), "OLD\nNEW\n"), Some(0));
+            let left = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(left, "ssh-rsa OTHER x\nssh-x NEW me\n");
+        }
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        let mode = file.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_script_keeps_a_link_to_the_list() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join(".ssh");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(home.path().join("list"), "a OLD\na NEW\n").unwrap();
+        let link = folder.join("authorized_keys");
+        std::os::unix::fs::symlink(home.path().join("list"), &link).unwrap();
+        assert_eq!(remove(home.path(), "OLD\nNEW\n"), Some(0));
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(link).unwrap(), "a NEW\n");
+    }
+}

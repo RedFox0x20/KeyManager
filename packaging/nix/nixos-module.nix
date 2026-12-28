@@ -1,0 +1,90 @@
+# NixOS module: installs the program for all users, and optionally its agent.
+self:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+
+let
+  cfg = config.programs.keymanager;
+in
+{
+  options.programs.keymanager = {
+    enable = lib.mkEnableOption "Key Manager for SSH, OpenPGP and certificates";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.keymanager;
+      defaultText = lib.literalExpression "keymanager.packages.\${system}.keymanager";
+      description = "The package to use. `keymanager-cli` has no graphical interface.";
+    };
+
+    agent = {
+      enable = lib.mkEnableOption "the agent that signs for git and SSH, for every user";
+
+      target = lib.mkOption {
+        type = lib.types.str;
+        default = "graphical-session.target";
+        example = "default.target";
+        description = ''
+          User unit that starts the agent. Without a graphical session, use
+          `default.target`; keys that need approval are refused then.
+        '';
+      };
+
+      sshAuthSock = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Whether SSH programs use this agent instead of another one.";
+      };
+    };
+
+    smartCards = lib.mkEnableOption "the service that OpenPGP cards need";
+  };
+
+  config = lib.mkIf cfg.enable (
+    lib.mkMerge [
+      {
+        environment.systemPackages = [ cfg.package ];
+      }
+      (lib.mkIf cfg.agent.enable {
+        # Complete, because an addition to the unit of the package could not
+        # take away that it stops together with the graphical session.
+        systemd.user.services.keymanager-agent = {
+          description = "Agent of Key Manager, which signs for git and SSH";
+          partOf = [ cfg.agent.target ];
+          wantedBy = [ cfg.agent.target ];
+          after = lib.optional (cfg.agent.target == "graphical-session.target") cfg.agent.target;
+          # Keep the PATH of the user, as with the unit of the package.
+          enableDefaultPath = false;
+          serviceConfig = {
+            ExecStart = "${lib.getExe cfg.package} agent run";
+            Restart = "on-failure";
+          };
+        };
+      })
+      (lib.mkIf cfg.agent.sshAuthSock {
+        assertions = [
+          {
+            assertion = !config.programs.ssh.startAgent;
+            message = ''
+              programs.keymanager.agent.sshAuthSock and programs.ssh.startAgent
+              both choose the SSH agent. Turn one of them off.
+            '';
+          }
+        ];
+        # An agent that was forwarded through a connection stays in use.
+        environment.extraInit = ''
+          if [ -z "$SSH_AUTH_SOCK" ] && [ -n "$XDG_RUNTIME_DIR" ]; then
+            export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/keymanager/agent.sock"
+          fi
+        '';
+      })
+      (lib.mkIf cfg.smartCards {
+        services.pcscd.enable = true;
+      })
+    ]
+  );
+}

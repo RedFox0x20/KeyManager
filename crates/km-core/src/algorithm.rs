@@ -151,6 +151,26 @@ catalogue! {
             "Accepted by all browsers and public certificate authorities.";
         EcdsaP384 => "ecdsa-p384", "ECDSA P-384", Classical,
             "Widely accepted, at a higher security level than P-256.";
+        MlKem768 => "ml-kem-768", "ML-KEM-768", PostQuantum,
+            "Only for receiving encrypted email and files, with a certificate from your own authority.";
+        MlKem1024 => "ml-kem-1024", "ML-KEM-1024", PostQuantum,
+            "Like ML-KEM-768, at the highest security level.";
+    }
+}
+
+impl CertAlgorithm {
+    /// Algorithms whose keys can sign, which most certificates need.
+    pub const SIGNING: &[Self] = &[
+        Self::MlDsa65,
+        Self::MlDsa44,
+        Self::MlDsa87,
+        Self::EcdsaP256,
+        Self::EcdsaP384,
+    ];
+
+    /// Whether the key can sign. The others can only encrypt.
+    pub const fn can_sign(self) -> bool {
+        !matches!(self, Self::MlKem768 | Self::MlKem1024)
     }
 }
 
@@ -171,6 +191,12 @@ mod tests {
     #[test]
     fn default_certificate_algorithm_is_quantum_safe() {
         assert!(CertAlgorithm::default().strength().is_quantum_safe());
+    }
+
+    #[test]
+    fn keys_that_can_only_encrypt_are_not_offered_for_signing() {
+        let signing = CertAlgorithm::ALL.iter().copied().filter(|a| a.can_sign());
+        assert_eq!(signing.collect::<Vec<_>>(), CertAlgorithm::SIGNING);
     }
 
     #[test]

@@ -20,6 +20,7 @@ use raster::Canvas;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long to wait for background work before giving up.
@@ -30,7 +31,7 @@ pub struct Options {
     /// Draw the window into this PNG file instead of opening it
     #[arg(long, value_name = "FILE")]
     render: Option<PathBuf>,
-    /// Action before drawing: `click:LABEL`, `type:TEXT` or `key:NAME`
+    /// Action before drawing: `click:LABEL`, `type:TEXT`, `key:Ctrl+K` or `drop:FILE`
     #[arg(long = "step", value_name = "ACTION", requires = "render")]
     steps: Vec<Step>,
     /// Width and height of the window
@@ -65,6 +66,7 @@ impl Options {
             return Ok(false);
         };
         check_isolation(paths)?;
+        crate::cards::forbid_devices();
         let settings = Settings::load(&paths.settings_file())?;
         let mut window = Window::new(view(settings), self.size)?;
         for step in &self.steps {
@@ -81,7 +83,8 @@ impl Options {
 enum Step {
     Click(String),
     Type(String),
-    Press(Key),
+    Press(Modifiers, Key),
+    Drop(PathBuf),
 }
 
 impl FromStr for Step {
@@ -91,11 +94,39 @@ impl FromStr for Step {
         match text.split_once(':') {
             Some(("click", label)) => Ok(Self::Click(label.to_owned())),
             Some(("type", text)) => Ok(Self::Type(text.to_owned())),
-            Some(("key", name)) => Key::from_name(name)
-                .map(Self::Press)
-                .ok_or_else(|| format!("unknown key `{name}`")),
-            _ => Err("expected `click:LABEL`, `type:TEXT` or `key:NAME`".to_owned()),
+            Some(("key", keys)) => parse_keys(keys).ok_or_else(|| format!("unknown key `{keys}`")),
+            Some(("drop", path)) => Ok(Self::Drop(path.into())),
+            _ => Err("expected `click:`, `type:`, `key:` or `drop:`".to_owned()),
         }
+    }
+}
+
+fn parse_keys(text: &str) -> Option<Step> {
+    let mut parts: Vec<_> = text.split('+').collect();
+    let key = Key::from_name(parts.pop()?)?;
+    let mut modifiers = Modifiers::NONE;
+    for part in parts {
+        modifiers |= match part {
+            "Ctrl" => Modifiers::COMMAND | Modifiers::CTRL,
+            "Alt" => Modifiers::ALT,
+            "Shift" => Modifiers::SHIFT,
+            _ => return None,
+        };
+    }
+    Some(Step::Press(modifiers, key))
+}
+
+/// A file as if it had been dropped on the window.
+#[derive(Debug)]
+struct DroppedFile(PathBuf);
+
+impl egui::DroppedFile for DroppedFile {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|error| error.to_string())
     }
 }
 
@@ -168,12 +199,18 @@ impl Window {
 
     /// Draws one frame. Returns whether the application wants another one now.
     fn frame(&mut self, events: Vec<Event>) -> bool {
+        self.frame_with(RawInput {
+            events,
+            ..Default::default()
+        })
+    }
+
+    fn frame_with(&mut self, input: RawInput) -> bool {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
             time: Some(self.start.elapsed().as_secs_f64()),
-            events,
             focused: true,
-            ..Default::default()
+            ..input
         };
         let view = &mut self.view;
         let output = self.ctx.run_ui(input, |ui| view.draw(ui));
@@ -219,15 +256,22 @@ impl Window {
             Step::Type(text) => {
                 self.frame(vec![Event::Text(text.clone())]);
             }
-            Step::Press(key) => {
+            Step::Press(modifiers, key) => {
                 let event = |pressed| Event::Key {
                     key: *key,
                     physical_key: None,
                     pressed,
                     repeat: false,
-                    modifiers: Modifiers::NONE,
+                    modifiers: *modifiers,
                 };
                 self.frame(vec![event(true), event(false)]);
+            }
+            Step::Drop(path) => {
+                let file: egui::DroppedFileHandle = Arc::new(DroppedFile(path.clone()));
+                self.frame_with(RawInput {
+                    dropped_files: vec![file],
+                    ..Default::default()
+                });
             }
         }
         self.settle()

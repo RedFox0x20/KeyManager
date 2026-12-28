@@ -1,25 +1,366 @@
-//! Appearance and default algorithms.
+//! Appearance, sections, shortcuts and default algorithms.
 
-use crate::gui::widgets::{card, page_header, strength_badge, text_field};
-use egui::{ComboBox, Grid, Slider, Ui};
+use super::dashboard::CARDS;
+use super::parts::FileField;
+use super::{Group, Page, Shared};
+use crate::gui::commands::{Command, Shortcut, conflict, is_modifier};
+use crate::gui::theme;
+use crate::gui::widgets::{
+    card, icon_button, name_for_screen_readers, page_header, search_field, strength_badge,
+    text_field,
+};
+use crate::gui::worker::Task;
+use egui::{ComboBox, Event, Grid, Key, RichText, Slider, Ui};
+use egui_phosphor::regular as icon;
 use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm};
-use km_core::settings::{Appearance, Defaults, Density, Settings, ThemeMode};
+use km_core::settings::{
+    Appearance, Defaults, Density, NamedTheme, Settings, SettingsError, Sidebar, ThemeMode,
+};
+use std::collections::{BTreeMap, BTreeSet};
 
-pub fn show(ui: &mut Ui, settings: &mut Settings) {
-    page_header(
-        ui,
-        "Settings",
-        "Changes take effect and are saved immediately.",
-    );
-    card(ui, "Appearance", |ui| {
-        appearance(ui, &mut settings.appearance)
+#[derive(Default)]
+pub struct SettingsPage {
+    /// The command that gets the next key combination as its shortcut.
+    recording: Option<Command>,
+    /// Why the last combination was refused.
+    refused: bool,
+    /// Whether to scroll to the shortcuts.
+    find_shortcuts: bool,
+    search: String,
+    theme_name: String,
+    theme_file: FileField,
+    importing: Option<Task<Result<NamedTheme, SettingsError>>>,
+    exporting: Option<crate::gui::worker::Work>,
+}
+
+impl SettingsPage {
+    /// Whether the next key press is for a new shortcut.
+    pub const fn is_recording(&self) -> bool {
+        self.recording.is_some()
+    }
+
+    pub const fn stop_recording(&mut self) {
+        self.recording = None;
+    }
+
+    /// Scrolls to the shortcuts when the page is drawn next.
+    pub const fn show_shortcuts(&mut self) {
+        self.find_shortcuts = true;
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
+        page_header(
+            ui,
+            "Settings",
+            "Changes take effect and are saved immediately.",
+        );
+        card(ui, "Appearance", |ui| {
+            appearance(ui, &mut shared.settings.appearance);
+        });
+        ui.add_space(4.0);
+        card(ui, "Themes", |ui| self.themes(ui, shared));
+        ui.add_space(4.0);
+        let settings = &mut shared.settings;
+        card(ui, "Default algorithms", |ui| {
+            defaults(ui, &mut settings.defaults);
+        });
+        ui.add_space(4.0);
+        card(ui, "Terminal", |ui| terminal(ui, &mut settings.terminal));
+        ui.add_space(4.0);
+        card(ui, "Activity log", |ui| {
+            let text = "Remember what this program did, on this computer only";
+            ui.checkbox(&mut settings.activity.enabled, text);
+        });
+        ui.add_space(4.0);
+        card(ui, "Sidebar", |ui| sidebar(ui, &mut settings.sidebar));
+        ui.add_space(4.0);
+        card(ui, "Dashboard", |ui| {
+            ui.label("Cards on the dashboard");
+            for (id, title) in CARDS {
+                visibility(ui, &mut settings.dashboard.hidden, id, title);
+            }
+        });
+        ui.add_space(4.0);
+        if std::mem::take(&mut self.find_shortcuts) {
+            ui.scroll_to_cursor_animation(
+                Some(egui::Align::TOP),
+                egui::style::ScrollAnimation::none(),
+            );
+        }
+        card(ui, "Keyboard shortcuts", |ui| self.shortcuts(ui, settings));
+    }
+
+    fn themes(&mut self, ui: &mut Ui, shared: &mut Shared) {
+        self.finish_theme_files(shared);
+        let Settings {
+            appearance, themes, ..
+        } = &mut shared.settings;
+        if themes.is_empty() {
+            ui.label("Save the current appearance under a name to come back to it later.");
+        }
+        let mut deleted = None;
+        Grid::new("themes").num_columns(3).show(ui, |ui| {
+            for (name, theme) in themes.iter() {
+                if ui.button(format!("Use {name}")).clicked() {
+                    *appearance = theme.clone();
+                }
+                if icon_button(ui, icon::TRASH, &format!("Delete {name}"), true).clicked() {
+                    deleted = Some(name.clone());
+                }
+                if theme == appearance {
+                    ui.label(format!("{}  In use", icon::CHECK));
+                }
+                ui.end_row();
+            }
+        });
+        if let Some(name) = deleted {
+            themes.remove(&name);
+        }
+        text_field(ui, "Name", &mut self.theme_name, "My theme");
+        let name = self.theme_name.trim();
+        let label = if themes.contains_key(name) {
+            "Replace this theme"
+        } else {
+            "Save as theme"
+        };
+        let save = ui.add_enabled(NamedTheme::is_valid_name(name), egui::Button::new(label));
+        if save.clicked() {
+            themes.insert(name.to_owned(), appearance.clone());
+            self.theme_name.clear();
+        }
+        ui.add_space(4.0);
+        self.theme_files(ui, shared);
+    }
+
+    fn theme_files(&mut self, ui: &mut Ui, shared: &Shared) {
+        self.theme_file
+            .show(ui, "Theme file", "/path/to/theme.toml", shared);
+        let ready = !self.theme_file.is_empty();
+        let path = self.theme_file.path();
+        ui.horizontal(|ui| {
+            let import = egui::Button::new(format!("{}  Import", icon::DOWNLOAD_SIMPLE));
+            if ui.add_enabled(ready, import).clicked() {
+                let path = path.clone();
+                self.importing = Some(Task::spawn(ui.ctx(), move || NamedTheme::load(&path)));
+            }
+            let export = egui::Button::new(format!("{}  Export", icon::EXPORT));
+            let export = ui
+                .add_enabled(ready, export)
+                .on_hover_text("Saves the current appearance to the file");
+            if export.clicked() {
+                let theme = NamedTheme {
+                    name: exported_name(&shared.settings, &path),
+                    appearance: shared.settings.appearance.clone(),
+                };
+                self.exporting = Some(Task::spawn(ui.ctx(), move || {
+                    theme
+                        .save(&path)
+                        .map(|()| format!("Saved the theme as {}.", path.display()))
+                        .map_err(|error| error.to_string())
+                }));
+            }
+        });
+    }
+
+    fn finish_theme_files(&mut self, shared: &mut Shared) {
+        super::finish_work(&mut self.exporting, shared);
+        if let Some(task) = &mut self.importing {
+            task.poll();
+        }
+        match self.importing.take() {
+            Some(Task::Done(Ok(theme))) => {
+                let themes = &mut shared.settings.themes;
+                let name = free_name(&theme.name, themes);
+                themes.insert(name.clone(), theme.appearance);
+                let text = format!("Imported the theme {name}. Choose Use to see it.");
+                shared.notices.success(text);
+            }
+            Some(Task::Done(Err(error))) => shared.notices.error(error.to_string()),
+            Some(Task::Failed) => shared.notices.error("The theme could not be read."),
+            running => self.importing = running,
+        }
+    }
+
+    fn shortcuts(&mut self, ui: &mut Ui, settings: &mut Settings) {
+        let chosen = &mut settings.shortcuts;
+        self.record(ui, chosen);
+        ui.label("Choose a shortcut to change it, then press the new keys.");
+        if self.refused {
+            warning(ui, "Use Ctrl, Alt or a function key. Escape cancels.");
+        }
+        for command in Command::all() {
+            if let Some(problem) = conflict(command, chosen) {
+                warning(ui, &format!("{}: {problem}", command.title()));
+            }
+        }
+        ui.horizontal(|ui| search_field(ui, &mut self.search));
+        let search = self.search.to_lowercase();
+        Grid::new("shortcuts").num_columns(4).show(ui, |ui| {
+            for command in Command::all() {
+                let title = command.title();
+                if title.to_lowercase().contains(&search) {
+                    ui.label(&title);
+                    self.shortcut_row(ui, command, chosen);
+                    ui.end_row();
+                }
+            }
+        });
+        let restore = egui::Button::new("Restore usual shortcuts");
+        if ui.add_enabled(!chosen.is_empty(), restore).clicked() {
+            chosen.clear();
+        }
+    }
+
+    fn shortcut_row(
+        &mut self,
+        ui: &mut Ui,
+        command: Command,
+        chosen: &mut BTreeMap<String, String>,
+    ) {
+        let title = command.title();
+        let recording = self.recording == Some(command);
+        let current = command.shortcut(chosen);
+        let text = match current {
+            _ if recording => "Press the new keys".to_owned(),
+            Some(shortcut) => shortcut.to_string(),
+            None => "None".to_owned(),
+        };
+        let button = egui::Button::new(&text).selected(recording);
+        let button = ui.add(button.min_size(egui::vec2(150.0, 0.0)));
+        name_for_screen_readers(&button, &format!("Shortcut for {title}: {text}"));
+        if button.clicked() {
+            self.recording = (!recording).then_some(command);
+            self.refused = false;
+        }
+        let name = format!("Remove the shortcut for {title}");
+        if icon_button(ui, icon::X, &name, current.is_some()).clicked() {
+            command.set_shortcut(chosen, None);
+        }
+        if conflict(command, chosen).is_some() {
+            ui.label(icon::WARNING)
+                .on_hover_text("This shortcut has a conflict, see above.");
+        }
+    }
+
+    /// Takes the next key combination as the new shortcut.
+    fn record(&mut self, ui: &Ui, chosen: &mut BTreeMap<String, String>) {
+        let Some(command) = self.recording else {
+            self.refused = false;
+            return;
+        };
+        let events = ui.input(|input| input.events.clone());
+        for event in events {
+            if let Some(shortcut) = Shortcut::from_event(&event) {
+                command.set_shortcut(chosen, Some(shortcut));
+                self.recording = None;
+                return;
+            }
+            match event {
+                Event::Key {
+                    key: Key::Escape, ..
+                } => {
+                    self.recording = None;
+                    return;
+                }
+                Event::Key {
+                    key, pressed: true, ..
+                } if !is_modifier(key) => self.refused = true,
+                _ => {}
+            }
+        }
+    }
+}
+
+fn warning(ui: &mut Ui, text: &str) {
+    let text = format!("{}  {text}", icon::WARNING);
+    ui.colored_label(ui.visuals().warn_fg_color, text);
+}
+
+/// The name of the theme in use, or else the name of the file.
+fn exported_name(settings: &Settings, path: &std::path::Path) -> String {
+    let current = settings
+        .themes
+        .iter()
+        .find(|(_, theme)| **theme == settings.appearance);
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let name = current.map_or_else(|| stem.into_owned(), |(name, _)| name.clone());
+    if NamedTheme::is_valid_name(&name) {
+        name
+    } else {
+        "Theme".to_owned()
+    }
+}
+
+/// Adds a number to a name that is taken, so that no theme is lost.
+fn free_name(name: &str, themes: &BTreeMap<String, Appearance>) -> String {
+    std::iter::once(name.to_owned())
+        .chain((2..).map(|number| format!("{name} {number}")))
+        .find(|name| !themes.contains_key(name))
+        .unwrap_or_default()
+}
+
+/// Checkbox that shows or hides something.
+fn visibility(ui: &mut Ui, hidden: &mut BTreeSet<String>, id: &str, title: &str) {
+    let mut visible = !hidden.contains(id);
+    if ui.checkbox(&mut visible, title).changed() {
+        if visible {
+            hidden.remove(id);
+        } else {
+            hidden.insert(id.to_owned());
+        }
+    }
+}
+
+fn sidebar(ui: &mut Ui, sidebar: &mut Sidebar) {
+    ui.label("Choose which sections are visible, and their order.");
+    let mut moved = None;
+    Grid::new("sidebar").num_columns(3).show(ui, |ui| {
+        for &group in Group::ALL {
+            ui.label(RichText::new(group.title()).weak());
+            ui.end_row();
+            let pages = group.pages(sidebar);
+            for (index, &page) in pages.iter().enumerate() {
+                if page == Page::Settings {
+                    ui.add_enabled(false, egui::Checkbox::new(&mut true, page.title()))
+                        .on_disabled_hover_text("Always visible, so that you can come back here.");
+                } else {
+                    visibility(ui, &mut sidebar.hidden, page.id(), page.title());
+                }
+                let title = page.title();
+                let up = icon_button(ui, icon::ARROW_UP, &format!("Move {title} up"), index > 0);
+                if up.clicked() {
+                    moved = Some((group, index, index - 1));
+                }
+                let below = index + 1 < pages.len();
+                let name = format!("Move {title} down");
+                if icon_button(ui, icon::ARROW_DOWN, &name, below).clicked() {
+                    moved = Some((group, index, index + 1));
+                }
+                ui.end_row();
+            }
+        }
     });
-    ui.add_space(4.0);
-    card(ui, "Default algorithms", |ui| {
-        defaults(ui, &mut settings.defaults)
-    });
-    ui.add_space(4.0);
-    card(ui, "Terminal", |ui| terminal(ui, &mut settings.terminal));
+    if let Some((group, from, to)) = moved {
+        swap(sidebar, group, from, to);
+    }
+    let restore = egui::Button::new("Restore usual sidebar");
+    let changed = *sidebar != Sidebar::default();
+    if ui.add_enabled(changed, restore).clicked() {
+        *sidebar = Sidebar::default();
+    }
+}
+
+/// Exchanges two sections of a group.
+fn swap(sidebar: &mut Sidebar, moved: Group, from: usize, to: usize) {
+    let mut order = Vec::new();
+    for &group in Group::ALL {
+        let mut pages = group.pages(sidebar);
+        if group == moved {
+            pages.swap(from, to);
+        }
+        order.extend(pages.into_iter().map(|page| page.id().to_owned()));
+    }
+    sidebar.order = order;
 }
 
 fn terminal(ui: &mut Ui, terminal: &mut Option<String>) {
@@ -41,8 +382,9 @@ fn appearance(ui: &mut Ui, appearance: &mut Appearance) {
         });
         ui.end_row();
 
-        ui.label("Accent colour");
-        ui.color_edit_button_srgb(&mut appearance.accent);
+        let caption = ui.label("Accent colour");
+        ui.color_edit_button_srgb(&mut appearance.accent)
+            .labelled_by(caption.id);
         ui.end_row();
 
         ui.label("Spacing");
@@ -56,15 +398,45 @@ fn appearance(ui: &mut Ui, appearance: &mut Appearance) {
         text_size(ui, &mut appearance.font_size, caption.id);
         ui.end_row();
 
-        ui.label("Rounded corners");
-        ui.add(Slider::new(
-            &mut appearance.corner_radius,
-            0..=Appearance::MAX_CORNER_RADIUS,
-        ));
+        let caption = ui.label("Rounded corners");
+        let corners = 0..=Appearance::MAX_CORNER_RADIUS;
+        ui.add(Slider::new(&mut appearance.corner_radius, corners))
+            .labelled_by(caption.id);
         ui.end_row();
     });
+    accent_check(ui, appearance);
     if ui.button("Restore default appearance").clicked() {
         *appearance = Appearance::default();
+    }
+}
+
+/// Tells whether symbols in the accent colour are easy to see.
+fn accent_check(ui: &mut Ui, appearance: &mut Appearance) {
+    let accent = theme::accent(appearance);
+    let mut weak = Vec::new();
+    for (name, dark, other) in [
+        ("light", false, ThemeMode::Dark),
+        ("dark", true, ThemeMode::Light),
+    ] {
+        let contrast = theme::contrast_in_theme(accent, dark);
+        if appearance.theme != other && contrast < theme::ENOUGH_CONTRAST {
+            weak.push(format!("{name} background ({contrast:.1} : 1)"));
+        }
+    }
+    if weak.is_empty() {
+        let text = format!("{}  The accent colour is easy to see.", icon::CHECK);
+        ui.label(RichText::new(text).weak());
+        return;
+    }
+    let text = format!(
+        "{}  The accent colour is hard to see on a {}",
+        icon::WARNING,
+        weak.join(" and a ")
+    );
+    ui.label(text);
+    if ui.button("Use a similar colour").clicked() {
+        let [r, g, b, _] = theme::readable_shade(accent).to_array();
+        appearance.accent = [r, g, b];
     }
 }
 
@@ -90,18 +462,22 @@ fn text_size(ui: &mut Ui, size: &mut f32, caption: egui::Id) {
 }
 
 fn defaults(ui: &mut Ui, defaults: &mut Defaults) {
+    let width = (ui.available_width() - 260.0).clamp(140.0, 320.0);
     macro_rules! choice {
-        ($ui:ident, $label:literal, $catalogue:ident, $value:expr) => {
-            $ui.label($label);
+        ($ui:ident, $label:literal, $choices:expr, $value:expr) => {
+            let caption = $ui.label($label);
             ComboBox::from_id_salt($label)
                 .selected_text($value.label())
-                .width(320.0)
+                .width(width)
+                .truncate()
                 .show_ui($ui, |ui| {
-                    for a in $catalogue::ALL {
+                    for a in $choices {
                         ui.selectable_value(&mut $value, *a, a.label())
                             .on_hover_text(a.note());
                     }
-                });
+                })
+                .response
+                .labelled_by(caption.id);
             strength_badge($ui, $value.strength());
             $ui.end_row();
         };
@@ -109,8 +485,48 @@ fn defaults(ui: &mut Ui, defaults: &mut Defaults) {
     Grid::new("default-algorithms")
         .num_columns(3)
         .show(ui, |ui| {
-            choice!(ui, "SSH keys", SshAlgorithm, defaults.ssh);
-            choice!(ui, "OpenPGP keys", PgpProfile, defaults.pgp);
-            choice!(ui, "Certificates", CertAlgorithm, defaults.certificate);
+            choice!(ui, "SSH keys", SshAlgorithm::ALL, defaults.ssh);
+            choice!(ui, "OpenPGP keys", PgpProfile::ALL, defaults.pgp);
+            choice!(
+                ui,
+                "Certificates",
+                CertAlgorithm::SIGNING,
+                defaults.certificate
+            );
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moved_sections_keep_their_new_place() {
+        let mut order = Sidebar::default();
+        let before = Group::Ssh.pages(&order);
+        swap(&mut order, Group::Ssh, 0, 1);
+        let after = Group::Ssh.pages(&order);
+        assert_eq!((after[0], after[1]), (before[1], before[0]));
+        assert_eq!(after[2..], before[2..]);
+        swap(&mut order, Group::Ssh, 0, 1);
+        assert_eq!(Group::Ssh.pages(&order), before);
+    }
+
+    #[test]
+    fn unknown_sections_in_the_settings_are_ignored() {
+        let order = Sidebar {
+            order: vec!["from-the-future".to_owned(), "backup".to_owned()],
+            ..Sidebar::default()
+        };
+        let pages = Group::Care.pages(&order);
+        assert_eq!(pages[0], Page::Backup);
+        assert_eq!(pages.len(), 4);
+    }
+
+    #[test]
+    fn imported_theme_does_not_replace_another() {
+        let themes = BTreeMap::from([("Sea".to_owned(), Appearance::default())]);
+        assert_eq!(free_name("Sea", &themes), "Sea 2");
+        assert_eq!(free_name("Sun", &themes), "Sun");
+    }
 }

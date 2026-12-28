@@ -4,7 +4,8 @@ use crate::key::KeyError;
 use km_platform::tools::background_command;
 use ssh_key::{HashAlg, LineEnding, PrivateKey, PublicKey};
 use std::io::{self, Write};
-use std::process::{Output, Stdio};
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 /// An agent operation failed.
@@ -38,8 +39,11 @@ pub struct AgentKey {
 }
 
 fn run(arguments: &[&str], input: &[u8]) -> Result<Output, AgentError> {
-    let mut child = background_command("ssh-add")
-        .args(arguments)
+    run_command(background_command("ssh-add").args(arguments), input)
+}
+
+fn run_command(command: &mut Command, input: &[u8]) -> Result<Output, AgentError> {
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -100,6 +104,14 @@ pub fn add(key: &PrivateKey, lifetime: Option<Duration>) -> Result<(), AgentErro
     }
     arguments.push("-");
     require_success(&run(&arguments, text.as_bytes())?)
+}
+
+/// Hands an unlocked key to the agent behind the given socket.
+pub(crate) fn add_to(socket: &Path, key: &PrivateKey) -> Result<(), AgentError> {
+    let text = key.to_openssh(LineEnding::LF).map_err(KeyError::from)?;
+    let mut command = background_command("ssh-add");
+    command.args(["-q", "-"]).env("SSH_AUTH_SOCK", socket);
+    require_success(&run_command(&mut command, text.as_bytes())?)
 }
 
 /// Removes a key from the agent. The key file is not affected.

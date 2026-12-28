@@ -332,3 +332,59 @@ fn read_only_configuration_is_not_changed() {
     assert_eq!(std::fs::read(&file).unwrap(), before);
     assert!(!home.path().join("ssh/allowed_signers").exists());
 }
+
+/// Stores a certificate that OpenSSL issued with its own authority.
+fn import_certificate(home: &Home, algorithm: &str) {
+    let openssl = |arguments: &str| {
+        let arguments: Vec<_> = arguments.split_whitespace().collect();
+        home.sandbox.run_ok("openssl", &arguments, b"");
+    };
+    let root = "req -x509 -new -newkey ed25519 -nodes -keyout root.key -subj /CN=Root -days 30";
+    openssl(&format!("{root} -out root.pem"));
+    openssl(&format!("genpkey -algorithm {algorithm} -out me.key"));
+    openssl("req -new -key me.key -subj /CN=Me -out me.csr");
+    let issue = "x509 -req -in me.csr -CA root.pem -CAkey root.key -days 20 -out me.pem";
+    openssl(issue);
+    openssl("pkcs12 -export -in me.pem -inkey me.key -passout pass:secret -out me.p12");
+    home.ok("smime import me.p12 --name work --password-file pw --no-passphrase");
+}
+
+#[test]
+fn git_signs_and_accepts_commits_with_a_certificate() {
+    if !have_tools(&["git", "openssl"]) {
+        return;
+    }
+    for algorithm in ["ML-DSA-65", "EC -pkeyopt ec_paramgen_curve:P-256"] {
+        let home = Home::new();
+        import_certificate(&home, algorithm);
+        home.ok("git setup --certificate work --save");
+        assert_eq!(home.git("config --global gpg.format").trim(), "x509");
+        let output = home.commit();
+        assert!(output.status.success(), "{output:?}");
+        let checked = home.try_git("-C repository verify-commit HEAD");
+        assert!(checked.status.success(), "{checked:?}");
+        assert!(error(&checked).contains("Good signature from \"Me\""));
+        let status = home.git("-C repository log -1 --format=%G?%GS");
+        assert_eq!(status.trim(), "GMe");
+        assert!(home.ok("git test").contains("Good signature"));
+
+        // The same commit seen by somebody who does not have the certificate.
+        let entry = home.path().join("data/certificates/work");
+        assert!(entry.is_dir(), "{}", entry.display());
+        std::fs::remove_dir_all(entry).unwrap();
+        let checked = home.try_git("-C repository verify-commit HEAD");
+        assert!(!checked.status.success(), "{checked:?}");
+        assert!(error(&checked).contains("vouches"), "{checked:?}");
+        home.ok("--yes smime trust root.pem");
+        home.git("-C repository verify-commit HEAD");
+
+        // The same signature for another message.
+        let commit = home.git("-C repository cat-file commit HEAD");
+        home.sandbox
+            .write("forged", commit.replace("first", "forged"));
+        let forged = home.git("-C repository hash-object -t commit -w ../forged");
+        let checked = home.try_git(&format!("-C repository verify-commit {}", forged.trim()));
+        assert!(!checked.status.success(), "{checked:?}");
+        assert!(error(&checked).contains("BAD signature"), "{checked:?}");
+    }
+}

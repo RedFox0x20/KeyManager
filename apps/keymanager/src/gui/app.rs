@@ -1,12 +1,16 @@
 //! The main window: a sidebar for navigation, and the current page.
 
-use super::pages::{Page, Pages};
+use super::commands::Command;
+use super::dropped::Dropped;
+use super::pages::{Group, Page, Pages};
+use super::palette::{Choice, Palette};
 use super::theme;
-use super::widgets::dialog;
-use egui::{Align, FontId, Layout, RichText, Ui};
+use super::widgets::{dialog, follow_focus};
+use egui::{Align, Event, FontId, Key, Layout, RichText, Ui};
 use egui_phosphor::regular as icon;
-use km_core::settings::{Appearance, Settings};
+use km_core::settings::{Appearance, Settings, Sidebar};
 use km_platform::paths::Paths;
+use std::collections::BTreeMap;
 
 const PAGE_KEY: &str = "page";
 
@@ -17,6 +21,8 @@ pub fn restore_page(storage: &dyn eframe::Storage) -> Option<Page> {
 
 pub struct App {
     page: Page,
+    /// The page whose name the sidebar has already scrolled to.
+    shown_in_sidebar: Option<Page>,
     content: Pages,
     /// Settings that the window currently shows.
     applied: Option<Settings>,
@@ -28,6 +34,20 @@ pub struct App {
     unreadable: Option<String>,
     /// Whether to ask about unsaved changes before closing.
     closing: bool,
+    /// The command palette while it is open.
+    palette: Option<Palette>,
+    help: bool,
+    dropped: Dropped,
+}
+
+/// The sections of the sidebar from top to bottom.
+fn visible_pages(sidebar: &Sidebar) -> Vec<Page> {
+    let pages = Group::ALL.iter().flat_map(|group| group.pages(sidebar));
+    pages.filter(|page| page.is_visible(sidebar)).collect()
+}
+
+fn group_label(group: Group) -> RichText {
+    RichText::new(group.title()).small().weak()
 }
 
 fn section_label(page: Page) -> String {
@@ -57,6 +77,11 @@ fn sidebar_width(ui: &Ui, appearance: &Appearance) -> f32 {
         .iter()
         .map(|&page| width(section_label(page) + UNSAVED, body.clone()))
         .fold(0.0, f32::max);
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let groups = Group::ALL
+        .iter()
+        .map(|&group| width(group.title().to_owned(), small.clone()))
+        .fold(0.0, f32::max);
     let logo = width(icon::SHIELD_CHECK.to_owned(), symbol_font(appearance))
         + appearance.font_size * 0.5
         + width(NAME.to_owned(), name_font(appearance));
@@ -65,11 +90,10 @@ fn sidebar_width(ui: &Ui, appearance: &Appearance) -> f32 {
         .sum()
         .x;
     // One point more, so that rounding cannot break a line.
-    (sections + 2.0 * ui.spacing().button_padding.x)
-        .max(logo)
-        .ceil()
-        + margin
-        + 1.0
+    let sections = sections.max(groups) + 2.0 * ui.spacing().button_padding.x;
+    // The scroll bar must not cover the names either.
+    let bar = ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_outer_margin;
+    (sections + bar).max(logo).ceil() + margin + 1.0
 }
 
 /// Symbol and name of the application, centred on the widest section below.
@@ -112,6 +136,44 @@ fn logo(ui: &mut Ui, appearance: &Appearance) {
     ui.painter().galley(name_pos, name, color);
 }
 
+/// Removes a typed question mark, and tells whether there was one. Its key
+/// differs between keyboards, so the text counts.
+fn take_question_mark(input: &mut egui::InputState) -> bool {
+    let before = input.events.len();
+    input
+        .events
+        .retain(|event| !matches!(event, Event::Text(text) if text == "?"));
+    input.events.len() != before
+}
+
+fn help_table(ui: &mut Ui, shortcuts: &BTreeMap<String, String>) {
+    let general = [
+        ("Tab".to_owned(), "Next control"),
+        ("Shift+Tab".to_owned(), "Previous control"),
+        (Key::Space.name().to_owned(), "Use the control"),
+        (Key::Escape.name().to_owned(), "Close a dialog"),
+        ("?".to_owned(), "Show the shortcuts"),
+    ];
+    // Nothing here is clicked, so the lines can be close to each other.
+    ui.spacing_mut().interact_size.y = 0.0;
+    let grid = egui::Grid::new("help").num_columns(2).spacing([24.0, 6.0]);
+    grid.show(ui, |ui| {
+        let mut row = |keys: &str, title: &str| {
+            ui.label(RichText::new(keys).strong());
+            ui.label(title);
+            ui.end_row();
+        };
+        for command in Command::all() {
+            if let Some(shortcut) = command.shortcut(shortcuts) {
+                row(&shortcut.to_string(), &command.title());
+            }
+        }
+        for (keys, title) in general {
+            row(&keys, title);
+        }
+    });
+}
+
 impl App {
     /// `unreadable` tells why the settings are not the ones from the file.
     pub fn new(
@@ -122,12 +184,16 @@ impl App {
     ) -> Self {
         Self {
             page: page.unwrap_or(Page::Dashboard),
+            shown_in_sidebar: None,
             content: Pages::new(paths, settings.clone()),
             applied: None,
             saved: settings,
             problem: unreadable.clone(),
             unreadable,
             closing: false,
+            palette: None,
+            help: false,
+            dropped: Dropped::default(),
         }
     }
 
@@ -139,6 +205,7 @@ impl App {
 
     fn show_page(&mut self, page: Page) {
         self.content.opened(page);
+        self.content.settings.stop_recording();
         self.page = page;
     }
 
@@ -167,16 +234,124 @@ impl App {
         logo(ui, &self.content.shared.settings.appearance);
         ui.add_space(16.0);
 
-        ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
-            for &page in Page::ALL {
-                let unsaved = self.content.has_unsaved_changes(page);
-                let marker = if unsaved { UNSAVED } else { "" };
-                let text = section_label(page) + marker;
-                if ui.selectable_label(self.page == page, text).clicked() {
-                    self.show_page(page);
-                }
-            }
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+                    for &group in Group::ALL {
+                        self.group(ui, group);
+                    }
+                    follow_focus(ui);
+                });
+            });
+    }
+
+    fn group(&mut self, ui: &mut Ui, group: Group) {
+        let sidebar = &self.content.shared.settings.sidebar;
+        let mut pages = group.pages(sidebar);
+        pages.retain(|page| page.is_visible(sidebar));
+        if pages.is_empty() {
+            return;
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            // In line with the names of the sections.
+            ui.add_space(ui.spacing().button_padding.x);
+            ui.label(group_label(group));
         });
+        for page in pages {
+            let unsaved = self.content.has_unsaved_changes(page);
+            let marker = if unsaved { UNSAVED } else { "" };
+            let text = section_label(page) + marker;
+            let entry = ui.selectable_label(self.page == page, text);
+            if self.page == page && self.shown_in_sidebar.replace(page) != Some(page) {
+                entry.scroll_to_me(None);
+            }
+            if entry.clicked() {
+                self.show_page(page);
+            }
+        }
+    }
+
+    /// Carries out the command whose shortcut was pressed.
+    fn react_to_keys(&mut self, ui: &Ui) {
+        // A dialog may hold input that would be lost.
+        let dialog_open = !ui.memory(|memory| memory.allows_interaction(ui.layer_id()));
+        if dialog_open || self.content.settings.is_recording() {
+            return;
+        }
+        let shortcuts = &self.content.shared.settings.shortcuts;
+        let command = ui.input_mut(|input| Command::pressed(input, shortcuts));
+        if let Some(command) = command {
+            self.run(command);
+        } else if !ui.ctx().text_edit_focused() && ui.input_mut(take_question_mark) {
+            self.run(Command::Help);
+        }
+    }
+
+    fn run(&mut self, command: Command) {
+        match command {
+            Command::Palette => self.palette = Some(Palette::default()),
+            Command::Help => self.help = true,
+            Command::NextPage => self.move_by(1),
+            Command::PreviousPage => self.move_by(-1),
+            Command::Open(page) => self.show_page(page),
+            Command::Start(intent) => self.content.shared.start(intent, None),
+        }
+    }
+
+    /// Goes to a section further down or up, and round at the ends.
+    fn move_by(&mut self, step: isize) {
+        let pages = visible_pages(&self.content.shared.settings.sidebar);
+        let current = pages.iter().position(|page| *page == self.page);
+        let next = match current {
+            Some(current) => current
+                .checked_add_signed(step)
+                .unwrap_or(pages.len().saturating_sub(1)),
+            None => 0,
+        };
+        if let Some(&page) = pages.get(next).or(pages.first()) {
+            self.show_page(page);
+        }
+    }
+
+    fn palette(&mut self, ui: &Ui) {
+        let Some(palette) = &mut self.palette else {
+            return;
+        };
+        match palette.show(ui.ctx(), &self.content.shared.settings.shortcuts) {
+            Choice::None => {}
+            Choice::Close => self.palette = None,
+            Choice::Run(command) => {
+                self.palette = None;
+                self.run(command);
+            }
+        }
+    }
+
+    fn help(&mut self, ui: &Ui) {
+        if !self.help {
+            return;
+        }
+        let shortcuts = &self.content.shared.settings.shortcuts;
+        let (dismissed, (close, change)) = dialog(ui.ctx(), "help", 460.0, |ui| {
+            ui.heading("Keyboard shortcuts");
+            egui::ScrollArea::vertical()
+                .max_height(ui.ctx().content_rect().height() * 0.6)
+                .show(ui, |ui| help_table(ui, shortcuts));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let close = ui.button("Close").clicked();
+                (close, ui.button("Change shortcuts").clicked())
+            })
+            .inner
+        });
+        if change {
+            self.show_page(Page::Settings);
+            self.content.settings.show_shortcuts();
+        }
+        self.help = !(dismissed || close || change);
     }
 
     /// Keeps the window open while the SSH configuration has unsaved changes.
@@ -231,6 +406,7 @@ impl App {
             theme::apply(ui.ctx(), &self.content.shared.settings.appearance);
             self.applied = Some(self.content.shared.settings.clone());
         }
+        self.react_to_keys(ui);
         // Also the minimum, for a width that was chosen with smaller text.
         let width = sidebar_width(ui, &self.content.shared.settings.appearance);
         egui::Panel::left("sidebar")
@@ -246,8 +422,18 @@ impl App {
             egui::ScrollArea::vertical()
                 .id_salt(self.page)
                 .auto_shrink(false)
-                .show(ui, |ui| self.content.show(ui, self.page));
+                .show(ui, |ui| {
+                    self.content.show(ui, self.page);
+                    follow_focus(ui);
+                });
         });
+        // An action that the page did not take must not start later.
+        if self.content.shared.requested.is_none() {
+            self.content.shared.take_request(self.page);
+        }
+        self.dropped.show(ui, self.page, &mut self.content.shared);
+        self.palette(ui);
+        self.help(ui);
 
         if let Some(page) = self.content.shared.requested.take() {
             self.show_page(page);
@@ -255,6 +441,7 @@ impl App {
         self.content.shared.notices.show(ui);
         self.confirm_close(ui);
         self.save_settings(ui);
+        theme::show_focus(ui.ctx());
     }
 }
 
@@ -277,6 +464,9 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    mod walk;
+    mod wiring;
+
     use super::*;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
@@ -288,7 +478,8 @@ mod tests {
         window(App::new(paths, Settings::default(), None, None))
     }
 
-    fn window(app: App) -> Harness<'static, App> {
+    fn window(mut app: App) -> Harness<'static, App> {
+        app.content.shared.may_open_windows = false;
         let mut harness = Harness::builder()
             .with_size([1100.0, 1400.0])
             .with_max_steps(200)
@@ -731,5 +922,318 @@ mod tests {
         assert_eq!(output(&harness, "Decrypted").unwrap(), "hello");
         type_into(&mut harness, "Encrypted text or file", "x");
         assert_eq!(output(&harness, "Decrypted"), None);
+    }
+
+    fn press_key(harness: &mut Harness<'static, App>, modifiers: egui::Modifiers, key: Key) {
+        harness.key_press_modifiers(modifiers, key);
+        harness.run_steps(3);
+    }
+
+    #[derive(Debug)]
+    struct TestFile(std::path::PathBuf);
+
+    impl egui::DroppedFile for TestFile {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|error| error.to_string())
+        }
+    }
+
+    fn drop_file(harness: &mut Harness<'static, App>, path: &std::path::Path) {
+        let file = std::sync::Arc::new(TestFile(path.to_owned()));
+        harness.input_mut().dropped_files.push(file);
+        harness.run_steps(1);
+    }
+
+    #[test]
+    fn command_palette_works_with_the_keyboard_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        press_key(&mut harness, egui::Modifiers::COMMAND, Key::K);
+        harness.event(Event::Text("new openpgp".to_owned()));
+        harness.run_steps(3);
+        press_key(&mut harness, egui::Modifiers::NONE, Key::Enter);
+        harness.run_steps(3);
+        assert_eq!(harness.state().page, Page::OpenPgp);
+        assert!(harness.query_by_label("Create key").is_some());
+        assert!(harness.state().palette.is_none());
+    }
+
+    #[test]
+    fn arrow_keys_choose_another_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        press_key(&mut harness, egui::Modifiers::COMMAND, Key::K);
+        harness.event(Event::Text("signature".to_owned()));
+        harness.run_steps(3);
+        press_key(&mut harness, egui::Modifiers::NONE, Key::ArrowDown);
+        press_key(&mut harness, egui::Modifiers::NONE, Key::Enter);
+        harness.run_steps(3);
+        assert_eq!(harness.state().page, Page::Files);
+    }
+
+    #[test]
+    fn escape_closes_the_command_palette() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        press_key(&mut harness, egui::Modifiers::COMMAND, Key::K);
+        assert!(harness.state().palette.is_some());
+        press_key(&mut harness, egui::Modifiers::NONE, Key::Escape);
+        assert!(harness.state().palette.is_none());
+        assert_eq!(harness.state().page, Page::Dashboard);
+    }
+
+    #[test]
+    fn question_mark_shows_the_shortcuts_but_can_be_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        open(&mut harness, Page::SshKeys);
+        type_into(&mut harness, "Search", "?");
+        assert!(!harness.state().help);
+        assert_eq!(harness.get_by_label("Search").value().unwrap(), "?");
+        open(&mut harness, Page::Algorithms);
+        harness.event(Event::Text("?".to_owned()));
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Keyboard shortcuts").is_some());
+    }
+
+    #[test]
+    fn shortcuts_go_through_the_visible_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        let sidebar = &mut harness.state_mut().content.shared.settings.sidebar;
+        sidebar.hidden.insert(Page::SshKeys.id().to_owned());
+        press_key(&mut harness, egui::Modifiers::COMMAND, Key::PageDown);
+        assert_eq!(harness.state().page, Page::Hosts);
+        press_key(&mut harness, egui::Modifiers::COMMAND, Key::PageUp);
+        press_key(&mut harness, egui::Modifiers::COMMAND, Key::PageUp);
+        assert_eq!(harness.state().page, Page::Settings);
+        press_key(&mut harness, egui::Modifiers::COMMAND, Key::PageDown);
+        assert_eq!(harness.state().page, Page::Dashboard);
+    }
+
+    #[test]
+    fn shortcuts_wait_while_a_dialog_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        open(&mut harness, Page::SshKeys);
+        press_key(&mut harness, egui::Modifiers::COMMAND, Key::N);
+        assert!(harness.query_by_label("Create key").is_some());
+        press_key(&mut harness, egui::Modifiers::COMMAND, Key::Num1);
+        assert_eq!(harness.state().page, Page::SshKeys);
+    }
+
+    #[test]
+    fn new_shortcut_is_recorded_and_its_conflict_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        open(&mut harness, Page::Settings);
+        harness
+            .get_by_label("Shortcut for Encrypt a file or text: None")
+            .click_accesskit();
+        harness.run_steps(3);
+        press_key(&mut harness, egui::Modifiers::NONE, Key::J);
+        assert!(harness.query_by_label_contains("function key").is_some());
+        press_key(&mut harness, egui::Modifiers::COMMAND, Key::K);
+        let state = harness.state();
+        assert!(state.palette.is_none(), "the old shortcut reacted");
+        let chosen = &state.content.shared.settings.shortcuts;
+        assert_eq!(chosen.get("encrypt").map(String::as_str), Some("Ctrl+K"));
+        assert!(
+            harness
+                .query_by_label_contains("also used for: Encrypt")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn dropped_ssh_key_can_be_imported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        open(&mut harness, Page::Algorithms);
+        let file = dir.path().join("id_other");
+        std::fs::write(&file, "-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
+        drop_file(&mut harness, &file);
+        wait_for(&mut harness, |h| {
+            h.query_by_label("This is an SSH private key.").is_some()
+        });
+        harness.get_by_label_contains("  Import an SSH key").click();
+        harness.run_steps(4);
+        assert_eq!(harness.state().page, Page::SshKeys);
+        let path = harness.get_by_label("Private key file").value().unwrap();
+        assert_eq!(path, file.display().to_string());
+    }
+
+    #[test]
+    fn dropped_signature_is_filled_in_where_it_can_be_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        open(&mut harness, Page::Signing);
+        let file = dir.path().join("a.txt.asc");
+        std::fs::write(&file, "-----BEGIN PGP SIGNATURE-----\n").unwrap();
+        drop_file(&mut harness, &file);
+        let label = "Signed text or signature file";
+        wait_for(&mut harness, |h| {
+            h.get_by_label(label).value() == Some(file.display().to_string())
+        });
+    }
+
+    #[test]
+    fn dropped_file_that_is_missing_gives_a_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        drop_file(&mut harness, &dir.path().join("gone"));
+        wait_for(&mut harness, |h| {
+            h.query_by_label_contains("Cannot read").is_some()
+        });
+    }
+
+    #[test]
+    fn action_without_a_reaction_does_not_start_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        harness
+            .state_mut()
+            .run(Command::Start(super::super::commands::Intent::TestHost));
+        harness.run_steps(3);
+        assert_eq!(harness.state().page, Page::Hosts);
+        assert_eq!(harness.state().content.shared.request, None);
+    }
+
+    #[test]
+    fn hidden_card_comes_back_through_the_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        harness.get_by_label("Hide Often used").click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Often used").is_none());
+        open(&mut harness, Page::Settings);
+        harness.get_by_label("Often used").click_accesskit();
+        harness.run_steps(3);
+        open(&mut harness, Page::Dashboard);
+        assert!(harness.query_by_label("Often used").is_some());
+    }
+
+    #[test]
+    fn saved_theme_can_be_used_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        open(&mut harness, Page::Settings);
+        let appearance =
+            |h: &Harness<'static, App>| h.state().content.shared.settings.appearance.clone();
+        let usual = appearance(&harness);
+        type_into(&mut harness, "Name", "Usual");
+        harness.get_by_label("Save as theme").click_accesskit();
+        harness.run_steps(3);
+        let settings = &mut harness.state_mut().content.shared.settings;
+        settings.appearance.corner_radius = 0;
+        harness.run_steps(3);
+        harness.get_by_label("Use Usual").click_accesskit();
+        harness.run_steps(3);
+        assert_eq!(appearance(&harness), usual);
+    }
+
+    #[test]
+    fn theme_goes_through_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        open(&mut harness, Page::Settings);
+        let settings = &mut harness.state_mut().content.shared.settings;
+        settings.appearance.accent = [0, 120, 140];
+        let file = dir.path().join("Sea.toml");
+        type_into(&mut harness, "Theme file", &file.display().to_string());
+        harness.get_by_label_contains("  Export").click_accesskit();
+        wait_for(&mut harness, |_| file.exists());
+        harness.get_by_label_contains("  Import").click_accesskit();
+        let themes = |h: &Harness<'static, App>| h.state().content.shared.settings.themes.clone();
+        wait_for(&mut harness, |h| !themes(h).is_empty());
+        assert_eq!(themes(&harness)["Sea"].accent, [0, 120, 140]);
+    }
+
+    /// Controls without a name, as `role at position`.
+    fn unnamed_controls<S>(harness: &Harness<'_, S>) -> Vec<String> {
+        use egui::Role;
+        use egui::accesskit::Action;
+        use egui_kittest::kittest::NodeT;
+        let readable = |text: &str| text.chars().any(char::is_alphanumeric);
+        harness
+            .root()
+            .children_recursive()
+            .filter_map(|node| {
+                let access = node.accesskit_node();
+                let role = access.role();
+                let control = matches!(
+                    role,
+                    Role::Button
+                        | Role::CheckBox
+                        | Role::ColorWell
+                        | Role::ComboBox
+                        | Role::DisclosureTriangle
+                        | Role::Link
+                        | Role::MultilineTextInput
+                        | Role::PasswordInput
+                        | Role::RadioButton
+                        | Role::Slider
+                        | Role::SpinButton
+                        | Role::TextInput
+                );
+                let supported = |action| access.data().supports_action(action);
+                let named = access.label().is_some_and(|label| readable(&label));
+                (control && (supported(Action::Click) || supported(Action::Focus)) && !named)
+                    .then(|| format!("{role:?} at {:?}", node.rect()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn unnamed_controls_are_found() {
+        let harness = Harness::builder()
+            .with_context_setup(theme::install_fonts)
+            .with_accessibility_check(false)
+            .build_ui(|ui| {
+                let _ = ui.button(icon::X);
+                ui.text_edit_singleline(&mut String::new());
+            });
+        assert_eq!(unnamed_controls(&harness).len(), 2);
+    }
+
+    #[test]
+    fn sidebar_scrolls_to_a_section_that_was_opened_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(Paths::below(dir.path()), Settings::default(), None, None);
+        let mut harness = window(app);
+        harness.set_size(egui::vec2(900.0, 420.0));
+        open(&mut harness, Page::Settings);
+        harness.run_steps(30);
+        let name = section_label(Page::Settings);
+        let entry = harness.get_by_role_and_label(egui::Role::Button, &name);
+        assert!(entry.rect().bottom() <= 420.0, "{:?}", entry.rect());
+    }
+
+    #[test]
+    fn tab_reaches_every_section_and_keeps_it_in_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(Paths::below(dir.path()), Settings::default(), None, None);
+        let mut harness = Harness::builder()
+            .with_size([900.0, 420.0])
+            .with_max_steps(200)
+            .with_context_setup(theme::install_fonts)
+            .build_ui_state(|ui, app: &mut App| app.draw(ui), app);
+        harness.run_steps(5);
+        for page in visible_pages(&Sidebar::default()) {
+            press_key(&mut harness, egui::Modifiers::NONE, Key::Tab);
+            // Scrolling is animated.
+            harness.run_steps(30);
+            let label = section_label(page);
+            let section = harness.get_by_label(&label);
+            assert!(section.is_focused(), "{page:?}");
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 420.0));
+            assert!(window.contains_rect(section.rect()), "{page:?}");
+        }
+        press_key(&mut harness, egui::Modifiers::NONE, Key::Enter);
+        assert_eq!(harness.state().page, Page::Settings);
     }
 }
