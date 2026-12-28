@@ -6,7 +6,8 @@
 use assert_cmd::Command;
 use std::path::Path;
 
-fn render(home: &Path, steps: &[&str]) -> Command {
+/// The program, unable to reach the desktop or the keys of the user.
+fn isolated(home: &Path) -> Command {
     let mut command = Command::cargo_bin("keymanager").unwrap();
     for name in [
         "DISPLAY",
@@ -17,6 +18,11 @@ fn render(home: &Path, steps: &[&str]) -> Command {
         command.env_remove(name);
     }
     command.env("KEYMANAGER_HOME", home);
+    command
+}
+
+fn render(home: &Path, steps: &[&str]) -> Command {
+    let mut command = isolated(home);
     command.args(["gui", "--size", "400x300", "--render"]);
     command.arg(home.join("window.png"));
     for step in steps {
@@ -66,4 +72,17 @@ fn shortcuts_and_dropped_files_can_be_tried() {
     let drop = format!("drop:{}", home.path().display());
     let steps = ["key:Ctrl+K", "key:Escape", drop.as_str(), "click:Cancel"];
     render(home.path(), &steps).assert().success();
+}
+
+#[test]
+fn prompt_is_drawn_in_its_own_size() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("prompt.png");
+    let mut command = isolated(home.path());
+    command.args(["agent", "ask", "--render"]).arg(&file);
+    command.write_stdin(r#"{"Passphrase":"somebody"}"#);
+    command.assert().success();
+    let picture = std::fs::read(file).unwrap();
+    // The width comes first in the header, after 16 bytes.
+    assert_eq!(picture[16..20], 460_u32.to_be_bytes());
 }

@@ -26,6 +26,9 @@ use std::time::{Duration, Instant};
 /// How long to wait for background work before giving up.
 const PATIENCE: Duration = Duration::from_secs(20);
 
+/// Size of the main window in pictures.
+const MAIN_WINDOW: Vec2 = Vec2::new(1180.0, 760.0);
+
 #[derive(Debug, clap::Args)]
 pub struct Options {
     /// Draw the window into this PNG file instead of opening it
@@ -34,9 +37,9 @@ pub struct Options {
     /// Action before drawing: `click:LABEL`, `type:TEXT`, `key:Ctrl+K` or `drop:FILE`
     #[arg(long = "step", value_name = "ACTION", requires = "render")]
     steps: Vec<Step>,
-    /// Width and height of the window
-    #[arg(long, value_name = "WxH", default_value = "1180x760", value_parser = parse_size)]
-    size: Vec2,
+    /// Width and height of the window, if not the usual ones
+    #[arg(long, value_name = "WxH", value_parser = parse_size)]
+    size: Option<Vec2>,
 }
 
 /// Something that fills the window.
@@ -50,25 +53,33 @@ impl Options {
         self.draw(paths, |settings| {
             let mut app = App::new(paths.clone(), settings, None, None);
             app.forbid_windows();
-            Box::new(app)
+            (Box::new(app), MAIN_WINDOW)
         })
     }
 
     /// Does the same with the window that asks the user a question.
     pub fn run_prompt(&self, paths: &Paths, prompt: &Prompt) -> Result<bool> {
         self.draw(paths, |settings| {
-            Box::new(Dialog::new(prompt.clone(), settings.appearance))
+            let size = Dialog::size(prompt, &settings.appearance);
+            let dialog = Dialog::new(prompt.clone(), settings.appearance);
+            (Box::new(dialog), size)
         })
     }
 
-    fn draw(&self, paths: &Paths, view: impl FnOnce(Settings) -> Box<dyn View>) -> Result<bool> {
+    /// Draws a view, which comes with its usual size.
+    fn draw(
+        &self,
+        paths: &Paths,
+        view: impl FnOnce(Settings) -> (Box<dyn View>, Vec2),
+    ) -> Result<bool> {
         let Some(file) = &self.render else {
             return Ok(false);
         };
         check_isolation(paths)?;
         crate::cards::forbid_devices();
         let settings = Settings::load(&paths.settings_file())?;
-        let mut window = Window::new(view(settings), self.size)?;
+        let (view, usual_size) = view(settings);
+        let mut window = Window::new(view, self.size.unwrap_or(usual_size))?;
         for step in &self.steps {
             window
                 .perform(step)
