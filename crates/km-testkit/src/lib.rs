@@ -1,0 +1,132 @@
+//! Test support for checking our output against other implementations.
+//!
+//! Every external tool runs with a temporary home directory, so tests can
+//! never read or change the developer's own keys.
+#![expect(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "test support should fail loudly"
+)]
+
+use std::ffi::OsStr;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+/// Finds a program on `PATH`.
+pub fn find_tool(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Reports whether every tool is available.
+///
+/// # Panics
+/// Panics when a tool is missing and `KM_REQUIRE_INTEROP=1` is set, as it is in
+/// the development shell, so a cross-check is never skipped unnoticed there.
+pub fn have_tools(names: &[&str]) -> bool {
+    let missing: Vec<_> = names.iter().filter(|n| find_tool(n).is_none()).collect();
+    if missing.is_empty() {
+        return true;
+    }
+    let required = std::env::var("KM_REQUIRE_INTEROP").is_ok_and(|v| v == "1");
+    assert!(!required, "missing reference tools: {missing:?}");
+    eprintln!("SKIPPED: missing reference tools: {missing:?}");
+    false
+}
+
+/// A temporary home directory in which reference tools run.
+pub struct Sandbox {
+    dir: tempfile::TempDir,
+}
+
+impl Default for Sandbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sandbox {
+    /// Creates an empty home directory only the current user can open.
+    pub fn new() -> Self {
+        // Kept short: gpg-agent puts sockets here, and their paths are limited
+        // to about 100 bytes.
+        let dir = tempfile::Builder::new().prefix("km-").tempdir().unwrap();
+        Self { dir }
+    }
+
+    /// The sandbox directory.
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Writes a file that only the owner can read and returns its path.
+    pub fn write(&self, name: &str, contents: impl AsRef<[u8]>) -> PathBuf {
+        let path = self.path().join(name);
+        std::fs::write(&path, contents).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        path
+    }
+
+    /// Prepares a command that sees only this home directory.
+    pub fn command(&self, tool: &str) -> Command {
+        let program = find_tool(tool).unwrap_or_else(|| panic!("{tool} not found"));
+        let mut command = Command::new(program);
+        command
+            .current_dir(self.path())
+            .env("HOME", self.path())
+            .env("GNUPGHOME", self.path())
+            .env("SEQUOIA_HOME", self.path().join("sq"))
+            .env_remove("SSH_AUTH_SOCK")
+            .env_remove("SSH_ASKPASS")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY");
+        command
+    }
+
+    /// Runs a tool with the given standard input.
+    pub fn run<S: AsRef<OsStr>>(&self, tool: &str, args: &[S], stdin: &[u8]) -> Output {
+        let mut child = self
+            .command(tool)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("tool starts");
+        // A tool that rejects its input may exit before reading all of it.
+        let _ = child.stdin.take().unwrap().write_all(stdin);
+        child.wait_with_output().unwrap()
+    }
+
+    /// Runs a tool that must succeed and returns its standard output.
+    ///
+    /// # Panics
+    /// Panics with the tool's messages when it fails.
+    pub fn run_ok<S: AsRef<OsStr>>(&self, tool: &str, args: &[S], stdin: &[u8]) -> Vec<u8> {
+        let output = self.run(tool, args, stdin);
+        assert!(
+            output.status.success(),
+            "{tool} failed: {}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output.stdout
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        // gpg starts an agent per home directory; stop the one belonging to
+        // this sandbox. Failure only means that none was running.
+        if self.path().join("private-keys-v1.d").exists() && find_tool("gpgconf").is_some() {
+            let _ = self.command("gpgconf").args(["--kill", "all"]).output();
+        }
+    }
+}

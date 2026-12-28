@@ -1,0 +1,560 @@
+//! The SSH keys in the user's `~/.ssh` directory.
+
+use crate::key::{self, KeyError};
+use km_core::algorithm::{SshAlgorithm, Strength};
+use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
+use secrecy::SecretString;
+use ssh_key::{Algorithm, EcdsaCurve, HashAlg, LineEnding, PrivateKey, PublicKey};
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Larger files are never keys, so listing does not read them.
+const MAX_KEY_SIZE: u64 = 64 * 1024;
+
+/// Files in `~/.ssh` that have another purpose.
+const RESERVED: [&str; 7] = [
+    "authorized_keys",
+    "authorized_keys2",
+    "config",
+    "environment",
+    "keymanager.conf",
+    "known_hosts",
+    "rc",
+];
+
+/// An operation on the key directory failed.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// The name cannot be used as a file name for a key.
+    #[error("`{name}` is not a usable key name: {reason}")]
+    InvalidName {
+        /// The rejected name.
+        name: String,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+    /// No key has this name.
+    #[error("there is no key named `{0}`")]
+    NotFound(String),
+    /// Only the public half is present.
+    #[error("`{0}` has no private key here")]
+    NoPrivateKey(String),
+    /// The key itself is at fault.
+    #[error(transparent)]
+    Key(#[from] KeyError),
+    /// A file could not be written.
+    #[error(transparent)]
+    Write(#[from] WriteError),
+    /// A file could not be read or removed.
+    #[error("cannot access {path}: {source}")]
+    Io {
+        /// The file.
+        path: PathBuf,
+        /// The underlying error.
+        source: io::Error,
+    },
+}
+
+impl StoreError {
+    fn io(path: &Path) -> impl FnOnce(io::Error) -> Self {
+        let path = path.to_owned();
+        move |source| Self::Io { path, source }
+    }
+}
+
+/// A key in the directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyEntry {
+    /// File name of the private key.
+    pub name: String,
+    /// Path of the private key, which may not exist.
+    pub path: PathBuf,
+    /// Algorithm name as used by OpenSSH.
+    pub algorithm: String,
+    /// Resistance to quantum computers, or `None` for an unknown algorithm.
+    pub strength: Option<Strength>,
+    /// SHA-256 fingerprint.
+    pub fingerprint: String,
+    /// Comment stored with the public key.
+    pub comment: String,
+    /// The public key as one line.
+    pub public_key: String,
+    /// Protection of the private key.
+    pub private: PrivatePart,
+}
+
+/// State of the private half of a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivatePart {
+    /// Only the public key is here.
+    Missing,
+    /// Protected by a passphrase.
+    Encrypted,
+    /// Readable by anyone who obtains the file.
+    Unencrypted,
+    /// In an older format, which can be used but not changed here.
+    Unsupported,
+}
+
+/// Rates an algorithm, including ones this application does not create.
+pub(crate) fn strength(algorithm: &Algorithm) -> Option<Strength> {
+    match algorithm {
+        Algorithm::MlDsa44Ed25519 => Some(Strength::Hybrid),
+        Algorithm::Other(_) => None,
+        _ => Some(Strength::Classical),
+    }
+}
+
+/// Name that `ssh-keygen -l` users recognise.
+pub(crate) fn algorithm_name(algorithm: &Algorithm) -> String {
+    match algorithm {
+        Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP256,
+        } => "ECDSA P-256".to_owned(),
+        Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP384,
+        } => "ECDSA P-384".to_owned(),
+        Algorithm::Ed25519 => "Ed25519".to_owned(),
+        Algorithm::MlDsa44Ed25519 => "ML-DSA-44 + Ed25519".to_owned(),
+        Algorithm::Rsa { .. } => "RSA".to_owned(),
+        other => other.as_str().to_owned(),
+    }
+}
+
+/// Checks a name for a new key file.
+///
+/// # Errors
+/// Explains what is wrong with the name.
+pub fn check_name(name: &str) -> Result<(), StoreError> {
+    let reason = if name.is_empty() {
+        "it is empty"
+    } else if name.starts_with(['.', '-']) {
+        "it must not start with a dot or a dash"
+    } else if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "._-@+".contains(c))
+    {
+        "use only letters, digits and . _ - @ +"
+    } else if name.to_ascii_lowercase().ends_with(".pub") {
+        "the .pub file is created automatically"
+    } else if RESERVED.contains(&name) {
+        "OpenSSH uses this file for something else"
+    } else {
+        return Ok(());
+    };
+    Err(StoreError::InvalidName {
+        name: name.to_owned(),
+        reason,
+    })
+}
+
+/// The keys in one directory.
+#[derive(Debug, Clone)]
+pub struct KeyStore {
+    dir: PathBuf,
+}
+
+impl KeyStore {
+    /// Uses the keys in `dir`, normally `~/.ssh`.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    fn private_path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    fn public_path(&self, name: &str) -> PathBuf {
+        self.dir.join(format!("{name}.pub"))
+    }
+
+    /// Lists all keys, sorted by name. Files that are not keys are ignored.
+    ///
+    /// # Errors
+    /// Fails when the directory exists but cannot be read.
+    pub fn list(&self) -> Result<Vec<KeyEntry>, StoreError> {
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(StoreError::io(&self.dir)(e)),
+        };
+        let mut names: Vec<String> = entries
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            // Among them are our own files that are not complete yet.
+            .filter(|name| !name.starts_with('.'))
+            .map(|name| name.strip_suffix(".pub").map(str::to_owned).unwrap_or(name))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        Ok(names.iter().filter_map(|name| self.entry(name)).collect())
+    }
+
+    /// Finds a key by name.
+    ///
+    /// # Errors
+    /// Fails when there is no such key.
+    pub fn get(&self, name: &str) -> Result<KeyEntry, StoreError> {
+        check_name(name)?;
+        self.entry(name)
+            .ok_or_else(|| StoreError::NotFound(name.to_owned()))
+    }
+
+    fn entry(&self, name: &str) -> Option<KeyEntry> {
+        let path = self.private_path(name);
+        let private_text = read_small(&path).filter(|text| is_private_key(text));
+        let parsed = private_text
+            .as_deref()
+            .and_then(|text| PrivateKey::from_openssh(text).ok());
+        let private = match (&private_text, &parsed) {
+            (None, _) => PrivatePart::Missing,
+            (Some(_), None) => PrivatePart::Unsupported,
+            (Some(_), Some(key)) if key.is_encrypted() => PrivatePart::Encrypted,
+            (Some(_), Some(_)) => PrivatePart::Unencrypted,
+        };
+        // An encrypted private key hides its comment, so prefer the .pub file.
+        // It counts only if both belong together.
+        let own = parsed.map(|key| key.public_key().clone());
+        let public = read_small(&self.public_path(name))
+            .and_then(|text| PublicKey::from_openssh(text.trim()).ok())
+            .filter(|public| {
+                own.as_ref()
+                    .is_none_or(|own| own.key_data() == public.key_data())
+            })
+            .or(own)?;
+        let algorithm = public.algorithm();
+        Some(KeyEntry {
+            name: name.to_owned(),
+            path,
+            algorithm: algorithm_name(&algorithm),
+            strength: strength(&algorithm),
+            fingerprint: public.fingerprint(HashAlg::Sha256).to_string(),
+            comment: public.comment().to_string(),
+            public_key: public.to_openssh().ok()?,
+            private,
+        })
+    }
+
+    /// Creates a key pair and stores both files.
+    ///
+    /// # Errors
+    /// Fails when the name is unusable or taken; existing files stay as they are.
+    pub fn generate(
+        &self,
+        name: &str,
+        algorithm: SshAlgorithm,
+        comment: &str,
+        passphrase: Option<&SecretString>,
+    ) -> Result<KeyEntry, StoreError> {
+        check_name(name)?;
+        self.check_free(name)?;
+        self.save_new(
+            name,
+            &key::generate(algorithm, comment, passphrase)?,
+            comment,
+        )
+    }
+
+    /// Copies a private key from elsewhere into the directory.
+    ///
+    /// # Errors
+    /// Fails when the file is not an OpenSSH private key, or the name is
+    /// unusable or taken.
+    pub fn import(&self, source: &Path, name: &str) -> Result<KeyEntry, StoreError> {
+        check_name(name)?;
+        self.check_free(name)?;
+        let text = std::fs::read(source).map_err(StoreError::io(source))?;
+        let key = PrivateKey::from_openssh(&text).map_err(KeyError::from)?;
+        // An encrypted key hides its comment; a public key next to it does not.
+        let mut public_path = source.as_os_str().to_owned();
+        public_path.push(".pub");
+        let comment = read_small(Path::new(&public_path))
+            .and_then(|text| PublicKey::from_openssh(text.trim()).ok())
+            .filter(|public| public.key_data() == key.public_key().key_data())
+            .map_or_else(
+                || key.comment().to_string(),
+                |public| public.comment().to_string(),
+            );
+        self.save_new(name, &key, &comment)
+    }
+
+    fn check_free(&self, name: &str) -> Result<(), StoreError> {
+        for path in [self.private_path(name), self.public_path(name)] {
+            // Also refuses dangling links, which `exists` would overlook.
+            if path.symlink_metadata().is_ok() {
+                return Err(WriteError::Exists(path).into());
+            }
+        }
+        Ok(())
+    }
+
+    fn save_new(
+        &self,
+        name: &str,
+        key: &PrivateKey,
+        comment: &str,
+    ) -> Result<KeyEntry, StoreError> {
+        create_private_dir(&self.dir).map_err(StoreError::io(&self.dir))?;
+        let private = key.to_openssh(LineEnding::LF).map_err(KeyError::from)?;
+        let mut public_key = key.public_key().clone();
+        public_key.set_comment(comment);
+        let mut public = public_key.to_openssh().map_err(KeyError::from)?;
+        public.push('\n');
+
+        let path = self.private_path(name);
+        write_private(&path, private.as_bytes(), Existing::Keep)?;
+        if let Err(error) =
+            write_private(&self.public_path(name), public.as_bytes(), Existing::Keep)
+        {
+            // Half a key pair would only block the next attempt.
+            let _ = std::fs::remove_file(&path);
+            return Err(error.into());
+        }
+        self.get(name)
+    }
+
+    /// Reads a private key, decrypting it if necessary.
+    ///
+    /// # Errors
+    /// Fails when the passphrase is missing or wrong.
+    pub fn load(
+        &self,
+        name: &str,
+        passphrase: Option<&SecretString>,
+    ) -> Result<PrivateKey, StoreError> {
+        let entry = self.get(name)?;
+        if entry.private == PrivatePart::Missing {
+            return Err(StoreError::NoPrivateKey(name.to_owned()));
+        }
+        let text = std::fs::read(&entry.path).map_err(StoreError::io(&entry.path))?;
+        let mut key = key::unlock(&text, passphrase)?;
+        if key.comment().as_bytes().is_empty() {
+            key.set_comment(entry.comment.as_str());
+        }
+        Ok(key)
+    }
+
+    /// Changes, adds or removes the passphrase of a key.
+    ///
+    /// # Errors
+    /// Fails when the old passphrase is wrong; the file stays as it is.
+    pub fn change_passphrase(
+        &self,
+        name: &str,
+        old: Option<&SecretString>,
+        new: Option<&SecretString>,
+    ) -> Result<(), StoreError> {
+        let key = key::protect(self.load(name, old)?, new)?;
+        let text = key.to_openssh(LineEnding::LF).map_err(KeyError::from)?;
+        write_private(&self.private_path(name), text.as_bytes(), Existing::Replace)?;
+        Ok(())
+    }
+
+    /// Deletes both files of a key. This cannot be undone.
+    ///
+    /// # Errors
+    /// Fails when there is no such key or a file cannot be removed.
+    pub fn delete(&self, name: &str) -> Result<(), StoreError> {
+        self.get(name)?;
+        for path in [self.private_path(name), self.public_path(name)] {
+            match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(StoreError::io(&path)(e));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_small(path: &Path) -> Option<String> {
+    let metadata = path.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_KEY_SIZE {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn is_private_key(text: &str) -> bool {
+    text.trim_start()
+        .lines()
+        .next()
+        .is_some_and(|line| line.starts_with("-----BEGIN ") && line.contains("PRIVATE KEY-----"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FAST: SshAlgorithm = SshAlgorithm::Ed25519;
+
+    fn store() -> (tempfile::TempDir, KeyStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyStore::new(dir.path().join("ssh"));
+        (dir, store)
+    }
+
+    fn secret(text: &str) -> SecretString {
+        SecretString::from(text)
+    }
+
+    #[test]
+    fn list_is_empty_when_the_directory_is_missing() {
+        assert_eq!(store().1.list().unwrap(), []);
+    }
+
+    #[test]
+    fn list_shows_a_generated_key() {
+        let (_dir, store) = store();
+        let key = store.generate("work", FAST, "me@work", None).unwrap();
+        assert_eq!(store.list().unwrap(), [key]);
+    }
+
+    #[test]
+    fn list_ignores_files_that_are_not_keys() {
+        let (_dir, store) = store();
+        store.generate("work", FAST, "", None).unwrap();
+        std::fs::write(
+            store.dir.join("known_hosts"),
+            "example.org ssh-ed25519 AAAA",
+        )
+        .unwrap();
+        std::fs::write(store.dir.join("notes.txt"), "hello").unwrap();
+        // As it exists for a moment while a key is written.
+        std::fs::copy(store.dir.join("work"), store.dir.join(".keymanager-x")).unwrap();
+        assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn list_shows_a_public_key_without_its_private_half() {
+        let (_dir, store) = store();
+        store.generate("work", FAST, "", None).unwrap();
+        std::fs::remove_file(store.dir.join("work")).unwrap();
+        assert_eq!(store.list().unwrap()[0].private, PrivatePart::Missing);
+    }
+
+    #[test]
+    fn list_ignores_a_public_file_that_belongs_to_another_key() {
+        let (_dir, store) = store();
+        let mine = store.generate("mine", FAST, "", None).unwrap();
+        store.generate("other", FAST, "", None).unwrap();
+        std::fs::copy(store.dir.join("other.pub"), store.dir.join("mine.pub")).unwrap();
+        assert_eq!(store.get("mine").unwrap().fingerprint, mine.fingerprint);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_passphrase_protects_the_key_behind_a_link() {
+        let (dir, store) = store();
+        store.generate("work", FAST, "", None).unwrap();
+        let real = dir.path().join("real");
+        std::fs::rename(store.dir.join("work"), &real).unwrap();
+        std::os::unix::fs::symlink(&real, store.dir.join("work")).unwrap();
+        store
+            .change_passphrase("work", None, Some(&secret("pw")))
+            .unwrap();
+        let text = std::fs::read(&real).unwrap();
+        assert!(PrivateKey::from_openssh(&text).unwrap().is_encrypted());
+    }
+
+    #[test]
+    fn generate_does_not_replace_an_existing_key() {
+        let (_dir, store) = store();
+        let first = store.generate("work", FAST, "", None).unwrap();
+        assert!(store.generate("work", FAST, "", None).is_err());
+        assert_eq!(store.get("work").unwrap(), first);
+    }
+
+    #[test]
+    fn generate_leaves_an_orphaned_public_key_alone() {
+        let (_dir, store) = store();
+        std::fs::create_dir(&store.dir).unwrap();
+        std::fs::write(store.dir.join("work.pub"), "precious").unwrap();
+        assert!(store.generate("work", FAST, "", None).is_err());
+        assert!(!store.dir.join("work").exists());
+    }
+
+    #[test]
+    fn names_that_leave_the_directory_or_look_like_options_are_rejected() {
+        for name in [
+            "",
+            "../x",
+            "a/b",
+            "a\\b",
+            "-oProxyCommand",
+            ".x",
+            "config",
+            "a.pub",
+            "a b",
+        ] {
+            assert!(check_name(name).is_err(), "accepted {name:?}");
+        }
+    }
+
+    #[test]
+    fn change_passphrase_makes_the_new_one_work() {
+        let (_dir, store) = store();
+        store.generate("k", FAST, "", Some(&secret("old"))).unwrap();
+        store
+            .change_passphrase("k", Some(&secret("old")), Some(&secret("new")))
+            .unwrap();
+        assert!(store.load("k", Some(&secret("new"))).is_ok());
+    }
+
+    #[test]
+    fn change_passphrase_with_a_wrong_one_leaves_the_file_unchanged() {
+        let (_dir, store) = store();
+        store.generate("k", FAST, "", Some(&secret("old"))).unwrap();
+        let before = std::fs::read(store.dir.join("k")).unwrap();
+        let error = store
+            .change_passphrase("k", Some(&secret("bad")), None)
+            .unwrap_err();
+        assert!(
+            matches!(error, StoreError::Key(KeyError::WrongPassphrase)),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(store.dir.join("k")).unwrap(), before);
+    }
+
+    #[test]
+    fn load_asks_for_a_missing_passphrase() {
+        let (_dir, store) = store();
+        store.generate("k", FAST, "", Some(&secret("pw"))).unwrap();
+        let error = store.load("k", None).unwrap_err();
+        assert!(
+            matches!(error, StoreError::Key(KeyError::PassphraseNeeded)),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn import_keeps_the_key_identical() {
+        let (dir, store) = store();
+        let key = store.generate("a", FAST, "c", None).unwrap();
+        let source = dir.path().join("elsewhere");
+        std::fs::copy(&key.path, &source).unwrap();
+        let imported = store.import(&source, "b").unwrap();
+        assert_eq!(imported.public_key, key.public_key);
+    }
+
+    #[test]
+    fn encrypted_keys_keep_their_comment() {
+        let (dir, store) = store();
+        let key = store
+            .generate("a", FAST, "me@work", Some(&secret("pw")))
+            .unwrap();
+        let source = dir.path().join("elsewhere");
+        std::fs::copy(&key.path, &source).unwrap();
+        std::fs::copy(store.public_path("a"), dir.path().join("elsewhere.pub")).unwrap();
+        let imported = store.import(&source, "b").unwrap();
+        assert_eq!([key.comment, imported.comment], ["me@work", "me@work"]);
+    }
+
+    #[test]
+    fn delete_removes_both_files() {
+        let (_dir, store) = store();
+        store.generate("k", FAST, "", None).unwrap();
+        store.delete("k").unwrap();
+        assert_eq!(std::fs::read_dir(&store.dir).unwrap().count(), 0);
+    }
+}

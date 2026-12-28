@@ -1,0 +1,12 @@
+[Unit]
+Description=Agent of Key Manager, which signs for git and SSH
+# Questions about the use of a key appear in a window.
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/keymanager agent run
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

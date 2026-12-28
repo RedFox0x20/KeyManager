@@ -1,0 +1,498 @@
+//! Encrypting for people or with a password, and decrypting.
+
+use super::Shared;
+use super::parts::{
+    Input, KeyList, Keys, SignerField, SigningKey, Source, Subject, collect, dropped_file,
+    output_box, reports,
+};
+use crate::gui::widgets::{SecretInput, card, page_header, primary_button, strength_badge};
+use crate::gui::worker::Task;
+use crate::messages::{
+    KnownKeys, Report, forged, keys_for, printable, with_extension, without_extension, write_file,
+};
+use anyhow::{Context as _, Result, bail};
+use egui::Ui;
+use km_core::algorithm::Strength;
+use km_pgp::info::{Status, now};
+use km_pgp::message::{self, MessageError, Opener, Options, Recipient, Sealed, Signer};
+use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
+use km_platform::fs::Access;
+use km_platform::paths::Paths;
+use secrecy::SecretString;
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::{BufReader, Write};
+use std::path::PathBuf;
+use zeroize::Zeroizing;
+
+enum Output {
+    Text(Zeroizing<String>),
+    File(PathBuf),
+}
+
+struct Decrypted {
+    output: Output,
+    reports: Vec<Report>,
+}
+
+/// What a message needs to be opened.
+enum Need {
+    /// One of these keys; several if the message does not say which one.
+    Key(Vec<KeyEntry>),
+    Password,
+}
+
+#[derive(Default)]
+pub struct Encryption {
+    keys: KeyList,
+    input: Input,
+    recipients: BTreeSet<String>,
+    search: String,
+    with_password: bool,
+    password: SecretInput,
+    repeat: SecretInput,
+    for_gnupg: bool,
+    signer: SignerField,
+    replace: bool,
+    encrypting: Option<Task<Result<Output>>>,
+    encrypted: Option<Zeroizing<String>>,
+    sealed: Input,
+    need: Option<(Subject, Task<Result<Need, String>>)>,
+    /// Which of several keys to try.
+    candidate: usize,
+    secret: SecretInput,
+    replace_opened: bool,
+    decrypting: Option<Task<Result<Decrypted>>>,
+    /// The message that is or was decrypted.
+    opened: Subject,
+    decrypted: Option<Decrypted>,
+}
+
+struct Job {
+    paths: Paths,
+    recipients: Vec<String>,
+    password: Option<SecretString>,
+    signer: Option<String>,
+    passphrase: Option<SecretString>,
+    for_gnupg: bool,
+    replace: bool,
+    source: Source,
+}
+
+fn encrypt(job: Job) -> Result<Output> {
+    let keys = KeyStore::new(job.paths.openpgp());
+    let recipients = job.recipients.iter().map(|id| {
+        let key = keys.public_key(id)?;
+        Ok(Recipient::new(&key)?)
+    });
+    let signer = match &job.signer {
+        Some(id) => Some(Signer::new(keys.secret_key(id)?, job.passphrase.as_ref())?),
+        None => None,
+    };
+    let mut options = Options {
+        recipients: recipients.collect::<Result<_>>()?,
+        passwords: job.password.into_iter().collect(),
+        signer,
+        armor: false,
+        for_gnupg: job.for_gnupg,
+    };
+    match &job.source {
+        Source::Text(text) => {
+            options.armor = true;
+            let mut output = Vec::new();
+            message::encrypt(&options, text.as_bytes(), &mut output)?;
+            Ok(Output::Text(String::from_utf8(output)?.into()))
+        }
+        Source::File(file) => {
+            let input =
+                File::open(file).with_context(|| format!("cannot read {}", file.display()))?;
+            let path = with_extension(file, "pgp");
+            write_file(&path, job.replace, Access::Default, |output| {
+                Ok(message::encrypt(&options, BufReader::new(input), output)?)
+            })?;
+            Ok(Output::File(path))
+        }
+    }
+}
+
+fn read(source: &Source) -> Result<Sealed<'_>> {
+    let sealed = match source {
+        Source::Text(text) => Sealed::read(text.trim_start().as_bytes())?,
+        Source::File(file) => {
+            let input =
+                File::open(file).with_context(|| format!("cannot read {}", file.display()))?;
+            Sealed::read(BufReader::new(input))?
+        }
+    };
+    if !sealed.is_encrypted() {
+        bail!("this is only signed; check it on the page Sign & verify");
+    }
+    Ok(sealed)
+}
+
+fn find_need(paths: &Paths, source: &Source) -> Result<Need> {
+    let sealed = read(source)?;
+    let keys = keys_for(&sealed, &KeyStore::new(paths.openpgp()))?;
+    if !keys.is_empty() {
+        Ok(Need::Key(keys))
+    } else if sealed.accepts_password() {
+        Ok(Need::Password)
+    } else {
+        bail!("you do not have a key that opens this message")
+    }
+}
+
+/// Opens a message with a key, or with a password if there is no key.
+fn decrypt(
+    paths: &Paths,
+    source: &Source,
+    key: Option<&str>,
+    secret: Option<SecretString>,
+    replace: bool,
+) -> Result<Decrypted> {
+    let known = KnownKeys::load(paths, None)?;
+    let keys = KeyStore::new(paths.openpgp());
+    let sealed = read(source)?;
+    let (openers, passwords) = match key {
+        Some(id) => {
+            let opener = Opener::new(keys.secret_key(id)?, secret.as_ref())?;
+            (vec![opener], Vec::new())
+        }
+        None => (Vec::new(), secret.into_iter().collect()),
+    };
+    let open = |output: &mut dyn Write| -> Result<Vec<Report>> {
+        let mut output = output;
+        let reports = known
+            .open(sealed, &openers, &passwords, &mut output)
+            .map_err(|error| match error.downcast_ref() {
+                Some(MessageError::CannotOpen) if key.is_none() => {
+                    anyhow::anyhow!("the password is wrong")
+                }
+                _ => error,
+            })?;
+        if let Some(report) = forged(&reports) {
+            bail!("{} The contents are not shown.", report.summary);
+        }
+        Ok(reports)
+    };
+    match source {
+        Source::Text(_) => {
+            let mut output = Zeroizing::new(Vec::new());
+            let reports = open(&mut *output)?;
+            let text = std::str::from_utf8(&output)
+                .context("the message contains no text; save it as a file and open that")?;
+            Ok(Decrypted {
+                output: Output::Text(text.to_owned().into()),
+                reports,
+            })
+        }
+        Source::File(file) => {
+            let path = without_extension(file).unwrap_or_else(|| with_extension(file, "decrypted"));
+            let reports = write_file(&path, replace, Access::Private, |output| open(output))?;
+            Ok(Decrypted {
+                output: Output::File(path),
+                reports,
+            })
+        }
+    }
+}
+
+fn can_receive(key: &KeyEntry) -> bool {
+    key.info.status(now()) == Status::Valid
+        && key.info.subkeys.iter().any(|subkey| {
+            subkey.encrypts && !subkey.revoked && subkey.expires.is_none_or(|time| time > now())
+        })
+}
+
+fn choose_key(ui: &mut Ui, entries: &[KeyEntry], chosen: &mut usize) {
+    let label = |entry: &KeyEntry| {
+        let id = &entry.info.fingerprint;
+        format!(
+            "{} ({})",
+            printable(entry.info.name()),
+            &id[..id.len().min(8)]
+        )
+    };
+    let caption = ui.label("Decrypt with");
+    egui::ComboBox::from_id_salt("decryption-key")
+        .selected_text(entries.get(*chosen).map(label).unwrap_or_default())
+        .width(420.0)
+        .show_ui(ui, |ui| {
+            for (index, entry) in entries.iter().enumerate() {
+                ui.selectable_value(chosen, index, label(entry));
+            }
+        })
+        .response
+        .labelled_by(caption.id);
+}
+
+impl Encryption {
+    /// Called when the page opens, since keys may have changed.
+    pub fn refresh(&mut self) {
+        self.keys.refresh();
+        self.need = None;
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
+        page_header(
+            ui,
+            "Encrypt & decrypt",
+            "Make a text or file readable only for chosen people, or with a password.",
+        );
+        if let Some(path) = dropped_file(ui) {
+            if without_extension(&path).is_some() {
+                self.sealed.choose(&path);
+            } else {
+                self.input.choose(&path);
+            }
+        }
+        match collect(&mut self.encrypting, shared) {
+            Some(Output::Text(text)) => self.encrypted = Some(text),
+            Some(Output::File(path)) => {
+                let text = format!("Saved the encrypted file as {}.", path.display());
+                shared.notices.success(text);
+            }
+            None => {}
+        }
+        if let Some(decrypted) = collect(&mut self.decrypting, shared) {
+            if let Output::File(path) = &decrypted.output {
+                let text = format!("Saved the decrypted file as {}.", path.display());
+                shared.notices.success(text);
+            }
+            self.decrypted = Some(decrypted);
+        }
+        card(ui, "Encrypt", |ui| self.encrypt_card(ui, shared));
+        ui.add_space(8.0);
+        card(ui, "Decrypt", |ui| self.decrypt_card(ui, shared));
+    }
+
+    fn recipient_list(&mut self, ui: &mut Ui, keys: &Keys) {
+        let people: Vec<_> = keys.pgp.iter().filter(|key| can_receive(key)).collect();
+        // Forget keys that were deleted or have expired in the meantime.
+        self.recipients
+            .retain(|id| people.iter().any(|key| key.info.fingerprint == *id));
+        ui.label("Who can read it");
+        if people.is_empty() {
+            ui.weak(
+                "There is no key yet. Import keys on the page OpenPGP keys, or use a password.",
+            );
+            return;
+        }
+        if people.len() > 6 {
+            ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search"));
+        }
+        let search = self.search.to_lowercase();
+        egui::ScrollArea::vertical()
+            .id_salt("recipients")
+            .max_height(180.0)
+            .show(ui, |ui| {
+                for key in people {
+                    let id = &key.info.fingerprint;
+                    let mut chosen = self.recipients.contains(id);
+                    let name = printable(key.info.name());
+                    // Chosen people stay visible, whatever is searched for.
+                    if !chosen && !name.to_lowercase().contains(&search) {
+                        continue;
+                    }
+                    ui.horizontal(|ui| {
+                        let own = key.secret != SecretPart::Missing;
+                        let note = if own { " (you)" } else { "" };
+                        if ui
+                            .checkbox(&mut chosen, format!("{name}{note}"))
+                            .on_hover_text(id)
+                            .changed()
+                        {
+                            if chosen {
+                                self.recipients.insert(id.clone());
+                            } else {
+                                self.recipients.remove(id);
+                            }
+                        }
+                        if let Some(strength) = key.info.strength {
+                            strength_badge(ui, strength);
+                        }
+                    });
+                }
+            });
+        let weak = keys.pgp.iter().any(|key| {
+            self.recipients.contains(&key.info.fingerprint)
+                && !key.info.strength.is_some_and(Strength::is_quantum_safe)
+        });
+        if weak {
+            let text = "Not post-quantum: a chosen key is classical. Someone who records the \
+                        message now could read it with a future quantum computer.";
+            ui.colored_label(ui.visuals().warn_fg_color, text);
+        }
+    }
+
+    /// Explains why encryption cannot start yet.
+    fn problem(&self) -> Option<&'static str> {
+        if self.input.is_empty() {
+            Some("Enter a text or choose a file.")
+        } else if self.recipients.is_empty() && !self.with_password {
+            Some("Choose who can read it, or use a password.")
+        } else if self.with_password && self.password.is_empty() {
+            Some("Enter a password.")
+        } else if self.with_password && !self.password.matches(&self.repeat) {
+            Some("The passwords do not match.")
+        } else {
+            None
+        }
+    }
+
+    fn encrypt_card(&mut self, ui: &mut Ui, shared: &mut Shared) {
+        self.input.show(ui, "Text or file to encrypt", shared);
+        let Some(keys) = self.keys.show(ui, &shared.paths) else {
+            return;
+        };
+        ui.add_space(4.0);
+        self.recipient_list(ui, &keys);
+        ui.checkbox(&mut self.with_password, "Can be opened with a password");
+        if self.with_password {
+            self.password.show(ui, "Password");
+            self.repeat.show(ui, "Repeat the password");
+            let text = "Readable with GnuPG 2.4 (weaker protection against guessing)";
+            ui.checkbox(&mut self.for_gnupg, text);
+        }
+        let ready = self.signer.show(ui, &keys, Some("Do not sign"), false);
+        if self.input.is_file {
+            let text = "Replace the encrypted file if there is one";
+            ui.checkbox(&mut self.replace, text);
+        }
+        ui.add_space(4.0);
+        let problem = self.problem();
+        ui.horizontal(|ui| {
+            let ready = ready && problem.is_none() && self.encrypting.is_none();
+            if primary_button(ui, "Encrypt", ready) {
+                self.start_encrypting(ui, shared);
+            } else if self.encrypting.is_some() {
+                ui.spinner();
+            } else if let Some(problem) = problem {
+                ui.weak(problem);
+            } else if !ready {
+                ui.weak("Enter the passphrase of the signing key.");
+            }
+        });
+        if let Some(text) = &self.encrypted {
+            output_box(ui, "Encrypted", text, shared);
+        }
+    }
+
+    fn start_encrypting(&mut self, ui: &Ui, shared: &Shared) {
+        self.encrypted = None;
+        let signer = match &self.signer.chosen {
+            Some(SigningKey::Pgp(id)) => Some(id.clone()),
+            _ => None,
+        };
+        self.repeat = SecretInput::default();
+        let job = Job {
+            paths: shared.paths.clone(),
+            recipients: self.recipients.iter().cloned().collect(),
+            password: self.with_password.then(|| self.password.take()),
+            signer,
+            passphrase: self.signer.take_passphrase(),
+            for_gnupg: self.with_password && self.for_gnupg,
+            replace: self.replace,
+            source: self.input.source(),
+        };
+        self.encrypting = Some(Task::spawn(ui.ctx(), move || encrypt(job)));
+    }
+
+    /// Finds out what the message needs whenever the user changes it.
+    fn update_need(&mut self, ui: &Ui, paths: &Paths) {
+        let subject = self.sealed.subject();
+        if self.decrypted.is_some() && self.opened != subject {
+            // The result would seem to be about the new message.
+            self.decrypted = None;
+        }
+        if self.sealed.is_empty() {
+            self.need = None;
+        } else if self.need.as_ref().is_none_or(|(old, _)| *old != subject) {
+            let (paths, source) = (paths.clone(), self.sealed.source());
+            let task = Task::spawn(ui.ctx(), move || {
+                find_need(&paths, &source).map_err(|error| format!("{error:#}"))
+            });
+            self.need = Some((subject, task));
+            self.candidate = 0;
+        }
+        if let Some((_, task)) = &mut self.need {
+            task.poll();
+        }
+    }
+
+    fn decrypt_card(&mut self, ui: &mut Ui, shared: &mut Shared) {
+        self.sealed.show(ui, "Encrypted text or file", shared);
+        self.update_need(ui, &shared.paths);
+        let mut key = None;
+        let mut ready = false;
+        match self.need.as_ref().map(|(_, task)| task) {
+            None => {}
+            Some(Task::Running(_)) => {
+                ui.spinner();
+            }
+            Some(Task::Failed) => {
+                ui.weak("The message could not be read.");
+            }
+            Some(Task::Done(Err(problem))) => {
+                ui.colored_label(ui.visuals().warn_fg_color, problem);
+            }
+            Some(Task::Done(Ok(Need::Key(entries)))) => {
+                if entries.len() > 1 {
+                    ui.label("The message does not say which key opens it. Try one after another.");
+                    choose_key(ui, entries, &mut self.candidate);
+                }
+                let Some(entry) = entries.get(self.candidate) else {
+                    return;
+                };
+                key = Some(entry.info.fingerprint.clone());
+                let name = printable(entry.info.name());
+                if entry.secret == SecretPart::Encrypted {
+                    self.secret.show(ui, &format!("Passphrase of {name}"));
+                    ready = !self.secret.is_empty();
+                } else {
+                    ui.label(format!("Opens with the key of {name}."));
+                    ready = true;
+                }
+            }
+            Some(Task::Done(Ok(Need::Password))) => {
+                self.secret.show(ui, "Password of the message");
+                ready = !self.secret.is_empty();
+            }
+        }
+        if self.sealed.is_file {
+            let text = "Replace the decrypted file if there is one";
+            ui.checkbox(&mut self.replace_opened, text);
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if primary_button(ui, "Decrypt", ready && self.decrypting.is_none()) {
+                self.decrypted = None;
+                self.opened = self.sealed.subject();
+                let paths = shared.paths.clone();
+                let source = self.sealed.source();
+                let secret = (!self.secret.is_empty()).then(|| self.secret.take());
+                let replace = self.replace_opened;
+                self.decrypting = Some(Task::spawn(ui.ctx(), move || {
+                    decrypt(&paths, &source, key.as_deref(), secret, replace)
+                }));
+            }
+            if self.decrypting.is_some() {
+                ui.spinner();
+            }
+        });
+        let Some(decrypted) = &self.decrypted else {
+            return;
+        };
+        ui.add_space(8.0);
+        reports(ui, &decrypted.reports);
+        match &decrypted.output {
+            Output::Text(text) => output_box(ui, "Decrypted", text, shared),
+            Output::File(path) => {
+                ui.label(format!("Saved as {}", path.display()));
+            }
+        }
+        if ui.button("Clear").clicked() {
+            self.decrypted = None;
+        }
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "km-pgp"
+description = "OpenPGP keys and messages"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+km-core.workspace = true
+km-platform.workspace = true
+pgp.workspace = true
+rand.workspace = true
+secrecy.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+km-testkit.workspace = true

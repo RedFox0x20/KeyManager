@@ -1,0 +1,131 @@
+//! Asks the user from a program that has no window: in its terminal, or in a
+//! small window of its own.
+
+use crate::messages::printable;
+use anyhow::{Context as _, Result, bail};
+use km_agent::policy::{Approver, Request};
+use secrecy::SecretString;
+use serde::{Deserialize, Serialize};
+use std::io::{IsTerminal, Write as _};
+use std::process::{Command, Stdio};
+
+/// What to ask in a window.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Prompt {
+    /// Whether a key may be used.
+    Approve(Request),
+    /// The passphrase of the key with this name.
+    Passphrase(String),
+}
+
+/// Whether a window can be opened.
+pub fn has_window() -> bool {
+    #[cfg(feature = "gui")]
+    return crate::gui::can_open_window();
+    #[cfg(not(feature = "gui"))]
+    false
+}
+
+/// Asks in a new window. Returns the answer, or `None` when the user refuses.
+fn ask_in_window(prompt: &Prompt) -> Result<Option<Vec<u8>>> {
+    let mut child = Command::new(std::env::current_exe()?)
+        .args(["agent", "ask"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("cannot open a window")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&serde_json::to_vec(prompt)?)?;
+    }
+    let output = child.wait_with_output()?;
+    Ok(output.status.success().then_some(output.stdout))
+}
+
+/// Describes a request in a sentence.
+pub fn question(request: &Request) -> String {
+    let program = request.program.as_deref().unwrap_or("A program");
+    let place = if request.forwarded {
+        " on another computer, through a forwarded connection,"
+    } else {
+        ""
+    };
+    format!(
+        "{}{place} wants to {}.",
+        printable(program),
+        printable(&request.purpose.to_string())
+    )
+}
+
+/// How long a yes holds, for the text of a question.
+pub fn duration(request: &Request) -> String {
+    match request.remember {
+        None => "this time".to_owned(),
+        Some(time) => format!("for {}", crate::dates::span(time)),
+    }
+}
+
+/// The person at the terminal or the desktop.
+pub struct User {
+    /// Whether to ask in the terminal.
+    pub terminal: bool,
+}
+
+impl User {
+    fn ask_in_terminal(request: &Request) -> Result<bool> {
+        eprintln!("\n{}", question(request));
+        eprintln!("Key: {}  {}", printable(&request.key), request.fingerprint);
+        eprint!("Allow {}? [y/N] ", duration(request));
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+    }
+}
+
+impl Approver for User {
+    fn approve(&self, request: &Request) -> bool {
+        let answer = if self.terminal {
+            Self::ask_in_terminal(request)
+        } else if has_window() {
+            ask_in_window(&Prompt::Approve(request.clone())).map(|answer| answer.is_some())
+        } else {
+            Ok(false)
+        };
+        answer.unwrap_or(false)
+    }
+}
+
+/// Whether there is a terminal, even if all of our streams lead elsewhere, as
+/// they do when git starts us.
+fn has_terminal() -> bool {
+    if cfg!(unix) {
+        std::fs::File::open("/dev/tty").is_ok()
+    } else {
+        std::io::stderr().is_terminal()
+    }
+}
+
+/// Asks for the passphrase of a key while standard input is in use.
+///
+/// Set `KEYMANAGER_PROMPT=window` to leave the terminal alone.
+pub fn passphrase(name: &str) -> Result<SecretString> {
+    let name = printable(name);
+    let window_only = std::env::var_os("KEYMANAGER_PROMPT").is_some_and(|v| v == "window");
+    if !window_only && has_terminal() {
+        let text = format!("Passphrase of {name}: ");
+        return Ok(SecretString::from(rpassword::prompt_password(text)?));
+    }
+    if has_window() {
+        return match ask_in_window(&Prompt::Passphrase(name))? {
+            Some(answer) => {
+                let answer = zeroize::Zeroizing::new(answer);
+                Ok(SecretString::from(std::str::from_utf8(&answer)?))
+            }
+            None => bail!("cancelled"),
+        };
+    }
+    bail!(
+        "the key of {name} needs a passphrase, and there is nowhere to ask for it; add the key to \
+         the agent first with `keymanager agent add`"
+    )
+}

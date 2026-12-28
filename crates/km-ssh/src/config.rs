@@ -1,0 +1,813 @@
+//! Reads and edits OpenSSH client configuration without disturbing it.
+//!
+//! The document keeps every line exactly as written. An edit changes only the
+//! lines it has to, so comments, order and unknown options survive.
+
+use std::fmt;
+use std::ops::Range;
+
+/// Options that may appear several times, each adding a value.
+const REPEATABLE: [&str; 7] = [
+    "CertificateFile",
+    "DynamicForward",
+    "IdentityFile",
+    "Include",
+    "LocalForward",
+    "RemoteForward",
+    "SendEnv",
+];
+
+/// A value cannot be stored in the file.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EditError {
+    /// The option name is not a single word.
+    #[error("`{0}` is not a valid option name")]
+    InvalidOption(String),
+    /// The value is empty or contains a line break or quotation mark.
+    #[error("`{0}` is not a valid value")]
+    InvalidValue(String),
+    /// No section has this header.
+    #[error("there is no section for host `{0}`")]
+    NoSuchHost(String),
+    /// The section exists already.
+    #[error("there is already a section for host `{0}`")]
+    HostExists(String),
+}
+
+/// What a section applies to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    /// Options before the first section, which apply to every host.
+    Global,
+    /// `Host` with its patterns.
+    Host(Vec<String>),
+    /// `Match` with its unparsed criteria.
+    Match(String),
+}
+
+impl Scope {
+    /// Whether the section can apply to more than one named host.
+    pub fn is_general(&self) -> bool {
+        match self {
+            Self::Global | Self::Match(_) => true,
+            Self::Host(patterns) => patterns.iter().any(|p| p.contains(['*', '?', '!'])),
+        }
+    }
+
+    /// Whether both sections may apply to the same host, so that their order
+    /// matters. Unclear cases count.
+    fn overlaps(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Host(ours), Self::Host(theirs)) if !self.is_general() && !other.is_general() => {
+                let named = |name: &String| theirs.iter().any(|n| n.eq_ignore_ascii_case(name));
+                ours.iter().any(named)
+            }
+            _ => true,
+        }
+    }
+}
+
+fn is_repeatable(option: &str) -> bool {
+    REPEATABLE
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(option))
+}
+
+/// An option and its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Setting {
+    /// Name as written in the file.
+    pub option: String,
+    /// Value without surrounding quotes or trailing comment.
+    pub value: String,
+}
+
+/// A section and the options in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Section {
+    /// What the section applies to.
+    pub scope: Scope,
+    /// Options in file order.
+    pub settings: Vec<Setting>,
+    /// Lines of the section, starting with its header.
+    lines: Range<usize>,
+}
+
+impl Section {
+    /// First value of an option, which is the one OpenSSH uses.
+    pub fn get(&self, option: &str) -> Option<&str> {
+        self.settings
+            .iter()
+            .find(|s| s.option.eq_ignore_ascii_case(option))
+            .map(|s| s.value.as_str())
+    }
+}
+
+/// Byte ranges of the parts of a directive within its line.
+struct Directive<'a> {
+    option: &'a str,
+    /// The value with its quotes, without trailing comment or white space.
+    value: Range<usize>,
+}
+
+fn parse_line(line: &str) -> Option<Directive<'_>> {
+    let start = line.len() - line.trim_start().len();
+    let rest = &line[start..];
+    if rest.is_empty() || rest.starts_with('#') {
+        return None;
+    }
+    let is_separator = |c: char| c.is_whitespace() || c == '=';
+    let option_end = start + rest.find(is_separator).unwrap_or(rest.len());
+    let mut value_start = option_end;
+    // White space with at most one equals sign in it.
+    let mut seen_equals = false;
+    for c in line[option_end..].chars() {
+        if c == '=' && !seen_equals {
+            seen_equals = true;
+        } else if !c.is_whitespace() {
+            break;
+        }
+        value_start += c.len_utf8();
+    }
+    // A comment starts at a # that begins a word outside quotes.
+    let mut quoted = false;
+    let mut previous = ' ';
+    let mut value_end = line.len();
+    for (index, c) in line[value_start..].char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '#' if !quoted && previous.is_whitespace() => {
+                value_end = value_start + index;
+                break;
+            }
+            _ => {}
+        }
+        previous = c;
+    }
+    value_end = value_start + line[value_start..value_end].trim_end().len();
+    Some(Directive {
+        option: &line[start..option_end],
+        value: value_start..value_end,
+    })
+}
+
+/// Removes the quotes around a value that is quoted as a whole.
+fn unquote(value: &str) -> &str {
+    value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .filter(|v| !v.contains('"'))
+        .unwrap_or(value)
+}
+
+/// Splits `Host` patterns, respecting quotes.
+fn split_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    for c in text.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+            }
+            c => word.push(c),
+        }
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+fn check_option(option: &str) -> Result<(), EditError> {
+    let is_word = !option.is_empty() && option.chars().all(|c| c.is_ascii_alphanumeric());
+    // These start a section, so they are not options of one.
+    let is_header = option.eq_ignore_ascii_case("host") || option.eq_ignore_ascii_case("match");
+    if is_word && !is_header {
+        Ok(())
+    } else {
+        Err(EditError::InvalidOption(option.to_owned()))
+    }
+}
+
+/// Rejects values that would change the meaning of other lines.
+fn check_value(value: &str) -> Result<(), EditError> {
+    if value.trim().is_empty() || value.contains(['\n', '\r', '\0', '"']) {
+        Err(EditError::InvalidValue(value.to_owned()))
+    } else {
+        Ok(())
+    }
+}
+
+/// Quotes a path with spaces. Other options treat spaces as separators.
+fn format_value(option: &str, value: &str) -> String {
+    let is_path = [
+        "IdentityFile",
+        "CertificateFile",
+        "ControlPath",
+        "IdentityAgent",
+    ]
+    .iter()
+    .any(|name| name.eq_ignore_ascii_case(option));
+    if (is_path && value.contains(char::is_whitespace)) || value.contains(" #") {
+        format!("\"{value}\"")
+    } else {
+        value.to_owned()
+    }
+}
+
+/// A configuration file held in memory.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Document {
+    /// Lines with their line endings, so joining them restores the file.
+    lines: Vec<String>,
+}
+
+impl fmt::Display for Document {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.lines.iter().try_for_each(|line| f.write_str(line))
+    }
+}
+
+impl Document {
+    /// Reads a configuration file. Every text is accepted.
+    pub fn parse(text: &str) -> Self {
+        Self {
+            lines: text.split_inclusive('\n').map(str::to_owned).collect(),
+        }
+    }
+
+    /// All sections in file order, starting with the global one.
+    pub fn sections(&self) -> Vec<Section> {
+        let mut sections = vec![Section {
+            scope: Scope::Global,
+            settings: Vec::new(),
+            lines: 0..0,
+        }];
+        for (index, line) in self.lines.iter().enumerate() {
+            let Some(directive) = parse_line(line) else {
+                continue;
+            };
+            let value = &line[directive.value];
+            let scope = if directive.option.eq_ignore_ascii_case("host") {
+                Some(Scope::Host(split_words(value)))
+            } else if directive.option.eq_ignore_ascii_case("match") {
+                Some(Scope::Match(value.to_owned()))
+            } else {
+                None
+            };
+            if let Some(scope) = scope {
+                sections.push(Section {
+                    scope,
+                    settings: Vec::new(),
+                    lines: index..index + 1,
+                });
+            } else if let Some(section) = sections.last_mut() {
+                section.settings.push(Setting {
+                    option: directive.option.to_owned(),
+                    value: unquote(value).to_owned(),
+                });
+                section.lines.end = index + 1;
+            }
+        }
+        sections
+    }
+
+    /// The section written for exactly this host, if there is one.
+    pub fn host(&self, name: &str) -> Option<Section> {
+        self.sections()
+            .into_iter()
+            .find(|s| matches!(&s.scope, Scope::Host(patterns) if patterns == &[name]))
+    }
+
+    fn require_host(&self, name: &str) -> Result<Section, EditError> {
+        self.host(name)
+            .ok_or_else(|| EditError::NoSuchHost(name.to_owned()))
+    }
+
+    fn line_ending(&self) -> &'static str {
+        if self.lines.first().is_some_and(|l| l.ends_with("\r\n")) {
+            "\r\n"
+        } else {
+            "\n"
+        }
+    }
+
+    /// Inserts a line, ending the previous one first if the file lacks a final
+    /// line break.
+    fn insert_line(&mut self, index: usize, text: &str) {
+        let ending = self.line_ending();
+        if let Some(previous) = index.checked_sub(1).and_then(|i| self.lines.get_mut(i))
+            && !previous.ends_with('\n')
+        {
+            previous.push_str(ending);
+        }
+        self.lines.insert(index, format!("{text}{ending}"));
+    }
+
+    /// Sets an option of a host to a single value.
+    ///
+    /// # Errors
+    /// Fails when there is no such host, or the option or value is not valid.
+    pub fn set(&mut self, host: &str, option: &str, value: &str) -> Result<(), EditError> {
+        self.put(host, option, value, false)
+    }
+
+    /// Changes the first value of an option, or adds it. The other values stay
+    /// if OpenSSH uses them too, as it does with several key files.
+    ///
+    /// # Errors
+    /// Fails when there is no such host, or the option or value is not valid.
+    pub fn set_first(&mut self, host: &str, option: &str, value: &str) -> Result<(), EditError> {
+        self.put(host, option, value, is_repeatable(option))
+    }
+
+    fn put(
+        &mut self,
+        host: &str,
+        option: &str,
+        value: &str,
+        keep_others: bool,
+    ) -> Result<(), EditError> {
+        check_option(option)?;
+        check_value(value)?;
+        let section = self.require_host(host)?;
+        let value = format_value(option, value.trim());
+
+        let mut existing = self.option_lines(&section, option);
+        if existing.is_empty() {
+            let indent = self.indent(&section);
+            self.insert_line(section.lines.end, &format!("{indent}{option} {value}"));
+            return Ok(());
+        }
+        let first = existing.remove(0);
+        if !keep_others {
+            for index in existing.into_iter().rev() {
+                self.lines.remove(index);
+            }
+        }
+        let line = &mut self.lines[first];
+        if let Some(range) = parse_line(line).map(|d| d.value) {
+            if range.is_empty() {
+                line.insert_str(range.start, &format!(" {value}"));
+            } else {
+                line.replace_range(range, &value);
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes an option from a host. Returns whether it was present.
+    ///
+    /// # Errors
+    /// Fails when there is no such host.
+    pub fn unset(&mut self, host: &str, option: &str) -> Result<bool, EditError> {
+        let section = self.require_host(host)?;
+        let lines = self.option_lines(&section, option);
+        for index in lines.iter().rev() {
+            self.lines.remove(*index);
+        }
+        Ok(!lines.is_empty())
+    }
+
+    /// Removes the first value of an option. The other values stay if OpenSSH
+    /// uses them too. Returns whether there was one.
+    ///
+    /// # Errors
+    /// Fails when there is no such host.
+    pub fn unset_first(&mut self, host: &str, option: &str) -> Result<bool, EditError> {
+        if !is_repeatable(option) {
+            return self.unset(host, option);
+        }
+        let section = self.require_host(host)?;
+        let first = self.option_lines(&section, option).first().copied();
+        if let Some(index) = first {
+            self.lines.remove(index);
+        }
+        Ok(first.is_some())
+    }
+
+    /// Adds an empty section for a host.
+    ///
+    /// OpenSSH uses the first value it finds, so the section goes before the
+    /// first one that can apply to this host as well.
+    ///
+    /// # Errors
+    /// Fails when the name is not a plain host name or already has a section.
+    pub fn add_host(&mut self, name: &str) -> Result<(), EditError> {
+        if check_host_name(name).is_err() {
+            return Err(EditError::InvalidValue(name.to_owned()));
+        }
+        if self.host(name).is_some() {
+            return Err(EditError::HostExists(name.to_owned()));
+        }
+        let header = format!("Host {name}");
+        let scope = Scope::Host(vec![name.to_owned()]);
+        let later = self
+            .sections()
+            .into_iter()
+            .find(|s| s.scope != Scope::Global && s.scope.overlaps(&scope));
+        if let Some(section) = later {
+            let index = self.leading_comments(section.lines.start);
+            self.insert_line(index, "");
+            self.insert_line(index, &header);
+        } else {
+            let last_is_blank = self.lines.last().is_none_or(|l| l.trim().is_empty());
+            if !last_is_blank {
+                self.insert_line(self.lines.len(), "");
+            }
+            self.insert_line(self.lines.len(), &header);
+        }
+        Ok(())
+    }
+
+    /// Removes the section of a host together with the comment above it.
+    ///
+    /// # Errors
+    /// Fails when there is no such host.
+    pub fn remove_host(&mut self, name: &str) -> Result<(), EditError> {
+        let section = self.require_host(name)?;
+        let start = self.leading_comments(section.lines.start);
+        let mut end = section.lines.end;
+        while self.lines.get(end).is_some_and(|l| l.trim().is_empty()) {
+            end += 1;
+        }
+        self.lines.drain(start..end);
+        Ok(())
+    }
+
+    /// First line of the comment block directly above a line.
+    fn leading_comments(&self, line: usize) -> usize {
+        let comments = self.lines[..line]
+            .iter()
+            .rev()
+            .take_while(|l| l.trim_start().starts_with('#'))
+            .count();
+        line - comments
+    }
+
+    /// Lines of a section that set the given option.
+    fn option_lines(&self, section: &Section, option: &str) -> Vec<usize> {
+        section
+            .lines
+            .clone()
+            .filter(|index| {
+                parse_line(&self.lines[*index])
+                    .is_some_and(|d| d.option.eq_ignore_ascii_case(option))
+            })
+            .collect()
+    }
+
+    /// Indentation of the options already in a section.
+    fn indent(&self, section: &Section) -> String {
+        section
+            .lines
+            .clone()
+            .skip(1)
+            .map(|index| &self.lines[index])
+            .find(|line| parse_line(line).is_some())
+            .map_or_else(
+                || "  ".to_owned(),
+                |line| line[..line.len() - line.trim_start().len()].to_owned(),
+            )
+    }
+
+    /// Whether a section runs a program to decide if it applies.
+    pub fn runs_programs(&self) -> bool {
+        self.sections().iter().any(|s| {
+            matches!(&s.scope, Scope::Match(criteria)
+                if criteria.to_ascii_lowercase().contains("exec"))
+        })
+    }
+}
+
+/// The name cannot be passed to `ssh` as a host.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{0}` is not a valid host name")]
+pub struct InvalidHost(String);
+
+/// Checks a host name or alias. Names that `ssh` could take for an option or
+/// that contain unusual characters are rejected.
+///
+/// # Errors
+/// Fails when the name is not usable.
+pub fn check_host_name(name: &str) -> Result<(), InvalidHost> {
+    let valid = !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || "._-:@[]%".contains(c));
+    if valid {
+        Ok(())
+    } else {
+        Err(InvalidHost(name.to_owned()))
+    }
+}
+
+/// Writes text as a Nix string.
+fn nix_string(text: &str) -> String {
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace("${", "\\${");
+    format!("\"{escaped}\"")
+}
+
+/// Expresses the document as options for home-manager.
+///
+/// Sections become `programs.ssh.settings`. Its entries have no order of their
+/// own, so sections that can apply to the same host are placed explicitly.
+pub fn to_home_manager(document: &Document) -> String {
+    let sections = document.sections();
+    let (global, sections) = match sections.split_first() {
+        Some((global, rest)) => (global.settings.as_slice(), rest),
+        None => (&[][..], &[][..]),
+    };
+    let mut out = String::from("programs.ssh = {\n  enable = true;\n");
+
+    let is_include = |s: &&Setting| s.option.eq_ignore_ascii_case("include");
+    let includes: Vec<_> = global
+        .iter()
+        .filter(is_include)
+        .flat_map(|s| split_words(&s.value))
+        .map(|path| nix_string(&path))
+        .collect();
+    if !includes.is_empty() {
+        out += &format!("  includes = [ {} ];\n", includes.join(" "));
+    }
+    let overrides: Vec<_> = global.iter().filter(|s| !is_include(s)).cloned().collect();
+    if !overrides.is_empty() {
+        out += "  extraOptionOverrides = {\n";
+        push_settings(&mut out, &overrides, "    ");
+        out += "  };\n";
+    }
+
+    out += "  settings = {\n";
+    let mut names: Vec<(String, &Scope)> = Vec::new();
+    for section in sections {
+        let header = match &section.scope {
+            Scope::Global => continue,
+            Scope::Host(patterns) => format!("Host {}", patterns.join(" ")),
+            Scope::Match(criteria) => format!("Match {criteria}"),
+        };
+        let repeated = names
+            .iter()
+            .filter(|(name, _)| name.starts_with(&header))
+            .count();
+        let duplicate = names.iter().any(|(name, _)| *name == header);
+        let name = if duplicate {
+            format!("{header} ({repeated})")
+        } else {
+            header.clone()
+        };
+        let earlier: Vec<_> = names
+            .iter()
+            .filter(|(_, earlier)| section.scope.overlaps(earlier))
+            .map(|(name, _)| nix_string(name))
+            .collect();
+        out += &format!("    {} = ", nix_string(&name));
+        if !earlier.is_empty() {
+            out += &format!("lib.hm.dag.entryAfter [ {} ] ", earlier.join(" "));
+        }
+        out += "{\n";
+        if duplicate {
+            out += &format!("      header = {};\n", nix_string(&header));
+        }
+        push_settings(&mut out, &section.settings, "      ");
+        out += "    };\n";
+        names.push((name, &section.scope));
+    }
+    out += "  };\n};\n";
+    out
+}
+
+fn push_settings(out: &mut String, settings: &[Setting], indent: &str) {
+    let mut done: Vec<String> = Vec::new();
+    for setting in settings {
+        let key = setting.option.to_ascii_lowercase();
+        if done.contains(&key) {
+            continue;
+        }
+        let values: Vec<_> = settings
+            .iter()
+            .filter(|s| s.option.eq_ignore_ascii_case(&setting.option))
+            .map(|s| nix_string(&format_value(&s.option, &s.value)))
+            .collect();
+        // OpenSSH ignores repetitions of all other options.
+        let value = if is_repeatable(&setting.option) && values.len() > 1 {
+            format!("[ {} ]", values.join(" "))
+        } else {
+            values[0].clone()
+        };
+        *out += &format!("{indent}{} = {value};\n", setting.option);
+        done.push(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "\
+# My hosts
+Include extra.conf
+
+# The build server
+Host build
+\tHostName = build.example.org   # moved in 2025
+\tUser me
+\tIdentityFile \"~/.ssh/my key\"
+\tFutureOption yes
+
+Host *.example.org
+  User admin
+
+Match host x exec \"test -f /tmp/x\"
+  ProxyJump gate
+# the end";
+
+    fn edited(edit: impl FnOnce(&mut Document)) -> String {
+        let mut document = Document::parse(SAMPLE);
+        edit(&mut document);
+        document.to_string()
+    }
+
+    #[test]
+    fn unedited_documents_are_unchanged() {
+        for text in [
+            SAMPLE,
+            "",
+            "\n",
+            "Host a\r\n  User b\r\n",
+            "=\n\"\n#",
+            "Host",
+        ] {
+            assert_eq!(Document::parse(text).to_string(), text);
+        }
+    }
+
+    /// Feeds pseudo-random lines made from meaningful fragments to the parser.
+    #[test]
+    fn unedited_random_documents_are_unchanged() {
+        const PARTS: [&str; 14] = [
+            "Host", "Match", "User", " ", "\t", "=", "\"", "#", "*", "é", "\n", "\r\n", "x", "!",
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        for _ in 0..5000 {
+            let mut text = String::new();
+            for _ in 0..30 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                text += PARTS[(state % 14) as usize];
+            }
+            let document = Document::parse(&text);
+            let _ = (document.sections(), to_home_manager(&document));
+            assert_eq!(document.to_string(), text);
+        }
+    }
+
+    #[test]
+    fn get_ignores_the_trailing_comment() {
+        let host = Document::parse(SAMPLE).host("build").unwrap();
+        assert_eq!(host.get("hostname"), Some("build.example.org"));
+    }
+
+    #[test]
+    fn get_removes_quotes() {
+        let host = Document::parse(SAMPLE).host("build").unwrap();
+        assert_eq!(host.get("IdentityFile"), Some("~/.ssh/my key"));
+    }
+
+    #[test]
+    fn set_replaces_only_the_value() {
+        let text = edited(|d| d.set("build", "HostName", "new.example.org").unwrap());
+        assert_eq!(text, SAMPLE.replace("build.example.org", "new.example.org"));
+    }
+
+    #[test]
+    fn set_adds_a_missing_option_with_matching_indentation() {
+        let text = edited(|d| d.set("build", "Port", "2222").unwrap());
+        assert_eq!(
+            text,
+            SAMPLE.replace("FutureOption yes\n", "FutureOption yes\n\tPort 2222\n")
+        );
+    }
+
+    #[test]
+    fn changing_the_first_key_file_keeps_the_others() {
+        let mut document = Document::parse("Host a\n  IdentityFile x\n  IdentityFile y\n");
+        document.set_first("a", "identityfile", "z").unwrap();
+        assert_eq!(
+            document.to_string(),
+            "Host a\n  IdentityFile z\n  IdentityFile y\n"
+        );
+        document.unset_first("a", "IdentityFile").unwrap();
+        assert_eq!(document.to_string(), "Host a\n  IdentityFile y\n");
+    }
+
+    #[test]
+    fn set_rejects_values_that_would_add_a_line() {
+        let mut document = Document::parse(SAMPLE);
+        let result = document.set("build", "User", "me\nProxyCommand evil");
+        assert!(matches!(result, Err(EditError::InvalidValue(_))));
+    }
+
+    #[test]
+    fn set_rejects_section_headers() {
+        let mut document = Document::parse(SAMPLE);
+        let result = document.set("build", "Host", "other");
+        assert!(matches!(result, Err(EditError::InvalidOption(_))));
+    }
+
+    #[test]
+    fn unset_removes_only_the_line_with_the_option() {
+        let text = edited(|d| assert!(d.unset("build", "user").unwrap()));
+        assert_eq!(text, SAMPLE.replacen("\tUser me\n", "", 1));
+    }
+
+    #[test]
+    fn add_host_goes_before_general_sections() {
+        let text = edited(|d| d.add_host("web").unwrap());
+        assert_eq!(
+            text,
+            SAMPLE.replace("Host *.example.org", "Host web\n\nHost *.example.org")
+        );
+    }
+
+    #[test]
+    fn add_host_goes_before_a_section_that_names_it_among_others() {
+        let mut document = Document::parse("Host x\n\nHost a b\n  User old\n");
+        document.add_host("b").unwrap();
+        assert_eq!(
+            document.to_string(),
+            "Host x\n\nHost b\n\nHost a b\n  User old\n"
+        );
+    }
+
+    #[test]
+    fn add_host_works_in_a_file_without_final_line_break() {
+        let mut document = Document::parse("Host a\n  User b");
+        document.add_host("c").unwrap();
+        document.set("c", "User", "d").unwrap();
+        assert_eq!(
+            document.to_string(),
+            "Host a\n  User b\n\nHost c\n  User d\n"
+        );
+    }
+
+    #[test]
+    fn add_host_rejects_options_and_patterns() {
+        for name in ["-oProxyCommand=x", "a b", "*", ""] {
+            assert!(Document::default().add_host(name).is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn remove_host_takes_its_comment_along_and_nothing_else() {
+        let text = edited(|d| d.remove_host("build").unwrap());
+        let start = SAMPLE.find("# The build server").unwrap();
+        let end = SAMPLE.find("Host *.example.org").unwrap();
+        assert_eq!(text, format!("{}{}", &SAMPLE[..start], &SAMPLE[end..]));
+    }
+
+    #[test]
+    fn removing_an_added_host_restores_the_file() {
+        let text = edited(|d| {
+            d.add_host("web").unwrap();
+            d.set("web", "User", "me").unwrap();
+            d.remove_host("web").unwrap();
+        });
+        assert_eq!(text, SAMPLE);
+    }
+
+    #[test]
+    fn exec_criteria_are_recognised() {
+        assert!(Document::parse(SAMPLE).runs_programs());
+    }
+
+    #[test]
+    fn home_manager_places_general_sections_after_specific_ones() {
+        let nix = to_home_manager(&Document::parse(SAMPLE));
+        let expected = r#""Host *.example.org" = lib.hm.dag.entryAfter [ "Host build" ] {"#;
+        assert!(nix.contains(expected), "{nix}");
+    }
+
+    #[test]
+    fn home_manager_keeps_the_order_of_sections_that_share_a_host() {
+        let nix = to_home_manager(&Document::parse("Host a b\nHost c\nHost b\n"));
+        assert!(
+            nix.contains(r#""Host b" = lib.hm.dag.entryAfter [ "Host a b" ] {"#),
+            "{nix}"
+        );
+        assert!(nix.contains(r#""Host c" = {"#), "{nix}");
+    }
+
+    #[test]
+    fn home_manager_strings_cannot_run_nix_code() {
+        assert_eq!(nix_string(r#"a"${b}\"#), r#""a\"\${b}\\""#);
+    }
+}

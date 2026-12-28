@@ -1,0 +1,629 @@
+//! `keymanager ssh`: keys, agent, hosts and configuration.
+
+use super::output::Output;
+use super::passphrase::{self, Source};
+use super::{Context, Exit};
+use crate::messages::printable;
+use anyhow::{Result, bail};
+use clap::{Args, Subcommand, ValueEnum};
+use km_core::algorithm::SshAlgorithm;
+use km_core::settings::Settings;
+use km_ssh::config::{Document, Scope, to_home_manager};
+use km_ssh::config_file::{self, ConfigFile};
+use km_ssh::session::{Client, Outcome};
+use km_ssh::store::{KeyEntry, KeyStore, PrivatePart};
+use km_ssh::{agent_client, store};
+use serde::Serialize;
+use std::fmt::Write as _;
+use std::io::{IsTerminal, Write as _};
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// List the keys in ~/.ssh
+    List,
+    /// Create a key pair, post-quantum by default
+    Generate(Generate),
+    /// Copy a private key into ~/.ssh
+    Import {
+        /// The private key to copy
+        file: PathBuf,
+        /// Name of the new key
+        #[arg(long)]
+        name: String,
+    },
+    /// Change, add or remove the passphrase of a key
+    Passwd {
+        name: String,
+        /// Current passphrase
+        #[command(flatten)]
+        source: Source,
+        /// Read the new passphrase from the first line of a file
+        #[arg(long, value_name = "FILE", conflicts_with = "no_passphrase")]
+        new_passphrase_file: Option<PathBuf>,
+        /// Store the key without protection
+        #[arg(long)]
+        no_passphrase: bool,
+    },
+    /// Delete both files of a key
+    Delete { name: String },
+    /// Print the public key
+    Public { name: String },
+    /// Manage the keys held by the running SSH agent
+    #[command(subcommand)]
+    Agent(Agent),
+    /// Connect to hosts
+    #[command(subcommand)]
+    Host(Host),
+    /// View and edit the OpenSSH configuration
+    Config(Config),
+}
+
+#[derive(Debug, Args)]
+pub struct Generate {
+    /// Name of the key file
+    name: String,
+    /// Algorithm; see `keymanager algorithms`
+    #[arg(long)]
+    algorithm: Option<SshAlgorithm>,
+    /// Comment stored with the key
+    #[arg(long, default_value = "")]
+    comment: String,
+    #[command(flatten)]
+    source: Source,
+    /// Store the key without protection
+    #[arg(long, conflicts_with_all = ["passphrase_file", "passphrase_fd"])]
+    no_passphrase: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Agent {
+    /// List the keys in the agent
+    List,
+    /// Add a key
+    Add {
+        name: String,
+        /// Remove the key again after this many minutes
+        #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u64).range(1..=525_600))]
+        lifetime: Option<u64>,
+        #[command(flatten)]
+        source: Source,
+    },
+    /// Remove a key; its file stays
+    Remove { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Host {
+    /// List the hosts in the configuration
+    List,
+    /// Open a session in this terminal
+    Connect {
+        host: String,
+        /// Wait for a key press if the connection fails
+        #[arg(long, hide = true)]
+        wait_on_error: bool,
+    },
+    /// Check whether logging in with a key works
+    Test { host: String },
+    /// Add a public key to your account on the host
+    DeployKey {
+        host: String,
+        /// Name of the key
+        #[arg(long)]
+        key: String,
+        /// Wait for a key press before closing
+        #[arg(long, hide = true)]
+        wait: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum File {
+    /// ~/.ssh/config
+    Config,
+    /// ~/.ssh/keymanager.conf, for systems where the other file is read-only
+    Hosts,
+}
+
+#[derive(Debug, Args)]
+pub struct Config {
+    /// The file to work with
+    #[arg(long, value_enum, default_value_t = File::Config)]
+    file: File,
+    #[command(subcommand)]
+    action: ConfigAction,
+}
+
+/// Nothing is written without `--save`.
+#[derive(Debug, Args)]
+struct Save {
+    /// Write the change, after making a dated backup
+    #[arg(long)]
+    save: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigAction {
+    /// Print the file
+    Show,
+    /// Let OpenSSH check the file
+    Check,
+    /// Print the configuration as home-manager options
+    Nix,
+    /// Add a section for a host
+    AddHost {
+        host: String,
+        /// Options for the host, such as `User=me`
+        #[arg(value_name = "OPTION=VALUE")]
+        options: Vec<String>,
+        #[command(flatten)]
+        save: Save,
+    },
+    /// Remove the section of a host
+    RemoveHost {
+        host: String,
+        #[command(flatten)]
+        save: Save,
+    },
+    /// Set an option for a host
+    Set {
+        host: String,
+        option: String,
+        value: String,
+        #[command(flatten)]
+        save: Save,
+    },
+    /// Remove an option from a host
+    Unset {
+        host: String,
+        option: String,
+        #[command(flatten)]
+        save: Save,
+    },
+    /// List the backups, newest first
+    Backups,
+    /// Restore a backup
+    Restore {
+        /// File name from `backups`
+        backup: String,
+        #[command(flatten)]
+        save: Save,
+    },
+}
+
+#[derive(Serialize)]
+struct KeyRow<'a> {
+    name: &'a str,
+    algorithm: &'a str,
+    strength: Option<&'static str>,
+    fingerprint: &'a str,
+    comment: &'a str,
+    private_key: &'static str,
+    public_key: &'a str,
+}
+
+const fn private_state(private: PrivatePart) -> &'static str {
+    match private {
+        PrivatePart::Missing => "missing",
+        PrivatePart::Encrypted => "encrypted",
+        PrivatePart::Unencrypted => "unencrypted",
+        PrivatePart::Unsupported => "unsupported",
+    }
+}
+
+impl<'a> From<&'a KeyEntry> for KeyRow<'a> {
+    fn from(key: &'a KeyEntry) -> Self {
+        Self {
+            name: &key.name,
+            algorithm: &key.algorithm,
+            strength: key.strength.map(km_core::algorithm::Strength::id),
+            fingerprint: &key.fingerprint,
+            comment: &key.comment,
+            private_key: private_state(key.private),
+            public_key: &key.public_key,
+        }
+    }
+}
+
+fn describe(key: &KeyEntry) -> String {
+    let strength = key.strength.map_or("Unknown", |s| s.label());
+    format!(
+        "{:<20} {:<21} {:<10} {:<12} {} {}\n",
+        printable(&key.name),
+        printable(&key.algorithm),
+        strength,
+        private_state(key.private),
+        key.fingerprint,
+        printable(&key.comment)
+    )
+}
+
+pub fn client(paths: &km_platform::paths::Paths) -> Client {
+    if !paths.is_relocated() {
+        return Client::new();
+    }
+    let config = paths.ssh_config();
+    if config.exists() {
+        Client::with_config(config)
+    } else {
+        // OpenSSH refuses a missing file, but knows this word.
+        Client::with_config("none")
+    }
+}
+
+pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
+    let keys = KeyStore::new(cx.paths.ssh());
+    let out = &cx.out;
+    match command {
+        Command::List => {
+            let list = keys.list()?;
+            let rows: Vec<_> = list.iter().map(KeyRow::from).collect();
+            out.print(&rows, &list.iter().map(describe).collect::<String>())?;
+        }
+        Command::Generate(args) => {
+            // Checked before asking for a passphrase twice.
+            store::check_name(&args.name)?;
+            let algorithm = match args.algorithm {
+                Some(algorithm) => algorithm,
+                None => Settings::load(&cx.paths.settings_file())?.defaults.ssh,
+            };
+            let secret = if args.no_passphrase {
+                None
+            } else {
+                Some(args.source.new_one(cx.batch)?)
+            };
+            let key = keys.generate(&args.name, algorithm, &args.comment, secret.as_ref())?;
+            out.print(KeyRow::from(&key), &describe(&key))?;
+        }
+        Command::Import { file, name } => {
+            let key = keys.import(file, name)?;
+            out.print(KeyRow::from(&key), &describe(&key))?;
+        }
+        Command::Passwd {
+            name,
+            source,
+            new_passphrase_file,
+            no_passphrase,
+        } => {
+            let old = match keys.get(name)?.private {
+                PrivatePart::Encrypted => Some(source.existing("Current passphrase: ", cx.batch)?),
+                _ => None,
+            };
+            let new = match new_passphrase_file {
+                _ if *no_passphrase => None,
+                Some(file) => Some(passphrase::read_file(file)?),
+                None => Some(passphrase::ask_new(cx.batch)?),
+            };
+            keys.change_passphrase(name, old.as_ref(), new.as_ref())?;
+            cx.message("Passphrase changed.");
+        }
+        Command::Delete { name } => {
+            let key = keys.get(name)?;
+            let question = format!("Delete {} ({}) permanently?", key.name, key.fingerprint);
+            cx.confirm(&question)?;
+            keys.delete(name)?;
+            cx.message(&format!("Deleted {name}."));
+        }
+        Command::Public { name } => {
+            let key = keys.get(name)?.public_key;
+            out.print(&key, &format!("{key}\n"))?;
+        }
+        Command::Agent(command) => agent(command, &keys, cx)?,
+        Command::Host(command) => return host(command, &keys, cx),
+        Command::Config(command) => config(command, cx)?,
+    }
+    Ok(Exit::Success)
+}
+
+fn agent(command: &Agent, keys: &KeyStore, cx: &Context) -> Result<()> {
+    match command {
+        Agent::List => {
+            #[derive(Serialize)]
+            struct Row {
+                algorithm: String,
+                fingerprint: String,
+                comment: String,
+            }
+            let rows: Vec<_> = agent_client::list()?
+                .into_iter()
+                .map(|key| Row {
+                    algorithm: key.algorithm,
+                    fingerprint: key.fingerprint,
+                    comment: key.comment,
+                })
+                .collect();
+            let text: String = rows
+                .iter()
+                .map(|r| {
+                    let (algorithm, comment) = (printable(&r.algorithm), printable(&r.comment));
+                    format!("{algorithm:<20} {} {comment}\n", r.fingerprint)
+                })
+                .collect();
+            cx.out.print(&rows, &text)
+        }
+        Agent::Add {
+            name,
+            lifetime,
+            source,
+        } => {
+            let secret = match keys.get(name)?.private {
+                PrivatePart::Encrypted => Some(source.existing("Passphrase: ", cx.batch)?),
+                _ => None,
+            };
+            let key = keys.load(name, secret.as_ref())?;
+            let lifetime = lifetime.map(|minutes| Duration::from_secs(minutes * 60));
+            agent_client::add(&key, lifetime)?;
+            cx.message(&format!("Added {name} to the agent."));
+            Ok(())
+        }
+        Agent::Remove { name } => {
+            agent_client::remove(&keys.get(name)?.public_key)?;
+            cx.message(&format!("Removed {name} from the agent."));
+            Ok(())
+        }
+    }
+}
+
+/// Keeps a terminal window open so that messages can be read.
+fn wait_for_enter() {
+    if std::io::stdin().is_terminal() {
+        eprint!("\nPress Enter to close this window. ");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+}
+
+fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
+    let client = client(&cx.paths);
+    match command {
+        Host::List => {
+            #[derive(Serialize)]
+            struct Row {
+                host: String,
+                host_name: Option<String>,
+                user: Option<String>,
+                port: Option<String>,
+                file: PathBuf,
+            }
+            let mut rows = Vec::new();
+            for path in [cx.paths.ssh_config(), cx.paths.ssh_hosts()] {
+                let file = ConfigFile::open(path)?;
+                for section in Document::parse(file.text()).sections() {
+                    let Scope::Host(names) = &section.scope else {
+                        continue;
+                    };
+                    if section.scope.is_general() {
+                        continue;
+                    }
+                    let get = |option| section.get(option).map(str::to_owned);
+                    rows.extend(names.iter().map(|name| Row {
+                        host: name.clone(),
+                        host_name: get("HostName"),
+                        user: get("User"),
+                        port: get("Port"),
+                        file: file.path().to_owned(),
+                    }));
+                }
+            }
+            let text = rows.iter().fold(String::new(), |mut text, row| {
+                let name = row.host_name.as_deref().unwrap_or(&row.host);
+                let user = row
+                    .user
+                    .as_deref()
+                    .map(|u| format!("{u}@"))
+                    .unwrap_or_default();
+                let port = row
+                    .port
+                    .as_deref()
+                    .map(|p| format!(":{p}"))
+                    .unwrap_or_default();
+                let _ = writeln!(text, "{:<24} {user}{name}{port}", row.host);
+                text
+            });
+            cx.out.print(&rows, &text)?;
+        }
+        Host::Connect {
+            host,
+            wait_on_error,
+        } => {
+            let status = client.connect(host)?.status()?;
+            // OpenSSH uses 255 for its own errors, otherwise the exit code of
+            // the last command, which is no reason to keep a window open.
+            if status.code() == Some(255) {
+                if *wait_on_error {
+                    wait_for_enter();
+                }
+                return Ok(Exit::Failure);
+            }
+        }
+        Host::Test { host } => {
+            #[derive(Serialize)]
+            struct Row {
+                success: bool,
+                key_exchange: Option<String>,
+                quantum_safe: Option<bool>,
+                messages: String,
+            }
+            let report = client.test(host)?;
+            let success = report.outcome == Outcome::Success;
+            let mut text = format!("{}\n", explain(report.outcome));
+            if let Some(kex) = &report.key_exchange {
+                let kind = match report.is_quantum_safe() {
+                    Some(true) => "post-quantum",
+                    _ => "not post-quantum",
+                };
+                let _ = writeln!(text, "Key exchange: {kex} ({kind})");
+            }
+            if !success && !report.messages.is_empty() {
+                // The server can put text of its own in here.
+                for line in report.messages.lines() {
+                    let _ = writeln!(text, "{}", printable(line));
+                }
+            }
+            let row = Row {
+                success,
+                quantum_safe: report.is_quantum_safe(),
+                key_exchange: report.key_exchange,
+                messages: report.messages,
+            };
+            cx.out.print(row, &text)?;
+            if !success {
+                return Ok(Exit::Failure);
+            }
+        }
+        Host::DeployKey { host, key, wait } => {
+            let public_key = keys.get(key)?.public_key;
+            let result = client.deploy_key(host, &public_key);
+            match &result {
+                Ok(()) => cx.message(&format!("{key} can now log in to {host}.")),
+                Err(error) if *wait => eprintln!("error: {error}"),
+                Err(_) => {}
+            }
+            if *wait {
+                wait_for_enter();
+            }
+            result?;
+        }
+    }
+    Ok(Exit::Success)
+}
+
+/// One sentence about the outcome of a connection test.
+pub const fn explain(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Success => "Logging in works.",
+        Outcome::HostKeyProblem => {
+            "The server's key is unknown or has changed. Connect once in a terminal to check it."
+        }
+        Outcome::AuthenticationFailed => "The server accepts none of your keys.",
+        Outcome::Unreachable => "The server cannot be reached.",
+    }
+}
+
+fn config(command: &Config, cx: &Context) -> Result<()> {
+    let path = match command.file {
+        File::Config => cx.paths.ssh_config(),
+        File::Hosts => cx.paths.ssh_hosts(),
+    };
+    let mut file = ConfigFile::open(path)?;
+    let mut document = Document::parse(file.text());
+    let save = match &command.action {
+        ConfigAction::Show => return cx.out.print(file.text(), file.text()),
+        ConfigAction::Nix => {
+            let nix = to_home_manager(&document);
+            return cx.out.print(&nix, &nix);
+        }
+        ConfigAction::Check => {
+            let message = if config_file::check(file.text())? {
+                "OpenSSH accepts the file."
+            } else {
+                "Not checked: OpenSSH is missing, or the check would run a program named in the file."
+            };
+            cx.message(message);
+            return Ok(());
+        }
+        ConfigAction::Backups => {
+            let names: Vec<_> = file
+                .backups()
+                .iter()
+                .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
+                .collect();
+            let text: String = names.iter().map(|name| format!("{name}\n")).collect();
+            return cx.out.print(&names, &text);
+        }
+        ConfigAction::AddHost {
+            host,
+            options,
+            save,
+        } => {
+            document.add_host(host)?;
+            for option in options {
+                let Some((name, value)) = option.split_once('=') else {
+                    bail!("`{option}` is not in the form OPTION=VALUE");
+                };
+                document.set(host, name, value)?;
+            }
+            save
+        }
+        ConfigAction::RemoveHost { host, save } => {
+            document.remove_host(host)?;
+            save
+        }
+        ConfigAction::Set {
+            host,
+            option,
+            value,
+            save,
+        } => {
+            document.set(host, option, value)?;
+            save
+        }
+        ConfigAction::Unset { host, option, save } => {
+            if !document.unset(host, option)? {
+                bail!("{option} is not set for {host}");
+            }
+            save
+        }
+        ConfigAction::Restore { backup, save } => {
+            // Only names from the list, so this cannot read other files.
+            let Some(path) = file
+                .backups()
+                .into_iter()
+                .find(|path| path.file_name().is_some_and(|name| name == backup.as_str()))
+            else {
+                bail!("there is no backup named `{backup}`");
+            };
+            document = Document::parse(&std::fs::read_to_string(path)?);
+            save
+        }
+    };
+    finish(&mut file, &document.to_string(), save, &cx.out, cx)
+}
+
+/// Shows the change, and saves it if that was requested.
+fn finish(
+    file: &mut ConfigFile,
+    text: &str,
+    save: &Save,
+    out: &Output,
+    cx: &Context,
+) -> Result<()> {
+    #[derive(Serialize)]
+    struct Row {
+        diff: String,
+        saved: bool,
+        backup: Option<PathBuf>,
+    }
+    let diff = similar::TextDiff::from_lines(file.text(), text)
+        .unified_diff()
+        .header("current", "new")
+        .to_string();
+    if !save.save {
+        out.print(
+            Row {
+                diff: diff.clone(),
+                saved: false,
+                backup: None,
+            },
+            &diff,
+        )?;
+        cx.message("Nothing was saved. Add --save to write this change.");
+        return Ok(());
+    }
+    let saved = file.save(text)?;
+    out.print(
+        Row {
+            diff: diff.clone(),
+            saved: true,
+            backup: saved.backup.clone(),
+        },
+        &diff,
+    )?;
+    std::io::stdout().flush()?;
+    match saved.backup {
+        Some(backup) => cx.message(&format!("Saved. Backup: {}", backup.display())),
+        None => cx.message("Saved."),
+    }
+    Ok(())
+}

@@ -1,0 +1,384 @@
+//! What a key claims about itself, as far as its own signatures prove it.
+//!
+//! A key file can contain anything. Only names, dates and subkeys that carry a
+//! valid signature by the key itself are reported.
+
+use km_core::algorithm::Strength;
+use pgp::composed::{SignedPublicKey, SignedPublicSubKey};
+use pgp::crypto::ecc_curve::ECCCurve;
+use pgp::crypto::public_key::PublicKeyAlgorithm;
+use pgp::packet::{PublicKey, RevocationCode, Signature, SignatureType};
+use pgp::types::{KeyDetails, KeyVersion, PublicParams, SignedUser, Tag, Timestamp};
+
+/// Seconds since 1970.
+pub type Seconds = u64;
+
+/// Description of a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyInfo {
+    /// Fingerprint in upper case hexadecimal digits.
+    pub fingerprint: String,
+    /// Version of the OpenPGP key format: 4 for GnuPG, 6 for the current one.
+    pub version: u8,
+    /// Algorithm of the primary key.
+    pub algorithm: String,
+    /// Weakest algorithm in use, or `None` when one is unknown.
+    pub strength: Option<Strength>,
+    /// Creation time.
+    pub created: Seconds,
+    /// Time after which the key must not be used.
+    pub expires: Option<Seconds>,
+    /// Why the key was revoked, if it was.
+    pub revoked: Option<String>,
+    /// Names, with the primary one first.
+    pub user_ids: Vec<UserIdInfo>,
+    /// Subkeys, in the order of the file.
+    pub subkeys: Vec<SubkeyInfo>,
+}
+
+/// A name on a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserIdInfo {
+    /// The name, usually `Name <address>`.
+    pub name: String,
+    /// Whether the owner withdrew it.
+    pub revoked: bool,
+}
+
+/// A subkey.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubkeyInfo {
+    /// Fingerprint in upper case hexadecimal digits.
+    pub fingerprint: String,
+    /// Algorithm name.
+    pub algorithm: String,
+    /// Resistance to quantum computers, or `None` for an unknown algorithm.
+    pub strength: Option<Strength>,
+    /// Creation time.
+    pub created: Seconds,
+    /// Time after which the subkey must not be used.
+    pub expires: Option<Seconds>,
+    /// Whether the owner withdrew it.
+    pub revoked: bool,
+    /// Whether messages can be encrypted to it.
+    pub encrypts: bool,
+    /// Whether it makes signatures.
+    pub signs: bool,
+}
+
+/// Whether a key can be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// Usable.
+    Valid,
+    /// The expiry date has passed.
+    Expired,
+    /// The owner withdrew the key.
+    Revoked,
+}
+
+impl KeyInfo {
+    /// Whether the key can be used at the given time.
+    pub fn status(&self, now: Seconds) -> Status {
+        if self.revoked.is_some() {
+            Status::Revoked
+        } else if self.expires.is_some_and(|time| time <= now) {
+            Status::Expired
+        } else {
+            Status::Valid
+        }
+    }
+
+    /// The main name on the key.
+    pub fn name(&self) -> &str {
+        self.user_ids.first().map_or("(no name)", |user| &user.name)
+    }
+}
+
+/// The current time.
+pub fn now() -> Seconds {
+    Timestamp::now().as_secs().into()
+}
+
+pub(crate) fn hex(key: &impl KeyDetails) -> String {
+    format!("{:X}", key.fingerprint())
+}
+
+const fn strength(algorithm: PublicKeyAlgorithm) -> Option<Strength> {
+    use PublicKeyAlgorithm as A;
+    match algorithm {
+        A::MlDsa65Ed25519 | A::MlDsa87Ed448 | A::MlKem768X25519 | A::MlKem1024X448 => {
+            Some(Strength::Hybrid)
+        }
+        A::SlhDsaShake128s | A::SlhDsaShake128f | A::SlhDsaShake256s => Some(Strength::PostQuantum),
+        A::RSA
+        | A::RSAEncrypt
+        | A::RSASign
+        | A::ElgamalEncrypt
+        | A::Elgamal
+        | A::DSA
+        | A::ECDH
+        | A::ECDSA
+        | A::EdDSALegacy
+        | A::X25519
+        | A::X448
+        | A::Ed25519
+        | A::Ed448 => Some(Strength::Classical),
+        _ => None,
+    }
+}
+
+fn algorithm_name(key: &impl KeyDetails) -> String {
+    use PublicKeyAlgorithm as A;
+    let name = match key.algorithm() {
+        A::MlDsa65Ed25519 => "ML-DSA-65 + Ed25519",
+        A::MlDsa87Ed448 => "ML-DSA-87 + Ed448",
+        A::MlKem768X25519 => "ML-KEM-768 + X25519",
+        A::MlKem1024X448 => "ML-KEM-1024 + X448",
+        A::SlhDsaShake128s => "SLH-DSA-128s",
+        A::SlhDsaShake128f => "SLH-DSA-128f",
+        A::SlhDsaShake256s => "SLH-DSA-256s",
+        A::RSA | A::RSAEncrypt | A::RSASign => "RSA",
+        A::ElgamalEncrypt | A::Elgamal => "Elgamal",
+        A::EdDSALegacy | A::Ed25519 => "Ed25519",
+        A::ECDH => match key.public_params() {
+            PublicParams::ECDH(params) => match params.curve_params.curve() {
+                ECCCurve::Curve25519Legacy => "X25519",
+                curve => return format!("ECDH {}", curve.name()),
+            },
+            _ => "ECDH",
+        },
+        A::ECDSA => match key.public_params() {
+            PublicParams::ECDSA(params) => return format!("ECDSA {}", params.curve().name()),
+            _ => "ECDSA",
+        },
+        other => return format!("{other:?}"),
+    };
+    name.to_owned()
+}
+
+/// Returns the newest of the given signatures.
+pub(crate) fn newest<'a>(
+    signatures: impl IntoIterator<Item = &'a Signature>,
+) -> Option<&'a Signature> {
+    signatures
+        .into_iter()
+        .max_by_key(|signature| signature.created().map(Timestamp::as_secs))
+}
+
+/// Whether the signature itself is still in force.
+fn in_force(signature: &Signature) -> bool {
+    let lifetime = signature.signature_expiration_time();
+    match (
+        signature.created(),
+        lifetime.and_then(|time| time.as_secs()),
+    ) {
+        (Some(created), Some(lifetime)) => {
+            u64::from(created.as_secs()) + u64::from(lifetime) > now()
+        }
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+/// Newest signature with which the key describes itself directly.
+pub(crate) fn direct_signature<'a>(
+    primary: &PublicKey,
+    signatures: &'a [Signature],
+) -> Option<&'a Signature> {
+    newest(signatures.iter().filter(|s| {
+        s.typ() == Some(SignatureType::Key) && in_force(s) && s.verify_key(primary).is_ok()
+    }))
+}
+
+/// Newest signature with which the key confirms a name, and whether the name
+/// was revoked afterwards.
+pub(crate) fn user_signature<'a>(
+    primary: &PublicKey,
+    user: &'a SignedUser,
+) -> Option<(&'a Signature, bool)> {
+    let own = |s: &&Signature| {
+        s.verify_certification(primary, Tag::UserId, &user.id)
+            .is_ok()
+    };
+    let is_revocation = |s: &&Signature| s.typ() == Some(SignatureType::CertRevocation);
+    let binding = newest(
+        user.signatures
+            .iter()
+            .filter(|s| !is_revocation(s) && in_force(s))
+            .filter(own),
+    )?;
+    let revoked = user
+        .signatures
+        .iter()
+        .filter(is_revocation)
+        .filter(own)
+        .any(|s| s.created() >= binding.created());
+    Some((binding, revoked))
+}
+
+/// Newest signature that binds a subkey, and whether the subkey was revoked.
+pub(crate) fn subkey_signature<'a>(
+    primary: &PublicKey,
+    subkey: &impl BoundKey,
+    signatures: &'a [Signature],
+) -> Option<(&'a Signature, bool)> {
+    let own = |kind| {
+        signatures
+            .iter()
+            .filter(move |s: &&Signature| s.typ() == Some(kind) && subkey.is_bound(s, primary))
+    };
+    let binding = newest(own(SignatureType::SubkeyBinding).filter(|s| in_force(s)))?;
+    let revoked = own(SignatureType::SubkeyRevocation).next().is_some();
+    Some((binding, revoked))
+}
+
+/// A subkey, with or without its secret half.
+pub(crate) trait BoundKey {
+    fn is_bound(&self, signature: &Signature, primary: &PublicKey) -> bool;
+}
+
+impl BoundKey for pgp::packet::PublicSubkey {
+    fn is_bound(&self, signature: &Signature, primary: &PublicKey) -> bool {
+        signature.verify_subkey_binding(primary, self).is_ok()
+    }
+}
+
+/// The signature that states how long the primary key is valid.
+fn validity_signature(key: &SignedPublicKey) -> Option<&Signature> {
+    let primary = &key.primary_key;
+    let direct = direct_signature(primary, &key.details.direct_signatures);
+    if primary.version() == KeyVersion::V6 {
+        return direct;
+    }
+    let users: Vec<_> = key
+        .details
+        .users
+        .iter()
+        .filter_map(|user| user_signature(primary, user))
+        .filter(|(_, revoked)| !revoked)
+        .map(|(signature, _)| signature)
+        .collect();
+    let main = newest(users.iter().copied().filter(|s| s.is_primary()));
+    let user = main.or_else(|| newest(users));
+    user.filter(|s| s.key_expiration_time().is_some())
+        .or(direct)
+        .or(user)
+}
+
+fn expiry(created: Timestamp, signature: &Signature) -> Option<Seconds> {
+    let lifetime = signature.key_expiration_time()?.as_secs()?;
+    Some(Seconds::from(created.as_secs()) + Seconds::from(lifetime))
+}
+
+fn revocation_reason(signature: &Signature) -> String {
+    let reason = match signature.revocation_reason_code() {
+        Some(RevocationCode::KeySuperseded) => "Replaced by another key",
+        Some(RevocationCode::KeyCompromised) => "The key was compromised",
+        Some(RevocationCode::KeyRetired) => "No longer used",
+        _ => "No reason given",
+    };
+    let text = signature.revocation_reason_string();
+    let text = text.map(|text| String::from_utf8_lossy(text).into_owned());
+    match text.filter(|text| !text.is_empty()) {
+        Some(text) => format!("{reason}: {text}"),
+        None => reason.to_owned(),
+    }
+}
+
+fn describe_subkey(primary: &PublicKey, subkey: &SignedPublicSubKey) -> Option<SubkeyInfo> {
+    let (binding, revoked) = subkey_signature(primary, &subkey.key, &subkey.signatures)?;
+    let flags = binding.key_flags();
+    // Without the subkey's own consent, someone could claim its signatures.
+    let consents = binding
+        .embedded_signature()
+        .is_some_and(|s| s.verify_primary_key_binding(&subkey.key, primary).is_ok());
+    Some(SubkeyInfo {
+        fingerprint: hex(&subkey.key),
+        algorithm: algorithm_name(&subkey.key),
+        strength: strength(subkey.key.algorithm()),
+        created: subkey.key.created_at().as_secs().into(),
+        expires: expiry(subkey.key.created_at(), binding),
+        revoked,
+        encrypts: flags.encrypt_comms() || flags.encrypt_storage(),
+        signs: flags.sign() && consents,
+    })
+}
+
+/// Describes a key. Returns `None` when the key does not vouch for itself.
+pub fn inspect(key: &SignedPublicKey) -> Option<KeyInfo> {
+    let primary = &key.primary_key;
+    let mut users: Vec<_> = key
+        .details
+        .users
+        .iter()
+        .filter_map(|user| {
+            let (signature, revoked) = user_signature(primary, user)?;
+            let name = String::from_utf8_lossy(user.id.id()).into_owned();
+            let order = (revoked, !signature.is_primary());
+            Some((order, UserIdInfo { name, revoked }))
+        })
+        .collect();
+    users.sort_by_key(|(order, _)| *order);
+
+    let validity = validity_signature(key);
+    let revocation = newest(key.details.revocation_signatures.iter().filter(|s| {
+        s.typ() == Some(SignatureType::KeyRevocation) && s.verify_key(primary).is_ok()
+    }));
+    if validity.is_none() && revocation.is_none() {
+        return None;
+    }
+    let subkeys: Vec<_> = key
+        .public_subkeys
+        .iter()
+        .filter_map(|subkey| describe_subkey(primary, subkey))
+        .collect();
+    let in_use = subkeys.iter().filter(|s| !s.revoked).map(|s| s.strength);
+    let strength = in_use
+        .chain([strength(primary.algorithm())])
+        .reduce(weakest)
+        .flatten();
+    Some(KeyInfo {
+        fingerprint: hex(primary),
+        version: primary.version().into(),
+        algorithm: algorithm_name(primary),
+        strength,
+        created: primary.created_at().as_secs().into(),
+        expires: validity.and_then(|s| expiry(primary.created_at(), s)),
+        revoked: revocation.map(revocation_reason),
+        user_ids: users.into_iter().map(|(_, user)| user).collect(),
+        subkeys,
+    })
+}
+
+/// A key is only as strong as its weakest part.
+fn weakest(a: Option<Strength>, b: Option<Strength>) -> Option<Strength> {
+    let rank = |strength| match strength {
+        Strength::Classical => 0,
+        Strength::Hybrid => 1,
+        Strength::PostQuantum => 2,
+    };
+    Some(if rank(a?) <= rank(b?) { a? } else { b? })
+}
+
+/// Whether the owner allows the primary key to sign messages.
+pub(crate) fn primary_signs(key: &SignedPublicKey) -> bool {
+    use PublicKeyAlgorithm as A;
+    let algorithm = key.primary_key.algorithm();
+    if matches!(algorithm, A::RSAEncrypt | A::ElgamalEncrypt | A::ECDH) {
+        return false;
+    }
+    // Keys from the last century do not say what they are for.
+    validity_signature(key).is_some_and(|signature| {
+        let flags = signature.key_flags();
+        flags.sign() || flags == pgp::packet::KeyFlags::default()
+    })
+}
+
+/// Whether the owner's software reads the current message format, which
+/// protects messages better.
+pub(crate) fn reads_modern_format(key: &SignedPublicKey) -> bool {
+    validity_signature(key)
+        .and_then(Signature::features)
+        .is_some_and(|features| features.seipd_v2())
+}

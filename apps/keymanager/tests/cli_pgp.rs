@@ -1,0 +1,168 @@
+//! Manages OpenPGP keys from scripts.
+#![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
+
+use assert_cmd::Command;
+use serde_json::Value;
+use std::process::Output;
+
+struct Home(tempfile::TempDir);
+
+impl Home {
+    fn new() -> Self {
+        // Kept short: GnuPG puts sockets below this directory.
+        let dir = tempfile::Builder::new().prefix("km-").tempdir().unwrap();
+        std::fs::write(dir.path().join("pw"), "secret\n").unwrap();
+        std::fs::write(dir.path().join("bad"), "wrong\n").unwrap();
+        Self(dir)
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        self.run_with(arguments, b"")
+    }
+
+    fn run_with(&self, arguments: &[&str], input: &[u8]) -> Output {
+        Command::cargo_bin("keymanager")
+            .unwrap()
+            .current_dir(self.0.path())
+            .env("KEYMANAGER_HOME", self.0.path())
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .arg("pgp")
+            .args(arguments)
+            .write_stdin(input)
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, arguments: &[&str]) -> String {
+        let output = self.run(arguments);
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn json(&self, arguments: &[&str]) -> Value {
+        let text = self.ok(&[arguments, &["--json"]].concat());
+        serde_json::from_str::<Value>(&text).unwrap()["data"].take()
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        // GnuPG starts a background process for its directory.
+        let gnupg = self.0.path().join("gnupg");
+        if gnupg.exists() {
+            let _ = std::process::Command::new("gpgconf")
+                .arg("--homedir")
+                .arg(gnupg)
+                .args(["--kill", "all"])
+                .output();
+        }
+    }
+}
+
+const ME: &str = "Me <me@example.org>";
+const FAST: [&str; 2] = ["--algorithm", "gnupg-compatible"];
+
+#[test]
+fn generate_creates_a_quantum_safe_key_that_expires() {
+    let home = Home::new();
+    let key = home.json(&["generate", ME, "--no-passphrase"]);
+    assert_eq!(key["strength"], "hybrid");
+    assert_eq!(key["version"], 6);
+    assert_eq!(key["names"][0]["name"], ME);
+    assert!(key["expires"].is_u64());
+}
+
+#[test]
+fn generate_never_waits_for_a_passphrase_without_a_terminal() {
+    let output = Home::new().run(&["generate", ME]);
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+}
+
+#[test]
+fn unusable_expiry_is_a_usage_error() {
+    let home = Home::new();
+    let output = home.run(&["generate", ME, "--no-passphrase", "--expires", "soon"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+}
+
+#[test]
+fn wrong_passphrase_has_its_own_exit_code() {
+    let home = Home::new();
+    home.ok(&[&["generate", ME, "--passphrase-file", "pw"], &FAST[..]].concat());
+    let output = home.run(&["expire", "me", "never", "--passphrase-file", "bad"]);
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    home.ok(&["expire", "me", "never", "--passphrase-file", "pw"]);
+    assert!(home.json(&["show", "me"])["expires"].is_null());
+}
+
+#[test]
+fn names_can_be_added_and_withdrawn() {
+    let home = Home::new();
+    home.ok(&[&["generate", ME, "--no-passphrase"], &FAST[..]].concat());
+    home.ok(&["add-name", "me", "New"]);
+    home.ok(&["revoke-name", "me@example", ME]);
+    let names = &home.json(&["show", "new"])["names"];
+    assert_eq!(names[0]["name"], "New");
+    assert_eq!(names[1]["revoked"], true);
+}
+
+#[test]
+fn public_key_reaches_another_person_through_a_pipe() {
+    let (mine, theirs) = (Home::new(), Home::new());
+    mine.ok(&[&["generate", ME, "--no-passphrase"], &FAST[..]].concat());
+    let public = mine.ok(&["export", "me"]);
+    let output = theirs.run_with(&["import", "-"], public.as_bytes());
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(theirs.json(&["show", "me"])["secret_key"], "missing");
+    let output = theirs.run(&["export", "me", "--secret"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+}
+
+#[test]
+fn revoke_and_delete_need_confirmation() {
+    let home = Home::new();
+    home.ok(&[&["generate", ME, "--no-passphrase"], &FAST[..]].concat());
+    for command in ["revoke", "delete"] {
+        assert_eq!(home.run(&[command, "me"]).status.code(), Some(1));
+        assert_eq!(home.json(&["show", "me"])["status"], "valid");
+    }
+    home.ok(&["revoke", "me", "--reason", "retired", "--yes"]);
+    assert_eq!(home.json(&["show", "me"])["status"], "revoked");
+    home.ok(&["delete", "me", "--yes"]);
+    assert_eq!(home.json(&["list"]).as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn control_characters_in_names_do_not_reach_the_terminal() {
+    let home = Home::new();
+    let output = home.run(&["generate", "Me\u{1b}[2J", "--no-passphrase"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+}
+
+#[test]
+fn keys_go_to_gnupg_and_back() {
+    if !km_testkit::have_tools(&["gpg"]) {
+        return;
+    }
+    let home = Home::new();
+    home.ok(&[&["generate", ME, "--passphrase-file", "pw"], &FAST[..]].concat());
+    home.ok(&["gnupg", "export", "me", "--secret"]);
+    home.ok(&["delete", "me", "--yes"]);
+    let keys = home.json(&["gnupg", "list"]);
+    assert_eq!(keys[0]["secret_key"], true);
+    let id = keys[0]["fingerprint"].as_str().unwrap();
+    let import = ["gnupg", "import", id, "--secret", "--passphrase-file"];
+    assert!(!home.run(&[&import[..], &["bad"]].concat()).status.success());
+    home.ok(&[&import[..], &["pw"]].concat());
+    assert_eq!(home.json(&["show", id])["secret_key"], "encrypted");
+}
+
+#[test]
+fn post_quantum_key_is_not_sent_to_gnupg() {
+    let home = Home::new();
+    home.ok(&["generate", ME, "--no-passphrase"]);
+    let output = home.run(&["gnupg", "export", "me"]);
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("GnuPG 2.4 cannot use"), "{message}");
+}

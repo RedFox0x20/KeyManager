@@ -1,0 +1,237 @@
+//! Hosts from the configuration: connect, test and install keys.
+
+use super::ssh_keys::SshKeys;
+use super::{Page, Shared};
+use crate::cli::ssh::{client, explain};
+use crate::gui::widgets::{card, page_header, primary_button, text_field};
+use crate::gui::worker::Task;
+use egui::{ComboBox, RichText, Ui};
+use egui_phosphor::regular as icon;
+use km_ssh::config::{Document, Scope, check_host_name};
+use km_ssh::config_file::ConfigFile;
+use km_ssh::session::{Outcome, TestReport};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+
+struct HostRow {
+    name: String,
+    target: String,
+}
+
+#[derive(Default)]
+pub struct Hosts {
+    rows: Option<Result<Vec<HostRow>, String>>,
+    quick: String,
+    /// Name of the key to install on a host.
+    key: String,
+    /// Whether that key is known to exist.
+    key_exists: bool,
+    tests: BTreeMap<String, Task<Result<TestReport, String>>>,
+}
+
+fn load(shared: &Shared) -> Result<Vec<HostRow>, String> {
+    let mut rows = Vec::new();
+    for path in [shared.paths.ssh_config(), shared.paths.ssh_hosts()] {
+        let file = ConfigFile::open(path).map_err(|e| e.to_string())?;
+        for section in Document::parse(file.text()).sections() {
+            let Scope::Host(names) = &section.scope else {
+                continue;
+            };
+            if section.scope.is_general() {
+                continue;
+            }
+            for name in names {
+                let user = section.get("User").map(|u| format!("{u}@"));
+                let port = section.get("Port").map(|p| format!(":{p}"));
+                let address = section.get("HostName").unwrap_or(name);
+                rows.push(HostRow {
+                    target: [user.as_deref(), Some(address), port.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .collect(),
+                    name: name.clone(),
+                });
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// Runs one of our own commands in a terminal, where it can ask for passwords.
+fn in_terminal(shared: &mut Shared, arguments: &[&str]) {
+    if !shared.may_open_windows {
+        shared
+            .notices
+            .error("Opening a terminal is turned off here.");
+        return;
+    }
+    let result = std::env::current_exe()
+        .map_err(|e| e.to_string())
+        .and_then(|program| {
+            let mut command = vec![program.into_os_string()];
+            command.extend(arguments.iter().map(OsString::from));
+            km_platform::terminal::open(shared.settings.terminal.as_deref(), &command)
+                .map_err(|e| e.to_string())
+        });
+    if let Err(error) = result {
+        shared.notices.error(error);
+    }
+}
+
+impl Hosts {
+    pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared, keys: &mut SshKeys) {
+        page_header(
+            ui,
+            "Hosts",
+            "Sessions open in your terminal and use OpenSSH.",
+        );
+        card(ui, "Connect", |ui| {
+            text_field(
+                ui,
+                "Host or user@host",
+                &mut self.quick,
+                "me@server.example.org",
+            );
+            let ready = check_host_name(self.quick.trim()).is_ok();
+            ui.horizontal(|ui| {
+                if primary_button(ui, format!("{}  Connect", icon::TERMINAL_WINDOW), ready) {
+                    connect(shared, self.quick.trim());
+                }
+                if ui.add_enabled(ready, egui::Button::new("Test")).clicked() {
+                    self.start_test(ui, shared, self.quick.trim().to_owned());
+                }
+            });
+            let host = self.quick.trim().to_owned();
+            self.test_result(ui, &host);
+        });
+        ui.add_space(4.0);
+
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(format!("{}  Refresh", icon::ARROWS_CLOCKWISE))
+                .clicked()
+            {
+                self.rows = None;
+            }
+            if ui
+                .button(format!("{}  Edit hosts", icon::PENCIL_SIMPLE))
+                .clicked()
+            {
+                shared.requested = Some(Page::SshConfig);
+            }
+            let names: Vec<_> = keys
+                .loaded(ui, shared)
+                .iter()
+                .map(|k| k.name.clone())
+                .collect();
+            if let Some(key) = shared.key_for_host.take() {
+                self.key = key;
+            }
+            // While the list is being read, the choice must not change.
+            if !names.is_empty() && !names.contains(&self.key) {
+                self.key = names.first().cloned().unwrap_or_default();
+            }
+            self.key_exists = names.contains(&self.key);
+            if !names.is_empty() {
+                ui.label("Key to install");
+                ComboBox::from_id_salt("deploy-key")
+                    .selected_text(&self.key)
+                    .show_ui(ui, |ui| {
+                        for name in names {
+                            ui.selectable_value(&mut self.key, name.clone(), name);
+                        }
+                    });
+            }
+        });
+
+        let rows = self.rows.take().unwrap_or_else(|| load(shared));
+        match &rows {
+            Err(error) => {
+                ui.label(error);
+            }
+            Ok(rows) if rows.is_empty() => {
+                ui.label("Your configuration names no hosts yet.");
+            }
+            Ok(rows) => {
+                for row in rows {
+                    card(ui, &row.name, |ui| self.host(ui, row, shared));
+                }
+            }
+        }
+        self.rows = Some(rows);
+    }
+
+    fn host(&mut self, ui: &mut Ui, row: &HostRow, shared: &mut Shared) {
+        ui.label(RichText::new(&row.target).weak());
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(format!("{}  Connect", icon::TERMINAL_WINDOW))
+                .clicked()
+            {
+                connect(shared, &row.name);
+            }
+            if ui.button(format!("{}  Test", icon::PULSE)).clicked() {
+                self.start_test(ui, shared, row.name.clone());
+            }
+            let install = egui::Button::new(format!("{}  Install key", icon::KEY));
+            if ui
+                .add_enabled(self.key_exists, install)
+                .on_hover_text(format!("Allow {} to log in to this account", self.key))
+                .clicked()
+            {
+                let arguments = ["ssh", "host", "deploy-key", "--wait", "--key", &self.key];
+                let arguments: Vec<_> = arguments.into_iter().chain([row.name.as_str()]).collect();
+                in_terminal(shared, &arguments);
+            }
+        });
+        self.test_result(ui, &row.name);
+    }
+
+    fn start_test(&mut self, ui: &Ui, shared: &Shared, host: String) {
+        let client = client(&shared.paths);
+        let name = host.clone();
+        let task = Task::spawn(ui.ctx(), move || {
+            client.test(&host).map_err(|e| e.to_string())
+        });
+        self.tests.insert(name, task);
+    }
+
+    fn test_result(&mut self, ui: &mut Ui, host: &str) {
+        let Some(task) = self.tests.get_mut(host) else {
+            return;
+        };
+        task.poll();
+        match task {
+            Task::Running(_) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Testing the connection");
+                });
+            }
+            Task::Failed => {
+                ui.label("The test failed unexpectedly.");
+            }
+            Task::Done(Err(error)) => {
+                ui.label(error.as_str());
+            }
+            Task::Done(Ok(report)) => {
+                ui.label(explain(report.outcome));
+                if let Some(kex) = &report.key_exchange {
+                    let kind = if report.is_quantum_safe() == Some(true) {
+                        "post-quantum"
+                    } else {
+                        "not post-quantum"
+                    };
+                    ui.label(RichText::new(format!("Key exchange: {kex} ({kind})")).weak());
+                }
+                if report.outcome != Outcome::Success && !report.messages.is_empty() {
+                    ui.label(RichText::new(&report.messages).monospace());
+                }
+            }
+        }
+    }
+}
+
+fn connect(shared: &mut Shared, host: &str) {
+    in_terminal(shared, &["ssh", "host", "connect", "--wait-on-error", host]);
+}

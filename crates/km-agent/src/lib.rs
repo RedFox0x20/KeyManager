@@ -1,0 +1,9 @@
+//! An agent that holds unlocked keys and signs for other programs, and the
+//! setup of git to use it.
+#![deny(missing_docs)]
+
+pub mod client;
+pub mod git;
+pub mod policy;
+mod protocol;
+pub mod server;

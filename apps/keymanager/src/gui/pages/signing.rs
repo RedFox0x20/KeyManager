@@ -1,0 +1,260 @@
+//! Making and checking signatures.
+
+use super::Shared;
+use super::parts::{
+    FileField, Input, KeyList, SignerField, SigningKey, Source, Subject, collect, dropped_file,
+    output_box, reports,
+};
+use crate::gui::widgets::{card, page_header, primary_button};
+use crate::gui::worker::Task;
+use crate::messages::{
+    DEFAULT_NAMESPACE, KnownKeys, Report, with_extension, without_extension, write_file,
+};
+use anyhow::{Context as _, Result, bail};
+use egui::Ui;
+use km_pgp::message::{self, Kind, Sealed, Signer, detect};
+use km_platform::fs::Access;
+use km_platform::paths::Paths;
+use km_ssh::signature as ssh_signature;
+use secrecy::SecretString;
+use std::fs::File;
+use std::io::{BufReader, Write};
+use std::path::{Path, PathBuf};
+
+enum Signed {
+    Text(String),
+    File(PathBuf),
+}
+
+struct Verified {
+    reports: Vec<Report>,
+    /// The signed text, if it came together with the signature.
+    text: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Signing {
+    keys: KeyList,
+    input: Input,
+    signer: SignerField,
+    replace: bool,
+    signing: Option<Task<Result<Signed>>>,
+    signed: Option<String>,
+    check: Input,
+    data: FileField,
+    checking: Option<Task<Result<Verified>>>,
+    /// What is or was checked: the signature, and the path of the signed file.
+    checked: (Subject, String),
+    verified: Option<Verified>,
+}
+
+/// Signs text or a file. The signature of a file goes to a file next to it.
+fn sign(
+    paths: &Paths,
+    key: &SigningKey,
+    passphrase: Option<&SecretString>,
+    source: &Source,
+    replace: bool,
+) -> Result<Signed> {
+    let save = |file: &Path, extension, signature: String| {
+        let path = with_extension(file, extension);
+        write_file(&path, replace, Access::Default, |output| {
+            Ok(output.write_all(signature.as_bytes())?)
+        })?;
+        Ok(Signed::File(path))
+    };
+    let open = |file: &Path| {
+        let opened = File::open(file).with_context(|| format!("cannot read {}", file.display()))?;
+        anyhow::Ok(BufReader::new(opened))
+    };
+    match key {
+        SigningKey::Ssh(name) => {
+            let key = km_ssh::store::KeyStore::new(paths.ssh()).load(name, passphrase)?;
+            let sign =
+                |data: &mut dyn std::io::Read| ssh_signature::sign(&key, DEFAULT_NAMESPACE, data);
+            match source {
+                Source::Text(text) => Ok(Signed::Text(sign(&mut text.as_bytes())?)),
+                Source::File(file) => save(file, "sig", sign(&mut open(file)?)?),
+            }
+        }
+        SigningKey::Pgp(id) => {
+            let key = km_pgp::store::KeyStore::new(paths.openpgp()).secret_key(id)?;
+            let signer = Signer::new(key, passphrase)?;
+            match source {
+                Source::Text(text) => Ok(Signed::Text(message::sign_text(&signer, text)?)),
+                Source::File(file) => save(file, "asc", message::sign(&signer, open(file)?)?),
+            }
+        }
+    }
+}
+
+/// Checks a text or file that contains its signature.
+fn verify_enveloped(known: &KnownKeys, data: &[u8]) -> Result<Verified> {
+    match detect(data) {
+        Some(Kind::SignedText) => {
+            let (reports, text) = known.verify_text(std::str::from_utf8(data)?)?;
+            Ok(Verified {
+                reports,
+                text: Some(text),
+            })
+        }
+        Some(Kind::Message) => {
+            let sealed = Sealed::read(data)?;
+            if sealed.is_encrypted() {
+                bail!("This message is encrypted. Open it on the page Encrypt & decrypt.");
+            }
+            let mut text = Vec::new();
+            let reports = known.open(sealed, &[], &[], &mut text)?;
+            Ok(Verified {
+                reports,
+                text: String::from_utf8(text).ok(),
+            })
+        }
+        Some(Kind::Signature) => {
+            bail!("This is a signature without the signed data. Choose both files under File.")
+        }
+        _ if ssh_signature::is_signature(data) => {
+            bail!("SSH signatures do not contain the signed data. Choose both files under File.")
+        }
+        _ => bail!("There is no signature that this program can read."),
+    }
+}
+
+fn verify(paths: &Paths, source: &Source, data: Option<PathBuf>) -> Result<Verified> {
+    let known = KnownKeys::load(paths, None)?;
+    let file = match source {
+        Source::Text(text) => return verify_enveloped(&known, text.trim_start().as_bytes()),
+        Source::File(file) => file,
+    };
+    let signature =
+        std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+    if matches!(
+        detect(&signature),
+        Some(Kind::SignedText | Kind::Message | Kind::Key)
+    ) {
+        return verify_enveloped(&known, &signature);
+    }
+    let data = data
+        .or_else(|| without_extension(file))
+        .context("Choose the signed file.")?;
+    let reports = known
+        .verify(&signature, DEFAULT_NAMESPACE, || {
+            File::open(&data).map(BufReader::new)
+        })
+        .with_context(|| format!("cannot check {}", data.display()))?;
+    Ok(Verified {
+        reports,
+        text: None,
+    })
+}
+
+impl Signing {
+    /// Called when the page opens, since keys may have changed.
+    pub fn refresh(&mut self) {
+        self.keys.refresh();
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
+        page_header(
+            ui,
+            "Sign & verify",
+            "Prove that a text or file comes from you, or check where one comes from.",
+        );
+        if let Some(path) = dropped_file(ui) {
+            // A signature is there to be checked, anything else to be signed.
+            if without_extension(&path).is_some() {
+                self.check.choose(&path);
+                self.data.path.clear();
+            } else {
+                self.input.choose(&path);
+            }
+        }
+        match collect(&mut self.signing, shared) {
+            Some(Signed::Text(text)) => self.signed = Some(text),
+            Some(Signed::File(path)) => {
+                let text = format!("Saved the signature as {}.", path.display());
+                shared.notices.success(text);
+            }
+            None => {}
+        }
+        if let Some(verified) = collect(&mut self.checking, shared) {
+            self.verified = Some(verified);
+        }
+        card(ui, "Sign", |ui| self.sign_card(ui, shared));
+        ui.add_space(8.0);
+        card(ui, "Check a signature", |ui| self.check_card(ui, shared));
+    }
+
+    fn sign_card(&mut self, ui: &mut Ui, shared: &mut Shared) {
+        self.input.show(ui, "Text or file to sign", shared);
+        let Some(keys) = self.keys.show(ui, &shared.paths) else {
+            return;
+        };
+        let ready = self.signer.show(ui, &keys, None, true);
+        if self.input.is_file {
+            let text = "Replace the signature file if there is one";
+            ui.checkbox(&mut self.replace, text);
+        }
+        ui.add_space(4.0);
+        let ready = ready && !self.input.is_empty() && self.signing.is_none();
+        ui.horizontal(|ui| {
+            if primary_button(ui, "Sign", ready)
+                && let Some(key) = self.signer.chosen.clone()
+            {
+                self.signed = None;
+                let paths = shared.paths.clone();
+                let passphrase = self.signer.take_passphrase();
+                let (source, replace) = (self.input.source(), self.replace);
+                self.signing = Some(Task::spawn(ui.ctx(), move || {
+                    sign(&paths, &key, passphrase.as_ref(), &source, replace)
+                }));
+            }
+            if self.signing.is_some() {
+                ui.spinner();
+            }
+        });
+        if let Some(text) = &self.signed {
+            output_box(ui, "Signed", text, shared);
+        }
+    }
+
+    fn check_card(&mut self, ui: &mut Ui, shared: &mut Shared) {
+        self.check.show(ui, "Signed text or signature file", shared);
+        if self.check.is_file {
+            let usual = without_extension(&self.check.file.path());
+            let usual = usual.map(|path| path.display().to_string());
+            let hint = usual.unwrap_or_else(|| "Not needed if the signature is inside".to_owned());
+            self.data.show(ui, "Signed file", &hint, shared);
+        }
+        ui.add_space(4.0);
+        if self.checking.is_some() || self.verified.is_some() {
+            let current = (self.check.subject(), self.data.path.clone());
+            if current != self.checked {
+                // The result would seem to be about the new choice.
+                self.checking = None;
+                self.verified = None;
+            }
+        }
+        let ready = !self.check.is_empty() && self.checking.is_none();
+        ui.horizontal(|ui| {
+            if primary_button(ui, "Check", ready) {
+                self.verified = None;
+                self.checked = (self.check.subject(), self.data.path.clone());
+                let paths = shared.paths.clone();
+                let source = self.check.source();
+                let data = (!self.data.is_empty()).then(|| self.data.path());
+                self.checking = Some(Task::spawn(ui.ctx(), move || verify(&paths, &source, data)));
+            }
+            if self.checking.is_some() {
+                ui.spinner();
+            }
+        });
+        if let Some(verified) = &self.verified {
+            ui.add_space(8.0);
+            reports(ui, &verified.reports);
+            if let Some(text) = &verified.text {
+                output_box(ui, "This is what was signed", text, shared);
+            }
+        }
+    }
+}

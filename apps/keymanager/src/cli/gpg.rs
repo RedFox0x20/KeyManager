@@ -1,0 +1,405 @@
+//! Stands in for `gpg` when git signs or checks a commit.
+//!
+//! Only what git and similar programs use is supported. Anything else is an
+//! error, since a wrong guess could look like a valid signature. Keys that are
+//! not here are left to the real `gpg`.
+
+use crate::messages::printable;
+use crate::prompt;
+use anyhow::{Context as _, Result, bail};
+use km_agent::client::Client;
+use km_pgp::PublicKey;
+use km_pgp::info::{Status, now};
+use km_pgp::message::{self, Checked, Details, Signer, Verdict};
+use km_pgp::store::{KeyEntry, KeyStore, SecretPart, StoreError};
+use km_platform::paths::Paths;
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{self, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+
+/// First argument that selects this mode.
+pub const COMMAND: &str = "gpg-program";
+/// Set for the real `gpg`, in case that name leads back here.
+const GUARD: &str = "KEYMANAGER_GPG";
+
+const BAD_SIGNATURE: u8 = 1;
+const FAILURE: u8 = 2;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Options {
+    status: Option<u32>,
+    detach: bool,
+    armor: bool,
+    verify: bool,
+    version: bool,
+    key: Option<String>,
+    /// Never ask questions.
+    batch: bool,
+    files: Vec<PathBuf>,
+}
+
+impl Options {
+    fn parse(arguments: &[OsString]) -> Result<Self> {
+        let mut options = Self::default();
+        let mut rest = arguments.iter();
+        while let Some(argument) = rest.next() {
+            let text = argument.to_str().unwrap_or_default();
+            if !text.starts_with('-') || text == "-" {
+                options.files.push(argument.into());
+                continue;
+            }
+            if text == "--" {
+                options.files.extend(rest.by_ref().map(PathBuf::from));
+                break;
+            }
+            let (name, given) = match text.split_once('=') {
+                Some((name, value)) if name.starts_with("--") => (name, Some(value.to_owned())),
+                _ => (text, None),
+            };
+            if !name.starts_with("--") {
+                let mut letters = name[1..].chars();
+                while let Some(letter) = letters.next() {
+                    let attached = letters.as_str();
+                    if letter == 'u' {
+                        // The rest of the word, or the next one, is the key.
+                        options.key = Some(if attached.is_empty() {
+                            value(&mut rest, "-u")?
+                        } else {
+                            attached.to_owned()
+                        });
+                        break;
+                    }
+                    options.flag(&format!("-{letter}"))?;
+                }
+                continue;
+            }
+            let mut value = || match &given {
+                Some(value) => Ok(value.clone()),
+                None => value(&mut rest, name),
+            };
+            match name {
+                "--status-fd" => {
+                    options.status = Some(value()?.parse().context("wrong --status-fd")?);
+                }
+                "--local-user" => options.key = Some(value()?),
+                "--keyid-format" => {
+                    // The output for people always shows whole fingerprints.
+                    value()?;
+                }
+                _ if given.is_some() => bail!("the option {name} is not supported"),
+                _ => options.flag(name)?,
+            }
+        }
+        Ok(options)
+    }
+
+    fn flag(&mut self, name: &str) -> Result<()> {
+        match name {
+            "-b" | "--detach-sign" | "--detach-sig" => self.detach = true,
+            // Together with -b, which says more.
+            "-s" | "--sign" | "-q" | "--quiet" => {}
+            "-a" | "--armor" => self.armor = true,
+            "--batch" | "--no-tty" => self.batch = true,
+            "--verify" => self.verify = true,
+            "--version" => self.version = true,
+            _ => bail!("the option {name} is not supported"),
+        }
+        Ok(())
+    }
+}
+
+fn value<'a>(rest: &mut impl Iterator<Item = &'a OsString>, name: &str) -> Result<String> {
+    rest.next()
+        .and_then(|value| value.to_str())
+        .map(str::to_owned)
+        .with_context(|| format!("the option {name} needs a value"))
+}
+
+/// Writes lines for the calling program.
+fn report(status: Option<u32>, lines: &str) -> Result<()> {
+    let text: String = lines
+        .lines()
+        .map(|line| format!("[GNUPG:] {line}\n"))
+        .collect();
+    match status {
+        None => Ok(()),
+        Some(1) => io::stdout().write_all(text.as_bytes()),
+        Some(2) => io::stderr().write_all(text.as_bytes()),
+        Some(fd) => File::options()
+            .write(true)
+            .open(format!("/dev/fd/{fd}"))
+            .and_then(|mut file| file.write_all(text.as_bytes())),
+    }
+    .context("cannot write to --status-fd")
+}
+
+/// Lets the real `gpg` do it. `input` is what was read already.
+fn real_gpg(arguments: &[OsString], input: Option<&[u8]>, paths: &Paths) -> Result<ExitCode> {
+    if std::env::var_os(GUARD).is_some() {
+        bail!("`gpg` leads back to this program");
+    }
+    let mut command = Command::new("gpg");
+    command.args(arguments).env(GUARD, "1");
+    if let Some(home) = paths.gnupg() {
+        command.env("GNUPGHOME", home);
+    }
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command
+        .spawn()
+        .context("the key is not in Key Manager, and gpg cannot be started")?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        // When gpg stops early, its exit code says why.
+        let _ = stdin.write_all(input);
+    }
+    let code = child.wait()?.code().and_then(|code| code.try_into().ok());
+    Ok(ExitCode::from(code.unwrap_or(FAILURE)))
+}
+
+fn sign_here(key: &KeyEntry, data: &[u8], batch: bool, paths: &Paths) -> Result<String> {
+    let id = &key.info.fingerprint;
+    // The agent first, which may know the passphrase.
+    if let Ok(mut client) = Client::connect(&paths.agent_socket())
+        && let Ok(status) = client.status()
+        && status.keys.iter().any(|held| held.fingerprint == *id)
+    {
+        return Ok(client.sign_pgp(id, data)?);
+    }
+    let secret = KeyStore::new(paths.openpgp()).secret_key(id)?;
+    let passphrase = match key.secret {
+        SecretPart::Encrypted if batch => bail!("the key needs a passphrase"),
+        SecretPart::Encrypted => Some(prompt::passphrase(key.info.name())?),
+        SecretPart::Missing | SecretPart::Unencrypted => None,
+    };
+    let signer = Signer::new(secret, passphrase.as_ref())?;
+    Ok(message::sign(&signer, data)?)
+}
+
+fn sign(options: &Options, arguments: &[OsString], paths: &Paths) -> Result<ExitCode> {
+    if !options.armor {
+        bail!("only signatures as text are supported; add --armor");
+    }
+    if !matches!(&options.files[..], [] | [_]) {
+        bail!("only one file can be signed");
+    }
+    let query = options
+        .key
+        .as_deref()
+        .context("name the key with --local-user; git takes it from user.signingkey")?;
+    let key = match KeyStore::new(paths.openpgp()).find(query) {
+        Ok(key) if key.secret != SecretPart::Missing => key,
+        Ok(_) | Err(StoreError::NotFound(_)) => return real_gpg(arguments, None, paths),
+        Err(error) => return Err(error.into()),
+    };
+    let data = match options.files.first() {
+        Some(file) if file != Path::new("-") => bail!("only standard input can be signed"),
+        _ => read_input()?,
+    };
+    let signature = sign_here(&key, &data, options.batch, paths)?;
+    let details = message::details(signature.as_bytes())?;
+    let details = details.first().context("the signature is empty")?;
+    io::stdout().write_all(signature.as_bytes())?;
+    io::stdout().flush()?;
+    let lines = format!(
+        "BEGIN_SIGNING H{hash}\nSIG_CREATED D {} {hash} 00 {} {}",
+        details.key_algorithm,
+        details.created,
+        details.issuer.as_deref().unwrap_or(&key.info.fingerprint),
+        hash = details.hash_algorithm,
+    );
+    report(options.status, &lines)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn read_input() -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    io::stdin()
+        .read_to_end(&mut data)
+        .context("cannot read standard input")?;
+    Ok(data)
+}
+
+/// Key ID of a fingerprint: its end for version 4, its start for version 6.
+fn key_id(fingerprint: &str) -> &str {
+    let part = match fingerprint.len() {
+        40 => fingerprint.get(24..),
+        64 => fingerprint.get(..16),
+        _ => None,
+    };
+    part.unwrap_or(fingerprint)
+}
+
+/// The result of one signature, in the words of `gpg`.
+fn status_lines(checked: &Checked, details: &Details, own: bool) -> String {
+    let signing_key = details.issuer.as_deref().unwrap_or_default();
+    let id = key_id(signing_key);
+    let mut lines = String::from("NEWSIG\n");
+    // Writing to a string cannot fail.
+    let Some(signer) = &checked.signer else {
+        let _ = write!(
+            lines,
+            "ERRSIG {id} {} {} 00 {} 9 {signing_key}\nNO_PUBKEY {id}",
+            details.key_algorithm, details.hash_algorithm, details.created
+        );
+        return lines;
+    };
+    let expired = signer.status(now()) == Status::Expired;
+    let word = match checked.verdict {
+        Verdict::Valid if expired => "EXPKEYSIG",
+        Verdict::Valid => "GOODSIG",
+        Verdict::Revoked => "REVKEYSIG",
+        Verdict::Expired if expired => "EXPKEYSIG",
+        Verdict::Expired => "EXPSIG",
+        Verdict::Invalid | Verdict::UnknownKey => "BADSIG",
+    };
+    let _ = writeln!(lines, "{word} {id} {}", printable(signer.name()));
+    if word == "BADSIG" {
+        return lines;
+    }
+    let _ = writeln!(
+        lines,
+        "VALIDSIG {signing_key} {} {} {} {} 0 {} {} 00 {}",
+        crate::dates::format(details.created),
+        details.created,
+        details.expires.unwrap_or(0),
+        details.version,
+        details.key_algorithm,
+        details.hash_algorithm,
+        signer.fingerprint
+    );
+    if word == "GOODSIG" {
+        // Whether a key really belongs to the person is known only for one's own.
+        let trust = if own { "ULTIMATE" } else { "UNDEFINED" };
+        let _ = writeln!(lines, "TRUST_{trust} 0 pgp");
+    }
+    lines
+}
+
+fn verify(options: &Options, arguments: &[OsString], paths: &Paths) -> Result<ExitCode> {
+    let [signature_file, data_file] = &options.files[..] else {
+        bail!("--verify needs the signature and the signed file");
+    };
+    let signature = std::fs::read(signature_file)
+        .with_context(|| format!("cannot read {}", signature_file.display()))?;
+    let input = if data_file == Path::new("-") {
+        Some(read_input()?)
+    } else {
+        None
+    };
+    let store = KeyStore::new(paths.openpgp());
+    let entries = store.list()?.keys;
+    let keys = entries
+        .iter()
+        .map(|key| store.public_key(&key.info.fingerprint))
+        .collect::<Result<Vec<PublicKey>, _>>()?;
+    let open = || -> io::Result<Box<dyn Read + '_>> {
+        Ok(match &input {
+            Some(data) => Box::new(&data[..]),
+            None => Box::new(BufReader::new(File::open(data_file)?)),
+        })
+    };
+    let checked = message::verify(&signature, open, &keys);
+    let unknown = match &checked {
+        Ok(checked) => checked.iter().all(|c| c.verdict == Verdict::UnknownKey),
+        // Perhaps in a form that only gpg reads.
+        Err(_) => true,
+    };
+    let has_gpg = km_platform::tools::find_program("gpg").is_some();
+    if unknown && has_gpg && std::env::var_os(GUARD).is_none() {
+        return real_gpg(arguments, input.as_deref(), paths);
+    }
+    let checked = checked?;
+    let details = message::details(&signature)?;
+    let mut code = 0;
+    for (checked, details) in checked.iter().zip(&details) {
+        let own = checked.signer.as_ref().is_some_and(|signer| {
+            entries.iter().any(|key| {
+                key.info.fingerprint == signer.fingerprint && key.secret != SecretPart::Missing
+            })
+        });
+        report(options.status, &status_lines(checked, details, own))?;
+        let name = checked
+            .signer
+            .as_ref()
+            .map_or_else(|| "unknown".to_owned(), |signer| printable(signer.name()));
+        let (text, result) = match checked.verdict {
+            Verdict::Valid => ("Good signature from", 0),
+            Verdict::Revoked => ("The key was revoked:", BAD_SIGNATURE),
+            Verdict::Expired => ("The signature or key had expired:", BAD_SIGNATURE),
+            Verdict::Invalid => ("BAD signature from", BAD_SIGNATURE),
+            Verdict::UnknownKey => ("Cannot check the signature, key:", FAILURE),
+        };
+        let key = details.issuer.as_deref().unwrap_or("unknown");
+        eprintln!("km-gpg: {text} \"{name}\"\nkm-gpg: key {key}");
+        code = code.max(result);
+    }
+    Ok(ExitCode::from(code))
+}
+
+pub fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
+    let arguments: Vec<_> = arguments.collect();
+    let run = || -> Result<ExitCode> {
+        let options = Options::parse(&arguments)?;
+        let paths = Paths::for_user()?;
+        if options.version {
+            println!("km-gpg {}", env!("CARGO_PKG_VERSION"));
+            Ok(ExitCode::SUCCESS)
+        } else if options.verify {
+            verify(&options, &arguments, &paths)
+        } else if options.detach {
+            sign(&options, &arguments, &paths)
+        } else {
+            bail!("only --detach-sign and --verify are supported")
+        }
+    };
+    run().unwrap_or_else(|error| {
+        eprintln!("km-gpg: {error:#}");
+        ExitCode::from(FAILURE)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<Options> {
+        let arguments: Vec<_> = text.split_whitespace().map(OsString::from).collect();
+        Options::parse(&arguments)
+    }
+
+    #[test]
+    fn arguments_of_git_are_understood() {
+        let sign = parse("--status-fd=2 -bsau KEY").unwrap();
+        assert!(sign.detach && sign.armor && !sign.verify);
+        assert_eq!((sign.status, sign.key.as_deref()), (Some(2), Some("KEY")));
+        let verify = parse("--keyid-format=long --status-fd=1 --verify /tmp/sig -").unwrap();
+        assert!(verify.verify && !verify.detach);
+        assert_eq!(verify.files, [Path::new("/tmp/sig"), Path::new("-")]);
+        assert_eq!(parse("-abuKEY").unwrap().key.as_deref(), Some("KEY"));
+    }
+
+    #[test]
+    fn unknown_arguments_are_refused() {
+        for text in [
+            "--trust-model=always -b",
+            "-bx",
+            "--clearsign",
+            "-bu",
+            "--armor=1",
+        ] {
+            assert!(parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn key_id_depends_on_the_key_version() {
+        let old = format!("{}0123456789ABCDEF", "0".repeat(24));
+        let new = format!("0123456789ABCDEF{}", "0".repeat(48));
+        assert_eq!(key_id(&old), "0123456789ABCDEF");
+        assert_eq!(key_id(&new), "0123456789ABCDEF");
+    }
+}

@@ -1,0 +1,105 @@
+//! Creating SSH key pairs.
+
+use km_core::algorithm::SshAlgorithm;
+use secrecy::{ExposeSecret, SecretString};
+use ssh_key::{Algorithm, EcdsaCurve, PrivateKey};
+
+/// An SSH key operation failed.
+#[derive(Debug, thiserror::Error)]
+pub enum KeyError {
+    /// An empty passphrase would leave the key unprotected by accident.
+    #[error("the passphrase is empty")]
+    EmptyPassphrase,
+    /// The key is encrypted and no passphrase was given.
+    #[error("the key needs a passphrase")]
+    PassphraseNeeded,
+    /// The passphrase does not match.
+    #[error("the passphrase is wrong")]
+    WrongPassphrase,
+    /// The key is malformed, or the operation is not possible with it.
+    #[error("SSH key error: {0}")]
+    Key(#[from] ssh_key::Error),
+}
+
+const fn wire_algorithm(algorithm: SshAlgorithm) -> Algorithm {
+    match algorithm {
+        SshAlgorithm::MlDsa44Ed25519 => Algorithm::MlDsa44Ed25519,
+        SshAlgorithm::Ed25519 => Algorithm::Ed25519,
+        SshAlgorithm::EcdsaP256 => Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP256,
+        },
+        SshAlgorithm::EcdsaP384 => Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP384,
+        },
+        // The library generates 4096 bits, which a test checks.
+        SshAlgorithm::Rsa4096 => Algorithm::Rsa { hash: None },
+    }
+}
+
+/// Creates a key pair, encrypted when a passphrase is given.
+///
+/// # Errors
+/// Fails when the passphrase is empty or key generation fails.
+pub fn generate(
+    algorithm: SshAlgorithm,
+    comment: &str,
+    passphrase: Option<&SecretString>,
+) -> Result<PrivateKey, KeyError> {
+    let mut key = PrivateKey::random(&mut rand::rng(), wire_algorithm(algorithm))?;
+    key.set_comment(comment);
+    protect(key, passphrase)
+}
+
+/// Encrypts a key when a passphrase is given.
+///
+/// # Errors
+/// Fails when the passphrase is empty or encryption fails.
+pub fn protect(key: PrivateKey, passphrase: Option<&SecretString>) -> Result<PrivateKey, KeyError> {
+    match passphrase.map(ExposeSecret::expose_secret) {
+        None => Ok(key),
+        Some("") => Err(KeyError::EmptyPassphrase),
+        Some(passphrase) => Ok(key.encrypt(&mut rand::rng(), passphrase)?),
+    }
+}
+
+/// Reads a private key and decrypts it if necessary.
+///
+/// # Errors
+/// Fails when the text is not an OpenSSH private key, or the passphrase is
+/// missing or wrong.
+pub fn unlock(text: &[u8], passphrase: Option<&SecretString>) -> Result<PrivateKey, KeyError> {
+    let key = PrivateKey::from_openssh(text)?;
+    if !key.is_encrypted() {
+        return Ok(key);
+    }
+    let passphrase = passphrase.ok_or(KeyError::PassphraseNeeded)?;
+    // The format has no separate checksum: a wrong passphrase shows up as
+    // damaged contents.
+    key.decrypt(passphrase.expose_secret())
+        .map_err(|_| KeyError::WrongPassphrase)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_encrypts_the_key_when_given_a_passphrase() {
+        let passphrase = SecretString::from("correct horse");
+        let key = generate(SshAlgorithm::Ed25519, "me", Some(&passphrase)).unwrap();
+        assert!(key.is_encrypted());
+    }
+
+    #[test]
+    fn generate_rejects_an_empty_passphrase() {
+        let error = generate(SshAlgorithm::Ed25519, "", Some(&SecretString::from(""))).unwrap_err();
+        assert!(matches!(error, KeyError::EmptyPassphrase), "{error}");
+    }
+
+    #[test]
+    fn wrong_passphrase_does_not_decrypt_the_key() {
+        let passphrase = SecretString::from("correct horse");
+        let key = generate(SshAlgorithm::default(), "", Some(&passphrase)).unwrap();
+        assert!(key.decrypt("wrong").is_err());
+    }
+}

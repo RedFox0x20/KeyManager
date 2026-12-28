@@ -1,0 +1,905 @@
+//! The application's own OpenPGP keys, one file for each key.
+
+use crate::edit::{self, Reason, SecretHalf};
+use crate::gnupg::{Gnupg, GnupgError};
+use crate::info::{KeyInfo, Seconds, inspect};
+use crate::key::{self, KeyError};
+use crate::transfer::{self, merge, to_public};
+use km_core::algorithm::PgpProfile;
+use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
+use pgp::composed::{ArmorOptions, PublicOrSecret, SignedPublicKey, SignedSecretKey};
+use pgp::types::Password;
+use secrecy::SecretString;
+use std::path::{Path, PathBuf};
+use std::{fmt, io};
+
+const SECRET: &str = ".key.asc";
+const PUBLIC: &str = ".pub.asc";
+
+/// An operation on the stored keys failed.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    /// No key matches.
+    #[error("no OpenPGP key matches `{0}`")]
+    NotFound(String),
+    /// Several keys match, and choosing one could pick the wrong person.
+    #[error("several keys match `{query}`; use one of these fingerprints: {}", .matches.join(", "))]
+    Ambiguous {
+        /// What was searched for.
+        query: String,
+        /// The fingerprints of the matching keys.
+        matches: Vec<String>,
+    },
+    /// The operation needs the secret key.
+    #[error("only the public part of {0} is here")]
+    NoSecretKey(String),
+    /// The input holds nothing usable.
+    #[error("there is no usable OpenPGP key in this file")]
+    NothingToImport,
+    /// Without such a signature, nobody can tell what belongs to the key.
+    #[error("the key has no valid signature of its own")]
+    Unproven,
+    /// A revocation belongs to a key that is not here, or is not genuine.
+    #[error("the revocation does not belong to any stored key")]
+    UnknownRevocation,
+    /// The key has a format that GnuPG does not know.
+    #[error(
+        "GnuPG 2.4 cannot use keys in the current OpenPGP format, which post-quantum keys need"
+    )]
+    NotForGnupg,
+    /// GnuPG failed.
+    #[error(transparent)]
+    Gnupg(#[from] GnupgError),
+    /// The key itself is at fault.
+    #[error(transparent)]
+    Key(#[from] KeyError),
+    /// A file could not be written.
+    #[error(transparent)]
+    Write(#[from] WriteError),
+    /// A file could not be read or removed.
+    #[error("cannot access {path}: {source}")]
+    Io {
+        /// The file.
+        path: PathBuf,
+        /// The underlying error.
+        source: io::Error,
+    },
+}
+
+impl From<pgp::errors::Error> for StoreError {
+    fn from(error: pgp::errors::Error) -> Self {
+        Self::Key(error.into())
+    }
+}
+
+impl StoreError {
+    fn io(path: &Path) -> impl FnOnce(io::Error) -> Self {
+        let path = path.to_owned();
+        move |source| Self::Io { path, source }
+    }
+
+    /// Whether the cause is in one key, so that others may still work.
+    const fn concerns_one_key(&self) -> bool {
+        !matches!(self, Self::Write(_) | Self::Io { .. })
+    }
+}
+
+/// State of the secret half of a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretPart {
+    /// Only the public key is here.
+    Missing,
+    /// Protected by a passphrase.
+    Encrypted,
+    /// Readable by anyone who obtains the file.
+    Unencrypted,
+}
+
+/// A stored key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyEntry {
+    /// What the key says about itself.
+    pub info: KeyInfo,
+    /// Protection of the secret key.
+    pub secret: SecretPart,
+    /// Whether only secret subkeys are here. Changing names, dates or subkeys
+    /// needs the primary key, which some people keep offline.
+    pub offline_primary: bool,
+}
+
+/// All stored keys.
+#[derive(Debug, Clone, Default)]
+pub struct Listing {
+    /// Own keys first, then sorted by name.
+    pub keys: Vec<KeyEntry>,
+    /// Files that should hold a key but could not be read.
+    pub damaged: Vec<PathBuf>,
+}
+
+/// Result of reading a file with keys.
+#[derive(Debug)]
+pub struct Import {
+    /// Keys that are stored now, at least one.
+    pub keys: Vec<Imported>,
+    /// Keys that could not be used.
+    pub skipped: Vec<Skipped>,
+}
+
+/// A key that was not imported.
+#[derive(Debug)]
+pub struct Skipped {
+    /// Which key it is, if that much could be read.
+    pub fingerprint: Option<String>,
+    /// What is wrong with it.
+    pub reason: StoreError,
+}
+
+impl fmt::Display for Skipped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.fingerprint {
+            Some(fingerprint) => write!(f, "skipped {fingerprint}: {}", self.reason),
+            None => write!(f, "skipped a part of the file: {}", self.reason),
+        }
+    }
+}
+
+/// An imported key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Imported {
+    /// The key as it is now stored.
+    pub key: KeyEntry,
+    /// Whether the key was not here before.
+    pub new: bool,
+    /// Whether the passphrase of the file replaced the previous one.
+    pub new_passphrase: bool,
+}
+
+/// The keys in one directory.
+#[derive(Debug, Clone)]
+pub struct KeyStore {
+    dir: PathBuf,
+}
+
+fn describe(key: &PublicOrSecret) -> Option<KeyEntry> {
+    let mut offline_primary = false;
+    let mut secret = SecretPart::Missing;
+    if let PublicOrSecret::Secret(key) = key
+        && let Some(first) = edit::secret_halves(key).next()
+    {
+        offline_primary = !key.primary_key.is_here();
+        secret = if first.params().is_encrypted() {
+            SecretPart::Encrypted
+        } else {
+            SecretPart::Unencrypted
+        };
+    }
+    let info = inspect(&to_public(key))?;
+    Some(KeyEntry {
+        info,
+        secret,
+        offline_primary,
+    })
+}
+
+impl KeyStore {
+    /// Uses the keys in a directory that belongs to this application.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    fn path(&self, fingerprint: &str, suffix: &str) -> PathBuf {
+        self.dir.join(format!("{fingerprint}{suffix}"))
+    }
+
+    /// Where the revocation for a new key is kept.
+    pub fn revocation_path(&self, fingerprint: &str) -> PathBuf {
+        self.dir
+            .join("revocation")
+            .join(format!("{fingerprint}.asc"))
+    }
+
+    fn load_file(path: &Path) -> Result<Option<PublicOrSecret>, StoreError> {
+        let data = match std::fs::read(path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(StoreError::io(path)(e)),
+        };
+        let contents = transfer::read(&data);
+        match (
+            contents.keys.into_iter().next(),
+            contents.problems.into_iter().next(),
+        ) {
+            (None, Some(problem)) => Err(problem.into()),
+            (key, _) => Ok(key),
+        }
+    }
+
+    fn load(&self, fingerprint: &str) -> Result<PublicOrSecret, StoreError> {
+        for suffix in [SECRET, PUBLIC] {
+            if let Some(key) = Self::load_file(&self.path(fingerprint, suffix))? {
+                return Ok(key);
+            }
+        }
+        Err(StoreError::NotFound(fingerprint.to_owned()))
+    }
+
+    fn save(&self, key: &PublicOrSecret) -> Result<KeyEntry, StoreError> {
+        let entry = describe(key).ok_or(StoreError::Unproven)?;
+        create_private_dir(&self.dir).map_err(StoreError::io(&self.dir))?;
+        let text = zeroize::Zeroizing::new(key.to_armored_string(ArmorOptions::default())?);
+        let public_file = self.path(&entry.info.fingerprint, PUBLIC);
+        let is_public = matches!(key, PublicOrSecret::Public(_));
+        let suffix = if is_public { PUBLIC } else { SECRET };
+        let path = self.path(&entry.info.fingerprint, suffix);
+        write_private(&path, text.as_bytes(), Existing::Replace)?;
+        if !is_public && public_file.exists() {
+            // The new file holds everything that was in this one.
+            std::fs::remove_file(&public_file).map_err(StoreError::io(&public_file))?;
+        }
+        Ok(entry)
+    }
+
+    /// Lists all keys.
+    ///
+    /// # Errors
+    /// Fails when the directory exists but cannot be read.
+    pub fn list(&self) -> Result<Listing, StoreError> {
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Listing::default()),
+            Err(e) => return Err(StoreError::io(&self.dir)(e)),
+        };
+        let mut listing = Listing::default();
+        for path in entries.filter_map(|entry| Some(entry.ok()?.path())) {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if !name.ends_with(SECRET) && !name.ends_with(PUBLIC) {
+                continue;
+            }
+            let key = Self::load_file(&path).ok().flatten();
+            match key.as_ref().and_then(describe) {
+                Some(entry) => listing.keys.push(entry),
+                None => listing.damaged.push(path),
+            }
+        }
+        listing.keys.sort_by_cached_key(|key| {
+            let name = key.info.name().to_lowercase();
+            (
+                key.secret == SecretPart::Missing,
+                name,
+                key.info.fingerprint.clone(),
+            )
+        });
+        Ok(listing)
+    }
+
+    /// Finds one key by fingerprint, key ID or a part of its name.
+    ///
+    /// # Errors
+    /// Fails when no key or more than one key matches.
+    pub fn find(&self, query: &str) -> Result<KeyEntry, StoreError> {
+        let keys = self.list()?.keys;
+        let digits: String = query.split_whitespace().collect();
+        let digits = digits.trim_start_matches("0x").to_uppercase();
+        let is_hex = digits.len() >= 16 && digits.bytes().all(|b| b.is_ascii_hexdigit());
+        let text = query.trim().to_lowercase();
+        let matches: Vec<_> = keys
+            .into_iter()
+            .filter(|key| {
+                let info = &key.info;
+                if is_hex {
+                    let ids = info.subkeys.iter().map(|subkey| &subkey.fingerprint);
+                    return ids
+                        .chain([&info.fingerprint])
+                        .any(|id| is_key_id(id, &digits));
+                }
+                !text.is_empty()
+                    && info
+                        .user_ids
+                        .iter()
+                        .any(|user| !user.revoked && user.name.to_lowercase().contains(&text))
+            })
+            .collect();
+        match matches.len() {
+            0 => Err(StoreError::NotFound(query.to_owned())),
+            1 => matches
+                .into_iter()
+                .next()
+                .ok_or_else(|| StoreError::NotFound(query.to_owned())),
+            _ => Err(StoreError::Ambiguous {
+                query: query.to_owned(),
+                matches: matches
+                    .into_iter()
+                    .map(|key| key.info.fingerprint)
+                    .collect(),
+            }),
+        }
+    }
+
+    /// Creates a key, together with a revocation for emergencies.
+    ///
+    /// # Errors
+    /// Fails when the name, date or passphrase is unusable.
+    pub fn generate(
+        &self,
+        profile: PgpProfile,
+        user_id: &str,
+        expires: Option<Seconds>,
+        passphrase: Option<&SecretString>,
+    ) -> Result<KeyEntry, StoreError> {
+        let mut key = key::generate(profile, user_id, passphrase)?;
+        let password = edit::unlock(&key, passphrase)?;
+        if expires.is_some() {
+            edit::set_expiry(&mut key, &password, expires)?;
+        }
+        let revocation = edit::revocation(&key, &password, Reason::Unspecified, "")?;
+        let revocation = edit::revocation_certificate(&key, revocation)?;
+        let entry = self.save(&PublicOrSecret::Secret(key))?;
+        let path = self.revocation_path(&entry.info.fingerprint);
+        if let Some(dir) = path.parent() {
+            create_private_dir(dir).map_err(StoreError::io(dir))?;
+        }
+        write_private(&path, revocation.as_bytes(), Existing::Keep)?;
+        Ok(entry)
+    }
+
+    /// Adds keys and revocations from a file, or updates the ones already here.
+    ///
+    /// # Errors
+    /// Fails when nothing in the file is usable, or a file cannot be written.
+    /// Keys that could be imported before an error stay.
+    pub fn import(&self, data: &[u8]) -> Result<Import, StoreError> {
+        let contents = transfer::read(data);
+        let mut keys = Vec::new();
+        let mut skipped: Vec<_> = contents
+            .problems
+            .into_iter()
+            .map(|problem| Skipped {
+                fingerprint: None,
+                reason: problem.into(),
+            })
+            .collect();
+        let own = contents.keys.into_iter().map(|key| {
+            let fingerprint = crate::info::hex(&to_public(&key).primary_key);
+            let result = self.import_key(&fingerprint, key);
+            (Some(fingerprint), result)
+        });
+        let revocations = contents.revocations.iter().map(|revocation| {
+            let result = self.revoke_with(revocation).map(|key| Imported {
+                key,
+                new: false,
+                new_passphrase: false,
+            });
+            (None, result)
+        });
+        for (fingerprint, result) in own.chain(revocations) {
+            match result {
+                Ok(key) => keys.push(key),
+                Err(reason) if reason.concerns_one_key() => skipped.push(Skipped {
+                    fingerprint,
+                    reason,
+                }),
+                Err(error) => return Err(error),
+            }
+        }
+        if keys.is_empty() {
+            let first = skipped.into_iter().next();
+            return Err(first.map_or(StoreError::NothingToImport, |first| first.reason));
+        }
+        Ok(Import { keys, skipped })
+    }
+
+    fn import_key(&self, fingerprint: &str, key: PublicOrSecret) -> Result<Imported, StoreError> {
+        // The key may consist of a revocation only, so check it after combining
+        // it with what is known.
+        let (key, new, new_passphrase) = match self.load(fingerprint) {
+            Ok(old) => {
+                let merged = merge(old, key)?;
+                (merged.key, false, merged.new_protection)
+            }
+            Err(StoreError::NotFound(_)) => (key, true, false),
+            Err(error) => return Err(error),
+        };
+        Ok(Imported {
+            key: self.save(&key)?,
+            new,
+            new_passphrase,
+        })
+    }
+
+    fn revoke_with(&self, revocation: &pgp::packet::Signature) -> Result<KeyEntry, StoreError> {
+        for entry in self.list()?.keys {
+            let mut key = self.load(&entry.info.fingerprint)?;
+            if revocation.verify_key(&to_public(&key).primary_key).is_err() {
+                continue;
+            }
+            let details = match &mut key {
+                PublicOrSecret::Public(key) => &mut key.details,
+                PublicOrSecret::Secret(key) => &mut key.details,
+            };
+            if !details.revocation_signatures.contains(revocation) {
+                details.revocation_signatures.push(revocation.clone());
+            }
+            return self.save(&key);
+        }
+        Err(StoreError::UnknownRevocation)
+    }
+
+    /// The public key, for others.
+    ///
+    /// # Errors
+    /// Fails when there is no such key.
+    pub fn public_key(&self, fingerprint: &str) -> Result<SignedPublicKey, StoreError> {
+        Ok(to_public(&self.load(fingerprint)?))
+    }
+
+    /// The secret key, still protected by its passphrase.
+    ///
+    /// # Errors
+    /// Fails when only the public key is here.
+    pub fn secret_key(&self, fingerprint: &str) -> Result<SignedSecretKey, StoreError> {
+        match self.load(fingerprint)? {
+            PublicOrSecret::Secret(key) if edit::secret_halves(&key).next().is_some() => Ok(key),
+            _ => Err(StoreError::NoSecretKey(fingerprint.to_owned())),
+        }
+    }
+
+    /// The public key as text.
+    ///
+    /// # Errors
+    /// Fails when there is no such key.
+    pub fn export_public(&self, fingerprint: &str) -> Result<String, StoreError> {
+        let key = self.public_key(fingerprint)?;
+        Ok(key.to_armored_string(ArmorOptions::default())?)
+    }
+
+    /// The secret key as text, still protected by its passphrase.
+    ///
+    /// # Errors
+    /// Fails when only the public key is here.
+    pub fn export_secret(&self, fingerprint: &str) -> Result<SecretString, StoreError> {
+        let key = self.secret_key(fingerprint)?;
+        let text = key.to_armored_string(ArmorOptions::default())?;
+        Ok(SecretString::from(text))
+    }
+
+    /// Changes, adds or removes the passphrase.
+    ///
+    /// # Errors
+    /// Fails when the old passphrase is wrong; the file stays as it is.
+    pub fn change_passphrase(
+        &self,
+        fingerprint: &str,
+        old: Option<&SecretString>,
+        new: Option<&SecretString>,
+    ) -> Result<KeyEntry, StoreError> {
+        let mut key = self.secret_key(fingerprint)?;
+        edit::change_passphrase(&mut key, old, new)?;
+        self.save(&PublicOrSecret::Secret(key))
+    }
+
+    /// Changes a key with one of the functions in [`edit`] and stores it.
+    ///
+    /// # Errors
+    /// Fails when the passphrase is wrong or the change fails; the file stays
+    /// as it is.
+    pub fn edit(
+        &self,
+        fingerprint: &str,
+        passphrase: Option<&SecretString>,
+        change: impl FnOnce(&mut SignedSecretKey, &Password) -> Result<(), KeyError>,
+    ) -> Result<KeyEntry, StoreError> {
+        let mut key = self.secret_key(fingerprint)?;
+        let password = edit::unlock_primary(&key, passphrase)?;
+        change(&mut key, &password)?;
+        self.save(&PublicOrSecret::Secret(key))
+    }
+
+    /// Withdraws a key for good. Others learn about it when they get the
+    /// public key again.
+    ///
+    /// # Errors
+    /// Fails when the passphrase is wrong.
+    pub fn revoke(
+        &self,
+        fingerprint: &str,
+        passphrase: Option<&SecretString>,
+        reason: Reason,
+        explanation: &str,
+    ) -> Result<KeyEntry, StoreError> {
+        self.edit(fingerprint, passphrase, |key, password| {
+            edit::revoke(key, password, reason, explanation)
+        })
+    }
+
+    /// Copies a key to GnuPG.
+    ///
+    /// # Errors
+    /// Fails when GnuPG cannot use this kind of key or reports an error.
+    pub fn copy_to_gnupg(
+        &self,
+        gnupg: &Gnupg,
+        key: &KeyEntry,
+        secret: bool,
+    ) -> Result<(), StoreError> {
+        let id = &key.info.fingerprint;
+        // GnuPG skips such keys, some versions even without an error.
+        if key.info.version != 4 {
+            return Err(StoreError::NotForGnupg);
+        }
+        if secret {
+            let text = self.export_secret(id)?;
+            gnupg.import(secrecy::ExposeSecret::expose_secret(&text).as_bytes())?;
+        } else {
+            gnupg.import(self.export_public(id)?.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Deletes a key. The revocation stays, because it is still useful for
+    /// copies of the public key elsewhere.
+    ///
+    /// # Errors
+    /// Fails when there is no such key or a file cannot be removed.
+    pub fn delete(&self, fingerprint: &str) -> Result<(), StoreError> {
+        let mut found = false;
+        for suffix in [SECRET, PUBLIC] {
+            let path = self.path(fingerprint, suffix);
+            match std::fs::remove_file(&path) {
+                Ok(()) => found = true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(StoreError::io(&path)(e)),
+            }
+        }
+        if found {
+            Ok(())
+        } else {
+            Err(StoreError::NotFound(fingerprint.to_owned()))
+        }
+    }
+}
+
+/// Whether `digits` is a fingerprint, or the key ID that is part of it: the end
+/// of old fingerprints, and the start of current ones.
+fn is_key_id(fingerprint: &str, digits: &str) -> bool {
+    if digits.len() == 16 && fingerprint.len() == 64 {
+        fingerprint.starts_with(digits)
+    } else {
+        fingerprint == digits || (digits.len() == 16 && fingerprint.ends_with(digits))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::info::{Status, now};
+
+    const FAST: PgpProfile = PgpProfile::GnupgCompatible;
+    const ME: &str = "Me <me@example.org>";
+    const YEAR: u64 = 365 * 24 * 60 * 60;
+
+    fn store() -> (tempfile::TempDir, KeyStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyStore::new(dir.path().join("openpgp"));
+        (dir, store)
+    }
+
+    fn secret(text: &str) -> SecretString {
+        SecretString::from(text)
+    }
+
+    fn id(entry: &KeyEntry) -> &str {
+        &entry.info.fingerprint
+    }
+
+    #[test]
+    fn list_is_empty_when_the_directory_is_missing() {
+        assert!(store().1.list().unwrap().keys.is_empty());
+    }
+
+    #[test]
+    fn default_key_is_quantum_safe_and_current() {
+        let (_dir, store) = store();
+        let key = store
+            .generate(PgpProfile::default(), ME, Some(now() + YEAR), None)
+            .unwrap();
+        assert!(key.info.strength.unwrap().is_quantum_safe());
+        assert_eq!(key.info.status(now()), Status::Valid);
+        assert_eq!(key.info.status(now() + 2 * YEAR), Status::Expired);
+        assert_eq!(store.list().unwrap().keys, [key]);
+    }
+
+    #[test]
+    fn every_edit_works_for_every_profile() {
+        for &profile in PgpProfile::ALL {
+            let (_dir, store) = store();
+            let password = secret("pw");
+            let key = store.generate(profile, ME, None, Some(&password)).unwrap();
+            let expires = now() + YEAR;
+            let key = store
+                .edit(id(&key), Some(&password), |key, password| {
+                    edit::set_expiry(key, password, Some(expires))?;
+                    edit::add_user_id(key, password, "Second")?;
+                    edit::revoke_user_id(key, password, ME)?;
+                    edit::add_encryption_subkey(key, password, Some(expires))
+                })
+                .unwrap();
+            assert_eq!(key.info.expires, Some(expires), "{profile}");
+            assert_eq!(key.info.name(), "Second", "{profile}");
+            assert!(key.info.user_ids[1].revoked, "{profile}");
+            let encrypts = key.info.subkeys.iter().filter(|s| s.encrypts).count();
+            assert_eq!(encrypts, 2, "{profile}");
+            // The new subkey has the passphrase as well.
+            store
+                .change_passphrase(id(&key), Some(&password), Some(&secret("new")))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn expiry_can_be_removed_again() {
+        let (_dir, store) = store();
+        let key = store.generate(FAST, ME, Some(now() + YEAR), None).unwrap();
+        let change = |key: &mut _, password: &_| edit::set_expiry(key, password, None);
+        let key = store.edit(id(&key), None, change).unwrap();
+        assert_eq!(key.info.expires, None);
+    }
+
+    #[test]
+    fn expiry_in_the_past_is_refused() {
+        let (_dir, store) = store();
+        let error = store.generate(FAST, ME, Some(1000), None).unwrap_err();
+        assert!(matches!(error, StoreError::Key(KeyError::InvalidExpiry)));
+    }
+
+    #[test]
+    fn revoked_name_can_be_added_again() {
+        let (_dir, store) = store();
+        let key = store.generate(FAST, ME, None, None).unwrap();
+        let key = store
+            .edit(id(&key), None, |key, password| {
+                edit::add_user_id(key, password, "Second")?;
+                edit::revoke_user_id(key, password, ME)?;
+                edit::add_user_id(key, password, ME)
+            })
+            .unwrap();
+        assert!(key.info.user_ids.iter().all(|user| !user.revoked));
+    }
+
+    #[test]
+    fn last_name_cannot_be_revoked() {
+        let (_dir, store) = store();
+        let key = store.generate(FAST, ME, None, None).unwrap();
+        let revoke = |key: &mut _, password: &_| edit::revoke_user_id(key, password, ME);
+        let error = store.edit(id(&key), None, revoke).unwrap_err();
+        assert!(matches!(error, StoreError::Key(KeyError::LastUserId)));
+    }
+
+    #[test]
+    fn wrong_passphrase_leaves_the_file_alone() {
+        let (_dir, store) = store();
+        let key = store
+            .generate(FAST, ME, None, Some(&secret("right")))
+            .unwrap();
+        let path = store.path(id(&key), SECRET);
+        let before = std::fs::read(&path).unwrap();
+        for passphrase in [None, Some(secret("wrong"))] {
+            let result = store.revoke(id(&key), passphrase.as_ref(), Reason::Retired, "");
+            assert!(result.is_err());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn stored_revocation_revokes_the_key() {
+        for profile in [FAST, PgpProfile::default()] {
+            let (_dir, store) = store();
+            let key = store.generate(profile, ME, None, None).unwrap();
+            let revocation = std::fs::read(store.revocation_path(id(&key))).unwrap();
+            let imported = store.import(&revocation).unwrap().keys;
+            assert_eq!(imported[0].key.info.status(now()), Status::Revoked);
+            // The secret key is still there to read old messages.
+            assert_eq!(imported[0].key.secret, SecretPart::Unencrypted);
+        }
+    }
+
+    #[test]
+    fn revocation_of_another_key_is_refused() {
+        let (_dir, store) = store();
+        let (_other_dir, other) = self::store();
+        store.generate(FAST, ME, None, None).unwrap();
+        let key = other.generate(FAST, ME, None, None).unwrap();
+        let revocation = std::fs::read(other.revocation_path(id(&key))).unwrap();
+        let error = store.import(&revocation).unwrap_err();
+        assert!(matches!(error, StoreError::UnknownRevocation), "{error}");
+    }
+
+    #[test]
+    fn importing_the_public_key_keeps_the_secret_one() {
+        let (_dir, store) = store();
+        let key = store.generate(FAST, ME, None, None).unwrap();
+        let public = store.export_public(id(&key)).unwrap();
+        let imported = store.import(public.as_bytes()).unwrap().keys;
+        let expected = Imported {
+            key,
+            new: false,
+            new_passphrase: false,
+        };
+        assert_eq!(imported, [expected]);
+    }
+
+    /// Copies a key to another store, as if by hand to another computer.
+    fn copy(from: &KeyStore, to: &KeyStore, id: &str) -> Result<Import, StoreError> {
+        let text = from.export_secret(id).unwrap();
+        to.import(secrecy::ExposeSecret::expose_secret(&text).as_bytes())
+    }
+
+    fn rotate(store: &KeyStore, id: &str, passphrase: &SecretString) {
+        let add = |key: &mut _, password: &_| edit::add_encryption_subkey(key, password, None);
+        store.edit(id, Some(passphrase), add).unwrap();
+    }
+
+    #[test]
+    fn imported_subkey_never_leaves_a_key_with_two_passphrases() {
+        let (_dir, mine) = store();
+        let (_other_dir, theirs) = store();
+        let (old, new) = (secret("old"), secret("new"));
+        let key = mine.generate(FAST, ME, None, Some(&old)).unwrap();
+        copy(&mine, &theirs, id(&key)).unwrap();
+        theirs
+            .change_passphrase(id(&key), Some(&old), Some(&new))
+            .unwrap();
+        // Nothing new is in there, so the own passphrase stays.
+        assert!(!copy(&theirs, &mine, id(&key)).unwrap().keys[0].new_passphrase);
+        rotate(&theirs, id(&key), &new);
+        assert!(copy(&theirs, &mine, id(&key)).unwrap().keys[0].new_passphrase);
+        rotate(&mine, id(&key), &new);
+        // Now both sides have a subkey that the other one lacks.
+        rotate(&theirs, id(&key), &new);
+        let error = copy(&theirs, &mine, id(&key)).unwrap_err();
+        assert!(
+            matches!(error, StoreError::Key(KeyError::MixedProtection)),
+            "{error}"
+        );
+        mine.change_passphrase(id(&key), Some(&new), Some(&old))
+            .unwrap();
+    }
+
+    #[test]
+    fn import_does_not_remove_the_passphrase() {
+        let (_dir, mine) = store();
+        let (_other_dir, theirs) = store();
+        let passphrase = secret("pw");
+        let key = mine.generate(FAST, ME, None, Some(&passphrase)).unwrap();
+        copy(&mine, &theirs, id(&key)).unwrap();
+        rotate(&theirs, id(&key), &passphrase);
+        theirs
+            .change_passphrase(id(&key), Some(&passphrase), None)
+            .unwrap();
+        assert!(copy(&theirs, &mine, id(&key)).is_err());
+        assert_eq!(mine.list().unwrap().keys[0].secret, SecretPart::Encrypted);
+    }
+
+    #[test]
+    fn unusable_keys_do_not_stop_the_others() {
+        let (_dir, mine) = store();
+        let (_other_dir, theirs) = store();
+        let mut text = String::new();
+        for name in ["Bad", "Damaged", "Good"] {
+            let key = mine.generate(FAST, name, None, None).unwrap();
+            let mut public = mine.public_key(id(&key)).unwrap();
+            if name == "Bad" {
+                public.details.users.clear();
+            }
+            let mut block = public.to_armored_string(ArmorOptions::default()).unwrap();
+            if name == "Damaged" {
+                block.replace_range(60..80, "!!!!!!!!!!!!!!!!!!!!");
+            }
+            text += &block;
+        }
+        let import = theirs.import(text.as_bytes()).unwrap();
+        assert_eq!(import.keys.len(), 1);
+        assert_eq!(import.keys[0].key.info.name(), "Good");
+        assert_eq!(import.skipped.len(), 2, "{:?}", import.skipped);
+    }
+
+    #[test]
+    fn importing_the_secret_key_replaces_the_public_file() {
+        let (_dir, mine) = store();
+        let (_other_dir, theirs) = store();
+        let key = mine.generate(FAST, ME, None, None).unwrap();
+        theirs
+            .import(mine.export_public(id(&key)).unwrap().as_bytes())
+            .unwrap();
+        assert_eq!(theirs.list().unwrap().keys[0].secret, SecretPart::Missing);
+        let secret = mine.export_secret(id(&key)).unwrap();
+        let text = secrecy::ExposeSecret::expose_secret(&secret);
+        theirs.import(text.as_bytes()).unwrap();
+        assert_eq!(theirs.list().unwrap().keys, [key]);
+    }
+
+    #[test]
+    fn several_keys_in_one_text_are_all_imported() {
+        let (_dir, mine) = store();
+        let (_other_dir, theirs) = store();
+        let mut text = String::from("Here are my keys:\n");
+        for name in ["One", "Two"] {
+            let key = mine.generate(FAST, name, None, None).unwrap();
+            text += &mine.export_public(id(&key)).unwrap();
+        }
+        assert_eq!(theirs.import(text.as_bytes()).unwrap().keys.len(), 2);
+    }
+
+    #[test]
+    fn names_without_a_valid_signature_are_not_shown() {
+        let (_dir, store) = store();
+        let (_other_dir, other) = self::store();
+        let victim = store.generate(FAST, ME, None, None).unwrap();
+        let attacker = other.generate(FAST, "Boss", None, None).unwrap();
+        let mut forged = store.public_key(id(&victim)).unwrap();
+        let foreign = other.public_key(id(&attacker)).unwrap();
+        forged.details.users.extend(foreign.details.users);
+        forged.public_subkeys.extend(foreign.public_subkeys);
+        let info = inspect(&forged).unwrap();
+        assert_eq!(info, victim.info);
+    }
+
+    #[test]
+    fn find_accepts_name_fingerprint_and_key_id() {
+        for profile in [FAST, PgpProfile::default()] {
+            let (_dir, store) = store();
+            let key = store.generate(profile, ME, None, None).unwrap();
+            let fingerprint = id(&key).to_owned();
+            let key_id = if key.info.version == 6 {
+                &fingerprint[..16]
+            } else {
+                &fingerprint[24..]
+            };
+            for query in ["ME@example", &fingerprint, key_id, &format!("0x{key_id}")] {
+                assert_eq!(store.find(query).unwrap(), key, "{query}");
+            }
+        }
+    }
+
+    #[test]
+    fn find_refuses_to_guess() {
+        let (_dir, store) = store();
+        store.generate(FAST, "Me at home", None, None).unwrap();
+        store.generate(FAST, "Me at work", None, None).unwrap();
+        let error = store.find("me").unwrap_err();
+        assert!(matches!(error, StoreError::Ambiguous { .. }), "{error}");
+        assert!(matches!(store.find(""), Err(StoreError::NotFound(_))));
+    }
+
+    #[test]
+    fn damaged_files_are_reported() {
+        let (_dir, store) = store();
+        store.generate(FAST, ME, None, None).unwrap();
+        std::fs::write(store.dir.join("BAD.pub.asc"), "nonsense").unwrap();
+        let listing = store.list().unwrap();
+        assert_eq!((listing.keys.len(), listing.damaged.len()), (1, 1));
+    }
+
+    #[test]
+    fn delete_keeps_the_revocation() {
+        let (_dir, store) = store();
+        let key = store.generate(FAST, ME, None, None).unwrap();
+        store.delete(id(&key)).unwrap();
+        assert!(store.list().unwrap().keys.is_empty());
+        assert!(store.revocation_path(id(&key)).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, store) = store();
+        let key = store.generate(FAST, ME, None, None).unwrap();
+        for path in [
+            store.path(id(&key), SECRET),
+            store.revocation_path(id(&key)),
+        ] {
+            let mode = path.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{path:?}");
+        }
+    }
+}

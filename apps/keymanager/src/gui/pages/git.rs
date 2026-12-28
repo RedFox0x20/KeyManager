@@ -1,0 +1,210 @@
+//! Signed commits and tags.
+
+use super::parts::{KeyList, SignerField, SigningKey, output_box};
+use super::{Page, Shared, finish_work};
+use crate::gui::widgets::{card, page_header, primary_button};
+use crate::gui::worker::{Task, Work};
+use crate::messages::printable;
+use crate::signing_setup::{git, plan_pgp, plan_ssh, program_warning};
+use egui::{Grid, RichText, Ui};
+use egui_phosphor::regular as icon;
+use km_agent::git::{Current, Plan, Scope, to_home_manager};
+use km_platform::paths::Paths;
+use std::path::PathBuf;
+
+/// The changes for a key, and whether they can be written.
+struct Preview {
+    plan: Plan,
+    read_only: Option<PathBuf>,
+}
+
+#[derive(Default)]
+pub struct GitSigning {
+    current: Option<Task<Result<Current, String>>>,
+    keys: KeyList,
+    key: SignerField,
+    /// The key that the preview is for.
+    previewed: Option<SigningKey>,
+    preview: Option<Task<Result<Preview, String>>>,
+    work: Option<Work>,
+}
+
+fn preview(paths: &Paths, key: &SigningKey) -> anyhow::Result<Preview> {
+    let plan = match key {
+        SigningKey::Ssh(name) => plan_ssh(paths, &Scope::Global, name)?,
+        SigningKey::Pgp(id) => plan_pgp(paths, &Scope::Global, id)?,
+    };
+    let read_only = git(paths).read_only(&Scope::Global)?;
+    Ok(Preview { plan, read_only })
+}
+
+impl GitSigning {
+    /// Reads everything again the next time the page is visible.
+    pub fn refresh(&mut self) {
+        self.current = None;
+        self.keys.refresh();
+        self.preview = None;
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
+        page_header(
+            ui,
+            "Git signing",
+            "Signed commits and tags let others check that they are yours.",
+        );
+        if finish_work(&mut self.work, shared) {
+            self.current = None;
+            self.preview = None;
+        }
+        card(ui, "How git signs now", |ui| self.current(ui, shared));
+        ui.add_space(4.0);
+        card(ui, "Sign with another key", |ui| self.setup(ui, shared));
+    }
+
+    fn current(&mut self, ui: &mut Ui, shared: &Shared) {
+        let paths = &shared.paths;
+        let task = self.current.get_or_insert_with(|| {
+            let git = git(paths);
+            Task::spawn(ui.ctx(), move || {
+                git.current(&Scope::Global).map_err(|e| e.to_string())
+            })
+        });
+        task.poll();
+        let current = match task {
+            Task::Running(_) => {
+                ui.spinner();
+                return;
+            }
+            Task::Failed => {
+                ui.label("Git could not be asked.");
+                return;
+            }
+            Task::Done(Err(error)) => {
+                ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+                return;
+            }
+            Task::Done(Ok(current)) => current,
+        };
+        let commits = if current.signs_commits { "Yes" } else { "No" };
+        let or_none = |value: &Option<String>| match value {
+            Some(value) => printable(value),
+            None => "Not set".to_owned(),
+        };
+        let rows = [
+            ("Signs all commits", commits.to_owned()),
+            ("Kind of signature", printable(&current.format)),
+            ("Key", or_none(&current.key)),
+            ("Your address", or_none(&current.address)),
+        ];
+        Grid::new("git-current").num_columns(2).show(ui, |ui| {
+            for (name, value) in rows {
+                ui.label(RichText::new(name).weak());
+                ui.label(value);
+                ui.end_row();
+            }
+        });
+        let idle = self.work.is_none();
+        let ready = idle && current.key.is_some() && shared.may_open_windows;
+        let button = egui::Button::new(format!("{}  Make a test signature", icon::SEAL_CHECK));
+        let hint = "Signs a commit that is not kept, and lets git check it";
+        if ui.add_enabled(ready, button).on_hover_text(hint).clicked() {
+            let git = git(paths);
+            self.work = Some(Task::spawn(ui.ctx(), move || {
+                git.test(&Scope::Global, false)
+                    .map(|_| "Git signed a test commit and accepts the signature.".to_owned())
+                    .map_err(|e| e.to_string())
+            }));
+        }
+        if !idle {
+            ui.spinner();
+        }
+    }
+
+    fn setup(&mut self, ui: &mut Ui, shared: &mut Shared) {
+        let Some(keys) = self.keys.show(ui, &shared.paths) else {
+            return;
+        };
+        if !self.key.show_choice(ui, "Key", &keys, None, true) {
+            return;
+        }
+        let Some(key) = self.key.chosen.clone() else {
+            return;
+        };
+        if self.previewed.as_ref() != Some(&key) {
+            self.previewed = Some(key.clone());
+            self.preview = None;
+        }
+        let paths = &shared.paths;
+        let task = self.preview.get_or_insert_with(|| {
+            let (paths, key) = (paths.clone(), key.clone());
+            Task::spawn(ui.ctx(), move || {
+                preview(&paths, &key).map_err(|error| format!("{error:#}"))
+            })
+        });
+        task.poll();
+        let preview = match task {
+            Task::Running(_) => {
+                ui.spinner();
+                return;
+            }
+            Task::Failed => {
+                ui.label("The changes could not be determined.");
+                return;
+            }
+            Task::Done(Err(error)) => {
+                ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+                return;
+            }
+            Task::Done(Ok(preview)) => preview,
+        };
+        let plan = &preview.plan;
+        if plan.is_empty() {
+            ui.label(format!(
+                "{}  Git uses this key already.",
+                icon::CHECK_CIRCLE
+            ));
+            return;
+        }
+        if let Some(warning) = program_warning(plan) {
+            ui.colored_label(ui.visuals().warn_fg_color, warning);
+        }
+        if let Some(file) = &preview.read_only {
+            let text = format!(
+                "{} is read-only. Add these options to your home-manager configuration.",
+                file.display()
+            );
+            ui.label(text);
+            output_box(
+                ui,
+                "Options for home-manager",
+                &to_home_manager(plan),
+                shared,
+            );
+            if let Some((file, line)) = &plan.signer {
+                let label = format!("Line for {}", file.display());
+                output_box(ui, &label, line, shared);
+            }
+            return;
+        }
+        ui.add_space(4.0);
+        ui.label("These changes will be made:");
+        let text = RichText::new(plan.to_string()).monospace();
+        ui.add(egui::Label::new(text).wrap());
+        ui.horizontal(|ui| {
+            if primary_button(ui, "Save changes", self.work.is_none()) {
+                let (git, plan) = (git(&shared.paths), plan.clone());
+                self.work = Some(Task::spawn(ui.ctx(), move || {
+                    git.apply(&Scope::Global, &plan)
+                        .map(|()| "Git now signs all commits and tags.".to_owned())
+                        .map_err(|e| e.to_string())
+                }));
+            }
+            if ui.button("Add the key to the agent").clicked() {
+                shared.requested = Some(Page::Agent);
+            }
+        });
+        let note = "With a passphrase on the key, git asks for it each time unless an agent holds \
+                    the key.";
+        ui.label(RichText::new(note).weak());
+    }
+}

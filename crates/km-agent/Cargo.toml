@@ -1,0 +1,28 @@
+[package]
+name = "km-agent"
+description = "An agent that signs for other programs, and the setup of git"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+km-pgp.workspace = true
+km-platform.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+signature.workspace = true
+ssh-agent-lib.workspace = true
+ssh-key.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+km-core.workspace = true
+km-ssh.workspace = true
+km-testkit.workspace = true

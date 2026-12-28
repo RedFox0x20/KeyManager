@@ -1,0 +1,188 @@
+//! The algorithms the application offers, and which one it uses by default.
+//!
+//! Each default is post-quantum where the format allows it. The GUI, the CLI
+//! and the documentation all read this catalogue, so they cannot disagree.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
+
+/// How an algorithm stands up to an attacker with a quantum computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Strength {
+    /// Only post-quantum algorithms.
+    PostQuantum,
+    /// A post-quantum and a classical algorithm; both must be broken.
+    Hybrid,
+    /// Only algorithms that a large quantum computer could break.
+    Classical,
+}
+
+impl Strength {
+    /// Name shown to the user.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PostQuantum => "Post-quantum",
+            Self::Hybrid => "Hybrid",
+            Self::Classical => "Classical",
+        }
+    }
+
+    /// Stable name for JSON output.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::PostQuantum => "post-quantum",
+            Self::Hybrid => "hybrid",
+            Self::Classical => "classical",
+        }
+    }
+
+    /// Whether the algorithm protects against quantum computers.
+    pub const fn is_quantum_safe(self) -> bool {
+        !matches!(self, Self::Classical)
+    }
+}
+
+/// The given name does not belong to any algorithm in the catalogue.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown algorithm `{name}`; expected one of: {expected}")]
+pub struct UnknownAlgorithm {
+    name: String,
+    expected: String,
+}
+
+macro_rules! catalogue {
+    (
+        $(#[$meta:meta])* $name:ident {
+            $( $(#[$default:ident])? $variant:ident => $id:literal, $label:literal, $strength:ident, $note:literal; )+
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum $name {
+            $( #[doc = $note] $(#[$default])? #[serde(rename = $id)] $variant, )+
+        }
+
+        impl $name {
+            /// Every algorithm, with the recommended one first.
+            pub const ALL: &[Self] = &[$( Self::$variant ),+];
+
+            /// Stable name for the command line, settings and JSON output.
+            pub const fn id(self) -> &'static str {
+                match self { $( Self::$variant => $id, )+ }
+            }
+
+            /// Name shown to the user.
+            pub const fn label(self) -> &'static str {
+                match self { $( Self::$variant => $label, )+ }
+            }
+
+            /// Resistance to quantum computers.
+            pub const fn strength(self) -> Strength {
+                match self { $( Self::$variant => Strength::$strength, )+ }
+            }
+
+            /// One sentence that helps the user choose.
+            pub const fn note(self) -> &'static str {
+                match self { $( Self::$variant => $note, )+ }
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.id())
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = UnknownAlgorithm;
+
+            fn from_str(name: &str) -> Result<Self, Self::Err> {
+                Self::ALL.iter().copied().find(|a| a.id() == name).ok_or_else(|| UnknownAlgorithm {
+                    name: name.to_owned(),
+                    expected: Self::ALL.iter().map(|a| a.id()).collect::<Vec<_>>().join(", "),
+                })
+            }
+        }
+    };
+}
+
+catalogue! {
+    /// Algorithms for SSH keys.
+    SshAlgorithm {
+        #[default] MlDsa44Ed25519 => "mldsa44-ed25519", "ML-DSA-44 + Ed25519", Hybrid,
+            "Needs OpenSSH 10.6 or a compatible implementation on both ends.";
+        Ed25519 => "ed25519", "Ed25519", Classical,
+            "Small, fast and accepted almost everywhere.";
+        EcdsaP256 => "ecdsa-p256", "ECDSA P-256", Classical,
+            "For systems that require NIST curves.";
+        EcdsaP384 => "ecdsa-p384", "ECDSA P-384", Classical,
+            "For systems that require NIST curves at a higher security level.";
+        Rsa4096 => "rsa4096", "RSA 4096", Classical,
+            "For old systems that accept nothing else.";
+    }
+}
+
+catalogue! {
+    /// Sets of algorithms for OpenPGP keys.
+    PgpProfile {
+        #[default] MlDsa65MlKem768 => "mldsa65-mlkem768", "ML-DSA-65 + Ed25519, ML-KEM-768 + X25519", Hybrid,
+            "RFC 9980 key. GnuPG 2.4 cannot use it.";
+        MlDsa87MlKem1024 => "mldsa87-mlkem1024", "ML-DSA-87 + Ed448, ML-KEM-1024 + X448", Hybrid,
+            "RFC 9980 key at a higher security level, with larger signatures. GnuPG 2.4 cannot use it.";
+        SlhDsa128MlKem768 => "slhdsa128-mlkem768", "SLH-DSA-128s, ML-KEM-768 + X25519", PostQuantum,
+            "Signatures rely only on hash functions. Signing is slow and signatures are large. GnuPG 2.4 cannot use it.";
+        GnupgCompatible => "gnupg-compatible", "Ed25519 + X25519 (GnuPG compatible)", Classical,
+            "Works with GnuPG and other existing OpenPGP software.";
+    }
+}
+
+catalogue! {
+    /// Algorithms for X.509 certificate keys.
+    CertAlgorithm {
+        #[default] MlDsa65 => "mldsa65", "ML-DSA-65", PostQuantum,
+            "For private certificate authorities. Software needs ML-DSA support to verify it.";
+        MlDsa44 => "mldsa44", "ML-DSA-44", PostQuantum,
+            "Smaller than ML-DSA-65, at a lower security level.";
+        MlDsa87 => "mldsa87", "ML-DSA-87", PostQuantum,
+            "Highest security level, with the largest certificates.";
+        EcdsaP256 => "ecdsa-p256", "ECDSA P-256", Classical,
+            "Accepted by all browsers and public certificate authorities.";
+        EcdsaP384 => "ecdsa-p384", "ECDSA P-384", Classical,
+            "Widely accepted, at a higher security level than P-256.";
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_ssh_algorithm_is_quantum_safe() {
+        assert!(SshAlgorithm::default().strength().is_quantum_safe());
+    }
+
+    #[test]
+    fn default_pgp_profile_is_quantum_safe() {
+        assert!(PgpProfile::default().strength().is_quantum_safe());
+    }
+
+    #[test]
+    fn default_certificate_algorithm_is_quantum_safe() {
+        assert!(CertAlgorithm::default().strength().is_quantum_safe());
+    }
+
+    #[test]
+    fn every_id_parses_back_to_its_algorithm() {
+        for algorithm in SshAlgorithm::ALL {
+            assert_eq!(algorithm.id().parse(), Ok(*algorithm));
+        }
+    }
+
+    #[test]
+    fn unknown_name_lists_the_valid_ones() {
+        let error = "dsa".parse::<SshAlgorithm>().unwrap_err();
+        assert!(error.to_string().contains("mldsa44-ed25519"), "{error}");
+    }
+}

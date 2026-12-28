@@ -1,0 +1,886 @@
+//! Signing, verifying, encrypting and decrypting messages.
+//!
+//! Decryption and verification write their output while they are still
+//! checking. **Callers must hold the output back until the function returns
+//! successfully**, because an attacker may have changed it.
+
+use crate::edit::{SecretHalf, unlock};
+use crate::info::{self, KeyInfo, Seconds, hex, inspect, now};
+use crate::key::KeyError;
+use km_core::algorithm::Strength;
+use pgp::armor::{BlockType, Dearmor};
+use pgp::composed::{
+    ArmorOptions, CleartextSignedMessage, DecryptionOptions, DetachedSignature, Encryption, Esk,
+    Message, MessageBuilder, SignedPublicKey, SignedPublicSubKey, SignedSecretKey, TheRing,
+};
+use pgp::crypto::aead::{AeadAlgorithm, ChunkSize};
+use pgp::crypto::hash::HashAlgorithm;
+use pgp::crypto::sym::SymmetricKeyAlgorithm;
+use pgp::packet::{
+    Packet, PacketParser, PublicKey, PublicKeyEncryptedSessionKey, PublicSubkey, SecretKey,
+    Signature,
+};
+use pgp::types::{
+    DecryptionKey, EskType, KeyDetails, KeyId, KeyVersion, Password, PkeskVersion, Seipdv1ReadMode,
+    SigningKey, StringToKey, VerifyingKey,
+};
+use secrecy::{ExposeSecret, SecretString};
+use std::fmt::Debug;
+use std::io::{self, BufRead, BufReader, Read, Write};
+
+/// Clocks of two computers may differ by this many seconds.
+const CLOCK_TOLERANCE: Seconds = 300;
+/// Messages wrapped more often than this are not from ordinary software.
+const MAX_LAYERS: usize = 8;
+
+/// A message could not be processed.
+#[derive(Debug, thiserror::Error)]
+pub enum MessageError {
+    /// The input is something else.
+    #[error("this is not an OpenPGP {0}")]
+    Unrecognized(&'static str),
+    /// Nobody could open the message.
+    #[error("choose at least one recipient or a password")]
+    NoRecipient,
+    /// A key must not be used any more.
+    #[error("the key of {0} has expired or was revoked")]
+    KeyNotValid(String),
+    /// A key cannot receive encrypted messages.
+    #[error("the key of {0} cannot be used for encryption")]
+    CannotEncrypt(String),
+    /// A key cannot sign.
+    #[error("the key of {0} cannot make signatures")]
+    CannotSign(String),
+    /// No key or password opens the message.
+    #[error("none of the given keys or passwords opens this message")]
+    CannotOpen,
+    /// The older format cannot tell these two cases apart.
+    #[error("the password is wrong, or the beginning of the message is damaged")]
+    WrongPassword,
+    /// The message was changed, cut off, or damaged on the way.
+    #[error("the message is damaged or was changed: {0}")]
+    Damaged(String),
+    /// The key itself is at fault.
+    #[error(transparent)]
+    Key(#[from] KeyError),
+    /// Reading or writing failed.
+    #[error("cannot read or write: {0}")]
+    Io(#[from] io::Error),
+}
+
+impl From<pgp::errors::Error> for MessageError {
+    fn from(error: pgp::errors::Error) -> Self {
+        Self::Key(error.into())
+    }
+}
+
+fn damaged(error: impl ToString) -> MessageError {
+    MessageError::Damaged(error.to_string())
+}
+
+/// The current format leaves out the old checksum, which protects nothing.
+fn armor(modern: bool) -> ArmorOptions<'static> {
+    ArmorOptions {
+        include_checksum: !modern,
+        ..ArmorOptions::default()
+    }
+}
+
+fn describe_valid(key: &SignedPublicKey) -> Result<KeyInfo, MessageError> {
+    let info = inspect(key).ok_or_else(|| MessageError::KeyNotValid(hex(&key.primary_key)))?;
+    if info.status(now()) == info::Status::Valid {
+        Ok(info)
+    } else {
+        Err(MessageError::KeyNotValid(info.name().to_owned()))
+    }
+}
+
+/// Newest subkey that is valid now and fits the purpose.
+fn current_subkey(
+    info: &KeyInfo,
+    fits: impl Fn(&info::SubkeyInfo) -> bool,
+) -> Option<&info::SubkeyInfo> {
+    info.subkeys
+        .iter()
+        .filter(|s| fits(s) && !s.revoked && s.expires.is_none_or(|time| time > now()))
+        .max_by_key(|subkey| subkey.created)
+}
+
+/// Someone who can read a message.
+#[derive(Debug, Clone)]
+pub struct Recipient {
+    subkey: SignedPublicSubKey,
+    modern: bool,
+    name: String,
+    strength: Option<Strength>,
+}
+
+impl Recipient {
+    /// Chooses the encryption key of a person.
+    ///
+    /// # Errors
+    /// Fails when the key has expired, was revoked, or cannot encrypt.
+    pub fn new(key: &SignedPublicKey) -> Result<Self, MessageError> {
+        let info = describe_valid(key)?;
+        let cannot = || MessageError::CannotEncrypt(info.name().to_owned());
+        let chosen = current_subkey(&info, |subkey| subkey.encrypts).ok_or_else(cannot)?;
+        let subkey = key
+            .public_subkeys
+            .iter()
+            .find(|subkey| hex(&subkey.key) == chosen.fingerprint)
+            .ok_or_else(cannot)?;
+        Ok(Self {
+            subkey: subkey.clone(),
+            modern: key.primary_key.version() == KeyVersion::V6 || info::reads_modern_format(key),
+            name: info.name().to_owned(),
+            strength: chosen.strength,
+        })
+    }
+
+    /// The main name on the key.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Resistance of the encryption key to quantum computers.
+    pub const fn strength(&self) -> Option<Strength> {
+        self.strength
+    }
+}
+
+/// A key that is ready to sign.
+#[derive(Debug)]
+pub struct Signer {
+    key: SignedSecretKey,
+    passphrase: Option<SecretString>,
+    /// The signing subkey, or `None` for the primary key.
+    subkey: Option<usize>,
+}
+
+impl Signer {
+    /// Chooses the part of a key that signs, and unlocks it.
+    ///
+    /// # Errors
+    /// Fails when the passphrase is missing or wrong, or the key must not sign.
+    pub fn new(
+        key: SignedSecretKey,
+        passphrase: Option<&SecretString>,
+    ) -> Result<Self, MessageError> {
+        let public = key.to_public_key();
+        let info = describe_valid(&public)?;
+        let position = |wanted: &info::SubkeyInfo| {
+            key.secret_subkeys
+                .iter()
+                .position(|s| s.key.is_here() && hex(&s.key) == wanted.fingerprint)
+        };
+        let subkey = current_subkey(&info, |s| s.signs && position(s).is_some());
+        let subkey = subkey.and_then(position);
+        match subkey.and_then(|index| key.secret_subkeys.get(index)) {
+            Some(subkey) => subkey.key.unlock_with(passphrase)?,
+            None if info::primary_signs(&public) => crate::edit::unlock_primary(&key, passphrase)?,
+            None => return Err(MessageError::CannotSign(info.name().to_owned())),
+        };
+        Ok(Self {
+            key,
+            passphrase: passphrase.cloned(),
+            subkey,
+        })
+    }
+
+    fn signing_key(&self) -> &dyn SigningKey {
+        match self.subkey.and_then(|i| self.key.secret_subkeys.get(i)) {
+            Some(subkey) => &subkey.key,
+            None => &self.key.primary_key,
+        }
+    }
+
+    fn password(&self) -> Password {
+        self.passphrase
+            .as_ref()
+            .map_or_else(Password::empty, |passphrase| {
+                passphrase.expose_secret().into()
+            })
+    }
+
+    fn is_modern(&self) -> bool {
+        self.signing_key().version() == KeyVersion::V6
+    }
+}
+
+/// How to encrypt a message.
+#[derive(Debug, Default)]
+pub struct Options {
+    /// Who can read the message.
+    pub recipients: Vec<Recipient>,
+    /// Passwords that open the message as well.
+    pub passwords: Vec<SecretString>,
+    /// Who signs the message.
+    pub signer: Option<Signer>,
+    /// Produce text instead of binary data.
+    pub armor: bool,
+    /// Use the older format that GnuPG 2.4 reads. This happens anyway when a
+    /// recipient needs it.
+    pub for_gnupg: bool,
+}
+
+/// Encrypts data.
+///
+/// # Errors
+/// Fails without a recipient or password, or when reading or writing fails.
+pub fn encrypt(
+    options: &Options,
+    input: impl Read,
+    output: impl Write,
+) -> Result<(), MessageError> {
+    if options.recipients.is_empty() && options.passwords.is_empty() {
+        return Err(MessageError::NoRecipient);
+    }
+    if options
+        .passwords
+        .iter()
+        .any(|password| password.expose_secret().is_empty())
+    {
+        return Err(KeyError::EmptyPassphrase.into());
+    }
+    let mut rng = rand::rng();
+    let cipher = SymmetricKeyAlgorithm::AES256;
+    // The name of a file can be confidential, so it is left out.
+    let builder = MessageBuilder::from_reader("", input);
+    let modern = !options.for_gnupg && options.recipients.iter().all(|r| r.modern);
+    if modern {
+        let aead = AeadAlgorithm::Ocb;
+        let mut builder = builder.seipd_v2(&mut rng, cipher, aead, ChunkSize::C64KiB);
+        for recipient in &options.recipients {
+            builder.encrypt_to_key(&mut rng, &recipient.subkey.key)?;
+        }
+        for password in &options.passwords {
+            // Recommended by RFC 9106 where 2 GiB of memory are too much.
+            let hash = StringToKey::new_argon2(&mut rng, 3, 4, 16);
+            let password = password.expose_secret().into();
+            builder.encrypt_with_password(&mut rng, hash, &password)?;
+        }
+        finish(builder, options, output, true)
+    } else {
+        let mut builder = builder.seipd_v1(&mut rng, cipher);
+        for recipient in &options.recipients {
+            builder.encrypt_to_key(&mut rng, &recipient.subkey.key)?;
+        }
+        for password in &options.passwords {
+            // The highest work factor of this older method.
+            let hash = StringToKey::new_iterated(&mut rng, HashAlgorithm::Sha256, 255);
+            builder.encrypt_with_password(hash, &password.expose_secret().into())?;
+        }
+        finish(builder, options, output, false)
+    }
+}
+
+fn finish<'a, R: Read, E: Encryption>(
+    mut builder: MessageBuilder<'a, R, E>,
+    options: &'a Options,
+    mut output: impl Write,
+    modern: bool,
+) -> Result<(), MessageError> {
+    if let Some(signer) = &options.signer {
+        builder.sign(
+            signer.signing_key(),
+            signer.password(),
+            HashAlgorithm::Sha512,
+        );
+    }
+    let mut rng = rand::rng();
+    if options.armor {
+        builder.to_armored_writer(&mut rng, armor(modern), &mut output)?;
+    } else {
+        builder.to_writer(&mut rng, &mut output)?;
+    }
+    Ok(output.flush()?)
+}
+
+/// Signs data and returns the signature as separate text.
+///
+/// # Errors
+/// Fails when the data cannot be read.
+pub fn sign(signer: &Signer, data: impl Read) -> Result<String, MessageError> {
+    let signature = DetachedSignature::sign_binary_data(
+        &mut rand::rng(),
+        &Box::new(signer.signing_key()),
+        &signer.password(),
+        HashAlgorithm::Sha512,
+        data,
+    )?;
+    Ok(signature.to_armored_string(armor(signer.is_modern()))?)
+}
+
+/// Signs text so that it stays readable, with the signature below it.
+///
+/// Spaces at the end of a line are removed, because this format cannot protect
+/// them.
+///
+/// # Errors
+/// Fails when signing fails.
+pub fn sign_text(signer: &Signer, text: &str) -> Result<String, MessageError> {
+    let key = Box::new(signer.signing_key());
+    let text: String = text
+        .split_inclusive('\n')
+        .map(|line| {
+            let end = if line.ends_with('\n') { "\n" } else { "" };
+            line.trim_end_matches([' ', '\t', '\r', '\n']).to_owned() + end
+        })
+        .collect();
+    let message = CleartextSignedMessage::sign(&mut rand::rng(), &text, &key, &signer.password())?;
+    Ok(message.to_armored_string(armor(signer.is_modern()))?)
+}
+
+/// What a signature is worth.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// Made by the given key, over exactly this data.
+    Valid,
+    /// The key is not among the given ones, so nothing can be said.
+    UnknownKey,
+    /// Made by the given key, which its owner has withdrawn.
+    Revoked,
+    /// The signature, or the key at that time, had expired.
+    Expired,
+    /// The data or the signature was changed, or the key must not sign.
+    Invalid,
+}
+
+/// Result of checking one signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    /// What the signature is worth.
+    pub verdict: Verdict,
+    /// Description of the key, if it is known.
+    pub signer: Option<KeyInfo>,
+    /// Fingerprint or key ID that the signature names. Not proven by itself.
+    pub issuer: Option<String>,
+    /// When the signature was made, according to the signer.
+    pub created: Option<Seconds>,
+}
+
+/// The part of a key that made a signature.
+enum Candidate<'a> {
+    Primary(&'a PublicKey),
+    Subkey(&'a PublicSubkey),
+}
+
+impl Candidate<'_> {
+    fn key(&self) -> &dyn VerifyingKey {
+        match self {
+            Self::Primary(key) => *key,
+            Self::Subkey(key) => *key,
+        }
+    }
+
+    fn verify(&self, signature: &Signature, data: impl Read) -> bool {
+        match self {
+            Self::Primary(key) => signature.verify(*key, data),
+            Self::Subkey(key) => signature.verify(*key, data),
+        }
+        .is_ok()
+    }
+}
+
+fn key_id(id: &KeyId) -> String {
+    id.to_string().to_uppercase()
+}
+
+/// Fingerprints and key IDs that a signature names, fingerprints first.
+fn issuers(signature: &Signature) -> Vec<String> {
+    let fingerprints = signature.issuer_fingerprint().into_iter();
+    let ids = signature.issuer_key_id().into_iter();
+    fingerprints
+        .map(|fingerprint| format!("{fingerprint:X}"))
+        .chain(ids.map(key_id))
+        .collect()
+}
+
+fn is_named(key: &impl KeyDetails, issuers: &[String]) -> bool {
+    let (fingerprint, id) = (hex(key), key_id(&key.legacy_key_id()));
+    // A fingerprint says more than the short ID, which can be imitated.
+    issuers
+        .first()
+        .is_some_and(|issuer| *issuer == fingerprint || *issuer == id)
+}
+
+fn candidate<'a>(key: &'a SignedPublicKey, issuers: &[String]) -> Option<Candidate<'a>> {
+    if is_named(&key.primary_key, issuers) {
+        return Some(Candidate::Primary(&key.primary_key));
+    }
+    let subkey = key
+        .public_subkeys
+        .iter()
+        .find(|subkey| is_named(&subkey.key, issuers))?;
+    Some(Candidate::Subkey(&subkey.key))
+}
+
+/// Judges a signature. `matches` tells whether it fits the data and the key.
+fn judge(
+    signature: &Signature,
+    keys: &[SignedPublicKey],
+    matches: impl FnOnce(&Candidate<'_>) -> Result<bool, MessageError>,
+) -> Result<Checked, MessageError> {
+    let issuers = issuers(signature);
+    let mut checked = Checked {
+        verdict: Verdict::UnknownKey,
+        signer: None,
+        issuer: issuers.first().cloned(),
+        created: signature.created().map(|time| time.as_secs().into()),
+    };
+    let found = keys
+        .iter()
+        .find_map(|key| Some((key, candidate(key, &issuers)?)));
+    let Some((key, candidate)) = found else {
+        return Ok(checked);
+    };
+    let Some(info) = inspect(key) else {
+        return Ok(checked);
+    };
+    let verdict = if matches(&candidate)? {
+        verdict(signature, key, &info, &candidate, checked.created)
+    } else {
+        Verdict::Invalid
+    };
+    checked.verdict = verdict;
+    checked.signer = Some(info);
+    Ok(checked)
+}
+
+/// Judges a signature that fits the data, by the state of the key.
+fn verdict(
+    signature: &Signature,
+    key: &SignedPublicKey,
+    info: &KeyInfo,
+    candidate: &Candidate<'_>,
+    created: Option<Seconds>,
+) -> Verdict {
+    let (allowed, revoked, key_created, key_expires) = match candidate {
+        Candidate::Primary(_) => (info::primary_signs(key), false, info.created, None),
+        Candidate::Subkey(subkey) => {
+            let fingerprint = hex(*subkey);
+            // Subkeys that the primary key does not vouch for are not listed.
+            match info.subkeys.iter().find(|s| s.fingerprint == fingerprint) {
+                Some(s) => (s.signs, s.revoked, s.created, s.expires),
+                None => return Verdict::Invalid,
+            }
+        }
+    };
+    let Some(created) = created else {
+        return Verdict::Invalid;
+    };
+    if !allowed || created < key_created || created > now() + CLOCK_TOLERANCE {
+        return Verdict::Invalid;
+    }
+    if revoked || info.revoked.is_some() {
+        return Verdict::Revoked;
+    }
+    let lifetime = signature
+        .signature_expiration_time()
+        .and_then(|time| time.as_secs());
+    let ends = lifetime.map(|lifetime| created + Seconds::from(lifetime));
+    let expired_before = |time: Option<Seconds>, moment| time.is_some_and(|time| time <= moment);
+    if expired_before(ends, now())
+        || expired_before(info.expires, created)
+        || expired_before(key_expires, created)
+    {
+        return Verdict::Expired;
+    }
+    Verdict::Valid
+}
+
+/// Reads a separate signature file, which can hold several signatures.
+fn read_signatures(data: &[u8]) -> Result<Vec<Signature>, MessageError> {
+    let unrecognized = || MessageError::Unrecognized("signature");
+    let mut bytes = Vec::new();
+    let data = if data.first().is_some_and(|first| first & 0x80 != 0) {
+        data
+    } else {
+        let mut reader = Dearmor::new(BufReader::new(data));
+        reader.read_header().map_err(|_| unrecognized())?;
+        if reader.typ != Some(BlockType::Signature) {
+            return Err(unrecognized());
+        }
+        reader.read_to_end(&mut bytes).map_err(damaged)?;
+        &bytes
+    };
+    let signatures: Vec<_> = PacketParser::new(data)
+        .map(|packet| match packet {
+            Ok(Packet::Signature(signature)) => Ok(signature),
+            Ok(_) => Err(unrecognized()),
+            Err(error) => Err(damaged(error)),
+        })
+        .collect::<Result<_, _>>()?;
+    if signatures.is_empty() {
+        return Err(unrecognized());
+    }
+    Ok(signatures)
+}
+
+/// Technical details of a signature, which say nothing about its worth.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Details {
+    /// Fingerprint or key ID that the signature names.
+    pub issuer: Option<String>,
+    /// Number of the key's algorithm in the OpenPGP standard.
+    pub key_algorithm: u8,
+    /// Number of the hash algorithm in the OpenPGP standard.
+    pub hash_algorithm: u8,
+    /// Version of the signature format.
+    pub version: u8,
+    /// When the signature was made, according to the signer.
+    pub created: Seconds,
+    /// When the signature expires.
+    pub expires: Option<Seconds>,
+}
+
+/// Reads the details of separate signatures, in the order of [`verify`].
+///
+/// # Errors
+/// Fails when the input holds anything else.
+pub fn details(signature: &[u8]) -> Result<Vec<Details>, MessageError> {
+    let signatures = read_signatures(signature)?;
+    let details = signatures.iter().map(|signature| {
+        let created = signature.created().map_or(0, |time| time.as_secs().into());
+        let lifetime = signature.signature_expiration_time();
+        let config = signature.config();
+        Details {
+            issuer: issuers(signature).into_iter().next(),
+            key_algorithm: config.map_or(0, |config| config.pub_alg.into()),
+            hash_algorithm: config.map_or(0, |config| config.hash_alg.into()),
+            version: signature.version().into(),
+            created,
+            expires: lifetime
+                .and_then(|time| time.as_secs())
+                .map(|lifetime| created + Seconds::from(lifetime)),
+        }
+    });
+    Ok(details.collect())
+}
+
+/// Checks separate signatures over data, which `open` starts to read from the
+/// beginning each time.
+///
+/// # Errors
+/// Fails when the signature or the data cannot be read. A wrong signature is
+/// not an error but a [`Verdict`].
+pub fn verify<R: Read>(
+    signature: &[u8],
+    open: impl Fn() -> io::Result<R>,
+    keys: &[SignedPublicKey],
+) -> Result<Vec<Checked>, MessageError> {
+    read_signatures(signature)?
+        .iter()
+        .map(|signature| {
+            judge(signature, keys, |candidate| {
+                let mut failure = None;
+                let reader = Watched {
+                    reader: open()?,
+                    failure: &mut failure,
+                };
+                let matches = candidate.verify(signature, reader);
+                failure.map_or(Ok(matches), |error| Err(MessageError::Io(error)))
+            })
+        })
+        .collect()
+}
+
+/// Remembers a read error, which must not look like a wrong signature.
+struct Watched<'a, R> {
+    reader: R,
+    failure: &'a mut Option<io::Error>,
+}
+
+impl<R: Read> Read for Watched<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.reader.read(buffer).inspect_err(|error| {
+            if error.kind() != io::ErrorKind::Interrupted {
+                *self.failure = Some(io::Error::new(error.kind(), error.to_string()));
+            }
+        })
+    }
+}
+
+/// Checks text with a signature below it. Returns the text that was signed,
+/// which can differ from what surrounds it.
+///
+/// # Errors
+/// Fails when the input has another format.
+pub fn verify_text(
+    message: &str,
+    keys: &[SignedPublicKey],
+) -> Result<(Vec<Checked>, String), MessageError> {
+    let (message, _) =
+        CleartextSignedMessage::from_string(message.trim_start()).map_err(damaged)?;
+    let text = message.signed_text();
+    let checked = message
+        .signatures()
+        .iter()
+        .map(|signature| {
+            judge(signature, keys, |candidate| {
+                Ok(candidate.verify(signature, text.as_bytes()))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((checked, text.replace("\r\n", "\n")))
+}
+
+/// Kind of an OpenPGP input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A signature without the data.
+    Signature,
+    /// Readable text with a signature below it.
+    SignedText,
+    /// An encrypted message, or data with a signature around it.
+    Message,
+    /// A public or secret key.
+    Key,
+}
+
+/// Recognises an input by its first bytes.
+pub fn detect(start: &[u8]) -> Option<Kind> {
+    let &first = start.first()?;
+    if first & 0x80 != 0 {
+        // New and old formats store the packet type at different places.
+        let tag = if first & 0x40 == 0 {
+            (first >> 2) & 0x0f
+        } else {
+            first & 0x3f
+        };
+        return match tag {
+            2 => Some(Kind::Signature),
+            1 | 3 | 4 | 8 | 9 | 11 | 18 | 20 => Some(Kind::Message),
+            5 | 6 => Some(Kind::Key),
+            _ => None,
+        };
+    }
+    let text = String::from_utf8_lossy(start);
+    let header = text.lines().find(|line| line.starts_with("-----BEGIN"))?;
+    match header.trim_end() {
+        "-----BEGIN PGP SIGNATURE-----" => Some(Kind::Signature),
+        "-----BEGIN PGP SIGNED MESSAGE-----" => Some(Kind::SignedText),
+        "-----BEGIN PGP MESSAGE-----" => Some(Kind::Message),
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----" | "-----BEGIN PGP PRIVATE KEY BLOCK-----" => {
+            Some(Kind::Key)
+        }
+        _ => None,
+    }
+}
+
+/// A message of which only the outside is known so far.
+#[derive(Debug)]
+pub struct Sealed<'a>(Message<'a>);
+
+/// A key that opens messages.
+#[derive(Debug)]
+pub struct Opener {
+    key: SignedSecretKey,
+    password: Password,
+}
+
+impl Opener {
+    /// Unlocks a key.
+    ///
+    /// # Errors
+    /// Fails when the passphrase is missing or wrong.
+    pub fn new(
+        key: SignedSecretKey,
+        passphrase: Option<&SecretString>,
+    ) -> Result<Self, MessageError> {
+        // An expired or revoked key still opens old messages.
+        let password = unlock(&key, passphrase)?;
+        Ok(Self { key, password })
+    }
+}
+
+impl<'a> Sealed<'a> {
+    /// Reads the start of a message in text or binary form.
+    ///
+    /// # Errors
+    /// Fails when the input is not an OpenPGP message.
+    pub fn read(input: impl BufRead + Debug + Send + 'a) -> Result<Self, MessageError> {
+        let (message, _) =
+            Message::from_reader(input).map_err(|_| MessageError::Unrecognized("message"))?;
+        Ok(Self(message))
+    }
+
+    /// Whether the message is encrypted, and not only signed.
+    pub const fn is_encrypted(&self) -> bool {
+        matches!(self.0, Message::Encrypted { .. })
+    }
+
+    fn session_keys(&self) -> &[Esk] {
+        match &self.0 {
+            Message::Encrypted { esk, .. } => esk,
+            _ => &[],
+        }
+    }
+
+    /// Whether a password opens the message.
+    pub fn accepts_password(&self) -> bool {
+        self.session_keys()
+            .iter()
+            .any(|esk| matches!(esk, Esk::SymKeyEncryptedSessionKey(_)))
+    }
+
+    fn sealed_keys(&self) -> impl Iterator<Item = &PublicKeyEncryptedSessionKey> {
+        self.session_keys().iter().filter_map(|esk| match esk {
+            Esk::PublicKeyEncryptedSessionKey(esk) => Some(esk),
+            Esk::SymKeyEncryptedSessionKey(_) => None,
+        })
+    }
+
+    /// Whether the message is, or may be, for this key.
+    pub fn is_for(&self, key: &SignedSecretKey) -> bool {
+        self.sealed_keys()
+            .any(|esk| matching_parts(esk, key).next().is_some())
+    }
+
+    /// Whether the message says that it is for this key. Messages can also hide
+    /// who receives them.
+    pub fn names(&self, key: &SignedSecretKey) -> bool {
+        self.sealed_keys()
+            .any(|esk| !hides_recipient(esk) && matching_parts(esk, key).next().is_some())
+    }
+
+    /// Tries whether a key opens the message.
+    pub fn opens_with(&self, opener: &Opener) -> bool {
+        self.sealed_keys().any(|esk| {
+            let kind = match esk.version() {
+                PkeskVersion::V3 => EskType::V3_4,
+                PkeskVersion::V6 => EskType::V6,
+                PkeskVersion::Other(_) => return false,
+            };
+            esk.values().is_ok_and(|values| {
+                matching_parts(esk, &opener.key)
+                    .any(|part| matches!(part.decrypt(&opener.password, values, kind), Ok(Ok(_))))
+            })
+        })
+    }
+
+    /// Decrypts the message if necessary, writes its contents and checks its
+    /// signatures against `keys`.
+    ///
+    /// # Errors
+    /// Fails when no key or password fits, or the message was changed. What was
+    /// written until then must be discarded.
+    pub fn open(
+        self,
+        openers: &[Opener],
+        passwords: &[SecretString],
+        keys: &[SignedPublicKey],
+        output: &mut impl Write,
+    ) -> Result<Vec<Checked>, MessageError> {
+        let mut message = self.0;
+        if matches!(message, Message::Encrypted { .. }) {
+            let passwords: Vec<Password> = passwords
+                .iter()
+                .map(|password| password.expose_secret().into())
+                .collect();
+            let ring = TheRing {
+                secret_keys: openers.iter().map(|opener| &opener.key).collect(),
+                key_passwords: openers.iter().map(|opener| &opener.password).collect(),
+                message_password: passwords.iter().collect(),
+                session_keys: Vec::new(),
+                decrypt_options: DecryptionOptions::new()
+                    // GnuPG 2.4 uses its own format between its own keys.
+                    .enable_gnupg_aead()
+                    // Large files do not fit into memory. The output is held
+                    // back until the end, where the check happens.
+                    .set_seipdv1_read_mode(Seipdv1ReadMode::Streaming),
+            };
+            message = match message.decrypt_the_ring(ring, true) {
+                Ok((message, _)) => message,
+                Err(pgp::errors::Error::MissingKey) => return Err(MessageError::CannotOpen),
+                // The older format accepts every password at first, and then
+                // finds only nonsense.
+                Err(_) if openers.is_empty() && !passwords.is_empty() => {
+                    return Err(MessageError::WrongPassword);
+                }
+                Err(error) => return Err(damaged(error)),
+            };
+        }
+        for _ in 0..MAX_LAYERS {
+            if !contains_compressed(&message) {
+                break;
+            }
+            message = message.decompress().map_err(damaged)?;
+        }
+        copy(&mut message, output)?;
+        check_signatures(&message, keys)
+    }
+}
+
+fn hides_recipient(esk: &PublicKeyEncryptedSessionKey) -> bool {
+    esk.id().is_ok_and(KeyId::is_wildcard) || esk.fingerprint().is_ok_and(|id| id.is_none())
+}
+
+/// The parts of a key that may open a session key, if their secret is here.
+fn matching_parts<'a>(
+    esk: &'a PublicKeyEncryptedSessionKey,
+    key: &'a SignedSecretKey,
+) -> impl Iterator<Item = &'a dyn DecryptionKey> {
+    let primary: &SecretKey = &key.primary_key;
+    let primary =
+        (primary.is_here() && esk.match_identity(primary)).then_some(primary as &dyn DecryptionKey);
+    let subkeys = key
+        .secret_subkeys
+        .iter()
+        .filter(|subkey| subkey.key.is_here() && esk.match_identity(&subkey.key))
+        .map(|subkey| -> &dyn DecryptionKey { &subkey.key });
+    primary.into_iter().chain(subkeys)
+}
+
+fn contains_compressed(message: &Message<'_>) -> bool {
+    match message {
+        Message::Compressed { .. } => true,
+        Message::Signed { reader, .. } => reader.get_ref().is_ok_and(contains_compressed),
+        _ => false,
+    }
+}
+
+/// Copies the contents. Errors from the message mean that it was changed;
+/// errors from the output, that it cannot be written.
+fn copy(plain: &mut Message<'_>, output: &mut impl Write) -> Result<(), MessageError> {
+    if !is_plain(plain) {
+        return Err(damaged("unexpected contents"));
+    }
+    let mut buffer = zeroize::Zeroizing::new(vec![0; 64 * 1024]);
+    loop {
+        let size = plain.by_ref().read(&mut buffer).map_err(damaged)?;
+        if size == 0 {
+            return Ok(output.flush()?);
+        }
+        output.write_all(&buffer[..size])?;
+    }
+}
+
+/// Whether reading the message returns the data, and not another layer.
+fn is_plain(message: &Message<'_>) -> bool {
+    match message {
+        Message::Literal { .. } => true,
+        Message::Signed { reader, .. } => reader.get_ref().is_ok_and(is_plain),
+        _ => false,
+    }
+}
+
+fn check_signatures(
+    message: &Message<'_>,
+    keys: &[SignedPublicKey],
+) -> Result<Vec<Checked>, MessageError> {
+    let Message::Signed { reader, .. } = message else {
+        return Ok(Vec::new());
+    };
+    (0..reader.num_signatures()?)
+        .map(|index| {
+            let missing = || damaged("a signature is missing");
+            let signature = reader.signature(index)?.ok_or_else(missing)?;
+            judge(signature, keys, |candidate| {
+                Ok(message
+                    .verify_nested_explicit(index, candidate.key())
+                    .is_ok())
+            })
+        })
+        .collect()
+}

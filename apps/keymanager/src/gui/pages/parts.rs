@@ -1,0 +1,379 @@
+//! What the pages for signing and for encryption have in common.
+
+use super::Shared;
+use crate::gui::widgets::SecretInput;
+use crate::gui::worker::Task;
+use crate::messages::{Outcome, Report, can_sign, printable};
+use egui::{ComboBox, RichText, TextEdit, Ui};
+use egui_phosphor::regular as icon;
+use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
+use km_platform::paths::Paths;
+use km_ssh::store::{KeyEntry as SshKeyEntry, KeyStore as SshKeyStore, PrivatePart};
+use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
+
+/// Field for the name of a file, with a button to look for it.
+#[derive(Default)]
+pub struct FileField {
+    pub path: String,
+    picker: Option<Task<Option<PathBuf>>>,
+}
+
+impl FileField {
+    pub fn show(&mut self, ui: &mut Ui, label: &str, hint: &str, shared: &Shared) {
+        if let Some(picker) = &mut self.picker {
+            picker.poll();
+            match picker {
+                Task::Running(_) => {}
+                Task::Done(chosen) => {
+                    if let Some(path) = chosen.take() {
+                        self.path = path.display().to_string();
+                    }
+                    self.picker = None;
+                }
+                Task::Failed => self.picker = None,
+            }
+        }
+        let caption = ui.label(label);
+        ui.horizontal(|ui| {
+            ui.add(
+                TextEdit::singleline(&mut self.path)
+                    .hint_text(hint)
+                    .desired_width(420.0),
+            )
+            .labelled_by(caption.id);
+            let button = egui::Button::new(format!("{}  Browse", icon::FOLDER_OPEN));
+            let ready = self.picker.is_none() && shared.may_open_windows;
+            if ui.add_enabled(ready, button).clicked() {
+                // Some systems insist on starting this in the main thread. The
+                // waiting must not happen there.
+                let choice = rfd::AsyncFileDialog::new().pick_file();
+                self.picker = Some(Task::spawn(ui.ctx(), move || {
+                    pollster::block_on(choice).map(|file| file.path().to_owned())
+                }));
+            }
+        });
+    }
+
+    pub fn path(&self) -> PathBuf {
+        PathBuf::from(self.path.trim())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.path.trim().is_empty()
+    }
+}
+
+/// What to work on.
+pub enum Source {
+    Text(Zeroizing<String>),
+    File(PathBuf),
+}
+
+/// The text, or the path of the file.
+#[derive(Default, PartialEq, Eq)]
+pub struct Subject(bool, Zeroizing<String>);
+
+/// Lets the user enter text or choose a file.
+#[derive(Default)]
+pub struct Input {
+    pub is_file: bool,
+    pub text: Zeroizing<String>,
+    pub file: FileField,
+}
+
+impl Input {
+    pub fn show(&mut self, ui: &mut Ui, label: &str, shared: &Shared) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.is_file, false, "Text");
+            ui.selectable_value(&mut self.is_file, true, "File");
+        });
+        if self.is_file {
+            let hint = "Type a path, or drop a file here";
+            self.file.show(ui, label, hint, shared);
+        } else {
+            let caption = ui.label(label);
+            // Long texts scroll inside, so that the button stays near.
+            egui::ScrollArea::vertical()
+                .id_salt(label)
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        TextEdit::multiline(&mut *self.text)
+                            .id_salt(label)
+                            .code_editor()
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(6),
+                    )
+                    .labelled_by(caption.id);
+                });
+        }
+    }
+
+    /// Takes a file that the user dropped on the window.
+    pub fn choose(&mut self, path: &Path) {
+        self.is_file = true;
+        self.file.path = path.display().to_string();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        if self.is_file {
+            self.file.is_empty()
+        } else {
+            self.text.is_empty()
+        }
+    }
+
+    /// What the result of an operation is about.
+    pub fn subject(&self) -> Subject {
+        let text = if self.is_file {
+            self.file.path.trim().to_owned().into()
+        } else {
+            self.text.clone()
+        };
+        Subject(self.is_file, text)
+    }
+
+    pub fn source(&self) -> Source {
+        if self.is_file {
+            Source::File(self.file.path())
+        } else {
+            Source::Text(self.text.clone())
+        }
+    }
+}
+
+/// The file that the user just dropped on the window.
+pub fn dropped_file(ui: &Ui) -> Option<PathBuf> {
+    ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()))
+}
+
+/// The keys one can choose from.
+#[derive(Clone, Default)]
+pub struct Keys {
+    pub pgp: Vec<KeyEntry>,
+    pub ssh: Vec<SshKeyEntry>,
+}
+
+/// The keys, read in the background.
+#[derive(Default)]
+pub struct KeyList(Option<Task<Result<Keys, String>>>);
+
+impl KeyList {
+    /// Reads the keys again when they are needed next.
+    pub fn refresh(&mut self) {
+        self.0 = None;
+    }
+
+    /// Returns the keys once they are there, and shows progress or errors.
+    pub fn show(&mut self, ui: &mut Ui, paths: &Paths) -> Option<Keys> {
+        let task = self.0.get_or_insert_with(|| {
+            let (pgp, ssh) = (
+                KeyStore::new(paths.openpgp()),
+                SshKeyStore::new(paths.ssh()),
+            );
+            Task::spawn(ui.ctx(), move || {
+                Ok(Keys {
+                    pgp: pgp.list().map_err(|e| e.to_string())?.keys,
+                    ssh: ssh.list().map_err(|e| e.to_string())?,
+                })
+            })
+        });
+        task.poll();
+        match task {
+            Task::Running(_) => {
+                ui.spinner();
+                None
+            }
+            Task::Failed => {
+                ui.label("The keys could not be read.");
+                None
+            }
+            Task::Done(Err(error)) => {
+                ui.label(error.as_str());
+                None
+            }
+            Task::Done(Ok(keys)) => Some(keys.clone()),
+        }
+    }
+}
+
+/// A key to sign with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SigningKey {
+    Pgp(String),
+    Ssh(String),
+}
+
+/// Choice of a key to sign with, and its passphrase.
+#[derive(Default)]
+pub struct SignerField {
+    pub chosen: Option<SigningKey>,
+    /// Whether the chosen key has a passphrase.
+    locked: bool,
+    passphrase: SecretInput,
+}
+
+struct Choice {
+    key: SigningKey,
+    label: String,
+    locked: bool,
+}
+
+fn choices(keys: &Keys, with_ssh: bool) -> Vec<Choice> {
+    let pgp = keys.pgp.iter().filter(|key| can_sign(key)).map(|key| {
+        let id = &key.info.fingerprint;
+        Choice {
+            key: SigningKey::Pgp(id.clone()),
+            label: format!(
+                "{}  {}  ({})",
+                icon::IDENTIFICATION_CARD,
+                printable(key.info.name()),
+                &id[..id.len().min(8)]
+            ),
+            locked: key.secret == SecretPart::Encrypted,
+        }
+    });
+    let ssh = keys.ssh.iter().filter(|key| {
+        with_ssh
+            && matches!(
+                key.private,
+                PrivatePart::Encrypted | PrivatePart::Unencrypted
+            )
+    });
+    let ssh = ssh.map(|key| Choice {
+        key: SigningKey::Ssh(key.name.clone()),
+        label: format!("{}  SSH key {}", icon::KEY, key.name),
+        locked: key.private == PrivatePart::Encrypted,
+    });
+    pgp.chain(ssh).collect()
+}
+
+impl SignerField {
+    /// Shows the choice. `none` is the label for not signing, if that is
+    /// possible. Returns whether everything needed is filled in.
+    pub fn show(&mut self, ui: &mut Ui, keys: &Keys, none: Option<&str>, with_ssh: bool) -> bool {
+        self.show_choice(ui, "Sign with", keys, none, with_ssh)
+            && self.show_passphrase(ui, "Passphrase of the signing key")
+    }
+
+    /// Shows the field for the passphrase if the chosen key has one. Returns
+    /// whether nothing is missing.
+    pub fn show_passphrase(&mut self, ui: &mut Ui, label: &str) -> bool {
+        if self.locked {
+            self.passphrase.show(ui, label);
+        }
+        !self.locked || !self.passphrase.is_empty()
+    }
+
+    /// Shows only the choice, without the passphrase. Returns whether there is
+    /// anything to choose.
+    pub fn show_choice(
+        &mut self,
+        ui: &mut Ui,
+        label: &str,
+        keys: &Keys,
+        none: Option<&str>,
+        with_ssh: bool,
+    ) -> bool {
+        let choices = choices(keys, with_ssh);
+        if !choices.iter().any(|c| Some(&c.key) == self.chosen.as_ref()) {
+            // Signing is the purpose where it is not optional.
+            let first = choices.first().filter(|_| none.is_none());
+            self.chosen = first.map(|choice| choice.key.clone());
+        }
+        if choices.is_empty() && none.is_none() {
+            ui.label("You have no key that can sign yet. Create one on the page OpenPGP keys.");
+            return false;
+        }
+        let caption = ui.label(label);
+        let current = choices
+            .iter()
+            .find(|c| Some(&c.key) == self.chosen.as_ref());
+        let text = current.map_or(none.unwrap_or_default(), |choice| &choice.label);
+        ComboBox::from_id_salt("signer")
+            .selected_text(text)
+            .width(420.0)
+            .show_ui(ui, |ui| {
+                if let Some(none) = none {
+                    ui.selectable_value(&mut self.chosen, None, none);
+                }
+                for choice in &choices {
+                    ui.selectable_value(&mut self.chosen, Some(choice.key.clone()), &choice.label);
+                }
+            })
+            .response
+            .labelled_by(caption.id);
+        self.locked = choices
+            .iter()
+            .any(|c| c.locked && Some(&c.key) == self.chosen.as_ref());
+        true
+    }
+
+    /// Hands over the passphrase and clears the field.
+    pub fn take_passphrase(&mut self) -> Option<secrecy::SecretString> {
+        (!self.passphrase.is_empty()).then(|| self.passphrase.take())
+    }
+}
+
+/// Shows the results of checking signatures.
+pub fn reports(ui: &mut Ui, reports: &[Report]) {
+    if reports.is_empty() {
+        let text = "There is no signature, so anyone could have written this.";
+        ui.colored_label(ui.visuals().warn_fg_color, text);
+    }
+    for report in reports {
+        let visuals = ui.visuals();
+        let (symbol, color) = match report.outcome {
+            Outcome::Valid => (icon::SEAL_CHECK, visuals.strong_text_color()),
+            Outcome::UnknownKey => (icon::QUESTION, visuals.warn_fg_color),
+            Outcome::Invalid => (icon::X_CIRCLE, visuals.error_fg_color),
+        };
+        let text = format!("{symbol}  {}", report.summary);
+        ui.label(RichText::new(text).color(color).strong());
+        ui.label(RichText::new(report.details()).weak());
+    }
+}
+
+/// Shows text that can be selected and copied, but not changed.
+pub fn output_box(ui: &mut Ui, label: &str, text: &str, shared: &mut Shared) {
+    ui.add_space(8.0);
+    let caption = ui.label(label);
+    egui::ScrollArea::vertical()
+        .id_salt(label)
+        .max_height(280.0)
+        .show(ui, |ui| {
+            let mut text = text;
+            ui.add(
+                TextEdit::multiline(&mut text)
+                    .id_salt(label)
+                    .code_editor()
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(4),
+            )
+            .labelled_by(caption.id);
+        });
+    if ui.button(format!("{}  Copy", icon::COPY)).clicked() {
+        ui.ctx().copy_text(text.to_owned());
+        shared.notices.success("Copied.");
+    }
+}
+
+/// Collects the result of background work. Errors go to the notices.
+pub fn collect<T: Send + 'static>(
+    work: &mut Option<Task<anyhow::Result<T>>>,
+    shared: &mut Shared,
+) -> Option<T> {
+    let running = work.as_mut()?;
+    running.poll();
+    if matches!(running, Task::Running(_)) {
+        return None;
+    }
+    let result = match work.take()? {
+        Task::Done(result) => result,
+        _ => Err(anyhow::anyhow!("The operation failed unexpectedly.")),
+    };
+    result
+        .map_err(|error| shared.notices.error(format!("{error:#}")))
+        .ok()
+}

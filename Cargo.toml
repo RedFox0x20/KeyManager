@@ -1,0 +1,67 @@
+[workspace]
+resolver = "3"
+members = ["apps/*", "crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace.dependencies]
+km-agent = { path = "crates/km-agent" }
+km-core = { path = "crates/km-core" }
+km-pgp = { path = "crates/km-pgp" }
+km-platform = { path = "crates/km-platform" }
+km-ssh = { path = "crates/km-ssh" }
+km-testkit = { path = "crates/km-testkit" }
+
+anyhow = "1"
+assert_cmd = "2"
+clap = { version = "4.5", features = ["derive"] }
+clap_complete = "4.5"
+directories = "6"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "wayland", "x11"] }
+egui = { version = "0.38", features = ["serde"] }
+egui-phosphor = "0.15"
+egui_kittest = "0.38"
+jiff = "1"
+png = "0.18"
+pollster = "1"
+pgp = { version = "0.23.1", features = ["pqc"] }
+rand = "0.10"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
+rfd = "0.18"
+rpassword = "8"
+secrecy = "0.10"
+signature = "3"
+similar = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+ssh-agent-lib = "=0.7.0-rc.0"
+ssh-key = { version = "0.7.1", features = ["crypto", "encryption", "mldsa44-ed25519"] }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "1"
+zeroize = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+future_incompatible = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+redundant_clone = "warn"
+needless_collect = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+
+# Lattice and Argon2 arithmetic is unusably slow without optimisation.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

@@ -1,0 +1,61 @@
+//! Drawing the interface into a file must work without a display and must not
+//! be able to reach the user's desktop, keys or agent.
+#![cfg(feature = "offscreen")]
+#![expect(clippy::unwrap_used, reason = "a failed step should fail the test")]
+
+use assert_cmd::Command;
+use std::path::Path;
+
+fn render(home: &Path, steps: &[&str]) -> Command {
+    let mut command = Command::cargo_bin("keymanager").unwrap();
+    for name in [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "WAYLAND_SOCKET",
+        "SSH_AUTH_SOCK",
+    ] {
+        command.env_remove(name);
+    }
+    command.env("KEYMANAGER_HOME", home);
+    command.args(["gui", "--size", "400x300", "--render"]);
+    command.arg(home.join("window.png"));
+    for step in steps {
+        command.args(["--step", step]);
+    }
+    command
+}
+
+#[test]
+fn window_is_drawn_without_a_display() {
+    let home = tempfile::tempdir().unwrap();
+    render(home.path(), &["click:Settings"]).assert().success();
+    let picture = std::fs::read(home.path().join("window.png")).unwrap();
+    assert!(picture.starts_with(b"\x89PNG"));
+}
+
+#[test]
+fn unknown_label_is_an_error() {
+    let home = tempfile::tempdir().unwrap();
+    render(home.path(), &["click:Nothing"]).assert().failure();
+}
+
+#[test]
+fn drawing_is_refused_when_a_desktop_could_be_reached() {
+    let home = tempfile::tempdir().unwrap();
+    for (name, value) in [
+        ("DISPLAY", ":99999"),
+        ("WAYLAND_DISPLAY", "no-such-display"),
+        ("SSH_AUTH_SOCK", "/no/such/agent"),
+    ] {
+        render(home.path(), &[]).env(name, value).assert().failure();
+        assert!(!home.path().join("window.png").exists(), "{name}");
+    }
+}
+
+#[test]
+fn drawing_is_refused_for_the_users_own_files() {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = render(home.path(), &[]);
+    command.env_remove("KEYMANAGER_HOME").assert().failure();
+    assert!(!home.path().join("window.png").exists());
+}

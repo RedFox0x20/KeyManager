@@ -1,0 +1,194 @@
+//! Talks to the running agent.
+
+use crate::policy::Policy;
+use crate::protocol::{Command, Reply, pack, unpack};
+pub use crate::protocol::{HeldKey, Status};
+use secrecy::{ExposeSecret, SecretString};
+use ssh_agent_lib::blocking;
+use ssh_agent_lib::error::AgentError;
+use ssh_key::{LineEnding, PrivateKey};
+use std::io;
+use std::path::Path;
+
+#[cfg(unix)]
+type Stream = std::os::unix::net::UnixStream;
+#[cfg(windows)]
+type Stream = std::fs::File;
+
+/// The agent did not do what was asked.
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    /// No agent is running.
+    #[error("the agent of Key Manager is not running; start it with `keymanager agent run`")]
+    NotRunning,
+    /// The agent gave a reason.
+    #[error("{0}")]
+    Refused(String),
+    /// The password for unlocking is wrong, or the agent is already locked.
+    #[error("the agent refused; the password may be wrong, or it is locked or unlocked already")]
+    Lock,
+    /// The agent is another program, or of another version.
+    #[error("the agent gave an answer that cannot be understood; restart it")]
+    Unexpected,
+    /// The connection failed.
+    #[error("cannot talk to the agent: {0}")]
+    Connection(String),
+    /// The key cannot be sent.
+    #[error("SSH key error: {0}")]
+    Key(#[from] ssh_key::Error),
+}
+
+impl From<AgentError> for ClientError {
+    fn from(error: AgentError) -> Self {
+        match error {
+            AgentError::Failure | AgentError::ExtensionFailure => Self::Unexpected,
+            error => Self::Connection(error.to_string()),
+        }
+    }
+}
+
+fn open(socket: &Path) -> io::Result<Stream> {
+    #[cfg(unix)]
+    return Stream::connect(socket);
+    #[cfg(windows)]
+    return std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(socket);
+}
+
+/// A connection to our own agent.
+#[derive(Debug)]
+pub struct Client(blocking::Client<Stream>);
+
+impl Client {
+    /// Connects to the agent.
+    ///
+    /// # Errors
+    /// Fails when it is not running.
+    pub fn connect(socket: &Path) -> Result<Self, ClientError> {
+        match open(socket) {
+            Ok(stream) => Ok(Self(blocking::Client::new(stream))),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                Err(ClientError::NotRunning)
+            }
+            Err(error) => Err(ClientError::Connection(error.to_string())),
+        }
+    }
+
+    fn request(&mut self, command: &Command) -> Result<Reply, ClientError> {
+        let message = pack(command).map_err(|_| ClientError::Unexpected)?;
+        let answer = self.0.extension(message)?.ok_or(ClientError::Unexpected)?;
+        match unpack(&answer).ok_or(ClientError::Unexpected)? {
+            Reply::Failed(reason) => Err(ClientError::Refused(reason)),
+            reply => Ok(reply),
+        }
+    }
+
+    fn order(&mut self, command: &Command) -> Result<(), ClientError> {
+        match self.request(command)? {
+            Reply::Done => Ok(()),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    /// Lists the keys and tells whether the agent is locked.
+    ///
+    /// # Errors
+    /// Fails when the agent does not answer.
+    pub fn status(&mut self) -> Result<Status, ClientError> {
+        match self.request(&Command::Status)? {
+            Reply::Status(status) => Ok(status),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    /// Hands over an unlocked SSH key. It replaces the same key with another
+    /// policy. The `name` is shown to the user when the key has no comment.
+    ///
+    /// # Errors
+    /// Fails when the agent refuses the key.
+    pub fn add_ssh(
+        &mut self,
+        name: &str,
+        key: &PrivateKey,
+        policy: Policy,
+    ) -> Result<(), ClientError> {
+        let key = key.to_openssh(LineEnding::LF)?.to_string();
+        let name = name.to_owned();
+        self.order(&Command::AddSsh { name, key, policy })
+    }
+
+    /// Lets the agent unlock one of the application's OpenPGP keys.
+    ///
+    /// # Errors
+    /// Fails when the passphrase is wrong or the key cannot sign.
+    pub fn add_pgp(
+        &mut self,
+        fingerprint: &str,
+        passphrase: Option<&SecretString>,
+        policy: Policy,
+    ) -> Result<(), ClientError> {
+        self.order(&Command::AddPgp {
+            fingerprint: fingerprint.to_owned(),
+            passphrase: passphrase.map(|text| text.expose_secret().to_owned()),
+            policy,
+        })
+    }
+
+    /// Makes a separate OpenPGP signature as text. This waits for the user if
+    /// the policy of the key says so.
+    ///
+    /// # Errors
+    /// Fails when the agent does not hold the key or the user refuses.
+    pub fn sign_pgp(&mut self, fingerprint: &str, data: &[u8]) -> Result<String, ClientError> {
+        let command = Command::SignPgp {
+            fingerprint: fingerprint.to_owned(),
+            data: data.to_vec(),
+        };
+        match self.request(&command)? {
+            Reply::Signature(signature) => Ok(signature),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    /// Makes the agent forget a key. The key file is not affected.
+    ///
+    /// # Errors
+    /// Fails when the agent does not hold the key.
+    pub fn remove(&mut self, fingerprint: &str) -> Result<(), ClientError> {
+        let fingerprint = fingerprint.to_owned();
+        self.order(&Command::Remove { fingerprint })
+    }
+
+    /// Ends the agent, which forgets all keys.
+    ///
+    /// # Errors
+    /// Fails when the agent does not answer.
+    pub fn stop(&mut self) -> Result<(), ClientError> {
+        self.order(&Command::Stop)
+    }
+
+    /// Keeps all keys from being used until [`Self::unlock`].
+    ///
+    /// # Errors
+    /// Fails when the agent is locked already.
+    pub fn lock(&mut self, password: &SecretString) -> Result<(), ClientError> {
+        let password = password.expose_secret().to_owned();
+        self.0.lock(password).map_err(|_| ClientError::Lock)
+    }
+
+    /// Allows the use of the keys again.
+    ///
+    /// # Errors
+    /// Fails when the password is wrong.
+    pub fn unlock(&mut self, password: &SecretString) -> Result<(), ClientError> {
+        let password = password.expose_secret().to_owned();
+        self.0.unlock(password).map_err(|_| ClientError::Lock)
+    }
+}

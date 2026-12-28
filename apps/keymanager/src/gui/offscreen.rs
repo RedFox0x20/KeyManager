@@ -1,0 +1,288 @@
+//! Draws the interface into an image file, for checking changes to it.
+//!
+//! Only compiled with the `offscreen` feature, which release builds leave out.
+//! Nothing here opens a window: the triangles from egui are drawn in software,
+//! and clicks and keys are events inside this process.
+
+mod raster;
+
+use super::app::App;
+use super::prompt::Dialog;
+use super::{has_display, theme};
+use crate::prompt::Prompt;
+use anyhow::{Context as _, Result, bail, ensure};
+use egui::accesskit::{Action, Node, NodeId};
+use egui::epaint::ClippedShape;
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, pos2};
+use km_core::settings::Settings;
+use km_platform::paths::Paths;
+use raster::Canvas;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+/// How long to wait for background work before giving up.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+#[derive(Debug, clap::Args)]
+pub struct Options {
+    /// Draw the window into this PNG file instead of opening it
+    #[arg(long, value_name = "FILE")]
+    render: Option<PathBuf>,
+    /// Action before drawing: `click:LABEL`, `type:TEXT` or `key:NAME`
+    #[arg(long = "step", value_name = "ACTION", requires = "render")]
+    steps: Vec<Step>,
+    /// Width and height of the window
+    #[arg(long, value_name = "WxH", default_value = "1180x760", value_parser = parse_size)]
+    size: Vec2,
+}
+
+/// Something that fills the window.
+pub trait View {
+    fn draw(&mut self, ui: &mut egui::Ui);
+}
+
+impl Options {
+    /// Draws the picture if one was requested, and tells whether it did.
+    pub fn run(&self, paths: &Paths) -> Result<bool> {
+        self.draw(paths, |settings| {
+            let mut app = App::new(paths.clone(), settings, None, None);
+            app.forbid_windows();
+            Box::new(app)
+        })
+    }
+
+    /// Does the same with the window that asks the user a question.
+    pub fn run_prompt(&self, paths: &Paths, prompt: &Prompt) -> Result<bool> {
+        self.draw(paths, |settings| {
+            Box::new(Dialog::new(prompt.clone(), settings.appearance))
+        })
+    }
+
+    fn draw(&self, paths: &Paths, view: impl FnOnce(Settings) -> Box<dyn View>) -> Result<bool> {
+        let Some(file) = &self.render else {
+            return Ok(false);
+        };
+        check_isolation(paths)?;
+        let settings = Settings::load(&paths.settings_file())?;
+        let mut window = Window::new(view(settings), self.size)?;
+        for step in &self.steps {
+            window
+                .perform(step)
+                .with_context(|| format!("step {step:?}"))?;
+        }
+        window.save(file)?;
+        Ok(true)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    Click(String),
+    Type(String),
+    Press(Key),
+}
+
+impl FromStr for Step {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text.split_once(':') {
+            Some(("click", label)) => Ok(Self::Click(label.to_owned())),
+            Some(("type", text)) => Ok(Self::Type(text.to_owned())),
+            Some(("key", name)) => Key::from_name(name)
+                .map(Self::Press)
+                .ok_or_else(|| format!("unknown key `{name}`")),
+            _ => Err("expected `click:LABEL`, `type:TEXT` or `key:NAME`".to_owned()),
+        }
+    }
+}
+
+fn parse_size(text: &str) -> Result<Vec2, String> {
+    let parse = |part: &str| part.parse::<u16>().ok().filter(|n| (1..=8192).contains(n));
+    text.split_once('x')
+        .and_then(|(width, height)| Some((parse(width)?, parse(height)?)))
+        .map(|(width, height)| Vec2::new(width.into(), height.into()))
+        .ok_or_else(|| "expected a size such as 1180x760".to_owned())
+}
+
+/// Makes sure that a run cannot reach the user's desktop, keys or agent.
+fn check_isolation(paths: &Paths) -> Result<()> {
+    ensure!(
+        paths.is_relocated(),
+        "set KEYMANAGER_HOME to a directory with sample data"
+    );
+    // Programs such as `ssh` open a password window when they find a display.
+    ensure!(
+        !has_display(),
+        "unset DISPLAY, WAYLAND_DISPLAY and WAYLAND_SOCKET"
+    );
+    let agent = std::env::var_os("SSH_AUTH_SOCK").filter(|socket| !socket.is_empty());
+    let home = std::env::var_os("KEYMANAGER_HOME").unwrap_or_default();
+    if let Some(agent) = agent {
+        ensure!(
+            Path::new(&agent).starts_with(home),
+            "unset SSH_AUTH_SOCK, or use an agent with its socket in KEYMANAGER_HOME"
+        );
+    }
+    Ok(())
+}
+
+/// The application without a window.
+struct Window {
+    ctx: egui::Context,
+    view: Box<dyn View>,
+    size: Vec2,
+    start: Instant,
+    canvas: Canvas,
+    /// The latest frame. Only the last one is drawn, which is slow.
+    shapes: Vec<ClippedShape>,
+    /// What screen readers would see, which is used to find widgets.
+    nodes: HashMap<NodeId, Node>,
+}
+
+impl Window {
+    fn new(view: Box<dyn View>, size: Vec2) -> Result<Self> {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::install_fonts(&ctx);
+        let mut window = Self {
+            ctx,
+            view,
+            size,
+            start: Instant::now(),
+            canvas: Canvas::new(size),
+            shapes: Vec::new(),
+            nodes: HashMap::new(),
+        };
+        window.settle()?;
+        Ok(window)
+    }
+
+    fn save(mut self, file: &Path) -> Result<()> {
+        let primitives = self.ctx.tessellate(self.shapes, 1.0);
+        self.canvas.paint(&primitives);
+        self.canvas.save(file)
+    }
+
+    /// Draws one frame. Returns whether the application wants another one now.
+    fn frame(&mut self, events: Vec<Event>) -> bool {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            time: Some(self.start.elapsed().as_secs_f64()),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        let view = &mut self.view;
+        let output = self.ctx.run_ui(input, |ui| view.draw(ui));
+        if let Some(update) = output.platform_output.accesskit_update {
+            self.nodes = update.nodes.into_iter().collect();
+        }
+        self.canvas.update_textures(output.textures_delta);
+        self.shapes = output.shapes;
+        output
+            .viewport_output
+            .values()
+            .any(|viewport| viewport.repaint_delay.is_zero())
+    }
+
+    /// Draws frames until animations and background work have finished.
+    fn settle(&mut self) -> Result<()> {
+        let deadline = Instant::now() + PATIENCE;
+        let mut quiet = 0;
+        while quiet < 3 {
+            if Instant::now() > deadline {
+                bail!("the window did not come to rest");
+            }
+            quiet = if self.frame(Vec::new()) { 0 } else { quiet + 1 };
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        Ok(())
+    }
+
+    fn perform(&mut self, step: &Step) -> Result<()> {
+        match step {
+            Step::Click(label) => {
+                let pos = self.find(label)?;
+                let button = |pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                self.frame(vec![Event::PointerMoved(pos)]);
+                self.frame(vec![button(true)]);
+                self.frame(vec![button(false)]);
+            }
+            Step::Type(text) => {
+                self.frame(vec![Event::Text(text.clone())]);
+            }
+            Step::Press(key) => {
+                let event = |pressed| Event::Key {
+                    key: *key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                };
+                self.frame(vec![event(true), event(false)]);
+            }
+        }
+        self.settle()
+    }
+
+    /// Finds the centre of the widget with this label.
+    fn find(&self, label: &str) -> Result<Pos2> {
+        let mut names = Vec::new();
+        // The topmost one wins when several have the same label.
+        let mut found: Option<Pos2> = None;
+        for node in self.nodes.values() {
+            if node.is_disabled() {
+                continue;
+            }
+            if !node.supports_action(Action::Click) && !node.supports_action(Action::Focus) {
+                continue;
+            }
+            let Some(bounds) = node.bounds() else {
+                continue;
+            };
+            let name = self.name(node);
+            // Most labels start with an icon and two spaces.
+            let text = name.rsplit("  ").next().unwrap_or_default().trim();
+            if text == label || name == label {
+                let centre = pos2(
+                    f64::midpoint(bounds.x0, bounds.x1) as f32,
+                    f64::midpoint(bounds.y0, bounds.y1) as f32,
+                );
+                if found.is_none_or(|other| centre.y < other.y) {
+                    found = Some(centre);
+                }
+            }
+            if !text.is_empty() {
+                names.push(text.to_owned());
+            }
+        }
+        if let Some(found) = found {
+            return Ok(found);
+        }
+        names.sort();
+        names.dedup();
+        bail!(
+            "nothing is called `{label}`; there is: {}",
+            names.join(", ")
+        )
+    }
+
+    fn name(&self, node: &Node) -> String {
+        let own = node.label().map(ToOwned::to_owned);
+        own.unwrap_or_else(|| {
+            let labels = node.labelled_by().iter().filter_map(|id| {
+                let label = self.nodes.get(id)?;
+                label.label().or_else(|| label.value())
+            });
+            labels.collect::<Vec<_>>().join(" ")
+        })
+    }
+}

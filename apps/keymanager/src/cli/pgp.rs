@@ -1,0 +1,543 @@
+//! `keymanager pgp`: OpenPGP keys and their exchange with GnuPG.
+
+use super::passphrase::{self, Source};
+use super::{Context, Exit};
+use crate::dates;
+use crate::messages::printable;
+use anyhow::{Context as _, Result};
+use clap::{Args, Subcommand, ValueEnum};
+use km_core::algorithm::PgpProfile;
+use km_core::settings::Settings;
+use km_pgp::edit;
+use km_pgp::gnupg::Gnupg;
+use km_pgp::info::{Status, now};
+use km_pgp::store::{Import, Imported, KeyEntry, KeyStore, SecretPart};
+use secrecy::{ExposeSecret, SecretString};
+use serde::Serialize;
+use std::fmt::Write as _;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+/// KEY is a fingerprint, a key ID or a part of the name.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// List the OpenPGP keys of this application
+    List,
+    /// Show a key with its names and subkeys
+    Show { key: String },
+    /// Create a key, post-quantum by default
+    Generate(Generate),
+    /// Import keys or revocations from a file
+    Import {
+        /// The file, or `-` for standard input
+        file: PathBuf,
+    },
+    /// Print a key as text
+    Export {
+        key: String,
+        /// Print the secret key, still protected by its passphrase
+        #[arg(long)]
+        secret: bool,
+    },
+    /// Change, add or remove the passphrase of a key
+    Passwd {
+        key: String,
+        /// Current passphrase
+        #[command(flatten)]
+        source: Source,
+        /// Read the new passphrase from the first line of a file
+        #[arg(long, value_name = "FILE", conflicts_with = "no_passphrase")]
+        new_passphrase_file: Option<PathBuf>,
+        /// Store the key without protection
+        #[arg(long)]
+        no_passphrase: bool,
+    },
+    /// Change when a key expires
+    Expire {
+        key: String,
+        /// `never`, a lifetime such as 90d, 6m or 3y, or the last day of use
+        #[arg(value_parser = expiry)]
+        date: Expiry,
+        #[command(flatten)]
+        source: Source,
+    },
+    /// Add a name to a key
+    AddName {
+        key: String,
+        /// For example `Name <address>`
+        name: String,
+        #[command(flatten)]
+        source: Source,
+    },
+    /// Withdraw a name from a key
+    RevokeName {
+        key: String,
+        name: String,
+        #[command(flatten)]
+        source: Source,
+    },
+    /// Add a new encryption subkey; the old ones still open old messages
+    RotateEncryption {
+        key: String,
+        #[command(flatten)]
+        source: Source,
+    },
+    /// Withdraw a key for good
+    Revoke {
+        key: String,
+        #[arg(long, value_enum, default_value_t = Reason::Unspecified)]
+        reason: Reason,
+        /// Explanation that everyone can read
+        #[arg(long, default_value = "")]
+        message: String,
+        #[command(flatten)]
+        source: Source,
+    },
+    /// Delete a key; its revocation stays
+    Delete { key: String },
+    /// Exchange keys with GnuPG
+    #[command(subcommand)]
+    Gnupg(Exchange),
+}
+
+#[derive(Debug, Args)]
+pub struct Generate {
+    /// Name on the key, for example `Name <address>`
+    name: String,
+    /// Algorithms; see `keymanager algorithms`
+    #[arg(long)]
+    algorithm: Option<PgpProfile>,
+    /// `never`, a lifetime such as 90d, 6m or 3y, or the last day of use
+    #[arg(long, default_value = dates::DEFAULT_LIFETIME, value_parser = expiry)]
+    expires: Expiry,
+    #[command(flatten)]
+    source: Source,
+    /// Store the key without protection
+    #[arg(long, conflicts_with_all = ["passphrase_file", "passphrase_fd"])]
+    no_passphrase: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Exchange {
+    /// List the keys in the GnuPG keyring
+    List,
+    /// Copy a key from GnuPG
+    Import {
+        /// Fingerprint
+        key: String,
+        /// Copy the secret key too
+        #[arg(long)]
+        secret: bool,
+        #[command(flatten)]
+        source: Source,
+    },
+    /// Copy a key to GnuPG
+    Export {
+        key: String,
+        /// Copy the secret key too
+        #[arg(long)]
+        secret: bool,
+    },
+}
+
+/// Wrapped, because `clap` gives a plain `Option` another meaning.
+#[derive(Debug, Clone, Copy)]
+pub struct Expiry(Option<u64>);
+
+fn expiry(text: &str) -> Result<Expiry, String> {
+    dates::parse_expiry(text).map(Expiry)
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Reason {
+    Unspecified,
+    /// Another key takes its place
+    Superseded,
+    /// Someone else may have the key
+    Compromised,
+    /// The key is no longer needed
+    Retired,
+}
+
+impl From<Reason> for edit::Reason {
+    fn from(reason: Reason) -> Self {
+        match reason {
+            Reason::Unspecified => Self::Unspecified,
+            Reason::Superseded => Self::Superseded,
+            Reason::Compromised => Self::Compromised,
+            Reason::Retired => Self::Retired,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct NameRow<'a> {
+    name: &'a str,
+    revoked: bool,
+}
+
+#[derive(Serialize)]
+struct SubkeyRow<'a> {
+    fingerprint: &'a str,
+    algorithm: &'a str,
+    strength: Option<&'static str>,
+    created: u64,
+    expires: Option<u64>,
+    revoked: bool,
+    encrypts: bool,
+    signs: bool,
+}
+
+/// Times are in seconds since 1970.
+#[derive(Serialize)]
+struct KeyRow<'a> {
+    fingerprint: &'a str,
+    version: u8,
+    algorithm: &'a str,
+    strength: Option<&'static str>,
+    status: &'static str,
+    created: u64,
+    expires: Option<u64>,
+    revocation: Option<&'a str>,
+    secret_key: &'static str,
+    names: Vec<NameRow<'a>>,
+    subkeys: Vec<SubkeyRow<'a>>,
+}
+
+const fn secret_state(secret: SecretPart) -> &'static str {
+    match secret {
+        SecretPart::Missing => "missing",
+        SecretPart::Encrypted => "encrypted",
+        SecretPart::Unencrypted => "unencrypted",
+    }
+}
+
+const fn status(status: Status) -> &'static str {
+    match status {
+        Status::Valid => "valid",
+        Status::Expired => "expired",
+        Status::Revoked => "revoked",
+    }
+}
+
+impl<'a> From<&'a KeyEntry> for KeyRow<'a> {
+    fn from(key: &'a KeyEntry) -> Self {
+        let info = &key.info;
+        let id = km_core::algorithm::Strength::id;
+        Self {
+            fingerprint: &info.fingerprint,
+            version: info.version,
+            algorithm: &info.algorithm,
+            strength: info.strength.map(id),
+            status: status(info.status(now())),
+            created: info.created,
+            expires: info.expires,
+            revocation: info.revoked.as_deref(),
+            secret_key: secret_state(key.secret),
+            names: info
+                .user_ids
+                .iter()
+                .map(|user| NameRow {
+                    name: &user.name,
+                    revoked: user.revoked,
+                })
+                .collect(),
+            subkeys: info
+                .subkeys
+                .iter()
+                .map(|subkey| SubkeyRow {
+                    fingerprint: &subkey.fingerprint,
+                    algorithm: &subkey.algorithm,
+                    strength: subkey.strength.map(id),
+                    created: subkey.created,
+                    expires: subkey.expires,
+                    revoked: subkey.revoked,
+                    encrypts: subkey.encrypts,
+                    signs: subkey.signs,
+                })
+                .collect(),
+        }
+    }
+}
+
+fn line(key: &KeyEntry) -> String {
+    let info = &key.info;
+    let strength = info.strength.map_or("Unknown", |s| s.label());
+    format!(
+        "{} {:<12} {:<8} {:<12} {}\n",
+        info.fingerprint,
+        strength,
+        status(info.status(now())),
+        secret_state(key.secret),
+        printable(info.name())
+    )
+}
+
+fn details(key: &KeyEntry) -> String {
+    let info = &key.info;
+    let mut text = String::new();
+    // Writing to a string cannot fail.
+    let _ = writeln!(text, "Fingerprint  {}", info.fingerprint);
+    for user in &info.user_ids {
+        let note = if user.revoked { " (revoked)" } else { "" };
+        let _ = writeln!(text, "Name         {}{note}", printable(&user.name));
+    }
+    let _ = writeln!(text, "Algorithm    {}", info.algorithm);
+    let _ = writeln!(text, "Created      {}", dates::format(info.created));
+    let _ = writeln!(text, "Expires      {}", dates::format_expiry(info.expires));
+    let _ = writeln!(text, "Status       {}", status(info.status(now())));
+    if let Some(reason) = &info.revoked {
+        let _ = writeln!(text, "Revocation   {}", printable(reason));
+    }
+    let note = if key.offline_primary {
+        ", without the primary key"
+    } else {
+        ""
+    };
+    let _ = writeln!(text, "Secret key   {}{note}", secret_state(key.secret));
+    for subkey in &info.subkeys {
+        let mut uses = Vec::new();
+        if subkey.encrypts {
+            uses.push("encryption");
+        }
+        if subkey.signs {
+            uses.push("signing");
+        }
+        if subkey.revoked {
+            uses.push("revoked");
+        }
+        let _ = writeln!(
+            text,
+            "Subkey       {}\n             {}, {}, expires {}",
+            subkey.fingerprint,
+            subkey.algorithm,
+            uses.join(", "),
+            dates::format_expiry(subkey.expires)
+        );
+    }
+    text
+}
+
+fn read(file: &Path) -> Result<Vec<u8>> {
+    if file == Path::new("-") {
+        let mut data = Vec::new();
+        std::io::stdin().read_to_end(&mut data)?;
+        return Ok(data);
+    }
+    std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))
+}
+
+pub fn current_passphrase(
+    key: &KeyEntry,
+    source: &Source,
+    cx: &Context,
+) -> Result<Option<SecretString>> {
+    match key.secret {
+        SecretPart::Encrypted => {
+            let text = format!("Passphrase of {}: ", printable(key.info.name()));
+            source.existing(&text, cx.batch).map(Some)
+        }
+        SecretPart::Missing | SecretPart::Unencrypted => Ok(None),
+    }
+}
+
+pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
+    let keys = KeyStore::new(cx.paths.openpgp());
+    let show = |key: &KeyEntry| cx.out.print(KeyRow::from(key), &details(key));
+    let change = |query: &str, source: &Source, change: Change| -> Result<()> {
+        let key = keys.find(query)?;
+        let passphrase = current_passphrase(&key, source, cx)?;
+        let key = keys.edit(&key.info.fingerprint, passphrase.as_ref(), change)?;
+        show(&key)
+    };
+    match command {
+        Command::List => {
+            let listing = keys.list()?;
+            for path in &listing.damaged {
+                cx.message(&format!("warning: cannot read {}", path.display()));
+            }
+            let rows: Vec<_> = listing.keys.iter().map(KeyRow::from).collect();
+            let text: String = listing.keys.iter().map(line).collect();
+            cx.out.print(&rows, &text)?;
+        }
+        Command::Show { key } => show(&keys.find(key)?)?,
+        Command::Generate(args) => {
+            // Checked before asking for a passphrase twice.
+            km_pgp::key::check_user_id(&args.name)?;
+            let algorithm = match args.algorithm {
+                Some(algorithm) => algorithm,
+                None => Settings::load(&cx.paths.settings_file())?.defaults.pgp,
+            };
+            let secret = if args.no_passphrase {
+                None
+            } else {
+                Some(args.source.new_one(cx.batch)?)
+            };
+            let key = keys.generate(algorithm, &args.name, args.expires.0, secret.as_ref())?;
+            let revocation = keys.revocation_path(&key.info.fingerprint);
+            cx.message(&format!(
+                "If you ever lose the key, publish this revocation: {}",
+                revocation.display()
+            ));
+            show(&key)?;
+        }
+        Command::Import { file } => {
+            let imported = report_import(keys.import(&read(file)?)?, cx);
+            let rows: Vec<_> = imported.iter().map(|i| KeyRow::from(&i.key)).collect();
+            let text: String = imported.iter().map(|i| line(&i.key)).collect();
+            cx.out.print(&rows, &text)?;
+        }
+        Command::Export { key, secret } => {
+            let id = keys.find(key)?.info.fingerprint;
+            if *secret {
+                let text = keys.export_secret(&id)?;
+                cx.out.print(text.expose_secret(), text.expose_secret())?;
+            } else {
+                let text = keys.export_public(&id)?;
+                cx.out.print(&text, &text)?;
+            }
+        }
+        Command::Passwd {
+            key,
+            source,
+            new_passphrase_file,
+            no_passphrase,
+        } => {
+            let key = keys.find(key)?;
+            let old = current_passphrase(&key, source, cx)?;
+            let new = match new_passphrase_file {
+                _ if *no_passphrase => None,
+                Some(file) => Some(passphrase::read_file(file)?),
+                None => Some(passphrase::ask_new(cx.batch)?),
+            };
+            keys.change_passphrase(&key.info.fingerprint, old.as_ref(), new.as_ref())?;
+            cx.message("Passphrase changed.");
+        }
+        Command::Expire { key, date, source } => {
+            let date = date.0;
+            let set = move |key: &mut _, password: &_| edit::set_expiry(key, password, date);
+            change(key, source, Box::new(set))?;
+        }
+        Command::AddName { key, name, source } => {
+            let name = name.clone();
+            let add = move |key: &mut _, password: &_| edit::add_user_id(key, password, &name);
+            change(key, source, Box::new(add))?;
+        }
+        Command::RevokeName { key, name, source } => {
+            let name = name.clone();
+            let revoke =
+                move |key: &mut _, password: &_| edit::revoke_user_id(key, password, &name);
+            change(key, source, Box::new(revoke))?;
+        }
+        Command::RotateEncryption { key, source } => {
+            let add = |key: &mut _, password: &_| edit::add_encryption_subkey(key, password, None);
+            change(key, source, Box::new(add))?;
+        }
+        Command::Revoke {
+            key,
+            reason,
+            message,
+            source,
+        } => {
+            let key = keys.find(key)?;
+            cx.confirm(&question("Revoke", &key))?;
+            let passphrase = current_passphrase(&key, source, cx)?;
+            let id = &key.info.fingerprint;
+            show(&keys.revoke(id, passphrase.as_ref(), (*reason).into(), message)?)?;
+        }
+        Command::Delete { key } => {
+            let key = keys.find(key)?;
+            cx.confirm(&question("Delete", &key))?;
+            keys.delete(&key.info.fingerprint)?;
+            cx.message(&format!("Deleted {}.", key.info.fingerprint));
+        }
+        Command::Gnupg(command) => exchange(command, &keys, cx)?,
+    }
+    Ok(Exit::Success)
+}
+
+/// Mentions what the user might not expect, and returns the stored keys.
+fn report_import(import: Import, cx: &Context) -> Vec<Imported> {
+    for skipped in &import.skipped {
+        cx.message(&format!("warning: {}", printable(&skipped.to_string())));
+    }
+    for imported in import.keys.iter().filter(|key| key.new_passphrase) {
+        let name = printable(imported.key.info.name());
+        cx.message(&format!(
+            "The key of {name} now has the passphrase of the imported file."
+        ));
+    }
+    import.keys
+}
+
+type Change =
+    Box<dyn FnOnce(&mut km_pgp::SecretKey, &km_pgp::Password) -> Result<(), km_pgp::key::KeyError>>;
+
+fn question(action: &str, key: &KeyEntry) -> String {
+    format!(
+        "{action} {} ({}) permanently?",
+        printable(key.info.name()),
+        key.info.fingerprint
+    )
+}
+
+fn exchange(command: &Exchange, keys: &KeyStore, cx: &Context) -> Result<()> {
+    let gnupg = Gnupg::new(cx.paths.gnupg());
+    match command {
+        Exchange::List => {
+            #[derive(Serialize)]
+            struct Row<'a> {
+                fingerprint: &'a str,
+                names: &'a [String],
+                secret_key: bool,
+                usable: bool,
+            }
+            let list = gnupg.list()?;
+            let rows: Vec<_> = list
+                .iter()
+                .map(|key| Row {
+                    fingerprint: &key.fingerprint,
+                    names: &key.user_ids,
+                    secret_key: key.secret,
+                    usable: !key.unusable,
+                })
+                .collect();
+            let text: String = list
+                .iter()
+                .map(|key| {
+                    format!(
+                        "{} {:<6} {}\n",
+                        key.fingerprint,
+                        if key.secret { "secret" } else { "public" },
+                        printable(&key.user_ids.join(", "))
+                    )
+                })
+                .collect();
+            cx.out.print(&rows, &text)?;
+        }
+        Exchange::Import {
+            key,
+            secret,
+            source,
+        } => {
+            let imported = if *secret {
+                let text = "Passphrase in GnuPG (empty if there is none): ";
+                let passphrase = source.existing(text, cx.batch)?;
+                let key = gnupg.export_secret(key, Some(&passphrase))?;
+                keys.import(key.expose_secret().as_bytes())?
+            } else {
+                keys.import(&gnupg.export_public(key)?)?
+            };
+            for imported in &report_import(imported, cx) {
+                cx.out
+                    .print(KeyRow::from(&imported.key), &details(&imported.key))?;
+            }
+        }
+        Exchange::Export { key, secret } => {
+            let key = keys.find(key)?;
+            keys.copy_to_gnupg(&gnupg, &key, *secret)?;
+            cx.message(&format!("Copied {} to GnuPG.", key.info.fingerprint));
+        }
+    }
+    Ok(())
+}
