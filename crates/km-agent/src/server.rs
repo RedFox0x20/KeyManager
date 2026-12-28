@@ -7,6 +7,7 @@ use crate::protocol::{Command, HeldKey, Reply, Status, pack, unpack, whole_secon
 use crate::wire::{self, Identity};
 use km_pgp::message::{self, Signer};
 use km_pgp::store::KeyStore;
+#[cfg(unix)]
 use km_platform::fs::create_private_dir;
 use secrecy::{ExposeSecret, SecretString};
 use signature::Signer as _;
