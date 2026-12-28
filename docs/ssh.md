@@ -108,6 +108,9 @@ They read `~/.ssh/config` with all files that it includes.
 - Parts that can apply to other servers, such as `Host *` or `Match user me`, are listed.
   The old key stays until you say that no other server needs it. In scripts, that is the
   option `--accept-unresolved`.
+- The same list names the hosts that `ssh` could not check, with its message. This happens
+  when it rejects the configuration, for example because of an option it does not know.
+  Correct that first, and run the command again.
 - If a key may run only one command (`command=` in `authorized_keys`), nothing is sent
   with it, and you get instructions for changing the server yourself. A `ForceCommand` in
   the settings of the server cannot be seen beforehand, so for such servers use `--skip`.

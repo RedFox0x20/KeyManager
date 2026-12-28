@@ -7,7 +7,7 @@ use km_core::algorithm::SshAlgorithm;
 use km_ssh::authority::{Authorities, Certificate, Kind, Request, Status};
 use km_ssh::login::{Commands, Login};
 use km_ssh::rotation::{
-    Identity, RotationError, Rotations, Step, hosts_with_key, remove_old_key, retire,
+    HostsWithKey, Identity, RotationError, Rotations, Step, hosts_with_key, remove_old_key, retire,
 };
 use km_ssh::session::{Client, Outcome, TestReport};
 use km_ssh::store::{KeyEntry, KeyStore};
@@ -416,7 +416,10 @@ fn a_key_is_replaced_without_losing_access() {
     let hosts = ["test".to_owned(), "elsewhere".to_owned()];
     assert_eq!(
         hosts_with_key(&client, &hosts, &old.path).unwrap(),
-        ["test"]
+        HostsWithKey {
+            found: vec!["test".to_owned()],
+            failed: Vec::new(),
+        }
     );
 
     let secret = SecretString::from("correct horse");

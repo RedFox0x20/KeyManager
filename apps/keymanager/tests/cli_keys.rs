@@ -354,6 +354,44 @@ fn unresolved_parts_of_the_configuration_keep_the_key() {
 }
 
 #[test]
+fn hosts_that_openssh_cannot_check_keep_the_key() {
+    if !have_tools(&["ssh"]) {
+        return;
+    }
+    let home = Home::new();
+    home.ok("ssh generate id --algorithm ed25519 --no-passphrase");
+    let host = "Host web\n  User me\n";
+    home.write("ssh/config", &format!("FutureOption yes\n{host}"));
+    let (code, messages) =
+        home.fail("keys rotate id --to next --no-passphrase --no-hosts --yes --finish");
+    assert_eq!(code, 1);
+    assert!(messages.contains("`web`"), "{messages}");
+    assert!(
+        messages.contains("Bad configuration option: futureoption"),
+        "{messages}"
+    );
+    assert!(home.file("ssh/id").exists());
+
+    // The same without OpenSSH.
+    let output = Command::cargo_bin("keymanager")
+        .unwrap()
+        .env("KEYMANAGER_HOME", home.0.path())
+        .env("PATH", home.0.path())
+        .args(["keys", "rotate", "id", "--no-hosts", "--yes", "--finish"])
+        .output()
+        .unwrap();
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{messages}");
+    assert!(messages.contains("`web`"), "{messages}");
+    assert!(messages.contains("cannot run ssh"), "{messages}");
+    assert!(home.file("ssh/id").exists());
+
+    home.write("ssh/config", host);
+    home.ok("keys rotate id --no-hosts --yes --finish");
+    assert!(home.file("ssh/retired/id").exists());
+}
+
+#[test]
 fn a_key_is_replaced_in_two_steps() {
     if !have_tools(&TOOLS) {
         return;

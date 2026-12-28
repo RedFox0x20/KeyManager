@@ -189,6 +189,24 @@ fn describe(scope: &Scope) -> String {
     }
 }
 
+/// Says which hosts OpenSSH could not check, once for each reason.
+fn describe_failures(failed: impl Iterator<Item = (String, String)>) -> Vec<String> {
+    let mut reasons: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (host, reason) in failed {
+        let host = if host == OTHER_HOST {
+            "hosts that are not named".to_owned()
+        } else {
+            format!("`{host}`")
+        };
+        reasons.entry(reason).or_default().push(host);
+    }
+    let describe = |(reason, hosts): (String, Vec<String>)| {
+        let hosts = hosts.join(", ");
+        format!("OpenSSH could not tell whether it uses this key for {hosts}: {reason}")
+    };
+    reasons.into_iter().map(describe).collect()
+}
+
 impl TreeFile {
     fn is_open(&self, scope: &Scope) -> bool {
         // Inside a file for named hosts, everything is only for them.
@@ -324,8 +342,10 @@ impl Tree {
     /// Finds out where a key is needed. Connects nowhere, and runs no programs
     /// that the configuration names.
     ///
+    /// Hosts for which OpenSSH gives no answer are among the unresolved parts.
+    ///
     /// # Errors
-    /// Fails when OpenSSH cannot be started.
+    /// Fails when a name is not usable.
     pub fn usage(&self, client: &Client, key: &KeyEntry) -> Result<Usage, RotationError> {
         let mut unresolved = self.unresolved.clone();
         // The names, and whether a section for exactly them names the key.
@@ -380,12 +400,17 @@ impl Tree {
                     .to_owned(),
             );
         } else {
-            let all: Vec<_> = names.keys().cloned().collect();
-            for name in hosts_with_key(client, &all, &key.path)? {
+            let unknown = names.iter().filter(|(_, uses)| !**uses);
+            let unknown: Vec<_> = unknown.map(|(name, _)| name.clone()).collect();
+            let named = hosts_with_key(client, &unknown, &key.path)?;
+            for name in named.found {
                 names.insert(name, true);
             }
             let others = hosts_with_key(client, &[OTHER_HOST.to_owned()], &key.path)?;
-            if !others.is_empty() && !names_open_key {
+            unresolved.extend(describe_failures(
+                named.failed.into_iter().chain(others.failed),
+            ));
+            if !others.found.is_empty() && !names_open_key {
                 let text = "OpenSSH tries this key for every host without a key of its own";
                 unresolved.push(text.to_owned());
             }
@@ -486,7 +511,12 @@ mod tests {
         ]);
         let usage = world.usage();
         assert_eq!(usage.hosts, ["b", "c", "d", "e", "other"]);
-        assert_eq!(usage.unresolved, Vec::<String>::new());
+        // OpenSSH itself gives up on files that include each other.
+        assert_eq!(usage.unresolved.len(), 1, "{usage:?}");
+        assert!(
+            usage.unresolved[0].ends_with("Too many recursive configuration includes"),
+            "{usage:?}"
+        );
         assert_eq!(world.tree().files().len(), 5);
     }
 
@@ -532,6 +562,30 @@ mod tests {
             let world = World::new(&[("config", text), ("more", "Host *\n IdentityFile KEY\n")]);
             assert_eq!(world.usage().unresolved, Vec::<String>::new(), "{text}");
         }
+    }
+
+    #[test]
+    fn hosts_are_reported_when_openssh_rejects_the_configuration() {
+        if !km_testkit::have_tools(&["ssh"]) {
+            return;
+        }
+        let world = World::new(&[(
+            "config",
+            "FutureOption yes\nHost web\n  User me\nHost own\n  IdentityFile KEY\n\
+             Host *\n  IdentityFile KEY\n",
+        )]);
+        let usage = world.usage();
+        assert_eq!(usage.hosts, ["own"]);
+        let [open, failed] = &usage.unresolved[..] else {
+            panic!("{usage:?}");
+        };
+        assert!(open.contains("`Host *`"), "{open}");
+        assert!(
+            failed.contains("for `web`, hosts that are not named: "),
+            "{failed}"
+        );
+        assert!(failed.contains("line 1: Bad configuration option: futureoption"));
+        assert!(!failed.contains("own"), "{failed}");
     }
 
     #[test]

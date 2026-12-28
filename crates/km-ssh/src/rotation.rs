@@ -347,33 +347,59 @@ pub(crate) fn means_key(value: &str, key: &Path) -> bool {
     file == key || real(&file).is_some_and(|file| Some(file) == real(key))
 }
 
+/// For which hosts OpenSSH would use a key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostsWithKey {
+    /// Hosts for which it uses the key.
+    pub found: Vec<String>,
+    /// Hosts for which it gave no answer, each with the reason.
+    pub failed: Vec<(String, String)>,
+}
+
 /// Finds out for which of the hosts OpenSSH would use a key. This only reads
 /// the configuration and connects nowhere.
 ///
 /// # Errors
-/// Fails when a name is not usable or OpenSSH cannot be started.
+/// Fails when a name is not usable.
 pub fn hosts_with_key(
     client: &Client,
     hosts: &[String],
     key: &Path,
-) -> Result<Vec<String>, RotationError> {
-    let mut found = Vec::new();
+) -> Result<HostsWithKey, RotationError> {
+    let mut result = HostsWithKey::default();
     for host in hosts {
-        let output = background_command("ssh")
-            .arg("-G")
-            .args(client.arguments(host)?)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(SessionError::Start)?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        let mut files = text
-            .lines()
-            .filter_map(|line| line.strip_prefix("identityfile "));
-        if files.any(|file| means_key(file.trim(), key)) {
-            found.push(host.clone());
+        match uses_key(client.arguments(host)?, key) {
+            Ok(true) => result.found.push(host.clone()),
+            Ok(false) => {}
+            Err(reason) => result.failed.push((host.clone(), reason)),
         }
     }
-    Ok(found)
+    Ok(result)
+}
+
+/// Asks OpenSSH whether it would use a key. The error is for the user.
+fn uses_key(arguments: Vec<OsString>, key: &Path) -> Result<bool, String> {
+    let output = background_command("ssh")
+        .arg("-G")
+        .args(arguments)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| SessionError::Start(error).to_string())?;
+    if !output.status.success() {
+        let messages = String::from_utf8_lossy(&output.stderr);
+        let lines = messages.lines().map(str::trim);
+        let lines: Vec<_> = lines.filter(|line| !line.is_empty()).collect();
+        return Err(if lines.is_empty() {
+            format!("ssh failed ({})", output.status)
+        } else {
+            lines.join("; ")
+        });
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut files = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("identityfile "));
+    Ok(files.any(|file| means_key(file.trim(), key)))
 }
 
 /// Replaces the old key in a configuration file, in the sections for which
