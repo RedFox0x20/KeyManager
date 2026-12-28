@@ -273,6 +273,9 @@ impl OpenPgp {
                 }
             }
             let (symbol, state) = match key.secret {
+                SecretPart::Encrypted if key.partly_open => {
+                    (icon::LOCK_KEY_OPEN, "Only partly protected by a passphrase")
+                }
                 SecretPart::Encrypted => (icon::LOCK_KEY, "Protected by a passphrase"),
                 SecretPart::Unencrypted => (icon::LOCK_KEY_OPEN, "No passphrase"),
                 SecretPart::Missing if !key.on_card.is_empty() => {
@@ -529,6 +532,12 @@ fn details(ui: &mut Ui, key: &KeyEntry) {
     ui.label(RichText::new(grouped(&info.fingerprint)).monospace());
     if key.secret == SecretPart::Unencrypted {
         ui.label("This key has no passphrase. Anyone who copies the file can use it.");
+    }
+    if key.partly_open {
+        ui.label(
+            "Only some parts of this key have a passphrase. Anyone who copies the file can use \
+             the others. Change the passphrase to protect all of them.",
+        );
     }
     if key.offline_primary {
         ui.label(
@@ -920,7 +929,7 @@ fn export(
         ui.checkbox(secret, "Save the secret key");
     }
     if *secret {
-        let warning = if key.secret == SecretPart::Encrypted {
+        let warning = if key.is_protected() {
             "Keep this file to yourself. It has the same passphrase as the key."
         } else {
             "Keep this file to yourself. Anyone who gets it can use the key."

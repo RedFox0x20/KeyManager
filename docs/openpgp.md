@@ -11,6 +11,11 @@ A new key expires after three years; you can extend it at any time. A revocation
 with every new key. With it you can declare the key invalid, even after you lost the
 passphrase. Whoever has that file can revoke your key, so keep it private.
 
+A secret key whose parts are only partly protected by a passphrase cannot be imported. Set one
+passphrase for the whole key in the program that it comes from, then export it again. If such a
+key is already here, the list says `partly-encrypted`, and `keymanager pgp passwd KEY` protects
+all of it.
+
 ## Sign and verify
 
     keymanager sign report.pdf                 # writes report.pdf.asc

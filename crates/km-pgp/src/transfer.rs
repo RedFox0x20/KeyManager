@@ -1,6 +1,6 @@
 //! Reading key files and combining what two files say about the same key.
 
-use crate::edit::{SecretHalf, secret_halves};
+use crate::edit::{SecretHalf, has_locked, has_open};
 use crate::info::hex;
 use crate::key::KeyError;
 use pgp::armor::Dearmor;
@@ -182,14 +182,10 @@ pub fn merge(old: PublicOrSecret, new: PublicOrSecret) -> Result<Merged, KeyErro
     let key = match (old, new) {
         (PublicOrSecret::Secret(mut old), PublicOrSecret::Secret(mut new)) => {
             let (ours, theirs) = (secrets(&old), secrets(&new));
-            let locked =
-                |key: &SignedSecretKey| secret_halves(key).any(|s| s.params().is_encrypted());
-            let open =
-                |key: &SignedSecretKey| secret_halves(key).any(|s| !s.params().is_encrypted());
-            if theirs.is_subset(&ours) || (!locked(&old) && !locked(&new)) {
+            if theirs.is_subset(&ours) || (!has_locked(&old) && !has_locked(&new)) {
                 merge_into_secret(&mut old, PublicOrSecret::Secret(new));
                 PublicOrSecret::Secret(old)
-            } else if ours.is_subset(&theirs) && (!locked(&old) || !open(&new)) {
+            } else if ours.is_subset(&theirs) && (!has_locked(&old) || !has_open(&new)) {
                 new_protection = !ours.is_empty();
                 merge_into_secret(&mut new, PublicOrSecret::Secret(old));
                 PublicOrSecret::Secret(new)

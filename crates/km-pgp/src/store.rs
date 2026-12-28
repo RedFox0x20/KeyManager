@@ -95,7 +95,8 @@ impl StoreError {
 pub enum SecretPart {
     /// Only the public key is here.
     Missing,
-    /// Protected by a passphrase.
+    /// At least one part needs a passphrase. See [`KeyEntry::partly_open`] for
+    /// whether all of them do.
     Encrypted,
     /// Readable by anyone who obtains the file.
     Unencrypted,
@@ -106,8 +107,11 @@ pub enum SecretPart {
 pub struct KeyEntry {
     /// What the key says about itself.
     pub info: KeyInfo,
-    /// Protection of the secret key.
+    /// Protection of the secret key. Tells whether to ask for a passphrase.
     pub secret: SecretPart,
+    /// Whether some secret parts have no passphrase although others have one.
+    /// Such keys are no longer imported, but may be here already.
+    pub partly_open: bool,
     /// Whether only secret subkeys are here. Changing names, dates or subkeys
     /// needs the primary key, which some people keep offline.
     pub offline_primary: bool,
@@ -123,6 +127,12 @@ impl KeyEntry {
     /// Whether a secret is here, or on a card that this key names.
     pub const fn has_secret(&self) -> bool {
         !matches!(self.secret, SecretPart::Missing) || !self.on_card.is_empty()
+    }
+
+    /// Whether every secret part that is here needs a passphrase, so that a
+    /// copy of the file is useless without it.
+    pub const fn is_protected(&self) -> bool {
+        matches!(self.secret, SecretPart::Encrypted) && !self.partly_open
     }
 }
 
@@ -179,19 +189,19 @@ pub struct KeyStore {
     dir: PathBuf,
 }
 
+/// Whether some secret parts have a passphrase and others have none.
+fn is_partly_open(key: &PublicOrSecret) -> bool {
+    matches!(key, PublicOrSecret::Secret(key) if edit::has_locked(key) && edit::has_open(key))
+}
+
 fn describe(key: &PublicOrSecret) -> Option<KeyEntry> {
-    let mut offline_primary = false;
-    let mut secret = SecretPart::Missing;
-    if let PublicOrSecret::Secret(key) = key
-        && let Some(first) = edit::secret_halves(key).next()
-    {
-        offline_primary = !key.primary_key.is_here();
-        secret = if first.params().is_encrypted() {
-            SecretPart::Encrypted
-        } else {
-            SecretPart::Unencrypted
-        };
-    }
+    let secret = match key {
+        PublicOrSecret::Secret(key) if edit::has_locked(key) => SecretPart::Encrypted,
+        PublicOrSecret::Secret(key) if edit::has_open(key) => SecretPart::Unencrypted,
+        _ => SecretPart::Missing,
+    };
+    let offline_primary = secret != SecretPart::Missing
+        && matches!(key, PublicOrSecret::Secret(key) if !key.primary_key.is_here());
     let on_card = match key {
         PublicOrSecret::Secret(key) => card::parts(key),
         PublicOrSecret::Public(_) => Vec::new(),
@@ -200,6 +210,7 @@ fn describe(key: &PublicOrSecret) -> Option<KeyEntry> {
     Some(KeyEntry {
         info,
         secret,
+        partly_open: is_partly_open(key),
         offline_primary,
         on_card,
         own: false,
@@ -478,14 +489,21 @@ impl KeyStore {
     fn import_key(&self, fingerprint: &str, key: PublicOrSecret) -> Result<Imported, StoreError> {
         // The key may consist of a revocation only, so check it after combining
         // it with what is known.
+        let mut known = false;
         let (key, new, new_passphrase) = match self.load(fingerprint) {
             Ok(old) => {
+                known = is_partly_open(&old);
                 let merged = merge(old, key)?;
                 (merged.key, false, merged.new_protection)
             }
             Err(StoreError::NotFound(_)) => (key, true, false),
             Err(error) => return Err(error),
         };
+        // A key that is already like this must still accept news, such as a
+        // revocation.
+        if is_partly_open(&key) && !known {
+            return Err(KeyError::PartlyProtected.into());
+        }
         Ok(Imported {
             key: self.save(&key)?,
             new,
@@ -1000,6 +1018,74 @@ mod tests {
         );
         mine.change_passphrase(id(&key), Some(&new), Some(&old))
             .unwrap();
+    }
+
+    /// The secret key as text, with a passphrase for only the primary key or
+    /// only the subkeys.
+    fn partly_protected(store: &KeyStore, id: &str, primary: bool) -> String {
+        let mut key = store.secret_key(id).unwrap();
+        let (mut rng, password) = (rand::rng(), Password::from("pw"));
+        if primary {
+            key.primary_key.set_password(&mut rng, &password).unwrap();
+        } else {
+            for subkey in &mut key.secret_subkeys {
+                subkey.key.set_password(&mut rng, &password).unwrap();
+            }
+        }
+        key.to_armored_string(ArmorOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn partly_protected_key_is_not_imported() {
+        for primary in [true, false] {
+            let ((_a, mine), (_b, theirs)) = (store(), store());
+            let key = mine.generate(FAST, ME, None, None).unwrap();
+            let text = partly_protected(&mine, id(&key), primary);
+            let public = mine.export_public(id(&key)).unwrap();
+            // Both as a new key and as an addition to its public half.
+            for _ in 0..2 {
+                let error = theirs.import(text.as_bytes()).unwrap_err();
+                assert!(
+                    matches!(error, StoreError::Key(KeyError::PartlyProtected)),
+                    "{error}"
+                );
+                theirs.import(public.as_bytes()).unwrap();
+            }
+            assert_eq!(theirs.list().unwrap().keys[0].secret, SecretPart::Missing);
+        }
+    }
+
+    #[test]
+    fn stored_key_with_partial_protection_is_shown_and_can_be_repaired() {
+        for primary in [true, false] {
+            let (_dir, store) = store();
+            let key = store.generate(FAST, ME, None, None).unwrap();
+            let public = store.export_public(id(&key)).unwrap();
+            let text = partly_protected(&store, id(&key), primary);
+            std::fs::write(store.path(id(&key), SECRET), text).unwrap();
+            let entry = store.find(id(&key)).unwrap();
+            // Something needs the passphrase, so the user must be asked.
+            assert_eq!(entry.secret, SecretPart::Encrypted);
+            assert!(entry.partly_open && !entry.is_protected());
+            store.import(public.as_bytes()).unwrap();
+            let (old, new) = (secret("pw"), secret("new"));
+            let change = |old| store.change_passphrase(id(&key), Some(old), Some(&new));
+            assert!(change(&new).is_err());
+            let entry = change(&old).unwrap();
+            assert!(entry.is_protected());
+        }
+    }
+
+    #[test]
+    fn missing_parts_do_not_count_as_unprotected() {
+        let (_dir, store) = store();
+        let key = store.generate(FAST, ME, None, Some(&secret("pw"))).unwrap();
+        for part in [&key.info.subkeys[0].fingerprint, &key.info.fingerprint] {
+            let parts = std::slice::from_ref(part);
+            let entry = store.move_to_card(id(&key), &[0; 16], parts).unwrap();
+            assert!(!entry.partly_open);
+        }
+        assert_eq!(store.find(id(&key)).unwrap().secret, SecretPart::Missing);
     }
 
     #[test]

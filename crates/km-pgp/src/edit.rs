@@ -115,6 +115,16 @@ pub(crate) fn secret_halves(key: &SignedSecretKey) -> impl Iterator<Item = &dyn 
         .filter(|half| half.is_here())
 }
 
+/// Whether a secret part is here that needs a passphrase.
+pub(crate) fn has_locked(key: &SignedSecretKey) -> bool {
+    secret_halves(key).any(|half| half.params().is_encrypted())
+}
+
+/// Whether a secret part is here that anyone can read.
+pub(crate) fn has_open(key: &SignedSecretKey) -> bool {
+    secret_halves(key).any(|half| !half.params().is_encrypted())
+}
+
 /// The primary key or a subkey, with its secret half.
 #[derive(Debug, Clone)]
 pub enum SecretPacket {
@@ -138,6 +148,9 @@ pub(crate) fn secret_packet(key: &SignedSecretKey, part: &str) -> Option<SecretP
 
 /// Checks the passphrase and turns it into the form the library needs.
 ///
+/// If only some parts have a passphrase, it is checked with one of those. The
+/// library ignores it for the others.
+///
 /// # Errors
 /// Fails when a passphrase is missing or wrong, or no secret part is here.
 pub fn unlock(
@@ -145,7 +158,8 @@ pub fn unlock(
     passphrase: Option<&SecretString>,
 ) -> Result<Password, KeyError> {
     secret_halves(key)
-        .next()
+        .find(|half| half.params().is_encrypted())
+        .or_else(|| secret_halves(key).next())
         .ok_or(KeyError::Elsewhere)?
         .unlock_with(passphrase)
 }

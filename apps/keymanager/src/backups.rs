@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use km_backup::archive::{Backup, Created, Places, Restored};
 use km_backup::paper::{self, Page};
 use km_backup::shares::{MAX_SHARES, Share, combine, read_all};
-use km_pgp::store::{KeyStore, SecretPart};
+use km_pgp::store::KeyStore;
 use km_platform::fs::{Existing, is_same_file, write_private};
 use km_platform::paths::Paths;
 use km_ssh::authority::Authorities;
@@ -222,7 +222,7 @@ pub fn key_page(paths: &Paths, key: &PaperKey) -> Result<Page> {
             (
                 format!("OpenPGP key of {}", printable(entry.info.name())),
                 Zeroizing::new(text.expose_secret().to_owned()),
-                entry.secret == SecretPart::Encrypted,
+                entry.is_protected(),
             )
         }
         PaperKey::File(path) => {

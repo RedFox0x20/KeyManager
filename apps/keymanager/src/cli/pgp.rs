@@ -234,9 +234,10 @@ pub fn print_key(key: &KeyEntry, out: &Output) -> Result<()> {
     out.print(KeyRow::from(key), &details(key))
 }
 
-const fn secret_state(secret: SecretPart) -> &'static str {
-    match secret {
+const fn secret_state(key: &KeyEntry) -> &'static str {
+    match key.secret {
         SecretPart::Missing => "missing",
+        SecretPart::Encrypted if key.partly_open => "partly-encrypted",
         SecretPart::Encrypted => "encrypted",
         SecretPart::Unencrypted => "unencrypted",
     }
@@ -263,7 +264,7 @@ impl<'a> From<&'a KeyEntry> for KeyRow<'a> {
             created: info.created,
             expires: info.expires,
             revocation: info.revoked.as_deref(),
-            secret_key: secret_state(key.secret),
+            secret_key: secret_state(key),
             own: key.own,
             card: card_of(key, &info.fingerprint),
             names: info
@@ -296,7 +297,7 @@ impl<'a> From<&'a KeyEntry> for KeyRow<'a> {
 const fn list_state(key: &KeyEntry) -> &'static str {
     match key.secret {
         SecretPart::Missing if !key.on_card.is_empty() => "on card",
-        secret => secret_state(secret),
+        _ => secret_state(key),
     }
 }
 
@@ -304,7 +305,7 @@ fn line(key: &KeyEntry) -> String {
     let info = &key.info;
     let strength = info.strength.map_or("Unknown", |s| s.label());
     format!(
-        "{} {:<12} {:<8} {:<12} {}\n",
+        "{} {:<12} {:<8} {:<16} {}\n",
         info.fingerprint,
         strength,
         status(info.status(now())),

@@ -50,6 +50,13 @@ pub enum KeyError {
          secret key instead, protected by a passphrase"
     )]
     MixedProtection,
+    /// Some secret parts of a key are encrypted and others are not.
+    #[error(
+        "only some parts of the secret key have a passphrase, so the others would be stored \
+         without protection; set one passphrase for the whole key in the program that it comes \
+         from, then export it again"
+    )]
+    PartlyProtected,
     /// The key parameters do not fit together.
     #[error("invalid key parameters: {0}")]
     Parameters(String),
