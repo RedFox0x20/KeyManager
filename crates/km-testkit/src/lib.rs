@@ -23,17 +23,25 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
-/// Reports whether every tool is available.
+/// Reports whether every tool is available for a cross-check.
+///
+/// `KM_REQUIRE_INTEROP=0` skips all cross-checks. Systems may have tools that are
+/// too old for post-quantum keys, where finding them is not enough.
 ///
 /// # Panics
 /// Panics when a tool is missing and `KM_REQUIRE_INTEROP=1` is set, as it is in
 /// the development shell, so a cross-check is never skipped unnoticed there.
 pub fn have_tools(names: &[&str]) -> bool {
+    let setting = std::env::var("KM_REQUIRE_INTEROP");
+    if setting.as_deref() == Ok("0") {
+        eprintln!("SKIPPED: KM_REQUIRE_INTEROP=0 turns off checks with {names:?}");
+        return false;
+    }
     let missing: Vec<_> = names.iter().filter(|n| find_tool(n).is_none()).collect();
     if missing.is_empty() {
         return true;
     }
-    let required = std::env::var("KM_REQUIRE_INTEROP").is_ok_and(|v| v == "1");
+    let required = setting.as_deref() == Ok("1");
     assert!(!required, "missing reference tools: {missing:?}");
     eprintln!("SKIPPED: missing reference tools: {missing:?}");
     false

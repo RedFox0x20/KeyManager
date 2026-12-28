@@ -63,9 +63,11 @@ jobs:
           cmd-format: nix develop --command {0}
       - run: nix develop --command cargo test --workspace --all-features --locked
 
-  # Reference tools on the runners vary in version, so the checks that need
-  # them belong to the job above.
+  # Reference tools on the runners vary in version, and many are too old for
+  # post-quantum keys, so the checks that need them belong to the job above.
   platforms:
+    env:
+      KM_REQUIRE_INTEROP: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -80,10 +82,14 @@ jobs:
         run: sudo apt-get update && sudo apt-get install --yes libpcsclite-dev
       - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
-      - run: cargo +stable test --workspace --locked --lib --bins
-      - run: cargo +stable test --package keymanager --locked --tests
+      - run: cargo +stable test --workspace --locked --lib --bins --no-fail-fast
+      # Also after a failure above, so that one run shows all problems.
+      - if: ${{ !cancelled() }}
+        run: cargo +stable test --package keymanager --locked --test '*' --no-fail-fast
 
   command-line-only:
+    env:
+      KM_REQUIRE_INTEROP: "0"
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -94,4 +100,4 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
       - run: cargo +stable clippy --package keymanager --all-targets --no-default-features --locked -- -D warnings
-      - run: cargo +stable test --package keymanager --no-default-features --locked
+      - run: cargo +stable test --package keymanager --no-default-features --locked --no-fail-fast

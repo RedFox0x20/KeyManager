@@ -148,9 +148,10 @@ file. Release builds leave this feature out:
     env -u DISPLAY -u WAYLAND_DISPLAY -u SSH_AUTH_SOCK KEYMANAGER_HOME=/tmp/sample \
         cargo run --features offscreen -- gui --render hosts.png --step click:Hosts
 
-The application is in `apps/`, its libraries are in `crates/`. Tests compare our
-results with the programs named above. In the development shell a
-missing reference tool is an error; elsewhere those tests are skipped with a
-message. All tests use temporary directories instead of your own keys. One test of agent
-forwarding makes `sshd` create a socket in `~/.ssh/agent` for a moment, because its place
-cannot be changed.
+The application is in `apps/`, its libraries are in `crates/`. Tests compare our results
+with the programs named above. In the development shell a missing reference tool is an
+error; elsewhere those tests are skipped with a message. Tools that are too old for
+post-quantum keys make them fail; set `KM_REQUIRE_INTEROP=0` there to skip them all. All
+tests use temporary directories instead of your own keys. One test of agent forwarding
+makes `sshd` create a socket in `~/.ssh/agent` for a moment, because its place cannot be
+changed.
