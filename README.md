@@ -102,7 +102,8 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
   systemd, OpenRC, runit, s6 and dinit. They are off by default. See
   [Start it when you log in](docs/git-signing.md#start-it-when-you-log-in).
 - Through a connection with agent forwarding, another computer can ask for
-  signatures, but cannot add, remove or list keys with their limits.
+  signatures with SSH keys, but not with OpenPGP keys, and cannot add, remove or list
+  keys with their limits.
 - The graphical toolkit handles typed passphrases in ordinary memory. They are
   erased as far as possible, but copies cannot be ruled out.
 

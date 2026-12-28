@@ -35,9 +35,15 @@ Possible limits:
 | Option | Effect |
 |---|---|
 | `--approval ask` | asks for every signature |
-| `--approval 15` | one approval holds for 15 minutes |
+| `--approval 15` | one approval holds for 15 minutes, for the same program and purpose |
 | `--lifetime 60` | forgets the key after 60 minutes; `never` keeps it while the agent runs |
 | `--only git` | refuses other uses, such as logging in |
+
+Another computer that you reach with agent forwarding needs your approval each time, also
+with `--approval 15`. It gets no OpenPGP signatures.
+
+The limits stay when another program adds the same key again, as `ssh` does with
+`AddKeysToAgent`. To change them, add the key again with `keymanager agent add`.
 
 `keymanager agent lock` stops all use until `unlock`.
 

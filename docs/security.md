@@ -40,9 +40,12 @@ The badge next to an algorithm says where you stand:
   the requesting program is only information, not proof.
 - **Typed passphrases** pass through the memory of the graphical toolkit. They are erased as
   far as possible, but copies cannot be ruled out.
+- **The memory of the agent** is kept out of crash reports, and on Linux other programs of
+  yours cannot read it. This does not stop the administrator.
 - **Swap and hibernation** can write memory to the disk. Encrypt the disk.
 - **Agent forwarding** lets the administrator of the other computer use your keys while you
-  are connected, within the limits you set.
+  are connected, within the limits you set. A key that needs approval asks each time then,
+  and OpenPGP keys cannot be used from there.
 - **Deleting a file** does not erase it from backups, snapshots or flash storage.
 - **The program has not been reviewed** by an independent party. Its results are tested
   against OpenSSH, GnuPG, Sequoia and OpenSSL, which finds mistakes in formats but not every

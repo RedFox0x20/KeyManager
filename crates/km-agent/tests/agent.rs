@@ -241,6 +241,39 @@ fn answer_holds_for_the_chosen_time() {
 }
 
 #[test]
+fn key_that_is_added_again_keeps_its_limits() {
+    if !have_tools(&["ssh-add", "ssh-keygen", "id"]) {
+        return;
+    }
+    let agent = Agent::start();
+    // Writes the key to a file, from which `ssh-add` takes it.
+    write_certified(&agent, SshAlgorithm::Ed25519);
+    let text = std::fs::read(agent.sandbox.path().join("id")).unwrap();
+    let key = PrivateKey::from_openssh(&text).unwrap();
+    let policy = Policy {
+        approval: Approval::Ask,
+        lifetime: Some(Duration::from_secs(600)),
+        ..only("git")
+    };
+    let add = |policy| agent.client().add_ssh("id", &key, None, policy).unwrap();
+    add(policy);
+    let added = agent.run("ssh-add", "-t 5000 id", b"");
+    assert!(added.status.success(), "{added:?}");
+    let held = agent.client().status().unwrap().keys;
+    // The key and its certificate.
+    assert_eq!(held.len(), 2, "{held:?}");
+    for key in held {
+        assert_eq!(key.policy.approval, Approval::Ask);
+        assert_eq!(key.policy.only, ["git"]);
+        assert!(key.policy.lifetime.unwrap() <= Duration::from_secs(600));
+    }
+    // Our own client can lift them.
+    add(Policy::default());
+    let held = agent.client().status().unwrap().keys;
+    assert_eq!(held[0].policy, Policy::default());
+}
+
+#[test]
 fn key_disappears_when_its_time_is_over() {
     let agent = Agent::start();
     let policy = Policy {

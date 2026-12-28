@@ -14,8 +14,21 @@ pub enum Approval {
     Always,
     /// The user is asked each time.
     Ask,
-    /// The user is asked, and the answer holds for this long.
+    /// The user is asked, and the answer holds for this long. It covers the same
+    /// purpose for the same program on this computer.
     Remember(Duration),
+}
+
+impl Approval {
+    /// The one of the two that asks more often.
+    #[must_use]
+    pub fn stricter(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Ask, _) | (_, Self::Ask) => Self::Ask,
+            (Self::Remember(one), Self::Remember(two)) => Self::Remember(one.min(two)),
+            (Self::Always, limited) | (limited, Self::Always) => limited,
+        }
+    }
 }
 
 /// Limits on a key in the agent.
@@ -191,6 +204,21 @@ mod tests {
             Purpose::Signature("git".to_owned())
         );
         assert_eq!(Purpose::of(&login()), Purpose::Login("me".to_owned()));
+    }
+
+    #[test]
+    fn stricter_approval_asks_more_often() {
+        let minutes = |n: u64| Approval::Remember(Duration::from_secs(n * 60));
+        for (one, two, stricter) in [
+            (Approval::Always, Approval::Ask, Approval::Ask),
+            (Approval::Always, minutes(5), minutes(5)),
+            (minutes(15), minutes(5), minutes(5)),
+            (minutes(5), Approval::Ask, Approval::Ask),
+            (Approval::Always, Approval::Always, Approval::Always),
+        ] {
+            assert_eq!(one.stricter(two), stricter);
+            assert_eq!(two.stricter(one), stricter);
+        }
     }
 
     #[test]

@@ -23,7 +23,7 @@ use ssh_agent_lib::ssh_encoding::{Decode, Decoder, Encode};
 use ssh_key::private::{EcdsaKeypair, KeypairData, RsaKeypair};
 use ssh_key::public::{EcdsaPublicKey, KeyData};
 use ssh_key::{Certificate, HashAlg, PrivateKey, PublicKey, Signature};
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -36,6 +36,8 @@ use tokio::sync::Notify;
 const CLEANING: Duration = Duration::from_secs(5);
 /// Wait before another attempt to find out when the screen is locked.
 const RETRY: Duration = Duration::from_secs(5);
+/// Wait before the next connection after one failed.
+const BREAK: Duration = Duration::from_millis(200);
 /// Wait after a wrong password for unlocking.
 const PENALTY: Duration = Duration::from_secs(1);
 
@@ -108,6 +110,13 @@ enum Secret {
     Pgp(Arc<Signer>),
 }
 
+/// A yes of the user that still holds. It covers only what the question named.
+struct Approved {
+    purpose: Purpose,
+    program: Option<String>,
+    until: Deadline,
+}
+
 struct Held {
     /// How the protocol names it: the public key or the certificate. For an
     /// OpenPGP key, its fingerprint.
@@ -119,7 +128,9 @@ struct Held {
     secret: Secret,
     policy: Policy,
     expires: Option<Deadline>,
-    approved: Option<Deadline>,
+    approved: Vec<Approved>,
+    /// Whether our own client added it, and so chose its limits.
+    own: bool,
 }
 
 impl Held {
@@ -145,7 +156,8 @@ impl Held {
             secret: self.secret.clone(),
             policy: self.policy.clone(),
             expires: self.expires,
-            approved: None,
+            approved: Vec::new(),
+            own: self.own,
         })
     }
 
@@ -158,7 +170,26 @@ impl Held {
             secret,
             expires: policy.lifetime.and_then(Deadline::after),
             policy,
-            approved: None,
+            approved: Vec::new(),
+            own: true,
+        }
+    }
+
+    /// Takes over the limits of the same key that is here already. Otherwise,
+    /// a program that adds it again, as ssh does by itself with
+    /// `AddKeysToAgent`, would lift them.
+    fn keep_limits(&mut self, old: &Self) {
+        self.policy.approval = self.policy.approval.stricter(old.policy.approval);
+        if self.policy.only.is_empty() {
+            self.policy.only.clone_from(&old.policy.only);
+        }
+        // Other programs may give their own keys more time, like in OpenSSH.
+        if old.own {
+            self.own = true;
+            self.expires = match (self.expires, old.expires) {
+                (Some(new), Some(old)) if new.left() < old.left() => Some(new),
+                (new, old) => old.or(new),
+            };
         }
     }
 
@@ -203,6 +234,17 @@ impl State {
         let before = self.keys.len();
         self.keys.retain(|key| key.fingerprint != fingerprint);
         self.keys.len() != before
+    }
+
+    /// Adds a key from another program, which cannot lift limits.
+    fn add_foreign(&mut self, mut key: Held) {
+        // The key may be here with a certificate, without one, or both.
+        for old in &self.keys {
+            if old.fingerprint == key.fingerprint {
+                key.keep_limits(old);
+            }
+        }
+        self.add(key);
     }
 
     fn find(&mut self, id: &[u8]) -> Option<&mut Held> {
@@ -259,7 +301,7 @@ impl Shared {
 
     /// The key, unless the agent is locked or the key has another purpose.
     /// Also tells whether the user has to be asked.
-    fn lookup(&self, id: &[u8], purpose: &Purpose) -> Result<Found, String> {
+    fn lookup(&self, id: &[u8], purpose: &Purpose, from: &Origin) -> Result<Found, String> {
         let mut state = self.state();
         if state.locked.is_some() {
             return Err("the agent is locked".to_owned());
@@ -269,19 +311,31 @@ impl Shared {
             let only = key.policy.only.join(", ");
             return Err(format!("the key may be used only for: {only}"));
         }
-        let remembered = key.approved.is_some_and(|end| !end.is_over());
+        let remembered = key.approved.iter().any(|approved| {
+            approved.purpose == *purpose
+                && approved.program == from.program
+                && !approved.until.is_over()
+        });
         Ok(Found {
             name: key.name.clone(),
             fingerprint: key.fingerprint.clone(),
             secret: key.secret.clone(),
             ask: match key.policy.approval {
                 Approval::Always => None,
+                // Nobody can tell which program on the other computer asks.
+                Approval::Remember(_) if from.forwarded => Some(None),
                 Approval::Remember(_) if remembered => None,
                 Approval::Ask => Some(None),
                 Approval::Remember(time) => Some(Some(time)),
             },
         })
     }
+}
+
+/// Where a request comes from.
+struct Origin {
+    program: Option<String>,
+    forwarded: bool,
 }
 
 struct Found {
@@ -335,8 +389,25 @@ fn peer(_: &tokio::net::windows::named_pipe::NamedPipeServer) -> Peer {
 
 /// Serves programs until the socket fails.
 async fn listen(mut listener: Listener, shared: Arc<Shared>) -> io::Result<()> {
+    let mut failing = false;
     loop {
-        let mut stream = ListeningSocket::accept(&mut listener).await?;
+        let mut stream = match ListeningSocket::accept(&mut listener).await {
+            Ok(stream) => stream,
+            // The socket itself is unusable.
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => return Err(error),
+            // For example, too many files are open. That passes, but the keys
+            // would be lost with the agent.
+            Err(error) => {
+                if !failing {
+                    // Nobody may be left to read this, which is no reason to end.
+                    let _ = writeln!(io::stderr(), "error: cannot accept a connection: {error}");
+                }
+                failing = true;
+                tokio::time::sleep(BREAK).await;
+                continue;
+            }
+        };
+        failing = false;
         let mut connection = Connection {
             shared: Arc::clone(&shared),
             peer: peer(&stream),
@@ -374,13 +445,17 @@ impl Connection {
         if self.peer.stranger {
             return Err("this is the agent of another user".to_owned());
         }
-        let found = shared.lookup(id, &purpose)?;
+        let from = Origin {
+            program: self.peer.program.clone(),
+            forwarded: self.forwarded,
+        };
+        let found = shared.lookup(id, &purpose, &from)?;
         if found.ask.is_none() {
             return Ok(found.secret);
         }
         let _turn = shared.asking.lock().await;
         // The answer to the question before may cover this one as well.
-        let found = shared.lookup(id, &purpose)?;
+        let found = shared.lookup(id, &purpose, &from)?;
         let Some(remember) = found.ask else {
             return Ok(found.secret);
         };
@@ -388,8 +463,8 @@ impl Connection {
             key: found.name,
             fingerprint: found.fingerprint,
             purpose: purpose.clone(),
-            program: self.peer.program.clone(),
-            forwarded: self.forwarded,
+            program: from.program.clone(),
+            forwarded: from.forwarded,
             remember,
         };
         let approver = Arc::clone(&shared.approver);
@@ -398,9 +473,16 @@ impl Connection {
             return Err("the use of the key was not approved".to_owned());
         }
         // Meanwhile, the agent may have been locked, or the time be over.
-        let found = shared.lookup(id, &purpose)?;
-        if let (Some(time), Some(key)) = (remember, shared.state().find(id)) {
-            key.approved = Deadline::after(time);
+        let found = shared.lookup(id, &purpose, &from)?;
+        if let (Some(until), Some(key)) =
+            (remember.and_then(Deadline::after), shared.state().find(id))
+        {
+            key.approved.retain(|approved| !approved.until.is_over());
+            key.approved.push(Approved {
+                purpose,
+                program: from.program,
+                until,
+            });
         }
         Ok(found.secret)
     }
@@ -493,6 +575,12 @@ impl Connection {
 
     async fn command(&mut self, command: Command) -> Result<Reply, String> {
         if let Command::SignPgp { fingerprint, data } = command {
+            // Unlike with SSH, no format shows what the data is for, and
+            // forwarding is meant for logging in.
+            if self.forwarded {
+                let text = "OpenPGP keys sign only for programs on the computer of the agent";
+                return Err(text.to_owned());
+            }
             let signature = self.sign_pgp(&fingerprint, data).await?;
             return Ok(Reply::Signature(signature));
         }
@@ -604,7 +692,8 @@ impl Connection {
             // Alone: other programs send only this when they want only this.
             held = held.certified(&certificate).map_err(AgentError::other)?;
         }
-        self.shared.state().add(held);
+        held.own = false;
+        self.shared.state().add_foreign(held);
         Ok(())
     }
 
@@ -1016,4 +1105,122 @@ pub fn run(
     // A question that is still open must not keep the program running.
     runtime.shutdown_background();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Agrees to everything and counts the questions.
+    #[derive(Default)]
+    struct User(Mutex<Vec<Request>>);
+
+    impl Approver for User {
+        fn approve(&self, request: &Request) -> bool {
+            self.0.lock().unwrap().push(request.clone());
+            true
+        }
+    }
+
+    const ID: &[u8] = b"key";
+
+    /// Shared state with one key, for which an answer holds for an hour.
+    fn agent() -> (Arc<Shared>, Arc<User>) {
+        let user = Arc::new(User::default());
+        let pair = ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]);
+        let secret = Secret::Ssh(Arc::new(PrivateKey::from(pair)));
+        let policy = Policy {
+            approval: Approval::Remember(Duration::from_secs(3600)),
+            ..Policy::default()
+        };
+        let mut state = State::default();
+        state.add(Held::new(
+            ID.to_vec(),
+            "laptop".to_owned(),
+            "fingerprint".to_owned(),
+            secret,
+            policy,
+        ));
+        let shared = Shared {
+            state: Mutex::new(state),
+            openpgp: KeyStore::new(PathBuf::from("/nonexistent")),
+            socket: PathBuf::from("/nonexistent"),
+            others: Mutex::default(),
+            approver: Arc::clone(&user) as Arc<dyn Approver>,
+            preferences: Box::new(Preferences::default),
+            misses_lock: AtomicBool::new(false),
+            asking: tokio::sync::Mutex::default(),
+            stop: Notify::new(),
+        };
+        (Arc::new(shared), user)
+    }
+
+    fn connect(shared: &Arc<Shared>, program: &str, forwarded: bool) -> Connection {
+        Connection {
+            shared: Arc::clone(shared),
+            peer: Peer {
+                program: Some(program.to_owned()),
+                stranger: false,
+            },
+            forwarded,
+            others: Others::default(),
+        }
+    }
+
+    fn run<T>(work: impl Future<Output = T>) -> T {
+        let runtime = tokio::runtime::Builder::new_current_thread().build();
+        runtime.unwrap().block_on(work)
+    }
+
+    #[test]
+    fn answer_covers_only_the_same_purpose_and_program() {
+        let (shared, user) = agent();
+        let git = || Purpose::Signature("git".to_owned());
+        let login = || Purpose::Login("me".to_owned());
+        for (program, purpose, questions) in [
+            ("ssh-keygen", git(), 1),
+            ("ssh-keygen", git(), 1),
+            ("ssh-keygen", login(), 2),
+            ("other", git(), 3),
+            // The first answer still holds.
+            ("ssh-keygen", git(), 3),
+        ] {
+            let connection = connect(&shared, program, false);
+            assert!(run(connection.authorize(ID, purpose)).is_ok());
+            assert_eq!(user.0.lock().unwrap().len(), questions, "{program}");
+        }
+    }
+
+    #[test]
+    fn other_computer_needs_an_answer_each_time() {
+        let (shared, user) = agent();
+        let sign = |forwarded| {
+            let connection = connect(&shared, "ssh", forwarded);
+            let purpose = Purpose::Login("me".to_owned());
+            assert!(run(connection.authorize(ID, purpose)).is_ok());
+        };
+        for forwarded in [false, true, true] {
+            sign(forwarded);
+        }
+        let asked = user.0.lock().unwrap();
+        let remembered: Vec<_> = asked.iter().map(|r| r.remember.is_some()).collect();
+        assert_eq!(remembered, [true, false, false]);
+    }
+
+    #[test]
+    fn other_computer_gets_no_openpgp_signature() {
+        let (shared, user) = agent();
+        let command = Command::SignPgp {
+            fingerprint: "fingerprint".to_owned(),
+            data: b"forged".to_vec(),
+        };
+        let refused = run(connect(&shared, "ssh", true).command(command))
+            .err()
+            .unwrap();
+        assert!(
+            refused.contains("on the computer of the agent"),
+            "{refused}"
+        );
+        assert!(user.0.lock().unwrap().is_empty());
+    }
 }
