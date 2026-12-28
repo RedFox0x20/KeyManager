@@ -1,6 +1,8 @@
 //! Asks the user from a program that has no window: in its terminal, or in a
 //! small window of its own.
 
+#[cfg(feature = "gui")]
+use crate::gui::can_open_window;
 use crate::messages::printable;
 use anyhow::{Context as _, Result, bail};
 use km_agent::policy::{Approver, Request};
@@ -57,12 +59,12 @@ fn simulated_answer() -> Option<Vec<u8>> {
 
 /// Whether a window can be opened.
 pub fn has_window() -> bool {
-    if simulated_answer().is_some() {
-        return true;
-    }
-    #[cfg(feature = "gui")]
-    return crate::gui::can_open_window();
-    #[cfg(not(feature = "gui"))]
+    simulated_answer().is_some() || can_open_window()
+}
+
+/// Without the graphical interface there is no window to open.
+#[cfg(not(feature = "gui"))]
+fn can_open_window() -> bool {
     false
 }
 
