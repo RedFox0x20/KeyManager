@@ -46,6 +46,7 @@ A portable copy keeps its data where you want: set `KEYMANAGER_HOME` to a folder
     agent.sshAuthSock = true;  # ssh and git use it
     agent.join = [ "%t/gnupg/S.gpg-agent.ssh" ];  # also offer the keys of GnuPG
     smartCards = true;         # OpenPGP cards
+    defaultSettings.defaults.ssh = "ed25519";  # see "Default settings"
   };
 }
 ```
@@ -69,7 +70,26 @@ A portable copy keeps its data where you want: set `KEYMANAGER_HOME` to a folder
 }
 ```
 
-With `programs.keymanager.settings` you can also set the settings themselves. The program
-cannot change them then.
+## Default settings
+
+The modules can provide settings, with the names from the
+[settings file](customising.md#the-settings-file):
+
+| Option | Modules | Effect |
+|---|---|---|
+| `programs.keymanager.defaultSettings` | NixOS, home-manager | used until the user changes a setting in the program |
+| `programs.keymanager.settings` | home-manager | fixed; the program cannot save changes |
+
+```nix
+programs.keymanager.defaultSettings = {
+  terminal = "foot";
+  appearance.theme = "dark";
+  agent.forget_after_minutes = 60;
+};
+```
+
+Defaults from home-manager take precedence over those from NixOS. A settings file from an
+older version of the program contains every setting, so it hides the defaults. Delete the
+lines that you did not choose yourself.
 
 The overlay `overlays.default` adds `keymanager` and `keymanager-cli` to your packages.

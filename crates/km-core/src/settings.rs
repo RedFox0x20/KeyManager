@@ -2,11 +2,13 @@
 
 use crate::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm};
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
+use km_platform::paths::Paths;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use toml::{Table, Value};
 
 /// Settings could not be read or written.
 #[derive(Debug, thiserror::Error)]
@@ -27,6 +29,9 @@ pub enum SettingsError {
         /// The underlying error.
         source: Box<toml::de::Error>,
     },
+    /// The files are valid, but not together.
+    #[error("the settings files contradict each other: {0}")]
+    Combine(#[source] toml::de::Error),
     /// The file does not hold a theme.
     #[error("{path} is not a theme: {source}")]
     ParseTheme {
@@ -297,28 +302,54 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Reads the settings. A missing file means default settings.
+    /// Reads the settings of the user. Values that are missing there come from
+    /// [`Self::usual`].
     ///
     /// # Errors
-    /// Fails when the file exists but is unreadable or invalid, so that a
-    /// typing mistake is never silently replaced with defaults.
-    pub fn load(path: &Path) -> Result<Self, SettingsError> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(source) => {
-                return Err(SettingsError::Read {
-                    path: path.to_owned(),
-                    source,
-                });
-            }
-        };
-        let mut settings: Self = toml::from_str(&text).map_err(|e| SettingsError::Parse {
-            path: path.to_owned(),
-            source: Box::new(e),
-        })?;
+    /// Fails when a file exists but is unreadable or invalid, so that a typing
+    /// mistake is never silently replaced with defaults.
+    pub fn load(paths: &Paths) -> Result<Self, SettingsError> {
+        let mut files = paths.default_settings_files();
+        files.push(paths.settings_file());
+        Self::layered(&files)
+    }
+
+    /// The settings of a user who has not changed any: the built-in ones, and
+    /// what the system configuration provides instead.
+    ///
+    /// # Errors
+    /// Fails when a file exists but is unreadable or invalid.
+    pub fn usual(paths: &Paths) -> Result<Self, SettingsError> {
+        Self::layered(&paths.default_settings_files())
+    }
+
+    /// Combines files, of which later ones take precedence.
+    fn layered(files: &[PathBuf]) -> Result<Self, SettingsError> {
+        let mut combined = Table::new();
+        for path in files {
+            let text = match std::fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(SettingsError::Read {
+                        path: path.clone(),
+                        source,
+                    });
+                }
+            };
+            let invalid = |source| SettingsError::Parse {
+                path: path.clone(),
+                source: Box::new(source),
+            };
+            // Checked one by one, so that the error names the file and line.
+            toml::from_str::<Self>(&text).map_err(invalid)?;
+            overlay(&mut combined, toml::from_str(&text).map_err(invalid)?);
+        }
+        let mut settings: Self = combined.try_into().map_err(SettingsError::Combine)?;
         settings.appearance.clamp();
         settings.themes.values_mut().for_each(Appearance::clamp);
+        // An empty command takes back one from the files with defaults.
+        settings.terminal.take_if(|command| command.is_empty());
         Ok(settings)
     }
 
@@ -330,21 +361,77 @@ impl Settings {
         Ok(toml::to_string_pretty(self)?)
     }
 
-    /// Writes the settings, creating the directory if needed.
+    /// Writes what differs from [`Self::usual`], creating the directory if
+    /// needed. Everything else follows later changes of the defaults.
     ///
     /// # Errors
-    /// Fails when the file cannot be written.
-    pub fn save(&self, path: &Path) -> Result<(), SettingsError> {
-        let text = self.to_toml()?;
+    /// Fails when the file cannot be written, or the defaults cannot be read.
+    pub fn save(&self, paths: &Paths) -> Result<(), SettingsError> {
+        let usual = Table::try_from(Self::usual(paths)?)?;
+        let changes = changes(Table::try_from(self)?, &usual);
+        let text = toml::to_string_pretty(&changes)?;
+        let path = paths.settings_file();
         if let Some(parent) = path.parent() {
             create_private_dir(parent).map_err(|source| WriteError::Io {
                 path: parent.to_owned(),
                 source,
             })?;
         }
-        write_private(path, text.as_bytes(), Existing::Replace)?;
+        write_private(&path, text.as_bytes(), Existing::Replace)?;
         Ok(())
     }
+}
+
+/// Sections whose names the user chooses. They count as one value, or an entry
+/// from the defaults could never be removed.
+const WHOLE: [&str; 2] = ["shortcuts", "themes"];
+
+/// Replaces values in `settings` with those that `file` contains.
+fn overlay(settings: &mut Table, file: Table) {
+    for (name, value) in file {
+        match (settings.get_mut(&name), value) {
+            (Some(Value::Table(section)), Value::Table(values))
+                if !WHOLE.contains(&name.as_str()) =>
+            {
+                section.extend(values);
+            }
+            (_, value) => {
+                settings.insert(name, value);
+            }
+        }
+    }
+}
+
+/// The opposite of [`overlay`]: what a file must contain to turn `usual` into
+/// `settings`.
+fn changes(settings: Table, usual: &Table) -> Table {
+    // Empty values are not written, unless they replace one of the defaults.
+    let emptied: Vec<_> = usual
+        .iter()
+        .filter(|(name, _)| !settings.contains_key(*name))
+        .filter_map(|(name, value)| {
+            let empty = match value {
+                Value::String(_) => Value::String(String::new()),
+                Value::Array(_) => Value::Array(Vec::new()),
+                Value::Table(_) => Value::Table(Table::new()),
+                _ => return None,
+            };
+            Some((name.clone(), empty))
+        })
+        .collect();
+    settings
+        .into_iter()
+        .filter_map(|(name, value)| match (usual.get(&name), value) {
+            (Some(before), value) if *before == value => None,
+            (Some(Value::Table(before)), Value::Table(section))
+                if !WHOLE.contains(&name.as_str()) =>
+            {
+                Some((name, Value::Table(changes(section, before))))
+            }
+            (_, value) => Some((name, value)),
+        })
+        .chain(emptied)
+        .collect()
 }
 
 #[cfg(test)]
@@ -353,14 +440,22 @@ mod tests {
 
     fn load_text(text: &str) -> Result<Settings, SettingsError> {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.toml");
-        std::fs::write(&path, text).unwrap();
-        Settings::load(&path)
+        Settings::load(&prepare(&dir, "", text))
+    }
+
+    /// Writes a file with defaults and one with the choices of the user.
+    fn prepare(dir: &tempfile::TempDir, defaults: &str, own: &str) -> Paths {
+        let paths = Paths::below(dir.path());
+        let file = paths.settings_file();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&paths.default_settings_files()[0], defaults).unwrap();
+        std::fs::write(&file, own).unwrap();
+        paths
     }
 
     #[test]
     fn load_returns_defaults_when_the_file_is_missing() {
-        let settings = Settings::load(Path::new("/nonexistent/settings.toml")).unwrap();
+        let settings = Settings::load(&Paths::below(Path::new("/nonexistent"))).unwrap();
         assert_eq!(settings, Settings::default());
     }
 
@@ -397,12 +492,12 @@ mod tests {
     #[test]
     fn saved_settings_load_unchanged() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("new/settings.toml");
+        let paths = Paths::below(dir.path());
         let mut settings = Settings::default();
         settings.defaults.pgp = PgpProfile::GnupgCompatible;
         settings.appearance.accent = [1, 2, 3];
-        settings.save(&path).unwrap();
-        assert_eq!(Settings::load(&path).unwrap(), settings);
+        settings.save(&paths).unwrap();
+        assert_eq!(Settings::load(&paths).unwrap(), settings);
     }
 
     #[test]
@@ -418,7 +513,7 @@ mod tests {
     #[test]
     fn customised_settings_load_unchanged() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.toml");
+        let paths = Paths::below(dir.path());
         let mut settings = Settings {
             terminal: Some("kitty".to_owned()),
             ..Settings::default()
@@ -432,8 +527,61 @@ mod tests {
         settings
             .themes
             .insert("My \"sea\"".into(), Appearance::default());
-        settings.save(&path).unwrap();
-        assert_eq!(Settings::load(&path).unwrap(), settings);
+        settings.save(&paths).unwrap();
+        assert_eq!(Settings::load(&paths).unwrap(), settings);
+    }
+
+    #[test]
+    fn choices_of_the_user_replace_provided_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let defaults = "terminal = \"foot\"\n[defaults]\nssh = \"ed25519\"\n\
+                        [agent]\nforget_after_minutes = 5\nforget_on_lock = false\n";
+        let own = "[agent]\nforget_after_minutes = 60\n";
+        let settings = Settings::load(&prepare(&dir, defaults, own)).unwrap();
+        assert_eq!(settings.terminal.as_deref(), Some("foot"));
+        assert_eq!(settings.defaults.ssh, SshAlgorithm::Ed25519);
+        assert_eq!(settings.agent.forget_after_minutes, 60);
+        assert!(!settings.agent.forget_on_lock);
+    }
+
+    #[test]
+    fn only_changes_are_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = prepare(&dir, "[appearance]\nfont_size = 15.1\n", "");
+        let mut settings = Settings::load(&paths).unwrap();
+        settings.agent.forget_on_lock = false;
+        settings.save(&paths).unwrap();
+        let text = std::fs::read_to_string(paths.settings_file()).unwrap();
+        assert_eq!(text, "[agent]\nforget_on_lock = false\n");
+        // What the user left alone follows the new defaults.
+        let paths = prepare(&dir, "[appearance]\nfont_size = 18.0\n", &text);
+        let settings = Settings::load(&paths).unwrap();
+        assert!((settings.appearance.font_size - 18.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn provided_defaults_can_be_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let defaults = "terminal = \"foot\"\n[agent]\njoin = [\"/run/a\"]\n\
+                        [sidebar]\nhidden = [\"backup\"]\n[shortcuts]\nhelp = \"\"\n\
+                        sign = \"Ctrl+S\"\n[themes.Sea]\ntheme = \"dark\"\n\
+                        [themes.Sun]\ntheme = \"light\"\n";
+        let paths = prepare(&dir, defaults, "");
+        let mut one_less = Settings::load(&paths).unwrap();
+        one_less.shortcuts.remove("help").unwrap();
+        one_less.themes.remove("Sea").unwrap();
+        for settings in [one_less, Settings::default()] {
+            settings.save(&paths).unwrap();
+            assert_eq!(Settings::load(&paths).unwrap(), settings);
+        }
+    }
+
+    #[test]
+    fn mistake_in_the_defaults_names_their_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = prepare(&dir, "[defaults]\nssh = \"nonsense\"\n", "");
+        let error = Settings::load(&paths).unwrap_err().to_string();
+        assert!(error.contains("defaults.toml"), "{error}");
     }
 
     #[test]

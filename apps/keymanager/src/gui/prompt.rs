@@ -223,7 +223,7 @@ pub fn run(paths: &Paths, prompt: Prompt) -> Result<Option<Answer>> {
     if !super::can_open_window() {
         bail!("no graphical display is available");
     }
-    let settings = Settings::load(&paths.settings_file()).unwrap_or_default();
+    let settings = Settings::load(paths).unwrap_or_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("keymanager-prompt")

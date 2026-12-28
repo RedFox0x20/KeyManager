@@ -77,3 +77,18 @@ help = ""                # no shortcut
 
 `keymanager settings` prints all settings in use. If the file has a mistake, the program says
 so and does not overwrite it.
+
+The program writes only settings that differ from the defaults.
+
+### Defaults for others
+
+Values for settings that the user has not changed can come from two more files of the same
+format. The program never writes to them:
+
+1. `/etc/keymanager/defaults.toml`, for all users, on Linux and macOS
+2. `defaults.toml` next to the settings file, which takes precedence over the first
+
+The buttons that restore settings go back to these values. The lists of shortcuts and themes
+each count as one setting: once you change a shortcut, all of them come from your own file.
+
+With Nix, set them [in the configuration](packages.md#default-settings).

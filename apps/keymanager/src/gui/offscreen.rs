@@ -77,7 +77,7 @@ impl Options {
         };
         check_isolation(paths)?;
         crate::cards::forbid_devices();
-        let settings = Settings::load(&paths.settings_file())?;
+        let settings = Settings::load(paths)?;
         let (view, usual_size) = view(settings);
         let mut window = Window::new(view, self.size.unwrap_or(usual_size))?;
         for step in &self.steps {

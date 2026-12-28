@@ -9,6 +9,7 @@ self:
 
 let
   cfg = config.programs.keymanager;
+  toml = pkgs.formats.toml { };
 in
 {
   options.programs.keymanager = {
@@ -19,6 +20,21 @@ in
       default = self.packages.${pkgs.stdenv.hostPlatform.system}.keymanager;
       defaultText = lib.literalExpression "keymanager.packages.\${system}.keymanager";
       description = "The package to use. `keymanager-cli` has no graphical interface.";
+    };
+
+    defaultSettings = lib.mkOption {
+      inherit (toml) type;
+      default = { };
+      example = lib.literalExpression ''
+        {
+          defaults.ssh = "ed25519";
+          agent.forget_after_minutes = 60;
+        }
+      '';
+      description = ''
+        Values for the settings that a user has not changed. The program
+        can still change every setting. `keymanager settings` shows the names.
+      '';
     };
 
     agent = {
@@ -59,6 +75,10 @@ in
       {
         environment.systemPackages = [ cfg.package ];
       }
+      (lib.mkIf (cfg.defaultSettings != { }) {
+        environment.etc."keymanager/defaults.toml".source =
+          toml.generate "keymanager-defaults.toml" cfg.defaultSettings;
+      })
       (lib.mkIf cfg.agent.enable {
         # Complete, because an addition to the unit of the package could not
         # take away that it stops together with the graphical session.

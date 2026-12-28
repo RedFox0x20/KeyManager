@@ -611,11 +611,7 @@ impl KeyOptions {
     fn algorithm(&self, cx: &Context) -> Result<CertAlgorithm> {
         Ok(match self.algorithm {
             Some(algorithm) => algorithm,
-            None => {
-                Settings::load(&cx.paths.settings_file())?
-                    .defaults
-                    .certificate
-            }
+            None => Settings::load(&cx.paths)?.defaults.certificate,
         })
     }
 

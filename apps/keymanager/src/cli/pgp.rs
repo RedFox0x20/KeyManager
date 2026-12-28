@@ -416,7 +416,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             km_pgp::key::check_user_id(&args.name)?;
             let algorithm = match args.algorithm {
                 Some(algorithm) => algorithm,
-                None => Settings::load(&cx.paths.settings_file())?.defaults.pgp,
+                None => Settings::load(&cx.paths)?.defaults.pgp,
             };
             let secret = if args.no_passphrase {
                 None

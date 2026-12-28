@@ -231,7 +231,7 @@ fn begin(args: &Rotate, cx: &Context) -> Result<(Rotation, Option<SecretString>)
     let keys = KeyStore::new(cx.paths.ssh());
     let algorithm = match args.algorithm {
         Some(algorithm) => algorithm,
-        None => Settings::load(&cx.paths.settings_file())?.defaults.ssh,
+        None => Settings::load(&cx.paths)?.defaults.ssh,
     };
     keys.get(&args.name)?;
     let existing = keys.list()?;

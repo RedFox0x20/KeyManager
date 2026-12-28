@@ -250,7 +250,7 @@ fn add(args: &Add, client: &mut Client, cx: &Context) -> Result<()> {
         lifetime: match args.lifetime {
             Some(Lifetime::Unlimited) => None,
             Some(Lifetime::Limited(time)) => Some(time),
-            None => Settings::load(&cx.paths.settings_file())?.agent.lifetime(),
+            None => Settings::load(&cx.paths)?.agent.lifetime(),
         },
         only: args.only.clone(),
     };
@@ -336,10 +336,9 @@ fn join(socket: Option<&Path>, cx: &Context) -> Result<()> {
     Client::connect(&socket)
         .ok()
         .with_context(|| format!("no agent answers at {}", socket.display()))?;
-    let file = cx.paths.settings_file();
-    let mut settings = Settings::load(&file)?;
+    let mut settings = Settings::load(&cx.paths)?;
     if settings.agent.add(&socket) {
-        settings.save(&file)?;
+        settings.save(&cx.paths)?;
     }
     tell_agent(cx, |client| client.join(&socket))?;
     let socket = socket.display().to_string();
@@ -349,14 +348,13 @@ fn join(socket: Option<&Path>, cx: &Context) -> Result<()> {
 }
 
 fn leave(socket: &Path, cx: &Context) -> Result<()> {
-    let file = cx.paths.settings_file();
-    let mut settings = Settings::load(&file)?;
+    let mut settings = Settings::load(&cx.paths)?;
     let before = settings.agent.join.len();
     settings.agent.join.retain(|known| known != socket);
     if settings.agent.join.len() == before {
         bail!("the settings do not name {}", socket.display());
     }
-    settings.save(&file)?;
+    settings.save(&cx.paths)?;
     tell_agent(cx, |client| client.leave(socket))?;
     let socket = socket.display().to_string();
     record(&cx.paths, "Left another SSH agent", &socket);
@@ -400,15 +398,15 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 );
             }
             // A mistake in the settings must not leave the user without an agent.
-            let mut others = Settings::load(&cx.paths.settings_file())
+            let mut others = Settings::load(&cx.paths)
                 .inspect_err(|error| cx.message(&format!("error: {error}")))
                 .unwrap_or_default()
                 .agent
                 .join;
             others.extend(join.iter().cloned());
-            let file = cx.paths.settings_file();
+            let paths = cx.paths.clone();
             let preferences = Box::new(move || {
-                let agent = Settings::load(&file).unwrap_or_default().agent;
+                let agent = Settings::load(&paths).unwrap_or_default().agent;
                 Preferences {
                     lifetime: agent.lifetime(),
                     forget_on_lock: agent.forget_on_lock,

@@ -583,7 +583,7 @@ fn execute(command: &Command, cx: &Context) -> Result<Exit> {
             check_name(&args.name)?;
             let algorithm = match args.algorithm {
                 Some(algorithm) => algorithm,
-                None => Settings::load(&cx.paths.settings_file())?.defaults.ssh,
+                None => Settings::load(&cx.paths)?.defaults.ssh,
             };
             let secret = if args.no_passphrase {
                 None

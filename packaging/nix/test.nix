@@ -18,6 +18,10 @@ pkgs.testers.runNixOSTest {
           sshAuthSock = true;
         };
         smartCards = true;
+        defaultSettings.agent = {
+          forget_after_minutes = 60;
+          join = [ "/run/other.sock" ];
+        };
       };
       programs.git.enable = true;
       # NixOS installs the completions for zsh only together with zsh.
@@ -43,6 +47,13 @@ pkgs.testers.runNixOSTest {
     with subtest("Manual pages and completions are installed"):
         machine.succeed("man --where keymanager-ssh-generate")
         machine.succeed("test -s /run/current-system/sw/share/zsh/site-functions/_keymanager")
+
+    with subtest("Users start with the default settings and can change them"):
+        assert "forget_after_minutes = 60" in alice("keymanager settings")
+        alice("keymanager agent leave /run/other.sock")
+        settings = alice("keymanager settings")
+        assert "/run/other.sock" not in settings, settings
+        assert "forget_after_minutes = 60" in settings, settings
 
     with subtest("The agent holds a key for SSH programs"):
         alice("keymanager ssh generate id_test --no-passphrase")

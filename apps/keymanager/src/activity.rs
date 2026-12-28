@@ -15,7 +15,7 @@ pub const INSTALLED_SSH_KEY: &str = "Installed an SSH key";
 /// reported, since it must not stop the action itself.
 pub fn record(paths: &Paths, action: &str, subject: &str) {
     // Unreadable settings may say that nothing should be recorded.
-    let enabled = Settings::load(&paths.settings_file()).is_ok_and(|s| s.activity.enabled);
+    let enabled = Settings::load(paths).is_ok_and(|s| s.activity.enabled);
     if enabled {
         let _ = Log::new(paths.activity_log()).record(action, subject);
     }
@@ -32,7 +32,7 @@ mod tests {
         record(&paths, "Created a key", "one");
         let mut settings = Settings::default();
         settings.activity.enabled = false;
-        settings.save(&paths.settings_file()).unwrap();
+        settings.save(&paths).unwrap();
         record(&paths, "Created a key", "two");
         let entries = Log::new(paths.activity_log()).entries().unwrap();
         assert_eq!(entries.len(), 1);

@@ -11,6 +11,12 @@ self:
 let
   cfg = config.programs.keymanager;
   toml = pkgs.formats.toml { };
+  # Where the program looks, which on macOS is not the XDG directory.
+  configHome =
+    if pkgs.stdenv.hostPlatform.isDarwin then
+      "${config.home.homeDirectory}/Library/Application Support"
+    else
+      config.xdg.configHome;
 in
 {
   options.programs.keymanager = {
@@ -29,7 +35,23 @@ in
       example = lib.literalExpression ''{ defaults.ssh = "ed25519"; }'';
       description = ''
         Contents of the settings file. If this is not empty, the program cannot
-        save changes to its settings. `keymanager settings` shows the names.
+        save changes to its settings; `defaultSettings` has no such effect.
+        `keymanager settings` shows the names.
+      '';
+    };
+
+    defaultSettings = lib.mkOption {
+      inherit (toml) type;
+      default = { };
+      example = lib.literalExpression ''
+        {
+          defaults.ssh = "ed25519";
+          agent.forget_after_minutes = 60;
+        }
+      '';
+      description = ''
+        Values for the settings that you have not changed in the program. The program
+        can still change every setting. `keymanager settings` shows the names.
       '';
     };
 
@@ -88,6 +110,10 @@ in
       (lib.mkIf (cfg.settings != { }) {
         xdg.configFile."keymanager/settings.toml".source =
           toml.generate "keymanager-settings.toml" cfg.settings;
+      })
+      (lib.mkIf (cfg.defaultSettings != { }) {
+        home.file."${configHome}/keymanager/defaults.toml".source =
+          toml.generate "keymanager-defaults.toml" cfg.defaultSettings;
       })
       (lib.mkIf cfg.agent.enable {
         assertions = [

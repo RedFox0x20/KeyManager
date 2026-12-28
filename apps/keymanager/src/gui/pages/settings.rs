@@ -56,12 +56,14 @@ impl SettingsPage {
             "Changes take effect and are saved immediately.",
         );
         card(ui, "Appearance", |ui| {
-            appearance(ui, &mut shared.settings.appearance);
+            let usual = &shared.usual_settings.appearance;
+            appearance(ui, &mut shared.settings.appearance, usual);
         });
         ui.add_space(4.0);
         card(ui, "Themes", |ui| self.themes(ui, shared));
         ui.add_space(4.0);
         let settings = &mut shared.settings;
+        let usual = &shared.usual_settings;
         card(ui, "Default algorithms", |ui| {
             defaults(ui, &mut settings.defaults);
         });
@@ -75,7 +77,9 @@ impl SettingsPage {
             ui.checkbox(&mut settings.activity.enabled, text);
         });
         ui.add_space(4.0);
-        card(ui, "Sidebar", |ui| sidebar(ui, &mut settings.sidebar));
+        card(ui, "Sidebar", |ui| {
+            sidebar(ui, &mut settings.sidebar, &usual.sidebar)
+        });
         ui.add_space(4.0);
         card(ui, "Dashboard", |ui| {
             ui.label("Cards on the dashboard");
@@ -90,7 +94,9 @@ impl SettingsPage {
                 egui::style::ScrollAnimation::none(),
             );
         }
-        card(ui, "Keyboard shortcuts", |ui| self.shortcuts(ui, settings));
+        card(ui, "Keyboard shortcuts", |ui| {
+            self.shortcuts(ui, &mut settings.shortcuts, &usual.shortcuts);
+        });
     }
 
     fn themes(&mut self, ui: &mut Ui, shared: &mut Shared) {
@@ -184,8 +190,12 @@ impl SettingsPage {
         }
     }
 
-    fn shortcuts(&mut self, ui: &mut Ui, settings: &mut Settings) {
-        let chosen = &mut settings.shortcuts;
+    fn shortcuts(
+        &mut self,
+        ui: &mut Ui,
+        chosen: &mut BTreeMap<String, String>,
+        usual: &BTreeMap<String, String>,
+    ) {
         self.record(ui, chosen);
         ui.label("Choose a shortcut to change it, then press the new keys.");
         if self.refused {
@@ -209,8 +219,8 @@ impl SettingsPage {
             }
         });
         let restore = egui::Button::new("Restore usual shortcuts");
-        if ui.add_enabled(!chosen.is_empty(), restore).clicked() {
-            chosen.clear();
+        if ui.add_enabled(chosen != usual, restore).clicked() {
+            chosen.clone_from(usual);
         }
     }
 
@@ -314,7 +324,7 @@ fn visibility(ui: &mut Ui, hidden: &mut BTreeSet<String>, id: &str, title: &str)
     }
 }
 
-fn sidebar(ui: &mut Ui, sidebar: &mut Sidebar) {
+fn sidebar(ui: &mut Ui, sidebar: &mut Sidebar, usual: &Sidebar) {
     ui.label("Choose which sections are visible, and their order.");
     let mut moved = None;
     Grid::new("sidebar").num_columns(3).show(ui, |ui| {
@@ -347,9 +357,9 @@ fn sidebar(ui: &mut Ui, sidebar: &mut Sidebar) {
         swap(sidebar, group, from, to);
     }
     let restore = egui::Button::new("Restore usual sidebar");
-    let changed = *sidebar != Sidebar::default();
+    let changed = sidebar != usual;
     if ui.add_enabled(changed, restore).clicked() {
-        *sidebar = Sidebar::default();
+        sidebar.clone_from(usual);
     }
 }
 
@@ -400,7 +410,7 @@ fn terminal(ui: &mut Ui, terminal: &mut Option<String>) {
     ui.label(egui::RichText::new("For example: kitty, foot, or alacritty -e").weak());
 }
 
-fn appearance(ui: &mut Ui, appearance: &mut Appearance) {
+fn appearance(ui: &mut Ui, appearance: &mut Appearance, usual: &Appearance) {
     Grid::new("appearance").num_columns(2).show(ui, |ui| {
         ui.label("Theme");
         ui.horizontal(|ui| {
@@ -434,7 +444,7 @@ fn appearance(ui: &mut Ui, appearance: &mut Appearance) {
     });
     accent_check(ui, appearance);
     if ui.button("Restore default appearance").clicked() {
-        *appearance = Appearance::default();
+        appearance.clone_from(usual);
     }
 }
 

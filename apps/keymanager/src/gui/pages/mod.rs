@@ -242,6 +242,8 @@ impl Page {
 pub struct Shared {
     pub paths: Paths,
     pub settings: Settings,
+    /// What the buttons that restore settings go back to.
+    pub usual_settings: Settings,
     pub notices: Notices,
     /// Page to show after this frame.
     pub requested: Option<Page>,
@@ -313,6 +315,8 @@ impl Pages {
         Self {
             backup: backup::Backup::new(&paths),
             shared: Shared {
+                // The user hears of a mistake in the files when they are loaded.
+                usual_settings: Settings::usual(&paths).unwrap_or_default(),
                 paths,
                 settings,
                 notices: Notices::default(),

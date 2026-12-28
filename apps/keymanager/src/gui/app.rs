@@ -224,7 +224,7 @@ impl App {
         }
         self.problem = self
             .saved
-            .save(&self.content.shared.paths.settings_file())
+            .save(&self.content.shared.paths)
             .err()
             .map(|error| error.to_string());
     }
@@ -529,8 +529,7 @@ mod tests {
         let mut harness = harness(&dir);
         harness.state_mut().content.shared.settings.defaults.ssh = SshAlgorithm::Ed25519;
         harness.run_steps(2);
-        let file = Paths::below(dir.path()).settings_file();
-        let stored = Settings::load(&file).unwrap();
+        let stored = Settings::load(&Paths::below(dir.path())).unwrap();
         assert_eq!(stored.defaults.ssh, SshAlgorithm::Ed25519);
     }
 
@@ -541,7 +540,7 @@ mod tests {
         let file = paths.settings_file();
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "terminal = kitty\n").unwrap();
-        let error = Settings::load(&file).unwrap_err().to_string();
+        let error = Settings::load(&paths).unwrap_err().to_string();
         let app = App::new(paths, Settings::default(), Some(error), None);
         let mut harness = window(app);
         harness.state_mut().content.shared.settings.defaults.ssh = SshAlgorithm::Ed25519;

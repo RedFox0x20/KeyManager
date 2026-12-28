@@ -377,7 +377,7 @@ fn execute(cli: &Cli) -> Result<Exit> {
             return Ok(Exit::Usage);
         }
         Some(Command::Algorithms) => {
-            let settings = Settings::load(&Paths::for_user()?.settings_file())?;
+            let settings = Settings::load(&Paths::for_user()?)?;
             out.algorithms(&settings.defaults)?;
         }
         Some(Command::Ssh(command)) => return ssh::run(command, &context(out)?),
@@ -403,11 +403,11 @@ fn execute(cli: &Cli) -> Result<Exit> {
         Some(Command::Decrypt(args)) => return message::decrypt(args, &context(out)?),
         Some(Command::Health) => out.tools(&km_platform::tools::detect())?,
         Some(Command::Settings { path }) => {
-            let file = Paths::for_user()?.settings_file();
+            let paths = Paths::for_user()?;
             if *path {
-                out.path(&file)?;
+                out.path(&paths.settings_file())?;
             } else {
-                out.settings(&Settings::load(&file)?)?;
+                out.settings(&Settings::load(&paths)?)?;
             }
         }
         Some(Command::Completions { shell }) => {

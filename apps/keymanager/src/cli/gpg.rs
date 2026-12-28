@@ -222,7 +222,7 @@ fn sign_here(key: &KeyEntry, data: &[u8], batch: bool, paths: &Paths) -> Result<
 /// so. The signature is there already, so a failure only means that the user is
 /// asked again next time.
 fn keep(agent: &mut Client, key: &KeyEntry, passphrase: &SecretString, paths: &Paths) {
-    let Ok(settings) = Settings::load(&paths.settings_file()) else {
+    let Ok(settings) = Settings::load(paths) else {
         return;
     };
     if !settings.agent.keep_openpgp {

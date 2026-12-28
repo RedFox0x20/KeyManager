@@ -51,7 +51,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 })
                 .collect();
             cx.out.print(&entries, &text)?;
-            if !Settings::load(&cx.paths.settings_file())?.activity.enabled {
+            if !Settings::load(&cx.paths)?.activity.enabled {
                 cx.message("The log is turned off in the settings, so nothing is added.");
             }
         }

@@ -18,6 +18,8 @@ pub struct Paths {
     runtime: PathBuf,
     /// Where the user keeps files.
     home: PathBuf,
+    /// Settings that the administrator provides for all users.
+    system_config: Option<PathBuf>,
     relocated: bool,
 }
 
@@ -45,6 +47,7 @@ impl Paths {
             },
             gnupg: None,
             home: base.home_dir().to_owned(),
+            system_config: cfg!(unix).then(|| PathBuf::from("/etc/keymanager")),
             relocated: false,
         })
     }
@@ -58,6 +61,7 @@ impl Paths {
             runtime: root.join("run"),
             gnupg: Some(root.join("gnupg")),
             home: root.to_owned(),
+            system_config: None,
             relocated: true,
         }
     }
@@ -141,5 +145,15 @@ impl Paths {
     /// The settings file.
     pub fn settings_file(&self) -> PathBuf {
         self.config.join("settings.toml")
+    }
+
+    /// Files with values for settings that the user did not choose. The program
+    /// only reads them. Later ones take precedence, and any may be missing.
+    pub fn default_settings_files(&self) -> Vec<PathBuf> {
+        self.system_config
+            .iter()
+            .chain([&self.config])
+            .map(|directory| directory.join("defaults.toml"))
+            .collect()
     }
 }

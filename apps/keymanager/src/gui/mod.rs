@@ -38,7 +38,7 @@ pub fn run(paths: Paths) -> Result<()> {
     };
     // A broken settings file must not lock the user out of the application, but
     // they need to know why their settings are missing.
-    let (settings, problem) = match Settings::load(&paths.settings_file()) {
+    let (settings, problem) = match Settings::load(&paths) {
         Ok(settings) => (settings, None),
         Err(error) => (Settings::default(), Some(error.to_string())),
     };
