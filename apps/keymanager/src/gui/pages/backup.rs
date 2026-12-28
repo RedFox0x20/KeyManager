@@ -507,6 +507,7 @@ impl Backup {
                             State::Different => ui.label("different here"),
                             State::Missing => ui.label("missing here"),
                             State::PublicOnly => ui.weak("public half only, stays out"),
+                            State::Provided => ui.weak("provided settings, stay out"),
                         };
                     });
                 }
@@ -559,6 +560,10 @@ impl Backup {
                             " Left out because they are only public halves: {}.",
                             done.kept.len()
                         );
+                    }
+                    for skipped in &done.skipped {
+                        let path = printable(&skipped.path.display().to_string());
+                        text += &format!(" Skipped {path}: {}.", skipped.reason);
                     }
                     Ok((text, archive.compare(&Places::of(&paths))?))
                 }));

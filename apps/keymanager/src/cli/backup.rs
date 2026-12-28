@@ -198,6 +198,8 @@ struct RestoredRow<'a> {
     unchanged: usize,
     /// Public halves that were left out.
     kept: &'a [String],
+    /// Files that are not the user's to change.
+    skipped: &'a [Skipped],
 }
 
 fn rows(shares: &[Share]) -> Vec<ShareRow> {
@@ -385,6 +387,7 @@ fn test(backup: &Backup, cx: &Context) -> Result<()> {
             State::Different => "differs from the file here",
             State::Missing => "is only in the backup",
             State::PublicOnly => "is just the public half of a key whose secret half is here",
+            State::Provided => "holds provided settings, which are not restored",
         };
         text += &format!("{} {note}\n", printable(path));
     }
@@ -418,6 +421,7 @@ fn restore(args: &Restore, cx: &Context) -> Result<()> {
         written: &restored.written,
         unchanged: restored.same,
         kept: &restored.kept,
+        skipped: &restored.skipped,
     };
     cx.out.print(row, &text)?;
     cx.message(&format!(
@@ -430,6 +434,10 @@ fn restore(args: &Restore, cx: &Context) -> Result<()> {
             "Left out {}: it is only the public half of a key, and does not replace the secret one.",
             printable(path)
         ));
+    }
+    for skipped in &restored.skipped {
+        let path = printable(&skipped.path.display().to_string());
+        cx.message(&format!("Skipped {path}: {}.", skipped.reason));
     }
     Ok(())
 }

@@ -20,6 +20,11 @@ use zeroize::Zeroizing;
 /// every backup, and must not replace the record of another computer.
 const RECORD: &str = "activity.jsonl";
 
+/// Values for settings that the administrator or home-manager provides. The
+/// program only reads them, and they are often links to files that nobody can
+/// change.
+const PROVIDED: &str = "defaults.toml";
+
 const FORMAT: u32 = 1;
 const README: &str = "README.txt";
 const MANIFEST: &str = "manifest.json";
@@ -171,7 +176,7 @@ struct Manifest {
     entries: Vec<Entry>,
 }
 
-/// Something that is not in the backup.
+/// Something that was not saved or not restored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Skipped {
     /// The path on this computer.
@@ -218,6 +223,37 @@ fn hash(data: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Whether this is the path of the provided settings in a backup.
+fn is_provided(path: &str) -> bool {
+    // Some systems keep settings and data in the same folder.
+    path.split_once('/')
+        .is_some_and(|(top, rest)| ["config", "data"].contains(&top) && rest == PROVIDED)
+}
+
+/// Why the file behind a link cannot be replaced, or `None` if it can or the
+/// path is no link.
+fn unwritable_link(path: &Path) -> Option<String> {
+    if !path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
+        return None;
+    }
+    // The owner of a Nix store could write there, but must not.
+    if path
+        .canonicalize()
+        .is_ok_and(|target| target.starts_with("/nix/store"))
+    {
+        return Some("it is a link into the Nix store, which must not change".to_owned());
+    }
+    // Starts to write like the real thing, because permissions alone do not tell
+    // whether it works. The temporary file disappears at once.
+    match Staged::new(path, Existing::Replace, Access::Private) {
+        Ok(_) => None,
+        Err(WriteError::Io { source, .. }) => Some(format!(
+            "it is a link to a file that cannot be written: {source}"
+        )),
+        Err(error) => Some(error.to_string()),
+    }
+}
+
 fn read_file(path: &Path, size: u64) -> io::Result<Zeroizing<Vec<u8>>> {
     // With the right size from the start, no copies of a secret stay behind.
     let capacity = usize::try_from(size).unwrap_or_default() + 1;
@@ -261,6 +297,7 @@ impl Collection {
             match child.file_name().to_str() {
                 Some(own) if own.starts_with(TEMPORARY) => {}
                 Some(own) if name == "data" && own == RECORD => {}
+                Some(own) if is_provided(&format!("{name}/{own}")) => {}
                 Some(own) if is_lock(name, own, &path) => {}
                 Some(own) if !own.contains('\\') => self.child(&format!("{name}/{own}"), &path)?,
                 _ => self.skip(&path, "its name has unusual characters"),
@@ -443,6 +480,9 @@ pub enum State {
     /// The backup has just the public half of a key whose secret half is here
     /// or in another file of the backup. It is never restored.
     PublicOnly,
+    /// Provided settings from an older backup, which differ or are missing
+    /// here. They are never restored.
+    Provided,
 }
 
 /// Result of comparing a backup with this computer.
@@ -464,6 +504,9 @@ pub struct Restored {
     /// Public halves that were left out, because they would have taken the
     /// place of a secret key or would not fit it.
     pub kept: Vec<String>,
+    /// Files that were left alone because they are not the user's to change:
+    /// provided settings, and links to files that cannot be written.
+    pub skipped: Vec<Skipped>,
 }
 
 /// A backup that was decrypted and checked.
@@ -688,6 +731,9 @@ impl Backup {
     /// Compares one file. The two files of a key are looked at together.
     fn state(&self, entry: &Entry, places: &Places) -> State {
         let state = self.file_state(entry, places);
+        if is_provided(&entry.path) && state != State::Same {
+            return State::Provided;
+        }
         let Some(halves) = Halves::of(&entry.path) else {
             return state;
         };
@@ -766,6 +812,8 @@ impl Backup {
     /// The two files of a key count as one: a secret key takes the place of its
     /// public half, but never the other way round.
     ///
+    /// Provided settings and links to files that cannot be written are skipped.
+    ///
     /// Before an SSH configuration is replaced, the old one is copied to the
     /// folder `backups` next to it.
     ///
@@ -800,17 +848,33 @@ impl Backup {
                 .or_else(|| noted_key(path));
             named(path) || secret.is_some_and(|key| self.contents.contains_key(&key) && named(&key))
         };
+        let states = self.files().filter(|entry| chosen(&entry.path));
+        let states: Vec<_> = states
+            .map(|entry| (entry, self.state(entry, places)))
+            .collect();
+        // Known before the first write, so that restoring does not stop halfway.
+        let blocked = blocked(&states, places);
+        let writable = |path: &str| chosen(path) && !blocked.contains_key(path);
         let mut restored = Restored::default();
         let mut changes = Vec::new();
         let mut conflicts = Vec::new();
-        for entry in self.files().filter(|entry| chosen(&entry.path)) {
+        for (entry, state) in states {
+            if let Some(reason) = blocked.get(entry.path.as_str()) {
+                restored.skipped.push(Skipped {
+                    path: places.locate(&entry.path),
+                    reason: reason.clone(),
+                });
+                continue;
+            }
             let halves = Halves::of(&entry.path);
-            match self.state(entry, places) {
+            match state {
                 State::Same => restored.same += 1,
                 State::PublicOnly => restored.kept.push(entry.path.clone()),
+                // Blocked, so it was skipped above.
+                State::Provided => {}
                 _ if halves
                     .as_ref()
-                    .is_some_and(|h| self.misfits(h, entry, places, chosen)) =>
+                    .is_some_and(|h| self.misfits(h, entry, places, writable)) =>
                 {
                     restored.kept.push(entry.path.clone());
                 }
@@ -854,7 +918,7 @@ impl Backup {
         Ok(restored)
     }
 
-    /// Whether this is a public half chosen without the secret one, which
+    /// Whether this is a public half restored without the secret one, which
     /// differs from the secret here.
     fn misfits(
         &self,
@@ -897,6 +961,21 @@ impl Backup {
         }
         Ok(created)
     }
+}
+
+/// Paths in the backup of files that cannot be restored, with the reasons.
+fn blocked<'a>(states: &[(&'a Entry, State)], places: &Places) -> BTreeMap<&'a str, String> {
+    let reason = |entry: &Entry, state| match state {
+        State::Provided => {
+            Some("it holds provided settings, which do not come from a backup".to_owned())
+        }
+        State::Different => unwritable_link(&places.locate(&entry.path)),
+        State::Same | State::Missing | State::PublicOnly => None,
+    };
+    states
+        .iter()
+        .filter_map(|(entry, state)| Some((entry.path.as_str(), reason(entry, *state)?)))
+        .collect()
 }
 
 /// Copies an SSH configuration to the folder for its old versions.
@@ -1175,6 +1254,42 @@ mod tests {
         let items = ["ssh/id".to_owned()];
         let restored = backup.restore(&here, &items, Existing::Replace).unwrap();
         assert_eq!(restored.written, ["ssh/id", "ssh/id.pub"]);
+    }
+
+    /// Older versions saved the provided settings, in the folder for data on
+    /// systems that use the same one for both.
+    #[test]
+    fn provided_settings_of_an_older_backup_are_never_written() {
+        let file = EntryType::Regular;
+        let folder = EntryType::Directory;
+        for top in ["config", "data"] {
+            let path = format!("{top}/{PROVIDED}");
+            let entries = [
+                (top, folder, &b""[..]),
+                (&path, file, b"old"),
+                ("ssh", folder, b""),
+                ("ssh/id", file, b"key"),
+            ];
+            let backup = unpack(archive(&entries, &entries.map(|(path, ..)| path))).unwrap();
+            for (here, existing) in [
+                (None, Existing::Keep),
+                (Some("new"), Existing::Keep),
+                (Some("new"), Existing::Replace),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let places = Places::below(dir.path());
+                if let Some(contents) = here {
+                    put(&places, &[(&path, contents)]);
+                }
+                let comparison = backup.compare(&places).unwrap();
+                assert!(comparison.files.contains(&(path.clone(), State::Provided)));
+                let restored = backup.restore(&places, &[], existing).unwrap();
+                assert_eq!(restored.written, ["ssh/id"]);
+                assert_eq!(restored.skipped[0].path, places.locate(&path));
+                let now = std::fs::read_to_string(places.locate(&path)).ok();
+                assert_eq!(now.as_deref(), here);
+            }
+        }
     }
 
     #[test]

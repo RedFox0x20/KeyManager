@@ -248,6 +248,30 @@ fn restoring_brings_back_whose_keys_they_are() {
     new.ok(&["verify", "note.asc"]);
 }
 
+#[test]
+fn settings_that_cannot_be_written_do_not_stop_a_restore() {
+    let (old, new) = (Home::new(), Home::empty());
+    std::fs::create_dir_all(old.0.path().join("config")).unwrap();
+    old.write("config/settings.toml", "[appearance]\n");
+    old.ok(&with_passphrase(&["backup", "create", "-o", "b"]));
+    new.write("b", old.read("b"));
+    std::fs::create_dir_all(new.0.path().join("config")).unwrap();
+    // Leads nowhere, so it cannot be written on any system or by any user.
+    let link = new.0.path().join("config/settings.toml");
+    std::os::unix::fs::symlink("missing/settings", &link).unwrap();
+    let restore = ["--json", "backup", "restore", "b", "--in-place"];
+    let restore = [&restore[..], &["--item", "config", "--item", "data"]].concat();
+    let output = new.run(&with_passphrase(&restore));
+    assert!(output.status.success(), "{output:?}");
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("Skipped"), "{message}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let skipped = result["data"]["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["path"], link.to_str().unwrap());
+    assert!(new.exists("data/contacts.json"));
+}
+
 /// Name of the only OpenPGP key in a backup.
 fn openpgp_item(home: &Home) -> String {
     let list = home.json(&["pgp", "list"]);

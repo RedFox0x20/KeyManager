@@ -15,10 +15,10 @@
 //! | `config/…` | Settings of the application |
 //! | `data/…` | OpenPGP keys, certificates and all other data of the application |
 //!
-//! Links are stored as the files they lead to. Sockets and temporary files are
-//! left out. With Sequoia, `sq decrypt --output backup.tar FILE` followed by
-//! `tar -xf backup.tar` restores everything. GnuPG 2.4 cannot read messages in
-//! this format.
+//! Links are stored as the files they lead to. Sockets, temporary files and the
+//! provided settings in `defaults.toml` are left out. With Sequoia,
+//! `sq decrypt --output backup.tar FILE` followed by `tar -xf backup.tar`
+//! restores everything. GnuPG 2.4 cannot read messages in this format.
 #![deny(missing_docs)]
 
 pub mod archive;

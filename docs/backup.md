@@ -41,6 +41,10 @@ print the shares of a backup instead.
 The first puts everything into a new folder. The second returns single items, named as
 `inspect` lists them; without `--force` it replaces nothing.
 
+Restoring skips links to files that cannot be written, such as settings that home-manager
+manages, and tells you which. Default settings that someone provides for you
+(`defaults.toml`) are not part of a backup and are never restored.
+
 You do not depend on this program: `keymanager backup explain` tells how to open a backup
 with other OpenPGP software.
 

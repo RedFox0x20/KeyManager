@@ -117,6 +117,96 @@ fn linked_file_is_stored_with_its_contents() {
     assert_eq!(fs::read(config).unwrap(), b"Host linked\n");
 }
 
+/// A backup of a home with settings, and what `home-manager` or a user with
+/// linked files has instead: a folder `store` behind the links.
+fn linked_home(sandbox: &Sandbox, store_mode: u32) -> (Backup, std::path::PathBuf) {
+    let old = sandbox.path().join("old");
+    fill(&old);
+    let file = sandbox.path().join("backup");
+    create(&places(&old), &password(), &file, Existing::Keep).unwrap();
+    let home = sandbox.path().join("home");
+    let store = sandbox.path().join("store");
+    write(&store, "settings", b"managed", 0o444);
+    fs::create_dir_all(home.join("config")).unwrap();
+    symlink(store.join("settings"), home.join("config/settings.toml")).unwrap();
+    fs::set_permissions(&store, Permissions::from_mode(store_mode)).unwrap();
+    (Backup::open(&file, &password()).unwrap(), home)
+}
+
+#[test]
+fn link_to_a_file_that_cannot_be_written_is_skipped() {
+    for existing in [Existing::Keep, Existing::Replace] {
+        let sandbox = Sandbox::new();
+        let (backup, home) = linked_home(&sandbox, 0o555);
+        let restored = backup.restore(&places(&home), &[], existing).unwrap();
+        let link = home.join("config/settings.toml");
+        assert_eq!(restored.skipped.len(), 1, "{:?}", restored.skipped);
+        assert_eq!(restored.skipped[0].path, link);
+        assert_eq!(fs::read(&link).unwrap(), b"managed");
+        // What comes after the settings was restored too.
+        assert_eq!(restored.written.len(), 7);
+        assert!(home.join("data/openpgp/A.key.asc").exists());
+        // Lets the sandbox be deleted.
+        let store = sandbox.path().join("store");
+        fs::set_permissions(store, Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn link_to_a_file_in_a_writable_folder_is_followed() {
+    let sandbox = Sandbox::new();
+    let (backup, home) = linked_home(&sandbox, 0o755);
+    // Without permission to replace, it is a conflict and nothing is written.
+    let error = backup.restore(&places(&home), &[], Existing::Keep);
+    assert!(
+        matches!(&error, Err(BackupError::Exists(files)) if files == &["config/settings.toml"])
+    );
+    assert!(!home.join("ssh").exists());
+    let restored = backup.restore(&places(&home), &[], Existing::Replace);
+    let restored = restored.unwrap();
+    assert!(restored.skipped.is_empty(), "{:?}", restored.skipped);
+    let link = home.join("config/settings.toml");
+    assert!(link.symlink_metadata().unwrap().is_symlink());
+    let changed = fs::read(sandbox.path().join("store/settings")).unwrap();
+    assert_eq!(changed, b"[appearance]\n");
+    // Trying leaves no temporary file behind.
+    let store = fs::read_dir(sandbox.path().join("store")).unwrap();
+    assert_eq!(store.count(), 1);
+}
+
+#[test]
+fn public_half_stays_when_its_secret_half_is_skipped() {
+    let sandbox = Sandbox::new();
+    let (backup, home) = linked_home(&sandbox, 0o755);
+    write(&home, "ssh/id_a.pub", b"other public", 0o644);
+    let store = sandbox.path().join("store");
+    write(&store, "id", b"other private", 0o400);
+    symlink(store.join("id"), home.join("ssh/id_a")).unwrap();
+    fs::set_permissions(&store, Permissions::from_mode(0o555)).unwrap();
+    let restored = backup.restore(&places(&home), &[], Existing::Replace);
+    let restored = restored.unwrap();
+    fs::set_permissions(&store, Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(restored.kept, ["ssh/id_a.pub"]);
+    assert_eq!(
+        fs::read(home.join("ssh/id_a.pub")).unwrap(),
+        b"other public"
+    );
+}
+
+#[test]
+fn provided_settings_are_not_in_a_backup() {
+    let sandbox = Sandbox::new();
+    let home = sandbox.path().join("home");
+    fill(&home);
+    write(&home, "config/defaults.toml", b"provided", 0o444);
+    let file = sandbox.path().join("backup");
+    let created = create(&places(&home), &password(), &file, Existing::Keep).unwrap();
+    assert_eq!((created.files, created.skipped.len()), (8, 0));
+    let backup = Backup::open(&file, &password()).unwrap();
+    let comparison = backup.compare(&places(&home)).unwrap();
+    assert!(comparison.not_in_backup.is_empty());
+}
+
 #[test]
 fn sequoia_and_tar_open_a_backup() {
     if !have_tools(&["sq", "tar"]) {
