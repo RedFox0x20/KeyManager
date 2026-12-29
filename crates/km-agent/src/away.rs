@@ -160,45 +160,48 @@ mod linux {
 
 #[cfg(not(target_os = "linux"))]
 mod other {
-    use super::state;
+    use super::state::{self, Screen};
     use km_platform::tools::background_command;
     use std::process::Stdio;
     use std::time::{Duration, SystemTime};
 
     /// Time between two looks at the screen.
     const PAUSE: Duration = Duration::from_secs(10);
-    /// A longer pause than this means that the computer slept.
-    const SLEPT: Duration = Duration::from_secs(60);
+    /// Wait before a look is repeated that failed.
+    const BREAK: Duration = Duration::from_secs(1);
 
     /// Looks again and again, since these systems tell only programs with a
     /// window when the screen is locked.
     pub struct Watch {
         user: u32,
-        locked: bool,
-        looked: SystemTime,
+        screen: Screen,
     }
 
     impl Watch {
         /// Returns `None` when the state of the screen cannot be found out.
         pub async fn open(user: u32) -> Option<Self> {
-            Some(Self {
-                user,
-                locked: is_locked(user).await?,
-                looked: SystemTime::now(),
-            })
+            // The first call of `left` looks again, and tells it if the screen is
+            // locked already.
+            is_locked(user).await?;
+            let screen = Screen::default();
+            Some(Self { user, screen })
         }
 
         /// Waits until the user leaves. Returns `None` when that can no longer
         /// be noticed.
         pub async fn left(&mut self) -> Option<()> {
             loop {
-                tokio::time::sleep(PAUSE).await;
-                let locked = is_locked(self.user).await?;
-                let was_locked = std::mem::replace(&mut self.locked, locked);
-                // The clock goes on while the computer sleeps.
-                let before = std::mem::replace(&mut self.looked, SystemTime::now());
-                let slept = before.elapsed().is_ok_and(|time| time > SLEPT);
-                if (locked && !was_locked) || slept {
+                if self.screen.is_known() {
+                    tokio::time::sleep(PAUSE).await;
+                }
+                let locked = match is_locked(self.user).await {
+                    Some(locked) => locked,
+                    None => {
+                        tokio::time::sleep(BREAK).await;
+                        is_locked(self.user).await?
+                    }
+                };
+                if self.screen.look(locked, SystemTime::now()) {
                     return Some(());
                 }
             }
@@ -253,6 +256,36 @@ mod other {
     expect(dead_code, reason = "logind tells it on Linux")
 )]
 mod state {
+    use std::time::{Duration, SystemTime};
+
+    /// A longer time between two looks means that the computer slept.
+    const SLEPT: Duration = Duration::from_secs(60);
+
+    /// What the looks at the screen have shown so far.
+    #[derive(Debug, Default)]
+    pub struct Screen {
+        locked: bool,
+        looked: Option<SystemTime>,
+    }
+
+    impl Screen {
+        /// Whether anybody has looked yet.
+        pub const fn is_known(&self) -> bool {
+            self.looked.is_some()
+        }
+
+        /// Takes in what was seen `now`. Returns whether the user has left since
+        /// the last look. A screen that is locked at the first look counts, since
+        /// nobody has told of it.
+        pub fn look(&mut self, locked: bool, now: SystemTime) -> bool {
+            let was_locked = std::mem::replace(&mut self.locked, locked);
+            // The clock goes on while the computer sleeps.
+            let before = self.looked.replace(now);
+            let time = before.and_then(|before| now.duration_since(before).ok());
+            (locked && !was_locked) || time.is_some_and(|time| time > SLEPT)
+        }
+    }
+
     /// Whether the session of a user is locked, from the list that `ioreg` prints
     /// on macOS. `None` if the user has no session there.
     pub fn in_registry(text: &str, user: u32) -> Option<bool> {
@@ -299,7 +332,28 @@ mod state {
 
 #[cfg(test)]
 mod tests {
-    use super::state::{has_lock_screen, in_registry, session};
+    use super::state::{Screen, has_lock_screen, in_registry, session};
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn each_time_away_is_told_once() {
+        let start = SystemTime::UNIX_EPOCH;
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut screen = Screen::default();
+        assert!(!screen.is_known());
+        // Locked before anybody looked.
+        assert!(screen.look(true, at(0)));
+        assert!(screen.is_known());
+        assert!(!screen.look(true, at(10)));
+        assert!(!screen.look(false, at(20)));
+        assert!(screen.look(true, at(30)));
+        assert!(!screen.look(false, at(40)));
+        // Nobody could look while the computer slept.
+        assert!(screen.look(false, at(400)));
+        assert!(!screen.look(false, at(410)));
+        // A clock that was set back proves nothing.
+        assert!(!screen.look(false, at(5)));
+    }
 
     fn registry(entry: &str) -> String {
         format!(

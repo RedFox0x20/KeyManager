@@ -1079,7 +1079,7 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
             loop {
                 tokio::time::sleep(CLEANING).await;
                 shared.state().clean();
-                shared.close_devices().await;
+                shared.close_idle_devices();
             }
         };
         let result = tokio::select! {

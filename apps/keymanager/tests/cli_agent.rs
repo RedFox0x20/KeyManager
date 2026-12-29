@@ -62,7 +62,7 @@ struct Home {
     // Stopped in this order.
     _agent: Running,
     logind: Connection,
-    _bus: Running,
+    bus: Running,
     delays: Receiver<std::io::PipeReader>,
     address: String,
     sandbox: Sandbox,
@@ -94,7 +94,7 @@ impl Home {
         let home = Self {
             _agent: agent,
             logind,
-            _bus: bus,
+            bus,
             delays,
             address,
             sandbox,
@@ -269,6 +269,19 @@ fn agent_forgets_keys_when_the_user_leaves() {
     assert_eq!(home.keys(), 0);
     home.sleep(false);
     home.delays.recv_timeout(PATIENCE).unwrap();
+}
+
+#[test]
+fn agent_forgets_keys_when_nobody_can_tell_that_the_user_leaves() {
+    if !have_tools(&["dbus-daemon"]) {
+        return;
+    }
+    let mut home = Home::start("");
+    home.delays.recv_timeout(PATIENCE).unwrap();
+    home.ok("ssh generate id --passphrase-file pw");
+    home.add_key();
+    home.bus.0.kill().unwrap();
+    home.wait_until("keys are gone without the bus", || home.keys() == 0);
 }
 
 #[test]

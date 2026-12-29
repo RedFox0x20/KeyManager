@@ -101,11 +101,17 @@ impl Shared {
                 let watch = Watch::open(user).await;
                 self.misses_lock.store(watch.is_none(), Ordering::Relaxed);
                 if let Some(mut watch) = watch {
-                    while watch.left().await.is_some() {
+                    loop {
+                        let is_there = watch.left().await.is_some();
                         // It may have been turned off in the meantime.
                         if (self.preferences)().forget_on_lock {
                             self.state().forget(|_| true);
-                            self.close_devices().await;
+                            self.leave_devices().await;
+                        }
+                        // Nobody would notice a lock until the next one is open,
+                        // so losing it counts as leaving.
+                        if !is_there {
+                            break;
                         }
                     }
                 }
@@ -114,14 +120,31 @@ impl Shared {
         }
     }
 
+    fn uses_tokens(&self) -> bool {
+        let state = self.state();
+        state.keys.iter().any(|key| key.token_provider().is_some())
+    }
+
     /// Forgets the PINs of tokens when no key on them is in use any more.
     pub async fn close_devices(&self) {
-        let in_use = || {
-            let state = self.state();
-            state.keys.iter().any(|key| key.token_provider().is_some())
-        };
         if let Some(devices) = &self.devices {
-            devices.close(in_use).await;
+            devices.close(|| self.uses_tokens()).await;
+        }
+    }
+
+    /// The same, but leaves a token that is busy for the next time.
+    pub fn close_idle_devices(&self) {
+        if let Some(devices) = &self.devices {
+            devices.close_idle(|| self.uses_tokens());
+        }
+    }
+
+    /// Forgets the PINs of tokens even while one is working. A token that hangs
+    /// must not keep the next screen lock from being noticed.
+    async fn leave_devices(&self) {
+        if let Some(devices) = &self.devices {
+            devices.interrupt();
+            let _ = tokio::time::timeout(RETRY, self.close_devices()).await;
         }
     }
 

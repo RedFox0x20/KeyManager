@@ -16,7 +16,8 @@ use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::process::Child;
-use tokio::sync::Mutex;
+use std::time::Duration;
+use tokio::sync::{Mutex, Notify};
 
 /// Libraries that may be loaded. Only the owner of the computer can put
 /// something into these directories.
@@ -32,6 +33,10 @@ const GUARD: &str = r#"echo; read -r _; kill "$SSH_AGENT_PID""#;
 pub(crate) const PROVIDER: &str = "sk-provider@openssh.com";
 /// The library that is a part of OpenSSH.
 const BUILT_IN: &str = "internal";
+
+/// Time for a token to do its work. The user may have to answer a question,
+/// which stays open for two minutes.
+const PATIENCE: Duration = Duration::from_secs(180);
 
 /// How to use security keys and tokens.
 #[derive(Debug, Clone)]
@@ -193,6 +198,8 @@ pub(crate) struct Devices {
     setup: Setup,
     /// Remembers the PINs of tokens, so it stays while one is in use.
     tokens: Mutex<Option<Worker>>,
+    /// Ends what the tokens are doing.
+    interrupted: Notify,
 }
 
 impl Devices {
@@ -200,7 +207,23 @@ impl Devices {
         Self {
             setup,
             tokens: Mutex::default(),
+            interrupted: Notify::new(),
         }
+    }
+
+    /// Lets a token work until it is done, its time is over or the user leaves.
+    /// `work` keeps the agent of the token out of its place meanwhile, so the
+    /// agent and its PIN are gone if `work` is not finished.
+    async fn limited<T>(&self, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        tokio::select! {
+            result = tokio::time::timeout(PATIENCE, work) => result?,
+            () = self.interrupted.notified() => Err(io::ErrorKind::Interrupted.into()),
+        }
+    }
+
+    /// Ends what the tokens are doing now, and forgets their PINs then.
+    pub(crate) fn interrupt(&self) {
+        self.interrupted.notify_waiters();
     }
 
     /// Starts an agent that knows this one key. Its limits are ours to check.
@@ -248,22 +271,34 @@ impl Devices {
         key: &TokenKey,
         request: &SignRequest,
     ) -> io::Result<Signature> {
-        let mut tokens = self.tokens.lock().await;
-        // Out of its place until the answer is there, so that a late one is
-        // never taken for that to the next question.
-        let mut worker = tokens.take().ok_or(io::ErrorKind::NotConnected)?;
-        let signature = worker.sign(&key.blob, request).await;
-        // After any other failure, it no longer answers.
-        let answered = |error: &io::Error| error.kind() == io::ErrorKind::Other;
-        if signature.as_ref().err().is_none_or(answered) {
-            *tokens = Some(worker);
-        }
-        signature
+        self.limited(async {
+            let mut tokens = self.tokens.lock().await;
+            // Out of its place until the answer is there, so that a late one is
+            // never taken for that to the next question.
+            let mut worker = tokens.take().ok_or(io::ErrorKind::NotConnected)?;
+            let signature = worker.sign(&key.blob, request).await;
+            // After any other failure, it no longer answers.
+            let answered = |error: &io::Error| error.kind() == io::ErrorKind::Other;
+            if signature.as_ref().err().is_none_or(answered) {
+                *tokens = Some(worker);
+            }
+            signature
+        })
+        .await
     }
 
     /// Unlocks a token. `add` gets its keys, before anything else can happen to
     /// them.
     pub(crate) async fn load(
+        &self,
+        token: &SmartcardKey,
+        prompts: Prompts,
+        add: impl FnOnce(Vec<Identity>),
+    ) -> io::Result<()> {
+        self.limited(self.load_now(token, prompts, add)).await
+    }
+
+    async fn load_now(
         &self,
         token: &SmartcardKey,
         prompts: Prompts,
@@ -301,15 +336,28 @@ impl Devices {
         }
     }
 
+    /// The same, but does nothing while a token is working.
+    pub(crate) fn close_idle(&self, in_use: impl FnOnce() -> bool) {
+        if let Ok(mut tokens) = self.tokens.try_lock()
+            && tokens.is_some()
+            && !in_use()
+        {
+            *tokens = None;
+        }
+    }
+
     /// Lets go of one token.
     pub(crate) async fn unload(&self, token: &SmartcardKey) -> io::Result<()> {
-        let mut tokens = self.tokens.lock().await;
-        if let Some(mut worker) = tokens.take() {
-            let message = token_message(wire::REMOVE_SMARTCARD_KEY, token)?;
-            worker.order(&message).await?;
-            *tokens = Some(worker);
-        }
-        Ok(())
+        self.limited(async {
+            let mut tokens = self.tokens.lock().await;
+            if let Some(mut worker) = tokens.take() {
+                let message = token_message(wire::REMOVE_SMARTCARD_KEY, token)?;
+                worker.order(&message).await?;
+                *tokens = Some(worker);
+            }
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -317,4 +365,68 @@ fn token_message(kind: u8, token: &SmartcardKey) -> io::Result<Vec<u8>> {
     let mut message = vec![kind];
     token.encode(&mut message).map_err(io::Error::other)?;
     Ok(message)
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+
+    /// Devices with a token that never answers, and the other end of it.
+    fn hanging() -> (Arc<Devices>, Stream) {
+        let devices = Devices::new(Setup {
+            program: PathBuf::new(),
+            directory: PathBuf::new(),
+            provider: None,
+        });
+        // Ends when its input is closed, like the guard.
+        let mut process = Command::new("cat");
+        let process = process.stdin(Stdio::piped()).stdout(Stdio::null());
+        let (stream, other) = Stream::pair().unwrap();
+        let worker = Worker {
+            process: process.spawn().unwrap(),
+            stream,
+        };
+        *devices.tokens.try_lock().unwrap() = Some(worker);
+        (Arc::new(devices), other)
+    }
+
+    #[tokio::test]
+    async fn token_that_hangs_is_left_when_the_user_leaves() {
+        let (devices, _other) = hanging();
+        let busy = Arc::clone(&devices);
+        let work = tokio::spawn(async move {
+            let key = TokenKey {
+                blob: vec![1],
+                provider: String::new(),
+            };
+            let pair = ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]);
+            let request = SignRequest {
+                credential: PrivateKey::from(pair)
+                    .public_key()
+                    .key_data()
+                    .clone()
+                    .into(),
+                data: vec![2],
+                flags: 0,
+            };
+            busy.sign_with_token(&key, &request).await.map(drop)
+        });
+        while devices.tokens.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        // Does not wait for it.
+        devices.close_idle(|| false);
+        assert!(!work.is_finished());
+        devices.interrupt();
+        let close = devices.close(|| false);
+        tokio::time::timeout(Duration::from_secs(10), close)
+            .await
+            .unwrap();
+        let error = work.await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(devices.tokens.lock().await.is_none());
+    }
 }
