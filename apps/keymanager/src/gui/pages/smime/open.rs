@@ -8,7 +8,8 @@ use crate::gui::widgets::{SecretInput, primary_button};
 use crate::gui::worker::Task;
 use crate::messages::{printable_lines, write_file};
 use crate::smime::{
-    Checked, NO_PROTECTION, Report, Sealed, Stored, forged, trusted, verify, without_extension,
+    Checked, NO_PROTECTION, Report, Sealed, Stored, forged, trusted, verify, verify_or_read,
+    without_extension,
 };
 use anyhow::{Context as _, Result, bail};
 use egui::Ui;
@@ -79,18 +80,17 @@ fn check(paths: &Paths, source: &Source, file: Option<PathBuf>) -> Result<Opened
     let read = |file: &Path| {
         std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))
     };
-    let checked = match (file, source) {
-        (Some(file), _) => verify(&message, Some(&read(&file)?), &trusted)?,
-        (None, source) => match (verify(&message, None, &trusted), source) {
-            (Err(error), Source::File(path))
-                if matches!(error.downcast_ref(), Some(CmsError::ContentNeeded)) =>
-            {
-                let file = without_extension(path).filter(|file| file.is_file());
-                let file = file.context("Choose the signed file.")?;
-                verify(&message, Some(&read(&file)?), &trusted)?
-            }
-            (result, _) => result?,
-        },
+    let checked = if let Some(file) = file {
+        verify(&message, Some(&read(&file)?), &trusted)?
+    } else {
+        let read_signed = || {
+            let Source::File(path) = source else {
+                return Err(CmsError::ContentNeeded.into());
+            };
+            let file = without_extension(path).filter(|file| file.is_file());
+            read(&file.context("Choose the signed file.")?)
+        };
+        verify_or_read(&message, read_signed, &trusted)?
     };
     let Checked { reports, contents } = checked;
     // Contents that were changed could deceive the reader.

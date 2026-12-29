@@ -1,8 +1,8 @@
 //! What the command line, the graphical interface and the program for git have
 //! in common when they use certificates.
 
-use crate::dates;
 use crate::messages::printable;
+use crate::{activity, dates};
 use anyhow::{Context as _, Result, bail};
 use km_platform::paths::Paths;
 use km_x509::chain::{Authorities, Certificate, Purpose, Trust, check as check_trust};
@@ -13,7 +13,7 @@ use km_x509::cms::{
 use km_x509::inspect::read_revocation_lists;
 pub use km_x509::issue::now;
 use km_x509::store::{Entry, PrivatePart, Store};
-use km_x509::timestamp::Timestamp;
+use km_x509::timestamp::{self, Timestamp};
 use km_x509::trust::{Revocation, Trusted};
 use secrecy::SecretString;
 use serde::Serialize;
@@ -267,6 +267,43 @@ pub fn describe_timestamp(timestamp: &Timestamp) -> Report {
     }
 }
 
+/// The answer of a time server that proves something.
+pub struct Obtained {
+    pub answer: Vec<u8>,
+    pub timestamp: Timestamp,
+    pub report: Report,
+}
+
+/// Fails if the file for a result is there. An earlier timestamp may prove
+/// more, and nothing should be sent when the answer cannot be saved.
+pub fn check_vacant(file: &Path) -> Result<()> {
+    if file.exists() {
+        bail!("{} exists already", file.display());
+    }
+    Ok(())
+}
+
+/// Gets a timestamp for data, and refuses one that proves nothing.
+pub fn obtain_timestamp(
+    server: &str,
+    data: &[u8],
+    hash: timestamp::Hash,
+    trusted: &Trusted,
+) -> Result<Obtained> {
+    let request = timestamp::Request::new(data, hash)?;
+    let answer = timestamp::fetch(server, &request)?;
+    let timestamp = timestamp::verify(&answer, data, Some(&request), trusted, now())?;
+    let report = describe_timestamp(&timestamp);
+    if matches!(report.outcome, Outcome::Invalid | Outcome::Expired) {
+        bail!("the server sent an unusable timestamp. {}", report.summary);
+    }
+    Ok(Obtained {
+        answer,
+        timestamp,
+        report,
+    })
+}
+
 pub fn store(paths: &Paths) -> Store {
     Store::new(paths.certificates())
 }
@@ -280,6 +317,30 @@ pub fn authorities(paths: &Paths) -> Authorities {
 pub fn read_file(file: &Path) -> Result<Vec<Certificate>> {
     let data = std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
     Certificate::read_all(&data).with_context(|| format!("cannot use {}", file.display()))
+}
+
+/// Reads the certificate of an authority that the user may want to trust.
+pub fn read_authority(file: &Path) -> Result<Certificate> {
+    let mut list = read_file(file)?;
+    if list.len() != 1 {
+        bail!("the file contains several certificates; trust them one by one");
+    }
+    Ok(list.remove(0))
+}
+
+/// Lets an authority vouch for signers, after the user confirmed it.
+pub fn trust(paths: &Paths, certificate: &Certificate) -> Result<()> {
+    authorities(paths).add(certificate.clone())?;
+    let name = printable(&certificate.name);
+    activity::record(paths, "Trusted an authority", &name);
+    Ok(())
+}
+
+/// Stops trusting an authority. Returns its name.
+pub fn distrust(paths: &Paths, fingerprint: &str) -> Result<String> {
+    let name = printable(&authorities(paths).remove(fingerprint)?.name);
+    activity::record(paths, "Stopped trusting an authority", &name);
+    Ok(name)
 }
 
 /// Finds a certificate and those of its issuers by the name under which it is
@@ -513,6 +574,21 @@ pub fn verify(data: &[u8], file: Option<&[u8]>, trusted: &Trusted) -> Result<Che
     verify_from(data, file, None, trusted)
 }
 
+/// Like [`verify`]. If the signature does not contain what was signed,
+/// `read_signed` supplies it.
+pub fn verify_or_read(
+    data: &[u8],
+    read_signed: impl FnOnce() -> Result<Vec<u8>>,
+    trusted: &Trusted,
+) -> Result<Checked> {
+    match verify(data, None, trusted) {
+        Err(error) if matches!(error.downcast_ref(), Some(CmsError::ContentNeeded)) => {
+            verify(data, Some(&read_signed()?), trusted)
+        }
+        result => result,
+    }
+}
+
 /// Like [`verify`]. `sender` is what the mail around an encrypted message says.
 fn verify_from(
     data: &[u8],
@@ -615,6 +691,21 @@ pub fn encrypt(
         (_, Some(signer)) => cms::sign(signer, data, Placement::Attached, now())?,
     });
     encode(cms::encrypt(recipients, &inner, cipher)?, format)
+}
+
+/// Notes who signed, and for whom something was encrypted.
+pub fn record_protected(paths: &Paths, signer: Option<&str>, recipients: &[Recipient]) {
+    if let Some(signer) = signer {
+        activity::record(paths, "Signed with a certificate", signer);
+    }
+    if !recipients.is_empty() {
+        let names: Vec<_> = recipients
+            .iter()
+            .map(|recipient| printable(&recipient.certificate().name))
+            .collect();
+        let action = "Encrypted for the owner of a certificate";
+        activity::record(paths, action, &names.join(", "));
+    }
 }
 
 /// An encrypted message.

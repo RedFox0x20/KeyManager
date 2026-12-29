@@ -5,7 +5,10 @@ use super::smime::{describe, exit};
 use super::{Context, Exit};
 use crate::activity;
 use crate::messages::with_extension;
-use crate::smime::{Outcome, Report, describe_timestamp, now, trusted, without_extension};
+use crate::smime::{
+    Obtained, Report, check_vacant, describe_timestamp, now, obtain_timestamp, trusted,
+    without_extension,
+};
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use km_platform::fs::Access;
@@ -108,19 +111,20 @@ fn suggestions() -> String {
 fn get(args: &Get, cx: &Context) -> Result<Exit> {
     let usual = with_extension(&args.file, "tsr");
     let target = args.target.file(&args.file, Some(usual), cx)?;
+    if let Some(file) = target.as_deref().filter(|_| !args.target.force) {
+        check_vacant(file)?;
+    }
     let trusted = trusted(&cx.paths, &args.ca, &args.crl)?;
     let data = read(&args.file)?;
-    let request = Request::new(&data, args.hash.into())?;
     cx.message(&format!(
         "Sending a hash of the file to {} ...",
         args.server
     ));
-    let answer = timestamp::fetch(&args.server, &request)?;
-    let timestamp = timestamp::verify(&answer, &data, Some(&request), &trusted, now())?;
-    let report = describe_timestamp(&timestamp);
-    if matches!(report.outcome, Outcome::Invalid | Outcome::Expired) {
-        bail!("the server sent an unusable timestamp. {}", report.summary);
-    }
+    let Obtained {
+        answer,
+        timestamp,
+        report,
+    } = obtain_timestamp(&args.server, &data, args.hash.into(), &trusted)?;
     let file = target.as_deref();
     args.target.write(file, Access::Default, cx, |output| {
         Ok(output.write_all(&answer)?)

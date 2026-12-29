@@ -1,17 +1,15 @@
 //! The authorities that may vouch for signers.
 
-use crate::activity;
 use crate::gui::pages::parts::FileField;
 use crate::gui::pages::{Shared, finish_work};
 use crate::gui::widgets::{buttons, dialog};
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable, printable_lines};
-use crate::smime::{authorities, read_file, validity};
-use anyhow::{Result, bail};
+use crate::smime::{authorities, distrust, read_authority, validity};
+use anyhow::Result;
 use egui::{RichText, Ui};
 use km_platform::paths::Paths;
 use km_x509::chain::Certificate;
-use std::path::Path;
 
 #[derive(Default)]
 pub struct Trusted {
@@ -21,14 +19,6 @@ pub struct Trusted {
     /// Waits for the user to confirm it.
     candidate: Option<Certificate>,
     work: Option<Work>,
-}
-
-fn read_one(file: &Path) -> Result<Certificate> {
-    let mut list = read_file(file)?;
-    if list.len() != 1 {
-        bail!("The file contains several certificates. Trust them one by one.");
-    }
-    Ok(list.remove(0))
 }
 
 fn change(
@@ -69,7 +59,7 @@ impl Trusted {
             .clicked()
         {
             let file = self.file.path();
-            self.reading = Some(Task::spawn(ui.ctx(), move || read_one(&file)));
+            self.reading = Some(Task::spawn(ui.ctx(), move || read_authority(&file)));
         }
         if let Some(certificate) = crate::gui::pages::parts::collect(&mut self.reading, shared) {
             self.candidate = Some(certificate);
@@ -114,8 +104,7 @@ impl Trusted {
                 if ui.add_enabled(self.work.is_none(), button).clicked() {
                     let fingerprint = certificate.fingerprint();
                     self.work = Some(change(ui, &shared.paths, move |paths| {
-                        authorities(paths).remove(&fingerprint)?;
-                        activity::record(paths, "Stopped trusting an authority", &name);
+                        let name = distrust(paths, &fingerprint)?;
                         Ok(format!("{name} is not trusted any more."))
                     }));
                 }
@@ -147,8 +136,7 @@ impl Trusted {
         if trust {
             let certificate = certificate.clone();
             self.work = Some(change(ui, &shared.paths, move |paths| {
-                authorities(paths).add(certificate)?;
-                activity::record(paths, "Trusted an authority", &name);
+                crate::smime::trust(paths, &certificate)?;
                 Ok(format!("{name} is trusted now."))
             }));
             self.file.path.clear();

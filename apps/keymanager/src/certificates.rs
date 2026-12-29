@@ -1,13 +1,15 @@
 //! What the command line and the window have in common for certificates.
 
-use crate::dates;
+use crate::{dates, smime};
 use km_platform::paths::Paths;
 use km_x509::acme::Client;
 use km_x509::inspect::{Algorithm, CertificateInfo, RequestInfo, RevocationListInfo};
 use km_x509::issue::now;
 use km_x509::manage::{Kind, Stored};
 use km_x509::store::Store;
+use km_x509::tls;
 use km_x509::verify::{Outcome, Report, Revocation};
+use std::path::PathBuf;
 
 /// Lifetime of a new root authority unless the user chooses another one.
 pub const ROOT_LIFETIME: &str = "10y";
@@ -21,6 +23,29 @@ pub fn last_second(text: &str) -> Result<u64, String> {
     dates::parse_expiry(text)?
         .map(|end| end - 1)
         .ok_or_else(|| "a certificate has to end; use a lifetime such as 1y, or a date".to_owned())
+}
+
+/// Connects to a server and judges its certificate. With `authority`, a file or
+/// the name of a stored certificate, only that one is trusted, and those of the
+/// system are not. `lists` are files with revocation lists.
+pub fn check_server(
+    paths: &Paths,
+    target: &tls::Target,
+    authority: Option<&str>,
+    lists: &[PathBuf],
+    warn_days: u32,
+) -> anyhow::Result<tls::Report> {
+    let mut trusted = smime::revocations(paths, lists)?;
+    if let Some(name) = authority {
+        trusted.authorities = smime::find(paths, name)?;
+    }
+    let options = tls::Options {
+        trusted: &trusted,
+        system: authority.is_none(),
+        warn_days,
+        now: now(),
+    };
+    Ok(tls::check(target, &options)?)
 }
 
 /// Orders certificates with the accounts of the user.

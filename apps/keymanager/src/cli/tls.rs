@@ -1,12 +1,13 @@
 //! `keymanager tls`: the certificate and encryption of a server.
 
 use super::{Context, Exit};
+use crate::certificates::check_server;
 use crate::messages::printable;
-use crate::smime::{describe_revocation, find, now, revocations, validity};
+use crate::smime::{describe_revocation, validity};
 use anyhow::Result;
 use clap::{Args, Subcommand, ValueEnum};
 use km_x509::chain::Certificate;
-use km_x509::tls::{self, Options, Start, Target};
+use km_x509::tls::{self, Start, Target};
 use serde::Serialize;
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -140,20 +141,9 @@ fn check(args: &Check, cx: &Context) -> Result<Exit> {
         Some(StartTls::Smtp) => Start::Smtp,
         Some(StartTls::Imap) => Start::Imap,
     };
-    let mut trusted = revocations(&cx.paths, &args.crl)?;
-    if let Some(name) = &args.ca {
-        trusted.authorities = find(&cx.paths, name)?;
-    }
     cx.message(&format!("Connecting to {target} ..."));
-    let report = tls::check(
-        &target,
-        &Options {
-            trusted: &trusted,
-            system: args.ca.is_none(),
-            warn_days: args.warn_days,
-            now: now(),
-        },
-    )?;
+    let authority = args.ca.as_deref();
+    let report = check_server(&cx.paths, &target, authority, &args.crl, args.warn_days)?;
     let row = Row {
         address: &report.address,
         protocol: &report.protocol,

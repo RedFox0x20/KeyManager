@@ -7,7 +7,7 @@ use crate::activity;
 use crate::messages::{printable, with_extension};
 use crate::smime::{
     self as shared, NO_PROTECTION, Outcome, Report, Sealed, Stored, authorities, extension, forged,
-    overall, read_file, trusted, validity, without_extension,
+    overall, trusted, validity, without_extension,
 };
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
@@ -300,7 +300,7 @@ fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
         None,
         cx,
     )?;
-    activity::record(&cx.paths, "Signed with a certificate", &own.name);
+    shared::record_protected(&cx.paths, Some(&own.name), &[]);
     Ok(Exit::Success)
 }
 
@@ -309,20 +309,13 @@ fn check(args: &Verify, cx: &Context) -> Result<shared::Checked> {
     let trusted = trusted(&cx.paths, &args.ca, &args.crl)?;
     let signature = read(&args.signature)?;
     let Some(file) = &args.file else {
-        let result = shared::verify(&signature, None, &trusted);
-        let is_detached = result.as_ref().is_err_and(|error| {
-            matches!(
-                error.downcast_ref(),
-                Some(km_x509::cms::CmsError::ContentNeeded)
-            )
-        });
-        if !is_detached {
-            return result;
-        }
-        let file = without_extension(&args.signature)
-            .filter(|file| file.is_file())
-            .context("name the signed file after the signature")?;
-        return shared::verify(&signature, Some(&read(&file)?), &trusted);
+        let read_signed = || {
+            let file = without_extension(&args.signature)
+                .filter(|file| file.is_file())
+                .context("name the signed file after the signature")?;
+            read(&file)
+        };
+        return shared::verify_or_read(&signature, read_signed, &trusted);
     };
     if is_stream(file) && is_stream(&args.signature) {
         bail!("only one of the two files can come from standard input");
@@ -380,10 +373,12 @@ fn encrypt(args: &Encrypt, cx: &Context) -> Result<Exit> {
     } else {
         Cipher::Authenticated
     };
-    let signer = match &args.sign {
-        Some(name) => Some(signer(Some(name), &args.source, cx)?.1),
-        None => None,
-    };
+    let signer = args
+        .sign
+        .as_deref()
+        .map(|name| signer(Some(name), &args.source, cx))
+        .transpose()?;
+    let (own, signer) = signer.unzip();
     let data = zeroize::Zeroizing::new(read(&args.file)?);
     let message = shared::encrypt(&recipients, signer.as_ref(), &data, cipher, format)?;
     write(
@@ -394,15 +389,8 @@ fn encrypt(args: &Encrypt, cx: &Context) -> Result<Exit> {
         None,
         cx,
     )?;
-    let names: Vec<_> = recipients
-        .iter()
-        .map(|recipient| printable(&recipient.certificate().name))
-        .collect();
-    activity::record(
-        &cx.paths,
-        "Encrypted for the owner of a certificate",
-        &names.join(", "),
-    );
+    let own = own.as_ref().map(|own| own.name.as_str());
+    shared::record_protected(&cx.paths, own, &recipients);
     Ok(Exit::Success)
 }
 
@@ -463,19 +451,17 @@ fn list_trusted(cx: &Context) -> Result<()> {
 }
 
 fn trust(file: &Path, cx: &Context) -> Result<()> {
-    let list = read_file(file)?;
-    let [certificate] = &list[..] else {
-        bail!("the file contains several certificates; trust them one by one");
-    };
-    let name = printable(&certificate.name);
+    let certificate = shared::read_authority(file)?;
     cx.confirm(&format!(
-        "{name} will be able to vouch for any signer.\nFingerprint: {}\nTrust it?",
+        "{} will be able to vouch for any signer.\n{}, {}\nFingerprint: {}\nTrust it?",
+        printable(&certificate.name),
+        certificate.algorithm,
+        validity(&certificate),
         certificate.fingerprint()
     ))?;
-    authorities(&cx.paths).add(certificate.clone())?;
-    activity::record(&cx.paths, "Trusted an authority", &name);
+    shared::trust(&cx.paths, &certificate)?;
     let text = format!("{}\n", certificate.fingerprint());
-    cx.out.print(AuthorityRow::new(certificate), &text)
+    cx.out.print(AuthorityRow::new(&certificate), &text)
 }
 
 fn import(args: &Import, cx: &Context) -> Result<()> {
@@ -494,7 +480,7 @@ fn import(args: &Import, cx: &Context) -> Result<()> {
         Some(args.source.new_one(cx.batch)?)
     };
     contents.store(&store, &args.name, passphrase.as_ref())?;
-    activity::record(&cx.paths, "Imported a certificate", &args.name);
+    activity::record(&cx.paths, "Imported a certificate and its key", &args.name);
     let certificate = contents
         .chain
         .first()
@@ -542,9 +528,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Trusted => list_trusted(cx)?,
         Command::Trust { file } => trust(file, cx)?,
         Command::Distrust { fingerprint } => {
-            let removed = authorities(&cx.paths).remove(fingerprint)?;
-            let name = printable(&removed.name);
-            activity::record(&cx.paths, "Stopped trusting an authority", &name);
+            let name = shared::distrust(&cx.paths, fingerprint)?;
             cx.message(&format!("{name} is not trusted any more."));
         }
         Command::Import(args) => import(args, cx)?,

@@ -342,6 +342,10 @@ fn timestamps_are_obtained_and_checked() {
     home.fails(1, "timestamp verify letter pw");
     home.fails(1, "timestamp get letter --server file:///etc/passwd -o x");
     home.fails(2, "timestamp get letter");
+    // Nothing is sent if the answer could not be saved.
+    let refused = home.fails(1, "timestamp get letter --server http://127.0.0.1:1");
+    assert!(refused.contains("exists"), "{refused}");
+    assert!(!refused.contains("Sending"), "{refused}");
 }
 
 /// `openssl s_server`, stopped at the end of the test.

@@ -8,12 +8,15 @@ use crate::gui::pages::parts::{FileField, collect};
 use crate::gui::widgets::{primary_button, text_field};
 use crate::gui::worker::Task;
 use crate::messages::{with_extension, write_file};
-use crate::smime::{Outcome, Report, describe_timestamp, now, trusted, without_extension};
-use anyhow::{Context as _, Result, bail};
+use crate::smime::{
+    Obtained, Report, check_vacant, describe_timestamp, now, obtain_timestamp, trusted,
+    without_extension,
+};
+use anyhow::{Context as _, Result};
 use egui::Ui;
 use km_platform::fs::Access;
 use km_platform::paths::Paths;
-use km_x509::timestamp::{Hash, Request, SERVERS, fetch, verify};
+use km_x509::timestamp::{Hash, SERVERS, verify};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -40,23 +43,10 @@ fn read(file: &Path) -> Result<Vec<u8>> {
 fn obtain(paths: &Paths, file: &Path, server: &str) -> Result<Done> {
     let data = read(file)?;
     let output = with_extension(file, "tsr");
-    if output.exists() {
-        // Before anything is sent. It may prove an earlier time.
-        bail!("{} exists already.", output.display());
-    }
-    let request = Request::new(&data, Hash::default())?;
-    let answer = fetch(server, &request)?;
-    let timestamp = verify(
-        &answer,
-        &data,
-        Some(&request),
-        &trusted(paths, &[], &[])?,
-        now(),
-    )?;
-    let report = describe_timestamp(&timestamp);
-    if matches!(report.outcome, Outcome::Invalid | Outcome::Expired) {
-        bail!("The server sent an unusable timestamp. {}", report.summary);
-    }
+    check_vacant(&output)?;
+    let trusted = trusted(paths, &[], &[])?;
+    let Obtained { answer, report, .. } =
+        obtain_timestamp(server, &data, Hash::default(), &trusted)?;
     write_file(&output, false, Access::Default, |output| {
         Ok(output.write_all(&answer)?)
     })?;

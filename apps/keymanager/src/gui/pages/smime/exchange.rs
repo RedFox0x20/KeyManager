@@ -43,7 +43,7 @@ fn import(
     let data = std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
     let contents = pkcs12::read(&Zeroizing::new(data), password)?;
     contents.store(&store(paths), name, passphrase)?;
-    activity::record(paths, "Imported a certificate", name);
+    activity::record(paths, "Imported a certificate and its key", name);
     Ok(format!("Stored the certificate as {name}."))
 }
 

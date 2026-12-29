@@ -2,17 +2,16 @@
 
 use super::parts::{FileField, collect};
 use super::{Page, Shared};
+use crate::certificates::check_server;
 use crate::gui::widgets::{card, page_header, primary_button, strength_badge, text_field};
 use crate::gui::worker::Task;
 use crate::messages::printable;
-use crate::smime::{describe_revocation, find, now, revocations, validity};
+use crate::smime::{describe_revocation, validity};
 use anyhow::Result;
 use egui::{ComboBox, Grid, RichText, Ui};
 use egui_phosphor::regular as icon;
-use km_platform::paths::Paths;
 use km_x509::chain::Certificate;
-use km_x509::tls::{Options, Report, Start, Target, WARN_DAYS, check};
-use std::path::PathBuf;
+use km_x509::tls::{Report, Start, Target, WARN_DAYS};
 
 #[derive(Default)]
 pub struct Tls {
@@ -30,28 +29,6 @@ const fn describe(start: Start) -> &'static str {
         Start::Smtp => "Server that receives mail: SMTP with STARTTLS",
         Start::Imap => "Server where you read mail: IMAP with STARTTLS",
     }
-}
-
-fn look(
-    paths: &Paths,
-    server: &str,
-    start: Start,
-    authority: Option<&str>,
-    lists: &[PathBuf],
-) -> Result<Report> {
-    let mut target: Target = server.parse()?;
-    target.start = start;
-    let mut trusted = revocations(paths, lists)?;
-    if let Some(name) = authority {
-        trusted.authorities = find(paths, name)?;
-    }
-    let options = Options {
-        trusted: &trusted,
-        system: authority.is_none(),
-        warn_days: WARN_DAYS,
-        now: now(),
-    };
-    Ok(check(&target, &options)?)
 }
 
 fn rows(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, rows: &[(&str, String)]) {
@@ -192,7 +169,9 @@ impl Tls {
                     .into_iter()
                     .collect();
                 self.work = Some(Task::spawn(ui.ctx(), move || {
-                    look(&paths, &server, start, authority.as_deref(), &lists)
+                    let mut target: Target = server.parse()?;
+                    target.start = start;
+                    check_server(&paths, &target, authority.as_deref(), &lists, WARN_DAYS)
                 }));
             }
             if self.work.is_some() {

@@ -1,13 +1,14 @@
 //! Signing and encrypting.
 
 use super::fields::{CertificateField, label, warning};
-use crate::activity;
 use crate::gui::pages::Shared;
-use crate::gui::pages::parts::{FileField, Input, Source, collect, output_box};
+use crate::gui::pages::parts::{FileField, Input, Source, Subject, collect, output_box};
 use crate::gui::widgets::primary_button;
 use crate::gui::worker::Task;
 use crate::messages::{with_extension, write_file};
-use crate::smime::{NO_PROTECTION, Stored, encrypt, extension, recipient, sign, signer};
+use crate::smime::{
+    NO_PROTECTION, Stored, encrypt, extension, recipient, record_protected, sign, signer,
+};
 use anyhow::{Context as _, Result};
 use egui::Ui;
 use km_platform::fs::Access;
@@ -29,6 +30,16 @@ struct Created {
     warnings: Vec<String>,
 }
 
+/// Everything that a protected text depends on.
+#[derive(Default, PartialEq, Eq)]
+struct Question {
+    input: Subject,
+    signer: Option<String>,
+    recipients: Vec<String>,
+    for_old_software: bool,
+    as_mail: bool,
+}
+
 #[derive(Default)]
 pub struct Create {
     input: Input,
@@ -40,6 +51,8 @@ pub struct Create {
     as_mail: bool,
     replace: bool,
     work: Option<Task<Result<Created>>>,
+    /// What the text is the answer to.
+    asked: Question,
     text: Option<String>,
     warnings: Vec<String>,
 }
@@ -98,7 +111,8 @@ impl Job {
                 Output::File(path)
             }
         };
-        self.record(&recipients);
+        let signer = self.signer.as_ref().map(|(name, _)| name.as_str());
+        record_protected(&self.paths, signer, &recipients);
         Ok(Created { output, warnings })
     }
 
@@ -106,20 +120,6 @@ impl Job {
         write_file(path, self.replace, Access::Default, |output| {
             Ok(output.write_all(message)?)
         })
-    }
-
-    fn record(&self, recipients: &[Recipient]) {
-        if let Some((name, _)) = &self.signer {
-            activity::record(&self.paths, "Signed with a certificate", name);
-        }
-        for recipient in recipients {
-            let name = &recipient.certificate().name;
-            activity::record(
-                &self.paths,
-                "Encrypted for the owner of a certificate",
-                name,
-            );
-        }
     }
 }
 
@@ -177,6 +177,11 @@ impl Create {
                 ui.spinner();
             }
         });
+        if self.text.is_some() && self.asked != self.question() {
+            // The text would seem to be for the new recipients.
+            self.text = None;
+            self.warnings.clear();
+        }
         for text in &self.warnings {
             warning(ui, text);
         }
@@ -208,19 +213,38 @@ impl Create {
             .show(ui, "Certificate file of a recipient", hint, shared);
     }
 
+    /// Names of stored certificates, and the file.
+    fn all_recipients(&self) -> Vec<String> {
+        let mut recipients: Vec<_> = self.recipients.iter().cloned().collect();
+        if !self.other.is_empty() {
+            let file = self.other.path();
+            // The name of a file alone could be that of a stored certificate.
+            let file = std::path::absolute(&file).unwrap_or(file);
+            recipients.push(file.display().to_string());
+        }
+        recipients
+    }
+
+    fn question(&self) -> Question {
+        Question {
+            input: self.input.subject(),
+            signer: self.signer.chosen.clone(),
+            recipients: self.all_recipients(),
+            for_old_software: self.for_old_software,
+            as_mail: self.as_mail,
+        }
+    }
+
     fn start(&mut self, ui: &Ui, shared: &Shared) {
         self.text = None;
         self.warnings.clear();
-        let mut recipients: Vec<_> = self.recipients.iter().cloned().collect();
-        if !self.other.is_empty() {
-            recipients.push(self.other.path().display().to_string());
-        }
+        self.asked = self.question();
         let passphrase = self.signer.take_passphrase();
         let job = Job {
             paths: shared.paths.clone(),
             source: self.input.source(),
             signer: self.signer.chosen.clone().map(|name| (name, passphrase)),
-            recipients,
+            recipients: self.all_recipients(),
             cipher: if self.for_old_software {
                 Cipher::Older
             } else {
@@ -236,4 +260,99 @@ impl Create {
 /// Whether a stored certificate has a key that others can encrypt for.
 fn can_receive(stored: &Stored) -> bool {
     !stored.certificate.is_authority && Recipient::new(stored.certificate.clone()).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::pages::{Page, Pages};
+    use crate::smime::store;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use km_core::activity::Log;
+    use km_core::algorithm::CertAlgorithm;
+    use km_core::settings::Settings;
+    use km_x509::issue::{Template, Usage, now};
+    use km_x509::manage::{NewKey, create_certificate};
+
+    fn wait(harness: &mut Harness<'_, Pages>, done: impl Fn(&Harness<'_, Pages>) -> bool) {
+        for _ in 0..1000 {
+            harness.run_steps(1);
+            if done(harness) {
+                harness.run_steps(3);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("this did not happen in time");
+    }
+
+    #[test]
+    fn a_message_disappears_when_the_recipients_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        for name in ["alice", "bob"] {
+            let key = NewKey {
+                name,
+                algorithm: CertAlgorithm::EcdsaP256,
+                passphrase: None,
+            };
+            let template = Template {
+                names: vec![format!("{name}@example.org").parse().unwrap()],
+                usages: vec![Usage::Email],
+                not_after: now() + 86_400,
+                ..Template::default()
+            };
+            create_certificate(&store(&paths), &key, None, &template).unwrap();
+        }
+        let mut harness = Harness::builder()
+            .with_size([1100.0, 2000.0])
+            .with_max_steps(200)
+            .with_context_setup(crate::gui::theme::install_fonts)
+            .build_ui_state(
+                |ui, pages: &mut Pages| pages.show(ui, Page::Smime),
+                Pages::new(paths.clone(), Settings::default()),
+            );
+        wait(&mut harness, |h| {
+            h.query_by_label_contains("bob (").is_some()
+        });
+        harness
+            .state_mut()
+            .smime
+            .create
+            .input
+            .text
+            .push_str("hello");
+        harness.get_by_label_contains("alice (").click();
+        harness.run_steps(3);
+        harness.get_by_label("Encrypt").click();
+        wait(&mut harness, |h| h.state().smime.create.text.is_some());
+        assert_ne!(harness.state().smime.create.warnings.len(), 0);
+
+        harness.get_by_label_contains("bob (").click();
+        harness.run_steps(3);
+        assert!(harness.state().smime.create.text.is_none());
+        assert_eq!(harness.state().smime.create.warnings.len(), 0);
+
+        // Everyone is in one entry, as on the command line.
+        harness.get_by_label("Encrypt").click();
+        wait(&mut harness, |h| h.state().smime.create.text.is_some());
+        let entries = Log::new(paths.activity_log()).entries().unwrap();
+        let subjects: Vec<_> = entries.iter().map(|entry| entry.subject.as_str()).collect();
+        let both = "alice@example.org, bob@example.org";
+        assert!(
+            subjects.contains(&both) && subjects.len() == 2,
+            "{subjects:?}"
+        );
+    }
+
+    #[test]
+    fn the_file_of_a_recipient_is_never_a_stored_name() {
+        let mut create = Create::default();
+        create.other.path = "bob".to_owned();
+        let [file] = &create.all_recipients()[..] else {
+            panic!("there must be one recipient");
+        };
+        assert!(Path::new(file).is_absolute(), "{file}");
+    }
 }
