@@ -33,16 +33,38 @@ pub struct GnupgKey {
     pub unusable: bool,
 }
 
+/// Where GnuPG has its agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentPlace {
+    /// Where `gpg` looks for it.
+    pub socket: PathBuf,
+    /// The socket for other computers.
+    pub extra: PathBuf,
+    /// The program itself.
+    pub program: PathBuf,
+}
+
 /// The GnuPG installation of the user.
 #[derive(Debug, Clone, Default)]
 pub struct Gnupg {
     home: Option<PathBuf>,
+    without_agent: bool,
 }
 
 impl Gnupg {
     /// Uses the given directory, or the user's own when it is `None`.
     pub const fn new(home: Option<PathBuf>) -> Self {
-        Self { home }
+        Self {
+            home,
+            without_agent: false,
+        }
+    }
+
+    /// Keeps GnuPG from starting its agent, which only secret keys need.
+    #[must_use]
+    pub const fn without_agent(mut self) -> Self {
+        self.without_agent = true;
+        self
     }
 
     fn command(&self) -> Command {
@@ -51,7 +73,52 @@ impl Gnupg {
         if let Some(home) = &self.home {
             command.arg("--homedir").arg(home);
         }
+        if self.without_agent {
+            command.arg("--no-autostart");
+        }
         command
+    }
+
+    /// Finds out where GnuPG has its agent.
+    ///
+    /// # Errors
+    /// Fails when GnuPG is missing or reports an error.
+    pub fn agent(&self) -> Result<AgentPlace, GnupgError> {
+        let ask = |arguments: &[&str]| {
+            let mut command = background_command("gpgconf");
+            if let Some(home) = &self.home {
+                command.arg("--homedir").arg(home);
+            }
+            command.args(arguments);
+            let answer = Self::run(command, b"")?;
+            Ok::<_, GnupgError>(String::from_utf8_lossy(&answer).into_owned())
+        };
+        let directories = ask(&["--list-dirs"])?;
+        let components = ask(&["--list-components"])?;
+        let find = |text: &str, name: &str, field| {
+            let mut lines = text.lines().map(|line| line.split(':'));
+            let mut line = lines.find(|line| line.clone().next() == Some(name))?;
+            Some(PathBuf::from(unescape_path(line.nth(field)?)))
+        };
+        let place = || {
+            Some(AgentPlace {
+                socket: find(&directories, "agent-socket", 1)?,
+                extra: find(&directories, "agent-extra-socket", 1)?,
+                program: find(&components, "gpg-agent", 2)?,
+            })
+        };
+        place().ok_or_else(|| GnupgError::Failed("no agent was found".to_owned()))
+    }
+
+    /// Marks a key as the user's own, as GnuPG does with keys that it creates.
+    ///
+    /// # Errors
+    /// Fails when GnuPG is missing or reports an error.
+    pub fn trust_as_own(&self, fingerprint: &str) -> Result<(), GnupgError> {
+        let mut command = self.command();
+        command.arg("--import-ownertrust");
+        // The number means `ultimate`.
+        Self::run(command, format!("{fingerprint}:6:\n").as_bytes()).map(drop)
     }
 
     fn run(mut command: Command, input: &[u8]) -> Result<Vec<u8>, GnupgError> {
@@ -185,6 +252,23 @@ fn parse_listing(text: &str) -> Vec<GnupgKey> {
     keys
 }
 
+/// Resolves the `%3a` notation that `gpgconf` uses in paths.
+fn unescape_path(text: &str) -> String {
+    let mut parts = text.split('%');
+    let mut plain = parts.next().unwrap_or_default().as_bytes().to_vec();
+    for part in parts {
+        let byte = part.get(..2).map(|hex| u8::from_str_radix(hex, 16));
+        match (byte, part.get(2..)) {
+            (Some(Ok(byte)), Some(rest)) => {
+                plain.push(byte);
+                plain.extend_from_slice(rest.as_bytes());
+            }
+            _ => plain.extend_from_slice(&[b"%", part.as_bytes()].concat()),
+        }
+    }
+    String::from_utf8_lossy(&plain).into_owned()
+}
+
 /// Resolves the `\x3a` notation that GnuPG uses for special characters.
 fn unescape(text: &str) -> String {
     let mut bytes = Vec::with_capacity(text.len());
@@ -207,6 +291,11 @@ fn unescape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_of_gpgconf_are_resolved() {
+        assert_eq!(unescape_path("/a%3ab%25/%zz/ä%"), "/a:b%/%zz/ä%");
+    }
 
     #[test]
     fn listing_keeps_the_primary_fingerprint_and_the_names() {
