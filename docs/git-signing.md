@@ -86,10 +86,13 @@ accept only a few attempts, so with many keys, name the right one with `Identity
 `keymanager sign` and `keymanager decrypt` use an OpenPGP key in the agent too. A key that the
 agent keeps for git can therefore also open messages until it is forgotten.
 
-The agent learns about the screen lock from logind, so this works only on Linux so far. The
-lock has to be known there: GNOME and KDE tell it, and so does `loginctl lock-session`. A
-program such as `hyprlock` or `swaylock` that you start directly does not. Without logind,
-`keymanager agent status` says that the lock cannot be noticed.
+On Linux, the agent learns about the screen lock from logind. The lock has to be known there:
+GNOME and KDE tell it, and so does `loginctl lock-session`. A program such as `hyprlock` or
+`swaylock` that you start directly does not. Without logind, `keymanager agent status` says
+that the lock cannot be noticed.
+
+On macOS and Windows, the agent looks at the screen every 10 seconds. This was not tried on a
+real computer yet.
 
 SSH programs and git with SSH keys use the agent once your shell knows about it. Put this
 line into the start file of your shell, such as `~/.bashrc`:

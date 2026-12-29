@@ -160,16 +160,185 @@ mod linux {
 
 #[cfg(not(target_os = "linux"))]
 mod other {
-    /// Not possible on this system yet.
-    pub enum Watch {}
+    use super::state;
+    use km_platform::tools::background_command;
+    use std::process::Stdio;
+    use std::time::{Duration, SystemTime};
+
+    /// Time between two looks at the screen.
+    const PAUSE: Duration = Duration::from_secs(10);
+    /// A longer pause than this means that the computer slept.
+    const SLEPT: Duration = Duration::from_secs(60);
+
+    /// Looks again and again, since these systems tell only programs with a
+    /// window when the screen is locked.
+    pub struct Watch {
+        user: u32,
+        locked: bool,
+        looked: SystemTime,
+    }
 
     impl Watch {
-        pub async fn open(_user: u32) -> Option<Self> {
-            None
+        /// Returns `None` when the state of the screen cannot be found out.
+        pub async fn open(user: u32) -> Option<Self> {
+            Some(Self {
+                user,
+                locked: is_locked(user).await?,
+                looked: SystemTime::now(),
+            })
         }
 
+        /// Waits until the user leaves. Returns `None` when that can no longer
+        /// be noticed.
         pub async fn left(&mut self) -> Option<()> {
-            match *self {}
+            loop {
+                tokio::time::sleep(PAUSE).await;
+                let locked = is_locked(self.user).await?;
+                let was_locked = std::mem::replace(&mut self.locked, locked);
+                // The clock goes on while the computer sleeps.
+                let before = std::mem::replace(&mut self.looked, SystemTime::now());
+                let slept = before.elapsed().is_ok_and(|time| time > SLEPT);
+                if (locked && !was_locked) || slept {
+                    return Some(());
+                }
+            }
         }
+    }
+
+    async fn output(program: std::path::PathBuf, arguments: Vec<String>) -> Option<String> {
+        let run = move || {
+            let mut command = background_command(program);
+            command.args(arguments).stdin(Stdio::null());
+            command.output()
+        };
+        let output = tokio::task::spawn_blocking(run).await.ok()?.ok()?;
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        output.status.success().then_some(text)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn is_locked(user: u32) -> Option<bool> {
+        let arguments = ["-n", "Root", "-d1", "-a"].map(str::to_owned);
+        let text = output("/usr/sbin/ioreg".into(), arguments.into()).await?;
+        state::in_registry(&text, user)
+    }
+
+    #[cfg(windows)]
+    async fn is_locked(_: u32) -> Option<bool> {
+        let system = std::env::var_os("SystemRoot")?;
+        let program = std::path::Path::new(&system).join("System32\\tasklist.exe");
+        let list = |filter: String| {
+            let options = ["/FO", "CSV", "/NH", "/FI"].map(str::to_owned);
+            output(
+                program.clone(),
+                options.into_iter().chain([filter]).collect(),
+            )
+        };
+        let own = list(format!("PID eq {}", std::process::id())).await?;
+        let session = state::session(&own)?;
+        // This program shows the lock screen, and ends with it.
+        let screens = list("IMAGENAME eq LogonUI.exe".to_owned()).await?;
+        Some(state::has_lock_screen(&screens, session))
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    async fn is_locked(_: u32) -> Option<bool> {
+        None
+    }
+}
+
+/// Reads what the tools of the systems print.
+#[cfg_attr(
+    not(any(test, target_os = "macos", windows)),
+    expect(dead_code, reason = "logind tells it on Linux")
+)]
+mod state {
+    /// Whether the session of a user is locked, from the list that `ioreg` prints
+    /// on macOS. `None` if the user has no session there.
+    pub fn in_registry(text: &str, user: u32) -> Option<bool> {
+        let (_, sessions) = text.split_once("<key>IOConsoleUsers</key>")?;
+        let (sessions, _) = sessions.split_once("</array>")?;
+        let value = |session: &str, name: &str| {
+            let (_, rest) = session.split_once(&format!("<key>{name}</key>"))?;
+            Some(rest.trim_start().to_owned())
+        };
+        let id = format!("<integer>{user}</integer>");
+        let is_ours = |session: &&str| {
+            value(session, "kCGSSessionUserIDKey").is_some_and(|value| value.starts_with(&id))
+        };
+        let session = sessions.split("<dict>").find(is_ours)?;
+        // The entry is there only while the screen is locked.
+        let locked = value(session, "CGSSessionScreenIsLocked");
+        Some(locked.is_some_and(|value| value.starts_with("<true/>")))
+    }
+
+    /// The fields of a line of `tasklist`: name, process, session name, session
+    /// number and memory.
+    fn fields(line: &str) -> Option<Vec<&str>> {
+        let line = line.trim().strip_prefix('"')?.strip_suffix('"')?;
+        Some(line.split("\",\"").collect())
+    }
+
+    /// The session number of the first program that `tasklist` prints.
+    pub fn session(text: &str) -> Option<u32> {
+        fields(text.lines().find(|line| !line.trim().is_empty())?)?
+            .get(3)?
+            .parse()
+            .ok()
+    }
+
+    /// Whether one of the programs that `tasklist` prints shows the lock screen of
+    /// this session. Without any program it prints a sentence.
+    pub fn has_lock_screen(text: &str, session: u32) -> bool {
+        text.lines().filter_map(fields).any(|fields| {
+            fields.first() == Some(&"LogonUI.exe")
+                && fields.get(3).and_then(|number| number.parse().ok()) == Some(session)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::state::{has_lock_screen, in_registry, session};
+
+    fn registry(entry: &str) -> String {
+        format!(
+            "<dict><key>IOConsoleLocked</key><false/>
+            <key>IOConsoleUsers</key>
+            <array>
+                <dict>
+                    <key>CGSSessionScreenIsLocked</key>
+                    <true/>
+                    <key>kCGSSessionUserIDKey</key>
+                    <integer>5</integer>
+                </dict>
+                <dict>
+                    {entry}
+                    <key>kCGSSessionUserIDKey</key>
+                    <integer>501</integer>
+                </dict>
+            </array></dict>"
+        )
+    }
+
+    #[test]
+    fn registry_tells_whether_the_session_of_the_user_is_locked() {
+        let locked = "<key>CGSSessionScreenIsLocked</key>\n<true/>";
+        assert_eq!(in_registry(&registry(locked), 501), Some(true));
+        assert_eq!(in_registry(&registry(""), 501), Some(false));
+        assert_eq!(in_registry(&registry(locked), 50), None);
+        assert_eq!(in_registry("", 501), None);
+    }
+
+    #[test]
+    fn lock_screen_counts_only_in_the_same_session() {
+        let own = "\r\n\"keymanager.exe\",\"812\",\"Console\",\"1\",\"9,120 K\"\r\n";
+        assert_eq!(session(own), Some(1));
+        let none = "INFO: No tasks are running which match the specified criteria.\r\n";
+        assert_eq!(session(none), None);
+        assert!(!has_lock_screen(none, 1));
+        let shown = "\"LogonUI.exe\",\"900\",\"Console\",\"1\",\"60,000 K\"\r\n";
+        assert!(has_lock_screen(shown, 1));
+        assert!(!has_lock_screen(shown, 2));
     }
 }

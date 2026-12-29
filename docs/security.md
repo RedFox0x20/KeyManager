@@ -6,7 +6,7 @@
   written in full under another name and then put in place, so a crash leaves no half file.
 - Your passphrase protects the key in the file. There is no master password, and nobody can
   recover a passphrase.
-- The agent keeps unlocked keys only in memory. It forgets them after 4 hours, and on Linux
+- The agent keeps unlocked keys only in memory. It forgets them after 4 hours, and
   also when the screen is locked or the computer sleeps, unless you
   [choose otherwise](git-signing.md#when-it-forgets-keys). It then still knows the public
   half of your keys, and asks for the passphrase at the next use. The same holds for the PIN of
