@@ -6,7 +6,7 @@ use super::ssh::{client, explain};
 use super::{Context, Exit};
 use crate::activity::{INSTALLED_SSH_KEY, record};
 use crate::health::{self, Finding, Severity};
-use crate::messages::{printable, printable_lines};
+use crate::messages::printable;
 use crate::rotation::{
     self as shared, ConfigChange, Successor, describe_step, mentions, plan_additions,
     plan_replacement, successor_name, usage,
@@ -25,7 +25,7 @@ use km_ssh::store::{KeyEntry, KeyStore, PrivatePart, check_name};
 use secrecy::SecretString;
 use serde::Serialize;
 use std::fmt::Write as _;
-use std::io::{IsTerminal, Write as _};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 #[derive(Debug, Subcommand)]
@@ -186,11 +186,7 @@ fn ask(question: &str, cx: &Context) -> Result<bool> {
         // Without a terminal, this fails and names the option --yes.
         return cx.confirm(question).map(|()| true);
     }
-    eprint!("{} [y/N] ", printable_lines(question));
-    std::io::stderr().flush()?;
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
-    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+    super::ask(question)
 }
 
 /// Whether we may run something through a login. A key for one command would run
