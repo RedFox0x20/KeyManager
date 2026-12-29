@@ -55,6 +55,9 @@ pub struct UserIdInfo {
 
 /// A subkey.
 #[derive(Debug, Clone, PartialEq, Eq)]
+// A key can have any combination of these uses, revoked or not, so there is no
+// state that a check could forget.
+#[expect(clippy::struct_excessive_bools, reason = "independent facts")]
 pub struct SubkeyInfo {
     /// Fingerprint in upper case hexadecimal digits.
     pub fingerprint: String,
@@ -93,6 +96,7 @@ pub enum Status {
 
 impl KeyInfo {
     /// Whether the key can be used at the given time.
+    #[must_use]
     pub fn status(&self, now: Seconds) -> Status {
         if self.revoked.is_some() {
             Status::Revoked
@@ -104,12 +108,14 @@ impl KeyInfo {
     }
 
     /// The main name on the key.
+    #[must_use]
     pub fn name(&self) -> &str {
         self.user_ids.first().map_or("(no name)", |user| &user.name)
     }
 }
 
 /// The current time.
+#[must_use]
 pub fn now() -> Seconds {
     Timestamp::now().as_secs().into()
 }
@@ -119,6 +125,7 @@ pub(crate) fn hex(key: &impl KeyDetails) -> String {
 }
 
 /// Key ID of a fingerprint: its end for version 4, its start for version 6.
+#[must_use]
 pub fn key_id(fingerprint: &str) -> &str {
     let part = match fingerprint.len() {
         40 => fingerprint.get(24..),
@@ -234,7 +241,7 @@ fn in_force(signature: &Signature) -> bool {
     let lifetime = signature.signature_expiration_time();
     match (
         signature.created(),
-        lifetime.and_then(|time| time.as_secs()),
+        lifetime.and_then(pgp::types::ExpirationDuration::as_secs),
     ) {
         (Some(created), Some(lifetime)) => {
             u64::from(created.as_secs()) + u64::from(lifetime) > now()
@@ -452,5 +459,5 @@ pub(crate) fn primary_signs(key: &SignedPublicKey) -> bool {
 pub(crate) fn reads_modern_format(key: &SignedPublicKey) -> bool {
     validity_signature(key)
         .and_then(Signature::features)
-        .is_some_and(|features| features.seipd_v2())
+        .is_some_and(pgp::packet::Features::seipd_v2)
 }

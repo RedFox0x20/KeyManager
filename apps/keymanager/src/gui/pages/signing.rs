@@ -44,7 +44,7 @@ pub struct Signing {
     input: Input,
     signer: SignerField,
     replace: bool,
-    signing: Option<Task<Result<Signed>>>,
+    work: Option<Task<Result<Signed>>>,
     signed: Option<String>,
     check: Input,
     data: FileField,
@@ -179,7 +179,7 @@ impl Signing {
                 }
             }
         }
-        match collect(&mut self.signing, shared) {
+        match collect(&mut self.work, shared) {
             Some(Signed::Text(text)) => self.signed = Some(text),
             Some(Signed::File(path)) => {
                 let text = format!("Saved the signature as {}.", path.display());
@@ -206,7 +206,7 @@ impl Signing {
             ui.checkbox(&mut self.replace, text);
         }
         ui.add_space(4.0);
-        let ready = ready && !self.input.is_empty() && self.signing.is_none();
+        let ready = ready && !self.input.is_empty() && self.work.is_none();
         ui.horizontal(|ui| {
             if primary_button(ui, "Sign", ready)
                 && let Some(key) = self.signer.chosen.clone()
@@ -215,13 +215,13 @@ impl Signing {
                 let paths = shared.paths.clone();
                 let unlock = self.signer.take_unlock(ui.ctx());
                 let (source, replace) = (self.input.source(), self.replace);
-                self.signing = Some(Task::spawn(ui.ctx(), move || {
+                self.work = Some(Task::spawn(ui.ctx(), move || {
                     let signed = sign(&paths, &key, unlock, &source, replace)?;
                     record(&paths, "Signed", &source.describe());
                     Ok(signed)
                 }));
             }
-            if self.signing.is_some() {
+            if self.work.is_some() {
                 ui.spinner();
                 self.signer.card.light.show(ui);
             }

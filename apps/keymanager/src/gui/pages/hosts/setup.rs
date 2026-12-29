@@ -16,6 +16,8 @@ use km_ssh::tailscale::Device;
 const NOT_SAVED: &str = "Nothing is written to your SSH configuration. OpenSSH then finds the key \
     only if it has a usual name, such as id_ed25519, or is in your agent.";
 
+// Each one is a checkbox or a wish of the page, and every combination is valid.
+#[expect(clippy::struct_excessive_bools, reason = "independent choices")]
 pub(super) struct Setup {
     /// The device in the Tailscale network, unless the user types an address.
     device: Option<Device>,

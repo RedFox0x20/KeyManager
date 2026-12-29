@@ -29,7 +29,7 @@ fn ssh_keys_are_those_that_gnupg_exports() {
         let id = {
             let key = gpg(&sandbox, &format!("--export-secret-keys ={algorithm}"));
             let key = SignedSecretKey::from_bytes(&key[..]).unwrap();
-            assert!(usable_login_keys(&key).is_empty());
+            assert_eq!(usable_login_keys(&key), [] as [km_pgp::login::LoginKey; 0]);
             format!("{:X}", key.fingerprint())
         };
         gpg(

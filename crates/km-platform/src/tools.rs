@@ -32,6 +32,7 @@ pub fn background_command(program: impl AsRef<OsStr>) -> Command {
 }
 
 /// Finds a program in the directories where the system looks for programs.
+#[must_use]
 pub fn find_program(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);

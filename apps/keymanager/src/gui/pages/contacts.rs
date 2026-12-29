@@ -24,6 +24,7 @@ use km_discovery::keyserver;
 use km_pgp::store::{KeyEntry, KeyStore};
 use km_platform::paths::Paths;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 
 /// A key with what other parts of the application know about it.
@@ -484,7 +485,8 @@ impl Contacts {
         ui.add(egui::Label::new(id).wrap());
         let mut note = format!("Added on {}", dates::format(key.added));
         if !key.source.is_empty() {
-            note += &format!(" from {}", printable(&key.source));
+            // Writing to a string cannot fail.
+            let _ = write!(note, " from {}", printable(&key.source));
         }
         if row.allowed {
             note += ". In the list of allowed signers";

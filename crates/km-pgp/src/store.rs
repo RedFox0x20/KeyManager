@@ -130,12 +130,14 @@ pub struct KeyEntry {
 
 impl KeyEntry {
     /// Whether a secret is here, or on a card that this key names.
+    #[must_use]
     pub const fn has_secret(&self) -> bool {
         !matches!(self.secret, SecretPart::Missing) || !self.on_card.is_empty()
     }
 
     /// Whether every secret part that is here needs a passphrase, so that a
     /// copy of the file is useless without it.
+    #[must_use]
     pub const fn is_protected(&self) -> bool {
         matches!(self.secret, SecretPart::Encrypted) && !self.partly_open
     }
@@ -239,6 +241,7 @@ impl KeyStore {
     }
 
     /// Where the revocation for a new key is kept.
+    #[must_use]
     pub fn revocation_path(&self, fingerprint: &str) -> PathBuf {
         self.dir
             .join("revocation")
@@ -888,7 +891,7 @@ mod tests {
 
     #[test]
     fn list_is_empty_when_the_directory_is_missing() {
-        assert!(store().1.list().unwrap().keys.is_empty());
+        assert_eq!(store().1.list().unwrap().keys, [] as [KeyEntry; 0]);
     }
 
     #[test]
@@ -1408,7 +1411,7 @@ mod tests {
         let (_dir, store) = store();
         let key = store.generate(FAST, ME, None, None).unwrap();
         store.delete(id(&key)).unwrap();
-        assert!(store.list().unwrap().keys.is_empty());
+        assert_eq!(store.list().unwrap().keys, [] as [KeyEntry; 0]);
         assert!(store.revocation_path(id(&key)).exists());
     }
 

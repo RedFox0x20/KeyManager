@@ -23,6 +23,8 @@ pub const CARDS: [(&str, &str); 4] = [
 ];
 
 /// What the user has set up already.
+// A user can take these steps in any order, so every combination is valid.
+#[expect(clippy::struct_excessive_bools, reason = "independent facts")]
 pub struct Progress {
     ssh_key: bool,
     pgp_key: bool,

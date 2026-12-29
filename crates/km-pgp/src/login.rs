@@ -132,6 +132,7 @@ impl LoginKey {
     /// What another program has to sign so that the subkey logs in: the number of
     /// the hash algorithm, and the digest. Ed25519 signs the data itself. For
     /// RSA, `long` chooses the longer digest.
+    #[must_use]
     pub fn digest(&self, data: &[u8], long: bool) -> Option<(u8, Vec<u8>)> {
         let bits = match self.key.algorithm() {
             Algorithm::Ed25519 => return Some((HashAlgorithm::Sha512.into(), data.to_vec())),
@@ -154,6 +155,7 @@ impl LoginKey {
 
     /// Turns the numbers that the other program returned into a signature. `hash`
     /// comes from [`Self::digest`].
+    #[must_use]
     pub fn signature(&self, hash: u8, raw: &RawSignature) -> Option<Signature> {
         // Numbers have no zeros in front, but these parts have a fixed length.
         let whole = |part: &[u8], length: usize| {
@@ -191,6 +193,7 @@ impl LoginKey {
 impl RawKey {
     /// The SSH key of a subkey. `None` if its secret is not here, or SSH has no
     /// such kind of key.
+    #[must_use]
     pub fn login_key(&self, login: &LoginKey) -> Option<PrivateKey> {
         let work = |params: &PublicParams, secret: &PlainSecretParams| Ok(pair(params, secret));
         let mut subkeys = self.key.secret_subkeys.iter().map(|subkey| &subkey.key);

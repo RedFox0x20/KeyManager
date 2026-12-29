@@ -1,6 +1,8 @@
 //! Drawing the interface into a file must work without a display and must not
 //! be able to reach the user's desktop, keys or agent.
 #![cfg(feature = "offscreen")]
+// Clippy allows this by itself only in test functions and modules, and this
+// whole file is for tests. A panic there is a failed test and harms nothing.
 #![expect(clippy::unwrap_used, reason = "a failed step should fail the test")]
 
 use assert_cmd::Command;

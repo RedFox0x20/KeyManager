@@ -142,7 +142,7 @@ impl Certificates {
         if let Some(all) = &all
             && let Some(request) = self.request.take()
         {
-            self.start(ui, request, all, shared);
+            self.start(ui, &request, all, shared);
         }
         self.toolbar(ui, shared, all.as_deref().unwrap_or_default());
         ui.add_space(4.0);
@@ -155,7 +155,7 @@ impl Certificates {
     }
 
     /// Does what was started elsewhere, or by dropping a file on the window.
-    fn start(&mut self, ui: &Ui, request: Request, all: &[Stored], shared: &Shared) {
+    fn start(&mut self, ui: &Ui, request: &Request, all: &[Stored], shared: &Shared) {
         let algorithm = shared.settings.defaults.certificate;
         match request.intent {
             Intent::NewCertificate => {

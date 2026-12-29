@@ -834,7 +834,7 @@ mod tests {
             .remove_password(&password)
             .unwrap();
         let path = home.paths.openpgp().join(format!("{id}.key.asc"));
-        let text = secret.to_armored_string(Default::default()).unwrap();
+        let text = secret.to_armored_string(None.into()).unwrap();
         km_platform::fs::write_private(&path, text.as_bytes(), km_platform::fs::Existing::Replace)
             .unwrap();
         assert_eq!(home.found(), [(Severity::Warning, "no-passphrase")]);

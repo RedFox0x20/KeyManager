@@ -175,17 +175,13 @@ impl Dialog {
             }
             Prompt::Unlock { request, wrong } => {
                 let key = printable(&request.key);
-                let (title, name, needs) = match &request.card {
-                    Some(card) => {
-                        let (card, left) = (printable(&card.name), tries(card.tries));
-                        let needs =
-                            format!("the PIN of the card {card} with the key of {key}. {left}");
-                        ("Unlock your card?", "PIN", needs)
-                    }
-                    None => {
-                        let needs = format!("the passphrase of {key}");
-                        ("Unlock your key?", "Passphrase", needs)
-                    }
+                let (title, name, needs) = if let Some(card) = &request.card {
+                    let (card, left) = (printable(&card.name), tries(card.tries));
+                    let needs = format!("the PIN of the card {card} with the key of {key}. {left}");
+                    ("Unlock your card?", "PIN", needs)
+                } else {
+                    let needs = format!("the passphrase of {key}");
+                    ("Unlock your key?", "Passphrase", needs)
                 };
                 let mut text = format!("{} The agent needs {needs}.", question(request));
                 if *wrong && request.card.is_some() {

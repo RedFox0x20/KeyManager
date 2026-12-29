@@ -82,6 +82,9 @@ impl From<pgp::errors::Error> for MessageError {
     }
 }
 
+// Taking the error itself lets this function be handed to `map_err` directly.
+// It only turns the error into text, so the ownership has no other effect.
+#[expect(clippy::needless_pass_by_value, reason = "used with `map_err`")]
 fn damaged(error: impl ToString) -> MessageError {
     MessageError::Damaged(error.to_string())
 }
@@ -251,6 +254,7 @@ impl Signer {
     }
 
     /// Fingerprint of the part that signs.
+    #[must_use]
     pub fn part(&self) -> String {
         format!("{:X}", self.signing_key().fingerprint())
     }
@@ -272,6 +276,7 @@ impl Signer {
 
     /// Describes the signature that this key would put into a message now.
     /// Inside an encrypted one, it cannot be read afterwards.
+    #[must_use]
     pub fn details(&self) -> Details {
         Details {
             issuer: Some(self.part()),
@@ -497,7 +502,7 @@ impl Candidate<'_> {
     }
 }
 
-fn key_id(id: &KeyId) -> String {
+fn key_id(id: KeyId) -> String {
     id.to_string().to_uppercase()
 }
 
@@ -507,12 +512,12 @@ fn issuers(signature: &Signature) -> Vec<String> {
     let ids = signature.issuer_key_id().into_iter();
     fingerprints
         .map(|fingerprint| format!("{fingerprint:X}"))
-        .chain(ids.map(key_id))
+        .chain(ids.copied().map(key_id))
         .collect()
 }
 
 fn is_named(key: &impl KeyDetails, issuers: &[String]) -> bool {
-    let (fingerprint, id) = (hex(key), key_id(&key.legacy_key_id()));
+    let (fingerprint, id) = (hex(key), key_id(key.legacy_key_id()));
     // A fingerprint says more than the short ID, which can be imitated.
     issuers
         .first()
@@ -591,7 +596,7 @@ fn verdict(
     }
     let lifetime = signature
         .signature_expiration_time()
-        .and_then(|time| time.as_secs());
+        .and_then(pgp::types::ExpirationDuration::as_secs);
     let ends = lifetime.map(|lifetime| created + Seconds::from(lifetime));
     let expired_before = |time: Option<Seconds>, moment| time.is_some_and(|time| time <= moment);
     if expired_before(ends, now())
@@ -653,7 +658,7 @@ impl Details {
         let created = signature.created().map(|time| time.as_secs().into());
         let lifetime = signature
             .signature_expiration_time()
-            .and_then(|time| time.as_secs());
+            .and_then(pgp::types::ExpirationDuration::as_secs);
         let config = signature.config();
         Self {
             issuer: issuers(signature).into_iter().next(),
@@ -758,6 +763,7 @@ pub enum Kind {
 }
 
 /// Recognises an input by its first bytes.
+#[must_use]
 pub fn detect(start: &[u8]) -> Option<Kind> {
     let &first = start.first()?;
     if first & 0x80 != 0 {
@@ -861,6 +867,7 @@ impl Opener {
     }
 
     /// Uses a secret that is not in this process.
+    #[must_use]
     pub fn outside(key: OutsideDecryptionKey) -> Self {
         Self(OpenerKind::Outside(key))
     }
@@ -1011,7 +1018,7 @@ impl<'a> Sealed<'a> {
         self.sealed_keys()
             .map(|esk| {
                 let id = match (esk.id(), esk.fingerprint()) {
-                    (Ok(id), _) => key_id(id),
+                    (Ok(id), _) => key_id(*id),
                     (_, Ok(Some(fingerprint))) => {
                         info::key_id(&format!("{fingerprint:X}")).to_owned()
                     }

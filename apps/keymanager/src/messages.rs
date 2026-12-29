@@ -471,7 +471,7 @@ pub fn write_file<T>(
     let result = write(&mut output)?;
     let staged = output
         .into_inner()
-        .map_err(|error| error.into_error())
+        .map_err(std::io::IntoInnerError::into_error)
         .with_context(|| format!("cannot write {}", path.display()))?;
     staged.commit()?;
     Ok(result)

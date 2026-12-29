@@ -16,8 +16,8 @@ use pgp::packet::{
     Signature, SignatureConfig, SignatureType, Subpacket, SubpacketData, UserId,
 };
 use pgp::types::{
-    ExpirationDuration, KeyDetails, KeyVersion, Password, S2kParams, SecretParams, StringToKey,
-    Tag, Timestamp,
+    ExpirationDuration, KeyDetails, KeyVersion, PacketHeaderVersion, Password, S2kParams,
+    SecretParams, StringToKey, Tag, Timestamp,
 };
 use secrecy::{ExposeSecret, SecretString};
 use std::time::Duration;
@@ -351,7 +351,7 @@ pub fn set_expiry(
         };
         if old
             .key_expiration_time()
-            .and_then(|t| t.as_secs())
+            .and_then(pgp::types::ExpirationDuration::as_secs)
             .is_none()
         {
             continue;
@@ -407,7 +407,7 @@ pub fn add_user_id(
     let previous = existing.and_then(|index| crate::info::newest(&users[index].signatures));
     let time = SubpacketData::SignatureCreationTime(time_after(previous));
     config.hashed_subpackets[0] = Subpacket::regular(time)?;
-    let id = UserId::from_str(Default::default(), name)?;
+    let id = UserId::from_str(PacketHeaderVersion::default(), name)?;
     let signature = config.sign_certification(signer, primary, password, Tag::UserId, &id)?;
     match existing {
         Some(index) => users[index].signatures.push(signature),

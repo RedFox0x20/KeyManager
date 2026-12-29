@@ -175,7 +175,7 @@ fn openpgp_offers(paths: &Paths) -> impl Iterator<Item = Offer> {
     let keys = km_pgp::store::KeyStore::new(paths.openpgp());
     let keys = keys.list().unwrap_or_default().keys.into_iter();
     // An expired key still opens old messages.
-    keys.filter(|key| key.has_secret())
+    keys.filter(km_pgp::store::KeyEntry::has_secret)
         .map(|key| Offer::OpenPgp {
             name: key.info.name().to_owned(),
             fingerprint: key.info.fingerprint,

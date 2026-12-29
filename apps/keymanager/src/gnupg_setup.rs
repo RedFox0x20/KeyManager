@@ -8,7 +8,7 @@ use km_pgp::gnupg::{AgentPlace, Gnupg};
 use km_pgp::raw::parts;
 use km_pgp::store::{KeyEntry, KeyStore};
 use km_platform::paths::Paths;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
@@ -242,7 +242,8 @@ pub fn describe(status: &GnupgStatus) -> String {
         (None, extra) => {
             let mut text = format!("`gpg` uses this agent, at {}", status.socket.display());
             if let Some(problem) = extra {
-                text += &format!("\n`gpg` on other computers cannot use it: {problem}");
+                // Writing to a string cannot fail.
+                let _ = write!(text, "\n`gpg` on other computers cannot use it: {problem}");
             }
             text
         }

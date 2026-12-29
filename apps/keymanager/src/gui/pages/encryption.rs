@@ -61,6 +61,8 @@ enum Need {
 }
 
 #[derive(Default)]
+// Each one is a checkbox, and every combination is valid.
+#[expect(clippy::struct_excessive_bools, reason = "independent choices")]
 pub struct Encryption {
     keys: KeyList,
     input: Input,

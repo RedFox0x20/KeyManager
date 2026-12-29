@@ -48,6 +48,7 @@ impl Chosen {
     }
 
     /// The name of the terminal.
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -183,6 +184,7 @@ impl Drop for Kept {
 }
 
 /// The terminal that this program was started in.
+#[must_use]
 pub fn current() -> Option<PathBuf> {
     let name = |stream: &dyn std::os::fd::AsFd| {
         let name = rustix::termios::ttyname(stream.as_fd(), Vec::new()).ok()?;

@@ -1,5 +1,7 @@
 //! Checks that GnuPG and Sequoia see our changes to keys the way we do, and
 //! that we read keys made by GnuPG.
+// Clippy allows this by itself only in test functions and modules, and this
+// whole file is for tests. A panic there is a failed test and harms nothing.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use km_core::algorithm::PgpProfile;

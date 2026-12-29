@@ -2,6 +2,7 @@
 //!
 //! Every external tool runs with a temporary home directory, so tests can
 //! never read or change the developer's own keys.
+// Only tests use this crate. A panic there is a failed test and harms nothing.
 #![expect(
     clippy::expect_used,
     clippy::unwrap_used,

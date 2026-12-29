@@ -1,4 +1,6 @@
 //! Searches against web servers on this computer, honest and hostile ones.
+// Clippy allows this by itself only in test functions and modules, and this
+// whole file is for tests. A panic there is a failed test and harms nothing.
 #![expect(clippy::unwrap_used, reason = "a failed step should fail the test")]
 
 use km_core::algorithm::{PgpProfile, SshAlgorithm};

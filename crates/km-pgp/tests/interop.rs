@@ -1,4 +1,6 @@
 //! Checks our OpenPGP output against GnuPG and Sequoia, in both directions.
+// Clippy allows this by itself only in test functions and modules, and this
+// whole file is for tests. A panic there is a failed test and harms nothing.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use km_core::algorithm::PgpProfile;
@@ -22,7 +24,9 @@ const MODERN: [PgpProfile; 3] = [
 const SIZES: [usize; 6] = [0, 1, 4095, 4096, 4097, 3_000_000];
 
 fn data(size: usize) -> Vec<u8> {
-    (0..size).map(|i| (i * 31 % 251) as u8).collect()
+    (0..size)
+        .map(|i| u8::try_from(i * 31 % 251).unwrap())
+        .collect()
 }
 
 fn write_keys(sandbox: &Sandbox, key: &SignedSecretKey) {

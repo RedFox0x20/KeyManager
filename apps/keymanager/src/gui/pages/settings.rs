@@ -78,7 +78,7 @@ impl SettingsPage {
         });
         ui.add_space(4.0);
         card(ui, "Sidebar", |ui| {
-            sidebar(ui, &mut settings.sidebar, &usual.sidebar)
+            sidebar(ui, &mut settings.sidebar, &usual.sidebar);
         });
         ui.add_space(4.0);
         card(ui, "Dashboard", |ui| {
@@ -307,7 +307,7 @@ fn exported_name(settings: &Settings, path: &std::path::Path) -> String {
 /// Adds a number to a name that is taken, so that no theme is lost.
 fn free_name(name: &str, themes: &BTreeMap<String, Appearance>) -> String {
     std::iter::once(name.to_owned())
-        .chain((2..).map(|number| format!("{name} {number}")))
+        .chain((2..=u32::MAX).map(|number| format!("{name} {number}")))
         .find(|name| !themes.contains_key(name))
         .unwrap_or_default()
 }

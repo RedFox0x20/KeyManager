@@ -76,7 +76,7 @@ struct IssueForm {
 /// Makes a sentence of an error message, which starts with a small letter.
 fn sentence(text: &str) -> String {
     let mut letters = text.chars();
-    let first = letters.next().map(|letter| letter.to_uppercase());
+    let first = letters.next().map(char::to_uppercase);
     let text: String = first.into_iter().flatten().chain(letters).collect();
     format!("{}.", text.trim_end_matches('.'))
 }

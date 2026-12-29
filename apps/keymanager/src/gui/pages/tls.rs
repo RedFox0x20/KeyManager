@@ -127,6 +127,8 @@ fn show_report(ui: &mut Ui, report: &Report) {
 
 impl Tls {
     /// Keeps the last result, which does not depend on the stored keys.
+    // The window calls this on each page alike. Nothing can be forgotten here,
+    // since there is no state to refresh.
     #[expect(clippy::unused_self, reason = "every page has this function")]
     pub const fn refresh(&mut self) {}
 

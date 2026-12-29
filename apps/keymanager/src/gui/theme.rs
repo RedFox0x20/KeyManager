@@ -180,7 +180,7 @@ pub fn show_focus(ctx: &egui::Context) {
             .focused_via()
             .is_some_and(|direction| direction != egui::FocusDirection::None)
     });
-    let focused = ctx.memory(|memory| memory.focused());
+    let focused = ctx.memory(egui::Memory::focused);
     let Some(control) = focused
         .filter(|_| by_keyboard)
         .and_then(|id| ctx.read_response(id))

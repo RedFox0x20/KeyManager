@@ -29,15 +29,18 @@ pub struct CardPart {
 
 impl CardPart {
     /// Manufacturer and serial number, as they are printed for the user.
+    #[must_use]
     pub fn card_name(&self) -> String {
         card_name(&self.card)
     }
 }
 
 /// Manufacturer and serial number of a card, such as `0006:12345678`.
+#[must_use]
 pub fn card_name(card: &CardId) -> String {
-    let text = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02X}")).collect::<String>();
-    format!("{}:{}", text(&card[8..10]), text(&card[10..14]))
+    let maker = u16::from_be_bytes([card[8], card[9]]);
+    let serial = u32::from_be_bytes([card[10], card[11], card[12], card[13]]);
+    format!("{maker:04X}:{serial:08X}")
 }
 
 /// Reads the marker in place of a secret.
@@ -191,7 +194,7 @@ mod tests {
         let entry = store
             .link_card(&key, &CARD, std::slice::from_ref(&subkey))
             .unwrap();
-        assert!(entry.on_card.is_empty());
+        assert_eq!(entry.on_card, [] as [super::CardPart; 0]);
         assert!(store.secret_part(&key, &subkey).is_ok());
     }
 

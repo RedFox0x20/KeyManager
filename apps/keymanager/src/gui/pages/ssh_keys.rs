@@ -53,7 +53,7 @@ fn free_name(algorithm: SshAlgorithm, existing: &[KeyEntry]) -> String {
     let base = format!("id_{}", algorithm.id().replace('-', "_"));
     let taken = |name: &str| existing.iter().any(|key| key.name == name);
     std::iter::once(base.clone())
-        .chain((2..).map(|number| format!("{base}_{number}")))
+        .chain((2..=u32::MAX).map(|number| format!("{base}_{number}")))
         .find(|name| !taken(name))
         .unwrap_or(base)
 }

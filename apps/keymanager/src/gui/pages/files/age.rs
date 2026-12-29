@@ -99,13 +99,12 @@ fn seal(
     replace: bool,
     progress: &Progress,
 ) -> Result<Output> {
-    let audience = match password {
-        Some(password) => Audience::Password(password),
-        None => {
-            let keys = age_keys(paths);
-            let keys = recipients.iter().map(|name| keys.recipient(name));
-            Audience::Recipients(keys.collect::<Result<_, _>>()?)
-        }
+    let audience = if let Some(password) = password {
+        Audience::Password(password)
+    } else {
+        let keys = age_keys(paths);
+        let keys = recipients.iter().map(|name| keys.recipient(name));
+        Audience::Recipients(keys.collect::<Result<_, _>>()?)
     };
     match source {
         Source::Text(text) => {

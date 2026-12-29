@@ -188,6 +188,7 @@ pub fn signer(key: &Certificate, part: &str, sign: SignDigest) -> Result<Signer,
 }
 
 /// Opens a message with the session key that another program returned.
+#[must_use]
 pub fn opener(key: SessionKey) -> Opener {
     Opener::session(key.into())
 }

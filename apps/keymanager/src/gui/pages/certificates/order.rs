@@ -515,8 +515,8 @@ impl Order {
         })
     }
 
-    fn fail(&mut self, error: String) {
-        self.failure = Some(super::sentence(&error));
+    fn fail(&mut self, error: &str) {
+        self.failure = Some(super::sentence(error));
         self.step = Step::Start;
     }
 
@@ -615,8 +615,8 @@ impl Order {
                     accepted: false,
                 };
             }
-            Some(Task::Done(Err(error))) => self.fail(format!("{error:#}")),
-            _ => self.fail("The operation failed unexpectedly.".to_owned()),
+            Some(Task::Done(Err(error))) => self.fail(&format!("{error:#}")),
+            _ => self.fail("The operation failed unexpectedly."),
         }
     }
 
@@ -691,7 +691,7 @@ impl Order {
             None => Progress::Open,
             Some(Ok(())) => Progress::Finished(running.name.clone()),
             Some(Err(error)) => {
-                self.fail(error);
+                self.fail(&error);
                 Progress::Open
             }
         }

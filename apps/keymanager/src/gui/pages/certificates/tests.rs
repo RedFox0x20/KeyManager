@@ -127,7 +127,7 @@ impl Window {
     }
 }
 
-fn key<'a>(name: &'a str) -> NewKey<'a> {
+fn key(name: &str) -> NewKey<'_> {
     NewKey {
         name,
         algorithm: CertAlgorithm::EcdsaP256,

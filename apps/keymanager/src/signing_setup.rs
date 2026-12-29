@@ -12,6 +12,7 @@ use km_platform::paths::Paths;
 use km_platform::tools::find_program;
 use km_ssh::store::KeyStore as SshKeyStore;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 /// The command for git to make signatures with one of our programs.
 fn signing_program(name: &str) -> Result<String> {
@@ -141,7 +142,8 @@ pub fn describe_key(key: &HeldKey) -> String {
         // Security keys and tokens ask for theirs in their own way.
         let is_card = key.openpgp && key.device.is_some();
         let secret = if is_card { "PIN" } else { "passphrase" };
-        text += &format!("asks for the {secret} at the next use; then ");
+        // Writing to a string cannot fail.
+        let _ = write!(text, "asks for the {secret} at the next use; then ");
     }
     text + &policy
 }
@@ -153,16 +155,17 @@ fn describe_policy(policy: &Policy) -> String {
         Approval::Ask => "asks each time".to_owned(),
         Approval::Remember(time) => format!("asks, then holds for {}", crate::dates::span(time)),
     };
+    // Writing to a string cannot fail, so the results below do not matter.
     if !policy.only.is_empty() {
-        text += &format!(", only for {}", printable(&policy.only.join(", ")));
+        let _ = write!(text, ", only for {}", printable(&policy.only.join(", ")));
     }
     if !policy.destinations.is_empty() {
         let hosts: BTreeSet<_> = policy.destinations.iter().map(|d| &*d.to.host).collect();
         let hosts: Vec<_> = hosts.into_iter().collect();
-        text += &format!(", only to log in to {}", printable(&hosts.join(", ")));
+        let _ = write!(text, ", only to log in to {}", printable(&hosts.join(", ")));
     }
     if let Some(left) = policy.lifetime {
-        text += &format!(", {} left", crate::dates::span(left));
+        let _ = write!(text, ", {} left", crate::dates::span(left));
     }
     text
 }

@@ -106,6 +106,36 @@ impl Hosts {
             }
             true
         });
+        self.connect_card(ui, shared, is_requested);
+        ui.add_space(4.0);
+
+        let names = self.toolbar(ui, shared, keys);
+        if std::mem::take(&mut self.is_outdated) {
+            self.rows = None;
+        }
+        let rows = self.rows.take().unwrap_or_else(|| load(shared));
+        match &rows {
+            Err(error) => {
+                ui.label(error);
+            }
+            Ok(rows) if rows.is_empty() => {
+                card(ui, "No hosts yet", |ui| {
+                    ui.label("Choose Add host to set up a server. It does not have to be in your SSH configuration.");
+                });
+            }
+            Ok(rows) => {
+                for row in rows {
+                    card(ui, &row.name, |ui| self.host(ui, row, shared));
+                }
+            }
+        }
+        self.rows = Some(rows);
+        self.tailnet(ui, shared);
+        self.setup(ui, shared, &names);
+    }
+
+    /// Connects to a host that need not be in the configuration.
+    fn connect_card(&mut self, ui: &mut Ui, shared: &mut Shared, is_requested: bool) {
         card(ui, "Connect", |ui| {
             let field = text_field(
                 ui,
@@ -129,8 +159,10 @@ impl Hosts {
             let host = self.quick.trim().to_owned();
             self.test_result(ui, &host);
         });
-        ui.add_space(4.0);
+    }
 
+    /// Returns the names of the keys that can be installed.
+    fn toolbar(&mut self, ui: &mut Ui, shared: &mut Shared, keys: &mut SshKeys) -> Vec<String> {
         let mut names = Vec::new();
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -178,29 +210,7 @@ impl Hosts {
                     .labelled_by(caption.id);
             }
         });
-
-        if std::mem::take(&mut self.is_outdated) {
-            self.rows = None;
-        }
-        let rows = self.rows.take().unwrap_or_else(|| load(shared));
-        match &rows {
-            Err(error) => {
-                ui.label(error);
-            }
-            Ok(rows) if rows.is_empty() => {
-                card(ui, "No hosts yet", |ui| {
-                    ui.label("Choose Add host to set up a server. It does not have to be in your SSH configuration.");
-                });
-            }
-            Ok(rows) => {
-                for row in rows {
-                    card(ui, &row.name, |ui| self.host(ui, row, shared));
-                }
-            }
-        }
-        self.rows = Some(rows);
-        self.tailnet(ui, shared);
-        self.setup(ui, shared, &names);
+        names
     }
 
     fn host(&mut self, ui: &mut Ui, row: &HostRow, shared: &mut Shared) {

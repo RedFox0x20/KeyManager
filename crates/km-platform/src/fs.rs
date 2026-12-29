@@ -198,6 +198,7 @@ pub fn lock(path: &Path) -> io::Result<std::fs::File> {
 
 /// Whether two paths name the same file, also through links and other
 /// spellings. The files need not exist.
+#[must_use]
 pub fn is_same_file(a: &Path, b: &Path) -> bool {
     let resolve = |path: &Path| {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
@@ -269,6 +270,8 @@ pub fn make_private(path: &Path) -> io::Result<()> {
 
 /// Unix modes are set when a file is created, so nothing is left to do.
 #[cfg(not(windows))]
+// The caller is the same on all systems, so both versions need this signature. It
+// only looks like a failure that cannot happen here.
 #[expect(clippy::unnecessary_wraps, reason = "the Windows version can fail")]
 fn restrict_to_owner(_path: &Path) -> io::Result<()> {
     Ok(())

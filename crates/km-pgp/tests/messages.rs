@@ -1,4 +1,6 @@
 //! Signs, encrypts and checks messages, and compares with GnuPG and Sequoia.
+// Clippy allows this by itself only in test functions and modules, and this
+// whole file is for tests. A panic there is a failed test and harms nothing.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use km_core::algorithm::PgpProfile;
@@ -37,7 +39,9 @@ fn to(keys: &[&SecretKey]) -> Options {
 }
 
 fn data(size: usize) -> Vec<u8> {
-    (0..size).map(|i| (i * 31 % 251) as u8).collect()
+    (0..size)
+        .map(|i| u8::try_from(i * 31 % 251).unwrap())
+        .collect()
 }
 
 fn seal(options: &Options, data: &[u8]) -> Vec<u8> {
@@ -412,7 +416,7 @@ fn we_read_messages_and_signatures_from_sequoia() {
     let args: Vec<_> = args.split_whitespace().collect();
     let message = sandbox.run_ok("sq", &args, &data(200_000));
     let (text, checked) = open(&message, Some(&theirs), "", &[&theirs]).unwrap();
-    assert!(text == data(200_000));
+    assert_eq!(text, data(200_000));
     assert_eq!(verdicts(&checked), [Verdict::Valid]);
 
     sandbox.write("password", "sesame");

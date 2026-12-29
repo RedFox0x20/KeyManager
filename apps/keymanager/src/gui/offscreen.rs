@@ -307,6 +307,9 @@ impl Window {
             // Most labels start with an icon and two spaces.
             let text = name.rsplit("  ").next().unwrap_or_default().trim();
             if text == label || name == label {
+                // The window is far smaller than the 2^24 points up to which an
+                // `f32` tells all of them apart.
+                #[expect(clippy::cast_possible_truncation, reason = "small numbers")]
                 let centre = pos2(
                     f64::midpoint(bounds.x0, bounds.x1) as f32,
                     f64::midpoint(bounds.y0, bounds.y1) as f32,

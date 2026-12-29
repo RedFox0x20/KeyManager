@@ -54,12 +54,16 @@ impl CreateForm {
         check_user_id(&self.user_id())
             .err()
             .map(|e| e.to_string())
-            .or_else(|| dates::parse_expiry(&self.expires).err().map(expiry_problem))
+            .or_else(|| {
+                dates::parse_expiry(&self.expires)
+                    .err()
+                    .map(|error| expiry_problem(&error))
+            })
             .or_else(|| self.passphrase.problem().map(str::to_owned))
     }
 }
 
-fn expiry_problem(error: String) -> String {
+fn expiry_problem(error: &str) -> String {
     format!("Expiry: {error}.")
 }
 
@@ -296,73 +300,7 @@ impl OpenPgp {
     }
 
     fn actions(&mut self, ui: &mut Ui, key: &KeyEntry, shared: &mut Shared, places: &Places) {
-        let mut next = None;
-        let change = |change| {
-            Some(Dialog::Change {
-                key: key.clone(),
-                change,
-                passphrase: SecretInput::default(),
-            })
-        };
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(format!("{}  Copy public key", icon::COPY))
-                .clicked()
-            {
-                match places.store.export_public(&key.info.fingerprint) {
-                    Ok(text) => {
-                        ui.ctx().copy_text(text);
-                        shared.notices.success("Public key copied.");
-                    }
-                    Err(error) => shared.notices.error(error.to_string()),
-                }
-            }
-            let logs_in = |subkey: &SubkeyInfo| subkey.authenticates && !subkey.revoked;
-            if key.info.subkeys.iter().any(logs_in)
-                && ui
-                    .button(format!("{}  Copy for SSH", icon::COPY))
-                    .on_hover_text("The line for authorized_keys on a server.")
-                    .clicked()
-            {
-                match places.store.export_login(&key.info.fingerprint) {
-                    Ok(text) => {
-                        ui.ctx().copy_text(text);
-                        shared.notices.success("Public key for SSH copied.");
-                    }
-                    Err(error) => shared.notices.error(error.to_string()),
-                }
-            }
-            if ui
-                .button(format!("{}  Save to file", icon::FLOPPY_DISK))
-                .clicked()
-            {
-                next = Some(Dialog::Export {
-                    key: key.clone(),
-                    path: String::new(),
-                    secret: false,
-                });
-            }
-            let to_gnupg = egui::Button::new(format!("{}  Copy to GnuPG", icon::EXPORT));
-            if ui
-                .add_enabled(key.info.version == 4, to_gnupg)
-                .on_disabled_hover_text(
-                    "GnuPG 2.4 cannot use keys in the current OpenPGP format, which post-quantum \
-                     keys need.",
-                )
-                .clicked()
-            {
-                next = Some(Dialog::ToGnupg {
-                    key: key.clone(),
-                    secret: false,
-                });
-            }
-            if ui.button(format!("{}  Delete", icon::TRASH)).clicked() {
-                next = Some(Dialog::Delete {
-                    key: key.clone(),
-                    typed: String::new(),
-                });
-            }
-        });
+        let mut next = share_buttons(ui, key, shared, places);
         if key.has_secret() && !key.own {
             ui.label("Its secret key is here, but nobody confirmed that it is yours.");
             if ui
@@ -373,63 +311,7 @@ impl OpenPgp {
             }
         }
         if key.secret != SecretPart::Missing {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button(format!("{}  Change passphrase", icon::PASSWORD))
-                    .clicked()
-                {
-                    next = Some(Dialog::Passphrase {
-                        key: key.clone(),
-                        old: SecretInput::default(),
-                        new: SecretInput::default(),
-                        repeat: SecretInput::default(),
-                    });
-                }
-                if key.info.revoked.is_some() || key.offline_primary {
-                    return;
-                }
-                if ui
-                    .button(format!("{}  Change expiry", icon::CALENDAR))
-                    .clicked()
-                {
-                    next = change(Change::Expiry(dates::DEFAULT_LIFETIME.to_owned()));
-                }
-                if ui
-                    .button(format!("{}  Add name", icon::USER_PLUS))
-                    .clicked()
-                {
-                    next = change(Change::AddName(String::new()));
-                }
-                let names = key.info.user_ids.iter().filter(|user| !user.revoked);
-                if names.clone().count() > 1 {
-                    let title = format!("{}  Withdraw name", icon::USER_MINUS);
-                    ui.menu_button(title, |ui| {
-                        for user in names {
-                            if ui.button(&user.name).clicked() {
-                                next = change(Change::RevokeName(user.name.clone()));
-                            }
-                        }
-                    });
-                }
-                if ui
-                    .button(format!("{}  New encryption subkey", icon::ARROWS_CLOCKWISE))
-                    .clicked()
-                {
-                    next = change(Change::RotateEncryption);
-                }
-                if ui
-                    .button(format!("{}  Add login subkey", icon::SIGN_IN))
-                    .clicked()
-                {
-                    next = change(Change::AddLogin);
-                }
-                if ui.button(format!("{}  Revoke", icon::PROHIBIT)).clicked() {
-                    next = change(Change::Revoke {
-                        reason: Reason::Unspecified,
-                        message: String::new(),
-                    });
-                }
-            });
+            next = change_buttons(ui, key).or(next);
         }
         if next.is_some() {
             self.dialog = next;
@@ -477,6 +359,146 @@ impl OpenPgp {
             Action::None => {}
         }
     }
+}
+
+/// Buttons that pass a key on or remove it. Returns the dialog to open.
+fn share_buttons(
+    ui: &mut Ui,
+    key: &KeyEntry,
+    shared: &mut Shared,
+    places: &Places,
+) -> Option<Dialog> {
+    let mut next = None;
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button(format!("{}  Copy public key", icon::COPY))
+            .clicked()
+        {
+            match places.store.export_public(&key.info.fingerprint) {
+                Ok(text) => {
+                    ui.ctx().copy_text(text);
+                    shared.notices.success("Public key copied.");
+                }
+                Err(error) => shared.notices.error(error.to_string()),
+            }
+        }
+        let logs_in = |subkey: &SubkeyInfo| subkey.authenticates && !subkey.revoked;
+        if key.info.subkeys.iter().any(logs_in)
+            && ui
+                .button(format!("{}  Copy for SSH", icon::COPY))
+                .on_hover_text("The line for authorized_keys on a server.")
+                .clicked()
+        {
+            match places.store.export_login(&key.info.fingerprint) {
+                Ok(text) => {
+                    ui.ctx().copy_text(text);
+                    shared.notices.success("Public key for SSH copied.");
+                }
+                Err(error) => shared.notices.error(error.to_string()),
+            }
+        }
+        if ui
+            .button(format!("{}  Save to file", icon::FLOPPY_DISK))
+            .clicked()
+        {
+            next = Some(Dialog::Export {
+                key: key.clone(),
+                path: String::new(),
+                secret: false,
+            });
+        }
+        let to_gnupg = egui::Button::new(format!("{}  Copy to GnuPG", icon::EXPORT));
+        if ui
+            .add_enabled(key.info.version == 4, to_gnupg)
+            .on_disabled_hover_text(
+                "GnuPG 2.4 cannot use keys in the current OpenPGP format, which post-quantum \
+                 keys need.",
+            )
+            .clicked()
+        {
+            next = Some(Dialog::ToGnupg {
+                key: key.clone(),
+                secret: false,
+            });
+        }
+        if ui.button(format!("{}  Delete", icon::TRASH)).clicked() {
+            next = Some(Dialog::Delete {
+                key: key.clone(),
+                typed: String::new(),
+            });
+        }
+    });
+    next
+}
+
+/// Buttons that change a key whose secret is here. Returns the dialog to open.
+fn change_buttons(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
+    let mut next = None;
+    let change = |change| {
+        Some(Dialog::Change {
+            key: key.clone(),
+            change,
+            passphrase: SecretInput::default(),
+        })
+    };
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button(format!("{}  Change passphrase", icon::PASSWORD))
+            .clicked()
+        {
+            next = Some(Dialog::Passphrase {
+                key: key.clone(),
+                old: SecretInput::default(),
+                new: SecretInput::default(),
+                repeat: SecretInput::default(),
+            });
+        }
+        if key.info.revoked.is_some() || key.offline_primary {
+            return;
+        }
+        if ui
+            .button(format!("{}  Change expiry", icon::CALENDAR))
+            .clicked()
+        {
+            next = change(Change::Expiry(dates::DEFAULT_LIFETIME.to_owned()));
+        }
+        if ui
+            .button(format!("{}  Add name", icon::USER_PLUS))
+            .clicked()
+        {
+            next = change(Change::AddName(String::new()));
+        }
+        let names = key.info.user_ids.iter().filter(|user| !user.revoked);
+        if names.clone().count() > 1 {
+            let title = format!("{}  Withdraw name", icon::USER_MINUS);
+            ui.menu_button(title, |ui| {
+                for user in names {
+                    if ui.button(&user.name).clicked() {
+                        next = change(Change::RevokeName(user.name.clone()));
+                    }
+                }
+            });
+        }
+        if ui
+            .button(format!("{}  New encryption subkey", icon::ARROWS_CLOCKWISE))
+            .clicked()
+        {
+            next = change(Change::RotateEncryption);
+        }
+        if ui
+            .button(format!("{}  Add login subkey", icon::SIGN_IN))
+            .clicked()
+        {
+            next = change(Change::AddLogin);
+        }
+        if ui.button(format!("{}  Revoke", icon::PROHIBIT)).clicked() {
+            next = change(Change::Revoke {
+                reason: Reason::Unspecified,
+                message: String::new(),
+            });
+        }
+    });
+    next
 }
 
 fn create_dialog(shared: &Shared) -> Dialog {
@@ -681,7 +703,7 @@ fn create(ui: &mut Ui, form: &mut CreateForm, places: &Places) -> Action {
     }
 }
 
-fn describe_import(import: Import) -> String {
+fn describe_import(import: &Import) -> String {
     let skipped = import.skipped.iter().map(|skipped| format!("{skipped}."));
     let lines: Vec<_> = import
         .keys
@@ -756,7 +778,7 @@ fn import(
                 places,
                 entry,
                 move || import_keys(&store, &read()?, mine),
-                describe_import,
+                |import| describe_import(&import),
             )
         }
         _ => Action::None,
@@ -791,7 +813,7 @@ fn change_key(
             let ready = problem.is_none();
             let hint = problem.map_or_else(
                 || "Give others the public key again afterwards.".to_owned(),
-                expiry_problem,
+                |error| expiry_problem(&error),
             );
             ui.label(RichText::new(hint).weak());
             ("Change expiry", ready)
@@ -1094,7 +1116,7 @@ fn from_gnupg(
                     }
                     None => own.store.import(&own.gnupg.export_public(&id)?),
                 },
-                describe_import,
+                |import| describe_import(&import),
             )
         }
         _ => Action::None,

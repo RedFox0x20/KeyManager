@@ -466,7 +466,8 @@ mod tests {
     #[test]
     fn every_kind_leads_to_an_action() {
         for data in ["x", "age1abc", "-----BEGIN EC PRIVATE KEY-----"] {
-            assert!(!FileKind::of_data(data.as_bytes()).intents().is_empty());
+            let intents = FileKind::of_data(data.as_bytes()).intents();
+            assert_ne!(intents, [] as [Intent; 0]);
         }
     }
 

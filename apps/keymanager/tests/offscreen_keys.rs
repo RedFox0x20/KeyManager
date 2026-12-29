@@ -1,5 +1,7 @@
 //! Goes through the pages for SSH certificates, key health and activity.
 #![cfg(feature = "offscreen")]
+// Clippy allows this by itself only in test functions and modules, and this
+// whole file is for tests. A panic there is a failed test and harms nothing.
 #![expect(clippy::unwrap_used, reason = "a failed step should fail the test")]
 
 use assert_cmd::Command;
@@ -103,7 +105,7 @@ fn certificate_is_issued_and_revoked_in_the_window() {
             "click:Revoke permanently",
         ],
     );
-    assert!(home.run("ssh-ca issued work").is_empty());
+    assert_eq!(home.run("ssh-ca issued work"), "");
     let mut command = home.command();
     let certificate = home.file("ssh/id-cert.pub");
     let output = command

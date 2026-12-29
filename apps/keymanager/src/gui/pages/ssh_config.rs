@@ -112,11 +112,11 @@ impl Editor {
             self.host = None;
         }
         for (field, (option, ..)) in self.fields.iter_mut().zip(FIELDS) {
-            *field = section
+            section
                 .as_ref()
                 .and_then(|s| s.get(option))
                 .unwrap_or_default()
-                .to_owned();
+                .clone_into(field);
         }
     }
 

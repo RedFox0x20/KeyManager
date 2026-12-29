@@ -59,7 +59,7 @@ pub fn successor_name(old: &str, algorithm: SshAlgorithm, existing: &[KeyEntry])
     let base = format!("id_{}", algorithm.id().replace('-', "_"));
     let taken = |name: &str| name == old || existing.iter().any(|key| key.name == name);
     std::iter::once(base.clone())
-        .chain((2..).map(|number| format!("{base}_{number}")))
+        .chain((2..=u32::MAX).map(|number| format!("{base}_{number}")))
         .find(|name| !taken(name))
         .unwrap_or(base)
 }
@@ -171,7 +171,7 @@ pub fn plan_additions(
         .filter(|file| !file.system)
     {
         let mut document = file.document.clone();
-        let mut changed = false;
+        let mut is_changed = false;
         let mut failed = None;
         missing.retain(|host| {
             if document.host(host).is_none() {
@@ -180,7 +180,7 @@ pub fn plan_additions(
             let path = new.path.display().to_string();
             // Other keys there may be needed too.
             match document.add_value(host, "IdentityFile", &path) {
-                Ok(()) => changed = true,
+                Ok(()) => is_changed = true,
                 Err(error) => failed = Some(error),
             }
             false
@@ -188,7 +188,7 @@ pub fn plan_additions(
         if let Some(error) = failed {
             return Err(error.into());
         }
-        if changed {
+        if is_changed {
             let text = document.to_string();
             changes.push(ConfigChange {
                 file: ConfigFile::open(&file.path)?,

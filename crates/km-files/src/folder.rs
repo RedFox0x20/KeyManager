@@ -265,6 +265,8 @@ fn restrict(path: &Path, mode: u32) -> Result<(), Error> {
 }
 
 #[cfg(not(unix))]
+// The caller is the same on all systems, so both versions need this signature. It
+// only looks like a failure that cannot happen here.
 #[expect(clippy::unnecessary_wraps, reason = "the Unix version can fail")]
 fn restrict(_path: &Path, _mode: u32) -> Result<(), Error> {
     Ok(())

@@ -22,6 +22,7 @@ type Stream = tokio::net::UnixStream;
 /// not keep the keys of the others from being used.
 const PATIENCE: Duration = Duration::from_secs(5);
 
+// The callers are the same on all systems and have to wait on the others.
 #[cfg_attr(
     windows,
     expect(clippy::unused_async, reason = "other systems wait here")

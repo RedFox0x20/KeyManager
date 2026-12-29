@@ -707,11 +707,11 @@ impl Form {
             let der = der.clone();
             return places.run(ui, "Signed a certificate request", subject, move |store| {
                 let issuer = open(store)?.context("choose an authority")?;
-                let issued = manage::sign_request(store, &name, &issuer, &template, &der)?;
+                let certificate = manage::sign_request(store, &name, &issuer, &template, &der)?;
                 Ok(format!(
                     "Signed the request for {}. Export {name} and send it back.{}",
-                    printable(&manage::subject_of(&issued)?),
-                    lifetime_note(&issued)
+                    printable(&manage::subject_of(&certificate)?),
+                    lifetime_note(&certificate)
                 ))
             });
         }
@@ -738,7 +738,7 @@ impl Form {
                 ));
             }
             let issuer = open(store)?;
-            let issued = if is_authority {
+            let certificate = if is_authority {
                 let end = template.not_after;
                 manage::create_authority(
                     store,
@@ -751,7 +751,7 @@ impl Form {
             } else {
                 manage::create_certificate(store, &key, issuer.as_ref(), &template)?
             };
-            Ok(format!("Created {name}.{}", lifetime_note(&issued)))
+            Ok(format!("Created {name}.{}", lifetime_note(&certificate)))
         })
     }
 }

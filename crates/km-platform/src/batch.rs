@@ -313,6 +313,8 @@ fn set_mode(path: &Path, mode: Option<u32>) -> io::Result<()> {
 
 /// Files are private to their owner already.
 #[cfg(not(unix))]
+// The caller is the same on all systems, so both versions need this signature. It
+// only looks like a failure that cannot happen here.
 #[expect(clippy::unnecessary_wraps, reason = "the Unix version can fail")]
 fn set_mode(_path: &Path, _mode: Option<u32>) -> io::Result<()> {
     Ok(())

@@ -1,4 +1,6 @@
 //! Issues, revokes and checks certificates without other programs.
+// Clippy allows this by itself only in test functions and modules, and this
+// whole file is for tests. A panic there is a failed test and harms nothing.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use km_core::algorithm::CertAlgorithm;

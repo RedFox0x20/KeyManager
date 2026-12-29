@@ -1,6 +1,8 @@
 //! The test vectors for age of the C2SP project, <https://c2sp.org/CCTV/age>.
 //!
 //! Those with more than 40 kB are left out, and compressed ones are unpacked.
+// Clippy allows this by itself only in test functions and modules, and this
+// whole file is for tests. A panic there is a failed test and harms nothing.
 #![expect(clippy::unwrap_used, reason = "a failed step should fail the test")]
 
 use km_files::Error;

@@ -15,7 +15,7 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new(size: Vec2) -> Self {
-        let size = [size.x as usize, size.y as usize];
+        let size = [pixel(size.x), pixel(size.y)];
         Self {
             image: ColorImage::filled(size, Color32::BLACK),
             textures: HashMap::new(),
@@ -61,9 +61,10 @@ impl Canvas {
 
     /// Writes the picture as a PNG file.
     pub fn save(&self, path: &Path) -> Result<()> {
-        let file = File::create(path).with_context(|| format!("cannot create {path:?}"))?;
+        let file =
+            File::create(path).with_context(|| format!("cannot create {}", path.display()))?;
         let [width, height] = self.image.resolution();
-        let mut encoder = png::Encoder::new(file, width as u32, height as u32);
+        let mut encoder = png::Encoder::new(file, width.try_into()?, height.try_into()?);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         let bytes: Vec<u8> = self
@@ -85,6 +86,39 @@ fn copy_into(texture: &mut ColorImage, patch: &ColorImage, [left, top]: [usize; 
     }
 }
 
+/// The pixel at a position. Everything left of the picture or above it counts as
+/// its edge.
+// Rust turns a negative or missing number into zero here, and one that is too
+// large into the largest. That is what is meant, and callers check the size.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "saturates"
+)]
+const fn pixel(position: f32) -> usize {
+    position as usize
+}
+
+/// The position of the corner of a pixel.
+// Pictures are far smaller than 2^24 pixels on a side, which an `f32` holds
+// exactly.
+#[expect(clippy::cast_precision_loss, reason = "small numbers")]
+const fn position(pixel: usize) -> f32 {
+    pixel as f32
+}
+
+/// The value of a colour channel.
+// Rust limits the number to what fits, which is what a colour that is too bright
+// needs.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "saturates"
+)]
+const fn channel(value: f32) -> u8 {
+    value.round() as u8
+}
+
 /// Twice the area of a triangle, positive when it is clockwise on screen.
 fn area(a: Pos2, b: Pos2, p: Pos2) -> f32 {
     (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
@@ -93,32 +127,30 @@ fn area(a: Pos2, b: Pos2, p: Pos2) -> f32 {
 /// Decides which of two triangles owns the pixels on their common edge, so that
 /// transparent shapes are not drawn twice there.
 fn owns_edge(from: Pos2, to: Pos2) -> bool {
-    to.y < from.y || (to.y == from.y && to.x > from.x)
+    to.y < from.y || (to.y <= from.y && to.x > from.x)
 }
 
-fn triangle(image: &mut ColorImage, texture: &ColorImage, clip: Rect, mut v: [Vertex; 3]) {
-    let mut whole = area(v[0].pos, v[1].pos, v[2].pos);
+fn triangle(image: &mut ColorImage, texture: &ColorImage, clip: Rect, mut corners: [Vertex; 3]) {
+    let mut whole = area(corners[0].pos, corners[1].pos, corners[2].pos);
     if whole < 0.0 {
-        v.swap(1, 2);
+        corners.swap(1, 2);
         whole = -whole;
     }
     if !(whole > 0.0 && whole.is_finite()) {
         return;
     }
-    let [a, b, c] = v.map(|vertex| vertex.pos);
+    let [a, b, c] = corners.map(|vertex| vertex.pos);
     let edges = [(b, c), (c, a), (a, b)];
 
     // egui rounds the clipping area to whole pixels in the same way.
     let clip = Rect::from_min_max(clip.min.round(), clip.max.round());
     let bounds = Rect::from_points(&[a, b, c]).intersect(clip);
-    let columns = bounds.min.x.max(0.0) as usize
-        ..(bounds.max.x.ceil().max(0.0) as usize).min(image.resolution()[0]);
-    let rows = bounds.min.y.max(0.0) as usize
-        ..(bounds.max.y.ceil().max(0.0) as usize).min(image.resolution()[1]);
-    for y in rows {
-        for x in columns.clone() {
-            let p = Pos2::new(x as f32 + 0.5, y as f32 + 0.5);
-            let weights = edges.map(|(from, to)| area(from, to, p));
+    let columns = pixel(bounds.min.x)..pixel(bounds.max.x.ceil()).min(image.resolution()[0]);
+    let rows = pixel(bounds.min.y)..pixel(bounds.max.y.ceil()).min(image.resolution()[1]);
+    for row in rows {
+        for column in columns.clone() {
+            let centre = Pos2::new(position(column) + 0.5, position(row) + 0.5);
+            let weights = edges.map(|(from, to)| area(from, to, centre));
             let inside = weights
                 .iter()
                 .zip(edges)
@@ -129,13 +161,13 @@ fn triangle(image: &mut ColorImage, texture: &ColorImage, clip: Rect, mut v: [Ve
             let weights = weights.map(|w| w / whole);
             let mut uv = Vec2::ZERO;
             let mut color = [0.0; 4];
-            for (weight, vertex) in weights.iter().zip(&v) {
+            for (weight, vertex) in weights.iter().zip(&corners) {
                 uv += vertex.uv.to_vec2() * *weight;
                 for (sum, channel) in color.iter_mut().zip(vertex.color.to_array()) {
                     *sum += weight * f32::from(channel);
                 }
             }
-            blend(&mut image[(x, y)], color, sample(texture, uv));
+            blend(&mut image[(column, row)], color, sample(texture, uv));
         }
     }
 }
@@ -143,10 +175,11 @@ fn triangle(image: &mut ColorImage, texture: &ColorImage, clip: Rect, mut v: [Ve
 /// Reads a texture between its pixels. The result is between 0 and 1.
 fn sample(texture: &ColorImage, uv: Vec2) -> [f32; 4] {
     let [width, height] = texture.resolution();
-    let locate = |position: f32, size: usize| {
-        let position = (position * size as f32 - 0.5).clamp(0.0, size as f32 - 1.0);
-        let first = position as usize;
-        (first, (first + 1).min(size - 1), position.fract())
+    let locate = |part: f32, size: usize| {
+        let length = position(size);
+        let place = (part * length - 0.5).clamp(0.0, length - 1.0);
+        let first = pixel(place);
+        (first, (first + 1).min(size - 1), place.fract())
     };
     let (x0, x1, fx) = locate(uv.x, width);
     let (y0, y1, fy) = locate(uv.y, height);
@@ -168,9 +201,9 @@ fn sample(texture: &ColorImage, uv: Vec2) -> [f32; 4] {
 fn blend(pixel: &mut Color32, color: [f32; 4], texel: [f32; 4]) {
     let opacity = color[3] * texel[3] / 255.0;
     let mut below = pixel.to_array();
-    for (channel, target) in below.iter_mut().enumerate() {
-        let above = color[channel] * texel[channel];
-        *target = (above + f32::from(*target) * (1.0 - opacity)).round() as u8;
+    for (index, target) in below.iter_mut().enumerate() {
+        let above = color[index] * texel[index];
+        *target = channel(above + f32::from(*target) * (1.0 - opacity));
     }
     let [r, g, b, a] = below;
     *pixel = Color32::from_rgba_premultiplied(r, g, b, a);

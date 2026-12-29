@@ -15,6 +15,7 @@ pub struct Certificate {
 
 /// Reads all public keys in a text or binary file. Secret halves are dropped,
 /// and parts that cannot be read are left out.
+#[must_use]
 pub fn read(data: &[u8]) -> Vec<Certificate> {
     let keys = transfer::read(data).keys;
     keys.iter()

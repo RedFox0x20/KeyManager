@@ -106,6 +106,7 @@ impl Worker {
     }
 
     #[cfg(windows)]
+    // The caller is the same on all systems and has to wait on the others.
     #[expect(clippy::unused_async, reason = "other systems wait here")]
     async fn start(_: &Setup, _: Prompts) -> io::Result<Self> {
         Err(io::ErrorKind::Unsupported.into())

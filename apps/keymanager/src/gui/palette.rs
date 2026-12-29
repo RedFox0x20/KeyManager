@@ -192,7 +192,7 @@ mod tests {
         ] {
             assert_eq!(search(query).first(), Some(&command), "{query}");
         }
-        assert!(search("zzz").is_empty());
+        assert_eq!(search("zzz"), [] as [Command; 0]);
     }
 
     #[test]

@@ -25,6 +25,7 @@ use km_platform::paths::Paths;
 use km_ssh::store::{KeyStore as SshKeyStore, PrivatePart};
 use secrecy::{ExposeSecret, SecretString};
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -419,10 +420,10 @@ impl Backup {
             let ready = has_secret && !self.source.is_empty() && self.opening.is_none();
             if primary_button(ui, "Test backup", ready) {
                 let (paths, file) = (shared.paths.clone(), self.source.path());
-                let shares = self.with_shares.then(|| self.shares.clone());
+                let typed = self.with_shares.then(|| self.shares.clone());
                 let secret = self.secret.take();
                 self.opening = Some(Task::spawn(ui.ctx(), move || {
-                    let secret = match &shares {
+                    let secret = match &typed {
                         Some(text) => combine_text(text)?,
                         None => secret,
                     };
@@ -552,18 +553,20 @@ impl Backup {
                         n => format!("{n} files"),
                     };
                     let mut text = format!("Restored {}.", count(done.written.len()));
+                    // Writing to a string cannot fail, so the results do not matter.
                     if done.same > 0 {
-                        text += &format!(" Already there: {}.", count(done.same));
+                        let _ = write!(text, " Already there: {}.", count(done.same));
                     }
                     if !done.kept.is_empty() {
-                        text += &format!(
+                        let _ = write!(
+                            text,
                             " Left out because they are only public halves: {}.",
                             done.kept.len()
                         );
                     }
                     for skipped in &done.skipped {
                         let path = printable(&skipped.path.display().to_string());
-                        text += &format!(" Skipped {path}: {}.", skipped.reason);
+                        let _ = write!(text, " Skipped {path}: {}.", skipped.reason);
                     }
                     Ok((text, archive.compare(&Places::of(&paths))?))
                 }));

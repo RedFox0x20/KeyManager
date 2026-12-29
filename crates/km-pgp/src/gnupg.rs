@@ -58,6 +58,7 @@ pub struct Gnupg {
 
 impl Gnupg {
     /// Uses the given directory, or the user's own when it is `None`.
+    #[must_use]
     pub const fn new(home: Option<PathBuf>) -> Self {
         Self {
             home,
@@ -276,7 +277,7 @@ fn parse_listing(text: &str) -> Vec<GnupgKey> {
         let Some(key) = keys.last_mut() else { continue };
         match field(0) {
             // Subkeys have such a line too; the first one is the primary key's.
-            "fpr" if key.fingerprint.is_empty() => key.fingerprint = field(9).to_owned(),
+            "fpr" if key.fingerprint.is_empty() => field(9).clone_into(&mut key.fingerprint),
             "uid" if field(1) != "r" => key.user_ids.push(unescape(field(9))),
             _ => {}
         }

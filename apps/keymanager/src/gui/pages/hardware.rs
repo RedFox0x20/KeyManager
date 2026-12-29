@@ -25,6 +25,7 @@ use km_hardware::fido::{FidoAlgorithm, NewFidoKey};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::paths::Paths;
 use km_ssh::store::{KeyStore as SshKeyStore, check_name};
+use std::fmt::Write as _;
 
 struct FidoForm {
     name: String,
@@ -408,11 +409,12 @@ fn card_details(ui: &mut Ui, info: &CardInfo, keys: &Keys) {
                     continue;
                 };
                 let mut text = slot.algorithm.clone();
+                // Writing to a string cannot fail, so the results do not matter.
                 if let Some(created) = slot.created {
-                    text += &format!(", created {}", dates::format(created));
+                    let _ = write!(text, ", created {}", dates::format(created));
                 }
                 if let Some(touch) = slot.touch {
-                    text += &format!(", {touch}");
+                    let _ = write!(text, ", {touch}");
                 }
                 let owner = cards::owner(&keys.pgp, part).map_or_else(
                     || "Its public key is not stored here.".to_owned(),
