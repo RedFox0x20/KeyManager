@@ -1,0 +1,154 @@
+//! Who may use which key, and the question to the user about it.
+
+use crate::away::Watch;
+use crate::keys::{Approved, Deadline, Secret, State};
+use crate::policy::{Approval, Approver, Purpose, Request};
+use crate::server::ReadPreferences;
+use km_pgp::store::KeyStore;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+use tokio::sync::Notify;
+
+/// Wait before another attempt to find out when the screen is locked.
+const RETRY: Duration = Duration::from_secs(5);
+
+pub struct Shared {
+    pub state: Mutex<State>,
+    pub openpgp: KeyStore,
+    pub socket: PathBuf,
+    /// Other agents whose keys are offered as well.
+    pub others: Mutex<Vec<PathBuf>>,
+    pub approver: Arc<dyn Approver>,
+    pub preferences: ReadPreferences,
+    /// Whether the last attempt to find out about the screen lock failed.
+    pub misses_lock: AtomicBool,
+    /// Held while the user is asked, so that questions come one by one.
+    pub asking: tokio::sync::Mutex<()>,
+    pub stop: Notify,
+}
+
+impl Shared {
+    /// The state without keys whose time is over.
+    pub fn state(&self) -> MutexGuard<'_, State> {
+        // No operation leaves the state half changed when it panics.
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.clean();
+        state
+    }
+
+    pub fn others(&self) -> MutexGuard<'_, Vec<PathBuf>> {
+        self.others.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Forgets the keys each time the user leaves the computer. Never ends.
+    pub async fn forget_on_lock(&self, user: u32) {
+        loop {
+            if (self.preferences)().forget_on_lock {
+                let watch = Watch::open(user).await;
+                self.misses_lock.store(watch.is_none(), Ordering::Relaxed);
+                if let Some(mut watch) = watch {
+                    while watch.left().await.is_some() {
+                        // It may have been turned off in the meantime.
+                        if (self.preferences)().forget_on_lock {
+                            self.state().keys.clear();
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(RETRY).await;
+        }
+    }
+
+    /// The key, unless the agent is locked or the key has another purpose.
+    /// Also tells whether the user has to be asked.
+    pub fn lookup(&self, id: &[u8], purpose: &Purpose, from: &Origin) -> Result<Found, String> {
+        let mut state = self.state();
+        if state.locked.is_some() {
+            return Err("the agent is locked".to_owned());
+        }
+        let key = state.find(id).ok_or("the agent does not hold this key")?;
+        if !key.policy.permits(purpose) {
+            let only = key.policy.only.join(", ");
+            return Err(format!("the key may be used only for: {only}"));
+        }
+        let remembered = key.approved.iter().any(|approved| {
+            approved.purpose == *purpose
+                && approved.program == from.program
+                && !approved.until.is_over()
+        });
+        Ok(Found {
+            name: key.name.clone(),
+            fingerprint: key.fingerprint.clone(),
+            secret: key.secret.clone(),
+            ask: match key.policy.approval {
+                Approval::Always => None,
+                // Nobody can tell which program on the other computer asks.
+                Approval::Remember(_) if from.forwarded => Some(None),
+                Approval::Remember(_) if remembered => None,
+                Approval::Ask => Some(None),
+                Approval::Remember(time) => Some(Some(time)),
+            },
+        })
+    }
+
+    /// Finds a key and asks the user if necessary.
+    pub async fn authorize(
+        &self,
+        id: &[u8],
+        purpose: Purpose,
+        from: Origin,
+    ) -> Result<Secret, String> {
+        let found = self.lookup(id, &purpose, &from)?;
+        if found.ask.is_none() {
+            return Ok(found.secret);
+        }
+        let _turn = self.asking.lock().await;
+        // The answer to the question before may cover this one as well.
+        let found = self.lookup(id, &purpose, &from)?;
+        let Some(remember) = found.ask else {
+            return Ok(found.secret);
+        };
+        let request = Request {
+            key: found.name,
+            fingerprint: found.fingerprint,
+            purpose: purpose.clone(),
+            program: from.program.clone(),
+            forwarded: from.forwarded,
+            remember,
+        };
+        let approver = Arc::clone(&self.approver);
+        let answer = tokio::task::spawn_blocking(move || approver.approve(&request)).await;
+        if !answer.unwrap_or(false) {
+            return Err("the use of the key was not approved".to_owned());
+        }
+        // Meanwhile, the agent may have been locked, or the time be over.
+        let found = self.lookup(id, &purpose, &from)?;
+        if let (Some(until), Some(key)) =
+            (remember.and_then(Deadline::after), self.state().find(id))
+        {
+            key.approved.retain(|approved| !approved.until.is_over());
+            key.approved.push(Approved {
+                purpose,
+                program: from.program,
+                until,
+            });
+        }
+        Ok(found.secret)
+    }
+}
+
+/// Where a request comes from.
+pub struct Origin {
+    pub program: Option<String>,
+    pub forwarded: bool,
+}
+
+pub struct Found {
+    pub name: String,
+    pub fingerprint: String,
+    pub secret: Secret,
+    /// Whether to ask, and how long the answer holds.
+    pub ask: Option<Option<Duration>>,
+}

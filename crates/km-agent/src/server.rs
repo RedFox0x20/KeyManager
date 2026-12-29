@@ -1,16 +1,16 @@
 //! The agent itself. It speaks the protocol of the OpenSSH agent.
 
-use crate::away::Watch;
+use crate::access::{Origin, Shared};
+use crate::keys::{Held, Secret, can_sign, id_of, key_pair, sign_ssh};
 use crate::others::Others;
-use crate::policy::{Approval, Approver, Policy, Purpose, Request};
-use crate::protocol::{Command, HeldKey, Reply, Status, pack, unpack, whole_seconds};
+use crate::policy::{Approval, Approver, Policy, Purpose};
+use crate::protocol::{Command, Reply, Status, pack, unpack};
 use crate::wire::{self, Identity};
 use km_pgp::message::{self, Signer};
 use km_pgp::store::KeyStore;
 #[cfg(unix)]
 use km_platform::fs::create_private_dir;
 use secrecy::{ExposeSecret, SecretString};
-use signature::Signer as _;
 #[cfg(windows)]
 use ssh_agent_lib::agent::NamedPipeListener as Listener;
 use ssh_agent_lib::agent::{ListeningSocket, Session};
@@ -18,25 +18,21 @@ use ssh_agent_lib::error::AgentError;
 use ssh_agent_lib::proto::extension::{MessageExtension, SessionBind};
 use ssh_agent_lib::proto::{
     AddIdentity, AddIdentityConstrained, Extension, KeyConstraint, PrivateCredential,
-    PrivateKeyData, PublicCredential, RemoveIdentity, Request as Message, Response, SignRequest,
+    RemoveIdentity, Request as Message, Response, SignRequest,
 };
 use ssh_agent_lib::ssh_encoding::{Decode, Decoder, Encode};
-use ssh_key::private::{EcdsaKeypair, KeypairData, RsaKeypair};
-use ssh_key::public::{EcdsaPublicKey, KeyData};
-use ssh_key::{Certificate, HashAlg, PrivateKey, PublicKey, Signature};
+use ssh_key::{Certificate, PrivateKey, PublicKey, Signature};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 #[cfg(unix)]
 use tokio::net::UnixListener as Listener;
 use tokio::sync::Notify;
 
 /// How often keys whose time is over are erased.
 const CLEANING: Duration = Duration::from_secs(5);
-/// Wait before another attempt to find out when the screen is locked.
-const RETRY: Duration = Duration::from_secs(5);
 /// Wait before the next connection after one failed.
 const BREAK: Duration = Duration::from_millis(200);
 /// Wait after a wrong password for unlocking.
@@ -75,277 +71,6 @@ pub struct Preferences {
 /// Reads the preferences. Called again each time they matter, so that changes
 /// apply to an agent that is running.
 pub type ReadPreferences = Box<dyn Fn() -> Preferences + Send + Sync>;
-
-/// A moment in the future. Of the two clocks, one stands still while the
-/// computer sleeps, and the other can be set back.
-#[derive(Debug, Clone, Copy)]
-struct Deadline {
-    steady: Instant,
-    wall: SystemTime,
-}
-
-impl Deadline {
-    /// `None` for a time too far away to matter.
-    fn after(time: Duration) -> Option<Self> {
-        Some(Self {
-            steady: Instant::now().checked_add(time)?,
-            wall: SystemTime::now().checked_add(time)?,
-        })
-    }
-
-    fn left(&self) -> Duration {
-        let wall = self.wall.duration_since(SystemTime::now());
-        self.steady
-            .saturating_duration_since(Instant::now())
-            .min(wall.unwrap_or_default())
-    }
-
-    fn is_over(&self) -> bool {
-        self.left().is_zero()
-    }
-}
-
-#[derive(Clone)]
-enum Secret {
-    Ssh(Arc<PrivateKey>),
-    Pgp(Arc<Signer>),
-}
-
-/// A yes of the user that still holds. It covers only what the question named.
-struct Approved {
-    purpose: Purpose,
-    program: Option<String>,
-    until: Deadline,
-}
-
-struct Held {
-    /// How the protocol names it: the public key or the certificate. For an
-    /// OpenPGP key, its fingerprint.
-    id: Vec<u8>,
-    name: String,
-    fingerprint: String,
-    /// What the certificate says that it is for, if this is one.
-    certificate: Option<String>,
-    secret: Secret,
-    policy: Policy,
-    expires: Option<Deadline>,
-    approved: Vec<Approved>,
-    /// Whether our own client added it, and so chose its limits.
-    own: bool,
-}
-
-impl Held {
-    fn pgp(name: String, fingerprint: String, signer: Signer, policy: Policy) -> Self {
-        let id = fingerprint.clone().into_bytes();
-        let secret = Secret::Pgp(Arc::new(signer));
-        Self::new(id, name, fingerprint, secret, policy)
-    }
-
-    fn ssh(name: String, key: Arc<PrivateKey>, policy: Policy) -> Result<Self, ssh_key::Error> {
-        let id = key.public_key().to_bytes()?;
-        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-        Ok(Self::new(id, name, fingerprint, Secret::Ssh(key), policy))
-    }
-
-    /// The same key, but offered with a certificate.
-    fn certified(&self, certificate: &Certificate) -> Result<Self, ssh_key::Error> {
-        Ok(Self {
-            id: certificate.to_bytes()?,
-            name: self.name.clone(),
-            fingerprint: self.fingerprint.clone(),
-            certificate: Some(certificate.key_id().to_owned()),
-            secret: self.secret.clone(),
-            policy: self.policy.clone(),
-            expires: self.expires,
-            approved: Vec::new(),
-            own: self.own,
-        })
-    }
-
-    fn new(id: Vec<u8>, name: String, fingerprint: String, secret: Secret, policy: Policy) -> Self {
-        Self {
-            id,
-            name,
-            fingerprint,
-            certificate: None,
-            secret,
-            expires: policy.lifetime.and_then(Deadline::after),
-            policy,
-            approved: Vec::new(),
-            own: true,
-        }
-    }
-
-    /// Takes over the limits of the same key that is here already. Otherwise,
-    /// a program that adds it again, as ssh does by itself with
-    /// `AddKeysToAgent`, would lift them.
-    fn keep_limits(&mut self, old: &Self) {
-        self.policy.approval = self.policy.approval.stricter(old.policy.approval);
-        if self.policy.only.is_empty() {
-            self.policy.only.clone_from(&old.policy.only);
-        }
-        // Other programs may give their own keys more time, like in OpenSSH.
-        if old.own {
-            self.own = true;
-            self.expires = match (self.expires, old.expires) {
-                (Some(new), Some(old)) if new.left() < old.left() => Some(new),
-                (new, old) => old.or(new),
-            };
-        }
-    }
-
-    fn describe(&self) -> HeldKey {
-        let (algorithm, openpgp) = match &self.secret {
-            Secret::Ssh(key) => (key.algorithm().as_str().to_owned(), false),
-            Secret::Pgp(_) => ("openpgp".to_owned(), true),
-        };
-        let mut policy = self.policy.clone();
-        policy.lifetime = self.expires.map(|end| whole_seconds(end.left()));
-        HeldKey {
-            name: self.name.clone(),
-            algorithm,
-            fingerprint: self.fingerprint.clone(),
-            openpgp,
-            certificate: self.certificate.clone(),
-            policy,
-        }
-    }
-}
-
-#[derive(Default)]
-struct State {
-    keys: Vec<Held>,
-    locked: Option<SecretString>,
-}
-
-impl State {
-    fn clean(&mut self) {
-        self.keys
-            .retain(|key| key.expires.is_none_or(|end| !end.is_over()));
-    }
-
-    fn add(&mut self, key: Held) {
-        self.keys.retain(|old| old.id != key.id);
-        self.keys.push(key);
-    }
-
-    /// Forgets the key together with its certificates. Returns whether it was
-    /// there.
-    fn remove(&mut self, fingerprint: &str) -> bool {
-        let before = self.keys.len();
-        self.keys.retain(|key| key.fingerprint != fingerprint);
-        self.keys.len() != before
-    }
-
-    /// Adds a key from another program, which cannot lift limits.
-    fn add_foreign(&mut self, mut key: Held) {
-        // The key may be here with a certificate, without one, or both.
-        for old in &self.keys {
-            if old.fingerprint == key.fingerprint {
-                key.keep_limits(old);
-            }
-        }
-        self.add(key);
-    }
-
-    fn find(&mut self, id: &[u8]) -> Option<&mut Held> {
-        self.keys.iter_mut().find(|key| key.id == id)
-    }
-}
-
-struct Shared {
-    state: Mutex<State>,
-    openpgp: KeyStore,
-    socket: PathBuf,
-    /// Other agents whose keys are offered as well.
-    others: Mutex<Vec<PathBuf>>,
-    approver: Arc<dyn Approver>,
-    preferences: ReadPreferences,
-    /// Whether the last attempt to find out about the screen lock failed.
-    misses_lock: AtomicBool,
-    /// Held while the user is asked, so that questions come one by one.
-    asking: tokio::sync::Mutex<()>,
-    stop: Notify,
-}
-
-impl Shared {
-    /// The state without keys whose time is over.
-    fn state(&self) -> MutexGuard<'_, State> {
-        // No operation leaves the state half changed when it panics.
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.clean();
-        state
-    }
-
-    fn others(&self) -> MutexGuard<'_, Vec<PathBuf>> {
-        self.others.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Forgets the keys each time the user leaves the computer. Never ends.
-    async fn forget_on_lock(&self, user: u32) {
-        loop {
-            if (self.preferences)().forget_on_lock {
-                let watch = Watch::open(user).await;
-                self.misses_lock.store(watch.is_none(), Ordering::Relaxed);
-                if let Some(mut watch) = watch {
-                    while watch.left().await.is_some() {
-                        // It may have been turned off in the meantime.
-                        if (self.preferences)().forget_on_lock {
-                            self.state().keys.clear();
-                        }
-                    }
-                }
-            }
-            tokio::time::sleep(RETRY).await;
-        }
-    }
-
-    /// The key, unless the agent is locked or the key has another purpose.
-    /// Also tells whether the user has to be asked.
-    fn lookup(&self, id: &[u8], purpose: &Purpose, from: &Origin) -> Result<Found, String> {
-        let mut state = self.state();
-        if state.locked.is_some() {
-            return Err("the agent is locked".to_owned());
-        }
-        let key = state.find(id).ok_or("the agent does not hold this key")?;
-        if !key.policy.permits(purpose) {
-            let only = key.policy.only.join(", ");
-            return Err(format!("the key may be used only for: {only}"));
-        }
-        let remembered = key.approved.iter().any(|approved| {
-            approved.purpose == *purpose
-                && approved.program == from.program
-                && !approved.until.is_over()
-        });
-        Ok(Found {
-            name: key.name.clone(),
-            fingerprint: key.fingerprint.clone(),
-            secret: key.secret.clone(),
-            ask: match key.policy.approval {
-                Approval::Always => None,
-                // Nobody can tell which program on the other computer asks.
-                Approval::Remember(_) if from.forwarded => Some(None),
-                Approval::Remember(_) if remembered => None,
-                Approval::Ask => Some(None),
-                Approval::Remember(time) => Some(Some(time)),
-            },
-        })
-    }
-}
-
-/// Where a request comes from.
-struct Origin {
-    program: Option<String>,
-    forwarded: bool,
-}
-
-struct Found {
-    name: String,
-    fingerprint: String,
-    secret: Secret,
-    /// Whether to ask, and how long the answer holds.
-    ask: Option<Option<Duration>>,
-}
 
 /// What is known about the other end of a connection.
 #[derive(Debug, Clone, Default)]
@@ -441,8 +166,8 @@ const fn program_name(_process: i32) -> Option<String> {
 
 impl Connection {
     /// Finds a key and asks the user if necessary.
+    /// Finds a key and asks the user if necessary.
     async fn authorize(&self, id: &[u8], purpose: Purpose) -> Result<Secret, String> {
-        let shared = &self.shared;
         if self.peer.stranger {
             return Err("this is the agent of another user".to_owned());
         }
@@ -450,42 +175,7 @@ impl Connection {
             program: self.peer.program.clone(),
             forwarded: self.forwarded,
         };
-        let found = shared.lookup(id, &purpose, &from)?;
-        if found.ask.is_none() {
-            return Ok(found.secret);
-        }
-        let _turn = shared.asking.lock().await;
-        // The answer to the question before may cover this one as well.
-        let found = shared.lookup(id, &purpose, &from)?;
-        let Some(remember) = found.ask else {
-            return Ok(found.secret);
-        };
-        let request = Request {
-            key: found.name,
-            fingerprint: found.fingerprint,
-            purpose: purpose.clone(),
-            program: from.program.clone(),
-            forwarded: from.forwarded,
-            remember,
-        };
-        let approver = Arc::clone(&shared.approver);
-        let answer = tokio::task::spawn_blocking(move || approver.approve(&request)).await;
-        if !answer.unwrap_or(false) {
-            return Err("the use of the key was not approved".to_owned());
-        }
-        // Meanwhile, the agent may have been locked, or the time be over.
-        let found = shared.lookup(id, &purpose, &from)?;
-        if let (Some(until), Some(key)) =
-            (remember.and_then(Deadline::after), shared.state().find(id))
-        {
-            key.approved.retain(|approved| !approved.until.is_over());
-            key.approved.push(Approved {
-                purpose,
-                program: from.program,
-                until,
-            });
-        }
-        Ok(found.secret)
+        self.shared.authorize(id, purpose, from).await
     }
 
     /// Only the user's own programs on this computer may change the agent.
@@ -816,68 +506,6 @@ fn others_except(sockets: Vec<PathBuf>, own: &Path) -> Vec<PathBuf> {
     kept
 }
 
-/// Security keys need a device, which this agent does not talk to.
-fn can_sign(key: &PrivateKey) -> bool {
-    !matches!(
-        key.key_data(),
-        KeypairData::SkEd25519(_) | KeypairData::SkEcdsaSha2NistP256(_)
-    )
-}
-
-/// Puts a private key together with the public key from its certificate.
-/// Returns `None` when they do not belong together.
-fn key_pair(private: PrivateKeyData, public: &KeyData) -> Option<KeypairData> {
-    use ssh_agent_lib::proto::EcdsaPrivateKey as Ecdsa;
-    let pair = match (private, public) {
-        (PrivateKeyData::Ed25519(pair), _) => pair.into(),
-        (PrivateKeyData::Rsa(private), KeyData::Rsa(public)) => {
-            RsaKeypair::new(public.clone(), private).ok()?.into()
-        }
-        (PrivateKeyData::Ecdsa(private), KeyData::Ecdsa(public)) => match (private, *public) {
-            (Ecdsa::NistP256(private), EcdsaPublicKey::NistP256(public)) => {
-                EcdsaKeypair::NistP256 { public, private }
-            }
-            (Ecdsa::NistP384(private), EcdsaPublicKey::NistP384(public)) => {
-                EcdsaKeypair::NistP384 { public, private }
-            }
-            (Ecdsa::NistP521(private), EcdsaPublicKey::NistP521(public)) => {
-                EcdsaKeypair::NistP521 { public, private }
-            }
-            _ => return None,
-        }
-        .into(),
-        _ => return None,
-    };
-    (KeyData::try_from(&pair).ok()? == *public).then_some(pair)
-}
-
-fn sign_ssh(key: &PrivateKey, request: &SignRequest) -> Result<Signature, AgentError> {
-    let result = match key.key_data() {
-        KeypairData::Rsa(key) => {
-            let hash = if request.flags & ssh_agent_lib::proto::signature::RSA_SHA2_512 != 0 {
-                HashAlg::Sha512
-            } else if request.flags & ssh_agent_lib::proto::signature::RSA_SHA2_256 != 0 {
-                HashAlg::Sha256
-            } else {
-                // Would mean SHA-1, which is broken.
-                return Err(AgentError::Failure);
-            };
-            (key, Some(hash)).try_sign(&request.data)
-        }
-        key => key.try_sign(&request.data),
-    };
-    result.map_err(AgentError::other)
-}
-
-/// How a key or certificate is named in the protocol.
-fn id_of(credential: &PublicCredential) -> Result<Vec<u8>, AgentError> {
-    match credential {
-        PublicCredential::Key(key) => PublicKey::from(key.clone()).to_bytes(),
-        PublicCredential::Cert(certificate) => certificate.to_bytes(),
-    }
-    .map_err(AgentError::other)
-}
-
 #[ssh_agent_lib::async_trait]
 impl Session for Connection {
     async fn sign(&mut self, request: SignRequest) -> Result<Signature, AgentError> {
@@ -1111,6 +739,8 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::State;
+    use crate::policy::Request;
 
     /// Agrees to everything and counts the questions.
     #[derive(Default)]
