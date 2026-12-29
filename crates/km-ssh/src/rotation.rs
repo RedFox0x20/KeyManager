@@ -206,16 +206,18 @@ impl Rotation {
         !self.hosts.is_empty() && self.hosts.iter().all(|host| host.step == Step::Finished)
     }
 
-    /// Makes sure that a stored key still is the one from the beginning.
+    /// Makes sure that the stored keys still are those from the beginning.
     ///
     /// # Errors
-    /// Fails when it was replaced.
-    pub fn check_successor(&self, key: &KeyEntry) -> Result<(), RotationError> {
-        if blob(&key.public_key) == blob(&self.new_public_key) {
-            Ok(())
-        } else {
-            Err(RotationError::KeyChanged(self.new.clone()))
+    /// Fails when one of them was replaced. If that is the old one, retiring it
+    /// would take away a key that has no successor.
+    pub fn check_keys(&self, old: &KeyEntry, new: &KeyEntry) -> Result<(), RotationError> {
+        for (key, public_key) in [(old, &self.old_public_key), (new, &self.new_public_key)] {
+            if blob(&key.public_key) != blob(public_key) {
+                return Err(RotationError::KeyChanged(key.name.clone()));
+            }
         }
+        Ok(())
     }
 }
 
@@ -681,8 +683,9 @@ mod tests {
         rotation.hosts.clear();
         assert!(!rotation.is_finished());
         assert!(rotations.start(&old, &new).is_err());
-        assert!(rotation.check_successor(&new).is_ok());
-        assert!(rotation.check_successor(&old).is_err());
+        assert!(rotation.check_keys(&old, &new).is_ok());
+        assert!(rotation.check_keys(&old, &old).is_err());
+        assert!(rotation.check_keys(&new, &new).is_err());
         rotations.forget("old").unwrap();
         assert!(matches!(
             rotations.get("old"),

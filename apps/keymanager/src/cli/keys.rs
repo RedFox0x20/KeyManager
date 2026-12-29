@@ -683,7 +683,7 @@ fn rotate(args: &Rotate, cx: &Context) -> Result<Exit> {
     let found = usage(&cx.paths, &old)?;
     let rotation = update_hosts(args, &rotations, &rotation, &found.hosts)?;
     let new = keys.get(&rotation.new)?;
-    rotation.check_successor(&new)?;
+    rotation.check_keys(&old, &new)?;
     cx.message(&describe(&rotation));
 
     let mut work = Work {
