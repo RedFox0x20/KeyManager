@@ -3,6 +3,7 @@
 use super::keys::{Keys, Kind};
 use super::minisign::KeyChoice;
 use super::{FolderButton, Slow, next_card};
+use crate::agent_keys::InAgent;
 use crate::cards;
 use crate::files::{
     MinisignKeys, ReleaseOutcome, ReleaseReport, ReleaseSigner, Tolerance, sign_release,
@@ -17,7 +18,6 @@ use crate::messages::{KnownKeys, printable};
 use egui::{RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_files::release::{Checked, State};
-use km_pgp::store::KeyStore;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -172,11 +172,13 @@ impl Releases {
             MessageKeys {
                 pgp: keys.pgp,
                 signing_cards: keys.signing_cards,
+                in_agent: keys.in_agent,
                 ssh: Vec::new(),
             },
             MessageKeys {
                 pgp: Vec::new(),
                 signing_cards: HashMap::new(),
+                in_agent: InAgent::default(),
                 ssh: keys.ssh,
             },
         );
@@ -236,8 +238,7 @@ impl Releases {
             for (key, unlock) in [pgp, ssh] {
                 match key {
                     Some(SigningKey::Pgp(id)) => {
-                        let keys = KeyStore::new(paths.openpgp());
-                        signers.push(ReleaseSigner::pgp(unlock.signer(&keys, &id)?));
+                        signers.push(ReleaseSigner::pgp(unlock.signer(&paths, &id)?));
                     }
                     Some(SigningKey::Ssh(name)) => {
                         let keys = km_ssh::store::KeyStore::new(paths.ssh());

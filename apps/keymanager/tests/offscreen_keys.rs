@@ -174,3 +174,40 @@ fn log_is_turned_off_in_the_settings() {
     home.run("ssh generate id --no-passphrase");
     assert_eq!(home.run("log show"), "");
 }
+
+/// Stops the agent, also when a test fails.
+#[cfg(unix)]
+struct Agent<'a>(&'a Home);
+
+#[cfg(unix)]
+impl Drop for Agent<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.command().args(["agent", "stop"]).output();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn message_opens_in_the_window_without_the_passphrase_that_the_agent_knows() {
+    let home = Home::new();
+    std::fs::write(home.file("pw"), "secret\n").unwrap();
+    std::fs::write(home.file("message"), "hello").unwrap();
+    let pw = format!("--passphrase-file {}", home.file("pw").display());
+    home.run(&format!("pgp generate Me {pw}"));
+    let message = home.file("message");
+    let sealed = home.run(&format!(
+        "encrypt {} -r Me --armor --output -",
+        message.display()
+    ));
+    home.run("agent start");
+    let _agent = Agent(&home);
+    let text = format!("type:{sealed}");
+    let open = ["click:Encrypted text or file", &text, "click:Decrypt"];
+    // Without the agent, the passphrase has to be typed.
+    let asks = [&open[..2], &["click:Passphrase of Me"]].concat();
+    home.click("Encrypt & decrypt", &asks);
+    home.run(&format!("agent add --pgp Me {pw}"));
+    // The button is there once the message is open.
+    let opens = [&open[..], &["click:Clear"]].concat();
+    home.click("Encrypt & decrypt", &opens);
+}

@@ -17,7 +17,6 @@ use crate::messages::{
 use anyhow::{Context as _, Result, bail};
 use egui::Ui;
 use km_pgp::message::{self, Kind, Sealed, detect};
-use km_pgp::store::KeyStore;
 use km_platform::fs::Access;
 use km_platform::paths::Paths;
 use km_ssh::signature as ssh_signature;
@@ -87,7 +86,7 @@ fn sign(
             }
         }
         SigningKey::Pgp(id) => {
-            let signer = unlock.signer(&KeyStore::new(paths.openpgp()), id)?;
+            let signer = unlock.signer(paths, id)?;
             match source {
                 Source::Text(text) => Ok(Signed::Text(message::sign_text(&signer, text)?)),
                 Source::File(file) => save(file, "asc", message::sign(&signer, open(file)?)?),

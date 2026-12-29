@@ -4,14 +4,16 @@
 
 use super::widgets::SecretInput;
 use super::worker::Task;
+use crate::agent_keys;
 use crate::cards::{self, OnCard};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use egui::{Context, Ui};
 use egui_phosphor::regular as icon;
 use km_hardware::card::{CardInfo, OpenCard, Pin, PinKind, tries};
 use km_hardware::card_key::TouchNow;
-use km_pgp::message::{Opener, Signer};
-use km_pgp::store::KeyStore;
+use km_pgp::message::{Opener, Sealed, Signer};
+use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
+use km_platform::paths::Paths;
 use secrecy::SecretString;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -143,7 +145,8 @@ pub struct CardUse {
     touch_now: TouchNow,
 }
 
-/// How to get at a secret key: with a passphrase, or on a card.
+/// How to get at a secret key: with a passphrase, on a card, or through the
+/// agent.
 #[derive(Default)]
 pub struct Unlock {
     pub passphrase: Option<SecretString>,
@@ -151,23 +154,45 @@ pub struct Unlock {
 }
 
 impl Unlock {
-    pub fn signer(self, keys: &KeyStore, id: &str) -> Result<Signer> {
-        match self.card {
-            Some(card) => {
-                let key = keys.find(id)?;
-                cards::signer(keys, &key, &card.place, &card.pin, card.touch_now)
-            }
-            None => Ok(Signer::new(keys.secret_key(id)?, self.passphrase.as_ref())?),
+    /// The form asks for no passphrase if the agent had the key a moment ago.
+    fn check(&self, key: &KeyEntry) -> Result<()> {
+        if self.passphrase.is_none() && key.secret == SecretPart::Encrypted {
+            bail!("the agent has forgotten this key; open the page again to type the passphrase");
         }
+        Ok(())
     }
 
-    pub fn opener(self, keys: &KeyStore, id: &str) -> Result<Opener> {
-        match self.card {
-            Some(card) => {
-                let key = keys.find(id)?;
-                cards::opener(keys, &key, &card.place, &card.pin, card.touch_now)
-            }
-            None => Ok(Opener::new(keys.secret_key(id)?, self.passphrase.as_ref())?),
+    pub fn signer(self, paths: &Paths, id: &str) -> Result<Signer> {
+        let keys = KeyStore::new(paths.openpgp());
+        let key = keys.find(id)?;
+        if let Some(card) = self.card {
+            return cards::signer(&keys, &key, &card.place, &card.pin, card.touch_now);
         }
+        if self.passphrase.is_none()
+            && let Some(signer) = agent_keys::signer(paths, &keys, &key)?
+        {
+            return Ok(signer);
+        }
+        self.check(&key)?;
+        let signer = Signer::new(keys.secret_key(id)?, self.passphrase.as_ref())?;
+        agent_keys::give_back(paths, &key, self.passphrase.as_ref());
+        Ok(signer)
+    }
+
+    pub fn opener(self, paths: &Paths, id: &str, sealed: &Sealed<'_>) -> Result<Opener> {
+        let keys = KeyStore::new(paths.openpgp());
+        let key = keys.find(id)?;
+        if let Some(card) = self.card {
+            return cards::opener(&keys, &key, &card.place, &card.pin, card.touch_now);
+        }
+        if self.passphrase.is_none()
+            && let Some(opener) = agent_keys::opener(paths, &keys, &key, sealed)?
+        {
+            return Ok(opener);
+        }
+        self.check(&key)?;
+        let opener = Opener::new(keys.secret_key(id)?, self.passphrase.as_ref())?;
+        agent_keys::give_back(paths, &key, self.passphrase.as_ref());
+        Ok(opener)
     }
 }

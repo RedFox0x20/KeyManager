@@ -1,6 +1,7 @@
 //! What the pages for signing and for encryption have in common.
 
 use super::Shared;
+use crate::agent_keys::InAgent;
 use crate::cards::{self, OnCard};
 use crate::gui::card_pin::{CardPin, Unlock};
 use crate::gui::widgets::SecretInput;
@@ -165,13 +166,19 @@ pub struct Keys {
     pub ssh: Vec<SshKeyEntry>,
     /// Keys that sign with a card, by fingerprint.
     pub signing_cards: HashMap<String, OnCard>,
+    /// Keys that the agent uses without their passphrase.
+    pub in_agent: InAgent,
 }
 
-fn load_keys(pgp: &KeyStore, ssh: &SshKeyStore) -> anyhow::Result<Keys> {
+fn load_keys(paths: &Paths) -> anyhow::Result<Keys> {
+    let (pgp, ssh) = (
+        KeyStore::new(paths.openpgp()),
+        SshKeyStore::new(paths.ssh()),
+    );
     let keys = pgp.list()?.keys;
     let mut signing_cards = HashMap::new();
     for key in &keys {
-        if let Some(place) = cards::signing_card(pgp, key)? {
+        if let Some(place) = cards::signing_card(&pgp, key)? {
             signing_cards.insert(key.info.fingerprint.clone(), place);
         }
     }
@@ -179,6 +186,7 @@ fn load_keys(pgp: &KeyStore, ssh: &SshKeyStore) -> anyhow::Result<Keys> {
         pgp: keys,
         ssh: ssh.list()?,
         signing_cards,
+        in_agent: InAgent::find(paths),
     })
 }
 
@@ -195,12 +203,9 @@ impl KeyList {
     /// Returns the keys once they are there, and shows progress or errors.
     pub fn show(&mut self, ui: &mut Ui, paths: &Paths) -> Option<Keys> {
         let task = self.0.get_or_insert_with(|| {
-            let (pgp, ssh) = (
-                KeyStore::new(paths.openpgp()),
-                SshKeyStore::new(paths.ssh()),
-            );
+            let paths = paths.clone();
             Task::spawn(ui.ctx(), move || {
-                load_keys(&pgp, &ssh).map_err(|error| format!("{error:#}"))
+                load_keys(&paths).map_err(|error| format!("{error:#}"))
             })
         });
         task.poll();
@@ -267,7 +272,9 @@ fn choices(keys: &Keys, with_ssh: bool, with_cards: bool) -> Vec<Choice> {
                 printable(key.info.name()),
                 &id[..id.len().min(8)]
             ),
-            locked: place.is_none() && key.secret == SecretPart::Encrypted,
+            locked: place.is_none()
+                && key.secret == SecretPart::Encrypted
+                && !(with_cards && keys.in_agent.signing.contains(id)),
             place,
         }
     });

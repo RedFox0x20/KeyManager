@@ -8,6 +8,8 @@ use km_pgp::remote;
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::paths::Paths;
 use secrecy::SecretString;
+#[cfg(feature = "gui")]
+use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
 
 /// The agent, if it runs, is not locked, and knows this key.
@@ -22,6 +24,34 @@ fn find(paths: &Paths, key: &KeyEntry) -> Option<(Client, HeldKey)> {
     let id = &key.info.fingerprint;
     let held = keys.into_iter().find(|held| held.fingerprint == *id)?;
     Some((client, held))
+}
+
+/// The OpenPGP keys whose passphrase the agent does not need at the moment.
+#[cfg(feature = "gui")]
+#[derive(Debug, Clone, Default)]
+pub struct InAgent {
+    /// Fingerprints of those that sign.
+    pub signing: HashSet<String>,
+    /// Fingerprints of those that open messages.
+    pub opening: HashSet<String>,
+}
+
+#[cfg(feature = "gui")]
+impl InAgent {
+    pub fn find(paths: &Paths) -> Self {
+        let client = Client::connect(&paths.agent_socket()).ok();
+        let keys = client.and_then(|mut client| Some(client.status().ok()?.keys));
+        let mut found = Self::default();
+        for key in keys.unwrap_or_default() {
+            if key.opens {
+                found.opening.insert(key.fingerprint.clone());
+            }
+            if key.signs_with.is_some() {
+                found.signing.insert(key.fingerprint);
+            }
+        }
+        found
+    }
 }
 
 /// Prepares signing by the agent. `None` means that the passphrase is needed.

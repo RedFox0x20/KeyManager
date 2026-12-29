@@ -5,6 +5,7 @@ use super::parts::{
 };
 use super::{Page, Shared};
 use crate::activity::record;
+use crate::agent_keys::InAgent;
 use crate::cards::{self, OnCard};
 use crate::contacts::refuse_rejected;
 use crate::gui::card_pin::{CardPin, Unlock};
@@ -48,6 +49,8 @@ struct Decrypted {
 struct Candidate {
     entry: KeyEntry,
     place: Option<OnCard>,
+    /// Whether the agent opens the message without the passphrase.
+    in_agent: bool,
 }
 
 /// What a message needs to be opened.
@@ -103,7 +106,7 @@ fn encrypt(job: Job) -> Result<Output> {
         Ok(Recipient::new(&key)?)
     });
     let signer = match &job.signer {
-        Some(id) => Some(job.unlock.signer(&keys, id)?),
+        Some(id) => Some(job.unlock.signer(&job.paths, id)?),
         None => None,
     };
     let mut options = Options {
@@ -150,9 +153,18 @@ fn read(source: &Source) -> Result<Sealed<'_>> {
 fn find_need(paths: &Paths, source: &Source) -> Result<Need> {
     let sealed = read(source)?;
     let store = KeyStore::new(paths.openpgp());
+    let in_agent = InAgent::find(paths);
     let candidates = keys_for(&sealed, &store)?.into_iter().map(|entry| {
         let place = cards::opening_card(&sealed, &store, &entry)?;
-        Ok(Candidate { entry, place })
+        // Where the message does not say for whom it is, the agent is not asked.
+        let named = store.public_key(&entry.info.fingerprint)?;
+        let in_agent = in_agent.opening.contains(&entry.info.fingerprint)
+            && !sealed.packets_for(&named).is_empty();
+        Ok(Candidate {
+            entry,
+            place,
+            in_agent,
+        })
     });
     let candidates = candidates.collect::<Result<Vec<_>>>()?;
     if !candidates.is_empty() {
@@ -173,10 +185,9 @@ fn decrypt(
     replace: bool,
 ) -> Result<Decrypted> {
     let known = KnownKeys::load(paths, None)?;
-    let keys = KeyStore::new(paths.openpgp());
     let sealed = read(source)?;
     let (openers, passwords) = match key {
-        Some(id) => (vec![unlock.opener(&keys, id)?], Vec::new()),
+        Some(id) => (vec![unlock.opener(paths, id, &sealed)?], Vec::new()),
         None => (Vec::new(), unlock.passphrase.into_iter().collect()),
     };
     let open = |output: &mut dyn Write| -> Result<Vec<Report>> {
@@ -471,7 +482,12 @@ impl Encryption {
                     ui.label("The message does not say which key opens it. Try one after another.");
                     choose_key(ui, entries, &mut self.candidate);
                 }
-                let Some(Candidate { entry, place }) = entries.get(self.candidate) else {
+                let Some(Candidate {
+                    entry,
+                    place,
+                    in_agent,
+                }) = entries.get(self.candidate)
+                else {
                     return;
                 };
                 key = Some(entry.info.fingerprint.clone());
@@ -480,7 +496,7 @@ impl Encryption {
                     ui.label(format!("Opens with the key of {name}."));
                     ready = self.card.show(ui, &found.card);
                     on_card = Some(found.clone());
-                } else if entry.secret == SecretPart::Encrypted {
+                } else if entry.secret == SecretPart::Encrypted && !in_agent {
                     self.secret.show(ui, &format!("Passphrase of {name}"));
                     ready = !self.secret.is_empty();
                 } else {
