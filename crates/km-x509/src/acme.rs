@@ -589,7 +589,7 @@ async fn run_order(
         })
         .collect();
     let mut order = account.new_order(&NewOrder::new(&identifiers)).await?;
-    let answers = collect_answers(&mut order, &settings.method).await?;
+    let answers = collect_answers(&mut order, settings).await?;
     if !answers.is_empty() {
         let mut published = Published::default();
         let mut proven = published
@@ -608,8 +608,18 @@ async fn run_order(
     Ok(order.poll_certificate(&retry()).await?)
 }
 
+/// Whether a name that the authority asks about is one that we ordered. It
+/// leaves out the star of names that stand for others.
+fn is_ordered(names: &[Name], asked: &str) -> bool {
+    let plain = |name: &str| name.strip_prefix("*.").unwrap_or(name).to_owned();
+    names
+        .iter()
+        .any(|name| plain(&name.to_string()).eq_ignore_ascii_case(&plain(asked)))
+}
+
 /// Finds out what the authority wants to see for each name.
-async fn collect_answers(order: &mut Order, method: &Method) -> Result<Vec<Answer>, AcmeError> {
+async fn collect_answers(order: &mut Order, settings: &Settings) -> Result<Vec<Answer>, AcmeError> {
+    let method = &settings.method;
     let mut answers = Vec::new();
     let mut authorizations = order.authorizations();
     while let Some(authorization) = authorizations.next().await {
@@ -619,6 +629,11 @@ async fn collect_answers(order: &mut Order, method: &Method) -> Result<Vec<Answe
             continue;
         }
         let name = authorization.identifier().to_string();
+        // The answer can become a DNS record, so the server must not choose.
+        if !is_ordered(&settings.names, &name) {
+            let text = "the authority asks about a name that was not ordered";
+            return Err(AcmeError::Server(text.to_owned()));
+        }
         let Some(challenge) = authorization.challenge(method.challenge()) else {
             let text = format!("the authority does not offer this kind of proof for {name}");
             return Err(AcmeError::Method(text));
@@ -735,6 +750,17 @@ mod tests {
         assert_eq!(server.host(), "evil.org:14000");
         for url in ["http://example.org/dir", "example.org", "https:///dir", ""] {
             assert!(Server::custom(url, None).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn only_ordered_names_are_proven() {
+        let names = settings(&["*.example.org", "a.example.com", "::1"], LISTEN).names;
+        for name in ["example.org", "*.example.org", "A.example.com", "::1"] {
+            assert!(is_ordered(&names, name), "{name}");
+        }
+        for name in ["b.example.org", "example.com", "org", "", "example.org\n"] {
+            assert!(!is_ordered(&names, name), "{name}");
         }
     }
 
