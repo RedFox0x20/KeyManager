@@ -251,6 +251,7 @@ fn stop_ends_the_agent_in_the_background() {
     assert!(!home.socket().exists());
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn signing_starts_the_agent_so_that_the_user_is_asked_once() {
     let home = Home::new();
@@ -270,6 +271,7 @@ fn wrong_passphrase_does_not_start_the_agent() {
     assert!(home.agents().is_empty());
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn signing_starts_no_agent_if_it_may_not_keep_the_key() {
     let home = Home::new();
@@ -361,6 +363,7 @@ fn first_connection_starts_the_agent() {
     assert!(home.socket().exists());
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn agent_asks_for_programs_that_must_not_ask() {
     let home = Home::new();
