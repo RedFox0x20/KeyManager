@@ -5,7 +5,9 @@ mod forms;
 mod order;
 
 use super::{Page, Shared, finish_work, parts};
-use crate::certificates::{certificate_parts, report_lines, request_parts, state};
+use crate::certificates::{
+    Severity, certificate_parts, is_due, report_lines, request_parts, state,
+};
 use crate::gui::commands::{Intent, Request};
 use crate::gui::widgets::{
     Action, card, dialog as dialog_window, page_header, primary_button, scroll_to_card,
@@ -21,7 +23,6 @@ use examine::Examine;
 use forms::{Dialog, Purpose};
 use km_platform::paths::Paths;
 use km_x509::inspect;
-use km_x509::issue::now;
 use km_x509::manage::{self, Kind, Stored};
 use km_x509::store::{PrivatePart, Store};
 use km_x509::verify::{Outcome, Report};
@@ -286,7 +287,7 @@ impl Certificates {
             if ui.selectable_label(open, label).clicked() {
                 self.selected = (!open).then(|| name.clone());
             }
-            summary(ui, stored);
+            summary(ui, stored, all);
         });
         if open {
             card(ui, name, |ui| {
@@ -372,11 +373,6 @@ impl Certificates {
     }
 }
 
-fn is_due(stored: &Stored) -> bool {
-    let info = stored.certificate.as_ref();
-    stored.order.is_some() && info.is_some_and(|info| km_x509::acme::is_due(info, now()))
-}
-
 /// The authority of ours that can revoke a certificate.
 fn issuer<'a>(stored: &Stored, all: &'a [Stored]) -> Option<&'a Stored> {
     let info = stored.certificate.as_ref()?;
@@ -390,7 +386,7 @@ fn issuer<'a>(stored: &Stored, all: &'a [Stored]) -> Option<&'a Stored> {
 }
 
 /// What matters most, beside the name.
-fn summary(ui: &mut Ui, stored: &Stored) {
+fn summary(ui: &mut Ui, stored: &Stored, all: &[Stored]) {
     let key = match (&stored.certificate, &stored.request) {
         (Some(info), _) => Some(&info.key),
         (None, Some(info)) => Some(&info.key),
@@ -406,18 +402,17 @@ fn summary(ui: &mut Ui, stored: &Stored) {
     };
     ui.label(symbol).on_hover_text(hint);
     if let Some(info) = &stored.certificate {
-        let state = state(stored);
-        if state == "valid" {
-            let text = format!("until {}", dates::format(info.not_after));
-            ui.label(RichText::new(text).weak());
-        } else {
-            let color = if stored.revoked.is_some() || state == "expired" {
-                ui.visuals().error_fg_color
-            } else {
-                ui.visuals().warn_fg_color
-            };
-            ui.colored_label(color, sentence(&state));
-        }
+        let state = state(stored, all);
+        let color = match state.severity {
+            Severity::Fine => {
+                let text = format!("until {}", dates::format(info.not_after));
+                ui.label(RichText::new(text).weak());
+                return;
+            }
+            Severity::Attention => ui.visuals().warn_fg_color,
+            Severity::Bad => ui.visuals().error_fg_color,
+        };
+        ui.colored_label(color, sentence(&state.text));
     }
 }
 

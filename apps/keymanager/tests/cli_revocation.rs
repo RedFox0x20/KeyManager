@@ -517,6 +517,27 @@ fn a_revoked_certificate_is_refused_before_a_passphrase_is_needed() {
 }
 
 #[test]
+fn the_list_shows_what_a_revoked_authority_issued() {
+    let home = Home::new();
+    home.issue("alice", ALICE);
+    let state = |command: &str| {
+        let text = home.ok(command);
+        let mut lines = text.lines();
+        lines
+            .rfind(|line| line.contains("alice") || line.starts_with("Status"))
+            .unwrap()
+            .to_owned()
+    };
+    assert!(state("cert list").ends_with(" valid"));
+    assert!(state("cert show alice").ends_with(" valid"));
+    home.revoke("middle");
+    for command in ["cert list", "cert show alice"] {
+        let state = state(command);
+        assert!(state.ends_with("its authority was revoked"), "{state}");
+    }
+}
+
+#[test]
 fn git_learns_the_start_and_the_end_of_a_signature() {
     let home = Home::new();
     home.issue("alice", ALICE);

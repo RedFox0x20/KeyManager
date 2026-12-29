@@ -22,26 +22,84 @@ pub fn client(paths: &Paths) -> Client {
     Client::new(paths.data().join("acme"), store)
 }
 
-/// A few words about what matters most, or nothing if all is well.
-pub fn state(stored: &Stored) -> String {
+/// Whether an ordered certificate should be renewed now.
+pub fn is_due(stored: &Stored) -> bool {
+    let info = stored.certificate.as_ref();
+    stored.order.is_some() && info.is_some_and(|info| km_x509::acme::is_due(info, now()))
+}
+
+/// How much something needs the attention of the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    Fine,
+    Attention,
+    /// Others do not accept the certificate, or should not.
+    Bad,
+}
+
+/// What matters most about a stored certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct State {
+    /// A few words, or nothing for a request.
+    pub text: String,
+    pub severity: Severity,
+}
+
+/// Whether an authority above a certificate was revoked, going by the names.
+/// Several authorities can have the same name, and one that is good is enough.
+fn has_revoked_authority(stored: &Stored, all: &[Stored]) -> bool {
+    let mut current = stored;
+    // Authorities could name each other in a circle.
+    for _ in 0..all.len() {
+        let Some(info) = &current.certificate else {
+            return false;
+        };
+        if info.self_signed {
+            return false;
+        }
+        let is_above = |other: &&Stored| {
+            let subject = other.certificate.as_ref().map(|info| &info.subject);
+            other.kind == Kind::Authority && subject == Some(&info.issuer)
+        };
+        let mut above = all.iter().filter(is_above).peekable();
+        if above.peek().is_none() {
+            return false;
+        }
+        match above.find(|other| other.revoked.is_none()) {
+            Some(next) => current = next,
+            None => return true,
+        }
+    }
+    false
+}
+
+/// Finds out what matters most. `all` are the stored certificates.
+pub fn state(stored: &Stored, all: &[Stored]) -> State {
+    let new = |text: &str, severity| State {
+        text: text.to_owned(),
+        severity,
+    };
     if let Some(revoked) = &stored.revoked {
-        return format!("revoked: {}", revoked.reason.label());
+        let text = format!("revoked: {}", revoked.reason.label());
+        return new(&text, Severity::Bad);
     }
     if stored.kind == Kind::Unreadable {
-        return "the files are damaged".to_owned();
+        return new("the files are damaged", Severity::Bad);
     }
     let Some(info) = &stored.certificate else {
-        return String::new();
+        return new("", Severity::Fine);
     };
     let now = now();
-    if info.not_after < now {
-        "expired".to_owned()
+    if has_revoked_authority(stored, all) {
+        new("its authority was revoked", Severity::Bad)
+    } else if info.not_after < now {
+        new("expired", Severity::Bad)
     } else if info.not_before > now {
-        "not valid yet".to_owned()
-    } else if stored.order.is_some() && km_x509::acme::is_due(info, now) {
-        "renewal is due".to_owned()
+        new("not valid yet", Severity::Attention)
+    } else if is_due(stored) {
+        new("renewal is due", Severity::Attention)
     } else {
-        "valid".to_owned()
+        new("valid", Severity::Fine)
     }
 }
 

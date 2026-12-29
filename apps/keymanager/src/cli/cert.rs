@@ -3,6 +3,7 @@
 use super::output::lines;
 use super::passphrase::{self, Source};
 use super::{Context, Exit};
+use crate::certificates::{is_due, last_second, state};
 use crate::messages::printable;
 use crate::{activity, dates};
 use anyhow::{Context as _, Result, bail};
@@ -423,10 +424,6 @@ impl From<Reason> for revocation::Reason {
     }
 }
 
-fn last_second(text: &str) -> Result<u64, String> {
-    crate::certificates::last_second(text)
-}
-
 /// Whether the passphrase of a certificate key is missing or wrong.
 pub fn is_passphrase_problem(error: &anyhow::Error) -> bool {
     let store = error.downcast_ref::<StoreError>();
@@ -479,14 +476,6 @@ const fn kind(kind: Kind) -> &'static str {
     }
 }
 
-fn is_due(stored: &Stored) -> bool {
-    let info = stored
-        .certificate
-        .as_ref()
-        .filter(|_| stored.order.is_some());
-    info.is_some_and(|info| acme::is_due(info, issue::now()))
-}
-
 impl<'a> From<&'a Stored> for Row<'a> {
     fn from(stored: &'a Stored) -> Self {
         Self {
@@ -502,13 +491,13 @@ impl<'a> From<&'a Stored> for Row<'a> {
     }
 }
 
-fn line(stored: &Stored) -> String {
+fn line(stored: &Stored, all: &[Stored]) -> String {
     let (algorithm, end) = match (&stored.certificate, &stored.request) {
         (Some(info), _) => (&*info.key.name, dates::format(info.not_after)),
         (None, Some(info)) => (&*info.key.name, "waiting".to_owned()),
         _ => ("", String::new()),
     };
-    let state = crate::certificates::state(stored);
+    let state = state(stored, all).text;
     format!(
         "{:<24} {:<12} {algorithm:<12} {end:<11} {:<12} {state}\n",
         stored.entry.name,
@@ -525,7 +514,7 @@ fn describe(text: &mut String, parts: &[(&str, String)]) {
     }
 }
 
-fn details(stored: &Stored) -> String {
+fn details(stored: &Stored, all: &[Stored]) -> String {
     let mut text = String::new();
     describe(&mut text, &[("Name", stored.entry.name.clone())]);
     if let Some(info) = &stored.certificate {
@@ -541,7 +530,7 @@ fn details(stored: &Stored) -> String {
                 "Private key",
                 private_state(stored.entry.private).to_owned(),
             ),
-            ("Status", crate::certificates::state(stored)),
+            ("Status", state(stored, all).text),
         ],
     );
     if let Some(order) = &stored.order {
@@ -647,7 +636,10 @@ impl Contents {
 impl Session<'_> {
     fn show(&self, name: &str) -> Result<()> {
         let stored = manage::find(&self.store, name)?;
-        self.cx.out.print(Row::from(&stored), &details(&stored))
+        let all = manage::list(&self.store)?;
+        self.cx
+            .out
+            .print(Row::from(&stored), &details(&stored, &all))
     }
 
     fn record(&self, action: &str, name: &str) {
@@ -722,7 +714,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::List => {
             let all = manage::list(store)?;
             let rows: Vec<_> = all.iter().map(Row::from).collect();
-            let text: String = all.iter().map(line).collect();
+            let text: String = all.iter().map(|stored| line(stored, &all)).collect();
             cx.out.print(&rows, &text)?;
         }
         Command::Show { name } => session.show(name)?,
