@@ -8,13 +8,13 @@ are not post-quantum. For encryption that has to last, use a key on the computer
 ## SSH keys on a security key (FIDO2)
 
     keymanager hardware fido create id_token
-    keymanager hardware fido create id_token --resident
+    keymanager hardware fido create id_token --resident --verify-required
     keymanager hardware fido load
 
-You type the PIN of the device and touch it at each use. `--resident` also stores the key on the
-device, and `load` brings it to another computer. If your device has no PIN, set one with the
-program of its manufacturer, or add `--no-verify-required`. Then a touch is enough. This needs
-`ssh-keygen` with support for security keys.
+You touch the device at each use. `--resident` also stores the key on the device, and `load`
+brings it to another computer. With `--verify-required`, you also type the PIN of the device at
+each use, so that a stolen device is not enough. Set the PIN with the program of its manufacturer
+first. This works as with `ssh-keygen`, which has to support security keys.
 
 ## OpenPGP cards
 
@@ -51,8 +51,8 @@ and time limits as other keys. A limit is checked before the device is asked.
   can reach, talks to the device. So the library of a manufacturer never gets to your other
   keys. It must be in one of the usual directories for libraries. Questions for a PIN or a
   touch appear where the agent asks everything else.
-- The agent does not remember the PIN of a security key, so you type it at each use. The agent
-  could give it to OpenSSH only through a program that others of yours can look into.
+- The agent does not remember the PIN of a security key, like that of OpenSSH. If you made the key
+  with `--verify-required`, you type it at each use.
 - A token has to be added again after the screen was locked. A card is only asked for its PIN.
 - On Windows, the agent uses OpenPGP cards only. For the others,
   [join](ssh.md#together-with-other-agents) the agent of OpenSSH.

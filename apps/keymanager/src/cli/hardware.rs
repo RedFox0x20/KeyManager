@@ -81,12 +81,9 @@ pub enum Fido {
         /// Also store the key on the device, to load it on other computers
         #[arg(long)]
         resident: bool,
-        /// Ask for the PIN of the device at each use; this is the default
+        /// Ask for the PIN of the device at each use, and not only for a touch
         #[arg(long)]
         verify_required: bool,
-        /// Do not ask for the PIN, for devices that have none
-        #[arg(long, overrides_with = "verify_required")]
-        no_verify_required: bool,
         /// Sign without a touch. Servers refuse such keys unless told otherwise
         #[arg(long)]
         no_touch_required: bool,
@@ -461,9 +458,7 @@ fn fido(command: &Fido, cx: &Context) -> Result<()> {
             algorithm,
             comment,
             resident,
-            // The default, so this only takes back the opposite.
-            verify_required: _,
-            no_verify_required,
+            verify_required,
             no_touch_required,
             application,
             user,
@@ -481,7 +476,7 @@ fn fido(command: &Fido, cx: &Context) -> Result<()> {
                 application: application.clone(),
                 user: user.clone(),
                 resident: *resident,
-                verify_required: !no_verify_required,
+                verify_required: *verify_required,
                 touch_required: !no_touch_required,
             };
             new.check()?;
@@ -495,7 +490,7 @@ fn fido(command: &Fido, cx: &Context) -> Result<()> {
             let passphrase = protection.passphrase(cx)?;
             cx.message("Touch the security key when it blinks.");
             let key = cards::create_fido(&cx.paths, &program, &new, passphrase.as_ref())
-                .map_err(|error| cards::explain_pin(error, &new, "use --no-verify-required"))?;
+                .map_err(|error| cards::explain_pin(error, &new, "leave out --verify-required"))?;
             super::ssh::print_key(&key, &cx.out)
         }
         Fido::Load { protection } => {

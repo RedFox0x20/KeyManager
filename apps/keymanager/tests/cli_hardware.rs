@@ -350,8 +350,6 @@ fn an_ssh_key_on_a_security_key_is_created_listed_and_signs() {
         "fido",
         "create",
         "id_sk",
-        // Nobody is here to type it.
-        "--no-verify-required",
         "--passphrase-file",
         "pw",
     ]);
@@ -377,7 +375,7 @@ fn an_ssh_key_on_a_security_key_is_created_listed_and_signs() {
 }
 
 #[test]
-fn a_security_key_asks_for_its_pin_unless_the_user_says_otherwise() {
+fn a_security_key_asks_for_its_pin_only_if_the_user_wants_that() {
     if !km_testkit::have_tools(&["ssh-keygen"]) {
         return;
     }
@@ -389,14 +387,10 @@ fn a_security_key_asks_for_its_pin_unless_the_user_says_otherwise() {
         assert!(!output.status.success(), "{options:?}");
         String::from_utf8(output.stderr).unwrap()
     };
-    let (with, without) = ("--verify-required", "--no-verify-required");
-    let hint = "use --no-verify-required";
-    for options in [&[][..], &[with], &[without, with]] {
-        assert!(error(options).contains(hint), "{options:?}");
-    }
-    for options in [&[without][..], &[with, without]] {
-        assert!(!error(options).contains(hint), "{options:?}");
-    }
+    // Only a key that needs the PIN can fail because of it.
+    let hint = "leave out --verify-required";
+    assert!(error(&["--verify-required"]).contains(hint));
+    assert!(!error(&[]).contains(hint));
 }
 
 impl Home {

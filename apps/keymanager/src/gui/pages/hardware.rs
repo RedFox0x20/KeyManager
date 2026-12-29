@@ -51,7 +51,8 @@ impl FidoForm {
             comment: String::new(),
             algorithm: FidoAlgorithm::Ed25519,
             resident: false,
-            verify_required: true,
+            // As with ssh-keygen, a touch is enough unless the user wants more.
+            verify_required: false,
             without_touch: false,
             application: "ssh:".to_owned(),
             user: String::new(),
