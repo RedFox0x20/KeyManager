@@ -90,8 +90,15 @@ fn require_success(output: &Output) -> Result<(), AgentError> {
 /// # Errors
 /// Fails when no agent is available.
 pub fn list() -> Result<Vec<AgentKey>, AgentError> {
-    let output = run(&["-L"], b"")?;
+    parse_list(&run(&["-L"], b"")?)
+}
+
+fn parse_list(output: &Output) -> Result<Vec<AgentKey>, AgentError> {
     // An empty agent also makes ssh-add fail, with a message instead of keys.
+    // Only real errors are written to the error output.
+    if !output.stderr.trim_ascii().is_empty() {
+        require_success(output)?;
+    }
     Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| PublicKey::from_openssh(line).ok())
@@ -145,4 +152,30 @@ pub fn remove(public_key: &str) -> Result<(), AgentError> {
         return Err(AgentError::Kept);
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    fn output(code: i32, stdout: &str, stderr: &str) -> Output {
+        Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+
+    #[test]
+    fn agent_that_does_not_answer_is_not_taken_for_an_empty_one() {
+        let empty = output(1, "The agent has no identities.\n", "");
+        assert_eq!(parse_list(&empty).unwrap(), []);
+        let broken = output(
+            1,
+            "",
+            "error fetching identities: agent refused operation\n",
+        );
+        assert!(matches!(parse_list(&broken), Err(AgentError::Refused(_))));
+    }
 }
