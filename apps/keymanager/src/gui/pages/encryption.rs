@@ -60,6 +60,18 @@ enum Need {
     Password,
 }
 
+/// Everything that an encrypted text depends on.
+#[derive(Default, PartialEq, Eq)]
+struct Question {
+    input: Subject,
+    recipients: BTreeSet<String>,
+    with_password: bool,
+    /// Whether another password was typed since. The used one is forgotten.
+    has_password: bool,
+    for_gnupg: bool,
+    signer: Option<SigningKey>,
+}
+
 #[derive(Default)]
 // Each one is a checkbox, and every combination is valid.
 #[expect(clippy::struct_excessive_bools, reason = "independent choices")]
@@ -75,6 +87,8 @@ pub struct Encryption {
     signer: SignerField,
     replace: bool,
     encrypting: Option<Task<Result<Output>>>,
+    /// What the encrypted text is the answer to.
+    asked: Question,
     encrypted: Option<Zeroizing<String>>,
     sealed: Input,
     need: Option<(Subject, Task<Result<Need, String>>)>,
@@ -410,8 +424,23 @@ impl Encryption {
                 ui.weak("Unlock the signing key.");
             }
         });
+        if self.encrypted.is_some() && self.asked != self.question() {
+            // The text would seem to be for the new recipients.
+            self.encrypted = None;
+        }
         if let Some(text) = &self.encrypted {
             output_box(ui, "Encrypted", text, shared);
+        }
+    }
+
+    fn question(&self) -> Question {
+        Question {
+            input: self.input.subject(),
+            recipients: self.recipients.clone(),
+            with_password: self.with_password,
+            has_password: !self.password.is_empty(),
+            for_gnupg: self.for_gnupg,
+            signer: self.signer.chosen.clone(),
         }
     }
 
@@ -432,6 +461,8 @@ impl Encryption {
             replace: self.replace,
             source: self.input.source(),
         };
+        // The password was taken out above.
+        self.asked = self.question();
         self.encrypting = Some(Task::spawn(ui.ctx(), move || {
             let (paths, subject) = (job.paths.clone(), job.source.describe());
             let output = encrypt(job)?;
@@ -552,5 +583,67 @@ impl Encryption {
         if ui.button("Clear").clicked() {
             self.decrypted = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::gui::pages::{Page, Pages};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use km_core::algorithm::PgpProfile;
+    use km_core::settings::Settings;
+    use km_pgp::store::KeyStore;
+    use km_platform::paths::Paths;
+
+    fn wait(harness: &mut Harness<'_, Pages>, done: impl Fn(&Harness<'_, Pages>) -> bool) {
+        for _ in 0..1000 {
+            harness.run_steps(1);
+            if done(harness) {
+                harness.run_steps(3);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("this did not happen in time");
+    }
+
+    #[test]
+    fn encrypted_text_disappears_when_the_recipients_or_the_text_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let store = KeyStore::new(paths.openpgp());
+        for name in ["Alice", "Bob"] {
+            let profile = PgpProfile::GnupgCompatible;
+            store.generate(profile, name, None, None).unwrap();
+        }
+        let mut harness = Harness::builder()
+            .with_size([1100.0, 2000.0])
+            .with_max_steps(200)
+            .with_context_setup(crate::gui::theme::install_fonts)
+            .build_ui_state(
+                |ui, pages: &mut Pages| pages.show(ui, Page::Encryption),
+                Pages::new(paths, Settings::default()),
+            );
+        let label = |name| format!("{name} (you)");
+        wait(&mut harness, |h| h.query_by_label(&label("Bob")).is_some());
+        harness.state_mut().encryption.input.text.push_str("hello");
+        harness.get_by_label(&label("Alice")).click();
+        harness.run_steps(3);
+        let encrypt = |harness: &mut Harness<'_, Pages>| {
+            harness
+                .get_by_role_and_label(egui::Role::Button, "Encrypt")
+                .click();
+            wait(harness, |h| h.state().encryption.encrypted.is_some());
+        };
+        encrypt(&mut harness);
+        harness.get_by_label(&label("Bob")).click();
+        harness.run_steps(3);
+        assert!(harness.state().encryption.encrypted.is_none());
+
+        encrypt(&mut harness);
+        harness.state_mut().encryption.input.text.push('!');
+        harness.run_steps(3);
+        assert!(harness.state().encryption.encrypted.is_none());
     }
 }

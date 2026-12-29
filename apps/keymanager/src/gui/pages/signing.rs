@@ -45,6 +45,8 @@ pub struct Signing {
     signer: SignerField,
     replace: bool,
     work: Option<Task<Result<Signed>>>,
+    /// What the signed text is the answer to.
+    asked: (Subject, Option<SigningKey>),
     signed: Option<String>,
     check: Input,
     data: FileField,
@@ -212,6 +214,7 @@ impl Signing {
                 && let Some(key) = self.signer.chosen.clone()
             {
                 self.signed = None;
+                self.asked = (self.input.subject(), Some(key.clone()));
                 let paths = shared.paths.clone();
                 let unlock = self.signer.take_unlock(ui.ctx());
                 let (source, replace) = (self.input.source(), self.replace);
@@ -226,6 +229,11 @@ impl Signing {
                 self.signer.card.light.show(ui);
             }
         });
+        if self.signed.is_some() && self.asked != (self.input.subject(), self.signer.chosen.clone())
+        {
+            // The signature would seem to be for the new text, or by the new key.
+            self.signed = None;
+        }
         if let Some(text) = &self.signed {
             output_box(ui, "Signed", text, shared);
         }
@@ -269,5 +277,53 @@ impl Signing {
                 output_box(ui, "This is what was signed", text, shared);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::gui::pages::{Page, Pages};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use km_core::algorithm::PgpProfile;
+    use km_core::settings::Settings;
+    use km_pgp::store::KeyStore;
+    use km_platform::paths::Paths;
+
+    fn wait(harness: &mut Harness<'_, Pages>, done: impl Fn(&Harness<'_, Pages>) -> bool) {
+        for _ in 0..1000 {
+            harness.run_steps(1);
+            if done(harness) {
+                harness.run_steps(3);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("this did not happen in time");
+    }
+
+    #[test]
+    fn signed_text_disappears_when_the_text_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let store = KeyStore::new(paths.openpgp());
+        let profile = PgpProfile::GnupgCompatible;
+        store.generate(profile, "Me", None, None).unwrap();
+        let mut harness = Harness::builder()
+            .with_size([1100.0, 2000.0])
+            .with_max_steps(200)
+            .with_context_setup(crate::gui::theme::install_fonts)
+            .build_ui_state(
+                |ui, pages: &mut Pages| pages.show(ui, Page::Signing),
+                Pages::new(paths, Settings::default()),
+            );
+        harness.state_mut().signing.input.text.push_str("hello");
+        let button = egui::Role::Button;
+        wait(&mut harness, |h| h.state().signing.signer.chosen.is_some());
+        harness.get_by_role_and_label(button, "Sign").click();
+        wait(&mut harness, |h| h.state().signing.signed.is_some());
+        harness.state_mut().signing.input.text.push('!');
+        harness.run_steps(3);
+        assert!(harness.state().signing.signed.is_none());
     }
 }
