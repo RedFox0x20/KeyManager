@@ -5,7 +5,7 @@ use km_core::algorithm::PgpProfile;
 use km_hardware::card::{
     self, CardAlgorithm, CardError, NewCardKey, OpenCard, Pin, PinKind, Slot, Touch,
 };
-use km_hardware::card_key::{opener, signer};
+use km_hardware::card_key::{Place, opener, signer};
 use km_hardware::simulation::SimulatedCards;
 use km_pgp::info::now;
 use km_pgp::message::{self, Opener, Options, Recipient, Sealed, Signer, Verdict};
@@ -452,4 +452,77 @@ fn gnupg_accepts_a_key_from_a_card_and_talks_to_it() {
         .open(&[card_opener(&cards, &store, &key)], &[], &[], &mut opened)
         .unwrap();
     assert_eq!(opened, TEXT);
+}
+
+/// The part on the card in this place.
+fn part_in(cards: &SimulatedCards, slot: Slot) -> String {
+    open(cards).fingerprint(slot).unwrap().unwrap()
+}
+
+#[test]
+fn authentication_key_logs_in_over_ssh() {
+    use signature::Verifier as _;
+    let sandbox = Sandbox::new();
+    let store = store(&sandbox);
+    let (cards, key) = card_with_keys(&store);
+    let public = store.public_key(&key.info.fingerprint).unwrap();
+    let part = part_in(&cards, Slot::Authentication);
+    let place = Place {
+        source: &cards,
+        card: &key.on_card[0].card_name(),
+        key: &public,
+        part: &part,
+    };
+    let login = km_pgp::login::login_keys(&public).remove(0);
+    // Often enough that some numbers begin with a zero.
+    for round in 0..600_u32 {
+        let data = round.to_be_bytes();
+        let signature = place.log_in(&user(), Arc::new(|| {}), &data, false);
+        login
+            .key
+            .key_data()
+            .verify(&data, &signature.unwrap())
+            .unwrap();
+    }
+    let wrong = place.log_in(&pin("654321"), Arc::new(|| {}), b"data", false);
+    assert!(matches!(wrong, Err(CardError::WrongPin { left: 2, .. })));
+}
+
+#[test]
+fn bare_numbers_are_like_those_of_a_key_that_is_here() {
+    use km_pgp::raw::{Encrypted, Numbers, parts};
+    use x25519_dalek::{PublicKey, StaticSecret};
+    let sandbox = Sandbox::new();
+    let store = store(&sandbox);
+    let (cards, key) = card_with_keys(&store);
+    let public = store.public_key(&key.info.fingerprint).unwrap();
+    let card = key.on_card[0].card_name();
+    let place = |part| Place {
+        source: &cards,
+        card: &card,
+        key: &public,
+        part,
+    };
+    let part = part_in(&cards, Slot::Decryption);
+    let known = parts(&public).into_iter().find(|p| p.fingerprint == part);
+    let Numbers::Ecc { q, .. } = known.unwrap().numbers else {
+        panic!("not a curve");
+    };
+    let ours: [u8; 32] = q[1..].try_into().unwrap();
+    let sender = StaticSecret::from([7; 32]);
+    let point = [&[0x40], &PublicKey::from(&sender).as_bytes()[..]].concat();
+    let encrypted = Encrypted::Ecdh(point);
+    let shared = place(&part).decrypt(&user(), Arc::new(|| {}), &encrypted);
+    let expected = sender.diffie_hellman(&ours.into());
+    assert_eq!(shared.unwrap()[1..], expected.as_bytes()[..]);
+
+    let part = part_in(&cards, Slot::Signing);
+    let signed = place(&part).sign(&user(), Arc::new(|| {}), 10, &[1; 64]);
+    assert_eq!(signed.unwrap().parts.len(), 2);
+    // Not a digest, so it could be anything.
+    assert!(
+        place(&part)
+            .sign(&user(), Arc::new(|| {}), 10, b"login")
+            .is_err()
+    );
 }

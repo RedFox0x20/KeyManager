@@ -706,8 +706,8 @@ impl OpenCard {
         })
     }
 
-    /// Checks the PIN for decryption.
-    pub(crate) fn unlock_decryption(&mut self, pin: &Pin) -> Result<(), CardError> {
+    /// Checks the PIN for decryption and for logging in.
+    pub(crate) fn unlock_others(&mut self, pin: &Pin) -> Result<(), CardError> {
         let mut tx = self.card.transaction()?;
         try_pin(&mut tx, PinKind::User, pin, |tx, pin| {
             tx.verify_user_pin(pin)

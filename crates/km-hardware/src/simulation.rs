@@ -289,6 +289,7 @@ impl Applet<'_> {
             (0x47, 0x80 | 0x81, 0) => self.key_pair(p1 == 0x80, data),
             (0x2A, 0x9E, 0x9A) => self.sign(data),
             (0x2A, 0x80, 0x86) => self.decrypt(data),
+            (0x88, 0, 0) => self.log_in(data),
             (0xE6, 0, 0) => self.terminate(),
             (0x44, 0, 0) => self.activate(),
             _ => Err(UNKNOWN_COMMAND),
@@ -477,6 +478,14 @@ impl Applet<'_> {
         }
         let secret = self.card.keys[0].secret.ok_or(NOT_FOUND)?;
         self.card.signatures += 1;
+        Ok(SigningKey::from_bytes(&secret).sign(data).to_vec())
+    }
+
+    fn log_in(&self, data: &[u8]) -> Reply {
+        if !self.session.user {
+            return Err(NOT_SATISFIED);
+        }
+        let secret = self.card.keys[2].secret.ok_or(NOT_FOUND)?;
         Ok(SigningKey::from_bytes(&secret).sign(data).to_vec())
     }
 

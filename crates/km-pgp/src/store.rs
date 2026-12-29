@@ -193,6 +193,12 @@ pub struct KeyStore {
     dir: PathBuf,
 }
 
+/// Whether the secret of the part with this fingerprint is in the key, and not on
+/// a card or elsewhere.
+pub fn is_part_here(key: &SignedSecretKey, part: &str) -> bool {
+    edit::secret_packet(key, part).is_some()
+}
+
 /// Whether some secret parts have a passphrase and others have none.
 fn is_partly_open(key: &PublicOrSecret) -> bool {
     matches!(key, PublicOrSecret::Secret(key) if edit::has_locked(key) && edit::has_open(key))

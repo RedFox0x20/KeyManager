@@ -802,6 +802,45 @@ enum OpenerKind {
     Session(PlainSessionKey),
 }
 
+/// Fingerprints of the parts of a key that an encrypted session key names.
+fn named_parts(esk: &PublicKeyEncryptedSessionKey, key: &SignedPublicKey) -> Vec<String> {
+    if hides_recipient(esk) {
+        return Vec::new();
+    }
+    let primary = esk.match_identity(&key.primary_key);
+    let primary = primary.then(|| hex(&key.primary_key));
+    let subkeys = key.public_subkeys.iter();
+    let subkeys = subkeys.filter(|subkey| esk.match_identity(&subkey.key));
+    primary
+        .into_iter()
+        .chain(subkeys.map(|subkey| hex(&subkey.key)))
+        .collect()
+}
+
+/// Like [`Sealed::named_parts`], but for a packet from [`Sealed::packets_for`].
+pub fn parts_for_packet(packet: &[u8], key: &SignedPublicKey) -> Vec<String> {
+    match PacketParser::new(packet).next() {
+        Some(Ok(Packet::PublicKeyEncryptedSessionKey(esk))) => named_parts(&esk, key),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether some secret that is here signs, opens messages or logs in. That of
+/// the primary key alone may only change the key.
+pub fn works_here(key: &SignedSecretKey) -> bool {
+    let public = key.to_public_key();
+    let Some(info) = inspect(&public) else {
+        return false;
+    };
+    let is_used = |id: &str| {
+        let mut subkeys = info.subkeys.iter();
+        subkeys.any(|s| s.fingerprint == id && (s.signs || s.encrypts || s.authenticates))
+    };
+    let mut subkeys = key.secret_subkeys.iter();
+    (key.primary_key.is_here() && info::primary_signs(&public))
+        || subkeys.any(|subkey| subkey.key.is_here() && is_used(&hex(&subkey.key)))
+}
+
 /// A key that opens messages.
 #[derive(Debug)]
 pub struct Opener(OpenerKind);
@@ -943,16 +982,9 @@ impl<'a> Sealed<'a> {
 
     /// Fingerprints of the parts of a key that the message says it is for.
     pub fn named_parts(&self, key: &SignedPublicKey) -> Vec<String> {
-        let mut parts = Vec::new();
-        for esk in self.sealed_keys().filter(|esk| !hides_recipient(esk)) {
-            if esk.match_identity(&key.primary_key) {
-                parts.push(hex(&key.primary_key));
-            }
-            let subkeys = key.public_subkeys.iter();
-            let subkeys = subkeys.filter(|subkey| esk.match_identity(&subkey.key));
-            parts.extend(subkeys.map(|subkey| hex(&subkey.key)));
-        }
-        parts
+        self.sealed_keys()
+            .flat_map(|esk| named_parts(esk, key))
+            .collect()
     }
 
     /// The encrypted session keys that the message says are for this key, each

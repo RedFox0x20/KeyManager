@@ -7,12 +7,17 @@
 use crate::edit::SecretHalf as _;
 use crate::info::{Status, inspect, now};
 use crate::raw::{Numbers, RawKey, numbers};
+use crate::remote::RawSignature;
 use crate::{PublicKey, SecretKey};
+use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::{ecdsa, eddsa_legacy};
 use pgp::types::{KeyDetails, PlainSecretParams, PublicParams};
+use ssh_key::encoding::Encode as _;
 use ssh_key::private::{EcdsaKeypair, Ed25519Keypair, KeypairData, RsaKeypair, RsaPrivateKey};
 use ssh_key::public::{EcdsaPublicKey, Ed25519PublicKey, KeyData, RsaPublicKey};
-use ssh_key::{Mpint, PrivateKey, PublicKey as SshPublicKey};
+use ssh_key::{
+    Algorithm, EcdsaCurve, HashAlg, Mpint, PrivateKey, PublicKey as SshPublicKey, Signature,
+};
 use zeroize::Zeroizing;
 
 /// A subkey that logs in.
@@ -121,6 +126,66 @@ pub fn usable_login_keys(key: &SecretKey) -> Vec<LoginKey> {
         subkeys.any(|key| key.is_here() && format!("{:X}", key.fingerprint()) == login.part)
     });
     logins
+}
+
+impl LoginKey {
+    /// What another program has to sign so that the subkey logs in: the number of
+    /// the hash algorithm, and the digest. Ed25519 signs the data itself. For
+    /// RSA, `long` chooses the longer digest.
+    pub fn digest(&self, data: &[u8], long: bool) -> Option<(u8, Vec<u8>)> {
+        let bits = match self.key.algorithm() {
+            Algorithm::Ed25519 => return Some((HashAlgorithm::Sha512.into(), data.to_vec())),
+            Algorithm::Rsa { .. } if long => 512,
+            Algorithm::Rsa { .. } => 256,
+            Algorithm::Ecdsa { curve } => match curve {
+                EcdsaCurve::NistP256 => 256,
+                EcdsaCurve::NistP384 => 384,
+                EcdsaCurve::NistP521 => 512,
+            },
+            _ => return None,
+        };
+        let hash = match bits {
+            256 => HashAlgorithm::Sha256,
+            384 => HashAlgorithm::Sha384,
+            _ => HashAlgorithm::Sha512,
+        };
+        Some((hash.into(), hash.digest(data).ok()?))
+    }
+
+    /// Turns the numbers that the other program returned into a signature. `hash`
+    /// comes from [`Self::digest`].
+    pub fn signature(&self, hash: u8, raw: &RawSignature) -> Option<Signature> {
+        // Numbers have no zeros in front, but these parts have a fixed length.
+        let whole = |part: &[u8], length: usize| {
+            let mut whole = vec![0; length.checked_sub(part.len())?];
+            whole.extend_from_slice(part);
+            Some(whole)
+        };
+        let (algorithm, bytes) = match (self.key.key_data(), &raw.parts[..]) {
+            (KeyData::Ed25519(_), [r, s]) => {
+                (Algorithm::Ed25519, [whole(r, 32)?, whole(s, 32)?].concat())
+            }
+            (KeyData::Rsa(key), [s]) => {
+                let hash = match HashAlgorithm::from(hash) {
+                    HashAlgorithm::Sha256 => HashAlg::Sha256,
+                    _ => HashAlg::Sha512,
+                };
+                let modulus = key.n().as_bytes();
+                let length = modulus.strip_prefix(&[0]).unwrap_or(modulus).len();
+                (Algorithm::Rsa { hash: Some(hash) }, whole(s, length)?)
+            }
+            (KeyData::Ecdsa(key), [r, s]) => {
+                let mut bytes = Vec::new();
+                for part in [r, s] {
+                    number(part)?.encode(&mut bytes).ok()?;
+                }
+                let curve = key.curve();
+                (Algorithm::Ecdsa { curve }, bytes)
+            }
+            _ => return None,
+        };
+        Signature::new(algorithm, bytes).ok()
+    }
 }
 
 impl RawKey {
