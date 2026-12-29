@@ -20,7 +20,7 @@ use km_core::algorithm::{CertAlgorithm, Strength};
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
 use km_platform::http::{self, HttpError, Transport};
 use rcgen::KeyPair;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -75,6 +75,17 @@ pub enum AcmeError {
     /// Post-quantum keys are refused.
     #[error("{NOT_POST_QUANTUM} Choose ecdsa-p256 or ecdsa-p384.")]
     Algorithm,
+    /// The certificate is here, but the notes about its order are not.
+    #[error(
+        "the certificate was issued and is stored as `{name}`, but how to renew it could not be \
+         stored: {source}. Order it again under another name before it expires"
+    )]
+    NotRenewable {
+        /// Name of the certificate.
+        name: String,
+        /// The underlying error.
+        source: CertError,
+    },
     /// It was not ordered here.
     #[error("`{0}` was not ordered from an ACME server")]
     NotOrdered(String),
@@ -511,10 +522,38 @@ impl Client {
         observer: &mut dyn Observer,
     ) -> Result<(), AcmeError> {
         self.store.check_free(name)?;
+        // Authorities limit how many certificates they issue, so what would
+        // keep us from storing one has to show up before the order.
+        if passphrase.is_some_and(|passphrase| passphrase.expose_secret().is_empty()) {
+            return Err(StoreError::EmptyPassphrase.into());
+        }
+        drop(self.store.lock()?);
         let (key, chain) = self.order(settings, observer)?;
+        self.keep(name, settings, &key, passphrase, &chain)
+    }
+
+    /// Stores a new certificate and how it was ordered. The certificate stays
+    /// even if the rest cannot be written.
+    fn keep(
+        &self,
+        name: &str,
+        settings: &Settings,
+        key: &KeyPair,
+        passphrase: Option<&SecretString>,
+        chain: &str,
+    ) -> Result<(), AcmeError> {
+        let _lock = self.store.lock()?;
+        self.store.check_free(name)?;
+        // First, so that no certificate is without them if this ends halfway.
+        // Alone they do not take the name.
+        let saved = settings.save(&self.store, name);
         self.store
-            .add(name, &chain, Some(key.serialized_der()), passphrase)?;
-        Ok(settings.save(&self.store, name)?)
+            .add_locked(name, chain, Some(key.serialized_der()), passphrase)
+            .inspect_err(|_| self.store.discard(name, ORDER))?;
+        saved.map_err(|source| AcmeError::NotRenewable {
+            name: name.to_owned(),
+            source,
+        })
     }
 
     /// Orders a certificate again, with a new key, and replaces the old one. A
@@ -535,6 +574,8 @@ impl Client {
             // A wrong passphrase must not become that of the new key.
             self.store.load_key(name, passphrase)?;
         }
+        // Fails now if nothing can be written later.
+        drop(self.store.lock()?);
         let (key, chain) = self.order(&settings, observer)?;
         let passphrase = passphrase.filter(|_| protected);
         Ok(self
@@ -795,17 +836,66 @@ mod tests {
         assert_eq!(Settings::load(&store, "other").unwrap(), None);
     }
 
+    struct Silent;
+
+    impl Observer for Silent {
+        fn note(&mut self, text: &str) {
+            panic!("{text}");
+        }
+        fn add_records(&mut self, _: &[DnsRecord]) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn an_empty_passphrase_is_refused_before_anyone_is_contacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("certs"));
+        let client = Client::new(dir.path().join("acme"), store);
+        let order = settings(&["example.org"], LISTEN);
+        let empty = SecretString::from("");
+        let error = client.obtain("web", &order, Some(&empty), &mut Silent);
+        let error = error.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                AcmeError::Cert(CertError::Store(StoreError::EmptyPassphrase))
+            ),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_issued_certificate_is_kept_even_without_its_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let client = Client::new(dir.path().join("acme"), store.clone());
+        let order = settings(&["example.org"], LISTEN);
+        let key = generate_key(CertAlgorithm::EcdsaP256).unwrap();
+        // A link that leads nowhere keeps one of the files from being written.
+        for (name, blocked) in [("a", ORDER), ("b", "certificate.pem"), ("c", "other")] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+            let link = dir.path().join(name).join(blocked);
+            std::os::unix::fs::symlink("missing/file", link).unwrap();
+        }
+        let keep = |name| client.keep(name, &order, &key, None, "chain");
+        let error = keep("a").unwrap_err();
+        assert!(matches!(error, AcmeError::NotRenewable { .. }), "{error}");
+        assert_eq!(store.get("a").unwrap().chain, "chain");
+        assert!(store.load_key("a", None).is_ok());
+
+        assert!(keep("b").is_err());
+        assert!(store.check_free("b").is_ok());
+        assert_eq!(Settings::load(&store, "b").unwrap(), None);
+
+        keep("c").unwrap();
+        assert_eq!(Settings::load(&store, "c").unwrap(), Some(order.clone()));
+        assert!(keep("c").is_err(), "the name is taken now");
+    }
+
     #[test]
     fn order_without_an_account_contacts_nobody() {
-        struct Silent;
-        impl Observer for Silent {
-            fn note(&mut self, text: &str) {
-                panic!("{text}");
-            }
-            fn add_records(&mut self, _: &[DnsRecord]) -> bool {
-                false
-            }
-        }
         let dir = tempfile::tempdir().unwrap();
         let client = Client::new(
             dir.path().join("acme"),

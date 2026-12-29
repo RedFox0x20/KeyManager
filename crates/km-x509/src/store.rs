@@ -215,20 +215,31 @@ impl Store {
         passphrase: Option<&SecretString>,
     ) -> Result<(), StoreError> {
         let _lock = self.lock()?;
+        self.add_locked(name, chain, key, passphrase)
+    }
+
+    /// Like [`Self::add`], for a caller that holds the lock.
+    pub(crate) fn add_locked(
+        &self,
+        name: &str,
+        chain: &str,
+        key: Option<&[u8]>,
+        passphrase: Option<&SecretString>,
+    ) -> Result<(), StoreError> {
         self.check_free(name)?;
         if let Some(key) = key {
             self.save_key(name, key, passphrase)?;
         }
         self.save_chain(name, chain)
-            .inspect_err(|_| self.discard_key(name))
+            .inspect_err(|_| self.discard(name, KEY))
     }
 
-    /// Removes a new key after the rest could not be stored. Otherwise the name
-    /// would be taken by something that is of no use.
-    pub(crate) fn discard_key(&self, name: &str) {
+    /// Removes a new file after the rest could not be stored. Otherwise a key
+    /// would take the name although it is of no use.
+    pub(crate) fn discard(&self, name: &str, file: &str) {
         if let Ok(directory) = self.directory(name) {
             // The first error is the one to report.
-            let _ = std::fs::remove_file(directory.join(KEY));
+            let _ = std::fs::remove_file(directory.join(file));
         }
     }
 
