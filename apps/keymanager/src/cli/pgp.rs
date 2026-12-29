@@ -20,6 +20,7 @@ use serde::Serialize;
 use std::fmt::Write as _;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 /// KEY is a fingerprint, a key ID or a part of the name.
 #[derive(Debug, Subcommand)]
@@ -391,13 +392,15 @@ fn details(key: &KeyEntry) -> String {
     text
 }
 
-fn read(file: &Path) -> Result<Vec<u8>> {
+/// Reads a file that may hold a secret key.
+fn read(file: &Path) -> Result<Zeroizing<Vec<u8>>> {
     if file == Path::new("-") {
-        let mut data = Vec::new();
+        let mut data = Zeroizing::new(Vec::new());
         std::io::stdin().read_to_end(&mut data)?;
         return Ok(data);
     }
-    std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))
+    let data = std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+    Ok(Zeroizing::new(data))
 }
 
 pub fn current_passphrase(
