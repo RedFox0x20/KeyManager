@@ -2,6 +2,7 @@
 
 use crate::inspect::{address, hex, key_algorithm, parse, seconds};
 use crate::name::Name;
+use crate::text::one_line;
 use crate::trust::{Revocation, Trusted};
 use crate::verify::{Problem, check_authority, check_constraints, own_names};
 use aws_lc_rs::digest::{SHA256, digest};
@@ -632,7 +633,7 @@ impl Authorities {
     /// list cannot be changed.
     pub fn add(&self, certificate: Certificate) -> Result<(), ChainError> {
         if !certificate.is_authority && !certificate.is_self_issued {
-            return Err(ChainError::NoAuthority(certificate.name));
+            return Err(ChainError::NoAuthority(one_line(&certificate.name)));
         }
         let _lock = self.lock()?;
         let mut list = self.list()?;

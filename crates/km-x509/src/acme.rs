@@ -11,6 +11,7 @@ use crate::inspect::{self, CertificateInfo};
 use crate::issue::{belongs, chain_without_root, plain_request, to_pem};
 use crate::name::Name;
 use crate::store::{PrivatePart, Store, StoreError};
+use crate::text::one_line;
 use answer::{Answer, Published};
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
@@ -136,7 +137,7 @@ impl From<instant_acme::Error> for AcmeError {
             }
             source = inner.source();
         }
-        Self::Server(text)
+        Self::Server(one_line(&text))
     }
 }
 
@@ -724,11 +725,11 @@ async fn failure(order: &mut Order) -> Result<Option<AcmeError>, AcmeError> {
         let mut problems = state.challenges.iter().filter_map(|c| c.error.as_ref());
         if let Some(problem) = problems.next() {
             return Ok(Some(AcmeError::NotConfirmed {
-                name: state.identifier().to_string(),
-                reason: problem
-                    .detail
-                    .clone()
-                    .unwrap_or_else(|| problem.to_string()),
+                name: one_line(&state.identifier().to_string()),
+                reason: one_line(&match &problem.detail {
+                    Some(detail) => detail.clone(),
+                    None => problem.to_string(),
+                }),
             }));
         }
     }
@@ -792,6 +793,13 @@ mod tests {
         for url in ["http://example.org/dir", "example.org", "https:///dir", ""] {
             assert!(Server::custom(url, None).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn reasons_of_a_server_stay_on_one_line() {
+        let answer = instant_acme::Error::Other("no\u{1b}[2J\nerror: x".into());
+        let text = AcmeError::from(answer).to_string();
+        assert_eq!(text, "no\u{fffd}[2J\u{fffd}error: x");
     }
 
     #[test]

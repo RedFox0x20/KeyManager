@@ -3,6 +3,7 @@
 use super::key::{self, EC, Hash, P256, P384, RSA};
 use super::{CmsError, ID_AUTH_ENVELOPED, ID_DATA, ID_ENVELOPED, read_info, write_info};
 use crate::chain::{Certificate, ChainError};
+use crate::text::one_line;
 use aws_lc_rs::aead::{AES_128_GCM, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::agreement::{self, PrivateKey, UnparsedPublicKey, agree};
 use aws_lc_rs::cipher::{
@@ -113,7 +114,7 @@ impl Recipient {
         let (algorithm, public) = key::public_key(&certificate)?;
         let Some(method) = method(&algorithm) else {
             return Err(CmsError::CannotEncrypt {
-                name: certificate.name,
+                name: one_line(&certificate.name),
                 algorithm: certificate.algorithm,
             });
         };
@@ -834,7 +835,7 @@ impl Envelope {
             .0
             .iter()
             .find(|info| is_for(info, &recipient))
-            .ok_or_else(|| CmsError::NotForYou(certificate.name.clone()))?;
+            .ok_or_else(|| CmsError::NotForYou(one_line(&certificate.name)))?;
         let key = match info {
             RecipientInfo::Ktri(info) => unwrap_rsa(info, key)?,
             RecipientInfo::Kari(info) => {

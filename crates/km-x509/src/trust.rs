@@ -5,6 +5,7 @@ use crate::chain::{Authorities, Certificate};
 use crate::manage;
 use crate::revocation::Record;
 use crate::store::{PrivatePart, Store};
+use crate::text::one_line;
 use crate::verify::{Problem, Revocation as Entry, SignatureError, check_issuer, check_revocation};
 use x509_parser::certificate::X509Certificate;
 use x509_parser::prelude::FromDer;
@@ -185,7 +186,7 @@ fn name(certificate: &X509Certificate<'_>) -> String {
 
 fn describe(certificate: &X509Certificate<'_>, is_first: bool, reason: &str) -> String {
     let kind = if is_first { "" } else { "the authority " };
-    let name = name(certificate);
+    let name = one_line(&name(certificate));
     format!("the certificate of {kind}{name} was revoked ({reason})")
 }
 

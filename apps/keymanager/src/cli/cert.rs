@@ -1203,19 +1203,6 @@ impl Session<'_> {
     }
 }
 
-/// Keeps what a server wrote in an error on one line, so that it cannot pass for
-/// a message of our own.
-fn on_one_line(error: AcmeError) -> AcmeError {
-    match error {
-        AcmeError::Server(text) => AcmeError::Server(printable(&text)),
-        AcmeError::NotConfirmed { name, reason } => AcmeError::NotConfirmed {
-            name: printable(&name),
-            reason: printable(&reason),
-        },
-        other => other,
-    }
-}
-
 /// Follows an order in the terminal.
 struct Terminal<'a>(&'a Context);
 
@@ -1332,7 +1319,7 @@ impl Session<'_> {
         let cx = self.cx;
         cx.message(&format!("Contacting {}.", printable(&server.description())));
         if !order.agree_terms {
-            let terms = client.terms(server).map_err(on_one_line)?;
+            let terms = client.terms(server)?;
             let terms = terms.unwrap_or_else(|| "The server names no terms of service.".to_owned());
             cx.message(&format!("Terms of service: {}", printable(&terms)));
             if cx.batch || !std::io::stdin().is_terminal() {
@@ -1347,9 +1334,7 @@ impl Session<'_> {
                 bail!("cancelled");
             }
         }
-        client
-            .accept_terms(server, &order.contact)
-            .map_err(on_one_line)?;
+        client.accept_terms(server, &order.contact)?;
         Ok(())
     }
 
@@ -1375,9 +1360,7 @@ impl Session<'_> {
         let client = self.client();
         self.accept_terms(&client, order, &settings.server)?;
         let mut terminal = Terminal(self.cx);
-        client
-            .obtain(&order.name, &settings, passphrase.as_ref(), &mut terminal)
-            .map_err(on_one_line)?;
+        client.obtain(&order.name, &settings, passphrase.as_ref(), &mut terminal)?;
         self.record("Ordered a certificate", &order.name);
         self.show(&order.name)
     }
@@ -1391,9 +1374,7 @@ impl Session<'_> {
             }
             _ => None,
         };
-        client
-            .renew(name, passphrase.as_ref(), &mut Terminal(self.cx))
-            .map_err(on_one_line)?;
+        client.renew(name, passphrase.as_ref(), &mut Terminal(self.cx))?;
         self.record("Renewed a certificate", name);
         Ok(())
     }
@@ -1433,26 +1414,5 @@ impl Session<'_> {
         self.cx.out.print(&rows, &text)?;
         let failed = rows.iter().any(|row| row.error.is_some());
         Ok(if failed { Exit::Failure } else { Exit::Success })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reasons_of_a_server_stay_on_one_line() {
-        let text = || "no\u{1b}[2J\nerror".to_owned();
-        let refused = on_one_line(AcmeError::Server(text()));
-        assert_eq!(refused.to_string(), "no\u{fffd}[2J\u{fffd}error");
-        let unconfirmed = on_one_line(AcmeError::NotConfirmed {
-            name: "a.org".to_owned(),
-            reason: text(),
-        });
-        assert!(
-            unconfirmed
-                .to_string()
-                .ends_with("no\u{fffd}[2J\u{fffd}error")
-        );
     }
 }

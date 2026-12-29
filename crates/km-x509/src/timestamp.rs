@@ -7,6 +7,7 @@
 use crate::chain::{Certificate, Purpose};
 use crate::cms::{CmsError, Hash as Digest, Judge, Verdict, attribute, verify_for};
 use crate::inspect::hex;
+use crate::text::one_line;
 use crate::trust::{Revocation, Trusted};
 use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use der::asn1::{Int, ObjectIdentifier, OctetString};
@@ -210,7 +211,7 @@ fn token(answer: &[u8]) -> Result<Vec<u8>, TimestampError> {
             let text = if reasons.is_empty() {
                 String::new()
             } else {
-                format!(": {}", reasons.join(" "))
+                format!(": {}", one_line(&reasons.join(" ")))
             };
             Err(TimestampError::Refused(text))
         }
