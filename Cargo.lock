@@ -3426,6 +3426,8 @@ dependencies = [
  "rand",
  "secrecy",
  "sha1",
+ "signature",
+ "ssh-key",
  "tempfile",
  "thiserror 2.0.24",
  "x25519-dalek",

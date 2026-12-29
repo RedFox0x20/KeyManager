@@ -43,6 +43,11 @@ file never leaves a half-written result.
     keymanager pgp add-name me@example.org "Me <me@work.example>"
     keymanager pgp rotate-encryption me@example.org     # new subkey; old messages still open
     keymanager pgp revoke me@example.org --reason superseded
+    keymanager pgp add-login me@example.org           # subkey that logs in over SSH
+    keymanager pgp export me@example.org --ssh        # its line for authorized_keys
+
+Once the agent knows a key with a login subkey, it offers the subkey to SSH programs. Login
+subkeys are not post-quantum, because SSH and OpenPGP have different algorithms for that.
 
 ## GnuPG
 

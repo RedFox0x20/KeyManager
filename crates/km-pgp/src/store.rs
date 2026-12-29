@@ -5,6 +5,7 @@ use crate::edit::{self, Reason, SecretHalf, SecretPacket};
 use crate::gnupg::{Gnupg, GnupgError};
 use crate::info::{KeyInfo, Seconds, inspect};
 use crate::key::{self, KeyError};
+use crate::login::login_keys;
 use crate::transfer::{self, merge, to_public};
 use km_core::algorithm::PgpProfile;
 use km_platform::fs::{Existing, WriteError, create_private_dir, lock, write_private};
@@ -39,6 +40,9 @@ pub enum StoreError {
     /// The operation needs the secret key.
     #[error("only the public part of {0} is here")]
     NoSecretKey(String),
+    /// The key has no subkey for logging in.
+    #[error("the key has no valid subkey that logs in over SSH")]
+    NoLogin,
     /// The input holds nothing usable.
     #[error("there is no usable OpenPGP key in this file")]
     NothingToImport,
@@ -561,6 +565,22 @@ impl KeyStore {
     pub fn export_public(&self, fingerprint: &str) -> Result<String, StoreError> {
         let key = self.public_key(fingerprint)?;
         Ok(key.to_armored_string(ArmorOptions::default())?)
+    }
+
+    /// Writes the subkeys that log in as lines for `authorized_keys`.
+    ///
+    /// # Errors
+    /// Fails when the key is not here or has no such subkey.
+    pub fn export_login(&self, fingerprint: &str) -> Result<String, StoreError> {
+        let logins = login_keys(&self.public_key(fingerprint)?);
+        let lines = logins
+            .iter()
+            .filter_map(|login| login.key.to_openssh().ok());
+        let text: String = lines.map(|line| line + "\n").collect();
+        if text.is_empty() {
+            return Err(StoreError::NoLogin);
+        }
+        Ok(text)
     }
 
     /// The secret key as text, still protected by its passphrase.

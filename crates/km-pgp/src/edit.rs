@@ -474,11 +474,44 @@ pub fn add_encryption_subkey(
     password: &Password,
     expires: Option<Seconds>,
 ) -> Result<(), KeyError> {
+    let mut flags = KeyFlags::default();
+    flags.set_encrypt_comms(true);
+    flags.set_encrypt_storage(true);
+    let kind = encryption_type(&key.primary_key);
+    add_subkey(key, password, &kind, flags, expires)
+}
+
+/// Adds a subkey that logs in over SSH. It is always a classical one, because
+/// SSH has other hybrid algorithms than OpenPGP.
+///
+/// # Errors
+/// Fails when the key is revoked.
+pub fn add_login_subkey(
+    key: &mut SignedSecretKey,
+    password: &Password,
+    expires: Option<Seconds>,
+) -> Result<(), KeyError> {
+    let mut flags = KeyFlags::default();
+    flags.set_authentication(true);
+    let kind = if key.primary_key.version() == KeyVersion::V4 {
+        KeyType::Ed25519Legacy
+    } else {
+        KeyType::Ed25519
+    };
+    add_subkey(key, password, &kind, flags, expires)
+}
+
+fn add_subkey(
+    key: &mut SignedSecretKey,
+    password: &Password,
+    kind: &KeyType,
+    flags: KeyFlags,
+    expires: Option<Seconds>,
+) -> Result<(), KeyError> {
     ensure_not_revoked(key)?;
     let mut rng = rand::rng();
     let signer = &key.primary_key;
     let primary = signer.public_key();
-    let kind = encryption_type(primary);
     let (public, secret) = kind.generate(&mut rng)?;
     // Others prefer the newest subkey, so it must not share a time with one.
     let latest = key
@@ -490,9 +523,6 @@ pub fn add_encryption_subkey(
     let public = PubKeyInner::new(primary.version(), kind.to_alg(), created, None, public)?;
     let mut subkey = SecretSubkey::new(PublicSubkey::from_inner(public)?, secret)?;
 
-    let mut flags = KeyFlags::default();
-    flags.set_encrypt_comms(true);
-    flags.set_encrypt_storage(true);
     let mut config = new_config(signer, SignatureType::SubkeyBinding, created)?;
     let flags = Subpacket::regular(SubpacketData::KeyFlags(flags))?;
     config.hashed_subpackets.push(flags);

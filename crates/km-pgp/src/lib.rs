@@ -7,6 +7,7 @@ pub mod edit;
 pub mod gnupg;
 pub mod info;
 pub mod key;
+pub mod login;
 pub mod message;
 pub mod raw;
 pub mod remote;

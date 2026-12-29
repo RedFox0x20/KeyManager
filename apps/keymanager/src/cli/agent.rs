@@ -195,6 +195,8 @@ struct KeyRow<'a> {
     certificate: Option<&'a str>,
     /// Whether the passphrase is needed at the next use.
     waiting: bool,
+    /// SSH fingerprints of the subkeys of an OpenPGP key that log in.
+    logs_in_with: &'a [String],
 }
 
 impl<'a> From<&'a HeldKey> for KeyRow<'a> {
@@ -214,6 +216,7 @@ impl<'a> From<&'a HeldKey> for KeyRow<'a> {
             only: &key.policy.only,
             certificate: key.certificate.as_deref(),
             waiting: key.waiting,
+            logs_in_with: &key.logs_in_with,
         }
     }
 }
@@ -258,6 +261,9 @@ fn status(socket: &Path, cx: &Context) -> Result<()> {
             printable(&key.algorithm),
             describe_key(key)
         );
+        for login in &key.logs_in_with {
+            text += &format!("  logs in as {login}\n");
+        }
         if let Some(certificate) = &key.certificate {
             text += &format!("  with the certificate `{}`\n", printable(certificate));
         }

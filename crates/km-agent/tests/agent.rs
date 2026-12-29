@@ -477,6 +477,36 @@ fn openpgp_key_signs_without_handing_out_its_passphrase() {
 }
 
 #[test]
+fn openpgp_key_logs_in_with_its_subkey() {
+    if !have_tools(&["ssh", "sshd", "ssh-add"]) {
+        return;
+    }
+    for profile in [PgpProfile::default(), PgpProfile::GnupgCompatible] {
+        let agent = Agent::start();
+        let store = km_pgp::store::KeyStore::new(agent.sandbox.path().join("openpgp"));
+        let key = store.generate(profile, "Me", None, None).unwrap();
+        let id = key.info.fingerprint;
+        let mut client = agent.client();
+        client.add_pgp(&id, None, Policy::default()).unwrap();
+        assert!(!agent.run("ssh-add", "-L", b"").status.success());
+        assert!(store.export_login(&id).is_err());
+        let add = |key: &mut _, password: &_| km_pgp::edit::add_login_subkey(key, password, None);
+        store.edit(&id, None, add).unwrap();
+        client.add_pgp(&id, None, Policy::default()).unwrap();
+        let public = store.export_login(&id).unwrap();
+        assert_eq!(agent.run("ssh-add", "-L", b"").stdout, public.as_bytes());
+        agent.sandbox.write("id.pub", public);
+        let output = log_in(&agent, "", "echo welcome");
+        assert_eq!(output.stdout, b"welcome\n", "{output:?}");
+        let keys = client.status().unwrap().keys;
+        assert_eq!((keys.len(), keys[0].logs_in_with.len()), (1, 1));
+        // Both go together.
+        client.remove(&id).unwrap();
+        assert!(!agent.run("ssh-add", "-L", b"").status.success());
+    }
+}
+
+#[test]
 fn second_agent_does_not_replace_the_first() {
     let agent = Agent::start();
     let error = server::run(setup_at(agent.socket()), || {}).unwrap_err();

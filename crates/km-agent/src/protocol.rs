@@ -85,6 +85,9 @@ pub struct HeldKey {
     /// Whether this is an OpenPGP key that opens messages.
     #[serde(default)]
     pub opens: bool,
+    /// SSH fingerprints of the subkeys of an OpenPGP key that log in.
+    #[serde(default)]
+    pub logs_in_with: Vec<String>,
 }
 
 /// Another agent whose keys ours offers as well.

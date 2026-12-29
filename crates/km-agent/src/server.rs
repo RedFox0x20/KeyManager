@@ -305,10 +305,15 @@ impl Connection {
         let id = &entry.info.fingerprint;
         let key = store.secret_key(id).map_err(|e| e.to_string())?;
         let parts = parts(&key.to_public_key());
-        let key = PgpKey::unlock(key, passphrase.as_ref())?;
+        let unlocked = PgpKey::unlock(key.clone(), passphrase.as_ref())?;
         let name = entry.info.name().to_owned();
-        let held = Held::pgp(name, id.clone(), key, parts, policy);
-        self.shared.state().add(held);
+        let held = Held::pgp(name, id.clone(), unlocked, parts, policy);
+        let logins = held.logins(&key).map_err(|e| e.to_string())?;
+        let mut state = self.shared.state();
+        state.keys.retain(|key| key.fingerprint != *id);
+        for key in std::iter::once(held).chain(logins) {
+            state.add(key);
+        }
         Ok(())
     }
 
@@ -410,10 +415,9 @@ impl Connection {
             let mut status = {
                 let state = self.shared.state();
                 let locked = state.locked.is_some();
-                let visible = state.keys.iter().filter(|_| !locked);
                 Status {
                     locked,
-                    keys: visible.map(Held::describe).collect(),
+                    keys: if locked { Vec::new() } else { state.describe() },
                     others: Vec::new(),
                     misses_lock: (self.shared.preferences)().forget_on_lock
                         && self.shared.misses_lock.load(Ordering::Relaxed),
@@ -656,9 +660,10 @@ impl Session for Connection {
     async fn sign(&mut self, request: SignRequest) -> Result<Signature, AgentError> {
         let id = id_of(&request.credential)?;
         let purpose = Purpose::of(&request.data);
-        let secret = self.authorize(&id, purpose, &request.data).await;
-        let Ok(Secret::Ssh(key)) = secret else {
-            return Err(AgentError::Failure);
+        let key = match self.authorize(&id, purpose, &request.data).await {
+            Ok(Secret::Ssh(key)) => key,
+            Ok(Secret::Pgp(key)) => key.login(&id).ok_or(AgentError::Failure)?,
+            Err(_) => return Err(AgentError::Failure),
         };
         tokio::task::spawn_blocking(move || sign_ssh(&key, &request))
             .await

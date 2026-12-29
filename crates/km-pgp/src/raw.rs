@@ -193,7 +193,7 @@ fn read_mpi(data: &mut &[u8]) -> Option<Vec<u8>> {
     Some(number.to_vec())
 }
 
-fn numbers(params: &PublicParams) -> Option<Numbers> {
+pub(crate) fn numbers(params: &PublicParams) -> Option<Numbers> {
     let bytes = params.to_bytes().ok()?;
     let mut data = &bytes[..];
     match params {
@@ -266,8 +266,8 @@ pub fn parts(key: &PublicKey) -> Vec<Part> {
 
 /// A secret key whose parts are used one by one.
 pub struct RawKey {
-    key: Box<SecretKey>,
-    password: Password,
+    pub(crate) key: Box<SecretKey>,
+    pub(crate) password: Password,
 }
 
 /// What a part should decrypt.

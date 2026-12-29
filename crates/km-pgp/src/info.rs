@@ -29,7 +29,8 @@ pub struct KeyInfo {
     pub bits: Option<u32>,
     /// Whether the primary key makes signatures, and not only certifies.
     pub signs: bool,
-    /// Weakest algorithm in use, or `None` when one is unknown.
+    /// Weakest algorithm for signing and encrypting, or `None` when one is
+    /// unknown.
     pub strength: Option<Strength>,
     /// Creation time.
     pub created: Seconds,
@@ -75,6 +76,8 @@ pub struct SubkeyInfo {
     pub encrypts: bool,
     /// Whether it makes signatures.
     pub signs: bool,
+    /// Whether it proves who someone is, such as when logging in over SSH.
+    pub authenticates: bool,
 }
 
 /// Whether a key can be used.
@@ -364,6 +367,7 @@ fn describe_subkey(primary: &PublicKey, subkey: &SignedPublicSubKey) -> Option<S
         revoked,
         encrypts: flags.encrypt_comms() || flags.encrypt_storage(),
         signs: flags.sign() && consents,
+        authenticates: flags.authentication(),
     })
 }
 
@@ -395,7 +399,10 @@ pub fn inspect(key: &SignedPublicKey) -> Option<KeyInfo> {
         .iter()
         .filter_map(|subkey| describe_subkey(primary, subkey))
         .collect();
-    let in_use = subkeys.iter().filter(|s| !s.revoked).map(|s| s.strength);
+    // A login cannot be broken afterwards, unlike a message.
+    let only_logs_in = |s: &SubkeyInfo| s.authenticates && !s.signs && !s.encrypts;
+    let in_use = subkeys.iter().filter(|s| !s.revoked && !only_logs_in(s));
+    let in_use = in_use.map(|s| s.strength);
     let strength = in_use
         .chain([strength(primary.algorithm())])
         .reduce(weakest)

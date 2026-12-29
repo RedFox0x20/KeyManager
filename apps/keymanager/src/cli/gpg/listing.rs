@@ -106,6 +106,9 @@ fn describe(key: &KeyEntry, trust: &str, secret: bool) -> String {
             abilities.push('S');
         }
         abilities.push('C');
+        if usable().any(|subkey| subkey.authenticates) {
+            abilities.push('A');
+        }
     }
     let mut text = String::new();
     Part {
@@ -136,12 +139,13 @@ fn describe(key: &KeyEntry, trust: &str, secret: bool) -> String {
             Some(time) if time <= now() => 'e',
             _ => whole,
         };
-        let abilities = match (subkey.signs, subkey.encrypts) {
-            (true, true) => "es",
-            (true, false) => "s",
-            (false, true) => "e",
-            (false, false) => "",
-        };
+        let abilities = [
+            (subkey.encrypts, 'e'),
+            (subkey.signs, 's'),
+            (subkey.authenticates, 'a'),
+        ];
+        let abilities = abilities.iter().filter(|(is_able, _)| *is_able);
+        let abilities: String = abilities.map(|(_, letter)| letter).collect();
         Part {
             kind: if secret { "ssb" } else { "sub" },
             validity,
@@ -151,7 +155,7 @@ fn describe(key: &KeyEntry, trust: &str, secret: bool) -> String {
             created: subkey.created,
             expires: subkey.expires,
             owner_trust: "",
-            abilities,
+            abilities: &abilities,
             place: place(&subkey.fingerprint),
         }
         .write(&mut text);

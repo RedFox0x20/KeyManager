@@ -250,6 +250,9 @@ impl Agent {
                 if let Some(certificate) = &key.certificate {
                     ui.label(format!("With the certificate {}", printable(certificate)));
                 }
+                for login in &key.logs_in_with {
+                    ui.label(format!("Logs in over SSH as {login}"));
+                }
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(describe_key(key)).weak());
                     let button = egui::Button::new(format!("{}  Forget", icon::X));

@@ -5,6 +5,7 @@ use crate::protocol::{HeldKey, whole_seconds};
 use crate::server::Offer;
 use km_pgp::SecretKey;
 use km_pgp::key::KeyError as PgpKeyError;
+use km_pgp::login::{LoginKey, usable_login_keys};
 use km_pgp::message::{MessageError, Opener, Signer};
 use km_pgp::raw::{Part, RawKey, parts};
 use km_pgp::store::{KeyStore, SecretPart};
@@ -63,21 +64,39 @@ pub struct PgpKey {
     pub opener: Option<Opener>,
     /// For the programs of `GnuPG`, which use the parts one by one.
     pub raw: RawKey,
+    /// Subkeys that log in, in the form of SSH.
+    logins: Vec<(LoginKey, Arc<PrivateKey>)>,
 }
 
 impl PgpKey {
     pub fn unlock(key: SecretKey, passphrase: Option<&SecretString>) -> Result<Self, String> {
         let signer = Signer::new(key.clone(), passphrase);
         let opener = Opener::new(key.clone(), passphrase);
+        let logins = usable_login_keys(&key);
         let raw = RawKey::new(key, passphrase).map_err(|e| e.to_string())?;
+        let logins = logins.into_iter().filter_map(|login| {
+            let key = Arc::new(raw.login_key(&login)?);
+            Some((login, key))
+        });
+        let logins: Vec<_> = logins.collect();
         match (signer, opener) {
-            (Err(error), Err(_)) => Err(error.to_string()),
+            (Err(error), Err(_)) if logins.is_empty() => Err(error.to_string()),
             (signer, opener) => Ok(Self {
                 signer: signer.ok(),
                 opener: opener.ok(),
                 raw,
+                logins,
             }),
         }
+    }
+
+    /// The subkey that SSH knows by this public key.
+    pub fn login(&self, id: &[u8]) -> Option<Arc<PrivateKey>> {
+        let is_wanted = |login: &LoginKey| login.key.to_bytes().is_ok_and(|bytes| bytes == id);
+        let mut logins = self.logins.iter();
+        logins
+            .find(|(login, _)| is_wanted(login))
+            .map(|(_, key)| Arc::clone(key))
     }
 }
 
@@ -166,6 +185,8 @@ pub struct Held {
     pub openpgp: bool,
     /// The parts of an OpenPGP key that `GnuPG` can use.
     pub parts: Vec<Part>,
+    /// Fingerprint for SSH, if this is an OpenPGP key's subkey that logs in.
+    pub login: Option<String>,
     /// Whether it is here only because the settings say so, and was not used.
     pub offered: bool,
     /// `None` while the agent waits for the passphrase.
@@ -194,6 +215,24 @@ impl Held {
         held.parts = parts;
         held.source = Some(Source::Store);
         held
+    }
+
+    /// The subkeys of this OpenPGP key that log in. They share its secret and
+    /// its limits.
+    pub fn logins(&self, key: &SecretKey) -> Result<Vec<Self>, ssh_key::Error> {
+        let logins = usable_login_keys(key).into_iter().map(|login| {
+            let algorithm = login.key.algorithm();
+            let (name, id) = (self.name.clone(), self.fingerprint.clone());
+            let secret = self.secret.clone();
+            let policy = self.policy.clone();
+            let blob = login.key.to_bytes()?;
+            let mut held = Self::new(blob, name, id, algorithm.as_str(), secret, policy);
+            held.login = Some(login.key.fingerprint(HashAlg::Sha256).to_string());
+            held.source.clone_from(&self.source);
+            held.expires = self.expires;
+            Ok(held)
+        });
+        logins.collect()
     }
 
     pub fn ssh(name: String, key: Arc<PrivateKey>, policy: Policy) -> Result<Self, ssh_key::Error> {
@@ -227,12 +266,16 @@ impl Held {
         match offer {
             Offer::OpenPgp { name, fingerprint } => {
                 let id = fingerprint.clone().into_bytes();
-                let public = store.public_key(&fingerprint);
+                let secret = store.secret_key(&fingerprint).ok();
                 let mut held = Self::new(id, name, fingerprint, "openpgp", None, policy);
                 held.openpgp = true;
-                held.parts = public.map(|key| parts(&key)).unwrap_or_default();
                 held.source = Some(Source::Store);
-                Ok(vec![held])
+                let mut logins = Vec::new();
+                if let Some(secret) = secret {
+                    held.parts = parts(&secret.to_public_key());
+                    logins = held.logins(&secret)?;
+                }
+                Ok(std::iter::once(held).chain(logins).collect())
             }
             Offer::Ssh {
                 name,
@@ -264,6 +307,7 @@ impl Held {
             algorithm: self.algorithm.clone(),
             openpgp: self.openpgp,
             parts: self.parts.clone(),
+            login: self.login.clone(),
             offered: self.offered,
             secret: self.secret.clone(),
             source: self.source.clone(),
@@ -290,6 +334,7 @@ impl Held {
             algorithm: algorithm.to_owned(),
             openpgp: false,
             parts: Vec::new(),
+            login: None,
             offered: false,
             secret,
             source: None,
@@ -343,6 +388,7 @@ impl Held {
             waiting,
             signs_with: pgp.and_then(|key| Some(key.signer.as_ref()?.part())),
             opens: pgp.is_some_and(|key| key.opener.is_some()),
+            logs_in_with: Vec::new(),
         }
     }
 }
@@ -385,6 +431,21 @@ impl State {
         }
     }
 
+    /// The keys for our own programs. A subkey that logs in is a part of its key.
+    pub fn describe(&self) -> Vec<HeldKey> {
+        let keys = self.keys.iter().filter(|key| key.login.is_none());
+        keys.map(|key| {
+            let logins = self.keys.iter().filter(|login| {
+                key.openpgp && login.login.is_some() && login.fingerprint == key.fingerprint
+            });
+            HeldKey {
+                logs_in_with: logins.filter_map(|login| login.login.clone()).collect(),
+                ..key.describe()
+            }
+        })
+        .collect()
+    }
+
     pub fn add(&mut self, key: Held) {
         self.keys.retain(|old| old.id != key.id);
         self.keys.push(key);
@@ -415,7 +476,7 @@ impl State {
     pub fn add_foreign(&mut self, mut key: Held) {
         // The key may be here with a certificate, without one, or both.
         for old in &self.keys {
-            if old.fingerprint == key.fingerprint {
+            if old.fingerprint == key.fingerprint || old.id == key.id {
                 key.keep_limits(old);
             }
         }

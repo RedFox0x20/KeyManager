@@ -15,7 +15,7 @@ use egui_phosphor::regular as icon;
 use km_core::algorithm::PgpProfile;
 use km_pgp::edit::{self, Reason};
 use km_pgp::gnupg::{Gnupg, GnupgKey};
-use km_pgp::info::{Status, now};
+use km_pgp::info::{Status, SubkeyInfo, now};
 use km_pgp::key::{KeyError, check_user_id};
 use km_pgp::store::{Import, KeyEntry, KeyStore, Listing, SecretPart, StoreError};
 use km_platform::paths::Paths;
@@ -69,6 +69,7 @@ enum Change {
     AddName(String),
     RevokeName(String),
     RotateEncryption,
+    AddLogin,
     Revoke { reason: Reason, message: String },
 }
 
@@ -316,6 +317,21 @@ impl OpenPgp {
                     Err(error) => shared.notices.error(error.to_string()),
                 }
             }
+            let logs_in = |subkey: &SubkeyInfo| subkey.authenticates && !subkey.revoked;
+            if key.info.subkeys.iter().any(logs_in)
+                && ui
+                    .button(format!("{}  Copy for SSH", icon::COPY))
+                    .on_hover_text("The line for authorized_keys on a server.")
+                    .clicked()
+            {
+                match places.store.export_login(&key.info.fingerprint) {
+                    Ok(text) => {
+                        ui.ctx().copy_text(text);
+                        shared.notices.success("Public key for SSH copied.");
+                    }
+                    Err(error) => shared.notices.error(error.to_string()),
+                }
+            }
             if ui
                 .button(format!("{}  Save to file", icon::FLOPPY_DISK))
                 .clicked()
@@ -400,6 +416,12 @@ impl OpenPgp {
                     .clicked()
                 {
                     next = change(Change::RotateEncryption);
+                }
+                if ui
+                    .button(format!("{}  Add login subkey", icon::SIGN_IN))
+                    .clicked()
+                {
+                    next = change(Change::AddLogin);
                 }
                 if ui.button(format!("{}  Revoke", icon::PROHIBIT)).clicked() {
                     next = change(Change::Revoke {
@@ -574,9 +596,10 @@ fn details(ui: &mut Ui, key: &KeyEntry) {
             line("Created", &dates::format(info.created));
             line("Expires", &dates::format_expiry(info.expires));
             for subkey in &info.subkeys {
-                let title = match (subkey.encrypts, subkey.signs) {
-                    (true, false) => "Encryption",
-                    (false, true) => "Signing",
+                let title = match (subkey.encrypts, subkey.signs, subkey.authenticates) {
+                    (true, false, false) => "Encryption",
+                    (false, true, false) => "Signing",
+                    (false, false, true) => "Login",
                     _ => "Subkey",
                 };
                 let state = if subkey.revoked { ", revoked" } else { "" };
@@ -791,6 +814,15 @@ fn change_key(
             );
             ("Create subkey", true)
         }
+        Change::AddLogin => {
+            ui.heading("Add login subkey");
+            ui.label(
+                "With it, this key also logs in to servers over SSH. The agent offers it to SSH \
+                 programs once it knows the key. It is not post-quantum, because SSH and OpenPGP \
+                 have different algorithms for that.",
+            );
+            ("Create subkey", true)
+        }
         Change::Revoke { reason, message } => {
             ui.heading(format!("Revoke the key of {}?", key.info.name()));
             ui.label(
@@ -844,6 +876,7 @@ fn apply(
         Change::AddName(_) => "Added a name to an OpenPGP key",
         Change::RevokeName(_) => "Withdrew a name from an OpenPGP key",
         Change::RotateEncryption => "Added an encryption subkey",
+        Change::AddLogin => "Added a subkey for logging in",
         Change::Revoke { .. } => "Revoked an OpenPGP key",
     };
     let (edit, message): (Edit, &'static str) = match change {
@@ -867,6 +900,10 @@ fn apply(
         Change::RotateEncryption => {
             let edit = |key: &mut _, password: &_| edit::add_encryption_subkey(key, password, None);
             (Box::new(edit), "Created a new encryption subkey.")
+        }
+        Change::AddLogin => {
+            let edit = |key: &mut _, password: &_| edit::add_login_subkey(key, password, None);
+            (Box::new(edit), "Created a subkey for logging in.")
         }
         Change::Revoke { reason, message } => {
             let (reason, message) = (*reason, message.clone());

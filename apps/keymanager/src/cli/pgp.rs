@@ -47,6 +47,9 @@ pub enum Command {
         /// Print the secret key, still protected by its passphrase
         #[arg(long)]
         secret: bool,
+        /// Print the subkeys that log in, as lines for `authorized_keys`
+        #[arg(long, conflicts_with = "secret")]
+        ssh: bool,
     },
     /// Change, add or remove the passphrase of a key
     Passwd {
@@ -87,6 +90,15 @@ pub enum Command {
     },
     /// Add a new encryption subkey; the old ones still open old messages
     RotateEncryption {
+        key: String,
+        #[command(flatten)]
+        source: Source,
+    },
+    /// Add a subkey that logs in to servers over SSH
+    ///
+    /// The agent offers it to SSH programs together with the key. `pgp export
+    /// --ssh` prints the line that a server needs. It is not post-quantum.
+    AddLogin {
         key: String,
         #[command(flatten)]
         source: Source,
@@ -198,6 +210,7 @@ struct SubkeyRow<'a> {
     revoked: bool,
     encrypts: bool,
     signs: bool,
+    logs_in: bool,
     /// The card that holds the secret.
     #[serde(skip_serializing_if = "Option::is_none")]
     card: Option<String>,
@@ -287,6 +300,7 @@ impl<'a> From<&'a KeyEntry> for KeyRow<'a> {
                     revoked: subkey.revoked,
                     encrypts: subkey.encrypts,
                     signs: subkey.signs,
+                    logs_in: subkey.authenticates,
                     card: card_of(key, &subkey.fingerprint),
                 })
                 .collect(),
@@ -349,6 +363,9 @@ fn details(key: &KeyEntry) -> String {
         }
         if subkey.signs {
             uses.push("signing");
+        }
+        if subkey.authenticates {
+            uses.push("login");
         }
         if subkey.revoked {
             uses.push("revoked");
@@ -450,9 +467,12 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             record(&cx.paths, "Confirmed an own OpenPGP key", key.info.name());
             show(&key)?;
         }
-        Command::Export { key, secret } => {
+        Command::Export { key, secret, ssh } => {
             let id = keys.find(key)?.info.fingerprint;
-            if *secret {
+            if *ssh {
+                let text = keys.export_login(&id)?;
+                cx.out.print(&text, &text)?;
+            } else if *secret {
                 let text = keys.export_secret(&id)?;
                 record(&cx.paths, "Exported a secret OpenPGP key", &id);
                 cx.out.print(text.expose_secret(), text.expose_secret())?;
@@ -507,6 +527,10 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::RotateEncryption { key, source } => {
             let add = |key: &mut _, password: &_| edit::add_encryption_subkey(key, password, None);
             change(key, source, "Added an encryption subkey", Box::new(add))?;
+        }
+        Command::AddLogin { key, source } => {
+            let add = |key: &mut _, password: &_| edit::add_login_subkey(key, password, None);
+            change(key, source, "Added a subkey for logging in", Box::new(add))?;
         }
         Command::Revoke {
             key,
