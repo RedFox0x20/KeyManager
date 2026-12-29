@@ -1,6 +1,7 @@
 //! User settings, stored as a TOML file that is safe to edit by hand.
 
 use crate::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm};
+use crate::patch::patch;
 use km_platform::fs::{Existing, WriteError, create_private_dir, lock, write_private};
 use km_platform::paths::Paths;
 use serde::{Deserialize, Serialize};
@@ -46,6 +47,9 @@ pub enum SettingsError {
     /// The settings cannot be expressed as TOML.
     #[error("cannot encode the settings: {0}")]
     Encode(#[from] toml::ser::Error),
+    /// The file is written in a way that we cannot change.
+    #[error("{0} cannot be changed without losing something in it; change it by hand")]
+    Change(PathBuf),
     /// The file cannot be written.
     #[error(transparent)]
     Write(#[from] WriteError),
@@ -338,7 +342,7 @@ impl Settings {
     fn layered(files: &[PathBuf]) -> Result<Self, SettingsError> {
         let mut combined = Table::new();
         for path in files {
-            overlay(&mut combined, read_table(path)?);
+            overlay(&mut combined, read(path)?.1);
         }
         let mut settings: Self = combined.try_into().map_err(SettingsError::Combine)?;
         settings.appearance.clamp();
@@ -417,14 +421,17 @@ impl Settings {
     /// Takes the difference from `before`, which is what the files say now, over
     /// into the file of the user. A value that is the same as in
     /// [`Self::usual`] is removed there, so that it follows later changes of the
-    /// defaults. Entries that this version does not know stay.
+    /// defaults. Entries that this version does not know stay, and so does all
+    /// other text.
     fn write(&self, before: &Self, paths: &Paths) -> Result<(), SettingsError> {
         let usual = Table::try_from(Self::usual(paths)?)?;
         let path = paths.settings_file();
-        let mut file = read_table(&path)?;
+        let (text, file) = read(&path)?;
         let (before, after) = (Table::try_from(before)?, Table::try_from(self)?);
-        edit(&mut file, &before, &after, &usual);
-        let text = toml::to_string_pretty(&file)?;
+        let mut changed = file.clone();
+        edit(&mut changed, &before, &after, &usual);
+        let text = patch(&text, &file, &changed);
+        let text = text.ok_or_else(|| SettingsError::Change(path.clone()))?;
         if let Some(parent) = path.parent() {
             create_private_dir(parent).map_err(|source| WriteError::Io {
                 path: parent.to_owned(),
@@ -436,11 +443,12 @@ impl Settings {
     }
 }
 
-/// Reads a settings file, which may be missing, and checks it.
-fn read_table(path: &Path) -> Result<Table, SettingsError> {
+/// Reads a settings file, which may be missing, and checks it. Returns the text
+/// and what it contains.
+fn read(path: &Path) -> Result<(String, Table), SettingsError> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Table::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(source) => {
             return Err(SettingsError::Read {
                 path: path.to_owned(),
@@ -454,7 +462,8 @@ fn read_table(path: &Path) -> Result<Table, SettingsError> {
     };
     // Checked one by one, so that the error names the file and line.
     toml::from_str::<Settings>(&text).map_err(invalid)?;
-    toml::from_str(&text).map_err(invalid)
+    let table = toml::from_str(&text).map_err(invalid)?;
+    Ok((text, table))
 }
 
 /// Sections whose names the user chooses. They count as one value, or an entry
@@ -504,8 +513,28 @@ fn edit(file: &mut Table, before: &Table, after: &Table, usual: &Table) {
             if !section.is_empty() {
                 file.insert(name.clone(), Value::Table(section));
             }
+        } else if let (Some(Value::Table(before)), Some(Value::Table(after))) = sections
+            && usual.get(name) != sections.1
+            && let Some(Value::Table(section)) = file.get_mut(name)
+        {
+            // This is where all of `before` comes from.
+            change_entries(section, before, after);
         } else {
             edit_value(file, name, after, usual);
+        }
+    }
+}
+
+/// Changes the entries of `section` that differ, also inside of its tables.
+fn change_entries(section: &mut Table, before: &Table, after: &Table) {
+    for name in differences(before, after) {
+        if let (Some(Value::Table(before)), Some(Value::Table(after))) =
+            (before.get(name), after.get(name))
+            && let Some(Value::Table(inner)) = section.get_mut(name)
+        {
+            change_entries(inner, before, after);
+        } else {
+            set(section, name, after.get(name).cloned());
         }
     }
 }
@@ -767,7 +796,23 @@ mod tests {
         let changed = Settings::update(&paths, |s| s.agent.forget_on_lock = true).unwrap();
         assert_eq!(changed, Settings::default());
         let text = std::fs::read_to_string(paths.settings_file()).unwrap();
-        assert_eq!(text, "from_the_future = 1\n\n[agent]\nnovelty = \"x\"\n");
+        assert_eq!(text, "from_the_future = 1\n[agent]\nnovelty = \"x\"\n");
+    }
+
+    #[test]
+    fn text_of_the_user_survives_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = "# Mine\r\n[shortcuts]\r\nhelp = \"F1\" # easy\r\nsign = \"Ctrl+S\"\r\n\r\n\
+                   [themes.Sun]\r\ntheme = \"light\" # bright\r\nnovelty = 1\r\n";
+        let paths = prepare(&dir, "", own);
+        Settings::update(&paths, |settings| {
+            settings.shortcuts.insert("sign".into(), "Ctrl+T".into());
+            settings.themes.get_mut("Sun").unwrap().corner_radius = 3;
+        })
+        .unwrap();
+        let text = std::fs::read_to_string(paths.settings_file()).unwrap();
+        let expected = own.replace("Ctrl+S", "Ctrl+T") + "corner_radius = 3\r\n";
+        assert_eq!(text, expected);
     }
 
     #[test]

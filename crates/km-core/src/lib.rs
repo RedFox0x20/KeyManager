@@ -3,4 +3,5 @@
 
 pub mod activity;
 pub mod algorithm;
+mod patch;
 pub mod settings;

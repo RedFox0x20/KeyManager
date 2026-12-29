@@ -80,7 +80,9 @@ help = ""                # no shortcut
 so and does not overwrite it.
 
 When you change a setting in the program, it writes only that one, and removes it from the file
-if it is the default again. Comments in the file get lost then.
+if it is the default again. The rest of the text stays as you wrote it, with its order, empty
+lines and entries that the program does not know. Comments always stay, also those above or
+beside a setting that is removed.
 
 ### Defaults for others
 
