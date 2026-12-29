@@ -173,9 +173,20 @@ pub struct Report {
     pub trusted: bool,
     /// The issuer that was not found, if the way ends early.
     pub missing_issuer: Option<String>,
+    /// The certificate (DER) at the end, if it signed itself and nobody chose to
+    /// trust it.
+    pub untrusted_root: Option<Vec<u8>>,
 }
 
 impl Report {
+    /// The root (DER) that the user would have to trust, if nothing else is
+    /// wrong.
+    #[must_use]
+    pub fn root_to_trust(&self) -> Option<&[u8]> {
+        let is_reason = self.outcome() == Outcome::UnknownAuthority;
+        self.untrusted_root.as_deref().filter(|_| is_reason)
+    }
+
     /// Sums up the report.
     #[must_use]
     pub fn outcome(&self) -> Outcome {
@@ -684,7 +695,10 @@ impl Check {
                 revocation,
             });
         }
+        let has_untrusted_root = !path.trusted && path.missing_issuer.is_none();
+        let root = path.certificates.last().filter(|_| has_untrusted_root);
         Ok(Report {
+            untrusted_root: root.map(|root| root.as_raw().to_vec()),
             links,
             trusted: path.trusted,
             missing_issuer: path.missing_issuer,

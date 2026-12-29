@@ -429,7 +429,7 @@ fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
     })
 }
 
-fn list_trusted(cx: &Context) -> Result<()> {
+pub(super) fn list_trusted(cx: &Context) -> Result<()> {
     let list = authorities(&cx.paths).list()?;
     let mut text = String::new();
     for certificate in &list {
@@ -445,23 +445,29 @@ fn list_trusted(cx: &Context) -> Result<()> {
     let rows: Vec<_> = list.iter().map(AuthorityRow::new).collect();
     cx.out.print(rows, &text)?;
     if list.is_empty() {
-        cx.message("You trust no authority yet. Add one with `keymanager smime trust FILE`.");
+        cx.message("You trust no authority yet. Add one with `keymanager cert trust FILE`.");
     }
     Ok(())
 }
 
-fn trust(file: &Path, cx: &Context) -> Result<()> {
-    let certificate = shared::read_authority(file)?;
+/// Trusts a certificate after the user confirmed it.
+pub(super) fn trust(certificate: &Certificate, cx: &Context) -> Result<()> {
     cx.confirm(&format!(
-        "{} will be able to vouch for any signer.\n{}, {}\nFingerprint: {}\nTrust it?",
-        printable(&certificate.name),
+        "{}\n{}, {}\nFingerprint: {}\nTrust it?",
+        shared::trust_warning(certificate),
         certificate.algorithm,
-        validity(&certificate),
+        validity(certificate),
         certificate.fingerprint()
     ))?;
-    shared::trust(&cx.paths, &certificate)?;
+    shared::trust(&cx.paths, certificate)?;
     let text = format!("{}\n", certificate.fingerprint());
-    cx.out.print(AuthorityRow::new(&certificate), &text)
+    cx.out.print(AuthorityRow::new(certificate), &text)
+}
+
+pub(super) fn distrust(fingerprint: &str, cx: &Context) -> Result<()> {
+    let name = shared::distrust(&cx.paths, fingerprint)?;
+    cx.message(&format!("{name} is not trusted any more."));
+    Ok(())
 }
 
 fn import(args: &Import, cx: &Context) -> Result<()> {
@@ -526,11 +532,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Encrypt(args) => return encrypt(args, cx),
         Command::Decrypt(args) => return decrypt(args, cx),
         Command::Trusted => list_trusted(cx)?,
-        Command::Trust { file } => trust(file, cx)?,
-        Command::Distrust { fingerprint } => {
-            let name = shared::distrust(&cx.paths, fingerprint)?;
-            cx.message(&format!("{name} is not trusted any more."));
-        }
+        Command::Trust { file } => trust(&shared::read_authority(file)?, cx)?,
+        Command::Distrust { fingerprint } => distrust(fingerprint, cx)?,
         Command::Import(args) => import(args, cx)?,
         Command::Export(args) => export(args, cx)?,
     }

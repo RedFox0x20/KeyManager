@@ -10,6 +10,7 @@ mod timestamps;
 use super::{Page, Shared};
 use crate::gui::commands::{Intent, Request};
 use crate::gui::widgets::{card, page_header, scroll_to_card};
+pub use authorities::{TrustQuestion, stop_trusting};
 use egui::Ui;
 pub use fields::{CertificateField, CertificateList};
 

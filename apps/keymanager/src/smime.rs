@@ -14,7 +14,7 @@ use km_x509::inspect::read_revocation_lists;
 pub use km_x509::issue::now;
 use km_x509::store::{Entry, PrivatePart, Store};
 use km_x509::timestamp::{self, Timestamp, TimestampError};
-use km_x509::trust::{Revocation, Trusted};
+use km_x509::trust::{Revocation, Trusted, Vouchers};
 use secrecy::SecretString;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -312,7 +312,7 @@ pub fn store(paths: &Paths) -> Store {
     Store::new(paths.certificates())
 }
 
-/// The list of authorities that the user trusts for signatures.
+/// The list of authorities that the user chose to trust.
 pub fn authorities(paths: &Paths) -> Authorities {
     Authorities::below(paths.data())
 }
@@ -330,6 +330,37 @@ pub fn read_authority(file: &Path) -> Result<Certificate> {
         bail!("the file contains several certificates; trust them one by one");
     }
     Ok(list.remove(0))
+}
+
+/// Like [`read_authority`], for the name of a stored certificate or a file.
+pub fn find_authority(paths: &Paths, name: &str) -> Result<Certificate> {
+    if store(paths).get(name).is_ok() {
+        // Those of its issuers come after it.
+        return Ok(find(paths, name)?.swap_remove(0));
+    }
+    if !Path::new(name).is_file() {
+        bail!("there is neither a stored certificate nor a file named `{name}`");
+    }
+    read_authority(Path::new(name))
+}
+
+/// What the user should know before trusting an authority.
+pub fn trust_warning(certificate: &Certificate) -> String {
+    format!(
+        "{} will be able to vouch for any certificate, signer and time server. Compare the \
+         fingerprint with one from a source that you trust.",
+        printable(&certificate.name)
+    )
+}
+
+/// Whether a certificate was only imported, and signed itself. Nothing that it
+/// signed is accepted until the user trusts it.
+pub fn needs_trust(entry: &Entry, listed: &[Certificate]) -> Option<Certificate> {
+    let stored = read_entry(entry.clone())?;
+    let is_open = stored.private == PrivatePart::Missing
+        && stored.certificate.is_self_issued
+        && !listed.contains(&stored.certificate);
+    is_open.then_some(stored.certificate)
 }
 
 /// Lets an authority vouch for signers, after the user confirmed it.
@@ -496,16 +527,10 @@ pub fn revocations(paths: &Paths, lists: &[PathBuf]) -> Result<Trusted> {
 /// certificates, with the lists in the files.
 pub fn trusted(paths: &Paths, files: &[PathBuf], lists: &[PathBuf]) -> Result<Trusted> {
     let mut result = revocations(paths, lists)?;
-    let mut trusted = authorities(paths).list()?;
+    result.authorities = Vouchers::read(&store(paths), &authorities(paths))?.all();
     for file in files {
-        trusted.extend(read_file(file)?);
+        result.authorities.extend(read_file(file)?);
     }
-    let own = stored(paths)?.into_iter();
-    trusted.extend(
-        own.filter(|c| c.private != PrivatePart::Missing)
-            .map(|c| c.certificate),
-    );
-    result.authorities = trusted;
     Ok(result)
 }
 

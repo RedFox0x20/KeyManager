@@ -2,7 +2,7 @@
 
 use crate::acme;
 use crate::ca::{CertError, generate_key};
-use crate::chain::Certificate;
+use crate::chain::{Authorities, Certificate};
 use crate::inspect::{self, CertificateInfo, RequestInfo, parse, parse_request};
 use crate::issue::{
     self, Issued, Issuer, Subject, Template, chain_without_root, private_key_belongs, to_pem,
@@ -10,7 +10,7 @@ use crate::issue::{
 use crate::kem;
 use crate::revocation::{self, Reason, Record, Revoked};
 use crate::store::{Entry, KEY, PrivatePart, Store, decrypt_key};
-use crate::trust::{Revocation, Trusted};
+use crate::trust::{Revocation, Trusted, Vouchers};
 use crate::verify::Check;
 use km_core::algorithm::CertAlgorithm;
 use rcgen::KeyPair;
@@ -81,7 +81,7 @@ impl Stored {
 }
 
 /// The certificate itself, without its issuers.
-fn first(entry: &Entry) -> Result<Vec<u8>, CertError> {
+pub(crate) fn first(entry: &Entry) -> Result<Vec<u8>, CertError> {
     Ok(inspect::read_certificates(entry.chain.as_bytes())?.swap_remove(0))
 }
 
@@ -499,25 +499,29 @@ pub fn records(store: &Store) -> Result<Vec<(Vec<u8>, Record)>, CertError> {
     Ok(records)
 }
 
-/// Prepares a check that trusts the stored roots and knows what our authorities
-/// revoked. Stored issuers fill gaps in the chain.
+/// Prepares a check that trusts the certificates on the list and the roots whose
+/// private keys are here, and knows what our authorities revoked. Other stored
+/// authorities only fill gaps in the chain.
 ///
 /// # Errors
-/// Fails when the stored certificates cannot be read.
-pub fn check(store: &Store, mut chain: Vec<Vec<u8>>) -> Result<Check, CertError> {
+/// Fails when the stored certificates or the list cannot be read.
+pub fn check(
+    store: &Store,
+    trusted: &Authorities,
+    mut chain: Vec<Vec<u8>>,
+) -> Result<Check, CertError> {
+    let roots = Vouchers::read(store, trusted)?.roots();
     let mut check = Check {
         time: issue::now(),
+        trusted: roots.iter().map(|root| root.der().to_vec()).collect(),
         ..Check::default()
     };
     for stored in list(store)? {
         let Some(info) = &stored.certificate else {
             continue;
         };
-        let der = first(&stored.entry)?;
-        if info.self_signed {
-            check.trusted.push(der);
-        } else if info.authority {
-            chain.push(der);
+        if info.authority {
+            chain.push(first(&stored.entry)?);
         }
     }
     check.records = records(store)?;

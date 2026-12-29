@@ -1,6 +1,7 @@
 //! Uses the page the way a person does, without a window.
 
 use super::super::{Page, Pages};
+use crate::smime::authorities;
 use egui::{Key, Modifiers, OutputCommand, Role};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, HarnessBuilder};
@@ -9,6 +10,7 @@ use km_core::settings::Settings;
 use km_platform::paths::Paths;
 use km_testkit::pebble::Pebble;
 use km_testkit::{Sandbox, have_tools};
+use km_x509::chain::Certificate;
 use km_x509::issue::{Issuer, Subject, Template, Usage, now, root};
 use km_x509::manage::{self, NewKey, Stored};
 use km_x509::store::{PrivatePart, Store};
@@ -30,7 +32,10 @@ impl Window {
             .with_max_steps(200)
             .with_context_setup(crate::gui::theme::install_fonts)
             .build_ui_state(
-                |ui, pages: &mut Pages| pages.show(ui, Page::Certificates),
+                |ui, pages: &mut Pages| {
+                    pages.show(ui, Page::Certificates);
+                    pages.shared.notices.show(ui);
+                },
                 Pages::new(paths, Settings::default()),
             );
         let mut window = Self { harness, store };
@@ -427,4 +432,49 @@ fn errors_are_shown_without_control_characters() {
     let mut window = Window::with(paths, Harness::builder().allow_missing_glyphs());
     window.wait_for_label("a\u{fffd}[2Jb");
     assert!(!window.shows("\u{1b}"));
+}
+
+#[test]
+fn imported_root_is_trusted_only_after_a_question() {
+    let theirs = Sandbox::new();
+    let store = Store::new(theirs.path());
+    let issuer = authority(&store);
+    let made = manage::create_certificate(&store, &key("web"), Some(&issuer), &template("b.org"));
+    let web = made.unwrap().chain;
+
+    let sandbox = Sandbox::new();
+    let trusted = authorities(&Paths::below(sandbox.path()));
+    let mut window = Window::new(&sandbox);
+    window.press("Import");
+    window.fill("Name in this list", "root");
+    window.fill("Certificate", &store.get("root").unwrap().chain);
+    window.press("Import");
+    window.wait_for_label("it is not trusted yet");
+    window.wait_for_label("  root");
+
+    window.fill("Certificate to inspect", &web);
+    window.press("Inspect");
+    window.wait_for_label("Not trusted.");
+    window.press("Trust the root");
+    let fingerprint = {
+        let chain = store.get("root").unwrap().chain;
+        Certificate::read_all(chain.as_bytes()).unwrap()[0].fingerprint()
+    };
+    assert!(window.shows(&fingerprint));
+    window.press("Cancel");
+    assert_eq!(trusted.list().unwrap().len(), 0);
+    window.press("Trust the root");
+    window.press("Trust");
+    window.wait_for_label("is trusted now.");
+    window.press("Inspect");
+    window.wait_for_label("Trusted.");
+    assert!(!window.shows("Not trusted."));
+
+    let row = window.harness.query_all_by_label_contains("  root").next();
+    row.unwrap().click();
+    window.wait_for_label("You chose to trust it.");
+    window.press("Stop trusting it");
+    window.wait_for_label("is not trusted any more.");
+    window.wait_for_label("you did not choose to trust it");
+    assert_eq!(trusted.list().unwrap().len(), 0);
 }

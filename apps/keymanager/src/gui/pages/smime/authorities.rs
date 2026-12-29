@@ -5,7 +5,7 @@ use crate::gui::pages::{Shared, finish_work};
 use crate::gui::widgets::{buttons, dialog};
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable, printable_lines};
-use crate::smime::{authorities, distrust, read_authority, validity};
+use crate::smime::{authorities, distrust, read_authority, trust, trust_warning, validity};
 use anyhow::Result;
 use egui::{RichText, Ui};
 use km_platform::paths::Paths;
@@ -16,9 +16,56 @@ pub struct Trusted {
     list: Option<Task<Result<Vec<Certificate>, String>>>,
     file: FileField,
     reading: Option<Task<Result<Certificate>>>,
-    /// Waits for the user to confirm it.
-    candidate: Option<Certificate>,
+    question: TrustQuestion,
     work: Option<Work>,
+}
+
+/// Asks the user before an authority is trusted.
+#[derive(Default)]
+pub struct TrustQuestion {
+    candidate: Option<Certificate>,
+}
+
+impl TrustQuestion {
+    pub fn ask(&mut self, certificate: Certificate) {
+        self.candidate = Some(certificate);
+    }
+
+    /// Shows the question. Returns the work if the user agrees.
+    pub fn show(&mut self, ui: &Ui, paths: &Paths) -> Option<Work> {
+        let certificate = self.candidate.as_ref()?;
+        let (dismissed, (cancel, agreed)) = dialog(ui.ctx(), "trust-authority", 460.0, |ui| {
+            ui.heading("Trust this authority?");
+            ui.label(trust_warning(certificate));
+            ui.add_space(4.0);
+            ui.label(format!(
+                "{}, {}",
+                certificate.algorithm,
+                validity(certificate)
+            ));
+            ui.add(egui::Label::new(RichText::new(certificate.fingerprint()).monospace()).wrap());
+            buttons(ui, "Trust", true)
+        });
+        if !(agreed || cancel || dismissed) {
+            return None;
+        }
+        let certificate = self.candidate.take()?;
+        agreed.then(|| {
+            change(ui, paths, move |paths| {
+                trust(paths, &certificate)?;
+                Ok(format!("{} is trusted now.", printable(&certificate.name)))
+            })
+        })
+    }
+}
+
+/// Takes the trust in an authority back.
+pub fn stop_trusting(ui: &Ui, paths: &Paths, certificate: &Certificate) -> Work {
+    let fingerprint = certificate.fingerprint();
+    change(ui, paths, move |paths| {
+        let name = distrust(paths, &fingerprint)?;
+        Ok(format!("{name} is not trusted any more."))
+    })
 }
 
 fn change(
@@ -43,8 +90,8 @@ impl Trusted {
         if changed {
             self.refresh();
         }
-        let text = "They can vouch for signers and time servers. Your own certificates are \
-                    trusted without being listed here.";
+        let text = "They can vouch for certificates, signers and time servers. Your own \
+                    certificates are trusted without being listed here.";
         ui.label(RichText::new(text).weak());
         self.show_list(ui, shared);
         self.file.show(
@@ -62,9 +109,12 @@ impl Trusted {
             self.reading = Some(Task::spawn(ui.ctx(), move || read_authority(&file)));
         }
         if let Some(certificate) = crate::gui::pages::parts::collect(&mut self.reading, shared) {
-            self.candidate = Some(certificate);
+            self.question.ask(certificate);
         }
-        self.confirm(ui, shared);
+        if let Some(work) = self.question.show(ui, &shared.paths) {
+            self.work = Some(work);
+            self.file.path.clear();
+        }
         changed
     }
 
@@ -102,47 +152,10 @@ impl Trusted {
                 ui.label(RichText::new(about).weak());
                 let button = egui::Button::new("Stop trusting");
                 if ui.add_enabled(self.work.is_none(), button).clicked() {
-                    let fingerprint = certificate.fingerprint();
-                    self.work = Some(change(ui, &shared.paths, move |paths| {
-                        let name = distrust(paths, &fingerprint)?;
-                        Ok(format!("{name} is not trusted any more."))
-                    }));
+                    self.work = Some(stop_trusting(ui, &shared.paths, certificate));
                 }
             });
             ui.label(RichText::new(certificate.fingerprint()).weak().monospace());
-        }
-    }
-
-    fn confirm(&mut self, ui: &Ui, shared: &Shared) {
-        let Some(certificate) = &self.candidate else {
-            return;
-        };
-        let name = printable(&certificate.name);
-        let (dismissed, (cancel, trust)) = dialog(ui.ctx(), "trust-authority", 460.0, |ui| {
-            ui.heading("Trust this authority?");
-            ui.label(format!(
-                "{name} will be able to vouch for any signer. Compare the fingerprint with one \
-                 from a source that you trust."
-            ));
-            ui.add_space(4.0);
-            ui.label(format!(
-                "{}, {}",
-                certificate.algorithm,
-                validity(certificate)
-            ));
-            ui.add(egui::Label::new(RichText::new(certificate.fingerprint()).monospace()).wrap());
-            buttons(ui, "Trust", true)
-        });
-        if trust {
-            let certificate = certificate.clone();
-            self.work = Some(change(ui, &shared.paths, move |paths| {
-                crate::smime::trust(paths, &certificate)?;
-                Ok(format!("{name} is trusted now."))
-            }));
-            self.file.path.clear();
-        }
-        if trust || cancel || dismissed {
-            self.candidate = None;
         }
     }
 }

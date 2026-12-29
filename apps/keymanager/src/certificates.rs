@@ -226,7 +226,7 @@ pub fn verdict(report: &Report) -> String {
         Outcome::Invalid => "NOT valid.".to_owned(),
         Outcome::UnknownAuthority => match &report.missing_issuer {
             Some(issuer) => format!("Not trusted. The issuer is not known: {issuer}"),
-            None => "Not trusted. The root is not one of yours.".to_owned(),
+            None => "Not trusted. You did not choose to trust its root.".to_owned(),
         },
     }
 }
