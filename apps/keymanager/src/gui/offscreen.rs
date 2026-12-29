@@ -11,7 +11,7 @@ use super::prompt::Dialog;
 use super::{has_display, theme};
 use crate::prompt::Prompt;
 use anyhow::{Context as _, Result, bail, ensure};
-use egui::accesskit::{Action, Node, NodeId};
+use egui::accesskit::{Action, ActionRequest, Node, NodeId, TreeId};
 use egui::epaint::ClippedShape;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, pos2};
 use km_core::settings::Settings;
@@ -253,14 +253,13 @@ impl Window {
     fn perform(&mut self, step: &Step) -> Result<()> {
         match step {
             Step::Click(label) => {
-                let pos = self.find(label)?;
+                let pos = self.reach(label)?;
                 let button = |pressed| Event::PointerButton {
                     pos,
                     button: PointerButton::Primary,
                     pressed,
                     modifiers: Modifiers::NONE,
                 };
-                self.frame(vec![Event::PointerMoved(pos)]);
                 self.frame(vec![button(true)]);
                 self.frame(vec![button(false)]);
             }
@@ -288,12 +287,49 @@ impl Window {
         self.settle()
     }
 
-    /// Finds the centre of the widget with this label.
-    fn find(&self, label: &str) -> Result<Pos2> {
+    /// Moves the pointer to the widget with this label, and scrolls there if it
+    /// is out of sight. The topmost one wins when several have the same label.
+    fn reach(&mut self, label: &str) -> Result<Pos2> {
+        let found = self.find(label)?;
+        for &(id, centre) in &found {
+            if self.point_at(id, centre) {
+                return Ok(centre);
+            }
+        }
+        for (id, _) in found {
+            self.frame(vec![Event::AccessKitActionRequest(ActionRequest {
+                action: Action::ScrollIntoView,
+                target_tree: TreeId::ROOT,
+                target_node: id,
+                data: None,
+            })]);
+            self.settle()?;
+            let moved = self.find(label)?;
+            if let Some(&(id, centre)) = moved.iter().find(|(other, _)| *other == id)
+                && self.point_at(id, centre)
+            {
+                return Ok(centre);
+            }
+        }
+        bail!("`{label}` cannot be clicked: it is hidden, or something covers it")
+    }
+
+    /// Moves the pointer there, and tells whether it reaches this widget.
+    fn point_at(&mut self, id: NodeId, pos: Pos2) -> bool {
+        // What is under the pointer is known from the frame before.
+        self.frame(vec![Event::PointerMoved(pos)]);
+        self.frame(Vec::new());
+        self.ctx.interaction_snapshot(|snapshot| {
+            let mut below = snapshot.contains_pointer.iter();
+            below.any(|widget| widget.accesskit_id() == id)
+        })
+    }
+
+    /// Finds the centres of the widgets with this label, from top to bottom.
+    fn find(&self, label: &str) -> Result<Vec<(NodeId, Pos2)>> {
         let mut names = Vec::new();
-        // The topmost one wins when several have the same label.
-        let mut found: Option<Pos2> = None;
-        for node in self.nodes.values() {
+        let mut found: Vec<(NodeId, Pos2)> = Vec::new();
+        for (id, node) in &self.nodes {
             if node.is_disabled() {
                 continue;
             }
@@ -314,15 +350,14 @@ impl Window {
                     f64::midpoint(bounds.x0, bounds.x1) as f32,
                     f64::midpoint(bounds.y0, bounds.y1) as f32,
                 );
-                if found.is_none_or(|other| centre.y < other.y) {
-                    found = Some(centre);
-                }
+                found.push((*id, centre));
             }
             if !text.is_empty() {
                 names.push(text.to_owned());
             }
         }
-        if let Some(found) = found {
+        if !found.is_empty() {
+            found.sort_by(|(_, a), (_, b)| a.y.total_cmp(&b.y));
             return Ok(found);
         }
         names.sort();
