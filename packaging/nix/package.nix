@@ -3,7 +3,6 @@
   stdenv,
   rustPlatform,
   cmake,
-  installShellFiles,
   makeWrapper,
   pkg-config,
   libGL,
@@ -64,7 +63,6 @@ rustPlatform.buildRustPackage {
 
   nativeBuildInputs = [
     cmake
-    installShellFiles
     makeWrapper
     pkg-config
   ];
