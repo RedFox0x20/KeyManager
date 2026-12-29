@@ -41,6 +41,25 @@ pub fn clean_lines(text: &str) -> impl Iterator<Item = char> {
         .map(move |(_, c)| if is_kept(c) { c } else { '\u{fffd}' })
 }
 
+/// Writes to standard output. The buffer of the standard library would keep
+/// copies of secrets, so this goes around it where that is possible.
+pub fn write_stdout(bytes: &[u8]) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    // What is already there comes first.
+    stdout.flush()?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+        std::fs::File::from(stdout.as_fd().try_clone_to_owned()?).write_all(bytes)
+    }
+    // Consoles of Windows need the conversion that the standard library does.
+    #[cfg(not(unix))]
+    {
+        stdout.write_all(bytes)?;
+        stdout.flush()
+    }
+}
+
 /// One word for a shell, whatever it contains.
 pub fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))

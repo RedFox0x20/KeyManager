@@ -3,7 +3,7 @@
 
 #[cfg(feature = "gui")]
 use crate::gui::can_open_window;
-use crate::messages::printable;
+use crate::messages::{printable, write_stdout};
 #[cfg(not(feature = "gui"))]
 use anyhow::bail;
 #[cfg(unix)]
@@ -63,9 +63,8 @@ pub fn answer_openssh(question: &str) -> Result<bool> {
     let Some(answer) = ask_for_openssh(question, only_informs)? else {
         return Ok(false);
     };
-    let mut output = std::io::stdout();
-    output.write_all(&answer)?;
-    output.write_all(b"\n")?;
+    write_stdout(&answer)?;
+    write_stdout(b"\n")?;
     Ok(true)
 }
 

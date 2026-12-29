@@ -7,7 +7,7 @@ use super::{
 };
 use crate::cli::message::{Input, open};
 use crate::contacts::open_book;
-use crate::messages::{keys_for, printable, with_extension, write_file};
+use crate::messages::{keys_for, printable, with_extension, write_file, write_stdout};
 use anyhow::{Context as _, Result, anyhow, bail};
 use km_pgp::message::{self, Checked, Kind, MessageError, Recipient, Sealed, Verdict, detect};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart, StoreError};
@@ -93,9 +93,7 @@ impl Call<'_> {
         // Held back in memory, because it may turn out to be wrong.
         let mut output = Zeroizing::new(Vec::new());
         let result = write(&mut *output)?;
-        let mut stdout = io::stdout();
-        stdout.write_all(&output)?;
-        stdout.flush()?;
+        write_stdout(&output)?;
         Ok(result)
     }
 
