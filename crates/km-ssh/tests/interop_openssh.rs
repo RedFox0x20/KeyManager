@@ -4,6 +4,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use km_core::algorithm::SshAlgorithm;
+use km_ssh::config::Document;
 use km_ssh::key::generate;
 use km_ssh::signature::{FILE_NAMESPACE, sign, verify};
 use km_testkit::{Sandbox, have_tools};
@@ -139,5 +140,28 @@ fn we_read_openssh_keys_and_verify_their_signatures() {
         let public = PublicKey::from_openssh(&checked.public_key).unwrap();
         assert_eq!(public.key_data(), key.public_key().key_data());
         assert!(!check(b"changed").valid, "{algorithm}");
+    }
+}
+
+#[test]
+fn openssh_reads_the_values_that_we_write() {
+    if !have_tools(&["ssh"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    for (option, value) in [
+        ("User", "#me"),
+        ("User", "me #1"),
+        ("IdentityFile", "/a b/it's #1"),
+        ("ProxyCommand", "#a 'b c' #d"),
+        ("RemoteCommand", "echo 'a  b' #c"),
+    ] {
+        let mut document = Document::parse("Host a\n");
+        document.set("a", option, value).unwrap();
+        sandbox.write("config", document.to_string());
+        let shown = sandbox.run_ok("ssh", &["-G", "-F", "config", "a"], b"");
+        let shown = String::from_utf8(shown).unwrap();
+        let line = format!("{} {value}", option.to_lowercase());
+        assert!(shown.lines().any(|found| found == line), "{shown}");
     }
 }

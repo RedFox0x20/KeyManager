@@ -68,6 +68,20 @@ impl Scope {
     }
 }
 
+/// Options whose value is the rest of the line as it is, for a shell. Quotes and
+/// `#` in it have no meaning for OpenSSH.
+const COMMANDS: [&str; 4] = [
+    "KnownHostsCommand",
+    "LocalCommand",
+    "ProxyCommand",
+    "RemoteCommand",
+];
+
+fn is_command(option: &str) -> bool {
+    let mut names = COMMANDS.iter();
+    names.any(|name| name.eq_ignore_ascii_case(option))
+}
+
 fn is_repeatable(option: &str) -> bool {
     REPEATABLE
         .iter()
@@ -152,26 +166,33 @@ fn parse_line(line: &str) -> Option<Directive<'_>> {
         }
         value_start += c.len_utf8();
     }
-    // A comment starts at a # that begins a word outside quotes.
+    let option = &line[start..option_end];
+    let rest = &line[value_start..];
+    let comment = find_comment(rest).filter(|_| !is_command(option));
+    let value = rest[..comment.unwrap_or(rest.len())].trim_end();
+    Some(Directive {
+        option,
+        value: value_start..value_start + value.len(),
+    })
+}
+
+/// Where a comment starts: at a `#` that begins a word outside quotes.
+fn find_comment(text: &str) -> Option<usize> {
     let mut quotes = Quotes::default();
     let mut previous = ' ';
-    let mut value_end = line.len();
-    for (index, c) in line[value_start..].char_indices() {
-        if !quotes.toggle(c) && c == '#' && !quotes.is_open() && previous.is_whitespace() {
-            value_end = value_start + index;
-            break;
-        }
+    text.char_indices().find_map(|(index, c)| {
+        let is_start =
+            !quotes.toggle(c) && c == '#' && !quotes.is_open() && previous.is_whitespace();
         previous = c;
-    }
-    value_end = value_start + line[value_start..value_end].trim_end().len();
-    Some(Directive {
-        option: &line[start..option_end],
-        value: value_start..value_end,
+        is_start.then_some(index)
     })
 }
 
 /// Removes the quotes around a value that is quoted as a whole.
-fn unquote(value: &str) -> &str {
+fn unquote<'a>(option: &str, value: &'a str) -> &'a str {
+    if is_command(option) {
+        return value;
+    }
     ['"', '\'']
         .iter()
         .find_map(|&quote| {
@@ -222,9 +243,12 @@ fn check_value(value: &str) -> Result<(), EditError> {
     }
 }
 
-/// Quotes a path with spaces or an apostrophe. Other options treat spaces as
-/// separators.
+/// Quotes a path with spaces or an apostrophe, and what would start a comment.
+/// Other options treat spaces as separators.
 fn format_value(option: &str, value: &str) -> String {
+    if is_command(option) {
+        return value.to_owned();
+    }
     let is_path = [
         "IdentityFile",
         "CertificateFile",
@@ -233,8 +257,8 @@ fn format_value(option: &str, value: &str) -> String {
     ]
     .iter()
     .any(|name| name.eq_ignore_ascii_case(option));
-    if (is_path && value.contains(|c: char| c.is_whitespace() || c == '\'')) || value.contains(" #")
-    {
+    let needs_quotes = |c: char| c.is_whitespace() || c == '\'';
+    if (is_path && value.contains(needs_quotes)) || find_comment(value).is_some() {
         format!("\"{value}\"")
     } else {
         value.to_owned()
@@ -291,7 +315,7 @@ impl Document {
             } else if let Some(section) = sections.last_mut() {
                 section.settings.push(Setting {
                     option: directive.option.to_owned(),
-                    value: unquote(value).to_owned(),
+                    value: unquote(directive.option, value).to_owned(),
                 });
                 section.lines.end = index + 1;
             }
@@ -559,7 +583,7 @@ impl Document {
                 let Some(range) = parse_line(line).map(|directive| directive.value) else {
                     continue;
                 };
-                if let Some(value) = change(&section.scope, unquote(&line[range.clone()])) {
+                if let Some(value) = change(&section.scope, unquote(option, &line[range.clone()])) {
                     check_value(&value)?;
                     line.replace_range(range, &format_value(option, &value));
                     count += 1;
@@ -821,6 +845,37 @@ Match host x exec \"test -f /tmp/x\"
             "Host a\n  LocalForward 1 a:1\n  LocalForward 2 a:2\n  User y\n  \
              IdentityFile \"/home/o'brien/id\"\n"
         );
+    }
+
+    #[test]
+    fn values_with_a_number_sign_survive() {
+        for (option, value, written) in [
+            ("User", "#me", "\"#me\""),
+            ("User", "me\t#1", "\"me\t#1\""),
+            ("User", "me#1", "me#1"),
+            ("RemoteCommand", "#x 'a' #b", "#x 'a' #b"),
+        ] {
+            let mut document = Document::parse("Host a\n");
+            document.set("a", option, value).unwrap();
+            assert_eq!(
+                document.to_string(),
+                format!("Host a\n  {option} {written}\n")
+            );
+            assert_eq!(document.host("a").unwrap().get(option), Some(value));
+        }
+    }
+
+    #[test]
+    fn commands_are_read_as_they_are() {
+        let command = "\"/my ssh\" -W %h:%p x #1 \"y\"";
+        let mut document = Document::parse(&format!("Host a\n  ProxyCommand {command}\n"));
+        assert_eq!(
+            document.host("a").unwrap().get("ProxyCommand"),
+            Some(command)
+        );
+        // Nothing of the old one stays.
+        document.set("a", "proxycommand", "new").unwrap();
+        assert_eq!(document.to_string(), "Host a\n  ProxyCommand new\n");
     }
 
     #[test]
