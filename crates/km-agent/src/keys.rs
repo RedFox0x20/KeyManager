@@ -2,7 +2,12 @@
 
 use crate::policy::{Policy, Purpose};
 use crate::protocol::{HeldKey, whole_seconds};
-use km_pgp::message::Signer;
+use crate::server::Offer;
+use km_pgp::SecretKey;
+use km_pgp::key::KeyError as PgpKeyError;
+use km_pgp::message::{MessageError, Opener, Signer};
+use km_pgp::store::{KeyStore, SecretPart};
+use km_ssh::key::KeyError;
 use secrecy::SecretString;
 use signature::Signer as _;
 use ssh_agent_lib::error::AgentError;
@@ -10,8 +15,10 @@ use ssh_agent_lib::proto::{PrivateKeyData, PublicCredential, SignRequest};
 use ssh_key::private::{EcdsaKeypair, KeypairData, RsaKeypair};
 use ssh_key::public::{EcdsaPublicKey, KeyData};
 use ssh_key::{Certificate, HashAlg, PrivateKey, PublicKey, Signature};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+use zeroize::Zeroizing;
 
 /// A moment in the future. Of the two clocks, one stands still while the
 /// computer sleeps, and the other can be set back.
@@ -45,7 +52,92 @@ impl Deadline {
 #[derive(Clone)]
 pub enum Secret {
     Ssh(Arc<PrivateKey>),
-    Pgp(Arc<Signer>),
+    Pgp(Arc<PgpKey>),
+}
+
+/// What an OpenPGP key can do.
+pub struct PgpKey {
+    pub signer: Option<Signer>,
+    pub opener: Option<Opener>,
+}
+
+impl PgpKey {
+    pub fn unlock(key: SecretKey, passphrase: Option<&SecretString>) -> Result<Self, String> {
+        let signer = Signer::new(key.clone(), passphrase);
+        let opener = Opener::new(key, passphrase);
+        match (signer, opener) {
+            (Err(error), Err(_)) => Err(error.to_string()),
+            (signer, opener) => Ok(Self {
+                signer: signer.ok(),
+                opener: opener.ok(),
+            }),
+        }
+    }
+}
+
+/// Where a key can be read again after it was forgotten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// The file of an SSH key.
+    File(PathBuf),
+    /// The application's store of OpenPGP keys.
+    Store,
+}
+
+/// A key could not be read again.
+#[derive(Debug, thiserror::Error)]
+pub enum LoadError {
+    /// Another passphrase may work.
+    #[error("the passphrase is missing or wrong")]
+    Passphrase,
+    /// Nothing the user types would help.
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<KeyError> for LoadError {
+    fn from(error: KeyError) -> Self {
+        match error {
+            KeyError::PassphraseNeeded | KeyError::WrongPassphrase => Self::Passphrase,
+            error => Self::Other(error.to_string()),
+        }
+    }
+}
+
+/// Reads a key again. The answer of the user is `passphrase`.
+pub fn load(
+    source: &Source,
+    fingerprint: &str,
+    store: &KeyStore,
+    passphrase: Option<&SecretString>,
+) -> Result<Secret, LoadError> {
+    let other = |error: &dyn std::fmt::Display| LoadError::Other(error.to_string());
+    match source {
+        Source::File(file) => {
+            let text = Zeroizing::new(std::fs::read(file).map_err(|e| other(&e))?);
+            let key = km_ssh::key::unlock(&text, passphrase)?;
+            if key.fingerprint(HashAlg::Sha256).to_string() != fingerprint {
+                return Err(other(&"the file contains another key now"));
+            }
+            Ok(Secret::Ssh(Arc::new(key)))
+        }
+        Source::Store => {
+            let entry = store.find(fingerprint).map_err(|e| other(&e))?;
+            if entry.secret == SecretPart::Encrypted && passphrase.is_none() {
+                return Err(LoadError::Passphrase);
+            }
+            let key = store.secret_key(fingerprint).map_err(|e| other(&e))?;
+            // An error with the right passphrase would repeat for ever if it
+            // were taken for a wrong one.
+            if let Err(MessageError::Key(PgpKeyError::WrongPassphrase)) =
+                Opener::new(key.clone(), passphrase)
+            {
+                return Err(LoadError::Passphrase);
+            }
+            let key = PgpKey::unlock(key, passphrase).map_err(LoadError::Other)?;
+            Ok(Secret::Pgp(Arc::new(key)))
+        }
+    }
 }
 
 /// A yes of the user that still holds. It covers only what the question named.
@@ -64,7 +156,12 @@ pub struct Held {
     pub fingerprint: String,
     /// What the certificate says that it is for, if this is one.
     pub certificate: Option<String>,
-    pub secret: Secret,
+    algorithm: String,
+    pub openpgp: bool,
+    /// `None` while the agent waits for the passphrase.
+    pub secret: Option<Secret>,
+    /// Without one, the whole key is forgotten when its time is over.
+    pub source: Option<Source>,
     pub policy: Policy,
     pub expires: Option<Deadline>,
     pub approved: Vec<Approved>,
@@ -73,16 +170,54 @@ pub struct Held {
 }
 
 impl Held {
-    pub fn pgp(name: String, fingerprint: String, signer: Signer, policy: Policy) -> Self {
+    pub fn pgp(name: String, fingerprint: String, key: PgpKey, policy: Policy) -> Self {
         let id = fingerprint.clone().into_bytes();
-        let secret = Secret::Pgp(Arc::new(signer));
-        Self::new(id, name, fingerprint, secret, policy)
+        let secret = Some(Secret::Pgp(Arc::new(key)));
+        let mut held = Self::new(id, name, fingerprint, "openpgp", secret, policy);
+        held.openpgp = true;
+        held.source = Some(Source::Store);
+        held
     }
 
     pub fn ssh(name: String, key: Arc<PrivateKey>, policy: Policy) -> Result<Self, ssh_key::Error> {
         let id = key.public_key().to_bytes()?;
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-        Ok(Self::new(id, name, fingerprint, Secret::Ssh(key), policy))
+        let algorithm = key.algorithm().as_str().to_owned();
+        let secret = Some(Secret::Ssh(key));
+        Ok(Self::new(id, name, fingerprint, &algorithm, secret, policy))
+    }
+
+    /// A key that the agent only knows. It asks for the passphrase at the first
+    /// use.
+    pub fn offered(offer: Offer, policy: Policy) -> Result<Vec<Self>, ssh_key::Error> {
+        match offer {
+            Offer::OpenPgp { name, fingerprint } => {
+                let id = fingerprint.clone().into_bytes();
+                let mut held = Self::new(id, name, fingerprint, "openpgp", None, policy);
+                held.openpgp = true;
+                held.source = Some(Source::Store);
+                held.expires = None;
+                Ok(vec![held])
+            }
+            Offer::Ssh {
+                name,
+                file,
+                public_key,
+                certificate,
+            } => {
+                let key = PublicKey::from_openssh(&public_key)?;
+                let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+                let algorithm = key.algorithm();
+                let id = key.to_bytes()?;
+                let mut held = Self::new(id, name, fingerprint, algorithm.as_str(), None, policy);
+                held.source = Some(Source::File(file));
+                held.expires = None;
+                let certified = certificate
+                    .map(|text| held.certified(&Certificate::from_openssh(&text)?))
+                    .transpose()?;
+                Ok(std::iter::once(held).chain(certified).collect())
+            }
+        }
     }
 
     /// The same key, but offered with a certificate.
@@ -92,7 +227,10 @@ impl Held {
             name: self.name.clone(),
             fingerprint: self.fingerprint.clone(),
             certificate: Some(certificate.key_id().to_owned()),
+            algorithm: self.algorithm.clone(),
+            openpgp: self.openpgp,
             secret: self.secret.clone(),
+            source: self.source.clone(),
             policy: self.policy.clone(),
             expires: self.expires,
             approved: Vec::new(),
@@ -104,7 +242,8 @@ impl Held {
         id: Vec<u8>,
         name: String,
         fingerprint: String,
-        secret: Secret,
+        algorithm: &str,
+        secret: Option<Secret>,
         policy: Policy,
     ) -> Self {
         Self {
@@ -112,7 +251,10 @@ impl Held {
             name,
             fingerprint,
             certificate: None,
+            algorithm: algorithm.to_owned(),
+            openpgp: false,
             secret,
+            source: None,
             expires: policy.lifetime.and_then(Deadline::after),
             policy,
             approved: Vec::new(),
@@ -135,6 +277,7 @@ impl Held {
         // Other programs may give their own keys more time, like in OpenSSH.
         if old.own {
             self.own = true;
+            self.source.clone_from(&old.source);
             self.expires = match (self.expires, old.expires) {
                 (Some(new), Some(old)) if new.left() < old.left() => Some(new),
                 (new, old) => old.or(new),
@@ -143,19 +286,25 @@ impl Held {
     }
 
     pub fn describe(&self) -> HeldKey {
-        let (algorithm, openpgp) = match &self.secret {
-            Secret::Ssh(key) => (key.algorithm().as_str().to_owned(), false),
-            Secret::Pgp(_) => ("openpgp".to_owned(), true),
-        };
         let mut policy = self.policy.clone();
-        policy.lifetime = self.expires.map(|end| whole_seconds(end.left()));
+        let waiting = self.secret.is_none();
+        if !waiting {
+            policy.lifetime = self.expires.map(|end| whole_seconds(end.left()));
+        }
+        let pgp = match &self.secret {
+            Some(Secret::Pgp(key)) => Some(key),
+            _ => None,
+        };
         HeldKey {
             name: self.name.clone(),
-            algorithm,
+            algorithm: self.algorithm.clone(),
             fingerprint: self.fingerprint.clone(),
-            openpgp,
+            openpgp: self.openpgp,
             certificate: self.certificate.clone(),
             policy,
+            waiting,
+            signs_with: pgp.and_then(|key| Some(key.signer.as_ref()?.part())),
+            opens: pgp.is_some_and(|key| key.opener.is_some()),
         }
     }
 }
@@ -168,8 +317,31 @@ pub struct State {
 
 impl State {
     pub fn clean(&mut self) {
-        self.keys
-            .retain(|key| key.expires.is_none_or(|end| !end.is_over()));
+        self.forget(|key| key.expires.is_some_and(|end| end.is_over()));
+    }
+
+    /// Erases the secrets of these keys. Those that can be read again stay
+    /// known, and wait for their passphrase.
+    pub fn forget(&mut self, which: impl Fn(&Held) -> bool) {
+        self.keys.retain_mut(|key| {
+            if !which(key) {
+                return true;
+            }
+            key.secret = None;
+            key.expires = None;
+            key.approved.clear();
+            key.source.is_some()
+        });
+    }
+
+    /// Puts a secret that was read again into the key and its certificates.
+    pub fn restore(&mut self, fingerprint: &str, secret: &Secret) {
+        for key in &mut self.keys {
+            if key.fingerprint == fingerprint && key.secret.is_none() {
+                key.secret = Some(secret.clone());
+                key.expires = key.policy.lifetime.and_then(Deadline::after);
+            }
+        }
     }
 
     pub fn add(&mut self, key: Held) {

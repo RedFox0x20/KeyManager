@@ -24,6 +24,9 @@ pub enum Command {
         /// A certificate for the key, in the format of OpenSSH.
         certificate: Option<String>,
         policy: Policy,
+        /// Where the key can be read again after the agent forgot it.
+        #[serde(default)]
+        file: Option<PathBuf>,
     },
     AddPgp {
         fingerprint: String,
@@ -34,6 +37,20 @@ pub enum Command {
         fingerprint: String,
         data: Vec<u8>,
     },
+    /// Signs a digest with the part of a key that [`HeldKey::signs_with`] names.
+    SignPgpDigest {
+        fingerprint: String,
+        part: String,
+        hash: u8,
+        digest: Vec<u8>,
+    },
+    /// Opens the encrypted session key of a message.
+    OpenPgpSessionKey {
+        fingerprint: String,
+        packet: Vec<u8>,
+    },
+    /// Asks the user in this terminal, or no longer in one.
+    Terminal(Option<PathBuf>),
     Remove {
         fingerprint: String,
     },
@@ -58,6 +75,16 @@ pub struct HeldKey {
     pub certificate: Option<String>,
     /// Limits on its use. The lifetime is what is left of it.
     pub policy: Policy,
+    /// Whether the agent forgot the secret, and asks for the passphrase at the
+    /// next use.
+    #[serde(default)]
+    pub waiting: bool,
+    /// Fingerprint of the part of an OpenPGP key that signs.
+    #[serde(default)]
+    pub signs_with: Option<String>,
+    /// Whether this is an OpenPGP key that opens messages.
+    #[serde(default)]
+    pub opens: bool,
 }
 
 /// Another agent whose keys ours offers as well.
@@ -89,6 +116,15 @@ pub enum Reply {
     Done,
     Status(Status),
     Signature(String),
+    RawSignature {
+        parts: Vec<Vec<u8>>,
+        native: bool,
+    },
+    SessionKey {
+        version: u8,
+        cipher: u8,
+        key: Vec<u8>,
+    },
     Failed(String),
 }
 

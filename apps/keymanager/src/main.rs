@@ -1,6 +1,7 @@
 //! Key manager with a graphical interface and a command line for scripts.
 
 mod activity;
+mod agent_keys;
 mod agent_process;
 mod backups;
 mod cards;

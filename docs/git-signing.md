@@ -57,6 +57,10 @@ You type a passphrase once, and the key is then ready until one of these happens
 - **You leave.** The agent forgets all keys when the screen is locked or the computer sleeps.
 - The agent stops.
 
+In the first two cases, the agent still knows which key it was and with which limits. It asks
+for the passphrase when a program needs the key again. Only keys from `ssh-add` have to be
+added again, because the agent does not know their file.
+
 An OpenPGP key gets into the agent by itself: when git asks for its passphrase, the agent
 keeps the key. If no agent is running, for example after a restart of the computer, signing
 starts one. With `keep_openpgp = false`, neither happens.
@@ -68,9 +72,16 @@ All of this is in *Settings*, or in the [settings file](customising.md#the-setti
 forget_after_minutes = 240  # 0 keeps keys while the agent runs
 forget_on_lock = true
 keep_openpgp = true         # after you typed the passphrase for git
+offer_keys = false          # offer all your keys from the start
 ```
 
-Changes apply to an agent that is running. A new time counts for keys that are added later.
+Changes apply to an agent that is running. A new time counts for keys that are added later,
+and `offer_keys` when the agent starts the next time. With it, you do not add keys at all: the
+agent offers those of Key Manager, and asks for the passphrase at the first use. Servers
+accept only a few attempts, so with many keys, name the right one with `IdentityFile`.
+
+`keymanager sign` and `keymanager decrypt` use an OpenPGP key in the agent too. A key that the
+agent keeps for git can therefore also open messages until it is forgotten.
 
 The agent learns about the screen lock from logind, so this works only on Linux so far. The
 lock has to be known there: GNOME and KDE tell it, and so does `loginctl lock-session`. A
@@ -86,8 +97,12 @@ It starts the agent unless it is running already, so all your shells share one. 
 starts the agent, use `agent env` instead, which only prints where the agent is.
 
 The agent stays when you close the terminal. It can show its questions in a window only if it
-was started inside of the desktop: one that was started on a text console or through SSH
-refuses keys that need approval. Stop it and start it again in the desktop to change that.
+was started inside of the desktop. On a text console or through SSH, let it ask in your
+terminal instead:
+
+    keymanager agent terminal          # until you close the terminal, or `--off`
+
+Without a window or terminal to ask in, it refuses keys that need a passphrase or approval.
 
 If you already use another agent, see
 [Together with other agents](ssh.md#together-with-other-agents).

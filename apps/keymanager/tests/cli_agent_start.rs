@@ -274,3 +274,18 @@ fn signing_starts_no_agent_if_it_may_not_keep_the_key() {
     assert!(output.status.success(), "{output:?}");
     assert!(home.agents().is_empty());
 }
+
+#[test]
+fn agent_knows_all_keys_from_the_start_if_the_user_wants_that() {
+    let home = Home::new();
+    home.make_protected_key();
+    std::fs::create_dir_all(home.0.path().join("config")).unwrap();
+    home.0
+        .write("config/settings.toml", "[agent]\noffer_keys = true\n");
+    home.run("agent start");
+    let status = home.run("--json agent status");
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    let keys = status["data"]["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 1, "{status}");
+    assert_eq!(keys[0]["waiting"], true);
+}

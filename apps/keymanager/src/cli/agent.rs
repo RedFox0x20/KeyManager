@@ -7,12 +7,12 @@ use crate::activity::record;
 use crate::agent_process::{self, Started};
 use crate::messages::printable;
 use crate::prompt::{self, User};
-use crate::signing_setup::{MISSES_LOCK, describe_other, describe_policy};
+use crate::signing_setup::{MISSES_LOCK, describe_key, describe_other};
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
 use km_agent::client::{Client, ClientError, HeldKey};
 use km_agent::policy::{Approval, Policy};
-use km_agent::server::Preferences;
+use km_agent::server::{Preferences, Setup};
 use km_core::settings::{Agent as AgentSettings, Settings};
 use km_pgp::store::{KeyStore, SecretPart};
 use km_ssh::agent_client;
@@ -80,6 +80,16 @@ pub enum Command {
     Leave {
         /// Socket of the other agent, as `status` shows it
         socket: PathBuf,
+    },
+    /// Ask questions in this terminal instead of a window
+    ///
+    /// For a text console, or a login from another computer. Ends when the
+    /// terminal is closed.
+    #[cfg(unix)]
+    Terminal {
+        /// Use a window again, if there is a desktop
+        #[arg(long)]
+        off: bool,
     },
     /// Print the shell command that makes SSH programs use this agent
     Env,
@@ -161,6 +171,8 @@ struct KeyRow<'a> {
     seconds_left: Option<u64>,
     only: &'a [String],
     certificate: Option<&'a str>,
+    /// Whether the passphrase is needed at the next use.
+    waiting: bool,
 }
 
 impl<'a> From<&'a HeldKey> for KeyRow<'a> {
@@ -179,6 +191,7 @@ impl<'a> From<&'a HeldKey> for KeyRow<'a> {
             seconds_left: key.policy.lifetime.map(|time| time.as_secs()),
             only: &key.policy.only,
             certificate: key.certificate.as_deref(),
+            waiting: key.waiting,
         }
     }
 }
@@ -214,7 +227,7 @@ fn status(socket: &Path, cx: &Context) -> Result<()> {
             printable(&key.name),
             key.fingerprint,
             printable(&key.algorithm),
-            describe_policy(&key.policy)
+            describe_key(key)
         );
         if let Some(certificate) = &key.certificate {
             text += &format!("  with the certificate `{}`\n", printable(certificate));
@@ -278,7 +291,7 @@ fn add(args: &Add, client: &mut Client, cx: &Context) -> Result<()> {
             let key = keys.load(name, passphrase.as_ref())?;
             let certificate = certificate_for(&entry, km_pgp::info::now());
             let certificate = certificate.as_ref().map(|c| c.text.as_str());
-            client.add_ssh(name, &key, certificate, policy)?;
+            client.add_ssh(name, &key, certificate, policy, Some(&entry.path))?;
             name.clone()
         }
         (None, None) => bail!("name a key"),
@@ -396,6 +409,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 ));
             }
             let user = User {
+                #[cfg(unix)]
+                chosen: std::sync::Mutex::default(),
                 terminal: !cx.batch && std::io::stdin().is_terminal(),
                 paths: cx.paths.clone(),
             };
@@ -405,11 +420,16 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 );
             }
             // A mistake in the settings must not leave the user without an agent.
-            let mut others = Settings::load(&cx.paths)
+            let settings = Settings::load(&cx.paths)
                 .inspect_err(|error| cx.message(&format!("error: {error}")))
                 .unwrap_or_default()
-                .agent
-                .join;
+                .agent;
+            let offers = if settings.offer_keys {
+                agent_process::offers(&cx.paths)
+            } else {
+                Vec::new()
+            };
+            let mut others = settings.join;
             others.extend(join.iter().cloned());
             let paths = cx.paths.clone();
             let preferences = Box::new(move || {
@@ -420,16 +440,17 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 }
             });
             let openpgp = cx.paths.openpgp();
-            km_agent::server::run(
-                &socket,
+            let setup = Setup {
+                socket: socket.clone(),
                 openpgp,
                 others,
-                Arc::new(user),
+                offers,
+                approver: Arc::new(user),
                 preferences,
-                || {
-                    cx.message(&format!("The agent is ready at {}.", socket.display()));
-                },
-            )?;
+            };
+            km_agent::server::run(setup, || {
+                cx.message(&format!("The agent is ready at {}.", socket.display()));
+            })?;
         }
         Command::Status => status(&socket, cx)?,
         Command::Add(args) => add(args, &mut Client::connect(&socket)?, cx)?,
@@ -454,6 +475,18 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         }
         Command::Join { socket } => join(socket.as_deref(), cx)?,
         Command::Leave { socket } => leave(socket, cx)?,
+        #[cfg(unix)]
+        Command::Terminal { off } => {
+            let mut client = Client::connect(&socket)?;
+            if *off {
+                client.use_terminal(None)?;
+                cx.message("The agent no longer asks in a terminal.");
+            } else {
+                let terminal = km_platform::tty::current().context("this is not a terminal")?;
+                client.use_terminal(Some(&terminal))?;
+                cx.message("The agent asks in this terminal from now on.");
+            }
+        }
         Command::Env => print_env(&socket, cx)?,
         #[cfg(feature = "gui")]
         Command::Ask {

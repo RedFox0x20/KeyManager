@@ -3,7 +3,7 @@
 
 use crate::messages::{allowed_signers_file, printable};
 use anyhow::{Context as _, Result, bail};
-use km_agent::client::OtherAgent;
+use km_agent::client::{HeldKey, OtherAgent};
 use km_agent::git::{self, GPG_PROGRAM, GPGSM_PROGRAM, Git, Plan, Scope};
 use km_agent::policy::{Approval, Policy};
 use km_pgp::store::KeyStore;
@@ -125,8 +125,18 @@ pub fn describe_other(other: &OtherAgent) -> String {
 pub const MISSES_LOCK: &str = "The agent cannot notice here when the screen is locked, so it \
                                keeps keys until their time is over.";
 
+/// Describes a key in the agent: its limits, and whether it is ready.
+pub fn describe_key(key: &HeldKey) -> String {
+    let policy = describe_policy(&key.policy);
+    if key.waiting {
+        format!("asks for the passphrase at the next use; then {policy}")
+    } else {
+        policy
+    }
+}
+
 /// Describes the limits of a key in the agent.
-pub fn describe_policy(policy: &Policy) -> String {
+fn describe_policy(policy: &Policy) -> String {
     let mut text = match policy.approval {
         Approval::Always => "used without asking".to_owned(),
         Approval::Ask => "asks each time".to_owned(),

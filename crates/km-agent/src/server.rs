@@ -2,12 +2,12 @@
 
 use crate::access::{Origin, Shared};
 use crate::destination::{Bindings, read_limits};
-use crate::keys::{Held, Secret, can_sign, id_of, key_pair, sign_ssh};
+use crate::keys::{Held, PgpKey, Secret, Source, State, can_sign, id_of, key_pair, sign_ssh};
 use crate::others::Others;
 use crate::policy::{Approval, Approver, Policy, Purpose};
 use crate::protocol::{self, Command, Reply, Status, pack, unpack};
 use crate::wire::{self, Identity};
-use km_pgp::message::{self, Signer};
+use km_pgp::message;
 use km_pgp::store::KeyStore;
 #[cfg(unix)]
 use km_platform::fs::create_private_dir;
@@ -33,6 +33,9 @@ use std::time::Duration;
 #[cfg(unix)]
 use tokio::net::UnixListener as Listener;
 use tokio::sync::Notify;
+
+/// Why a key makes no signature.
+const CANNOT_SIGN: &str = "the key cannot sign";
 
 /// How often keys whose time is over are erased.
 const CLEANING: Duration = Duration::from_secs(5);
@@ -69,6 +72,47 @@ pub struct Preferences {
     /// Whether all keys are forgotten when the screen is locked or the computer
     /// goes to sleep.
     pub forget_on_lock: bool,
+}
+
+/// A key that the agent may offer before the user has unlocked it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Offer {
+    /// An SSH key.
+    Ssh {
+        /// Shown to the user.
+        name: String,
+        /// The private key.
+        file: PathBuf,
+        /// The public key as one line.
+        public_key: String,
+        /// A certificate for the key, as one line.
+        certificate: Option<String>,
+    },
+    /// One of the application's OpenPGP keys.
+    OpenPgp {
+        /// Shown to the user.
+        name: String,
+        /// Fingerprint of the key.
+        fingerprint: String,
+    },
+}
+
+/// What the agent works with.
+pub struct Setup {
+    /// Where programs find it.
+    pub socket: PathBuf,
+    /// The directory with the application's OpenPGP keys.
+    pub openpgp: PathBuf,
+    /// Sockets of other SSH agents whose keys are offered as well.
+    pub others: Vec<PathBuf>,
+    /// Keys that are offered although they are still locked.
+    pub offers: Vec<Offer>,
+    /// Asks the user.
+    pub approver: Arc<dyn Approver>,
+    /// Reads what the user wants for keys in general. The lifetime is only for
+    /// keys from other programs and offered ones, since our own
+    /// [client](crate::client) always says how long a key is kept.
+    pub preferences: ReadPreferences,
 }
 
 /// Reads the preferences. Called again each time they matter, so that changes
@@ -169,7 +213,6 @@ const fn program_name(_process: i32) -> Option<String> {
 
 impl Connection {
     /// Finds a key and asks the user if necessary.
-    /// Finds a key and asks the user if necessary.
     async fn authorize(&self, id: &[u8], purpose: Purpose, data: &[u8]) -> Result<Secret, String> {
         if self.peer.stranger {
             return Err("this is the agent of another user".to_owned());
@@ -201,10 +244,12 @@ impl Connection {
         key: PrivateKey,
         certificate: Option<&Certificate>,
         policy: Policy,
+        file: Option<PathBuf>,
     ) -> Result<(), ssh_key::Error> {
         let comment = key.comment().to_string();
         let name = if comment.is_empty() { name } else { comment };
-        let held = Held::ssh(name, Arc::new(key), policy)?;
+        let mut held = Held::ssh(name, Arc::new(key), policy)?;
+        held.source = file.map(Source::File);
         let certified = certificate.map(|c| held.certified(c)).transpose()?;
         let mut state = self.shared.state();
         state.remove(&held.fingerprint);
@@ -244,41 +289,107 @@ impl Connection {
             return Err("the purpose of OpenPGP signatures cannot be checked".to_owned());
         }
         let passphrase = passphrase.map(SecretString::from);
-        let store = &self.shared.openpgp;
+        let store = KeyStore::new(self.shared.openpgp.clone());
         let entry = store.find(fingerprint).map_err(|e| e.to_string())?;
         let id = &entry.info.fingerprint;
         let key = store.secret_key(id).map_err(|e| e.to_string())?;
-        let signer = Signer::new(key, passphrase.as_ref()).map_err(|e| e.to_string())?;
+        let key = PgpKey::unlock(key, passphrase.as_ref())?;
         let name = entry.info.name().to_owned();
-        let held = Held::pgp(name, id.clone(), signer, policy);
+        let held = Held::pgp(name, id.clone(), key, policy);
         self.shared.state().add(held);
         Ok(())
     }
 
-    async fn sign_pgp(&self, fingerprint: &str, data: Vec<u8>) -> Result<String, String> {
-        let Secret::Pgp(signer) = self
-            .authorize(fingerprint.as_bytes(), Purpose::OpenPgp, &data)
-            .await?
-        else {
+    /// Finds an OpenPGP key and lets it do something with the data.
+    async fn use_pgp<T: Send + 'static>(
+        &self,
+        fingerprint: &str,
+        purpose: Purpose,
+        data: Vec<u8>,
+        work: impl FnOnce(&PgpKey, &[u8]) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        // Unlike with SSH, no format shows what the data is for, and forwarding
+        // is meant for logging in.
+        if self.bindings.is_forwarded() {
+            let text = "OpenPGP keys work only for programs on the computer of the agent";
+            return Err(text.to_owned());
+        }
+        let secret = self
+            .authorize(fingerprint.as_bytes(), purpose, &data)
+            .await?;
+        let Secret::Pgp(key) = secret else {
             return Err("this is not an OpenPGP key".to_owned());
         };
-        tokio::task::spawn_blocking(move || message::sign(&signer, &data[..]))
+        tokio::task::spawn_blocking(move || work(&key, &data))
             .await
-            .map_err(|_| "signing failed unexpectedly".to_owned())?
-            .map_err(|e| e.to_string())
+            .map_err(|_| "the key failed unexpectedly".to_owned())?
+    }
+
+    async fn sign_pgp(&self, fingerprint: &str, data: Vec<u8>) -> Result<Reply, String> {
+        let work = |key: &PgpKey, data: &[u8]| {
+            let signer = key.signer.as_ref().ok_or(CANNOT_SIGN)?;
+            message::sign(signer, data).map_err(|e| e.to_string())
+        };
+        self.use_pgp(fingerprint, Purpose::OpenPgp, data, work)
+            .await
+            .map(Reply::Signature)
+    }
+
+    async fn sign_digest(
+        &self,
+        fingerprint: &str,
+        part: String,
+        hash: u8,
+        digest: Vec<u8>,
+    ) -> Result<Reply, String> {
+        let work = move |key: &PgpKey, digest: &[u8]| {
+            let signer = key.signer.as_ref().ok_or(CANNOT_SIGN)?;
+            if signer.part() != part {
+                return Err("another part of the key signs now".to_owned());
+            }
+            signer.sign_digest(hash, digest).map_err(|e| e.to_string())
+        };
+        let signature = self
+            .use_pgp(fingerprint, Purpose::OpenPgp, digest, work)
+            .await?;
+        Ok(Reply::RawSignature {
+            parts: signature.parts,
+            native: signature.native,
+        })
+    }
+
+    async fn open_session_key(&self, fingerprint: &str, packet: Vec<u8>) -> Result<Reply, String> {
+        let work = |key: &PgpKey, packet: &[u8]| {
+            let opener = key.opener.as_ref().ok_or("the key cannot open messages")?;
+            opener.open_session_key(packet).map_err(|e| e.to_string())
+        };
+        let mut session = self
+            .use_pgp(fingerprint, Purpose::OpenPgpDecrypt, packet, work)
+            .await?;
+        Ok(Reply::SessionKey {
+            version: session.version,
+            cipher: session.cipher,
+            key: std::mem::take(&mut *session.key),
+        })
     }
 
     async fn command(&mut self, command: Command) -> Result<Reply, String> {
-        if let Command::SignPgp { fingerprint, data } = command {
-            // Unlike with SSH, no format shows what the data is for, and
-            // forwarding is meant for logging in.
-            if self.bindings.is_forwarded() {
-                let text = "OpenPGP keys sign only for programs on the computer of the agent";
-                return Err(text.to_owned());
+        let command = match command {
+            Command::SignPgp { fingerprint, data } => {
+                return self.sign_pgp(&fingerprint, data).await;
             }
-            let signature = self.sign_pgp(&fingerprint, data).await?;
-            return Ok(Reply::Signature(signature));
-        }
+            Command::SignPgpDigest {
+                fingerprint,
+                part,
+                hash,
+                digest,
+            } => return self.sign_digest(&fingerprint, part, hash, digest).await,
+            Command::OpenPgpSessionKey {
+                fingerprint,
+                packet,
+            } => return self.open_session_key(&fingerprint, packet).await,
+            other => other,
+        };
         if matches!(command, Command::Status)
             && !self.peer.stranger
             && !self.bindings.is_forwarded()
@@ -309,6 +420,7 @@ impl Connection {
                 key,
                 certificate,
                 policy,
+                file,
             } => {
                 let key = PrivateKey::from_openssh(&key).map_err(|e| e.to_string())?;
                 if key.is_encrypted() {
@@ -329,7 +441,7 @@ impl Connection {
                 {
                     return Err("the certificate is for another key".to_owned());
                 }
-                self.add_ssh(name, key, certificate.as_ref(), policy)
+                self.add_ssh(name, key, certificate.as_ref(), policy, file)
                     .map_err(|e| e.to_string())?;
             }
             Command::AddPgp {
@@ -349,7 +461,11 @@ impl Connection {
             }
             Command::Leave(socket) => self.shared.others().retain(|known| *known != socket),
             Command::Stop => self.shared.stop.notify_one(),
-            Command::Status | Command::SignPgp { .. } => {}
+            Command::Terminal(terminal) => self.shared.approver.use_terminal(terminal)?,
+            Command::Status
+            | Command::SignPgp { .. }
+            | Command::SignPgpDigest { .. }
+            | Command::OpenPgpSessionKey { .. } => {}
         }
         Ok(Reply::Done)
     }
@@ -406,11 +522,14 @@ impl Connection {
 
     async fn identities(&mut self) -> Vec<u8> {
         let mut identities = Vec::new();
+        let can_ask = self.shared.approver.can_ask();
         if !self.peer.stranger {
             let state = self.shared.state();
             let keys = state.keys.iter().filter(|_| state.locked.is_none());
             identities.extend(
-                keys.filter(|key| matches!(key.secret, Secret::Ssh(_)))
+                keys.filter(|key| !key.openpgp)
+                    // Programs try other ways only without the key.
+                    .filter(|key| key.secret.is_some() || can_ask)
                     .filter(|key| self.bindings.may_see(&key.policy.destinations))
                     .map(|key| Identity {
                         blob: key.id.clone(),
@@ -686,29 +805,37 @@ async fn interrupted() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-/// Runs the agent until it is stopped. All keys are only in its memory.
+/// Runs the agent until it is stopped. All unlocked keys are only in its memory.
 ///
-/// `openpgp` is the directory with the application's OpenPGP keys. `others` are
-/// the sockets of other SSH agents whose keys are offered as well. `ready` is
-/// called once programs can connect.
-///
-/// Our own [client](crate::client) always says how long a key is kept, so the
-/// lifetime among the `preferences` is only for other programs.
+/// `ready` is called once programs can connect.
 ///
 /// # Errors
 /// Fails when another agent is running or the socket cannot be used.
-pub fn run(
-    socket: &Path,
-    openpgp: PathBuf,
-    others: Vec<PathBuf>,
-    approver: Arc<dyn Approver>,
-    preferences: ReadPreferences,
-    ready: impl FnOnce(),
-) -> Result<(), ServeError> {
+pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
+    let Setup {
+        socket,
+        openpgp,
+        others,
+        offers,
+        approver,
+        preferences,
+    } = setup;
+    let socket = &*socket;
     let io_error = |source| ServeError::Io {
         path: socket.to_owned(),
         source,
     };
+    let mut state = State::default();
+    let policy = Policy {
+        lifetime: preferences().lifetime,
+        ..Policy::default()
+    };
+    for offer in offers {
+        // One damaged key must not keep the others from being used.
+        for key in Held::offered(offer, policy.clone()).unwrap_or_default() {
+            state.add(key);
+        }
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -719,8 +846,8 @@ pub fn run(
         let user = owner(socket).map_err(io_error)?;
         ready();
         let shared = Arc::new(Shared {
-            state: Mutex::default(),
-            openpgp: KeyStore::new(openpgp),
+            state: Mutex::new(state),
+            openpgp,
             socket: socket.to_owned(),
             others: Mutex::new(others_except(others, socket)),
             approver,
@@ -758,7 +885,6 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::State;
     use crate::policy::Request;
 
     /// Agrees to everything and counts the questions.
@@ -788,12 +914,13 @@ mod tests {
             ID.to_vec(),
             "laptop".to_owned(),
             "fingerprint".to_owned(),
-            secret,
+            "ssh-ed25519",
+            Some(secret),
             policy,
         ));
         let shared = Shared {
             state: Mutex::new(state),
-            openpgp: KeyStore::new(PathBuf::from("/nonexistent")),
+            openpgp: PathBuf::from("/nonexistent"),
             socket: PathBuf::from("/nonexistent"),
             others: Mutex::default(),
             approver: Arc::clone(&user) as Arc<dyn Approver>,

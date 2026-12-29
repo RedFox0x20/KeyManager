@@ -161,6 +161,19 @@ impl Dialog {
                 let labels = ["Passphrase needed", &text, "Passphrase", "Sign"];
                 ask_secret(ui, field, &mut self.focused, labels)
             }
+            Prompt::Unlock { request, wrong } => {
+                let mut text = format!(
+                    "{} The agent needs the passphrase of {}.",
+                    question(request),
+                    crate::messages::printable(&request.key)
+                );
+                if *wrong {
+                    text.insert_str(0, "That was not the right passphrase. ");
+                }
+                let field = &mut self.passphrase;
+                let labels = ["Unlock your key?", &text, "Passphrase", "Unlock"];
+                ask_secret(ui, field, &mut self.focused, labels)
+            }
             Prompt::Pin(question) => {
                 let labels = ["PIN of the security key", question, "PIN", "Continue"];
                 let decision = ask_secret(ui, &mut self.passphrase, &mut self.focused, labels);
@@ -268,8 +281,8 @@ mod tests {
     use km_agent::policy::{Purpose, Request};
     use km_core::settings::Density;
 
-    fn approval(key: &str) -> Prompt {
-        Prompt::Approve(Request {
+    fn request(key: &str) -> Request {
+        Request {
             key: key.to_owned(),
             fingerprint: format!("SHA256:{}", "W".repeat(43)),
             purpose: Purpose::Login("somebody".to_owned()),
@@ -277,14 +290,22 @@ mod tests {
             program: Some("ssh".to_owned()),
             forwarded: true,
             remember: Some(Duration::from_secs(3600)),
-        })
+        }
     }
 
-    fn prompts() -> [Prompt; 4] {
+    fn approval(key: &str) -> Prompt {
+        Prompt::Approve(request(key))
+    }
+
+    fn prompts() -> [Prompt; 5] {
         let question = "Confirm user presence for key ED25519-SK SHA256:".to_owned();
         [
             approval("somebody@example.org"),
             Prompt::Passphrase("somebody@example.org".to_owned()),
+            Prompt::Unlock {
+                request: request("somebody@example.org"),
+                wrong: true,
+            },
             Prompt::Pin(question.clone()),
             Prompt::Touch(question),
         ]

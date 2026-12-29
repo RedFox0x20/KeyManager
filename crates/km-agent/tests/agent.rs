@@ -4,7 +4,7 @@
 
 use km_agent::client::{Client, ClientError};
 use km_agent::policy::{Approval, Approver, Policy, Purpose, Request};
-use km_agent::server::{self, Preferences};
+use km_agent::server::{self, Offer, Preferences, Setup};
 use km_core::algorithm::{PgpProfile, SshAlgorithm};
 use km_ssh::key::generate;
 use km_testkit::{Sandbox, have_tools};
@@ -22,12 +22,27 @@ use std::time::Duration;
 struct User {
     agrees: AtomicBool,
     asked: Mutex<Vec<Request>>,
+    /// What to type for passphrases, one after the other.
+    types: Mutex<Vec<&'static str>>,
+    /// Which passphrases were asked for, and whether the one before was wrong.
+    unlocked: Mutex<Vec<(Request, bool)>>,
+    absent: AtomicBool,
 }
 
 impl Approver for User {
     fn approve(&self, request: &Request) -> bool {
         self.asked.lock().unwrap().push(request.clone());
         self.agrees.load(Ordering::SeqCst)
+    }
+
+    fn passphrase(&self, request: &Request, wrong: bool) -> Option<SecretString> {
+        self.unlocked.lock().unwrap().push((request.clone(), wrong));
+        let mut types = self.types.lock().unwrap();
+        (!types.is_empty()).then(|| types.remove(0).into())
+    }
+
+    fn can_ask(&self) -> bool {
+        !self.absent.load(Ordering::SeqCst)
     }
 }
 
@@ -49,8 +64,21 @@ impl Agent {
 
     /// By default, the preferences leave the logind of the developer alone.
     fn start_as(prepare: impl FnOnce(&Sandbox) -> Vec<PathBuf>, preferences: Preferences) -> Self {
+        Self::launch(|sandbox| (prepare(sandbox), Vec::new()), preferences)
+    }
+
+    /// Starts it with keys that it only knows.
+    fn offering(prepare: impl FnOnce(&Sandbox) -> Vec<Offer>) -> Self {
+        let prepare = |sandbox: &Sandbox| (Vec::new(), prepare(sandbox));
+        Self::launch(prepare, Preferences::default())
+    }
+
+    fn launch(
+        prepare: impl FnOnce(&Sandbox) -> (Vec<PathBuf>, Vec<Offer>),
+        preferences: Preferences,
+    ) -> Self {
         let sandbox = Sandbox::new();
-        let others = prepare(&sandbox);
+        let (others, offers) = prepare(&sandbox);
         let user = Arc::new(User::default());
         let (sender, ready) = mpsc::channel();
         let socket = sandbox.path().join("run/agent.sock");
@@ -59,7 +87,15 @@ impl Agent {
         let thread = std::thread::spawn(move || {
             let read = Box::new(move || preferences);
             let ready = || sender.send(()).unwrap();
-            server::run(&socket, keys, others, approver, read, ready).unwrap();
+            let setup = Setup {
+                socket,
+                openpgp: keys,
+                others,
+                offers,
+                approver,
+                preferences: read,
+            };
+            server::run(setup, ready).unwrap();
         });
         ready.recv_timeout(Duration::from_secs(10)).unwrap();
         Self {
@@ -79,7 +115,9 @@ impl Agent {
 
     fn add(&self, algorithm: SshAlgorithm, policy: Policy) -> PrivateKey {
         let key = generate(algorithm, "laptop", None).unwrap();
-        self.client().add_ssh("id", &key, None, policy).unwrap();
+        self.client()
+            .add_ssh("id", &key, None, policy, None)
+            .unwrap();
         self.sandbox
             .write("id.pub", key.public_key().to_openssh().unwrap());
         key
@@ -111,6 +149,25 @@ impl Agent {
     fn questions(&self) -> usize {
         self.user.asked.lock().unwrap().len()
     }
+
+    /// Whether the user was told each time that the passphrase was wrong.
+    fn unlocked(&self) -> Vec<bool> {
+        let unlocked = self.user.unlocked.lock().unwrap();
+        unlocked.iter().map(|(_, wrong)| *wrong).collect()
+    }
+
+    fn types(&self, passphrases: &[&'static str]) {
+        self.user.types.lock().unwrap().extend(passphrases);
+    }
+
+    /// Creates an OpenPGP key whose passphrase is `secret`.
+    fn generate_pgp(&self) -> String {
+        generate_pgp(&self.sandbox)
+    }
+
+    fn is_waiting(&self) -> bool {
+        self.client().status().unwrap().keys[0].waiting
+    }
 }
 
 impl Drop for Agent {
@@ -119,6 +176,52 @@ impl Drop for Agent {
             let _ = client.stop();
         }
         let _ = self.thread.take().map(JoinHandle::join);
+    }
+}
+
+fn generate_pgp(sandbox: &Sandbox) -> String {
+    let store = km_pgp::store::KeyStore::new(sandbox.path().join("openpgp"));
+    let passphrase = SecretString::from("secret");
+    let entry = store.generate(PgpProfile::default(), "Me", None, Some(&passphrase));
+    entry.unwrap().info.fingerprint
+}
+
+/// Writes a key whose passphrase is `secret`, and its public key.
+fn write_locked(sandbox: &Sandbox) -> (PathBuf, PrivateKey) {
+    let passphrase = SecretString::from("secret");
+    let locked = generate(SshAlgorithm::Ed25519, "laptop", Some(&passphrase)).unwrap();
+    let text = locked.to_openssh(LineEnding::LF).unwrap();
+    let file = sandbox.write("id", text.as_bytes());
+    sandbox.write("id.pub", locked.public_key().to_openssh().unwrap());
+    let key = km_ssh::key::unlock(text.as_bytes(), Some(&passphrase)).unwrap();
+    (file, key)
+}
+
+fn offer_locked(sandbox: &Sandbox) -> Vec<Offer> {
+    let (file, key) = write_locked(sandbox);
+    vec![Offer::Ssh {
+        name: "laptop".to_owned(),
+        file,
+        public_key: key.public_key().to_openssh().unwrap(),
+        certificate: None,
+    }]
+}
+
+fn short(time: u64) -> Policy {
+    Policy {
+        lifetime: Some(Duration::from_secs(time)),
+        ..Policy::default()
+    }
+}
+
+fn setup_at(socket: PathBuf) -> Setup {
+    Setup {
+        socket,
+        openpgp: PathBuf::new(),
+        others: Vec::new(),
+        offers: Vec::new(),
+        approver: Arc::new(User::default()),
+        preferences: Box::new(Preferences::default),
     }
 }
 
@@ -255,7 +358,12 @@ fn key_that_is_added_again_keeps_its_limits() {
         lifetime: Some(Duration::from_secs(600)),
         ..only("git")
     };
-    let add = |policy| agent.client().add_ssh("id", &key, None, policy).unwrap();
+    let add = |policy| {
+        agent
+            .client()
+            .add_ssh("id", &key, None, policy, None)
+            .unwrap()
+    };
     add(policy);
     let added = agent.run("ssh-add", "-t 5000 id", b"");
     assert!(added.status.success(), "{added:?}");
@@ -328,7 +436,11 @@ fn locked_agent_neither_signs_nor_tells_its_keys() {
     assert!(status.locked && status.keys.is_empty());
     assert!(!agent.signs("git"));
     let key = generate(SshAlgorithm::Ed25519, "", None).unwrap();
-    assert!(client.add_ssh("id", &key, None, Policy::default()).is_err());
+    assert!(
+        client
+            .add_ssh("id", &key, None, Policy::default(), None)
+            .is_err()
+    );
     assert!(client.unlock(&wrong).is_err());
     assert!(!agent.signs("git"));
     client.unlock(&right).unwrap();
@@ -365,16 +477,7 @@ fn openpgp_key_signs_without_handing_out_its_passphrase() {
 #[test]
 fn second_agent_does_not_replace_the_first() {
     let agent = Agent::start();
-    let user = Arc::new(User::default());
-    let error = server::run(
-        &agent.socket(),
-        PathBuf::new(),
-        Vec::new(),
-        user,
-        Box::new(Preferences::default),
-        || {},
-    )
-    .unwrap_err();
+    let error = server::run(setup_at(agent.socket()), || {}).unwrap_err();
     assert!(matches!(error, server::ServeError::AlreadyRunning));
     agent.client().status().unwrap();
 }
@@ -384,16 +487,7 @@ fn agent_refuses_a_directory_that_others_can_open() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-    let user = Arc::new(User::default());
-    let error = server::run(
-        &dir.path().join("sock"),
-        PathBuf::new(),
-        Vec::new(),
-        user,
-        Box::new(Preferences::default),
-        || {},
-    )
-    .unwrap_err();
+    let error = server::run(setup_at(dir.path().join("sock")), || {}).unwrap_err();
     assert!(matches!(error, server::ServeError::Exposed(_)), "{error}");
 }
 
@@ -622,7 +716,11 @@ fn certificate_in_the_agent_logs_in() {
     );
     let server = Server::start(&agent, &accepts, "echo welcome");
     let mut client = agent.client();
-    let mut add = |certificate, policy| client.add_ssh("id", &key, certificate, policy).unwrap();
+    let mut add = |certificate, policy| {
+        client
+            .add_ssh("id", &key, certificate, policy, None)
+            .unwrap()
+    };
     add(Some(certificate.as_str()), Policy::default());
     let output = server.log_in(&agent, "");
     assert_eq!(output.stdout, b"welcome\n", "{output:?}");
@@ -644,7 +742,7 @@ fn certificate_for_another_key_is_refused() {
     let certificate = std::fs::read_to_string(file).unwrap();
     let key = generate(SshAlgorithm::Ed25519, "", None).unwrap();
     let mut client = agent.client();
-    let added = client.add_ssh("id", &key, Some(&certificate), Policy::default());
+    let added = client.add_ssh("id", &key, Some(&certificate), Policy::default(), None);
     assert!(matches!(added, Err(ClientError::Refused(_))), "{added:?}");
 }
 
@@ -748,7 +846,10 @@ fn another_agent_with_the_same_key_does_not_undo_a_limit() {
     let key = give(&other, &agent, SshAlgorithm::Ed25519);
     let mut policy = only("git");
     policy.approval = Approval::Ask;
-    agent.client().add_ssh("id", &key, None, policy).unwrap();
+    agent
+        .client()
+        .add_ssh("id", &key, None, policy, None)
+        .unwrap();
     assert_eq!(lines(&agent.run("ssh-add", "-L", b"")), 1);
     assert!(!agent.signs("file"));
     assert!(!agent.signs("git"), "the user refused");
@@ -924,4 +1025,132 @@ fn gnupg_key_logs_in_through_our_agent() {
     assert!(agent.signs("git"));
     let output = log_in(&agent, "", "echo welcome");
     assert_eq!(output.stdout, b"welcome\n", "{output:?}");
+}
+
+#[test]
+fn forgotten_key_returns_after_one_question() {
+    if !have_tools(&["ssh-keygen"]) {
+        return;
+    }
+    let agent = Agent::start();
+    let (file, key) = write_locked(&agent.sandbox);
+    let policy = Policy {
+        lifetime: Some(Duration::from_secs(2)),
+        ..only("git")
+    };
+    let mut client = agent.client();
+    client
+        .add_ssh("id", &key, None, policy, Some(&file))
+        .unwrap();
+    assert!(agent.signs("git"));
+    assert!(agent.unlocked().is_empty());
+    wait_until("the time of the key is over", || agent.is_waiting());
+    // The limits hold before anybody is asked.
+    assert!(!agent.signs("file"));
+    assert!(agent.unlocked().is_empty());
+    agent.types(&["guess", "secret"]);
+    assert!(agent.signs("git"));
+    assert!(!agent.is_waiting());
+    assert!(agent.signs("git"));
+    assert_eq!(agent.unlocked(), [false, true]);
+    assert_eq!(agent.questions(), 0);
+}
+
+#[test]
+fn key_stays_locked_without_the_right_passphrase() {
+    if !have_tools(&["ssh-keygen", "ssh-add"]) {
+        return;
+    }
+    let agent = Agent::offering(offer_locked);
+    agent.types(&["one", "two", "three", "secret"]);
+    assert!(!agent.signs("git"));
+    assert_eq!(agent.unlocked(), [false, true, true]);
+    assert!(agent.is_waiting());
+    assert!(agent.signs("git"));
+    assert_eq!(agent.unlocked().len(), 4);
+}
+
+#[test]
+fn locked_key_is_offered_only_if_someone_can_unlock_it() {
+    if !have_tools(&["ssh-add"]) {
+        return;
+    }
+    let agent = Agent::offering(offer_locked);
+    assert_eq!(lines(&agent.run("ssh-add", "-L", b"")), 1);
+    agent.user.absent.store(true, Ordering::SeqCst);
+    assert!(!agent.run("ssh-add", "-L", b"").status.success());
+}
+
+#[test]
+fn unlocked_key_still_needs_the_approval() {
+    if !have_tools(&["ssh-keygen"]) {
+        return;
+    }
+    let agent = Agent::start();
+    let (file, key) = write_locked(&agent.sandbox);
+    let policy = Policy {
+        approval: Approval::Ask,
+        ..short(1)
+    };
+    let mut client = agent.client();
+    client
+        .add_ssh("id", &key, None, policy, Some(&file))
+        .unwrap();
+    wait_until("the time of the key is over", || agent.is_waiting());
+    agent.types(&["secret"]);
+    assert!(!agent.signs("git"));
+    assert_eq!((agent.unlocked().len(), agent.questions()), (1, 1));
+}
+
+#[test]
+fn openpgp_key_signs_digests_and_opens_messages() {
+    use km_pgp::message::{Options, Recipient, Sealed, Verdict, encrypt, sign, verify};
+    use km_pgp::remote;
+    let agent = Agent::start();
+    let id = agent.generate_pgp();
+    let store = km_pgp::store::KeyStore::new(agent.sandbox.path().join("openpgp"));
+    let public = store.public_key(&id).unwrap();
+    let mut client = agent.client();
+    client
+        .add_pgp(&id, Some(&SecretString::from("secret")), short(2))
+        .unwrap();
+    let held = client.status().unwrap().keys.remove(0);
+    let part = held.signs_with.unwrap();
+    assert!(held.opens);
+    let refused = client.sign_pgp_digest(&id, &part, 10, b"too short");
+    assert!(matches!(refused, Err(ClientError::Refused(_))));
+
+    let (remote_id, remote_part) = (id.clone(), part.clone());
+    let remote_client = Mutex::new(agent.client());
+    let work = move |hash: u8, digest: &[u8]| {
+        let mut client = remote_client.lock().unwrap();
+        client
+            .sign_pgp_digest(&remote_id, &remote_part, hash, digest)
+            .map_err(|error| error.to_string())
+    };
+    let signer = remote::signer(&public, &part, Box::new(work)).unwrap();
+    let signature = sign(&signer, &b"hello"[..]).unwrap();
+    let keys = [public.clone()];
+    let checked = verify(signature.as_bytes(), || Ok(&b"hello"[..]), &keys);
+    assert_eq!(checked.unwrap()[0].verdict, Verdict::Valid);
+
+    let mut sealed = Vec::new();
+    let options = Options {
+        recipients: vec![Recipient::new(&public).unwrap()],
+        ..Options::default()
+    };
+    encrypt(&options, &b"secret text"[..], &mut sealed).unwrap();
+    wait_until("the time of the key is over", || agent.is_waiting());
+    agent.types(&["secret"]);
+    let message = Sealed::read(&sealed[..]).unwrap();
+    let packets = message.packets_for(&public);
+    let session = client.open_pgp_session_key(&id, &packets[0]).unwrap();
+    let mut opened = Vec::new();
+    message
+        .open(&[remote::opener(session)], &[], &[], &mut opened)
+        .unwrap();
+    assert_eq!(opened, b"secret text");
+    assert_eq!(agent.unlocked(), [false]);
+    let asked = &agent.user.unlocked.lock().unwrap()[0].0;
+    assert_eq!(asked.purpose, Purpose::OpenPgpDecrypt);
 }

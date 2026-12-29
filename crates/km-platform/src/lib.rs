@@ -8,3 +8,5 @@ pub mod paths;
 pub mod process;
 pub mod terminal;
 pub mod tools;
+#[cfg(unix)]
+pub mod tty;

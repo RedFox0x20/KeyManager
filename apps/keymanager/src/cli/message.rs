@@ -5,6 +5,7 @@ use super::passphrase::{self, PassphraseError, Source};
 use super::pgp::current_passphrase;
 use super::{Context, Exit};
 use crate::activity::record;
+use crate::agent_keys;
 use crate::cards;
 use crate::contacts::refuse_rejected;
 use crate::messages::{
@@ -241,9 +242,16 @@ fn signer(keys: &KeyStore, key: &KeyEntry, source: &Source, cx: &Context) -> Res
         let pin = pin_for(&place, cx, |text| source.existing(text, cx.batch))?;
         return cards::signer(keys, key, &place, &pin, touch_now());
     }
+    if !source.is_named()
+        && let Some(signer) = agent_keys::signer(&cx.paths, keys, key)?
+    {
+        return Ok(signer);
+    }
     let secret = keys.secret_key(&key.info.fingerprint)?;
     let passphrase = current_passphrase(key, source, cx)?;
-    Ok(Signer::new(secret, passphrase.as_ref())?)
+    let signer = Signer::new(secret, passphrase.as_ref())?;
+    agent_keys::give_back(&cx.paths, key, passphrase.as_ref());
+    Ok(signer)
 }
 
 pub fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
@@ -505,8 +513,15 @@ fn find_opener(
         if !sealed.is_for(&key) {
             return Err(MessageError::CannotOpen.into());
         }
+        if !args.source.is_named()
+            && let Some(opener) = agent_keys::opener(&cx.paths, keys, entry, sealed)?
+        {
+            return Ok((vec![opener], Vec::new()));
+        }
         let passphrase = current_passphrase(entry, &args.source, cx)?;
-        return Ok((vec![Opener::new(key, passphrase.as_ref())?], Vec::new()));
+        let opener = Opener::new(key, passphrase.as_ref())?;
+        agent_keys::give_back(&cx.paths, entry, passphrase.as_ref());
+        return Ok((vec![opener], Vec::new()));
     }
     if !candidates.is_empty() {
         let opener = find_hidden_opener(&candidates, args, sealed, keys, cx)?;

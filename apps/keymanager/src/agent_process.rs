@@ -2,8 +2,12 @@
 
 use anyhow::{Context as _, Result, bail};
 use km_agent::client::{Client, ClientError};
+use km_agent::server::Offer;
+use km_pgp::store::SecretPart;
 use km_platform::paths::Paths;
 use km_platform::tools::background_command;
+use km_ssh::authority::certificate_for;
+use km_ssh::store::PrivatePart;
 use std::fs::File;
 use std::io::{Read as _, Seek as _};
 use std::path::Path;
@@ -86,4 +90,30 @@ pub fn start(paths: &Paths) -> Result<Started> {
     let _ = agent.kill();
     let _ = agent.wait();
     bail!("the agent does not answer")
+}
+
+/// The keys that the agent offers from the start if the settings say so. Those
+/// that cannot be read are left out.
+pub fn offers(paths: &Paths) -> Vec<Offer> {
+    let now = km_pgp::info::now();
+    let ssh = km_ssh::store::KeyStore::new(paths.ssh());
+    let ssh = ssh.list().unwrap_or_default().into_iter();
+    let ssh = ssh
+        .filter(|key| key.private != PrivatePart::Missing && key.security_key.is_none())
+        .map(|key| Offer::Ssh {
+            certificate: certificate_for(&key, now).map(|certificate| certificate.text),
+            name: key.name,
+            file: key.path,
+            public_key: key.public_key,
+        });
+    let openpgp = km_pgp::store::KeyStore::new(paths.openpgp());
+    let openpgp = openpgp.list().unwrap_or_default().keys.into_iter();
+    let openpgp = openpgp
+        // An expired key still opens old messages.
+        .filter(|key| key.secret != SecretPart::Missing)
+        .map(|key| Offer::OpenPgp {
+            name: key.info.name().to_owned(),
+            fingerprint: key.info.fingerprint,
+        });
+    ssh.chain(openpgp).collect()
 }

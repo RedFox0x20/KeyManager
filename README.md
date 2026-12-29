@@ -98,7 +98,8 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
 - The agent keeps unlocked keys in its memory only. Each key can need your approval,
   end after some time, or be limited to a purpose such as `git` or `login`. It forgets
   keys after 4 hours, and on Linux when the screen is locked, unless the settings say
-  otherwise. Without a terminal or display to ask in, keys that need approval are refused.
+  otherwise. At the next use, it asks for the passphrase again. Without a terminal or
+  display to ask in, keys that need an answer are refused.
 - Git finds OpenPGP keys through the program `km-gpg`, which is installed next to
   `keymanager`. It leaves everything but signing and checking, and keys that are not in
   Key Manager, to the real `gpg`. After you typed the passphrase once, the agent keeps the

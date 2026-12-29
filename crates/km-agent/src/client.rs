@@ -3,6 +3,7 @@
 use crate::policy::Policy;
 use crate::protocol::{Command, Reply, pack, unpack};
 pub use crate::protocol::{HeldKey, OtherAgent, Status};
+use km_pgp::remote::{RawSignature, SessionKey};
 use secrecy::{ExposeSecret, SecretString};
 use ssh_agent_lib::blocking;
 use ssh_agent_lib::error::AgentError;
@@ -110,7 +111,8 @@ impl Client {
 
     /// Hands over an unlocked SSH key. It replaces the same key with another
     /// policy. The `name` is shown to the user when the key has no comment. With
-    /// a `certificate`, as one line, the key is offered with and without it.
+    /// a `certificate`, as one line, the key is offered with and without it. With a
+    /// `file`, the agent reads the key again after it forgot it.
     ///
     /// # Errors
     /// Fails when the agent refuses the key.
@@ -120,12 +122,14 @@ impl Client {
         key: &PrivateKey,
         certificate: Option<&str>,
         policy: Policy,
+        file: Option<&Path>,
     ) -> Result<(), ClientError> {
         self.order(&Command::AddSsh {
             name: name.to_owned(),
             key: key.to_openssh(LineEnding::LF)?.to_string(),
             certificate: certificate.map(str::to_owned),
             policy,
+            file: file.map(Path::to_owned),
         })
     }
 
@@ -176,6 +180,66 @@ impl Client {
             Reply::Signature(signature) => Ok(signature),
             _ => Err(ClientError::Unexpected),
         }
+    }
+
+    /// Signs a digest with a part of an OpenPGP key. `hash` is the number of the
+    /// algorithm in the format. This waits for the user if necessary.
+    ///
+    /// # Errors
+    /// Fails when the agent does not hold the key or the user refuses.
+    pub fn sign_pgp_digest(
+        &mut self,
+        fingerprint: &str,
+        part: &str,
+        hash: u8,
+        digest: &[u8],
+    ) -> Result<RawSignature, ClientError> {
+        let command = Command::SignPgpDigest {
+            fingerprint: fingerprint.to_owned(),
+            part: part.to_owned(),
+            hash,
+            digest: digest.to_vec(),
+        };
+        match self.request(&command)? {
+            Reply::RawSignature { parts, native } => Ok(RawSignature { parts, native }),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    /// Opens the encrypted session key of a message, which is one of its
+    /// packets. This waits for the user if necessary.
+    ///
+    /// # Errors
+    /// Fails when the agent does not hold the key or the user refuses.
+    pub fn open_pgp_session_key(
+        &mut self,
+        fingerprint: &str,
+        packet: &[u8],
+    ) -> Result<SessionKey, ClientError> {
+        let command = Command::OpenPgpSessionKey {
+            fingerprint: fingerprint.to_owned(),
+            packet: packet.to_vec(),
+        };
+        match self.request(&command)? {
+            Reply::SessionKey {
+                version,
+                cipher,
+                key,
+            } => Ok(SessionKey {
+                version,
+                cipher,
+                key: key.into(),
+            }),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    /// Lets the agent ask the user in this terminal, or no longer in one.
+    ///
+    /// # Errors
+    /// Fails when it cannot use the terminal.
+    pub fn use_terminal(&mut self, terminal: Option<&Path>) -> Result<(), ClientError> {
+        self.order(&Command::Terminal(terminal.map(Path::to_owned)))
     }
 
     /// Makes the agent forget a key. The key file is not affected.

@@ -124,8 +124,16 @@ impl Home {
         serde_json::from_slice::<Value>(&output).unwrap()["data"].take()
     }
 
+    /// How many keys are ready, without those that wait for their passphrase.
     fn keys(&self) -> usize {
-        self.status()["keys"].as_array().unwrap().len()
+        let status = self.status();
+        let keys = status["keys"].as_array().unwrap().iter();
+        keys.filter(|key| key["waiting"] == false).count()
+    }
+
+    fn lock_and_wait(&self) {
+        self.lock(OWN_SESSION);
+        self.wait_until("no key is ready after a lock", || self.keys() == 0);
     }
 
     fn add_key(&self) {
@@ -281,21 +289,18 @@ fn agent_keeps_keys_at_the_lock_if_the_user_wants_that() {
     assert_eq!(home.keys(), 1);
 }
 
-/// Signs as git does it, but types the passphrase in a terminal of its own.
-/// Returns whether the passphrase was asked for.
-fn sign_in_terminal(home: &Home) -> bool {
-    let keys = home.ok("--json pgp list");
-    let keys: Value = serde_json::from_slice(&keys).unwrap();
-    let id = keys["data"][0]["fingerprint"].as_str().unwrap();
-    home.sandbox.write("message", "hello");
-    let line = format!("$PROGRAM gpg-program --status-fd=2 -bsau {id} < message > signature");
+/// Runs a line of shell in a terminal of its own, where `$PROGRAM` is ours.
+/// Types the passphrase when `question` appears. Returns whether it did, and
+/// what the terminal showed.
+fn run_in_terminal(home: &Home, line: &str, question: &str) -> (bool, String) {
     let mut terminal = home.sandbox.command("script");
     let mut terminal = terminal
-        .args(["-qec", &line, "/dev/null"])
+        .args(["-qec", line, "/dev/null"])
         .env("SHELL", "/bin/sh")
         .env("PROGRAM", env!("CARGO_BIN_EXE_keymanager"))
         .env("KEYMANAGER_HOME", home.sandbox.path())
         .env("DBUS_SYSTEM_BUS_ADDRESS", &home.address)
+        .env("SSH_AUTH_SOCK", home.sandbox.path().join("run/agent.sock"))
         .env_remove("KEYMANAGER_PROMPT")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -307,17 +312,80 @@ fn sign_in_terminal(home: &Home) -> bool {
     let mut asked = false;
     while let Ok(length @ 1..) = output.read(&mut part) {
         shown.extend_from_slice(&part[..length]);
-        if !asked && String::from_utf8_lossy(&shown).contains("Passphrase of") {
+        if !asked && String::from_utf8_lossy(&shown).contains(question) {
             asked = true;
             let mut input = terminal.stdin.as_ref().unwrap();
             input.write_all(b"secret\n").unwrap();
         }
     }
-    let shown = String::from_utf8_lossy(&shown);
+    let shown = String::from_utf8_lossy(&shown).into_owned();
     assert!(terminal.wait().unwrap().success(), "{shown}");
+    (asked, shown)
+}
+
+/// Signs as git does it. Returns whether the passphrase was asked for.
+fn sign_in_terminal(home: &Home) -> bool {
+    let keys = home.ok("--json pgp list");
+    let keys: Value = serde_json::from_slice(&keys).unwrap();
+    let id = keys["data"][0]["fingerprint"].as_str().unwrap();
+    home.sandbox.write("message", "hello");
+    let line = format!("$PROGRAM gpg-program --status-fd=2 -bsau {id} < message > signature");
+    let (asked, shown) = run_in_terminal(home, &line, "Passphrase of");
     let signature = std::fs::read_to_string(home.sandbox.path().join("signature")).unwrap();
     assert!(signature.contains("BEGIN PGP SIGNATURE"), "{shown}");
     asked
+}
+
+#[test]
+fn agent_asks_in_the_terminal_that_the_user_chose() {
+    if !have_tools(&["dbus-daemon", "script", "ssh-keygen"]) {
+        return;
+    }
+    let home = Home::start("");
+    home.delays.recv_timeout(PATIENCE).unwrap();
+    home.ok("ssh generate id --passphrase-file pw");
+    home.add_key();
+    home.lock_and_wait();
+    let public = home.ok("ssh public id");
+    home.sandbox.write("id.pub", public);
+    let sign = "ssh-keygen -Y sign -n git -f id.pub < pw > signature";
+    // Nobody can be asked, and no terminal is taken without being told.
+    let (asked, _) = run_in_terminal(&home, &format!("! {sign}"), "Passphrase:");
+    assert!(!asked);
+    let line = format!("$PROGRAM agent terminal && {sign}");
+    let (asked, shown) = run_in_terminal(&home, &line, "Passphrase:");
+    assert!(asked, "{shown}");
+    assert!(!shown.contains("secret"), "{shown}");
+    assert_eq!(home.keys(), 1);
+    // That terminal is gone by now.
+    home.lock_and_wait();
+    let (asked, _) = run_in_terminal(&home, &format!("! {sign}"), "Passphrase:");
+    assert!(!asked);
+}
+
+#[test]
+fn messages_are_signed_and_opened_through_the_agent() {
+    if !have_tools(&["dbus-daemon"]) {
+        return;
+    }
+    let home = Home::start("");
+    home.delays.recv_timeout(PATIENCE).unwrap();
+    home.ok("pgp generate Me --passphrase-file pw");
+    home.sandbox.write("message", "hello");
+    home.ok("encrypt message -r Me --output sealed");
+    let decrypt = "decrypt sealed --output -";
+    let fails = |arguments| !home.command(arguments).output().unwrap().status.success();
+    assert!(fails(decrypt));
+    home.ok("agent add --pgp Me --passphrase-file pw");
+    assert_eq!(home.ok(decrypt), b"hello");
+    home.ok("sign message --key Me --output signature");
+    home.ok("verify signature message");
+    // A lock ends this, until the passphrase was typed once more.
+    home.lock_and_wait();
+    assert!(fails(decrypt));
+    home.ok(&format!("{decrypt} --passphrase-file pw"));
+    assert_eq!(home.keys(), 1);
+    assert_eq!(home.ok(decrypt), b"hello");
 }
 
 #[test]

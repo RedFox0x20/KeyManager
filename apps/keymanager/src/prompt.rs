@@ -7,10 +7,20 @@ use crate::messages::printable;
 use anyhow::{Context as _, Result, bail};
 use km_agent::policy::{Approver, Purpose, Request};
 use km_platform::paths::Paths;
+#[cfg(unix)]
+use km_platform::tty::{Chosen, Tty};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::io::{IsTerminal, Write as _};
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::sync::{Mutex, PoisonError};
+#[cfg(unix)]
+#[cfg(unix)]
+use std::time::Duration;
+use zeroize::Zeroizing;
 
 /// What to ask in a window.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,6 +29,12 @@ pub enum Prompt {
     Approve(Request),
     /// The passphrase of the key with this name.
     Passphrase(String),
+    /// The passphrase of a key that the agent forgot.
+    Unlock {
+        request: Request,
+        /// Whether the answer before was wrong.
+        wrong: bool,
+    },
     /// The PIN of a security key, with the words of OpenSSH.
     Pin(String),
     /// Tells the user to touch the security key. OpenSSH closes the window.
@@ -113,36 +129,112 @@ pub fn duration(request: &Request) -> String {
     }
 }
 
+/// Time to answer in a terminal. The window waits as long.
+#[cfg(unix)]
+const PATIENCE: Duration = Duration::from_secs(120);
+
 /// The person at the terminal or the desktop.
 pub struct User {
-    /// Whether to ask in the terminal.
+    /// Whether to ask in the terminal of this program.
     pub terminal: bool,
+    /// Another terminal that the user chose for questions.
+    #[cfg(unix)]
+    pub chosen: Mutex<Option<Chosen>>,
     /// Where the answers are recorded.
     pub paths: Paths,
 }
 
-impl User {
-    fn ask_in_terminal(request: &Request) -> Result<bool> {
-        eprintln!("\n{}", question(request));
-        eprintln!("Key: {}  {}", printable(&request.key), request.fingerprint);
-        eprint!("Allow {}? [y/N] ", duration(request));
-        std::io::stderr().flush()?;
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
-        Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
-    }
+/// Where to ask.
+enum Place {
+    /// In the terminal of this program.
+    Here,
+    #[cfg(unix)]
+    Chosen(Tty),
+    Window,
 }
 
-impl Approver for User {
-    fn approve(&self, request: &Request) -> bool {
-        let answer = if self.terminal {
-            Self::ask_in_terminal(request)
-        } else if has_window() {
-            ask_in_window(&Prompt::Approve(request.clone())).map(|answer| answer.is_some())
-        } else {
-            Ok(false)
+impl User {
+    /// Finds out where to ask, or `None` if nobody can be asked.
+    fn place(&self) -> Option<Place> {
+        if self.terminal {
+            return Some(Place::Here);
+        }
+        #[cfg(unix)]
+        {
+            let mut chosen = self.chosen.lock().unwrap_or_else(PoisonError::into_inner);
+            // The user said so, perhaps because the desktop is out of sight.
+            match chosen.as_ref().map(Chosen::open) {
+                Some(Ok(terminal)) => return Some(Place::Chosen(terminal)),
+                // It was closed. Its name may go to another one.
+                Some(Err(_)) => *chosen = None,
+                None => {}
+            }
+        }
+        has_window().then_some(Place::Window)
+    }
+
+    fn describe(request: &Request) -> String {
+        format!(
+            "\n{}\nKey: {}  {}\n",
+            question(request),
+            printable(&request.key),
+            request.fingerprint
+        )
+    }
+
+    fn ask_to_approve(&self, request: &Request) -> Result<bool> {
+        let text = format!(
+            "{}Allow {}? [y/N] ",
+            Self::describe(request),
+            duration(request)
+        );
+        let is_yes = |answer: &str| matches!(answer.trim(), "y" | "Y" | "yes");
+        match self.place() {
+            None => Ok(false),
+            Some(Place::Here) => {
+                eprint!("{text}");
+                std::io::stderr().flush()?;
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                Ok(is_yes(&answer))
+            }
+            #[cfg(unix)]
+            Some(Place::Chosen(mut terminal)) => {
+                let answer = terminal.ask(&text, false, PATIENCE)?;
+                Ok(answer.is_some_and(|answer| is_yes(&answer)))
+            }
+            Some(Place::Window) => {
+                let answer = ask_in_window(&Prompt::Approve(request.clone()))?;
+                Ok(answer.is_some())
+            }
+        }
+    }
+
+    fn ask_for_passphrase(&self, request: &Request, wrong: bool) -> Result<Option<SecretString>> {
+        let wrong_text = if wrong { "Wrong passphrase.\n" } else { "" };
+        let text = format!("{}{wrong_text}Passphrase: ", Self::describe(request));
+        let answer = match self.place() {
+            None => return Ok(None),
+            Some(Place::Here) => Zeroizing::new(rpassword::prompt_password(text)?),
+            #[cfg(unix)]
+            Some(Place::Chosen(mut terminal)) => match terminal.ask(&text, true, PATIENCE)? {
+                Some(answer) => answer,
+                None => return Ok(None),
+            },
+            Some(Place::Window) => {
+                let request = request.clone();
+                let Some(answer) = ask_in_window(&Prompt::Unlock { request, wrong })? else {
+                    return Ok(None);
+                };
+                let answer = Zeroizing::new(answer);
+                Zeroizing::new(std::str::from_utf8(&answer)?.to_owned())
+            }
         };
-        let allowed = answer.unwrap_or(false);
+        // An empty line is a refusal, as no key has an empty passphrase.
+        Ok((!answer.is_empty()).then(|| SecretString::from(answer.as_str())))
+    }
+
+    fn record(&self, request: &Request, allowed: bool) {
         let action = if allowed {
             "Allowed the use of a key"
         } else {
@@ -150,7 +242,34 @@ impl Approver for User {
         };
         let subject = format!("{}, to {}", request.key, request.purpose);
         crate::activity::record(&self.paths, action, &subject);
+    }
+}
+
+impl Approver for User {
+    fn approve(&self, request: &Request) -> bool {
+        let allowed = self.ask_to_approve(request).unwrap_or(false);
+        self.record(request, allowed);
         allowed
+    }
+
+    fn passphrase(&self, request: &Request, wrong: bool) -> Option<SecretString> {
+        let answer = self.ask_for_passphrase(request, wrong).ok().flatten();
+        self.record(request, answer.is_some());
+        answer
+    }
+
+    fn can_ask(&self) -> bool {
+        self.place().is_some()
+    }
+
+    #[cfg(unix)]
+    fn use_terminal(&self, terminal: Option<PathBuf>) -> Result<(), String> {
+        let describe = |path: &PathBuf, error| format!("cannot ask in {}: {error}", path.display());
+        let chosen = terminal
+            .map(|path| Chosen::new(&path).map_err(|error| describe(&path, error)))
+            .transpose()?;
+        *self.chosen.lock().unwrap_or_else(PoisonError::into_inner) = chosen;
+        Ok(())
     }
 }
 
@@ -177,7 +296,7 @@ pub fn passphrase(name: &str) -> Result<SecretString> {
     if has_window() {
         return match ask_in_window(&Prompt::Passphrase(name))? {
             Some(answer) => {
-                let answer = zeroize::Zeroizing::new(answer);
+                let answer = Zeroizing::new(answer);
                 Ok(SecretString::from(std::str::from_utf8(&answer)?))
             }
             None => bail!("cancelled"),

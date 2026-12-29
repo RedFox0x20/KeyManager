@@ -160,6 +160,9 @@ pub struct Agent {
     /// Whether it keeps an OpenPGP key after the user typed the passphrase to
     /// sign in git.
     pub keep_openpgp: bool,
+    /// Whether it offers all keys of the user from the start, and asks for the
+    /// passphrase at the first use.
+    pub offer_keys: bool,
     /// Sockets of other SSH agents whose keys it offers as well.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub join: Vec<PathBuf>,
@@ -171,6 +174,7 @@ impl Default for Agent {
             forget_after_minutes: 4 * 60,
             forget_on_lock: true,
             keep_openpgp: true,
+            offer_keys: false,
             join: Vec::new(),
         }
     }

@@ -8,7 +8,7 @@ use crate::dates;
 use crate::gui::widgets::{SecretInput, card, page_header, primary_button, sentence};
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
-use crate::signing_setup::{MISSES_LOCK, describe_other, describe_policy};
+use crate::signing_setup::{MISSES_LOCK, describe_key, describe_other};
 use anyhow::Result;
 use egui::{ComboBox, RichText, Ui};
 use egui_phosphor::regular as icon;
@@ -100,9 +100,11 @@ fn add(
     let name = match key {
         SigningKey::Ssh(name) => {
             let store = km_ssh::store::KeyStore::new(paths.ssh());
-            let certificate = certificate_for(&store.get(name)?, km_pgp::info::now());
+            let entry = store.get(name)?;
+            let certificate = certificate_for(&entry, km_pgp::info::now());
             let certificate = certificate.as_ref().map(|c| c.text.as_str());
-            client.add_ssh(name, &store.load(name, passphrase)?, certificate, policy)?;
+            let key = store.load(name, passphrase)?;
+            client.add_ssh(name, &key, certificate, policy, Some(&entry.path))?;
             name
         }
         SigningKey::Pgp(id) => {
@@ -247,7 +249,7 @@ impl Agent {
                     ui.label(format!("With the certificate {}", printable(certificate)));
                 }
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(describe_policy(&key.policy)).weak());
+                    ui.label(RichText::new(describe_key(key)).weak());
                     let button = egui::Button::new(format!("{}  Forget", icon::X));
                     if ui.add_enabled(idle, button).clicked() {
                         let (id, paths) = (key.fingerprint.clone(), shared.paths.clone());

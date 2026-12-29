@@ -2,7 +2,7 @@
 
 use crate::away::Watch;
 use crate::destination::Bindings;
-use crate::keys::{Approved, Deadline, Secret, State};
+use crate::keys::{self, Approved, Deadline, LoadError, Secret, Source, State};
 use crate::policy::{Approval, Approver, Purpose, Request};
 use crate::server::ReadPreferences;
 use km_pgp::store::KeyStore;
@@ -17,7 +17,8 @@ const RETRY: Duration = Duration::from_secs(5);
 
 pub struct Shared {
     pub state: Mutex<State>,
-    pub openpgp: KeyStore,
+    /// The directory with the application's OpenPGP keys.
+    pub openpgp: PathBuf,
     pub socket: PathBuf,
     /// Other agents whose keys are offered as well.
     pub others: Mutex<Vec<PathBuf>>,
@@ -53,7 +54,7 @@ impl Shared {
                     while watch.left().await.is_some() {
                         // It may have been turned off in the meantime.
                         if (self.preferences)().forget_on_lock {
-                            self.state().keys.clear();
+                            self.state().forget(|_| true);
                         }
                     }
                 }
@@ -90,6 +91,7 @@ impl Shared {
             name: key.name.clone(),
             fingerprint: key.fingerprint.clone(),
             secret: key.secret.clone(),
+            source: key.source.clone(),
             host,
             ask: match key.policy.approval {
                 Approval::Always => None,
@@ -110,43 +112,76 @@ impl Shared {
         from: Origin<'_>,
     ) -> Result<Secret, String> {
         let found = self.lookup(id, &purpose, &from)?;
-        if found.ask.is_none() {
-            return Ok(found.secret);
+        if let (Some(secret), None) = (found.secret, found.ask) {
+            return Ok(secret);
         }
         let _turn = self.asking.lock().await;
         // The answer to the question before may cover this one as well.
-        let found = self.lookup(id, &purpose, &from)?;
-        let Some(remember) = found.ask else {
-            return Ok(found.secret);
-        };
+        let mut found = self.lookup(id, &purpose, &from)?;
         let request = Request {
-            key: found.name,
-            fingerprint: found.fingerprint,
+            key: found.name.clone(),
+            fingerprint: found.fingerprint.clone(),
             purpose: purpose.clone(),
-            host: found.host,
+            host: found.host.clone(),
             program: from.program.clone(),
             forwarded: from.bindings.is_forwarded(),
-            remember,
+            remember: found.ask.flatten(),
         };
-        let approver = Arc::clone(&self.approver);
-        let answer = tokio::task::spawn_blocking(move || approver.approve(&request)).await;
-        if !answer.unwrap_or(false) {
-            return Err("the use of the key was not approved".to_owned());
+        if found.secret.is_none() {
+            self.unlock(&found, &request).await?;
+            // Meanwhile, the agent may have been locked, or the key removed.
+            found = self.lookup(id, &purpose, &from)?;
         }
-        // Meanwhile, the agent may have been locked, or the time be over.
-        let found = self.lookup(id, &purpose, &from)?;
-        if let (Some(until), Some(key)) =
-            (remember.and_then(Deadline::after), self.state().find(id))
-        {
-            key.approved.retain(|approved| !approved.until.is_over());
-            key.approved.push(Approved {
-                purpose,
-                host: found.host,
-                program: from.program,
-                until,
-            });
+        if let Some(remember) = found.ask {
+            let approver = Arc::clone(&self.approver);
+            let answer = tokio::task::spawn_blocking(move || approver.approve(&request)).await;
+            if !answer.unwrap_or(false) {
+                return Err("the use of the key was not approved".to_owned());
+            }
+            // Meanwhile, the agent may have been locked, or the time be over.
+            found = self.lookup(id, &purpose, &from)?;
+            if let (Some(until), Some(key)) =
+                (remember.and_then(Deadline::after), self.state().find(id))
+            {
+                key.approved.retain(|approved| !approved.until.is_over());
+                key.approved.push(Approved {
+                    purpose,
+                    host: found.host,
+                    program: from.program,
+                    until,
+                });
+            }
         }
-        Ok(found.secret)
+        found
+            .secret
+            .ok_or_else(|| "the agent has just forgotten the key".to_owned())
+    }
+
+    /// Reads a forgotten key again, for which the user types the passphrase.
+    async fn unlock(&self, found: &Found, request: &Request) -> Result<(), String> {
+        let source = found.source.clone();
+        let source = source.ok_or("the agent does not hold this key")?;
+        let (approver, request) = (Arc::clone(&self.approver), request.clone());
+        let store = KeyStore::new(self.openpgp.clone());
+        let work = move || {
+            let id = &request.fingerprint;
+            // Without a passphrase, there is nothing to ask.
+            let mut loaded = keys::load(&source, id, &store, None);
+            for wrong in [false, true, true] {
+                if !matches!(loaded, Err(LoadError::Passphrase)) {
+                    break;
+                }
+                let Some(passphrase) = approver.passphrase(&request, wrong) else {
+                    return Err("the key was not unlocked".to_owned());
+                };
+                loaded = keys::load(&source, id, &store, Some(&passphrase));
+            }
+            loaded.map_err(|error| error.to_string())
+        };
+        let secret = tokio::task::spawn_blocking(work).await;
+        let secret = secret.map_err(|_| "unlocking failed unexpectedly".to_owned())??;
+        self.state().restore(&found.fingerprint, &secret);
+        Ok(())
     }
 }
 
@@ -161,7 +196,9 @@ pub struct Origin<'a> {
 pub struct Found {
     pub name: String,
     pub fingerprint: String,
-    pub secret: Secret,
+    /// `None` if the passphrase is needed first.
+    pub secret: Option<Secret>,
+    pub source: Option<Source>,
     /// Name of the host to log in to, if the key is limited to some hosts.
     pub host: Option<String>,
     /// Whether to ask, and how long the answer holds.

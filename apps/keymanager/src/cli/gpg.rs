@@ -204,13 +204,18 @@ enum Holder {
 
 fn sign_here(key: &KeyEntry, data: &[u8], batch: bool, paths: &Paths) -> Result<String> {
     let id = &key.info.fingerprint;
+    // Those of a key that the agent waits for.
+    let mut limits = None;
     // The agent first, which may know the passphrase.
     let holder = match Client::connect(&paths.agent_socket()) {
         Ok(mut client) => match client.status() {
             Ok(status) => {
-                if status.keys.iter().any(|held| held.fingerprint == *id) {
+                let held = status.keys.into_iter().find(|held| held.fingerprint == *id);
+                if held.as_ref().is_some_and(|held| !held.waiting) {
                     return Ok(client.sign_pgp(id, data)?);
                 }
+                // Asked for here, where the user is, and not by the agent.
+                limits = held.map(|held| held.policy);
                 if status.locked {
                     Holder::Unavailable
                 } else {
@@ -239,7 +244,7 @@ fn sign_here(key: &KeyEntry, data: &[u8], batch: bool, paths: &Paths) -> Result<
     let signer = Signer::new(secret, passphrase.as_ref())?;
     let signature = message::sign(&signer, data)?;
     if let Some(passphrase) = passphrase {
-        keep(holder, key, &passphrase, paths);
+        keep(holder, key, &passphrase, limits, paths);
     }
     Ok(signature)
 }
@@ -248,11 +253,17 @@ fn sign_here(key: &KeyEntry, data: &[u8], batch: bool, paths: &Paths) -> Result<
 /// so. Starts the agent if there is none, since the user would otherwise be
 /// asked for every signature. The signature is there already, so a failure only
 /// means that the user is asked again next time.
-fn keep(holder: Holder, key: &KeyEntry, passphrase: &SecretString, paths: &Paths) {
+fn keep(
+    holder: Holder,
+    key: &KeyEntry,
+    passphrase: &SecretString,
+    limits: Option<Policy>,
+    paths: &Paths,
+) {
     let Ok(settings) = Settings::load(paths) else {
         return;
     };
-    if !settings.agent.keep_openpgp {
+    if limits.is_none() && !settings.agent.keep_openpgp {
         return;
     }
     let mut agent = match holder {
@@ -268,10 +279,10 @@ fn keep(holder: Holder, key: &KeyEntry, passphrase: &SecretString, paths: &Paths
         },
         Holder::Unavailable => return,
     };
-    let policy = Policy {
+    let policy = limits.unwrap_or_else(|| Policy {
         lifetime: settings.agent.lifetime(),
         ..Policy::default()
-    };
+    });
     let added = agent.add_pgp(&key.info.fingerprint, Some(passphrase), policy);
     if added.is_ok() {
         crate::activity::record(paths, "Added a key to the agent", key.info.name());

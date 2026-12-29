@@ -5,6 +5,7 @@ use super::message::describe;
 use super::minisign::signing_key;
 use super::passphrase::{Source, ask_pin};
 use super::{Context, Exit};
+use crate::agent_keys;
 use crate::cards;
 use crate::files::{
     MinisignKeys, ReleaseOutcome, ReleaseReport, ReleaseSigner, Tolerance, minisign_keys,
@@ -124,12 +125,19 @@ fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
                 _ => ask_pin(text, cx.batch),
             })?;
             cards::signer(&keys, &key, &place, &pin, touch_now())?
+        } else if !args.source.is_named()
+            && let Some(signer) = agent_keys::signer(&cx.paths, &keys, &key)?
+        {
+            signer
         } else {
             let secret = match key.secret {
                 SecretPart::Encrypted => passphrase(key.info.name())?,
                 _ => None,
             };
-            Signer::new(keys.secret_key(&key.info.fingerprint)?, secret.as_ref())?
+            let secret_key = keys.secret_key(&key.info.fingerprint)?;
+            let signer = Signer::new(secret_key, secret.as_ref())?;
+            agent_keys::give_back(&cx.paths, &key, secret.as_ref());
+            signer
         };
         signers.push(ReleaseSigner::pgp(signer));
     }

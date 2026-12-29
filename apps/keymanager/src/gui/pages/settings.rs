@@ -399,6 +399,9 @@ fn agent(ui: &mut Ui, agent: &mut Agent) {
     ui.checkbox(&mut agent.forget_on_lock, text);
     let text = "Keep an OpenPGP key after I type its passphrase to sign in git";
     ui.checkbox(&mut agent.keep_openpgp, text);
+    let text = "Offer all my keys, and ask for the passphrase at the first use";
+    ui.checkbox(&mut agent.offer_keys, text)
+        .on_hover_text("Takes effect when the agent starts the next time.");
 }
 
 fn terminal(ui: &mut Ui, terminal: &mut Option<String>) {

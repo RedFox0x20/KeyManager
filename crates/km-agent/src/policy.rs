@@ -1,8 +1,10 @@
 //! What a key in the agent may be used for, and who decides.
 
 use crate::wire::string;
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Who decides about each use of a key.
@@ -89,6 +91,8 @@ pub enum Purpose {
     Signature(String),
     /// An OpenPGP signature. What it is for cannot be told from the data.
     OpenPgp,
+    /// Open a message that is encrypted to the user.
+    OpenPgpDecrypt,
     /// Data in a format that is not known.
     Unknown,
 }
@@ -170,6 +174,7 @@ impl fmt::Display for Purpose {
             Self::Signature(namespace) if namespace == "git" => f.write_str("sign for git"),
             Self::Signature(namespace) => write!(f, "make a signature for `{namespace}`"),
             Self::OpenPgp => f.write_str("make an OpenPGP signature"),
+            Self::OpenPgpDecrypt => f.write_str("open an OpenPGP message"),
             Self::Unknown => f.write_str("sign data of an unknown kind"),
         }
     }
@@ -182,7 +187,7 @@ impl Policy {
             || self.only.iter().any(|only| match purpose {
                 Purpose::Login(_) => only == LOGIN,
                 Purpose::Signature(namespace) => only != LOGIN && only == namespace,
-                Purpose::OpenPgp | Purpose::Unknown => false,
+                Purpose::OpenPgp | Purpose::OpenPgpDecrypt | Purpose::Unknown => false,
             })
     }
 }
@@ -214,6 +219,25 @@ pub struct Request {
 pub trait Approver: Send + Sync {
     /// Whether the user agrees. When nobody can be asked, the answer is no.
     fn approve(&self, request: &Request) -> bool;
+
+    /// Asks for the passphrase of a key that was forgotten. `wrong` tells that
+    /// the answer before was wrong. When nobody can be asked, there is none.
+    fn passphrase(&self, _request: &Request, _wrong: bool) -> Option<SecretString> {
+        None
+    }
+
+    /// Whether anybody can be asked now.
+    fn can_ask(&self) -> bool {
+        false
+    }
+
+    /// Asks in this terminal from now on, or no longer in a terminal.
+    ///
+    /// # Errors
+    /// Explains why that is not possible.
+    fn use_terminal(&self, _terminal: Option<PathBuf>) -> Result<(), String> {
+        Err("this agent cannot ask in a terminal".to_owned())
+    }
 }
 
 #[cfg(test)]

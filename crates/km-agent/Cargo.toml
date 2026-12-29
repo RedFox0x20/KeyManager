@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 km-pgp.workspace = true
 km-platform.workspace = true
+km-ssh.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -21,6 +22,7 @@ ssh-key.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 futures-util.workspace = true
@@ -28,5 +30,4 @@ zbus.workspace = true
 
 [dev-dependencies]
 km-core.workspace = true
-km-ssh.workspace = true
 km-testkit.workspace = true

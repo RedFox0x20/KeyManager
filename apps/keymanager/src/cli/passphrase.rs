@@ -57,6 +57,11 @@ pub fn ask(text: &str, batch: bool) -> Result<SecretString> {
 }
 
 impl Source {
+    /// Whether the user said where the passphrase is.
+    pub const fn is_named(&self) -> bool {
+        self.passphrase_file.is_some() || self.passphrase_fd.is_some()
+    }
+
     /// The passphrase, unless it has to be asked for.
     pub fn given(&self) -> Result<Option<SecretString>> {
         match (&self.passphrase_file, self.passphrase_fd) {

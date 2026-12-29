@@ -1,0 +1,82 @@
+//! Uses OpenPGP keys that the agent holds, so that the user does not have to
+//! type the passphrase again.
+
+use anyhow::{Result, anyhow};
+use km_agent::client::{Client, HeldKey};
+use km_pgp::message::{Opener, Sealed, Signer};
+use km_pgp::remote;
+use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
+use km_platform::paths::Paths;
+use secrecy::SecretString;
+use std::sync::{Mutex, PoisonError};
+
+/// The agent, if it runs, is not locked, and knows this key.
+fn find(paths: &Paths, key: &KeyEntry) -> Option<(Client, HeldKey)> {
+    if key.secret != SecretPart::Encrypted {
+        // Nothing would have to be typed.
+        return None;
+    }
+    let mut client = Client::connect(&paths.agent_socket()).ok()?;
+    // One of another version cannot be used, and is no reason to fail.
+    let keys = client.status().ok()?.keys;
+    let id = &key.info.fingerprint;
+    let held = keys.into_iter().find(|held| held.fingerprint == *id)?;
+    Some((client, held))
+}
+
+/// Prepares signing by the agent. `None` means that the passphrase is needed.
+pub fn signer(paths: &Paths, keys: &KeyStore, key: &KeyEntry) -> Result<Option<Signer>> {
+    let Some((client, held)) = find(paths, key) else {
+        return Ok(None);
+    };
+    let Some(part) = held.signs_with else {
+        return Ok(None);
+    };
+    let public = keys.public_key(&key.info.fingerprint)?;
+    let (id, part_id) = (held.fingerprint, part.clone());
+    let client = Mutex::new(client);
+    let sign = move |hash: u8, digest: &[u8]| {
+        let mut client = client.lock().unwrap_or_else(PoisonError::into_inner);
+        client
+            .sign_pgp_digest(&id, &part_id, hash, digest)
+            .map_err(|error| error.to_string())
+    };
+    Ok(Some(remote::signer(&public, &part, Box::new(sign))?))
+}
+
+/// Lets the agent open a message. `None` means that the passphrase is needed.
+pub fn opener(
+    paths: &Paths,
+    keys: &KeyStore,
+    key: &KeyEntry,
+    sealed: &Sealed<'_>,
+) -> Result<Option<Opener>> {
+    let packets = sealed.packets_for(&keys.public_key(&key.info.fingerprint)?);
+    if packets.is_empty() {
+        // Without knowing for whom it is, the user would have to approve for
+        // nothing.
+        return Ok(None);
+    }
+    let Some((mut client, held)) = find(paths, key).filter(|(_, held)| held.opens) else {
+        return Ok(None);
+    };
+    let mut failure = None;
+    for packet in packets {
+        match client.open_pgp_session_key(&held.fingerprint, &packet) {
+            Ok(session) => return Ok(Some(remote::opener(session))),
+            Err(error) => failure = Some(error),
+        }
+    }
+    failure.map_or(Ok(None), |error| {
+        Err(anyhow!("the agent did not open the message: {error}"))
+    })
+}
+
+/// Gives a key back to the agent that waits for its passphrase. The user has
+/// just typed it, and it was right.
+pub fn give_back(paths: &Paths, key: &KeyEntry, passphrase: Option<&SecretString>) {
+    if let Some((mut client, held)) = find(paths, key).filter(|(_, held)| held.waiting) {
+        // If this fails, the user is only asked again.
+        let _ = client.add_pgp(&held.fingerprint, passphrase, held.policy);
+    }
+}
