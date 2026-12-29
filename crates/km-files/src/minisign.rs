@@ -4,7 +4,7 @@
 //! because minisign 0.12 and older cannot read them.
 
 use crate::error::Error;
-use crate::shelf::{Listing, PrivatePart, Shelf, check_name};
+use crate::shelf::{Listing, PrivatePart, Shelf};
 use jiff::Timestamp;
 use km_core::algorithm::Strength;
 use minisign::{ErrorKind, KeyAlgorithm, KeyPair, PError, SecretKeyBox, SignatureBox};
@@ -295,7 +295,7 @@ fn unlock(text: &str, passphrase: Option<&SecretString>) -> Result<PrivateKey, E
         return Ok(PrivateKey(key));
     }
     let passphrase = passphrase.ok_or(Error::PassphraseNeeded)?;
-    // An empty one would make the library ask in the terminal.
+    // Without one, the library would ask in the terminal.
     let passphrase = passphrase.expose_secret().to_owned();
     SecretKeyBox::from(text.to_owned())
         .into_secret_key(Some(passphrase))
@@ -362,12 +362,7 @@ impl Keys {
     /// # Errors
     /// Fails when the name is unusable or taken.
     pub fn check_free(&self, name: &str) -> Result<(), Error> {
-        check_name(name)?;
-        match self.0.public(name) {
-            Ok(_) => Err(Error::Exists(name.to_owned())),
-            Err(Error::NotFound(_)) => Ok(()),
-            Err(error) => Err(error),
-        }
+        self.0.check_free(name)
     }
 
     /// Creates a key.
