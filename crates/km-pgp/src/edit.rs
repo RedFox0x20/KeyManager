@@ -344,9 +344,12 @@ pub fn set_expiry(
             replace(&mut user.signatures, &old, new);
         }
     }
-    for subkey in &mut key.secret_subkeys {
-        let public = subkey.key.public_key();
-        let Some((old, false)) = subkey_signature(primary, public, &subkey.signatures) else {
+    let here = key.secret_subkeys.iter_mut();
+    let here = here.map(|subkey| (subkey.key.public_key(), &mut subkey.signatures));
+    let elsewhere = key.public_subkeys.iter_mut();
+    let elsewhere = elsewhere.map(|subkey| (&subkey.key, &mut subkey.signatures));
+    for (public, signatures) in here.chain(elsewhere) {
+        let Some((old, false)) = subkey_signature(primary, public, signatures) else {
             continue;
         };
         if old
@@ -359,7 +362,7 @@ pub fn set_expiry(
         let old = old.clone();
         let new = with_expiry(signer, &old, public.created_at(), expires)?
             .sign_subkey_binding(signer, primary, password, public)?;
-        replace(&mut subkey.signatures, &old, new);
+        replace(signatures, &old, new);
     }
     Ok(())
 }
@@ -514,10 +517,9 @@ fn add_subkey(
     let primary = signer.public_key();
     let (public, secret) = kind.generate(&mut rng)?;
     // Others prefer the newest subkey, so it must not share a time with one.
-    let latest = key
-        .secret_subkeys
-        .iter()
-        .map(|s| s.key.created_at().as_secs());
+    let here = key.secret_subkeys.iter().map(|s| s.key.created_at());
+    let elsewhere = key.public_subkeys.iter().map(|s| s.key.created_at());
+    let latest = here.chain(elsewhere).map(Timestamp::as_secs);
     let created = latest.max().map_or(0, |time| time.saturating_add(1));
     let created = Timestamp::from_secs(created.max(Timestamp::now().as_secs()));
     let public = PubKeyInner::new(primary.version(), kind.to_alg(), created, None, public)?;

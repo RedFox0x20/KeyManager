@@ -1161,6 +1161,26 @@ mod tests {
         rotate(&mine, id(&key), &old);
     }
 
+    #[test]
+    fn new_expiry_date_includes_subkeys_whose_secret_is_elsewhere() {
+        let (_dir, mine) = store();
+        let (_other_dir, theirs) = store();
+        let key = mine.generate(FAST, ME, None, None).unwrap();
+        copy(&mine, &theirs, id(&key)).unwrap();
+        let soon = now() + YEAR;
+        let add =
+            |key: &mut _, password: &_| edit::add_encryption_subkey(key, password, Some(soon));
+        theirs.edit(id(&key), None, add).unwrap();
+        let public = theirs.export_public(id(&key)).unwrap();
+        mine.import(public.as_bytes()).unwrap();
+        let later = now() + 2 * YEAR;
+        let extend = |key: &mut _, password: &_| edit::set_expiry(key, password, Some(later));
+        let key = mine.edit(id(&key), None, extend).unwrap();
+        assert_eq!(key.info.subkeys.len(), 2);
+        let ends: Vec<_> = key.info.subkeys.iter().filter_map(|s| s.expires).collect();
+        assert_eq!(ends, [later]);
+    }
+
     /// The secret key as text, with a passphrase for only the primary key or
     /// only the subkeys.
     fn partly_protected(store: &KeyStore, id: &str, primary: bool) -> String {
