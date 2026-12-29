@@ -92,7 +92,8 @@ pub fn plan_ssh(paths: &Paths, scope: &Scope, name: &str) -> Result<Plan> {
 /// Plans to sign with one of the application's OpenPGP keys.
 pub fn plan_pgp(paths: &Paths, scope: &Scope, query: &str) -> Result<Plan> {
     let key = KeyStore::new(paths.openpgp()).find(query)?;
-    if !crate::messages::can_sign(&key) {
+    // `km-gpg` also signs with a key on a card.
+    if !crate::messages::can_sign_somehow(&key) {
         bail!("the key of {} cannot sign", printable(key.info.name()));
     }
     let key = git::Key::OpenPgp(key.info.fingerprint);

@@ -2,7 +2,7 @@
 
 use super::{Context, Exit};
 use crate::activity::record;
-use crate::messages::{can_sign, printable};
+use crate::messages::{can_sign, can_sign_somehow, printable};
 use crate::signing_setup::{
     describe_scope, git, plan_certificate, plan_pgp, plan_ssh, program_warning,
 };
@@ -81,7 +81,11 @@ struct PlanRow<'a> {
 /// The only OpenPGP key that can sign.
 fn only_key(cx: &Context) -> Result<String> {
     let keys = KeyStore::new(cx.paths.openpgp()).list()?.keys;
-    match &keys.iter().filter(|key| can_sign(key)).collect::<Vec<_>>()[..] {
+    let mut usable: Vec<_> = keys.iter().filter(|key| can_sign(key)).collect();
+    if usable.is_empty() {
+        usable = keys.iter().filter(|key| can_sign_somehow(key)).collect();
+    }
+    match &usable[..] {
         [key] => Ok(key.info.fingerprint.clone()),
         _ => bail!("choose a key with --ssh-key, --key or --certificate"),
     }
