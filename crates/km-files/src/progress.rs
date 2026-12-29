@@ -22,6 +22,7 @@ impl Progress {
     }
 
     /// The finished part between 0 and 1, or `None` if the size is unknown.
+    #[must_use]
     pub fn fraction(&self) -> Option<f32> {
         let total = self.0.total.load(Ordering::Relaxed);
         let done = self.0.done.load(Ordering::Relaxed);
@@ -34,6 +35,7 @@ impl Progress {
     }
 
     /// Whether [`cancel`](Self::cancel) was called.
+    #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.0.cancelled.load(Ordering::Relaxed)
     }

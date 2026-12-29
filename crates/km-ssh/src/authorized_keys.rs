@@ -113,6 +113,7 @@ pub struct Restrictions {
 
 impl Restrictions {
     /// The lines that give the successor the same rights.
+    #[must_use]
     pub fn lines_for(&self, public_key: &str) -> Vec<String> {
         let line = |options: &String| format!("{options} {}", public_key.trim());
         let lines = self.old.iter().map(line);

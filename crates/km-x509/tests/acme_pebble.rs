@@ -265,7 +265,10 @@ fn wrong_answer_is_explained_and_stores_nothing() {
         .obtain("web", &settings, None, &mut nobody())
         .unwrap_err();
     assert!(matches!(&error, AcmeError::NotConfirmed { name, .. } if name == "a.example.org"));
-    assert!(manage::list(&world.store).unwrap().is_empty());
+    assert_eq!(
+        manage::list(&world.store).unwrap(),
+        [] as [km_x509::manage::Stored; 0]
+    );
 }
 
 #[test]

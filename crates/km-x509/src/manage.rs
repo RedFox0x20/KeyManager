@@ -72,6 +72,7 @@ impl Stored {
     }
 
     /// Whether we can issue certificates with it.
+    #[must_use]
     pub fn can_issue(&self) -> bool {
         self.kind == Kind::Authority && self.entry.private != PrivatePart::Missing
     }

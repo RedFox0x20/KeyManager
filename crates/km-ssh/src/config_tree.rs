@@ -234,6 +234,7 @@ impl TreeFile {
 
 impl Tree {
     /// Reads the files and everything that they include.
+    #[must_use]
     pub fn read(roots: &[Root]) -> Self {
         let mut tree = Self::default();
         for root in roots {
@@ -245,6 +246,7 @@ impl Tree {
 
     /// Follows the text of a file that is not saved. Relative names start at
     /// `base`.
+    #[must_use]
     pub fn of_text(text: &str, base: &Path) -> Self {
         let mut tree = Self::default();
         let document = Document::parse(text);
@@ -259,6 +261,7 @@ impl Tree {
     }
 
     /// All files that exist.
+    #[must_use]
     pub fn files(&self) -> &[TreeFile] {
         &self.files
     }
@@ -335,6 +338,7 @@ impl Tree {
     }
 
     /// Whether reading the configuration makes OpenSSH run programs.
+    #[must_use]
     pub fn runs_programs(&self) -> bool {
         self.files.iter().any(|file| file.document.runs_programs())
     }
@@ -423,6 +427,7 @@ impl Tree {
     }
 
     /// The places that name a key, whatever hosts they are for.
+    #[must_use]
     pub fn mentions(&self, key: &KeyEntry) -> Vec<String> {
         let mut found = Vec::new();
         for file in &self.files {

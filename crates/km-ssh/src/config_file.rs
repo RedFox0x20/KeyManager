@@ -95,16 +95,19 @@ impl ConfigFile {
     }
 
     /// The path of the file.
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     /// Contents when the file was opened.
+    #[must_use]
     pub fn text(&self) -> &str {
         self.original.as_deref().unwrap_or_default()
     }
 
     /// Whether the file can only be viewed.
+    #[must_use]
     pub const fn is_managed(&self) -> bool {
         self.managed
     }
@@ -120,6 +123,7 @@ impl ConfigFile {
     }
 
     /// Backups of this file, newest first.
+    #[must_use]
     pub fn backups(&self) -> Vec<PathBuf> {
         let prefix = format!("{}.", self.file_name());
         let mut backups: Vec<_> = std::fs::read_dir(self.backup_dir())

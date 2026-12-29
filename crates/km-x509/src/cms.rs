@@ -120,11 +120,13 @@ pub(crate) fn decode_pem(text: &[u8], labels: &[&str]) -> Option<Vec<u8>> {
 }
 
 /// Encodes a message as text in PEM format.
+#[must_use]
 pub fn to_pem(message: &[u8]) -> String {
     encode_pem("CMS", message)
 }
 
 /// Encodes a signature as text, the way `gpgsm` and git expect it.
+#[must_use]
 pub fn to_armor(signature: &[u8]) -> String {
     encode_pem("SIGNED MESSAGE", signature)
 }
@@ -139,6 +141,7 @@ pub enum Kind {
 }
 
 /// Finds out what a message in DER format is. `None` if it is no message.
+#[must_use]
 pub fn kind(message: &[u8]) -> Option<Kind> {
     match read_info(message).ok()?.content_type {
         ID_SIGNED => Some(Kind::Signed),

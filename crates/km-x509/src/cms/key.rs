@@ -179,16 +179,19 @@ impl Signer {
     }
 
     /// The certificate that others see.
+    #[must_use]
     pub const fn certificate(&self) -> &Certificate {
         &self.certificate
     }
 
     /// Name of the hash function, for [`super::mail::write_signed`].
+    #[must_use]
     pub const fn mail_hash(&self) -> &'static str {
         self.hash().mail_name()
     }
 
     /// Number of the hash function in the messages of `gpgsm`.
+    #[must_use]
     pub const fn gpg_hash(&self) -> u8 {
         self.hash().gpg_number()
     }

@@ -165,6 +165,7 @@ pub(crate) fn serial(number: &BigUint) -> String {
 }
 
 /// SHA-256 as pairs of digits, which is how other programs show it.
+#[must_use]
 pub fn fingerprint(der: &[u8]) -> String {
     let pairs: Vec<_> = Sha256::digest(der)
         .iter()

@@ -316,7 +316,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "text");
         published.withdraw(&mut notes);
         assert!(!file.exists());
-        assert!(notes.0.is_empty());
+        assert_eq!(notes.0, [] as [String; 0]);
     }
 
     #[cfg(unix)]

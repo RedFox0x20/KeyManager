@@ -141,11 +141,13 @@ pub struct Server {
 
 impl Server {
     /// Let's Encrypt for tests. Browsers do not trust its certificates.
+    #[must_use]
     pub fn staging() -> Self {
         Self::public("https://acme-staging-v02.api.letsencrypt.org/directory")
     }
 
     /// Let's Encrypt, with certificates that browsers trust.
+    #[must_use]
     pub fn production() -> Self {
         Self::public("https://acme-v02.api.letsencrypt.org/directory")
     }
@@ -179,6 +181,7 @@ impl Server {
 
     /// Name of the computer that will be contacted, or nothing if the address is
     /// unusable.
+    #[must_use]
     pub fn host(&self) -> &str {
         let rest = self.url.strip_prefix("https://").unwrap_or_default();
         let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
@@ -187,6 +190,7 @@ impl Server {
     }
 
     /// The name of the computer, with a word about well-known ones.
+    #[must_use]
     pub fn description(&self) -> String {
         let host = self.host();
         if *self == Self::staging() {
@@ -338,6 +342,7 @@ fn check_program(program: Option<&String>) -> Result<(), AcmeError> {
 /// Whether a program is found only from the current directory, which is another
 /// one when a timer renews the certificate. A plain name is searched for in the
 /// usual directories.
+#[must_use]
 pub fn depends_on_place(program: &str) -> bool {
     let path = Path::new(program);
     path.is_relative() && path.components().count() > 1
@@ -345,6 +350,7 @@ pub fn depends_on_place(program: &str) -> bool {
 
 /// Whether a certificate should be renewed: less than a third of its lifetime is
 /// left.
+#[must_use]
 pub const fn is_due(info: &CertificateInfo, now: u64) -> bool {
     let lifetime = info.not_after.saturating_sub(info.not_before);
     info.not_after.saturating_sub(now) < lifetime.div_ceil(3)
@@ -402,6 +408,7 @@ impl Client {
     }
 
     /// Whether there is an account at this server already.
+    #[must_use]
     pub fn has_account(&self, server: &Server) -> bool {
         self.account_file(server).is_file()
     }

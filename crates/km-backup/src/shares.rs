@@ -113,21 +113,25 @@ impl fmt::Debug for Share {
 
 impl Share {
     /// The set that the share belongs to.
+    #[must_use]
     pub const fn set(&self) -> SetId {
         self.set
     }
 
     /// Number of the share within its set, starting at 1.
+    #[must_use]
     pub fn number(&self) -> u8 {
         self.point.first().copied().unwrap_or_default()
     }
 
     /// How many shares are needed.
+    #[must_use]
     pub const fn threshold(&self) -> u8 {
         self.threshold
     }
 
     /// The share as text that can be typed.
+    #[must_use]
     pub fn to_text(&self) -> SecretString {
         let mut data = Zeroizing::new(Vec::with_capacity(HEADER + self.point.len() + CHECKSUM));
         data.push(VERSION);
@@ -201,15 +205,12 @@ pub fn split(
     }
     let mut secret = Zeroizing::new(Vec::with_capacity(text.len() + 1));
     // Generated passphrases become shorter shares.
-    match random_bytes(text).filter(|random| *encode_groups(random) == text) {
-        Some(random) => {
-            secret.push(GENERATED);
-            secret.extend_from_slice(&random);
-        }
-        None => {
-            secret.push(TEXT);
-            secret.extend_from_slice(text.as_bytes());
-        }
+    if let Some(random) = random_bytes(text).filter(|random| *encode_groups(random) == text) {
+        secret.push(GENERATED);
+        secret.extend_from_slice(&random);
+    } else {
+        secret.push(TEXT);
+        secret.extend_from_slice(text.as_bytes());
     }
     let mut rng = rand::rng();
     let mut set = [0; 4];

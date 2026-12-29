@@ -21,6 +21,7 @@ const BACKDATE: u64 = 5 * 60;
 const LATEST: u64 = 253_370_764_800;
 
 /// The current time in seconds since 1970.
+#[must_use]
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -46,6 +47,7 @@ impl Usage {
     pub const ALL: [Self; 4] = [Self::Server, Self::Client, Self::Email, Self::CodeSigning];
 
     /// Name shown to the user.
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Server => "Server",
@@ -251,6 +253,7 @@ pub(crate) fn to_pem(label: &'static str, der: &[u8]) -> String {
 }
 
 /// Converts a certificate (DER) to PEM.
+#[must_use]
 pub fn certificate_pem(der: &[u8]) -> String {
     to_pem("CERTIFICATE", der)
 }
@@ -306,11 +309,13 @@ impl Issuer {
     }
 
     /// Where the authority is stored.
+    #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }
 
     /// What the certificate of the authority says.
+    #[must_use]
     pub const fn info(&self) -> &CertificateInfo {
         &self.info
     }

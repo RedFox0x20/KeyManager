@@ -29,6 +29,7 @@ impl Pebble {
     ///
     /// # Panics
     /// Panics when a server does not start.
+    #[must_use]
     pub fn start(sandbox: &Sandbox, certificate: &str, key: &str) -> Self {
         sandbox.write("pebble.pem", certificate);
         sandbox.write("pebble.key", key);
@@ -100,11 +101,13 @@ impl Pebble {
     }
 
     /// Address of its directory.
+    #[must_use]
     pub fn url(&self) -> String {
         format!("https://127.0.0.1:{}/dir", self.port)
     }
 
     /// Port that accepts changes of the DNS records.
+    #[must_use]
     pub fn dns_control(&self) -> u16 {
         self.dns_control
     }

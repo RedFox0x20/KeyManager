@@ -38,6 +38,7 @@ pub struct Tailscale {
 impl Tailscale {
     /// Looks for Tailscale, also where its installers for macOS and Windows put
     /// it.
+    #[must_use]
     pub fn find() -> Option<Self> {
         let usual = if cfg!(target_os = "macos") {
             Some(PathBuf::from(
@@ -119,12 +120,14 @@ pub struct Device {
 
 impl Device {
     /// Whether a host name or address means this device.
+    #[must_use]
     pub fn is_called(&self, host: &str) -> bool {
         let host = host.trim_end_matches('.');
         self.aliases.iter().any(|a| a.eq_ignore_ascii_case(host))
     }
 
     /// Whether it is a phone or a television, which run no SSH server.
+    #[must_use]
     pub fn is_mobile(&self) -> bool {
         ["ios", "ipados", "tvos", "android"]
             .iter()
@@ -132,6 +135,7 @@ impl Device {
     }
 
     /// Whether logging in can work now.
+    #[must_use]
     pub fn is_candidate(&self) -> bool {
         self.is_online && !self.is_mobile()
     }
@@ -259,6 +263,7 @@ impl Network {
     }
 
     /// The devices that a name or address means.
+    #[must_use]
     pub fn find(&self, host: &str) -> Vec<&Device> {
         self.devices.iter().filter(|d| d.is_called(host)).collect()
     }

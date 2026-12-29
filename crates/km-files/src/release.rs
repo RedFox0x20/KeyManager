@@ -40,6 +40,7 @@ pub enum State {
 
 impl State {
     /// Stable name for JSON output.
+    #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
             Self::Intact => "intact",
@@ -225,11 +226,13 @@ impl Manifest {
     }
 
     /// Number of listed files.
+    #[must_use]
     pub fn len(&self) -> usize {
         self.files.len()
     }
 
     /// Whether no file is listed.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }

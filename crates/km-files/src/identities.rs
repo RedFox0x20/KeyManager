@@ -21,6 +21,7 @@ pub struct Entry {
 
 impl Entry {
     /// The kind of key.
+    #[must_use]
     pub const fn algorithm(&self) -> Algorithm {
         self.recipient.algorithm()
     }
@@ -228,11 +229,13 @@ impl Identities {
 }
 
 /// Whether the text of a key file holds a private key, encrypted or not.
+#[must_use]
 pub fn is_private(text: &str) -> bool {
     is_encrypted(text.as_bytes()) || text.contains("AGE-SECRET-KEY-")
 }
 
 /// Whether the text of a key file is encrypted.
+#[must_use]
 pub fn is_protected(text: &str) -> bool {
     is_encrypted(text.as_bytes())
 }

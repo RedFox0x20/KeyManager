@@ -53,6 +53,7 @@ impl Reason {
     ];
 
     /// Description shown to the user.
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Unspecified => "no reason given",
@@ -126,6 +127,7 @@ impl Record {
     }
 
     /// Finds a certificate by its number.
+    #[must_use]
     pub fn find(&self, serial: &str) -> Option<&Revoked> {
         self.revoked.iter().find(|entry| entry.serial == serial)
     }

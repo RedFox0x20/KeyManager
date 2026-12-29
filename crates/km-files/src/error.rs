@@ -126,6 +126,7 @@ pub enum Error {
 
 impl Error {
     /// Whether another passphrase could help.
+    #[must_use]
     pub const fn is_passphrase(&self) -> bool {
         matches!(
             self,

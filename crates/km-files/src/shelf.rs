@@ -193,7 +193,7 @@ mod tests {
     fn keys_are_kept_until_they_are_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let shelf = Shelf::new(dir.path().join("keys"));
-        assert!(shelf.names().unwrap().is_empty());
+        assert_eq!(shelf.names().unwrap(), [] as [String; 0]);
         shelf.save("b", "public", Some("private")).unwrap();
         shelf.save("a", "other", None).unwrap();
         assert_eq!(shelf.names().unwrap(), ["a", "b"]);

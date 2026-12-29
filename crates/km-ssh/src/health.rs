@@ -59,8 +59,10 @@ pub fn examine(key: &KeyEntry) -> Files {
         exposed: key.private != PrivatePart::Missing
             && km_platform::fs::is_exposed(&key.path).unwrap_or(false),
         public_file,
-        rsa_bits: data.and_then(|data| data.rsa()).map(|rsa| rsa.key_size()),
-        obsolete: data.is_some_and(|data| data.is_dsa()),
+        rsa_bits: data
+            .and_then(|data| data.rsa())
+            .map(ssh_key::public::RsaPublicKey::key_size),
+        obsolete: data.is_some_and(ssh_key::public::KeyData::is_dsa),
         certificate: read_small(&beside(&key.path, "-cert.pub"))
             .and_then(|text| Certificate::parse(&text).ok()),
     }

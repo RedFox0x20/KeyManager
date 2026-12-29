@@ -73,6 +73,7 @@ pub(crate) fn is_exact(text: &str, data: &[u8]) -> bool {
 }
 
 /// Creates a passphrase of six groups, such as `7KQW-…`, that nobody can guess.
+#[must_use]
 pub fn generate() -> SecretString {
     let mut random = Zeroizing::new([0; RANDOM_BYTES]);
     rand::rng().fill_bytes(&mut *random);
@@ -89,6 +90,7 @@ pub(crate) fn random_bytes(text: &str) -> Option<Zeroizing<Vec<u8>>> {
 
 /// Corrects the case and the dashes of a generated passphrase that was typed.
 /// Returns `None` when the text is a passphrase of another kind.
+#[must_use]
 pub fn normalize(typed: &SecretString) -> Option<SecretString> {
     let random = random_bytes(typed.expose_secret())?;
     Some(SecretString::from(encode_groups(&random).as_str()))

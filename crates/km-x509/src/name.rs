@@ -94,6 +94,7 @@ impl fmt::Display for Name {
 impl Name {
     /// Whether this name in a certificate is good for the name `wanted`. A
     /// wildcard stands for exactly one label.
+    #[must_use]
     pub fn covers(&self, wanted: &Self) -> bool {
         match (self, wanted) {
             (Self::Dns(own), Self::Dns(wanted)) => {
@@ -112,6 +113,7 @@ impl Name {
     }
 
     /// Whether this stands for several host names.
+    #[must_use]
     pub fn is_wildcard(&self) -> bool {
         matches!(self, Self::Dns(name) if name.starts_with("*."))
     }

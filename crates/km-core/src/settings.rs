@@ -477,7 +477,7 @@ mod tests {
     #[test]
     fn agent_forgets_keys_unless_told_otherwise() {
         let old = load_text("[agent]\njoin = [\"/run/other\"]\n").unwrap();
-        assert_eq!(old.agent.lifetime(), Some(Duration::from_secs(4 * 3600)));
+        assert_eq!(old.agent.lifetime(), Some(Duration::from_hours(4)));
         assert!(old.agent.forget_on_lock);
         let never = load_text("[agent]\nforget_after_minutes = 0\n").unwrap();
         assert_eq!(never.agent.lifetime(), None);

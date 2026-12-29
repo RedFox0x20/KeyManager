@@ -205,7 +205,7 @@ fn token(answer: &[u8]) -> Result<Vec<u8>, TimestampError> {
         Some(token) if answer.status.status as u8 <= 1 => Ok(token.to_der()?),
         _ => {
             let reasons = answer.status.status_string.unwrap_or_default();
-            let reasons: Vec<_> = reasons.iter().map(|text| text.to_string()).collect();
+            let reasons: Vec<_> = reasons.iter().map(ToString::to_string).collect();
             let text = if reasons.is_empty() {
                 String::new()
             } else {

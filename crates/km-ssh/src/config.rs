@@ -47,6 +47,7 @@ pub enum Scope {
 
 impl Scope {
     /// Whether the section can apply to more than one named host.
+    #[must_use]
     pub fn is_general(&self) -> bool {
         match self {
             Self::Global | Self::Match(_) => true,
@@ -95,6 +96,7 @@ pub struct Section {
 
 impl Section {
     /// First value of an option, which is the one OpenSSH uses.
+    #[must_use]
     pub fn get(&self, option: &str) -> Option<&str> {
         self.settings
             .iter()
@@ -241,6 +243,7 @@ impl Document {
     }
 
     /// All sections in file order, starting with the global one.
+    #[must_use]
     pub fn sections(&self) -> Vec<Section> {
         let mut sections = vec![Section {
             scope: Scope::Global,
@@ -277,6 +280,7 @@ impl Document {
     }
 
     /// The section written for exactly this host, if there is one.
+    #[must_use]
     pub fn host(&self, name: &str) -> Option<Section> {
         self.sections()
             .into_iter()
@@ -494,6 +498,7 @@ impl Document {
     }
 
     /// The names of all files to include, with the sections that name them.
+    #[must_use]
     pub fn includes(&self) -> Vec<(Scope, Vec<String>)> {
         let mut found = Vec::new();
         for section in self.sections() {
@@ -536,6 +541,7 @@ impl Document {
     }
 
     /// Whether a section runs a program to decide if it applies.
+    #[must_use]
     pub fn runs_programs(&self) -> bool {
         self.sections().iter().any(|s| {
             matches!(&s.scope, Scope::Match(criteria)
@@ -580,6 +586,7 @@ pub(crate) fn nix_string(text: &str) -> String {
 ///
 /// Sections become `programs.ssh.settings`. Its entries have no order of their
 /// own, so sections that can apply to the same host are placed explicitly.
+#[must_use]
 pub fn to_home_manager(document: &Document) -> String {
     let sections = document.sections();
     let (global, sections) = match sections.split_first() {

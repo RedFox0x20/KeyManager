@@ -115,6 +115,7 @@ const SERVICE_HELP: &str = "install and start pcscd, for example with \
 const SERVICE_HELP: &str = "plug the card in again, or restart the computer";
 
 /// Says how many attempts are left.
+#[must_use]
 pub fn tries(left: u8) -> String {
     match left {
         0 => "no tries are left".to_owned(),
@@ -224,6 +225,7 @@ pub struct Pin {
 
 impl Pin {
     /// A PIN that must not use up the last try.
+    #[must_use]
     pub const fn new(text: SecretString) -> Self {
         let last_try = false;
         Self { text, last_try }
@@ -290,6 +292,7 @@ impl Touch {
     ];
 
     /// Short name for the command line.
+    #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -301,6 +304,7 @@ impl Touch {
     }
 
     /// Whether the setting cannot be changed back.
+    #[must_use]
     pub const fn is_final(self) -> bool {
         matches!(self, Self::Fixed | Self::CachedFixed)
     }
@@ -366,6 +370,7 @@ impl CardAlgorithm {
     ];
 
     /// Short name for the command line.
+    #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
             Self::Curve25519 => "curve25519",
@@ -439,11 +444,13 @@ pub struct CardInfo {
 
 impl CardInfo {
     /// Manufacturer and serial number, such as `0006:12345678`.
+    #[must_use]
     pub fn name(&self) -> String {
         card_name(&self.id)
     }
 
     /// Remaining tries for a PIN.
+    #[must_use]
     pub const fn tries(&self, kind: PinKind) -> u8 {
         match kind {
             PinKind::User => self.user_tries,
@@ -452,6 +459,7 @@ impl CardInfo {
     }
 
     /// The key in a place.
+    #[must_use]
     pub fn slot(&self, slot: Slot) -> Option<&SlotInfo> {
         self.slots.iter().find(|info| info.slot == slot)
     }
@@ -672,6 +680,7 @@ impl OpenCard {
     }
 
     /// Manufacturer and serial number.
+    #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }

@@ -93,7 +93,7 @@ fn everything_returns_in_another_home_with_its_permissions() {
     assert_eq!(tree(&new), expected);
     let comparison = backup.compare(&places(&new)).unwrap();
     assert!(comparison.files.iter().all(|(_, s)| *s == State::Same));
-    assert!(comparison.not_in_backup.is_empty());
+    assert_eq!(comparison.not_in_backup, [] as [String; 0]);
 }
 
 #[test]
@@ -204,7 +204,7 @@ fn provided_settings_are_not_in_a_backup() {
     assert_eq!((created.files, created.skipped.len()), (8, 0));
     let backup = Backup::open(&file, &password()).unwrap();
     let comparison = backup.compare(&places(&home)).unwrap();
-    assert!(comparison.not_in_backup.is_empty());
+    assert_eq!(comparison.not_in_backup, [] as [String; 0]);
 }
 
 #[test]

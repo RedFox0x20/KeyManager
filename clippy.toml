@@ -1,2 +1,4 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+# Names in documentation that are no code. `..` keeps those that Clippy knows.
+doc-valid-idents = ["GnuPG", "OpenPGP", "KeePassXC", "AppImage", "YubiKey", "SoftHSM", "NixOS", ".."]

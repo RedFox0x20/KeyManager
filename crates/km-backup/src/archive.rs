@@ -102,6 +102,7 @@ pub struct Places {
 
 impl Places {
     /// The folders in use.
+    #[must_use]
     pub fn of(paths: &Paths) -> Self {
         let settings = paths.settings_file();
         Self {
@@ -112,6 +113,7 @@ impl Places {
     }
 
     /// Folders with the names in the backup below another one.
+    #[must_use]
     pub fn below(folder: &Path) -> Self {
         Self {
             ssh: folder.join("ssh"),
@@ -166,6 +168,7 @@ pub struct Entry {
 
 impl Entry {
     /// Whether this is a folder.
+    #[must_use]
     pub const fn is_folder(&self) -> bool {
         self.sha256.is_none()
     }
@@ -421,6 +424,7 @@ impl Collection {
 }
 
 /// Usual name of a backup made now.
+#[must_use]
 pub fn default_name() -> String {
     let day = jiff::ZonedDateTime::now().date();
     format!("keymanager-{day}.tar.pgp")
@@ -607,7 +611,7 @@ impl Halves {
     }
 }
 
-/// The key to which a file of the `OpenPGP` store belongs: the note that the key
+/// The key to which a file of the OpenPGP store belongs: the note that the key
 /// is the user's own, or its prepared revocation.
 fn noted_key(path: &str) -> Option<String> {
     let own = path.strip_prefix("data/openpgp/own/");
@@ -715,11 +719,13 @@ impl Backup {
     }
 
     /// When the backup was made, in seconds since 1970.
+    #[must_use]
     pub fn created(&self) -> u64 {
         self.created.as_second().try_into().unwrap_or(0)
     }
 
     /// Everything in the backup.
+    #[must_use]
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
@@ -1196,7 +1202,7 @@ mod tests {
                 .files
                 .contains(&(SECRET.to_owned(), State::Different))
         );
-        assert!(comparison.not_in_backup.is_empty());
+        assert_eq!(comparison.not_in_backup, [] as [String; 0]);
         let items = [SECRET.to_owned()];
         let error = backup.restore(&here, &items, Existing::Keep).unwrap_err();
         assert!(matches!(&error, BackupError::Exists(files) if files == &[PUBLIC]));

@@ -151,7 +151,7 @@ fn wrong_pin_is_reported_and_leaves_no_file() {
     };
     let error = keys.create(&store, &new, None).unwrap_err();
     assert!(matches!(error, FidoError::WrongPin), "{error}");
-    assert!(store.list().unwrap().is_empty());
+    assert_eq!(store.list().unwrap(), [] as [km_ssh::store::KeyEntry; 0]);
 }
 
 #[test]

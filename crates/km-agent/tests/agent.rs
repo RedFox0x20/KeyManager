@@ -336,7 +336,10 @@ fn ssh_add_manages_the_agent() {
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         assert!(String::from_utf8_lossy(&listed.stdout).contains(&fingerprint));
         assert!(agent.run("ssh-add", "-d id", b"").status.success());
-        assert!(agent.client().status().unwrap().keys.is_empty());
+        assert_eq!(
+            agent.client().status().unwrap().keys,
+            [] as [km_agent::client::HeldKey; 0]
+        );
     }
 }
 
@@ -418,7 +421,7 @@ fn key_that_is_added_again_keeps_its_limits() {
         agent
             .client()
             .add_ssh("id", &key, None, policy, None)
-            .unwrap()
+            .unwrap();
     };
     add(policy);
     let added = agent.run("ssh-add", "-t 5000 id", b"");
@@ -447,7 +450,10 @@ fn key_disappears_when_its_time_is_over() {
     agent.add(SshAlgorithm::Ed25519, policy);
     assert_eq!(agent.client().status().unwrap().keys.len(), 1);
     std::thread::sleep(Duration::from_millis(1100));
-    assert!(agent.client().status().unwrap().keys.is_empty());
+    assert_eq!(
+        agent.client().status().unwrap().keys,
+        [] as [km_agent::client::HeldKey; 0]
+    );
 }
 
 #[test]
@@ -760,7 +766,10 @@ fn ssh_add_manages_certificates() {
         assert!(tested.status.success(), "{algorithm}: {tested:?}");
         let removed = agent.run("ssh-add", "-d id", b"");
         assert!(!complains(&removed), "{algorithm}: {removed:?}");
-        assert!(agent.client().status().unwrap().keys.is_empty());
+        assert_eq!(
+            agent.client().status().unwrap().keys,
+            [] as [km_agent::client::HeldKey; 0]
+        );
     }
 }
 
@@ -805,7 +814,7 @@ fn certificate_in_the_agent_logs_in() {
     let mut add = |certificate, policy| {
         client
             .add_ssh("id", &key, certificate, policy, None)
-            .unwrap()
+            .unwrap();
     };
     add(Some(certificate.as_str()), Policy::default());
     let output = server.log_in(&agent, "");
@@ -905,7 +914,7 @@ fn keys_of_another_agent_are_offered_too() {
     assert_eq!(output.stdout, b"welcome\n", "{output:?}");
     let mut client = agent.client();
     let status = client.status().unwrap();
-    assert!(status.keys.is_empty());
+    assert_eq!(status.keys, [] as [km_agent::client::HeldKey; 0]);
     let counts: Vec<_> = status.others.iter().map(|other| other.keys).collect();
     assert_eq!(counts, [Some(1), None]);
     client.leave(&other.socket).unwrap();
@@ -917,7 +926,10 @@ fn keys_of_another_agent_are_offered_too() {
     let password = SecretString::from("secret");
     client.lock(&password).unwrap();
     assert!(!agent.signs("git"));
-    assert!(client.status().unwrap().others.is_empty());
+    assert_eq!(
+        client.status().unwrap().others,
+        [] as [km_agent::client::OtherAgent; 0]
+    );
     client.unlock(&password).unwrap();
     assert!(agent.run("ssh-add", "-D", b"").status.success());
     assert!(!agent.signs("git"));
@@ -965,7 +977,10 @@ fn other_agent_learns_for_whom_a_connection_is() {
         assert!(output.status.success(), "{output:?}");
     };
     add("-H wrong -h example.org id");
-    assert!(agent.client().status().unwrap().keys.is_empty());
+    assert_eq!(
+        agent.client().status().unwrap().keys,
+        [] as [km_agent::client::HeldKey; 0]
+    );
     assert!(!server.log_in(&agent, "").status.success());
     assert!(agent.run("ssh-add", "-D", b"").status.success());
     let place = format!("[127.0.0.1]:{}", server.port);
@@ -1074,7 +1089,10 @@ fn security_key_is_left_to_an_agent_that_can_use_it() {
     assert!(made.status.success(), "{made:?}");
     let added = run("ssh-add", &["id_sk"]);
     assert!(added.status.success(), "{added:?}");
-    assert!(agent.client().status().unwrap().keys.is_empty());
+    assert_eq!(
+        agent.client().status().unwrap().keys,
+        [] as [km_agent::client::HeldKey; 0]
+    );
     let tested = run("ssh-add", &["-T", "id_sk.pub"]);
     assert!(tested.status.success(), "{tested:?}");
     // Without help, a key that can never sign must not seem to be added.
@@ -1229,7 +1247,10 @@ fn token_signs_until_it_is_removed() {
         return;
     };
     assert!(!ssh_add_token(&agent, &["-s", &library], "654321"));
-    assert!(agent.client().status().unwrap().keys.is_empty());
+    assert_eq!(
+        agent.client().status().unwrap().keys,
+        [] as [km_agent::client::HeldKey; 0]
+    );
 
     assert!(ssh_add_token(&agent, &["-c", "-s", &library], "123456"));
     let held = agent.client().status().unwrap().keys.remove(0);
@@ -1250,7 +1271,10 @@ fn token_signs_until_it_is_removed() {
     assert_eq!(held[0].policy.approval, Approval::Ask);
 
     assert!(ssh_add_token(&agent, &["-e", &library], ""));
-    assert!(agent.client().status().unwrap().keys.is_empty());
+    assert_eq!(
+        agent.client().status().unwrap().keys,
+        [] as [km_agent::client::HeldKey; 0]
+    );
     assert!(!sign_with(&agent, "token.pub", "git").status.success());
 }
 
@@ -1301,11 +1325,11 @@ fn forgotten_key_returns_after_one_question() {
         .add_ssh("id", &key, None, policy, Some(&file))
         .unwrap();
     assert!(agent.signs("git"));
-    assert!(agent.unlocked().is_empty());
+    assert_eq!(agent.unlocked(), [] as [bool; 0]);
     wait_until("the time of the key is over", || agent.is_waiting());
     // The limits hold before anybody is asked.
     assert!(!agent.signs("file"));
-    assert!(agent.unlocked().is_empty());
+    assert_eq!(agent.unlocked(), [] as [bool; 0]);
     agent.types(&["guess", "secret"]);
     assert!(agent.signs("git"));
     assert!(!agent.is_waiting());
@@ -1339,7 +1363,7 @@ fn forgotten_key_without_a_passphrase_needs_an_approval() {
     assert!(agent.signs("git"));
     assert!(agent.signs("git"));
     assert_eq!(agent.questions(), 3);
-    assert!(agent.unlocked().is_empty());
+    assert_eq!(agent.unlocked(), [] as [bool; 0]);
 }
 
 #[test]

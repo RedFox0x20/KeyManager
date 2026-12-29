@@ -248,16 +248,19 @@ impl Certificate {
     }
 
     /// The certificate in DER format.
+    #[must_use]
     pub fn der(&self) -> &[u8] {
         &self.der
     }
 
     /// The certificate as text in PEM format.
+    #[must_use]
     pub fn to_pem(&self) -> String {
         crate::cms::encode_pem(LABEL, &self.der)
     }
 
     /// SHA-256 of the certificate in hexadecimal digits.
+    #[must_use]
     pub fn fingerprint(&self) -> String {
         hex(digest(&SHA256, &self.der).as_ref())
     }
@@ -272,6 +275,7 @@ impl Certificate {
     }
 
     /// Whether it is within its validity at a time.
+    #[must_use]
     pub const fn is_valid_at(&self, time: u64) -> bool {
         self.not_before <= time && time <= self.not_after
     }
@@ -471,6 +475,7 @@ pub(crate) fn apply(revocation: &Revocation, trust: Trust) -> Trust {
 ///
 /// A certificate among the authorities is trusted itself, but it can vouch for
 /// others only if it may sign certificates.
+#[must_use]
 pub fn check(
     certificate: &Certificate,
     others: &[Certificate],
@@ -549,6 +554,7 @@ impl Authorities {
     }
 
     /// The usual place below the data directory of the application.
+    #[must_use]
     pub fn below(data: &Path) -> Self {
         Self::new(data.join("trusted-authorities.pem"))
     }

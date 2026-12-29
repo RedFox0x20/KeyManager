@@ -72,6 +72,7 @@ pub fn sign(key: &PrivateKey, namespace: &str, data: impl Read) -> Result<String
 }
 
 /// Whether a file starts like an SSH signature.
+#[must_use]
 pub fn is_signature(start: &[u8]) -> bool {
     start.trim_ascii_start().starts_with(HEADER.as_bytes())
 }
@@ -237,6 +238,7 @@ impl AllowedSigners {
     }
 
     /// Names of the people who may sign with the key of a signature.
+    #[must_use]
     pub fn names(&self, checked: &Checked) -> Vec<&str> {
         self.names_at(checked, Timestamp::now())
     }

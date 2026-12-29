@@ -41,6 +41,7 @@ impl Algorithm {
     pub const ALL: &[Self] = &[Self::Ed25519, Self::SlhDsa];
 
     /// Stable name for the command line and JSON output.
+    #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
             Self::Ed25519 => "ed25519",
@@ -49,6 +50,7 @@ impl Algorithm {
     }
 
     /// Name shown to the user.
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Ed25519 => "Ed25519",
@@ -57,6 +59,7 @@ impl Algorithm {
     }
 
     /// Resistance to quantum computers.
+    #[must_use]
     pub const fn strength(self) -> Strength {
         match self {
             Self::Ed25519 => Strength::Classical,
@@ -65,6 +68,7 @@ impl Algorithm {
     }
 
     /// One sentence that helps the user choose.
+    #[must_use]
     pub const fn note(self) -> &'static str {
         match self {
             Self::Ed25519 => {
@@ -75,6 +79,7 @@ impl Algorithm {
     }
 
     /// Usual extension of the signatures.
+    #[must_use]
     pub fn extension(self) -> &'static str {
         KeyAlgorithm::from(self)
             .signature_suffix()
@@ -124,21 +129,25 @@ impl PublicKey {
     }
 
     /// Short number that signatures refer to. It proves nothing.
+    #[must_use]
     pub fn id(&self) -> String {
         id(self.0.keynum())
     }
 
     /// The key in one line.
+    #[must_use]
     pub fn line(&self) -> String {
         self.0.to_base64()
     }
 
     /// The kind of key.
+    #[must_use]
     pub fn algorithm(&self) -> Algorithm {
         self.0.algorithm().into()
     }
 
     /// The contents of a public key file.
+    #[must_use]
     pub fn text(&self) -> String {
         let comment = format!("untrusted comment: minisign public key {}", self.id());
         format!("{comment}\n{}\n", self.line())
@@ -161,6 +170,7 @@ fn failed(error: &PError) -> Error {
 
 impl PrivateKey {
     /// The kind of key.
+    #[must_use]
     pub fn algorithm(&self) -> Algorithm {
         self.0.algorithm().into()
     }
@@ -198,6 +208,7 @@ impl PrivateKey {
 pub struct Signature(SignatureBox);
 
 /// Whether a file starts like a signature or key of minisign.
+#[must_use]
 pub fn is_signature(start: &[u8]) -> bool {
     start.starts_with(b"untrusted comment: ")
 }
@@ -214,16 +225,19 @@ impl Signature {
     }
 
     /// Number of the key that signed, according to the signature.
+    #[must_use]
     pub fn key_id(&self) -> String {
         id(self.0.keynum())
     }
 
     /// The comment of the signer. Only a valid signature proves it.
+    #[must_use]
     pub fn trusted_comment(&self) -> String {
         self.0.trusted_comment().unwrap_or_default()
     }
 
     /// The time in the usual form of the comment, in seconds since 1970.
+    #[must_use]
     pub fn created(&self) -> Option<u64> {
         let comment = self.trusted_comment();
         let time = comment.strip_prefix("timestamp:")?;
@@ -259,6 +273,7 @@ pub struct Entry {
 pub struct Keys(Shelf);
 
 /// Whether the text of a key file is a private key.
+#[must_use]
 pub fn is_private(text: &str) -> bool {
     let line = text.trim().lines().next_back().unwrap_or_default();
     // Private keys are more than twice as long as public ones.
@@ -270,6 +285,7 @@ fn unprotected(text: &str) -> Result<minisign::SecretKey, PError> {
 }
 
 /// Whether the text of a key file is a private key with a passphrase.
+#[must_use]
 pub fn is_protected(text: &str) -> bool {
     is_private(text) && unprotected(text).is_err()
 }

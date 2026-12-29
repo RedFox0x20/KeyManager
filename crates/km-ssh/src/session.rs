@@ -64,6 +64,7 @@ pub struct Client {
 
 impl Client {
     /// Uses the configuration OpenSSH finds itself.
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -181,6 +182,7 @@ pub struct TestReport {
 
 impl TestReport {
     /// Whether the connection is protected against quantum computers.
+    #[must_use]
     pub fn is_quantum_safe(&self) -> Option<bool> {
         self.key_exchange
             .as_ref()

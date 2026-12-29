@@ -348,7 +348,10 @@ fn stored_public_key_is_linked_to_its_card() {
     let public = store.export_public(&key.info.fingerprint).unwrap();
     let other = KeyStore::new(sandbox.path().join("other"));
     let info = open(&cards).info().unwrap();
-    assert!(card::link(&info, &other).unwrap().is_empty());
+    assert_eq!(
+        card::link(&info, &other).unwrap(),
+        [] as [km_pgp::store::KeyEntry; 0]
+    );
     other.import(public.as_bytes()).unwrap();
     other
         .generate(PgpProfile::GnupgCompatible, "Someone else", None, None)

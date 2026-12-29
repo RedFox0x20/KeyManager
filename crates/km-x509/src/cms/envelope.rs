@@ -129,11 +129,13 @@ impl Recipient {
     }
 
     /// The certificate.
+    #[must_use]
     pub const fn certificate(&self) -> &Certificate {
         &self.certificate
     }
 
     /// Whether a quantum computer could open messages for this recipient.
+    #[must_use]
     pub const fn strength(&self) -> Strength {
         match self.method {
             Method::MlKem(_) => Strength::PostQuantum,
@@ -143,6 +145,7 @@ impl Recipient {
 
     /// Whether the certificate says that its key is for encryption. One
     /// without this restriction is for everything.
+    #[must_use]
     pub fn is_meant_for_encryption(&self) -> bool {
         use x509_parser::prelude::{FromDer, X509Certificate};
         let Ok((_, parsed)) = X509Certificate::from_der(self.certificate.der()) else {
@@ -772,11 +775,13 @@ impl Envelope {
     }
 
     /// Whether changes to the contents are noticed when it is opened.
+    #[must_use]
     pub const fn is_authenticated(&self) -> bool {
         self.authentication.is_some()
     }
 
     /// Whether the owner of a certificate can open it.
+    #[must_use]
     pub fn is_for(&self, certificate: &Certificate) -> bool {
         Recipient::new(certificate.clone()).is_ok_and(|recipient| {
             self.recipients

@@ -87,6 +87,7 @@ impl SimulatedCards {
 
     /// Cards that remember their contents in a file. A new file starts with one
     /// empty card.
+    #[must_use]
     pub fn in_file(file: PathBuf) -> Self {
         let cards = std::fs::read(&file).ok();
         let cards = cards.and_then(|data| serde_json::from_slice(&data).ok());
@@ -98,6 +99,7 @@ impl SimulatedCards {
     }
 
     /// Remaining tries of the first card.
+    #[must_use]
     pub fn tries(&self, kind: PinKind) -> u8 {
         let index = usize::from(kind == PinKind::Admin);
         lock(&self.cards)

@@ -125,6 +125,7 @@ fn squeeze(line: &str) -> String {
 
 /// Text with numbered lines and a check at the end of each one, so that
 /// mistakes are found when someone types it.
+#[must_use]
 pub fn listing(text: &str) -> Zeroizing<String> {
     let mut output = Zeroizing::new(String::with_capacity(text.len() * 2));
     let mut count = 0;

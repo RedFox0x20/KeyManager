@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 /// Finds a program on `PATH`.
+#[must_use]
 pub fn find_tool(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
@@ -31,6 +32,7 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
 /// # Panics
 /// Panics when a tool is missing and `KM_REQUIRE_INTEROP=1` is set, as it is in
 /// the development shell, so a cross-check is never skipped unnoticed there.
+#[must_use]
 pub fn have_tools(names: &[&str]) -> bool {
     let setting = std::env::var("KM_REQUIRE_INTEROP");
     if setting.as_deref() == Ok("0") {
@@ -81,6 +83,7 @@ impl Default for Sandbox {
 
 impl Sandbox {
     /// Creates an empty home directory only the current user can open.
+    #[must_use]
     pub fn new() -> Self {
         // Kept short: gpg-agent puts sockets here, and their paths are limited
         // to about 100 bytes.
@@ -89,6 +92,7 @@ impl Sandbox {
     }
 
     /// The sandbox directory.
+    #[must_use]
     pub fn path(&self) -> &Path {
         self.dir.path()
     }
@@ -106,6 +110,7 @@ impl Sandbox {
     }
 
     /// Prepares a command that sees only this home directory.
+    #[must_use]
     pub fn command(&self, tool: &str) -> Command {
         let program = find_tool(tool).unwrap_or_else(|| panic!("{tool} not found"));
         let mut command = Command::new(program);

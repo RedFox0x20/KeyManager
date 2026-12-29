@@ -90,6 +90,7 @@ pub enum Trust {
 
 impl Trust {
     /// Name for people.
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Unknown => "Not verified",
@@ -113,6 +114,7 @@ pub enum Kind {
 
 impl Kind {
     /// Name for people.
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::OpenPgp => "OpenPGP",
@@ -168,6 +170,7 @@ impl ContactKey {
     }
 
     /// Refers to a key in the OpenPGP key store.
+    #[must_use]
     pub fn open_pgp(fingerprint: &str, source: &str) -> Self {
         Self::new(Kind::OpenPgp, fingerprint.to_owned(), source)
     }
@@ -351,6 +354,7 @@ impl Book {
     }
 
     /// All people, sorted by name.
+    #[must_use]
     pub fn contacts(&self) -> &[Contact] {
         &self.contacts
     }
@@ -396,12 +400,14 @@ impl Book {
     }
 
     /// The person with exactly this name.
+    #[must_use]
     pub fn named(&self, name: &str) -> Option<&Contact> {
         let name = name.trim().to_lowercase();
         self.contacts.iter().find(|c| c.name.to_lowercase() == name)
     }
 
     /// The person with exactly this mail address.
+    #[must_use]
     pub fn with_address(&self, address: &str) -> Option<&Contact> {
         self.contacts.iter().find(|contact| {
             contact
@@ -412,6 +418,7 @@ impl Book {
     }
 
     /// The person who has a key, and the key.
+    #[must_use]
     pub fn owner(&self, kind: Kind, id: &str) -> Option<(&Contact, &ContactKey)> {
         self.contacts.iter().find_map(|contact| {
             let mut keys = contact.keys.iter();

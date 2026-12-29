@@ -173,6 +173,7 @@ pub struct Loaded {
 }
 
 /// Whether a private key works only together with a security key.
+#[must_use]
 pub fn is_security_key(key: &PrivateKey) -> bool {
     use ssh_key::Algorithm;
     matches!(

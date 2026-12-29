@@ -385,7 +385,10 @@ fn removed_key_is_not_offered_again() {
             .status
             .success()
     );
-    assert!(agent.client().status().unwrap().keys.is_empty());
+    assert_eq!(
+        agent.client().status().unwrap().keys,
+        [] as [km_agent::client::HeldKey; 0]
+    );
     // Until the user adds it.
     let passphrase = SecretString::from("secret");
     let mut client = agent.client();

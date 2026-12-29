@@ -142,6 +142,7 @@ impl Account {
 
     /// Examines the account of the user on this computer. `system` is the root
     /// of the file system.
+    #[must_use]
     pub fn here(system: &Path, home: &Path, own_list: &Path, user: &str) -> Self {
         let folder = system.join("etc/ssh");
         let mut files: Vec<_> = std::fs::read_dir(folder.join("sshd_config.d"))
@@ -176,11 +177,13 @@ impl Account {
 
     /// Whether a key has an effect once it is added to the list in the home
     /// directory, and the list may be changed.
+    #[must_use]
     pub const fn takes_keys(&self) -> bool {
         self.reads_own_list && !self.is_in_nix_store
     }
 
     /// Whether one of the lists here that the server reads has the key already.
+    #[must_use]
     pub fn knows_here(&self, public_key: &str) -> bool {
         let Ok(key) = PublicKey::from_openssh(public_key.trim()) else {
             return false;
@@ -194,6 +197,7 @@ impl Account {
     }
 
     /// Tells how to add a key where we cannot do it. `place` names the computer.
+    #[must_use]
     pub fn instructions(&self, place: &str, public_key: &str) -> String {
         let key = public_key.trim();
         let mut text = String::new();

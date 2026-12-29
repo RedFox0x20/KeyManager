@@ -177,6 +177,7 @@ fn is_simple_text(data: &[u8]) -> bool {
 
 /// Makes a part of a mail out of a file. This is what gets signed or
 /// encrypted.
+#[must_use]
 pub fn part(data: &[u8]) -> Vec<u8> {
     if is_simple_text(data) {
         let mut output = b"Content-Type: text/plain; charset=utf-8\r\n\r\n".to_vec();
@@ -195,6 +196,7 @@ pub fn part(data: &[u8]) -> Vec<u8> {
 
 /// Takes the file out of a part of a mail. `None` if it is no such part, or
 /// has parts of its own.
+#[must_use]
 pub fn contents(part: &[u8]) -> Option<Vec<u8>> {
     let part = Part::parse(part)?;
     part.header("content-type")?;
@@ -231,6 +233,7 @@ pub fn write(message: &[u8]) -> Result<String, CmsError> {
 
 /// Writes a mail with a readable part and the signature over it. `hash` is
 /// the function that the signature uses, see [`super::Signer::mail_hash`].
+#[must_use]
 pub fn write_signed(part: &[u8], signature: &[u8], hash: &str) -> Vec<u8> {
     let time = SystemTime::now().duration_since(UNIX_EPOCH);
     let time = time.map_or(0, |time| time.as_nanos());

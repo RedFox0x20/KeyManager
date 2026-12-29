@@ -45,6 +45,7 @@ pub struct AgentKey {
 }
 
 /// Where the agent is that SSH programs started from here use.
+#[must_use]
 pub fn socket() -> Option<PathBuf> {
     match std::env::var_os("SSH_AUTH_SOCK").filter(|socket| !socket.is_empty()) {
         Some(socket) => Some(socket.into()),

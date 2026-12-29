@@ -239,6 +239,7 @@ impl Login {
     /// Whether the server runs the commands that we send. This does not cover a
     /// `ForceCommand` in the configuration of the server, which it never tells
     /// and which holds for every login to the account.
+    #[must_use]
     pub const fn commands(&self) -> Commands {
         self.commands
     }

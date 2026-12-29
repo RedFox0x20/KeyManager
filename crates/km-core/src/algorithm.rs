@@ -21,6 +21,7 @@ pub enum Strength {
 
 impl Strength {
     /// Name shown to the user.
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::PostQuantum => "Post-quantum",
@@ -30,6 +31,7 @@ impl Strength {
     }
 
     /// Stable name for JSON output.
+    #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
             Self::PostQuantum => "post-quantum",
@@ -39,6 +41,7 @@ impl Strength {
     }
 
     /// Whether the algorithm protects against quantum computers.
+    #[must_use]
     pub const fn is_quantum_safe(self) -> bool {
         !matches!(self, Self::Classical)
     }
@@ -169,6 +172,7 @@ impl CertAlgorithm {
     ];
 
     /// Whether the key can sign. The others can only encrypt.
+    #[must_use]
     pub const fn can_sign(self) -> bool {
         !matches!(self, Self::MlKem768 | Self::MlKem1024)
     }

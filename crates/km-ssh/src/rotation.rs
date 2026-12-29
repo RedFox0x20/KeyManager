@@ -197,6 +197,7 @@ impl Rotation {
 
     /// Whether every host works without the old key. Without any host, nobody
     /// knows, so this is false.
+    #[must_use]
     pub fn is_finished(&self) -> bool {
         !self.hosts.is_empty() && self.hosts.iter().all(|host| host.step == Step::Finished)
     }

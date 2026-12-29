@@ -34,6 +34,7 @@ impl Algorithm {
     pub const ALL: &[Self] = &[Self::Hybrid, Self::X25519];
 
     /// Stable name for the command line and JSON output.
+    #[must_use]
     pub const fn id(self) -> &'static str {
         match self {
             Self::Hybrid => "mlkem768-x25519",
@@ -42,6 +43,7 @@ impl Algorithm {
     }
 
     /// Name shown to the user.
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Hybrid => "ML-KEM-768 + X25519",
@@ -50,6 +52,7 @@ impl Algorithm {
     }
 
     /// Resistance to quantum computers.
+    #[must_use]
     pub const fn strength(self) -> Strength {
         match self {
             Self::Hybrid => Strength::Hybrid,
@@ -58,6 +61,7 @@ impl Algorithm {
     }
 
     /// One sentence that helps the user choose.
+    #[must_use]
     pub const fn note(self) -> &'static str {
         match self {
             Self::Hybrid => "Needs age 1.3 or compatible software.",
@@ -126,6 +130,7 @@ impl Recipient {
     }
 
     /// The kind of key.
+    #[must_use]
     pub const fn algorithm(&self) -> Algorithm {
         match self.0 {
             PublicKey::Hybrid(_) => Algorithm::Hybrid,
@@ -180,6 +185,7 @@ impl fmt::Debug for Identity {
 impl Identity {
     /// Creates a private key.
     #[expect(deprecated, reason = "older software understands nothing else")]
+    #[must_use]
     pub fn generate(algorithm: Algorithm) -> Self {
         Self(match algorithm {
             Algorithm::Hybrid => PrivateKey::Hybrid(Box::new(pq::Identity::generate())),
@@ -216,6 +222,7 @@ impl Identity {
     }
 
     /// The matching public key.
+    #[must_use]
     pub fn recipient(&self) -> Recipient {
         Recipient(match &self.0 {
             PrivateKey::Hybrid(key) => PublicKey::Hybrid(Box::new(key.to_public())),
@@ -224,6 +231,7 @@ impl Identity {
     }
 
     /// The kind of key.
+    #[must_use]
     pub const fn algorithm(&self) -> Algorithm {
         match self.0 {
             PrivateKey::Hybrid(_) => Algorithm::Hybrid,
@@ -272,6 +280,7 @@ pub fn check_mix<'a>(
 
 impl Audience {
     /// Whether a quantum computer could open the file later.
+    #[must_use]
     pub fn is_quantum_safe(&self) -> bool {
         match self {
             Self::Recipients(keys) => keys
@@ -347,6 +356,7 @@ pub fn encrypt(
 }
 
 /// Whether a file starts like one of age.
+#[must_use]
 pub fn is_encrypted(start: &[u8]) -> bool {
     start.starts_with(MAGIC) || start.trim_ascii_start().starts_with(ARMOR)
 }
@@ -576,7 +586,7 @@ mod tests {
                 let file = sealed(&audience, size % 2 == 0, &data);
                 assert!(!Sealed::read(&file[..]).unwrap().opens_with(&other).unwrap());
                 for key in [a, b] {
-                    assert!(open(&file, &Opener::Identity(key)).unwrap() == data);
+                    assert_eq!(open(&file, &Opener::Identity(key)).unwrap(), data);
                 }
                 let error = open(&file, &Opener::Identity(other)).unwrap_err();
                 assert!(matches!(error, Error::NoMatchingKey), "{error}");
@@ -625,7 +635,7 @@ mod tests {
             let audience = Audience::Recipients(vec![key.recipient()]);
             let file = sealed(&audience, false, &data);
             let opener = Opener::Identity(key);
-            assert!(open(&file, &opener).unwrap() == data);
+            assert_eq!(open(&file, &opener).unwrap(), data);
             let header = file.windows(4).position(|w| w == b"\n---").unwrap();
             let places = [
                 0,

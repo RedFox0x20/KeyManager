@@ -259,6 +259,7 @@ pub fn parse_lifetime(text: &str) -> Result<Duration, AuthorityError> {
 
 /// Where OpenSSH looks for the certificate of a key: `id-cert.pub` for the
 /// files `id` and `id.pub`.
+#[must_use]
 pub fn certificate_path(key_file: &Path) -> PathBuf {
     let mut path = match key_file.extension() {
         Some(ending) if ending == "pub" => key_file.with_extension(""),
@@ -271,6 +272,7 @@ pub fn certificate_path(key_file: &Path) -> PathBuf {
 
 /// The certificate that `ssh` and `ssh-add` use together with a key, if there
 /// is one that a server could accept now.
+#[must_use]
 pub fn certificate_for(key: &crate::store::KeyEntry, now: u64) -> Option<Certificate> {
     let text = std::fs::read_to_string(certificate_path(&key.path)).ok()?;
     let certificate = Certificate::parse(&text).ok()?;
@@ -381,6 +383,7 @@ impl Certificate {
     }
 
     /// Whether it can be used at the given time, unless it was revoked.
+    #[must_use]
     pub const fn status(&self, now: u64) -> Status {
         if now < self.valid_after {
             Status::NotYetValid
@@ -426,6 +429,7 @@ pub struct Setup {
 impl Authority {
     /// The lines that make servers and users rely on this authority. `hosts` is
     /// a pattern such as `*.example.org`.
+    #[must_use]
     pub fn setup(&self, hosts: &str) -> Setup {
         let name = &self.name;
         // Files of this name exist for the default algorithms of OpenSSH.
