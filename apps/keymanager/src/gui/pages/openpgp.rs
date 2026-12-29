@@ -7,7 +7,7 @@ use crate::dates;
 use crate::gui::commands::Intent;
 use crate::gui::widgets::{
     Action, NewPassphrase, SecretInput, buttons, card, dialog as dialog_window, page_header,
-    primary_button, search_field, strength_badge, text_field,
+    primary_button, search_field, secret_text, strength_badge, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
@@ -742,13 +742,12 @@ fn import(
     text_field(ui, "File", path, "/path/to/key.asc");
     let caption = ui.label("Or paste the key here");
     ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
-        ui.add(
-            egui::TextEdit::multiline(text)
-                .code_editor()
-                .desired_rows(6)
-                .desired_width(f32::INFINITY),
-        )
-        .labelled_by(caption.id);
+        let field = egui::TextEdit::multiline(text)
+            .code_editor()
+            .desired_rows(6)
+            .desired_width(f32::INFINITY);
+        // It can be a secret key.
+        secret_text(ui, field).labelled_by(caption.id);
     });
     ui.checkbox(mine, "If there is a secret key in it, it is my own");
     let ready = !path.trim().is_empty() || !text.trim().is_empty();

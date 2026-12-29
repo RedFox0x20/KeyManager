@@ -9,7 +9,7 @@ use crate::backups::{
 use crate::dates;
 use crate::gui::commands::Intent;
 use crate::gui::widgets::{
-    SecretInput, card, page_header, primary_button, scroll_to_card, text_field,
+    SecretInput, card, page_header, primary_button, scroll_to_card, secret_text, text_field,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
@@ -34,6 +34,8 @@ const CREATE: &str = "Create a backup";
 const RESTORE: &str = "Check or restore a backup";
 const PRINT: &str = "Print one key";
 const TYPE_IN: &str = "Type in a key from paper";
+const SHARES: &str = "Shares, each on its own line";
+const LINES: &str = "All lines of the page, with their numbers and check characters";
 
 /// A path in the home directory, where backups are not among the keys.
 fn at_home(paths: &Paths, name: &str) -> String {
@@ -396,15 +398,13 @@ impl Backup {
             ui.selectable_value(&mut self.with_shares, true, "Shares");
         });
         let has_secret = if self.with_shares {
-            let caption = ui.label("Shares, each on its own line");
-            ui.add(
-                TextEdit::multiline(&mut *self.shares)
-                    .code_editor()
-                    .hint_text("KMS-…")
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(4),
-            )
-            .labelled_by(caption.id);
+            let caption = ui.label(SHARES);
+            let field = TextEdit::multiline(&mut *self.shares)
+                .code_editor()
+                .hint_text("KMS-…")
+                .desired_width(f32::INFINITY)
+                .desired_rows(4);
+            secret_text(ui, field).labelled_by(caption.id);
             !self.shares.trim().is_empty()
         } else {
             self.secret.show(ui, "Passphrase of the backup");
@@ -654,15 +654,12 @@ impl Backup {
     }
 
     fn typing_card(&mut self, ui: &mut Ui, shared: &mut Shared) {
-        let label = "All lines of the page, with their numbers and check characters";
-        let caption = ui.label(label);
-        ui.add(
-            TextEdit::multiline(&mut *self.typed)
-                .code_editor()
-                .desired_width(f32::INFINITY)
-                .desired_rows(4),
-        )
-        .labelled_by(caption.id);
+        let caption = ui.label(LINES);
+        let field = TextEdit::multiline(&mut *self.typed)
+            .code_editor()
+            .desired_width(f32::INFINITY)
+            .desired_rows(4);
+        secret_text(ui, field).labelled_by(caption.id);
         let caption = ui.label("Save the key as");
         ui.add(
             TextEdit::singleline(&mut self.typed_file)
@@ -683,5 +680,38 @@ impl Backup {
                 Err(error) => shared.notices.error(format!("{error:#}")),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::pages::testing::{open, wait};
+    use egui::Role;
+    use egui::text_edit::TextEditState;
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn typed_secrets_are_not_kept_for_undoing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = open(Page::Backup, Paths::below(dir.path()));
+        harness.state_mut().backup.with_shares = true;
+        wait(&mut harness, |h| h.query_by_label(SHARES).is_some());
+        for label in [SHARES, LINES] {
+            let field = harness.get_by_role_and_label(Role::MultilineTextInput, label);
+            field.focus();
+            harness.run_steps(2);
+            for text in ["KMS-1", "KMS-2"] {
+                harness.event(egui::Event::Text(text.to_owned()));
+                // The history grows only after a second without changes.
+                harness.run_steps(100);
+            }
+            let id = harness.ctx.memory(egui::Memory::focused).unwrap();
+            let state = TextEditState::load(&harness.ctx, id).unwrap();
+            let now = (egui::text::CCursorRange::default(), String::new());
+            assert!(!state.undoer().has_undo(&now), "{label}");
+        }
+        let backup = &harness.state().backup;
+        assert!(backup.shares.contains("KMS-2") && backup.typed.contains("KMS-2"));
     }
 }

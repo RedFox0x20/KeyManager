@@ -166,14 +166,10 @@ impl Default for SecretInput {
 impl SecretInput {
     pub fn show(&mut self, ui: &mut Ui, label: &str) -> Response {
         let caption = ui.label(label);
-        let mut output = egui::TextEdit::singleline(&mut *self.0)
+        let field = egui::TextEdit::singleline(&mut *self.0)
             .password(true)
-            .desired_width(260.0)
-            .show(ui);
-        // Otherwise the undo history keeps every version of the passphrase.
-        output.state.clear_undoer();
-        output.state.store(ui.ctx(), output.response.id);
-        output.response.response.clone().labelled_by(caption.id)
+            .desired_width(260.0);
+        secret_text(ui, field).labelled_by(caption.id)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -188,6 +184,15 @@ impl SecretInput {
     pub fn take(&mut self) -> SecretString {
         SecretString::from(std::mem::take(self).0.as_str())
     }
+}
+
+/// Shows a field whose text is secret. Its undo history would keep every
+/// version of the text, also when the field is gone, so there is none.
+pub fn secret_text(ui: &mut Ui, field: egui::TextEdit<'_>) -> Response {
+    let mut output = field.show(ui);
+    output.state.clear_undoer();
+    output.state.store(ui.ctx(), output.response.id);
+    output.response.response.clone()
 }
 
 /// Text field with a label that assistive technology can read.

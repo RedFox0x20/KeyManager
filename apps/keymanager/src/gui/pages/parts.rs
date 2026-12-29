@@ -4,7 +4,7 @@ use super::Shared;
 use crate::agent_keys::InAgent;
 use crate::cards::{self, OnCard};
 use crate::gui::card_pin::{CardPin, Unlock};
-use crate::gui::widgets::{SecretInput, loaded};
+use crate::gui::widgets::{SecretInput, loaded, secret_text};
 use crate::gui::worker::Task;
 use crate::messages::{Outcome, Report, can_sign, can_sign_somehow, printable};
 use egui::{ComboBox, RichText, TextEdit, Ui};
@@ -414,14 +414,13 @@ pub fn output_box(ui: &mut Ui, label: &str, text: &str, shared: &mut Shared) {
         .max_height(280.0)
         .show(ui, |ui| {
             let mut text = text;
-            ui.add(
-                TextEdit::multiline(&mut text)
-                    .id_salt(label)
-                    .code_editor()
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(4),
-            )
-            .labelled_by(caption.id);
+            let field = TextEdit::multiline(&mut text)
+                .id_salt(label)
+                .code_editor()
+                .desired_width(f32::INFINITY)
+                .desired_rows(4);
+            // Often a decrypted text.
+            secret_text(ui, field).labelled_by(caption.id);
         });
     if ui.button(format!("{}  Copy", icon::COPY)).clicked() {
         ui.ctx().copy_text(text.to_owned());
