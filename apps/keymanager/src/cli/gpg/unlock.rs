@@ -59,8 +59,11 @@ impl Holder {
             return;
         };
         let limits = match &self {
+            // Typed for another reason, for example since the message does not
+            // tell for whom it is.
+            Self::Running(_, Some(held)) if !held.waiting => return,
             // Those of a key that the agent waits for.
-            Self::Running(_, Some(held)) => Some(held.policy.clone()),
+            Self::Running(_, Some(held)) => Some(held.limits()),
             _ => None,
         };
         if limits.is_none() && !settings.agent.keep_openpgp {

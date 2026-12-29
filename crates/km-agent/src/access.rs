@@ -154,6 +154,7 @@ impl Shared {
             fingerprint: key.fingerprint.clone(),
             secret: key.secret.clone(),
             source: key.source.clone(),
+            lapsed: key.lapsed,
             host,
             ask: match key.policy.approval {
                 // Nothing else limits what the other computer asks for.
@@ -229,12 +230,18 @@ impl Shared {
         let (approver, mut request) = (Arc::clone(&self.approver), request.clone());
         let store = KeyStore::new(self.openpgp.clone());
         let (cards, known) = (self.cards.clone(), source.clone());
+        // Otherwise, the question follows anyway.
+        let must_agree = found.lapsed && found.ask.is_none();
         let work = move || {
             let id = request.fingerprint.clone();
             let load =
                 |answer: Option<&_>| keys::load(&source, &id, &store, cards.as_ref(), answer);
             // Without a passphrase, there is nothing to ask.
             let mut loaded = load(None);
+            // But a limit would mean nothing if the key returned by itself.
+            if loaded.is_ok() && must_agree && !approver.approve(&request) {
+                return Err("the use of the key was not approved".to_owned());
+            }
             for wrong in [false, true, true] {
                 request.card = match &loaded {
                     Err(LoadError::Passphrase) => None,
@@ -277,6 +284,8 @@ pub struct Found {
     /// `None` if the passphrase is needed first.
     pub secret: Option<Secret>,
     pub source: Option<Source>,
+    /// Whether the agent forgot it.
+    pub lapsed: bool,
     /// Name of the host to log in to, if the key is limited to some hosts.
     pub host: Option<String>,
     /// Whether to ask, and how long the answer holds.

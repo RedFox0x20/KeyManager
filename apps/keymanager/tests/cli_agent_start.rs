@@ -425,6 +425,38 @@ fn agent_asks_for_programs_that_must_not_ask() {
     assert!(signed.status.success(), "{signed:?}");
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn passphrase_for_a_hidden_recipient_does_not_shorten_the_time() {
+    if !have_tools(&["gpg"]) {
+        return;
+    }
+    let home = Home::new();
+    home.make_protected_key_for_gnupg();
+    let public = home.run("pgp export Me").stdout;
+    home.0.run_ok("gpg", &["--batch", "--import"], &public);
+    let seal = "--batch --trust-model always -R Me --encrypt";
+    let seal: Vec<_> = seal.split(' ').collect();
+    home.0
+        .write("sealed", home.0.run_ok("gpg", &seal, b"hello"));
+    assert!(home.run("agent start").status.success());
+    let added = home.run("agent add --pgp Me --lifetime 10 --passphrase-file pw");
+    assert!(added.status.success(), "{added:?}");
+    // So that what is left differs from the whole time.
+    std::thread::sleep(Duration::from_millis(1100));
+    let mut open = Command::new(env!("CARGO_BIN_EXE_km-gpg"));
+    home.isolate(&mut open);
+    open.args(["-d", "sealed"])
+        .env("KEYMANAGER_PROMPT", "window")
+        .env("KEYMANAGER_TEST_ANSWER", "secret");
+    let opened = open.output().unwrap();
+    assert_eq!(opened.stdout, b"hello", "{opened:?}");
+    let mut client = km_agent::client::Client::connect(&home.socket()).unwrap();
+    let held = client.status().unwrap().keys;
+    let limit = held[0].limits().lifetime;
+    assert_eq!(limit, Some(Duration::from_secs(600)));
+}
+
 #[test]
 fn gpg_uses_the_agent_after_the_setup() {
     if !have_tools(&["gpg", "gpg-agent", "gpgconf"]) {

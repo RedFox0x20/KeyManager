@@ -62,6 +62,9 @@ In the first two cases, the agent still knows which key it was and with which li
 for the passphrase when a program needs the key again. Only keys from `ssh-add` have to be
 added again, because the agent does not know their file.
 
+A key without a passphrase would return by itself, so the agent asks whether the program may use
+it. If nobody can be asked, it refuses.
+
 An OpenPGP key gets into the agent by itself: when git asks for its passphrase, the agent
 keeps the key. If no agent is running, for example after a restart of the computer, signing
 starts one. With `keep_openpgp = false`, neither happens. The PIN of an

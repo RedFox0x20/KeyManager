@@ -143,7 +143,7 @@ pub fn opener(
 pub fn give_back(paths: &Paths, key: &KeyEntry, passphrase: Option<&SecretString>) {
     if let Some((mut client, held)) = find(paths, key).filter(|(_, held)| held.waiting) {
         // If this fails, the user is only asked again.
-        let _ = client.add_pgp(&held.fingerprint, passphrase, held.policy);
+        let _ = client.add_pgp(&held.fingerprint, passphrase, held.limits());
     }
 }
 
@@ -152,6 +152,6 @@ pub fn give_back_pin(paths: &Paths, key: &KeyEntry, place: &OnCard, pin: &Pin) {
     if let Some((mut client, held)) = find(paths, key).filter(|(_, held)| needs_pin(held)) {
         // If this fails, the user is only asked again.
         let id = &held.fingerprint;
-        let _ = client.add_pgp_on_card(id, &place.card, &pin.text, held.policy);
+        let _ = client.add_pgp_on_card(id, &place.card, &pin.text, held.limits());
     }
 }

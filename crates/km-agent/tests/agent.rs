@@ -1312,6 +1312,55 @@ fn forgotten_key_returns_after_one_question() {
 }
 
 #[test]
+fn forgotten_key_without_a_passphrase_needs_an_approval() {
+    if !have_tools(&["ssh-keygen"]) {
+        return;
+    }
+    let agent = Agent::start();
+    let (_, key) = write_locked(&agent.sandbox);
+    let text = key.to_openssh(LineEnding::LF).unwrap();
+    let file = agent.sandbox.write("open", text.as_bytes());
+    let mut client = agent.client();
+    client
+        .add_ssh("id", &key, None, short(1), Some(&file))
+        .unwrap();
+    assert!(agent.signs("git"));
+    assert_eq!(agent.questions(), 0);
+    wait_until("the time of the key is over", || agent.is_waiting());
+    // The user says no, and the next program must ask again.
+    assert!(!agent.signs("git"));
+    assert!(agent.is_waiting());
+    assert!(!agent.signs("git"));
+    assert_eq!(agent.questions(), 2);
+    agent.user.agrees.store(true, Ordering::SeqCst);
+    assert!(agent.signs("git"));
+    assert!(agent.signs("git"));
+    assert_eq!(agent.questions(), 3);
+    assert!(agent.unlocked().is_empty());
+}
+
+#[test]
+fn forgotten_key_that_another_program_adds_keeps_its_time() {
+    if !have_tools(&["ssh-add"]) {
+        return;
+    }
+    let agent = Agent::start();
+    let (_, key) = write_locked(&agent.sandbox);
+    let text = key.to_openssh(LineEnding::LF).unwrap();
+    let file = agent.sandbox.write("open", text.as_bytes());
+    let mut client = agent.client();
+    client
+        .add_ssh("id", &key, None, short(1), Some(&file))
+        .unwrap();
+    wait_until("the time of the key is over", || agent.is_waiting());
+    let added = agent.run("ssh-add", "open", b"");
+    assert!(added.status.success(), "{added:?}");
+    let held = client.status().unwrap().keys;
+    assert!(held[0].policy.lifetime.unwrap() <= Duration::from_secs(1));
+    wait_until("the time is over again", || agent.is_waiting());
+}
+
+#[test]
 fn key_stays_locked_without_the_right_passphrase() {
     if !have_tools(&["ssh-keygen", "ssh-add"]) {
         return;

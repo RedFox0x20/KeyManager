@@ -297,6 +297,9 @@ pub struct Held {
     pub policy: Policy,
     pub expires: Option<Deadline>,
     pub approved: Vec<Approved>,
+    /// Whether its time was over or the user left since the last use. Without a
+    /// passphrase, the user then has to agree before it is read again.
+    pub lapsed: bool,
     /// Whether our own client added it, and so chose its limits.
     pub own: bool,
 }
@@ -514,6 +517,7 @@ impl Held {
             policy: self.policy.clone(),
             expires: self.expires,
             approved: Vec::new(),
+            lapsed: self.lapsed,
             own: self.own,
         })
     }
@@ -543,6 +547,7 @@ impl Held {
             expires: policy.lifetime.and_then(Deadline::after),
             policy,
             approved: Vec::new(),
+            lapsed: false,
             own: true,
         }
     }
@@ -563,7 +568,14 @@ impl Held {
         if old.own {
             self.own = true;
             self.source.clone_from(&old.source);
-            self.expires = match (self.expires, old.expires) {
+            // A forgotten key has no end, but still a limit.
+            let limit = old.policy.lifetime;
+            let end = old.expires.or_else(|| limit.and_then(Deadline::after));
+            self.policy.lifetime = match (self.policy.lifetime, limit) {
+                (Some(new), Some(old)) => Some(new.min(old)),
+                (new, old) => old.or(new),
+            };
+            self.expires = match (self.expires, end) {
                 (Some(new), Some(old)) if new.left() < old.left() => Some(new),
                 (new, old) => old.or(new),
             };
@@ -587,6 +599,7 @@ impl Held {
             openpgp: self.openpgp,
             certificate: self.certificate.clone(),
             policy,
+            lifetime: self.policy.lifetime,
             waiting,
             signs_with: pgp
                 .and_then(|key| Some(key.signer.as_ref()?.part()))
@@ -627,6 +640,7 @@ impl State {
             key.secret = None;
             key.expires = None;
             key.approved.clear();
+            key.lapsed = true;
             key.source.is_some()
         });
     }
@@ -638,6 +652,7 @@ impl State {
             if is_same && key.secret.is_none() {
                 key.secret = Some(secret.clone());
                 key.offered = false;
+                key.lapsed = false;
                 key.expires = key.policy.lifetime.and_then(Deadline::after);
             }
         }

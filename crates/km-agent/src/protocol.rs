@@ -78,6 +78,9 @@ pub struct HeldKey {
     pub certificate: Option<String>,
     /// Limits on its use. The lifetime is what is left of it.
     pub policy: Policy,
+    /// The lifetime that the user chose. An older agent does not tell it.
+    #[serde(default)]
+    pub lifetime: Option<Duration>,
     /// Whether the agent forgot the secret, and asks for the passphrase at the
     /// next use.
     #[serde(default)]
@@ -94,6 +97,18 @@ pub struct HeldKey {
     /// The device that holds the secret, if one does.
     #[serde(default)]
     pub device: Option<String>,
+}
+
+impl HeldKey {
+    /// The limits to add the key with again. What is left of its time would
+    /// otherwise become its limit.
+    #[must_use]
+    pub fn limits(&self) -> Policy {
+        Policy {
+            lifetime: self.lifetime.or(self.policy.lifetime),
+            ..self.policy.clone()
+        }
+    }
 }
 
 /// Another agent whose keys ours offers as well.
@@ -185,5 +200,16 @@ mod tests {
         };
         assert_eq!(status.keys[0].fingerprint, "AB");
         assert!(!status.misses_lock);
+    }
+
+    #[test]
+    fn key_is_added_again_with_its_whole_time() {
+        let text = r#"{"name":"me","algorithm":"openpgp","fingerprint":"AB","openpgp":true,
+            "policy":{"approval":"always","lifetime":{"secs":5,"nanos":0},"only":[]}}"#;
+        let mut key: HeldKey = serde_json::from_str(text).unwrap();
+        // An older agent tells only what is left.
+        assert_eq!(key.limits().lifetime, Some(Duration::from_secs(5)));
+        key.lifetime = Some(Duration::from_secs(600));
+        assert_eq!(key.limits().lifetime, Some(Duration::from_secs(600)));
     }
 }
