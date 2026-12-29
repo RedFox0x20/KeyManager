@@ -1,9 +1,13 @@
 //! Compares subkeys for logging in with what `GnuPG` makes of them.
+// Clippy allows this by itself only in test functions and modules, and this
+// whole file is for tests. A panic there is a failed test and harms nothing.
+#![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use km_pgp::login::usable_login_keys;
 use km_pgp::raw::RawKey;
+use km_pgp::store::KeyStore;
 use km_testkit::{Sandbox, have_tools};
-use pgp::composed::{Deserializable, SignedSecretKey};
+use pgp::composed::SignedSecretKey;
 use pgp::types::KeyDetails as _;
 use signature::{Signer as _, Verifier as _};
 
@@ -13,6 +17,13 @@ fn gpg(sandbox: &Sandbox, arguments: &str) -> Vec<u8> {
     all.push("");
     all.extend(arguments.split(' '));
     sandbox.run_ok("gpg", &all, b"")
+}
+
+/// Reads an exported key like the application does.
+fn import(sandbox: &Sandbox, key: &[u8]) -> SignedSecretKey {
+    let store = KeyStore::new(sandbox.path().join("store"));
+    let key = store.import(key).unwrap().keys.remove(0).key;
+    store.secret_key(&key.info.fingerprint).unwrap()
 }
 
 #[test]
@@ -28,7 +39,7 @@ fn ssh_keys_are_those_that_gnupg_exports() {
         );
         let id = {
             let key = gpg(&sandbox, &format!("--export-secret-keys ={algorithm}"));
-            let key = SignedSecretKey::from_bytes(&key[..]).unwrap();
+            let key = import(&sandbox, &key);
             assert_eq!(usable_login_keys(&key), [] as [km_pgp::login::LoginKey; 0]);
             format!("{:X}", key.fingerprint())
         };
@@ -37,7 +48,7 @@ fn ssh_keys_are_those_that_gnupg_exports() {
             &format!("--quick-add-key {id} {algorithm} auth never"),
         );
         let key = gpg(&sandbox, &format!("--export-secret-keys {id}"));
-        let key = SignedSecretKey::from_bytes(&key[..]).unwrap();
+        let key = import(&sandbox, &key);
         let logins = usable_login_keys(&key);
         assert_eq!(logins.len(), 1, "{algorithm}");
         let theirs = String::from_utf8(gpg(&sandbox, &format!("--export-ssh-key {id}"))).unwrap();

@@ -1,14 +1,15 @@
 //! Reading key files and combining what two files say about the same key.
 
 use crate::edit::{SecretHalf, has_locked, has_open};
-use crate::info::hex;
+use crate::info::{BoundKey as _, hex};
 use crate::key::KeyError;
+use crate::numbers::normalise;
 use pgp::armor::Dearmor;
 use pgp::composed::{PublicOrSecret, SignedKeyDetails, SignedPublicKey, SignedSecretKey};
 use pgp::packet::{Packet, PacketParser, Signature, SignatureType};
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::{BufReader, Read};
+use zeroize::Zeroizing;
 
 /// Contents of a key file.
 #[derive(Debug, Default)]
@@ -45,23 +46,27 @@ fn blocks(data: &[u8]) -> Vec<&[u8]> {
 pub fn read(data: &[u8]) -> Contents {
     let mut contents = Contents::default();
     for block in blocks(data) {
+        // Large enough from the start, so that no copy of a secret is left behind.
+        let mut binary = Zeroizing::new(Vec::new());
         let bytes = if block.starts_with(ARMOR) {
-            let mut bytes = Vec::new();
-            if let Err(error) = Dearmor::new(BufReader::new(block)).read_to_end(&mut bytes) {
+            binary.reserve(block.len());
+            if let Err(error) = Dearmor::new(BufReader::new(block)).read_to_end(&mut binary) {
                 contents.problems.push(error.into());
                 continue;
             }
-            Cow::Owned(bytes)
+            &binary[..]
         } else {
-            Cow::Borrowed(block)
+            block
         };
-        if let Some(Ok(Packet::Signature(signature))) = PacketParser::new(&bytes[..]).next() {
+        let normal = normalise(bytes);
+        let bytes = normal.as_ref().map_or(bytes, |normal| &normal[..]);
+        if let Some(Ok(Packet::Signature(signature))) = PacketParser::new(bytes).next() {
             if signature.typ() == Some(SignatureType::KeyRevocation) {
                 contents.revocations.push(signature);
             }
             continue;
         }
-        match PublicOrSecret::from_bytes_many(&bytes[..]) {
+        match PublicOrSecret::from_bytes_many(bytes) {
             Ok(keys) => {
                 for key in keys {
                     match key {
@@ -165,6 +170,21 @@ fn secrets(key: &SignedSecretKey) -> BTreeSet<String> {
         .collect()
 }
 
+/// Drops secret subkeys that the primary key did not sign and that we do not
+/// have as such. Anyone can put them into a file, where they would make it look
+/// like the more complete one, whose secret parts replace ours.
+fn drop_unproven(new: &mut SignedSecretKey, old: &SignedSecretKey) {
+    let known: BTreeSet<_> = old.secret_subkeys.iter().map(|s| hex(&s.key)).collect();
+    let primary = new.primary_key.public_key();
+    new.secret_subkeys.retain(|subkey| {
+        known.contains(&hex(&subkey.key))
+            || subkey.signatures.iter().any(|signature| {
+                signature.typ() == Some(SignatureType::SubkeyBinding)
+                    && subkey.key.public_key().is_bound(signature, primary)
+            })
+    });
+}
+
 /// A combined key.
 pub struct Merged {
     pub key: PublicOrSecret,
@@ -181,6 +201,7 @@ pub fn merge(old: PublicOrSecret, new: PublicOrSecret) -> Result<Merged, KeyErro
     let mut new_protection = false;
     let key = match (old, new) {
         (PublicOrSecret::Secret(mut old), PublicOrSecret::Secret(mut new)) => {
+            drop_unproven(&mut new, &old);
             let (ours, theirs) = (secrets(&old), secrets(&new));
             if theirs.is_subset(&ours) || (!has_locked(&old) && !has_locked(&new)) {
                 merge_into_secret(&mut old, PublicOrSecret::Secret(new));

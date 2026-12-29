@@ -215,6 +215,21 @@ fn recipients_for_age_are_kept_as_text() {
 }
 
 #[test]
+fn changed_recipient_for_age_needs_confirmation() {
+    let home = Home::new();
+    home.ok(&["contacts", "add", "Ben", "--age", "age1pq1old"]);
+    let change = ["contacts", "add", "Ben", "--age", "age1pq1new"];
+    let message = home.fails(&change);
+    assert!(message.contains("DIFFERENT key"), "{message}");
+    assert_eq!(home.ok(&["contacts", "export", "Ben"]), "age1pq1old\n");
+    // Without keys, there is nothing to ask.
+    home.ok(&["contacts", "add", "Ben", "--address", "ben@example.org"]);
+    home.ok(&[&change[..], &["--yes"]].concat());
+    let text = home.ok(&["contacts", "export", "Ben"]);
+    assert_eq!(text, "age1pq1old\nage1pq1new\n");
+}
+
+#[test]
 fn simultaneous_changes_are_all_kept() {
     let home = Home::new();
     home.write("old", Home::key_of(ANNA));

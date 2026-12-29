@@ -12,7 +12,9 @@ use km_pgp::message::{
 };
 use km_pgp::{Password, SecretKey};
 use km_testkit::{Sandbox, have_tools};
-use pgp::composed::{ArmorOptions, Deserializable, SignedSecretKey};
+use pgp::composed::{ArmorOptions, Deserializable, SignedPublicSubKey, SignedSecretKey};
+use pgp::packet::{PubKeyInner, PublicSubkey};
+use pgp::types::KeyDetails as _;
 use secrecy::SecretString;
 
 const OLD: PgpProfile = PgpProfile::GnupgCompatible;
@@ -181,6 +183,32 @@ fn signature_of_a_revoked_key_is_marked() {
     assert!(matches!(error, MessageError::KeyNotValid(_)), "{error}");
     let error = Recipient::new(&me.to_public_key()).unwrap_err();
     assert!(matches!(error, MessageError::KeyNotValid(_)), "{error}");
+}
+
+/// Anyone can list a key of someone else as a subkey of their own.
+#[test]
+fn signature_counts_for_its_owner_and_not_for_who_claims_the_key() {
+    let (owner, other) = (key(NEW, "Owner"), key(NEW, "Other"));
+    let part = &owner.primary_key;
+    let (algorithm, created) = (part.algorithm(), part.created_at());
+    let public = part.public_params().clone();
+    let inner = PubKeyInner::new(part.version(), algorithm, created, None, public).unwrap();
+    let mut thief = other.to_public_key();
+    thief.public_subkeys.push(SignedPublicSubKey {
+        key: PublicSubkey::from_inner(inner).unwrap(),
+        signatures: Vec::new(),
+    });
+    let signature = sign(&signer(&owner), &b"hello"[..]).unwrap();
+    let check = |keys: &[_]| {
+        let checked = verify(signature.as_bytes(), || Ok(&b"hello"[..]), keys).unwrap();
+        let name = checked[0].signer.as_ref().unwrap().name().to_owned();
+        (checked[0].verdict.clone(), name)
+    };
+    let owner = owner.to_public_key();
+    let expected = (Verdict::Valid, "Owner".to_owned());
+    assert_eq!(check(&[thief.clone(), owner.clone()]), expected);
+    assert_eq!(check(&[owner, thief.clone()]), expected);
+    assert_eq!(check(&[thief]).0, Verdict::Invalid);
 }
 
 #[test]

@@ -4,7 +4,7 @@ use super::parts::FileField;
 use super::{Page, Shared, finish_work};
 use crate::contacts::{
     Candidate, Notice, Search, add, allow_signing, compare, export, grouped, is_allowed_signer,
-    open_book, publish, read_candidates, remove, set_trust,
+    open_book, publish, read_candidates, remove, set_trust, warnings,
 };
 use crate::dates;
 use crate::gui::commands::Intent;
@@ -160,6 +160,8 @@ impl FindForm {
 /// Keys that were found, before anything is stored.
 struct Preview {
     name: String,
+    /// Addresses that the user typed.
+    addresses: Vec<String>,
     keys: Vec<(Candidate, bool)>,
     /// The name for which the notices were made, and the notices.
     notices: Option<(String, Vec<Option<Notice>>)>,
@@ -182,6 +184,7 @@ impl Preview {
         let suggested = || candidates.first().map(Candidate::suggested_name);
         Self {
             name: name.or_else(known).or_else(suggested).unwrap_or_default(),
+            addresses: Vec::new(),
             keys: candidates
                 .into_iter()
                 .map(|candidate| (candidate, !several))
@@ -197,6 +200,7 @@ enum Dialog {
         name: String,
         address: String,
         recipient: String,
+        problem: Option<String>,
     },
     Import {
         name: Option<String>,
@@ -230,6 +234,7 @@ impl Dialog {
             name: String::new(),
             address: String::new(),
             recipient: String::new(),
+            problem: None,
         }
     }
 
@@ -565,7 +570,8 @@ impl Contacts {
                     name,
                     address,
                     recipient,
-                } => add_person(ui, [name, address, recipient], paths),
+                    problem,
+                } => add_person(ui, [name, address, recipient], problem, paths),
                 Dialog::Import {
                     name,
                     file,
@@ -603,26 +609,49 @@ impl Contacts {
     }
 }
 
-fn add_person(ui: &mut Ui, fields: [&mut String; 3], paths: &Paths) -> Step {
+fn add_person(
+    ui: &mut Ui,
+    fields: [&mut String; 3],
+    problem: &mut Option<String>,
+    paths: &Paths,
+) -> Step {
     let [name, address, recipient] = fields;
     ui.heading("Add person");
     text_field(ui, "Name", name, "Anna Berg");
     text_field(ui, "Mail address (optional)", address, "anna@example.org");
     let label = "Recipient for age (optional)";
     text_field(ui, label, recipient, "age1pq1…");
+    if let Some(problem) = problem {
+        ui.colored_label(ui.visuals().error_fg_color, problem.as_str());
+    }
     match buttons(ui, "Save person", !name.trim().is_empty()) {
         (true, _) => Step::Close,
         (_, true) => {
             let (paths, name) = (paths.clone(), name.trim().to_owned());
             let given = |text: &str| Some(text.trim().to_owned()).filter(|t| !t.is_empty());
             let addresses: Vec<_> = given(address).into_iter().collect();
-            let recipient = given(recipient);
-            run(ui, move || {
-                let keys = recipient.map(|text| Candidate::age(&text, "typed"));
+            let keys = given(recipient).map(|text| Candidate::age(&text, "typed"));
+            let read = || -> Result<_> {
                 let keys: Vec<_> = keys.transpose()?.into_iter().collect();
-                add(&paths, &name, &addresses, &keys)?;
-                Ok(format!("Saved {name}."))
-            })
+                let suspicious = !warnings(&open_book(&paths)?, &name, &keys).is_empty();
+                Ok((keys, suspicious))
+            };
+            match read() {
+                // The user sees the warning there, and has to agree.
+                Ok((keys, true)) => {
+                    let mut preview = Preview::new(keys, &paths, Some(name));
+                    preview.addresses = addresses;
+                    Step::Next(Box::new(Dialog::Preview(preview)))
+                }
+                Ok((keys, false)) => run(ui, move || {
+                    add(&paths, &name, &addresses, &keys, &[])?;
+                    Ok(format!("Saved {name}."))
+                }),
+                Err(error) => {
+                    *problem = Some(format!("{error:#}"));
+                    Step::Stay
+                }
+            }
         }
         _ => Step::Stay,
     }
@@ -825,8 +854,16 @@ fn show_preview(ui: &mut Ui, preview: &mut Preview, paths: &Paths) -> Step {
             let (paths, name) = (paths.clone(), preview.name.trim().to_owned());
             let keys = preview.keys.iter().filter(|(_, chosen)| *chosen);
             let keys: Vec<_> = keys.map(|(candidate, _)| candidate.clone()).collect();
+            let shown = preview.keys.iter().zip(notices);
+            let accepted: Vec<_> = shown
+                .filter_map(|((_, chosen), notice)| match notice {
+                    Some(Notice::Warning(text)) if *chosen => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            let addresses = preview.addresses.clone();
             run(ui, move || {
-                add(&paths, &name, &[], &keys)?;
+                add(&paths, &name, &addresses, &keys, &accepted)?;
                 Ok(format!(
                     "Saved the keys of {name}. Compare the fingerprint with them, then choose \
                      Verify."
