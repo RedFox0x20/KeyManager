@@ -6,8 +6,14 @@ use egui::{Align2, Id, RichText, Ui};
 use egui_phosphor::regular as icon;
 use std::time::{Duration, Instant};
 
-/// Time a success message stays visible.
-const SUCCESS_TIME: Duration = Duration::from_secs(5);
+/// Time that a success message with this text stays visible: enough to notice
+/// it, and to read a long one, such as a note that names a file.
+fn reading_time(text: &str) -> Duration {
+    const NOTICING: Duration = Duration::from_secs(5);
+    const FOR_EACH_CHARACTER: Duration = Duration::from_millis(80);
+    let characters = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
+    NOTICING + FOR_EACH_CHARACTER.saturating_mul(characters)
+}
 
 struct Notice {
     text: String,
@@ -20,9 +26,10 @@ pub struct Notices(Vec<Notice>);
 
 impl Notices {
     pub fn success(&mut self, text: impl Into<String>) {
+        let text = printable_lines(&text.into());
         self.0.push(Notice {
-            text: printable_lines(&text.into()),
-            expires: Some(Instant::now() + SUCCESS_TIME),
+            expires: Some(Instant::now() + reading_time(&text)),
+            text,
         });
     }
 
@@ -74,5 +81,16 @@ impl Notices {
         if let Some(index) = closed {
             self.0.remove(index);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reading_time;
+
+    #[test]
+    fn long_messages_stay_longer() {
+        assert!(reading_time("Copied.").as_secs() < 7);
+        assert!(reading_time(&"word ".repeat(50)).as_secs() >= 20);
     }
 }
