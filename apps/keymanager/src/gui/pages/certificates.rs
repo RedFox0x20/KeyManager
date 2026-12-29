@@ -143,7 +143,11 @@ impl Certificates {
         if let Some(order) = &mut self.order {
             match order.show(ui, shared, &places) {
                 Progress::Open => {}
-                Progress::Closed => self.order = None,
+                Progress::Closed => {
+                    self.order = None;
+                    // A failed order can still leave a certificate.
+                    self.refresh();
+                }
                 Progress::Finished(name) => {
                     shared.notices.success(format!("{name} is ready."));
                     self.order = None;
