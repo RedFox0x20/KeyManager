@@ -11,9 +11,10 @@ use std::process::Command;
 /// Adds the key on standard input to the account's authorized keys once.
 ///
 /// Contains no single quotes, because the remote shell gets it as `sh -c '…'`.
-const INSTALL_KEY: &str = "umask 077; mkdir -p ~/.ssh && f=~/.ssh/authorized_keys && touch $f && \
-    IFS= read -r k && if ! grep -qxF -- \"$k\" $f; then \
-    if [ -n \"$(tail -c1 $f)\" ]; then echo >> $f; fi; printf \"%s\\n\" \"$k\" >> $f; fi && \
+const INSTALL_KEY: &str = "umask 077; mkdir -p ~/.ssh && f=~/.ssh/authorized_keys && touch \"$f\" && \
+    IFS= read -r k && if ! grep -qxF -- \"$k\" \"$f\"; then \
+    if [ -n \"$(tail -c1 \"$f\")\" ]; then echo >> \"$f\"; fi; \
+    printf \"%s\\n\" \"$k\" >> \"$f\"; fi && \
     echo keymanager-end";
 
 /// Whether one of our scripts came to its end. A server that runs something else
@@ -256,14 +257,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn install_script_adds_a_key_only_once() {
-        let home = tempfile::tempdir().unwrap();
-        let file = home.path().join(".ssh/authorized_keys");
-        std::fs::create_dir(home.path().join(".ssh")).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let home = folder.path().join("a home");
+        let file = home.join(".ssh/authorized_keys");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
         std::fs::write(&file, "ssh-ed25519 AAAA no-line-break").unwrap();
         for _ in 0..2 {
             let mut child = Command::new("sh")
                 .args(["-c", INSTALL_KEY])
-                .env("HOME", home.path())
+                .env("HOME", &home)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .spawn()
