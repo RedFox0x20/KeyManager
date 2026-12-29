@@ -20,16 +20,23 @@ use std::fmt::Write as _;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-/// Keeps text from others from controlling the terminal.
+/// Whether a character controls the terminal, or changes the order in which the
+/// text around it is shown. The second kind can disguise a name or an address.
+fn is_harmful(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Keeps text from others from controlling the terminal, or from looking like
+/// something else.
 pub fn printable(text: &str) -> String {
     text.chars()
-        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .map(|c| if is_harmful(c) { '\u{fffd}' } else { c })
         .collect()
 }
 
 /// Like [`printable`], for text that may have several lines.
 pub fn printable_lines(text: &str) -> String {
-    let is_kept = |c: char| matches!(c, '\n' | '\t') || !c.is_control();
+    let is_kept = |c: char| matches!(c, '\n' | '\t') || !is_harmful(c);
     text.replace("\r\n", "\n")
         .chars()
         .map(|c| if is_kept(c) { c } else { '\u{fffd}' })
@@ -487,6 +494,11 @@ mod tests {
         let lines = "one\r\n\ttwo\rthree\u{1b}]0;\u{7}\u{9b}\n";
         let expected = "one\n\ttwo\u{fffd}three\u{fffd}]0;\u{fffd}\u{fffd}\n";
         assert_eq!(printable_lines(lines), expected);
+        // Shown as "Annaexe.txt", without the replacement.
+        assert_eq!(printable("Anna\u{202e}txt.exe"), "Anna\u{fffd}txt.exe");
+        assert_eq!(printable_lines("a\u{2067}b\n"), "a\u{fffd}b\n");
+        // Text that runs from right to left needs none of these characters.
+        assert_eq!(printable("אנה"), "אנה");
     }
 
     fn report(outcome: Outcome) -> Report {
