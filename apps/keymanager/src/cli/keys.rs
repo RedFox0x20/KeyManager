@@ -154,11 +154,16 @@ fn describe_finding(finding: &Finding) -> String {
 
 fn check_health(fix: bool, cx: &Context) -> Result<Exit> {
     let mut findings = health::check(&cx.paths)?;
+    let mut failed = false;
     if fix {
-        for finding in &findings {
-            if let Some(fix) = &finding.fix {
-                fix.apply(&cx.paths)?;
-                cx.message(&format!("{}: done.", fix.label()));
+        for fix in findings.iter().filter_map(|finding| finding.fix.as_ref()) {
+            // One that fails must not keep the others from being fixed.
+            match fix.apply(&cx.paths) {
+                Ok(()) => cx.message(&format!("{}: done.", fix.label())),
+                Err(error) => {
+                    failed = true;
+                    cx.message(&format!("{}: {error:#}", fix.label()));
+                }
             }
         }
         findings = health::check(&cx.paths)?;
@@ -166,7 +171,10 @@ fn check_health(fix: bool, cx: &Context) -> Result<Exit> {
     let text: String = findings.iter().map(describe_finding).collect();
     cx.out.print(&findings, &text)?;
     if findings.is_empty() {
-        cx.message("All keys are in good shape.");
+        cx.message(health::ALL_GOOD);
+    }
+    if failed {
+        bail!("not every problem could be fixed");
     }
     let serious = findings.iter().any(|f| f.severity == Severity::Serious);
     Ok(if serious {

@@ -519,6 +519,23 @@ fn health_tells_how_serious_the_state_is() {
 }
 
 #[test]
+fn fix_that_fails_does_not_stop_the_others() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = Home::new();
+    for name in ["a", "b"] {
+        home.ok(&format!("ssh generate {name} --no-passphrase"));
+        std::fs::remove_file(home.file(&format!("ssh/{name}.pub"))).unwrap();
+    }
+    // A folder in the way of the first one, which is not empty.
+    std::fs::create_dir_all(home.file("ssh/a.pub/x")).unwrap();
+    let open = std::fs::Permissions::from_mode(0o644);
+    std::fs::set_permissions(home.file("ssh/b"), open).unwrap();
+    let (code, messages) = home.fail("keys health --fix");
+    assert_eq!(code, 1, "{messages}");
+    assert!(home.file("ssh/b.pub").is_file(), "{messages}");
+}
+
+#[test]
 fn log_can_be_searched_cleared_and_turned_off() {
     let home = Home::new();
     assert_eq!(home.ok("log show"), "");

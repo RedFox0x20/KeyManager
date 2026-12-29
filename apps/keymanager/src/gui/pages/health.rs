@@ -9,7 +9,7 @@ use crate::gui::widgets::{
     text_field,
 };
 use crate::gui::worker::{Task, Work};
-use crate::health::{Area, Finding, Severity, check};
+use crate::health::{ALL_GOOD, Area, Finding, Severity, check};
 use crate::messages::printable;
 use crate::rotation::{Successor, describe_step, start, successor_name, usage};
 use egui::{ComboBox, RichText, Ui};
@@ -139,10 +139,7 @@ impl Health {
     fn findings(&mut self, ui: &mut Ui, state: &State, shared: &mut Shared) {
         if state.findings.is_empty() {
             card(ui, "Nothing to improve", |ui| {
-                ui.label(format!(
-                    "{}  All keys that were found are in good shape.",
-                    icon::CHECK_CIRCLE
-                ));
+                ui.label(format!("{}  {ALL_GOOD}", icon::CHECK_CIRCLE));
             });
             ui.add_space(4.0);
         }
