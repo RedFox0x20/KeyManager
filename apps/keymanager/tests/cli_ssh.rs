@@ -132,6 +132,19 @@ fn delete_needs_confirmation() {
     assert!(!home.file("ssh/id").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn deleting_a_link_says_that_the_key_is_left() {
+    let home = Home::new();
+    home.ok("ssh generate id --no-passphrase");
+    std::fs::rename(home.file("ssh/id"), home.file("real")).unwrap();
+    std::os::unix::fs::symlink(home.file("real"), home.file("ssh/id")).unwrap();
+    let output = home.run("ssh delete id --yes");
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(messages.contains("still exists in"), "{messages}");
+    assert!(home.file("real").exists() && !home.file("ssh/id").exists());
+}
+
 #[test]
 fn config_changes_are_only_shown_without_save() {
     let home = Home::with_config(CONFIG);
@@ -150,6 +163,16 @@ fn config_save_makes_a_backup_that_can_be_restored() {
     home.ok(&format!("ssh config restore {} --save", backup.trim()));
     assert_eq!(home.config(), CONFIG);
     assert_eq!(home.ok("ssh config backups").lines().count(), 2);
+}
+
+#[test]
+fn new_host_gets_all_values_of_an_option() {
+    let home = Home::with_config("");
+    home.ok("ssh config add-host b User=me IdentityFile=~/x IdentityFile=~/y --save");
+    assert_eq!(
+        home.config(),
+        "Host b\n  User me\n  IdentityFile ~/x\n  IdentityFile ~/y\n"
+    );
 }
 
 #[test]

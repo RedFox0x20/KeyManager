@@ -11,6 +11,7 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use km_core::algorithm::SshAlgorithm;
 use km_core::settings::Settings;
+use km_platform::paths::Paths;
 use km_ssh::config::{Document, Scope, to_home_manager};
 use km_ssh::config_file::{self, ConfigFile};
 use km_ssh::login::Login;
@@ -56,7 +57,7 @@ pub enum Command {
         #[arg(long)]
         no_passphrase: bool,
     },
-    /// Delete both files of a key
+    /// Delete a key with its certificate
     Delete { name: String },
     /// Print the public key
     Public { name: String },
@@ -374,12 +375,19 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         }
         Command::Delete { name } => {
             let key = keys.get(name)?;
-            let question = format!("Delete {} ({}) permanently?", key.name, key.fingerprint);
+            let (name, id) = (&key.name, &key.fingerprint);
+            let question = match (key.link_target(), key.certificate()) {
+                (Some(target), _) => format!(
+                    "Delete the link {name} ({id})? The key itself stays in {}.",
+                    target.display()
+                ),
+                (None, Some(_)) => {
+                    format!("Delete {name} ({id}) and its certificate permanently?")
+                }
+                (None, None) => format!("Delete {name} ({id}) permanently?"),
+            };
             cx.confirm(&question)?;
-            keys.delete(name)?;
-            own::forget_ssh(&cx.paths, &key.fingerprint)?;
-            record(&cx.paths, "Deleted an SSH key", name);
-            cx.message(&format!("Deleted {name}."));
+            cx.message(&delete_key(&cx.paths, &key)?);
         }
         Command::Public { name } => {
             let key = keys.get(name)?.public_key;
@@ -686,6 +694,23 @@ fn let_in(login: &Login, host: &str, cx: &Context) -> Result<bool> {
     Ok(true)
 }
 
+/// Deletes a key, and returns a message about what is left.
+pub fn delete_key(paths: &Paths, key: &KeyEntry) -> Result<String> {
+    let name = &key.name;
+    let Some(target) = KeyStore::new(paths.ssh()).delete(name)? else {
+        // First, so that it is noted even if the rest fails.
+        record(paths, "Deleted an SSH key", name);
+        own::forget_ssh(paths, &key.fingerprint)?;
+        return Ok(format!("Deleted {name}."));
+    };
+    // Whether the key is confirmed stays known, because it still exists.
+    record(paths, "Deleted a link to an SSH key", name);
+    Ok(format!(
+        "Deleted {name}, which was only a link. The key itself still exists in {}.",
+        target.display()
+    ))
+}
+
 /// One sentence about the outcome of a connection test.
 pub const fn explain(outcome: Outcome) -> &'static str {
     match outcome {
@@ -739,7 +764,7 @@ fn config(command: &Config, cx: &Context) -> Result<()> {
                 let Some((name, value)) = option.split_once('=') else {
                     bail!("`{option}` is not in the form OPTION=VALUE");
                 };
-                document.set(host, name, value)?;
+                document.add_value(host, name, value)?;
             }
             save
         }

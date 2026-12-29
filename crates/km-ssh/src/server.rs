@@ -33,7 +33,7 @@ const EXAMINE: &str = "echo keymanager-user; id -un; echo keymanager-home; echo 
 
 /// Prints the lines with a key from the files whose names follow the encoded
 /// key on standard input.
-const SEARCH: &str = "read -r key && [ -n \"$key\" ] || exit 4; \
+const SEARCH: &str = "LC_ALL=C; export LC_ALL; read -r key && [ -n \"$key\" ] || exit 4; \
     while IFS= read -r f; do if [ -r \"$f\" ]; then grep -hF -- \"$key\" \"$f\"; fi; done; \
     echo keymanager-end";
 
@@ -270,8 +270,13 @@ impl Login {
         let encoded = crate::authorized_keys::blob(public_key);
         let input = format!("{encoded}\n{}\n", account.lists.join("\n"));
         let output = self.run(SEARCH, &input)?.output;
-        Ok(is_complete(&output) && output.lines().any(|line| has_key(line, &key)))
+        Ok(finds(&output, &key))
     }
+}
+
+/// Whether [`SEARCH`] found a line that lets the key log in.
+fn finds(output: &str, key: &PublicKey) -> bool {
+    is_complete(output) && output.lines().any(|line| has_key(line, key))
 }
 
 #[cfg(test)]
@@ -287,6 +292,39 @@ mod tests {
     #[test]
     fn scripts_can_be_quoted_for_the_remote_shell() {
         assert!(!EXAMINE.contains('\'') && !SEARCH.contains('\''));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keys_are_found_in_lines_with_unusual_letters() {
+        use crate::key::generate;
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("a list");
+        let key = generate(km_core::algorithm::SshAlgorithm::Ed25519, "", None).unwrap();
+        let line = key.public_key().to_openssh().unwrap();
+        let search = |before: &str| {
+            let contents = [before.as_bytes(), line.as_bytes(), b" caf\xe9\n"].concat();
+            std::fs::write(&list, contents).unwrap();
+            let mut child = Command::new("sh")
+                .args(["-c", SEARCH])
+                .env("LC_ALL", "C.UTF-8")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let encoded = crate::authorized_keys::blob(&line);
+            let input = format!("{encoded}\n/nonexistent\n{}\n", list.display());
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(input.as_bytes()).unwrap();
+            drop(stdin);
+            let output = child.wait_with_output().unwrap().stdout;
+            finds(&String::from_utf8_lossy(&output), key.public_key())
+        };
+        assert!(search("no-pty "));
+        assert!(!search("cert-authority "));
+        assert!(!search("# "));
     }
 
     #[test]

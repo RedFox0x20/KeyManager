@@ -3,6 +3,7 @@
 //! The private key stays on the host. Only its public part comes here, and since
 //! the host could send anything, it is taken apart and checked before use.
 
+use crate::authorized_keys::{end_of_options, is_authority};
 use crate::login::Login;
 use crate::session::{SessionError, is_complete};
 use crate::store::strength;
@@ -94,17 +95,21 @@ impl Login {
     }
 }
 
-/// Whether a line of a list of keys has this key, with or without options.
+/// Whether a line of a list of keys lets this key log in, with or without
+/// options. An authority signs certificates, but cannot log in itself.
 pub(crate) fn has_key(line: &str, key: &PublicKey) -> bool {
     let line = line.trim();
     if line.starts_with('#') {
         return false;
     }
-    // Options may contain spaces, so the key can start at any word.
-    line.char_indices()
-        .filter(|(at, _)| *at == 0 || line[..*at].ends_with([' ', '\t']))
-        .filter_map(|(at, _)| PublicKey::from_openssh(&line[at..]).ok())
-        .any(|found| found.key_data() == key.key_data())
+    let is_key = |text: &str| {
+        PublicKey::from_openssh(text.trim()).is_ok_and(|found| found.key_data() == key.key_data())
+    };
+    is_key(line)
+        || end_of_options(line).is_some_and(|end| {
+            let (options, rest) = line.split_at(end);
+            !is_authority(options) && is_key(rest)
+        })
 }
 
 /// Adds a public key to a list of authorized keys on this computer. Returns
@@ -215,6 +220,28 @@ mod tests {
         // A line that is switched off does not count.
         std::fs::write(&list, format!("# {key}\n")).unwrap();
         assert!(authorize(&list, &key).unwrap());
+    }
+
+    #[test]
+    fn key_of_an_authority_cannot_log_in_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("authorized_keys");
+        let (key, other) = (public_key("a"), public_key("b"));
+        for line in [
+            format!("cert-authority {key}\n"),
+            format!("no-pty,Cert-Authority,principals=\"a b\" {key}\n"),
+            format!("command=\"echo {key}\" {other}\n"),
+        ] {
+            std::fs::write(&list, &line).unwrap();
+            assert!(authorize(&list, &key).unwrap());
+            assert!(!authorize(&list, &key).unwrap());
+            let all = std::fs::read_to_string(&list).unwrap();
+            assert_eq!(all, format!("{line}{key}\n"));
+        }
+        // Only the name of an option counts.
+        let line = format!("command=\"cert-authority a,cert-authority\" {key}\n");
+        std::fs::write(&list, line).unwrap();
+        assert!(!authorize(&list, &key).unwrap());
     }
 
     #[test]

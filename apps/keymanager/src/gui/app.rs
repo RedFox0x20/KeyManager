@@ -502,6 +502,7 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    mod ssh_ca;
     #[cfg(unix)]
     mod tailnet;
     mod walk;

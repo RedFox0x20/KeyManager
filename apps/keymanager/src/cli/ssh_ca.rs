@@ -413,7 +413,65 @@ fn authority_passphrase(
     source.existing(&text, cx.batch).map(Some)
 }
 
-fn issue(common: &Common, mut request: Request, cx: &Context) -> Result<()> {
+/// A certificate that is wanted, checked as far as possible without the
+/// authority. The window and the command line both issue certificates with it.
+pub struct Order {
+    public_key: String,
+    request: Request,
+    /// Where the certificate goes, besides the records of the authority.
+    file: Option<PathBuf>,
+    replace: bool,
+}
+
+impl Order {
+    /// Without a description, the certificate gets the usual one for the key.
+    pub fn new(public_key: String, id: Option<&str>, mut request: Request) -> Result<Self> {
+        request.key_id = match id {
+            Some(id) => id.to_owned(),
+            None => usual_id(&public_key, &request.principals),
+        };
+        request.check()?;
+        Ok(Self {
+            public_key,
+            request,
+            file: None,
+            replace: false,
+        })
+    }
+
+    /// Chooses the file. The hint says how to replace one that is there.
+    pub fn save_as(mut self, file: PathBuf, replace: bool, hint: &str) -> Result<Self> {
+        // Before the passphrase, and before a serial number is used.
+        if !replace && file.symlink_metadata().is_ok() {
+            bail!("{} already exists; {hint}", file.display());
+        }
+        self.file = Some(file);
+        self.replace = replace;
+        Ok(self)
+    }
+
+    pub fn issue(
+        &self,
+        paths: &Paths,
+        authority: &str,
+        passphrase: Option<&SecretString>,
+    ) -> Result<Certificate> {
+        let certificate = Authorities::new(paths.ssh_authorities()).issue(
+            authority,
+            passphrase,
+            &self.public_key,
+            &self.request,
+        )?;
+        let subject = format!("{} by {authority}", self.request.principals.join(", "));
+        record(paths, "Issued an SSH certificate", &subject);
+        if let Some(file) = &self.file {
+            save(&certificate, file, self.replace)?;
+        }
+        Ok(certificate)
+    }
+}
+
+fn issue(common: &Common, request: Request, cx: &Context) -> Result<()> {
     let authorities = Authorities::new(cx.paths.ssh_authorities());
     let authority = authorities.get(&common.authority)?;
     let from_stream = common.key == Path::new("-");
@@ -424,28 +482,17 @@ fn issue(common: &Common, mut request: Request, cx: &Context) -> Result<()> {
     };
     let output = common.output.clone().unwrap_or(usual);
     let to_stream = output == Path::new("-");
-    if !to_stream && !common.force && output.symlink_metadata().is_ok() {
-        // Before the passphrase, and before a serial number is used.
-        bail!(
-            "{} already exists; add --force to replace it",
-            output.display()
-        );
+    let mut order = Order::new(public_key, common.id.as_deref(), request)?;
+    if !to_stream {
+        order = order.save_as(output.clone(), common.force, "add --force to replace it")?;
     }
-    request.key_id = match &common.id {
-        Some(id) => id.clone(),
-        None => usual_id(&public_key, &request.principals),
-    };
-    request.check()?;
     let passphrase = authority_passphrase(&authority, &common.source, cx)?;
     let name = &authority.name;
-    let certificate = authorities.issue(name, passphrase.as_ref(), &public_key, &request)?;
-    let subject = format!("{} by {name}", request.principals.join(", "));
-    record(&cx.paths, "Issued an SSH certificate", &subject);
+    let certificate = order.issue(&cx.paths, name, passphrase.as_ref())?;
     if to_stream {
         let line = format!("{}\n", certificate.text);
         return cx.out.print(&certificate.text, &line);
     }
-    save(&certificate, &output, common.force)?;
     let row = row(&certificate, Some(name), false, Some(&output));
     let text = describe(&certificate, Some(name), false);
     cx.out
@@ -463,7 +510,7 @@ pub fn usual_id(public_key: &str, principals: &[String]) -> String {
 }
 
 /// Writes a certificate to a file that everyone may read.
-pub fn save(certificate: &Certificate, path: &Path, replace: bool) -> Result<()> {
+fn save(certificate: &Certificate, path: &Path, replace: bool) -> Result<()> {
     write_file(path, replace, Access::Default, |output| {
         Ok(writeln!(output, "{}", certificate.text)?)
     })
@@ -614,8 +661,34 @@ fn certify_host(args: &Host, cx: &Context) -> Result<()> {
     issue(&args.common, request, cx)
 }
 
+/// Withdraws certificates, and returns where the new revocation list is. `what`
+/// is for the activity.
+pub fn withdraw(
+    paths: &Paths,
+    authority: &str,
+    what: &str,
+    run: impl FnOnce(&Authorities) -> Result<PathBuf, AuthorityError>,
+) -> Result<PathBuf, AuthorityError> {
+    let result = run(&Authorities::new(paths.ssh_authorities()));
+    if matches!(result, Ok(_) | Err(AuthorityError::RevokedWithoutList(_))) {
+        let subject = format!("{what} of {authority}");
+        record(paths, "Revoked an SSH certificate", &subject);
+    }
+    result
+}
+
+/// Names the files of certificates that cannot be read.
+pub fn describe_damaged(files: &[PathBuf]) -> Option<String> {
+    let names: Vec<_> = files
+        .iter()
+        .map(|file| file.display().to_string())
+        .collect();
+    (!names.is_empty()).then(|| format!("no certificate can be read from {}", names.join(", ")))
+}
+
 fn list_issued(authority: &str, authorities: &Authorities, cx: &Context) -> Result<()> {
-    let list = authorities.issued(authority)?;
+    let issued = authorities.issued(authority)?;
+    let list = issued.certificates;
     let rows: Vec<_> = list
         .iter()
         .map(|issued| row(&issued.certificate, Some(authority), issued.revoked, None))
@@ -624,7 +697,7 @@ fn list_issued(authority: &str, authorities: &Authorities, cx: &Context) -> Resu
         let certificate = &issued.certificate;
         writeln!(
             text,
-            "{:>6}  {}  {:<13} until {}  {} ({})",
+            "{:>20}  {}  {:<13} until {}  {} ({})",
             certificate.serial,
             kind_name(certificate.kind),
             state(certificate, issued.revoked),
@@ -633,26 +706,23 @@ fn list_issued(authority: &str, authorities: &Authorities, cx: &Context) -> Resu
             printable(&certificate.key_id)
         )
     });
-    cx.out.print(&rows, &text)
+    cx.out.print(&rows, &text)?;
+    match describe_damaged(&issued.damaged) {
+        Some(problem) => bail!(problem),
+        None => Ok(()),
+    }
 }
 
-fn revoke(
-    authority: &str,
-    wish: &Withdrawal,
-    authorities: &Authorities,
-    cx: &Context,
-) -> Result<()> {
+fn revoke(authority: &str, wish: &Withdrawal, cx: &Context) -> Result<()> {
     let what = wish.describe();
     cx.confirm(&format!("Revoke {what} of {authority} permanently?"))?;
-    let list = match wish {
-        Withdrawal::Serial(serial) => authorities.revoke(authority, *serial)?,
+    let list = withdraw(&cx.paths, authority, &what, |authorities| match wish {
+        Withdrawal::Serial(serial) => authorities.revoke(authority, *serial),
         Withdrawal::Certificate(certificate) => {
-            authorities.revoke_certificate(authority, &certificate.text)?
+            authorities.revoke_certificate(authority, &certificate.text)
         }
-        Withdrawal::Key(key) => authorities.revoke_key(authority, key)?,
-    };
-    let subject = format!("{what} of {authority}");
-    record(&cx.paths, "Revoked an SSH certificate", &subject);
+        Withdrawal::Key(key) => authorities.revoke_key(authority, key),
+    })?;
     cx.out.path(&list)?;
     cx.message(
         "Copy this list to your servers, or for the certificate of a server to the people \
@@ -756,7 +826,7 @@ fn execute(command: &Command, cx: &Context) -> Result<Exit> {
             key,
         } => {
             let wish = Withdrawal::new(*serial, certificate.as_deref(), key.as_deref(), cx)?;
-            revoke(authority, &wish, &authorities, cx)?;
+            revoke(authority, &wish, cx)?;
         }
         Command::RevocationList { authority } => {
             out.path(&authorities.revocation_list(authority)?)?;

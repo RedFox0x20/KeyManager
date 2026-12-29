@@ -56,7 +56,7 @@ pub fn import_ssh(paths: &Paths, file: &Path, name: &str) -> Result<KeyEntry> {
         && let Err(error) = doubt_ssh(paths, &key)
     {
         // Without the record, the key would be trusted.
-        store.delete(name)?;
+        store.discard(&key)?;
         return Err(error);
     }
     Ok(key)

@@ -204,3 +204,43 @@ fn passphrase_of_an_authority_can_be_changed() {
     assert_eq!(home.code(ISSUE), 5);
     home.ok(&ISSUE.replace("PASS", "HOME/wrong"));
 }
+
+#[test]
+fn revocation_is_noted_even_if_the_list_cannot_be_made() {
+    let home = Home::new();
+    home.ok(ISSUE);
+    let output = home
+        .command("ssh-ca revoke work --certificate HOME/ssh/id-cert.pub --yes")
+        .env("PATH", "/nonexistent")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(messages.contains("it is revoked, but"), "{messages}");
+    assert!(home.ok("ssh-ca issued work").contains("revoked"));
+    let log = home.ok("log show");
+    assert!(log.contains("Revoked an SSH certificate"), "{log}");
+}
+
+#[test]
+fn damaged_certificate_is_named_and_the_others_are_listed() {
+    let home = Home::new();
+    home.ok(ISSUE);
+    std::fs::write(home.file("data/ssh-ca/work/issued/00000007.pub"), "x").unwrap();
+    let output = home.run("ssh-ca issued work");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8(output.stdout).unwrap().contains("alice"));
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(messages.contains("00000007.pub"), "{messages}");
+}
+
+#[test]
+fn certificate_is_deleted_with_its_key() {
+    let home = Home::new();
+    home.ok(ISSUE);
+    let output = home.run("ssh delete id");
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(messages.contains("and its certificate"), "{messages}");
+    home.ok("ssh delete id --yes");
+    assert!(!home.file("ssh/id-cert.pub").exists());
+}

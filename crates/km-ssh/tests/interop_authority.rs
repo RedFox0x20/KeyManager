@@ -247,7 +247,7 @@ fn server_accepts_only_certificates_that_are_in_order() {
         world.authorities.revoke("test", first.serial).unwrap();
         let report = client.test("test").unwrap();
         assert_eq!(outcome(&report), Outcome::AuthenticationFailed);
-        let states = world.authorities.issued("test").unwrap();
+        let states = world.authorities.issued("test").unwrap().certificates;
         assert!(states[0].revoked);
 
         // The list names certificates, so a new one for the same key works.

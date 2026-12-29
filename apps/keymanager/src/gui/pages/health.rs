@@ -11,7 +11,7 @@ use crate::gui::widgets::{
 use crate::gui::worker::{Task, Work};
 use crate::health::{ALL_GOOD, Area, Finding, Severity, check};
 use crate::messages::printable;
-use crate::rotation::{Successor, describe_step, start, successor_name, usage};
+use crate::rotation::{Successor, describe_step, free_name, start, usage};
 use egui::{ComboBox, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::SshAlgorithm;
@@ -391,7 +391,7 @@ impl Form {
         Self {
             old: old.to_owned(),
             existing: None,
-            name: successor_name(old, algorithm, &state.keys),
+            name: free_name(algorithm, &state.keys),
             algorithm,
             passphrase: NewPassphrase::default(),
         }
@@ -467,8 +467,8 @@ impl Form {
             strength_badge(ui, self.algorithm.strength());
         });
         // The name follows, unless the user chose another one.
-        if before != self.algorithm && self.name == successor_name(&self.old, before, &state.keys) {
-            self.name = successor_name(&self.old, self.algorithm, &state.keys);
+        if before != self.algorithm && self.name == free_name(before, &state.keys) {
+            self.name = free_name(self.algorithm, &state.keys);
         }
         ui.label(RichText::new(self.algorithm.note()).weak());
         self.passphrase.show(ui);

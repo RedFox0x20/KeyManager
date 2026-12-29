@@ -4,7 +4,8 @@ use super::parts::{Input, Source, Subject, output_box};
 use super::{Page, Shared, finish_work};
 use crate::activity::record;
 use crate::cli::ssh_ca::{
-    details, end, find_key, look_up, save, setup_steps, state, usual_id, validity,
+    Order, describe_damaged, details, end, find_key, look_up, setup_steps, state, usual_id,
+    validity, withdraw,
 };
 use crate::gui::commands::{Intent, Request as Started};
 use crate::gui::widgets::{
@@ -18,18 +19,20 @@ use egui_phosphor::regular as icon;
 use km_core::algorithm::SshAlgorithm;
 use km_platform::paths::Paths;
 use km_ssh::authority::{
-    Authorities, Authority, Certificate, EXTENSIONS, HOST_LIFETIME, Issued, Kind, Request,
-    USER_LIFETIME, parse_lifetime,
+    Authorities, Authority, Certificate, EXTENSIONS, HOST_LIFETIME, Issued, IssuedList, Kind,
+    Request, USER_LIFETIME, parse_lifetime,
 };
 use km_ssh::store::{KeyStore, PrivatePart, check_name};
+use secrecy::SecretString;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// An authority with everything that belongs to it.
 #[derive(Clone)]
 struct Loaded {
     authority: Authority,
-    issued: Vec<Issued>,
-    revocation_list: PathBuf,
+    /// Or why they cannot be read, which does not affect the other authorities.
+    issued: Result<IssuedList, String>,
 }
 
 #[derive(Clone)]
@@ -41,16 +44,13 @@ struct State {
 
 fn load(paths: &Paths) -> anyhow::Result<State> {
     let store = Authorities::new(paths.ssh_authorities());
-    let authorities = store.list()?.into_iter().map(|authority| {
-        Ok(Loaded {
-            issued: store.issued(&authority.name)?,
-            revocation_list: store.revocation_list(&authority.name)?,
-            authority,
-        })
+    let authorities = store.list()?.into_iter().map(|authority| Loaded {
+        issued: store.issued(&authority.name).map_err(|e| e.to_string()),
+        authority,
     });
     let keys = KeyStore::new(paths.ssh()).list()?;
     Ok(State {
-        authorities: authorities.collect::<anyhow::Result<_>>()?,
+        authorities: authorities.collect(),
         keys: keys.into_iter().map(|key| key.name).collect(),
     })
 }
@@ -71,6 +71,45 @@ struct IssueForm {
     networks: String,
     replace: bool,
     passphrase: SecretInput,
+}
+
+/// A certificate that can be issued, except for what must be read from files.
+struct Wish {
+    own_key: Option<String>,
+    /// The key that was pasted, if none of the user's own was chosen.
+    public_key: String,
+    description: Option<String>,
+    request: Request,
+    replace: bool,
+}
+
+impl Wish {
+    /// Returns a message for the user.
+    fn issue(
+        self,
+        paths: &Paths,
+        authority: &str,
+        passphrase: Option<&SecretString>,
+    ) -> anyhow::Result<String> {
+        let (public_key, file) = match &self.own_key {
+            Some(key) => {
+                let (public_key, file) = find_key(paths, Path::new(key))?;
+                (public_key, Some(file))
+            }
+            None => (self.public_key, None),
+        };
+        let mut order = Order::new(public_key, self.description.as_deref(), self.request)?;
+        let message = match file {
+            Some(file) => {
+                let message = format!("Saved the certificate as {}.", file.display());
+                order = order.save_as(file, self.replace, "choose to replace it")?;
+                message
+            }
+            None => "Issued the certificate. Copy it from the list.".to_owned(),
+        };
+        order.issue(paths, authority, passphrase)?;
+        Ok(message)
+    }
 }
 
 /// Makes a sentence of an error message, which starts with a small letter.
@@ -112,7 +151,7 @@ impl IssueForm {
     }
 
     /// The wish, or what is missing.
-    fn request(&self) -> Result<Request, String> {
+    fn wish(&self) -> Result<Wish, String> {
         if self.own_key.is_none() && self.public_key.trim().is_empty() {
             return Err("Choose a key, or paste a public key.".to_owned());
         }
@@ -121,12 +160,21 @@ impl IssueForm {
         let principals = words(&self.names);
         let command = self.command.trim();
         let chosen = EXTENSIONS.iter().zip(self.extensions);
+        let description = match self.description.trim() {
+            "" => None,
+            text => Some(text.to_owned()),
+        };
+        // The text may be left from before one of the user's own keys was chosen.
+        let public_key = match self.own_key {
+            Some(_) => "",
+            None => &self.public_key,
+        };
         let request = Request {
             kind: self.kind,
-            key_id: match self.description.trim() {
-                "" => usual_id(&self.public_key, &principals),
-                text => text.to_owned(),
-            },
+            // For the check below. One of the user's own keys is read later.
+            key_id: description
+                .clone()
+                .unwrap_or_else(|| usual_id(public_key, &principals)),
             principals,
             valid_after,
             valid_before,
@@ -142,7 +190,13 @@ impl IssueForm {
         if locked && self.passphrase.is_empty() {
             return Err("Enter the passphrase of the authority.".to_owned());
         }
-        Ok(request)
+        Ok(Wish {
+            own_key: self.own_key.clone(),
+            public_key: public_key.to_owned(),
+            description,
+            request,
+            replace: self.replace,
+        })
     }
 }
 
@@ -188,6 +242,9 @@ struct Inspected {
 #[derive(Default)]
 pub struct SshCa {
     state: Option<Task<Result<State, String>>>,
+    /// The revocation list of each authority whose section was opened. Making
+    /// one runs `ssh-keygen`.
+    lists: BTreeMap<String, Task<Result<PathBuf, String>>>,
     selected: Option<String>,
     dialog: Option<Dialog>,
     work: Option<Work>,
@@ -217,6 +274,7 @@ impl SshCa {
     /// Reads everything again the next time the page is visible.
     pub fn refresh(&mut self) {
         self.state = None;
+        self.lists.clear();
     }
 
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
@@ -227,7 +285,7 @@ impl SshCa {
              when a certificate expires.",
         );
         if finish_work(&mut self.work, shared) {
-            self.state = None;
+            self.refresh();
             // What was inspected may be revoked now.
             self.inspection = None;
         }
@@ -240,7 +298,7 @@ impl SshCa {
             }
             let button = format!("{}  Refresh", icon::ARROWS_CLOCKWISE);
             if ui.button(button).clicked() {
-                self.state = None;
+                self.refresh();
             }
             if self.work.is_some() {
                 ui.spinner();
@@ -388,19 +446,29 @@ impl SshCa {
         });
         ui.add_space(4.0);
         ui.label(RichText::new("Issued certificates").strong());
-        if loaded.issued.is_empty() {
-            ui.label("None yet.");
-        } else {
-            self.issued(ui, loaded, shared);
+        match &loaded.issued {
+            Ok(issued) => {
+                if let Some(problem) = describe_damaged(&issued.damaged) {
+                    let text = printable(&sentence(&problem));
+                    ui.colored_label(ui.visuals().warn_fg_color, text);
+                } else if issued.certificates.is_empty() {
+                    ui.label("None yet.");
+                }
+                if !issued.certificates.is_empty() {
+                    self.issued(ui, &authority.name, &issued.certificates, shared);
+                }
+            }
+            Err(error) => {
+                ui.colored_label(ui.visuals().error_fg_color, printable(error));
+            }
         }
         ui.add_space(4.0);
         egui::CollapsingHeader::new("Set up servers and users")
             .id_salt(("ssh-ca-setup", &authority.name))
-            .show(ui, |ui| self.setup(ui, loaded, shared));
+            .show(ui, |ui| self.setup(ui, authority, shared));
     }
 
-    fn issued(&mut self, ui: &mut Ui, loaded: &Loaded, shared: &mut Shared) {
-        let name = &loaded.authority.name;
+    fn issued(&mut self, ui: &mut Ui, name: &str, list: &[Issued], shared: &mut Shared) {
         ScrollArea::vertical()
             .id_salt(("issued", name))
             .max_height(260.0)
@@ -413,7 +481,7 @@ impl SshCa {
                             ui.label(RichText::new(title).weak());
                         }
                         ui.end_row();
-                        for issued in &loaded.issued {
+                        for issued in list {
                             self.issued_row(ui, name, issued, shared);
                             ui.end_row();
                         }
@@ -456,17 +524,36 @@ impl SshCa {
         });
     }
 
-    fn setup(&mut self, ui: &mut Ui, loaded: &Loaded, shared: &mut Shared) {
-        let authority = &loaded.authority;
-        let public_key = authority.key.path.with_extension("pub");
-        for (title, path) in [
-            ("Public key", &public_key),
-            ("Revocation list", &loaded.revocation_list),
-        ] {
-            ui.label(RichText::new(title).weak());
-            let text = RichText::new(path.display().to_string()).monospace();
-            ui.add(egui::Label::new(text).wrap());
+    /// Where the revocation list is, which is made the first time this is shown.
+    fn revocation_list(&mut self, ui: &mut Ui, authority: &str, shared: &Shared) {
+        let task = self.lists.entry(authority.to_owned()).or_insert_with(|| {
+            let (paths, name) = (shared.paths.clone(), authority.to_owned());
+            Task::spawn(ui.ctx(), move || {
+                Authorities::new(paths.ssh_authorities())
+                    .revocation_list(&name)
+                    .map_err(|error| error.to_string())
+            })
+        });
+        task.poll();
+        match task {
+            Task::Running(_) => {
+                ui.spinner();
+            }
+            Task::Failed => {
+                ui.label("The revocation list could not be made.");
+            }
+            Task::Done(Err(error)) => {
+                ui.colored_label(ui.visuals().error_fg_color, printable(error));
+            }
+            Task::Done(Ok(path)) => path_label(ui, path),
         }
+    }
+
+    fn setup(&mut self, ui: &mut Ui, authority: &Authority, shared: &mut Shared) {
+        ui.label(RichText::new("Public key").weak());
+        path_label(ui, &authority.key.path.with_extension("pub"));
+        ui.label(RichText::new("Revocation list").weak());
+        self.revocation_list(ui, &authority.name, shared);
         ui.label("Copy the revocation list again whenever you revoke a certificate.");
         text_field(
             ui,
@@ -572,6 +659,11 @@ impl SshCa {
     }
 }
 
+fn path_label(ui: &mut Ui, path: &Path) {
+    let text = RichText::new(path.display().to_string()).monospace();
+    ui.add(egui::Label::new(text).wrap());
+}
+
 fn show_certificate(ui: &mut Ui, found: &Inspected) {
     let state = state(&found.certificate, found.revoked);
     let visuals = ui.visuals();
@@ -675,43 +767,20 @@ fn issue(ui: &mut Ui, form: &mut IssueForm, keys: &[String], paths: &Paths) -> A
         .auto_shrink([false, true])
         .max_height(height)
         .show(ui, |ui| issue_fields(ui, form, keys));
-    let request = form.request();
-    if let Err(problem) = &request {
+    let wish = form.wish();
+    if let Err(problem) = &wish {
         ui.label(RichText::new(sentence(problem)).weak());
     }
-    match (buttons(ui, "Issue certificate", request.is_ok()), request) {
+    match (buttons(ui, "Issue certificate", wish.is_ok()), wish) {
         ((true, _), _) => Action::Close,
-        ((_, true), Ok(request)) => {
+        ((_, true), Ok(wish)) => {
             let paths = paths.clone();
             let name = form.authority.name.clone();
-            let own_key = form.own_key.clone();
-            let (public_key, replace) = (form.public_key.clone(), form.replace);
             let locked = form.authority.key.private == PrivatePart::Encrypted;
             let passphrase = locked.then(|| form.passphrase.take());
             Action::Run(Task::spawn(ui.ctx(), move || {
-                let run = || -> anyhow::Result<String> {
-                    let (public_key, file) = match &own_key {
-                        Some(key) => {
-                            let (public_key, file) = find_key(&paths, Path::new(key))?;
-                            (public_key, Some(file))
-                        }
-                        None => (public_key, None),
-                    };
-                    if let Some(file) = file.as_ref().filter(|file| !replace && file.exists()) {
-                        anyhow::bail!("{} exists already", file.display());
-                    }
-                    let authorities = Authorities::new(paths.ssh_authorities());
-                    let certificate =
-                        authorities.issue(&name, passphrase.as_ref(), &public_key, &request)?;
-                    let subject = format!("{} by {name}", request.principals.join(", "));
-                    record(&paths, "Issued an SSH certificate", &subject);
-                    let Some(file) = file else {
-                        return Ok("Issued the certificate. Copy it from the list.".to_owned());
-                    };
-                    save(&certificate, &file, replace)?;
-                    Ok(format!("Saved the certificate as {}.", file.display()))
-                };
-                run().map_err(|error| format!("{error:#}"))
+                wish.issue(&paths, &name, passphrase.as_ref())
+                    .map_err(|error| format!("{error:#}"))
             }))
         }
         _ => Action::None,
@@ -828,17 +897,19 @@ fn revoke(
             let (paths, authority) = (paths.clone(), authority.to_owned());
             let (certificate, whole_key) = (certificate.clone(), *whole_key);
             Action::Run(Task::spawn(ui.ctx(), move || {
-                let store = Authorities::new(paths.ssh_authorities());
-                let (list, what) = if whole_key {
-                    let list = store.revoke_key(&authority, &certificate.public_key);
-                    (list, "all for the key of certificate")
+                let what = if whole_key {
+                    format!("all for the key of certificate {serial}")
                 } else {
-                    let list = store.revoke_certificate(&authority, &certificate.text);
-                    (list, "certificate")
+                    format!("certificate {serial}")
                 };
-                let list = list.map_err(|e| e.to_string())?;
-                let subject = format!("{what} {serial} of {authority}");
-                record(&paths, "Revoked an SSH certificate", &subject);
+                let list = withdraw(&paths, &authority, &what, |store| {
+                    if whole_key {
+                        store.revoke_key(&authority, &certificate.public_key)
+                    } else {
+                        store.revoke_certificate(&authority, &certificate.text)
+                    }
+                });
+                let list = list.map_err(|error| sentence(&error.to_string()))?;
                 Ok(format!(
                     "Revoked. Now copy {} to those who check the certificate.",
                     list.display()
@@ -846,5 +917,66 @@ fn revoke(
             }))
         }
         _ => Action::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn world() -> (tempfile::TempDir, Paths) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let authorities = Authorities::new(paths.ssh_authorities());
+        for name in ["home", "work"] {
+            authorities
+                .create(name, SshAlgorithm::Ed25519, None)
+                .unwrap();
+        }
+        (dir, paths)
+    }
+
+    #[test]
+    fn certificate_for_an_own_key_names_that_key() {
+        let (_dir, paths) = world();
+        KeyStore::new(paths.ssh())
+            .generate("id", SshAlgorithm::Ed25519, "alice@laptop", None)
+            .unwrap();
+        let store = Authorities::new(paths.ssh_authorities());
+        let authority = store.get("work").unwrap();
+        let mut form = IssueForm::new(authority, Kind::User, &["id".to_owned()]);
+        form.names = "deploy".to_owned();
+        // Pasted before the own key was chosen.
+        form.public_key = "ssh-ed25519 AAAA somebody@else".to_owned();
+        form.wish().unwrap().issue(&paths, "work", None).unwrap();
+        let ids = || -> BTreeSet<String> {
+            let issued = store.issued("work").unwrap().certificates.into_iter();
+            issued.map(|issued| issued.certificate.key_id).collect()
+        };
+        assert_eq!(ids(), ["alice@laptop".to_owned()].into());
+
+        // The certificate that is there is replaced only on demand.
+        form.description = "for the build".to_owned();
+        assert!(form.wish().unwrap().issue(&paths, "work", None).is_err());
+        assert_eq!(ids().len(), 1);
+        form.replace = true;
+        form.wish().unwrap().issue(&paths, "work", None).unwrap();
+        assert!(ids().contains("for the build"));
+    }
+
+    #[test]
+    fn damaged_authority_does_not_hide_the_others() {
+        let (_dir, paths) = world();
+        let record = paths.ssh_authorities().join("home/revoked/key-1.pub");
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, "damaged").unwrap();
+        let state = load(&paths).unwrap();
+        let works: Vec<_> = state
+            .authorities
+            .iter()
+            .map(|loaded| (&*loaded.authority.name, loaded.issued.is_ok()))
+            .collect();
+        assert_eq!(works, [("home", false), ("work", true)]);
     }
 }

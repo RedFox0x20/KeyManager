@@ -70,6 +70,13 @@ fn read(path: &Path) -> Result<Option<String>, ConfigError> {
     }
 }
 
+/// Whether the end of a file name is a date as [`ConfigFile::back_up`] writes it.
+/// The files `config.work` and `config` can have backups in the same folder.
+fn is_date(ending: &str) -> bool {
+    let is_part = |c: char| c.is_ascii_digit() || matches!(c, '-' | 'T');
+    ending.starts_with(|c: char| c.is_ascii_digit()) && ending.chars().all(is_part)
+}
+
 /// Whether the file belongs to a tool that would overwrite our changes.
 fn is_managed(path: &Path) -> bool {
     path.canonicalize().is_ok_and(|target| {
@@ -132,7 +139,8 @@ impl ConfigFile {
             .filter_map(|entry| Some(entry.ok()?.path()))
             .filter(|path| {
                 path.file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+                    .and_then(|name| name.to_string_lossy().strip_prefix(&prefix).map(is_date))
+                    .unwrap_or(false)
             })
             .collect();
         // The names contain the date in an order that sorts correctly.
@@ -280,6 +288,17 @@ mod tests {
             .map(|p| std::fs::read_to_string(p).unwrap())
             .collect();
         assert_eq!(contents, [OLD, NEW, OLD]);
+    }
+
+    #[test]
+    fn backups_of_a_file_with_a_similar_name_are_told_apart() {
+        let (dir, mut file) = file(OLD);
+        let other = dir.path().join("config.work");
+        std::fs::write(&other, "Host b\n").unwrap();
+        ConfigFile::open(other).unwrap().save(NEW).unwrap();
+        assert_eq!(file.backups(), Vec::<PathBuf>::new());
+        let backup = file.save(NEW).unwrap().backup.unwrap();
+        assert_eq!(file.backups(), [backup]);
     }
 
     #[test]

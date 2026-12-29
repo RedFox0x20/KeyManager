@@ -29,17 +29,29 @@ const AGENT_START: Duration = Duration::from_secs(5);
 
 /// Exit code of the script below when the new key is not in the file.
 const NEW_KEY_MISSING: i32 = 3;
+const OLD_KEY_IS_AUTHORITY: i32 = 6;
 /// Removes the key on the first line of standard input from the account's
 /// authorized keys, if the one on the second line is there.
 ///
+/// In other languages than C, `grep` leaves out lines with letters that are not
+/// UTF-8. The number of lines is compared too, so that no other key gets lost.
+///
+/// A line with `cert-authority` lets the holders of certificates log in, not the
+/// key itself. For the new key it does not count, and with one for the old key
+/// nothing is changed, because others may need it.
+///
 /// Contains no single quotes, because the remote shell gets it as `sh -c '…'`.
-const REMOVE_KEY: &str = "umask 077; f=~/.ssh/authorized_keys; \
+const REMOVE_KEY: &str = "umask 077; LC_ALL=C; export LC_ALL; f=~/.ssh/authorized_keys; \
     if [ -L \"$f\" ]; then f=$(readlink -f \"$f\"); fi; \
     read -r old && read -r new && [ -n \"$old\" ] && [ -n \"$new\" ] || exit 4; \
-    grep -qF -- \"$new\" \"$f\" || exit 3; \
+    find() { grep -F -- \"$1\" \"$2\" | grep -v \"^[[:space:]]*#\"; }; \
+    works() { find \"$new\" \"$1\" | grep -qvi cert-authority; }; \
+    works \"$f\" || exit 3; \
+    if find \"$old\" \"$f\" | grep -qi cert-authority; then echo keymanager-authority; exit 6; fi; \
     t=$(mktemp \"$f.XXXXXX\") || exit 5; \
     cp -p \"$f\" \"$t\" && { grep -vF -- \"$old\" \"$f\" > \"$t\"; [ $? -le 1 ]; } && \
-    grep -qF -- \"$new\" \"$t\" && mv -f \"$t\" \"$f\" || { rm -f \"$t\"; exit 5; }; echo keymanager-end";
+    [ \"$(grep -cvF -- \"$old\" \"$f\")\" -eq \"$(wc -l < \"$t\")\" ] && \
+    works \"$t\" && mv -f \"$t\" \"$f\" || { rm -f \"$t\"; exit 5; }; echo keymanager-end";
 
 /// A step of a rotation failed.
 #[derive(Debug, thiserror::Error)]
@@ -59,6 +71,12 @@ pub enum RotationError {
     /// The server does not list the new key, so the old one stays.
     #[error("the new key is not in the authorized keys on the server, so the old one stays there")]
     NewKeyMissing,
+    /// Others log in with certificates that the old key signed.
+    #[error(
+        "the old key is also an authority for certificates (`cert-authority`) in the authorized \
+         keys on the server, so nothing was removed there"
+    )]
+    OldKeyIsAuthority,
     /// The server ran something else than what we sent.
     #[error(
         "the server did not run the command that was sent, perhaps because the key may run only \
@@ -202,16 +220,18 @@ impl Rotation {
         !self.hosts.is_empty() && self.hosts.iter().all(|host| host.step == Step::Finished)
     }
 
-    /// Makes sure that a stored key still is the one from the beginning.
+    /// Makes sure that the stored keys still are those from the beginning.
     ///
     /// # Errors
-    /// Fails when it was replaced.
-    pub fn check_successor(&self, key: &KeyEntry) -> Result<(), RotationError> {
-        if blob(&key.public_key) == blob(&self.new_public_key) {
-            Ok(())
-        } else {
-            Err(RotationError::KeyChanged(self.new.clone()))
+    /// Fails when one of them was replaced. If that is the old one, retiring it
+    /// would take away a key that has no successor.
+    pub fn check_keys(&self, old: &KeyEntry, new: &KeyEntry) -> Result<(), RotationError> {
+        for (key, public_key) in [(old, &self.old_public_key), (new, &self.new_public_key)] {
+            if blob(&key.public_key) != blob(public_key) {
+                return Err(RotationError::KeyChanged(key.name.clone()));
+            }
         }
+        Ok(())
     }
 }
 
@@ -419,9 +439,15 @@ pub(crate) fn replace_key(
             Some(path) => (path, ".pub"),
             None => (value, ""),
         };
-        // Keeps the way in which the folder was written.
-        let folder = path.strip_suffix(old.name.as_str())?;
-        Some(format!("{folder}{new_name}{ending}"))
+        // Keeps the way in which the folder was written, unless the value is a
+        // link with another name or in another folder.
+        let new = old.path.with_file_name(new_name);
+        let similar = path.strip_suffix(old.name.as_str());
+        let path = similar
+            .map(|folder| format!("{folder}{new_name}"))
+            .filter(|path| means_key(path, &new))
+            .unwrap_or_else(|| new.display().to_string());
+        Some(format!("{path}{ending}"))
     })?;
     Ok(count)
 }
@@ -592,6 +618,9 @@ fn check_removal(code: Option<i32>, output: &str, messages: &str) -> Result<(), 
     match code {
         Some(0) if is_complete(output) => Ok(()),
         Some(NEW_KEY_MISSING) => Err(RotationError::NewKeyMissing),
+        Some(OLD_KEY_IS_AUTHORITY) if output.contains("keymanager-authority") => {
+            Err(RotationError::OldKeyIsAuthority)
+        }
         Some(4 | 5 | 255) => Err(RotationError::Remove(if messages.is_empty() {
             "the connection or the change on the server failed".to_owned()
         } else {
@@ -677,8 +706,9 @@ mod tests {
         rotation.hosts.clear();
         assert!(!rotation.is_finished());
         assert!(rotations.start(&old, &new).is_err());
-        assert!(rotation.check_successor(&new).is_ok());
-        assert!(rotation.check_successor(&old).is_err());
+        assert!(rotation.check_keys(&old, &new).is_ok());
+        assert!(rotation.check_keys(&old, &old).is_err());
+        assert!(rotation.check_keys(&new, &new).is_err());
         rotations.forget("old").unwrap();
         assert!(matches!(
             rotations.get("old"),
@@ -713,6 +743,24 @@ mod tests {
         assert_eq!(replace(&mut document).unwrap(), 2);
         assert_eq!(document.to_string(), expected);
         assert_eq!(replace(&mut document).unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configuration_never_names_a_file_that_does_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, old, new) = keys(dir.path());
+        let folder = dir.path().display();
+        for link in ["my_old", "old", "other"] {
+            std::os::unix::fs::symlink(&old.path, dir.path().join(link)).unwrap();
+            let mut document = Document::parse(&format!("IdentityFile {folder}/{link}\n"));
+            assert_eq!(
+                replace_key(&mut document, &old, "new", |_| true).unwrap(),
+                1
+            );
+            let expected = format!("IdentityFile {}\n", new.path.display());
+            assert_eq!(document.to_string(), expected);
+        }
     }
 
     #[test]
@@ -759,6 +807,7 @@ mod tests {
         let mut child = Command::new("sh")
             .args(["-c", REMOVE_KEY])
             .env("HOME", home)
+            .env("LC_ALL", "C.UTF-8")
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
@@ -793,6 +842,49 @@ mod tests {
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
         let mode = file.metadata().unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o640);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_script_loses_no_line_with_unusual_letters() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(".ssh/authorized_keys");
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"ssh-x OTHER caf\xe9\na OLD \xe9\na NEW\n").unwrap();
+        assert_eq!(remove(home.path(), "OLD\nNEW\n"), Some(0));
+        let left = std::fs::read(&file).unwrap();
+        assert_eq!(left, b"ssh-x OTHER caf\xe9\na NEW\n");
+
+        // Some versions of grep refuse to print this, and none may lose it.
+        let all = b"a OTHER \0\na OLD\na NEW\n";
+        std::fs::write(&file, all).unwrap();
+        let code = remove(home.path(), "OLD\nNEW\n");
+        let left = std::fs::read(&file).unwrap();
+        if code == Some(0) {
+            assert_eq!(left, b"a OTHER \0\na NEW\n");
+        } else {
+            assert_eq!(left, all);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_script_treats_authorities_with_care() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(".ssh/authorized_keys");
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        for (all, code) in [
+            ("a OLD\na NEW\ncert-authority a OLD\n", 6),
+            ("a OLD\ncert-authority a NEW\n", 3),
+            ("a OLD\n# a NEW\n", 3),
+        ] {
+            std::fs::write(&file, all).unwrap();
+            assert_eq!(remove(home.path(), "OLD\nNEW\n"), Some(code), "{all}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), all);
+        }
+        std::fs::write(&file, "a OLD\n# cert-authority a OLD\na NEW\n").unwrap();
+        assert_eq!(remove(home.path(), "OLD\nNEW\n"), Some(0));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a NEW\n");
     }
 
     #[cfg(unix)]

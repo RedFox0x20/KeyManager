@@ -90,6 +90,9 @@ pub enum AuthorityError {
     /// OpenSSH could not write the list of revoked certificates.
     #[error("cannot write the revocation list with ssh-keygen: {0}")]
     RevocationList(String),
+    /// The certificate or key is recorded as revoked, but the list is old.
+    #[error("it is revoked, but the revocation list for the servers could not be made: {0}")]
+    RevokedWithoutList(Box<AuthorityError>),
     /// The key is at fault.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -404,6 +407,15 @@ pub struct Issued {
     pub revoked: bool,
 }
 
+/// What an authority issued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuedList {
+    /// The certificates, newest first.
+    pub certificates: Vec<Issued>,
+    /// Files in which a certificate should be, but cannot be read.
+    pub damaged: Vec<PathBuf>,
+}
+
 /// An authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Authority {
@@ -643,20 +655,24 @@ impl Authorities {
     }
 
     /// All certificates that this computer knows of an authority, newest first.
+    /// Those that cannot be read are listed apart.
     ///
     /// # Errors
-    /// Fails when there is no such authority or a file cannot be read.
-    pub fn issued(&self, name: &str) -> Result<Vec<Issued>, AuthorityError> {
+    /// Fails when there is no such authority, or it is not known what it revoked.
+    pub fn issued(&self, name: &str) -> Result<IssuedList, AuthorityError> {
         self.get(name)?;
         let directory = self.directory(name)?;
         let revoked = Revoked::read(&directory)?;
-        let mut list = Vec::new();
+        let (mut list, mut damaged) = (Vec::new(), Vec::new());
         for serial in serials(&directory.join(ISSUED))? {
             let path = directory
                 .join(ISSUED)
                 .join(format!("{}.pub", file_name(serial)));
-            let text = std::fs::read_to_string(&path).map_err(io_error(&path))?;
-            let certificate = Certificate::parse(&text)?;
+            let text = std::fs::read_to_string(&path).ok();
+            let Some(certificate) = text.and_then(|text| Certificate::parse(&text).ok()) else {
+                damaged.push(path);
+                continue;
+            };
             list.push(Issued {
                 revoked: revoked.contains(&certificate),
                 certificate,
@@ -666,7 +682,10 @@ impl Authorities {
             let certificate = &issued.certificate;
             std::cmp::Reverse((certificate.valid_after, certificate.serial))
         });
-        Ok(list)
+        Ok(IssuedList {
+            certificates: list,
+            damaged,
+        })
     }
 
     /// Whether a certificate of this authority was withdrawn, no matter which
@@ -686,8 +705,9 @@ impl Authorities {
     /// they have the new list, which is returned.
     ///
     /// # Errors
-    /// Fails when no such certificate was issued or `ssh-keygen` is missing. In
-    /// the second case it still counts as revoked here.
+    /// Fails when no such certificate was issued. The error is
+    /// [`AuthorityError::RevokedWithoutList`] if only the list could not be made,
+    /// for example without `ssh-keygen`.
     pub fn revoke(&self, name: &str, serial: u64) -> Result<PathBuf, AuthorityError> {
         self.get(name)?;
         let directory = self.directory(name)?;
@@ -696,7 +716,7 @@ impl Authorities {
             return Err(AuthorityError::NotIssued(serial));
         }
         add_record(&directory, &file_name(serial), "")?;
-        self.refresh_list(name)
+        self.list_after_revoking(name)
     }
 
     /// Withdraws a certificate from its text, also when another computer issued
@@ -725,15 +745,14 @@ impl Authorities {
         let copy = issued.join(format!("{file}.pub"));
         write_once(&copy, &format!("{}\n", certificate.text))?;
         add_record(&directory, &file, "")?;
-        self.refresh_list(name)
+        self.list_after_revoking(name)
     }
 
     /// Withdraws every certificate for a public key, also those that this
     /// computer does not know and those that will be issued later.
     ///
     /// # Errors
-    /// Fails when the text is no public key or `ssh-keygen` is missing. In the
-    /// second case the key still counts as revoked here.
+    /// Fails like [`Self::revoke`], or when the text is no public key.
     pub fn revoke_key(&self, name: &str, public_key: &str) -> Result<PathBuf, AuthorityError> {
         self.get(name)?;
         let key = parse_public_key(public_key)?;
@@ -747,7 +766,12 @@ impl Authorities {
         let _lock = self.lock(name)?;
         let line = PublicKey::from(key.key_data().clone()).to_openssh()?;
         add_record(&directory, &format!("{KEY_PREFIX}{hash}.pub"), &line)?;
+        self.list_after_revoking(name)
+    }
+
+    fn list_after_revoking(&self, name: &str) -> Result<PathBuf, AuthorityError> {
         self.refresh_list(name)
+            .map_err(|error| AuthorityError::RevokedWithoutList(Box::new(error)))
     }
 
     /// Returns the path of the list of revoked certificates in the format of
@@ -951,7 +975,7 @@ mod tests {
                 });
             }
         });
-        let issued = authorities.issued("work").unwrap();
+        let issued = authorities.issued("work").unwrap().certificates;
         let serials: BTreeSet<_> = issued.iter().map(|i| i.certificate.serial).collect();
         assert_eq!(serials.len(), 24);
         let revoked: Vec<_> = issued.iter().filter(|i| i.revoked).collect();
@@ -1000,6 +1024,36 @@ mod tests {
         assert!(matches!(result, Err(AuthorityError::NotFromHere(_))));
         let result = authorities.revoke_key("work", "nonsense");
         assert!(matches!(result, Err(AuthorityError::NotAPublicKey)));
+    }
+
+    #[test]
+    fn damaged_certificate_does_not_hide_the_others() {
+        let (_dir, authorities) = authority(SshAlgorithm::Ed25519);
+        let good = authorities
+            .issue("work", None, &public_key(), &request(&["me"]))
+            .unwrap();
+        let damaged = authorities
+            .dir
+            .join("work")
+            .join(ISSUED)
+            .join("00000007.pub");
+        std::fs::write(&damaged, b"\xff").unwrap();
+        let list = authorities.issued("work").unwrap();
+        assert_eq!(list.certificates[0].certificate, good);
+        assert_eq!((list.certificates.len(), list.damaged), (1, vec![damaged]));
+    }
+
+    #[test]
+    fn revocation_counts_even_if_the_list_cannot_be_made() {
+        let (_dir, authorities) = authority(SshAlgorithm::Ed25519);
+        let issued = authorities
+            .issue("work", None, &public_key(), &request(&["me"]))
+            .unwrap();
+        // In the way of the list.
+        std::fs::create_dir(authorities.dir.join("work").join(REVOCATION_LIST)).unwrap();
+        let result = authorities.revoke("work", issued.serial);
+        assert!(matches!(result, Err(AuthorityError::RevokedWithoutList(_))));
+        assert!(authorities.is_revoked("work", &issued).unwrap());
     }
 
     #[test]

@@ -16,7 +16,7 @@ const MARK: &str = "keymanager-";
 ///
 /// Like all scripts here, it contains no single quotes, because the remote
 /// shell gets it as `sh -c '…'`.
-const READ_LINES: &str = "f=~/.ssh/authorized_keys; \
+const READ_LINES: &str = "LC_ALL=C; export LC_ALL; f=~/.ssh/authorized_keys; \
     read -r old && read -r new && [ -n \"$old\" ] && [ -n \"$new\" ] || exit 4; \
     find() { [ ! -e \"$2\" ] || grep -F -- \"$1\" \"$2\" || [ $? -eq 1 ] || exit 5; }; \
     echo keymanager-old; find \"$old\" \"$f\"; \
@@ -42,7 +42,7 @@ pub(crate) fn blob(public_key: &str) -> &str {
 
 /// Where the options at the start of a line end. Follows
 /// `sshkey_advance_past_options` of OpenSSH.
-fn end_of_options(line: &str) -> Option<usize> {
+pub(crate) fn end_of_options(line: &str) -> Option<usize> {
     let mut quoted = false;
     let mut letters = line.char_indices().peekable();
     while let Some((position, letter)) = letters.next() {
@@ -79,9 +79,14 @@ fn options<'a>(line: &'a str, public_key: &str) -> Option<&'a str> {
         return Some("");
     }
     let (options, key) = line.split_at(end_of_options(line)?);
-    // With this one, the key signs certificates instead of logging in.
-    let is_authority = names(options).any(|name| name == "cert-authority");
-    (is_key(key) && !is_authority).then_some(options)
+    // Letters that are not UTF-8 got lost on the way.
+    let is_complete = !options.contains(char::REPLACEMENT_CHARACTER);
+    (is_key(key) && !is_authority(options) && is_complete).then_some(options)
+}
+
+/// Whether the options let the key sign certificates instead of logging in.
+pub(crate) fn is_authority(options: &str) -> bool {
+    names(options).any(|name| name == "cert-authority")
 }
 
 /// The names of options, in small letters.
@@ -256,6 +261,7 @@ mod tests {
             "no-pty, from=\"x\" ssh-ed25519 AAAA",
             "ssh-rsa AAAA",
             "command=\"\u{1b}[2J\" ssh-ed25519 AAAA",
+            "command=\"/home/caf\u{fffd}\" ssh-ed25519 AAAA",
         ] {
             assert_eq!(options(line, KEY), None, "{line}");
         }
