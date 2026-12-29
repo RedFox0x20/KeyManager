@@ -6,6 +6,10 @@ The section *Contacts* keeps the keys of other people, and whom you trust.
     keymanager contacts import "Anna Berg" anna.pub
     keymanager contacts list
 
+If a person already has another key of the same kind, or you rejected the key before, the
+program warns you and asks before it stores anything. In a script, it refuses unless you give
+`--yes`.
+
 ## Find keys
 
     keymanager contacts find anna@example.org           # asks the server of example.org

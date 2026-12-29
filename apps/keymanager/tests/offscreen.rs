@@ -88,3 +88,39 @@ fn prompt_is_drawn_in_its_own_size() {
     // The width comes first in the header, after 16 bytes.
     assert_eq!(picture[16..20], 460_u32.to_be_bytes());
 }
+
+#[test]
+fn person_with_a_different_key_is_changed_only_after_a_confirmation() {
+    let home = tempfile::tempdir().unwrap();
+    let add = |recipient: &str, more: &[&str]| {
+        let mut command = isolated(home.path());
+        command.args(["gui", "--size", "1000x800", "--render"]);
+        command.arg(home.path().join("window.png"));
+        let recipient = format!("type:{recipient}");
+        let steps = [
+            "click:Contacts",
+            "click:Add person",
+            "click:Name",
+            "type:Ben",
+            "click:Recipient for age (optional)",
+            &recipient,
+            "click:Save person",
+        ];
+        for step in steps.iter().chain(more) {
+            command.args(["--step", step]);
+        }
+        command.assert().success();
+        std::fs::read_to_string(home.path().join("data/contacts.json")).unwrap()
+    };
+    assert!(add("age1pq1old", &[]).contains("age1pq1old"));
+    assert!(!add("age1pq1new", &[]).contains("age1pq1new"));
+    let agree = [
+        "click:I know why this key is different, and want to add it",
+        "click:Add to contacts",
+    ];
+    let book = add("age1pq1new", &agree);
+    assert!(
+        book.contains("age1pq1old") && book.contains("age1pq1new"),
+        "{book}"
+    );
+}

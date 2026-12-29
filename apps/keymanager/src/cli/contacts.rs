@@ -183,7 +183,7 @@ fn preview(
     name: Option<&str>,
     print: bool,
     cx: &Context,
-) -> Result<bool> {
+) -> Result<Vec<String>> {
     let book = open_book(&cx.paths)?;
     let notices: Vec<_> = candidates.iter().map(|c| compare(&book, name, c)).collect();
     if print {
@@ -217,9 +217,21 @@ fn preview(
             Notice::Warning(text) => cx.message(&format!("WARNING: {text}")),
         }
     }
-    Ok(notices
-        .iter()
-        .any(|n| matches!(n, Some(Notice::Warning(_)))))
+    let warnings = notices.into_iter().filter_map(|notice| match notice {
+        Some(Notice::Warning(text)) => Some(text),
+        Some(Notice::Known(_)) | None => None,
+    });
+    Ok(warnings.collect())
+}
+
+/// Shows the keys, and asks if something about them is suspicious. Returns the
+/// warnings that the user agreed to.
+fn agree(candidates: &[Candidate], name: &str, cx: &Context) -> Result<Vec<String>> {
+    let warnings = preview(candidates, Some(name), false, cx)?;
+    if !warnings.is_empty() {
+        cx.confirm("Add it anyway?")?;
+    }
+    Ok(warnings)
 }
 
 fn find(args: &Find, cx: &Context) -> Result<()> {
@@ -268,13 +280,13 @@ fn find(args: &Find, cx: &Context) -> Result<()> {
     let name = name
         .or(suggested.filter(|name| !name.is_empty()))
         .context("the key has no name; choose one with --name")?;
-    preview(&found, Some(&name), false, cx)?;
+    let accepted = preview(&found, Some(&name), false, cx)?;
     cx.confirm(&format!("Add this to the contact {}?", printable(&name)))?;
-    store(&name, &[], &found, cx)
+    store(&name, &found, &accepted, cx)
 }
 
-fn store(name: &str, addresses: &[String], found: &[Candidate], cx: &Context) -> Result<()> {
-    let added = add(&cx.paths, name, addresses, found)?;
+fn store(name: &str, found: &[Candidate], accepted: &[String], cx: &Context) -> Result<()> {
+    let added = add(&cx.paths, name, &[], found, accepted)?;
     if added.iter().any(|added| added.key.trust == Trust::Unknown) {
         cx.message(
             "Now compare the fingerprint with the owner, in person or by phone, and then run \
@@ -381,8 +393,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         } => {
             let keys = recipients.iter().map(|text| Candidate::age(text, "typed"));
             let keys = keys.collect::<Result<Vec<_>>>()?;
-            preview(&keys, Some(name), false, cx)?;
-            add(&cx.paths, name, addresses, &keys)?;
+            let accepted = agree(&keys, name, cx)?;
+            add(&cx.paths, name, addresses, &keys, &accepted)?;
             show(name, cx)?;
         }
         Command::Find(args) => find(args, cx)?,
@@ -393,10 +405,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 file.display().to_string()
             };
             let keys = read_candidates(&read(file)?, &source)?;
-            if preview(&keys, Some(name), false, cx)? {
-                cx.confirm("Add it anyway?")?;
-            }
-            store(name, &[], &keys, cx)?;
+            let accepted = agree(&keys, name, cx)?;
+            store(name, &keys, &accepted, cx)?;
         }
         Command::Trust {
             contact,

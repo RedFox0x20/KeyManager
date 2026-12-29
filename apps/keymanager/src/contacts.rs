@@ -257,11 +257,22 @@ fn compare_known(book: &Book, name: Option<&str>, candidate: &Candidate) -> Opti
             Trust::Unknown => Notice::Known(format!("{owner} has this key already.")),
         });
     }
+    let named = name.and_then(|name| book.named(name));
     let address = candidate.address.as_deref();
-    let person = name
-        .and_then(|name| book.named(name))
-        .or_else(|| book.with_address(address?))?;
-    changed(person, key)
+    let addressed = address.and_then(|address| book.with_address(address));
+    let mut people = named.into_iter().chain(addressed);
+    people.find_map(|person| changed(person, key))
+}
+
+/// What is suspicious about these keys for the person with this name.
+pub fn warnings(book: &Book, name: &str, candidates: &[Candidate]) -> Vec<String> {
+    let notices = candidates.iter().map(|c| compare(book, Some(name), c));
+    notices
+        .filter_map(|notice| match notice {
+            Some(Notice::Warning(text)) => Some(text),
+            Some(Notice::Known(_)) | None => None,
+        })
+        .collect()
 }
 
 /// Warns when a person already has other keys of this kind.
@@ -286,15 +297,24 @@ fn changed(person: &Contact, new: &ContactKey) -> Option<Notice> {
 }
 
 /// Adds keys to a person, who is created if necessary.
+///
+/// Compares them with the known keys first. `accepted` are the [`warnings`] that
+/// the user saw and agreed to. With any other warning, nothing is stored.
 pub fn add(
     paths: &Paths,
     name: &str,
     addresses: &[String],
     candidates: &[Candidate],
+    accepted: &[String],
 ) -> Result<Vec<Added>> {
     let mut all = addresses.to_vec();
     all.extend(candidates.iter().filter_map(|c| c.address.clone()));
     let added = change(paths, |book| {
+        let mut new = warnings(book, name, candidates);
+        new.retain(|warning| !accepted.contains(warning));
+        if !new.is_empty() {
+            bail!("nothing was stored. {}", new.join(" "));
+        }
         book.add(name, &all)?;
         let added = candidates
             .iter()
@@ -412,7 +432,7 @@ pub fn publish(paths: &Paths, server: &Server, fingerprint: &str) -> Result<()> 
     Ok(())
 }
 
-/// Groups of four digits, which are easier to compare. Other forms stay.
+/// The fingerprint in the form that is easiest to compare.
 pub fn grouped(key: &ContactKey) -> String {
     if key.kind != Kind::OpenPgp {
         return printable(&key.id);
@@ -420,7 +440,8 @@ pub fn grouped(key: &ContactKey) -> String {
     in_groups(&key.id)
 }
 
-fn in_groups(fingerprint: &str) -> String {
+/// Groups of four digits, which are easier to compare.
+pub fn in_groups(fingerprint: &str) -> String {
     let digits: Vec<char> = fingerprint.chars().collect();
     let groups: Vec<String> = digits
         .chunks(4)
@@ -454,11 +475,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::below(dir.path());
         let key = read_candidates(ssh_line("anna@x.org").as_bytes(), "file").unwrap();
-        add(&paths, "Anna", &[], &key).unwrap();
+        add(&paths, "Anna", &[], &key, &[]).unwrap();
         std::thread::scope(|scope| {
             for number in 0..12 {
                 let paths = &paths;
-                scope.spawn(move || add(paths, &format!("Person {number}"), &[], &[]).unwrap());
+                scope
+                    .spawn(move || add(paths, &format!("Person {number}"), &[], &[], &[]).unwrap());
             }
             scope.spawn(|| set_trust(&paths, "Anna", &key[0].key.id, Trust::Rejected).unwrap());
         });
@@ -489,7 +511,7 @@ mod tests {
         let paths = Paths::below(dir.path());
         let read = |line: &str| read_candidates(line.as_bytes(), "file").unwrap();
         let (old, new) = (read(&ssh_line("anna@x.org")), read(&ssh_line("anna@x.org")));
-        add(&paths, "Anna", &[], &old).unwrap();
+        add(&paths, "Anna", &[], &old, &[]).unwrap();
         let book = open_book(&paths).unwrap();
         assert!(matches!(
             compare(&book, None, &old[0]),
@@ -500,6 +522,14 @@ mod tests {
         };
         assert!(text.contains("DIFFERENT"), "{text}");
         assert!(compare(&book, Some("Ben"), &read(&ssh_line(""))[0]).is_none());
+        // Without the consent of the user, nothing of it is stored.
+        let error = add(&paths, "Anna", &[], &new, &[]).unwrap_err();
+        assert!(error.to_string().contains("DIFFERENT"), "{error}");
+        let keys = |paths| open_book(paths).unwrap().named("Anna").unwrap().keys.len();
+        assert_eq!(keys(&paths), 1);
+        let accepted = warnings(&book, "Anna", &new);
+        add(&paths, "Anna", &[], &new, &accepted).unwrap();
+        assert_eq!(keys(&paths), 2);
         // Rejecting a key is not forgotten when it turns up again.
         set_trust(&paths, "Anna", &old[0].key.id, Trust::Rejected).unwrap();
         let book = open_book(&paths).unwrap();
@@ -510,11 +540,25 @@ mod tests {
     }
 
     #[test]
+    fn key_with_the_address_of_someone_else_is_pointed_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let read = |line: &str| read_candidates(line.as_bytes(), "file").unwrap();
+        add(&paths, "Anna", &[], &read(&ssh_line("anna@x.org")), &[]).unwrap();
+        add(&paths, "Ben", &[], &[], &[]).unwrap();
+        let book = open_book(&paths).unwrap();
+        let found = warnings(&book, "Ben", &read(&ssh_line("anna@x.org")));
+        assert!(found[0].contains("Anna already has"), "{found:?}");
+        let found = warnings(&book, "Ben", &read(&ssh_line("ben@x.org")));
+        assert_eq!(found, [] as [String; 0]);
+    }
+
+    #[test]
     fn verified_key_enters_the_list_of_signers_once() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::below(dir.path());
         let keys = read_candidates(ssh_line("anna@x.org").as_bytes(), "file").unwrap();
-        add(&paths, "Anna", &[], &keys).unwrap();
+        add(&paths, "Anna", &[], &keys, &[]).unwrap();
         let id = &keys[0].key.id;
         assert!(allow_signing(&paths, "Anna", id).is_err());
         set_trust(&paths, "Anna", id, Trust::Verified).unwrap();
