@@ -3,6 +3,7 @@
 use super::{Page, Shared, finish_work};
 use crate::activity::record;
 use crate::cards::describe_security_key;
+use crate::cli::ssh::delete_key;
 use crate::gui::commands::Intent;
 use crate::gui::widgets::{
     Action, NewPassphrase, SecretInput, buttons, card, dialog as dialog_window, page_header,
@@ -70,6 +71,8 @@ enum Dialog {
     },
     Delete {
         key: KeyEntry,
+        /// The file with the key, if there is only a link to it.
+        target: Option<PathBuf>,
         typed: String,
     },
 }
@@ -289,6 +292,7 @@ impl SshKeys {
             if ui.button(format!("{}  Delete", icon::TRASH)).clicked() {
                 self.dialog = Some(Dialog::Delete {
                     key: key.clone(),
+                    target: key.link_target(),
                     typed: String::new(),
                 });
             }
@@ -316,7 +320,9 @@ impl SshKeys {
                     passphrase,
                     minutes,
                 } => add_to_agent(ui, key, passphrase, minutes, paths),
-                Dialog::Delete { key, typed } => delete(ui, key, typed, paths),
+                Dialog::Delete { key, target, typed } => {
+                    delete(ui, key, target.as_deref(), typed, paths)
+                }
             });
         match action {
             Action::Run(work) => {
@@ -536,26 +542,33 @@ fn add_to_agent(
     }
 }
 
-fn delete(ui: &mut Ui, key: &KeyEntry, typed: &mut String, paths: &Paths) -> Action {
+fn delete(
+    ui: &mut Ui,
+    key: &KeyEntry,
+    target: Option<&Path>,
+    typed: &mut String,
+    paths: &Paths,
+) -> Action {
     ui.heading(format!("Delete {}?", key.name));
-    ui.label(
-        "This deletes the private and the public key permanently. You lose access to every system \
-         that accepts only this key.",
-    );
+    if let Some(target) = target {
+        ui.label(format!(
+            "This is only a link. It is deleted, but the key itself stays in {}.",
+            target.display()
+        ));
+    } else {
+        ui.label(
+            "This deletes the private and the public key, and a certificate for it, permanently. \
+             You lose access to every system that accepts only this key.",
+        );
+    }
     ui.label(RichText::new(&key.fingerprint).monospace());
     text_field(ui, "Type the name of the key to confirm", typed, "");
     match buttons(ui, "Delete permanently", *typed == key.name) {
         (true, _) => Action::Close,
         (_, true) => {
-            let (name, id) = (key.name.clone(), key.fingerprint.clone());
-            let (store, paths) = (KeyStore::new(paths.ssh()), paths.clone());
+            let (key, paths) = (key.clone(), paths.clone());
             Action::Run(Task::spawn(ui.ctx(), move || {
-                store
-                    .delete(&name)
-                    .inspect(|()| drop(own::forget_ssh(&paths, &id)))
-                    .inspect(|()| record(&paths, "Deleted an SSH key", &name))
-                    .map(|()| format!("Deleted {name}."))
-                    .map_err(|e| e.to_string())
+                delete_key(&paths, &key).map_err(|error| format!("{error:#}"))
             }))
         }
         _ => Action::None,

@@ -132,6 +132,19 @@ fn delete_needs_confirmation() {
     assert!(!home.file("ssh/id").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn deleting_a_link_says_that_the_key_is_left() {
+    let home = Home::new();
+    home.ok("ssh generate id --no-passphrase");
+    std::fs::rename(home.file("ssh/id"), home.file("real")).unwrap();
+    std::os::unix::fs::symlink(home.file("real"), home.file("ssh/id")).unwrap();
+    let output = home.run("ssh delete id --yes");
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(messages.contains("still exists in"), "{messages}");
+    assert!(home.file("real").exists() && !home.file("ssh/id").exists());
+}
+
 #[test]
 fn config_changes_are_only_shown_without_save() {
     let home = Home::with_config(CONFIG);

@@ -1,5 +1,6 @@
 //! The SSH keys in the user's `~/.ssh` directory.
 
+use crate::authority::{Certificate, certificate_path};
 use crate::key::{self, KeyError};
 use km_core::algorithm::{SshAlgorithm, Strength};
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
@@ -413,21 +414,64 @@ impl KeyStore {
         Ok(())
     }
 
-    /// Deletes both files of a key. This cannot be undone.
+    /// Deletes both files of a key and its certificate. This cannot be undone.
+    ///
+    /// Of a link, only the link itself is deleted. The result is the file with
+    /// the key that is left then.
     ///
     /// # Errors
-    /// Fails when there is no such key or a file cannot be removed.
-    pub fn delete(&self, name: &str) -> Result<(), StoreError> {
-        self.get(name)?;
-        for path in [self.private_path(name), self.public_path(name)] {
-            match std::fs::remove_file(&path) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                    return Err(StoreError::io(&path)(e));
-                }
-                _ => {}
-            }
+    /// Fails when there is no such key or a file cannot be removed. It can be
+    /// tried again then.
+    pub fn delete(&self, name: &str) -> Result<Option<PathBuf>, StoreError> {
+        let key = self.get(name)?;
+        let (certificate, target) = (key.certificate(), key.link_target());
+        remove_file(&key.path)?;
+        // Before the public key, without which the key is not found again.
+        if let Some(certificate) = certificate {
+            remove_file(&certificate)?;
         }
-        Ok(())
+        remove_file(&self.public_path(name))?;
+        Ok(target)
+    }
+
+    /// Takes back a key that was just stored. A certificate stays, because it
+    /// was there before.
+    ///
+    /// # Errors
+    /// Fails when a file cannot be removed.
+    pub fn discard(&self, key: &KeyEntry) -> Result<(), StoreError> {
+        remove_file(&key.path)?;
+        remove_file(&self.public_path(&key.name))
+    }
+}
+
+impl KeyEntry {
+    /// The certificate for this key that OpenSSH finds next to it.
+    #[must_use]
+    pub fn certificate(&self) -> Option<PathBuf> {
+        let path = certificate_path(&self.path);
+        // Another key can have a name that ends in the same way.
+        let certificate = Certificate::parse(&read_small(&path)?).ok()?;
+        (certificate.fingerprint == self.fingerprint).then_some(path)
+    }
+
+    /// The file with the key, if there is only a link to it here.
+    #[must_use]
+    pub fn link_target(&self) -> Option<PathBuf> {
+        let mut path = self.path.clone();
+        if path.symlink_metadata().is_err() {
+            path = path.with_file_name(format!("{}.pub", self.name));
+        }
+        let is_link = path.symlink_metadata().ok()?.is_symlink();
+        is_link.then(|| path.canonicalize().ok())?
+    }
+}
+
+/// Removes a file or a link, which may be missing.
+fn remove_file(path: &Path) -> Result<(), StoreError> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(StoreError::io(path)(error)),
+        _ => Ok(()),
     }
 }
 
@@ -618,7 +662,69 @@ mod tests {
     fn delete_removes_both_files() {
         let (_dir, store) = store();
         store.generate("k", FAST, "", None).unwrap();
+        assert_eq!(store.delete("k").unwrap(), None);
+        assert_eq!(std::fs::read_dir(&store.dir).unwrap().count(), 0);
+    }
+
+    /// Puts a certificate for a key next to it.
+    fn certify(key: &KeyEntry, dir: &Path) -> PathBuf {
+        use crate::authority::{Authorities, Kind, Request};
+        let authorities = Authorities::new(dir.join("ca"));
+        authorities.create("ca", FAST, None).unwrap();
+        let request = Request {
+            kind: Kind::User,
+            key_id: "me".to_owned(),
+            principals: vec!["me".to_owned()],
+            valid_after: 1000,
+            valid_before: 2000,
+            force_command: None,
+            source_addresses: Vec::new(),
+            extensions: Vec::new(),
+        };
+        let issued = authorities.issue("ca", None, &key.public_key, &request);
+        let path = certificate_path(&key.path);
+        std::fs::write(&path, issued.unwrap().text).unwrap();
+        path
+    }
+
+    #[test]
+    fn delete_removes_the_certificate_of_the_key() {
+        let (dir, store) = store();
+        let key = store.generate("k", FAST, "", None).unwrap();
+        let certificate = certify(&key, dir.path());
+        store.discard(&key).unwrap();
+        assert!(certificate.exists());
+
+        // This one is for the key that is gone.
+        store.generate("k", FAST, "", None).unwrap();
         store.delete("k").unwrap();
+        assert!(certificate.exists());
+        std::fs::remove_file(&certificate).unwrap();
+
+        let key = store.generate("k", FAST, "", None).unwrap();
+        std::fs::remove_dir_all(dir.path().join("ca")).unwrap();
+        certify(&key, dir.path());
+        store.delete("k").unwrap();
+        assert_eq!(std::fs::read_dir(&store.dir).unwrap().count(), 0);
+
+        // And this one is no certificate, but another key.
+        store.generate("k-cert", FAST, "", None).unwrap();
+        store.generate("k", FAST, "", None).unwrap();
+        store.delete("k").unwrap();
+        store.get("k-cert").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_tells_where_a_linked_key_still_is() {
+        let (dir, store) = store();
+        let elsewhere = KeyStore::new(dir.path().join("usb"));
+        let real = elsewhere.generate("real", FAST, "", None).unwrap();
+        std::fs::create_dir(&store.dir).unwrap();
+        std::os::unix::fs::symlink(&real.path, store.private_path("k")).unwrap();
+        let left = store.delete("k").unwrap().unwrap();
+        assert_eq!(left, real.path.canonicalize().unwrap());
+        assert_eq!(elsewhere.get("real").unwrap(), real);
         assert_eq!(std::fs::read_dir(&store.dir).unwrap().count(), 0);
     }
 }

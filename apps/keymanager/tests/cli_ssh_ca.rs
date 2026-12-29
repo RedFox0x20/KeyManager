@@ -204,3 +204,14 @@ fn passphrase_of_an_authority_can_be_changed() {
     assert_eq!(home.code(ISSUE), 5);
     home.ok(&ISSUE.replace("PASS", "HOME/wrong"));
 }
+
+#[test]
+fn certificate_is_deleted_with_its_key() {
+    let home = Home::new();
+    home.ok(ISSUE);
+    let output = home.run("ssh delete id");
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(messages.contains("and its certificate"), "{messages}");
+    home.ok("ssh delete id --yes");
+    assert!(!home.file("ssh/id-cert.pub").exists());
+}
