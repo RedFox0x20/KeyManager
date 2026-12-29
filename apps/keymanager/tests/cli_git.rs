@@ -249,13 +249,13 @@ fn agent_lets_git_sign_with_protected_keys() {
     // Nobody can be asked for the passphrase.
     assert!(!home.commit().status.success());
     home.start_agent();
-    home.ok("agent add --pgp Me --passphrase-file pw");
+    home.ok("agent add --pgp Me --approval always --passphrase-file pw");
     assert!(home.commit().status.success());
     home.git("-C repository verify-commit HEAD");
     home.ok("git setup --ssh-key id --save");
     let commit = "-C repository commit --allow-empty -m two";
     assert!(!home.try_git(commit).status.success());
-    home.ok("agent add id --only git --passphrase-file pw");
+    home.ok("agent add id --only git --approval always --passphrase-file pw");
     assert_eq!(home.json("agent status")["keys"][1]["name"], "id");
     home.git(commit);
     home.git("-C repository verify-commit HEAD");

@@ -87,7 +87,7 @@ pkgs.testers.runNixOSTest {
 
     with subtest("The agent holds a key for SSH programs"):
         alice("keymanager ssh generate id_test --no-passphrase")
-        alice("keymanager agent add id_test")
+        alice("keymanager agent add id_test --approval always")
         assert "id_test" in alice("keymanager agent status")
         alice("SSH_AUTH_SOCK=$XDG_RUNTIME_DIR/keymanager/agent.sock ssh-add -L | grep ssh-mldsa44-ed25519")
 
@@ -127,7 +127,7 @@ pkgs.testers.runNixOSTest {
         # Checking a passphrase needs much memory at once.
         alice("echo secret > pw")
         alice(f"{locked_home} keymanager pgp generate Alice --passphrase-file pw")
-        alice(f"{locked_home} keymanager agent add --pgp Alice --passphrase-file pw")
+        alice(f"{locked_home} keymanager agent add --pgp Alice --approval always --passphrase-file pw")
         assert "Alice" in alice(f"{locked_home} keymanager agent status")
         alice(f"{locked_home} keymanager agent stop")
 
@@ -152,8 +152,8 @@ pkgs.testers.runNixOSTest {
         bob("keymanager pgp generate Alice --algorithm gnupg-compatible --passphrase-file pw")
         bob("keymanager pgp add-login Alice --passphrase-file pw")
         bob("keymanager ssh generate id_test --passphrase-file pw")
-        bob("keymanager agent add --pgp Alice --passphrase-file pw")
-        bob("keymanager agent add id_test --passphrase-file pw")
+        bob("keymanager agent add --pgp Alice --approval always --passphrase-file pw")
+        bob("keymanager agent add id_test --approval always --passphrase-file pw")
         assert "uses the agent of Key Manager" in bob("keymanager agent gnupg setup --save 2>&1")
         bob("mkdir -m700 -p .ssh")
         bob("keymanager pgp export Alice --ssh > login")
@@ -194,7 +194,7 @@ pkgs.testers.runNixOSTest {
         bob("systemctl --user stop keymanager-agent-gnupg-extra.socket keymanager-agent.service")
         bob(f"systemd-run --user --unit taken systemd-socket-activate --accept -l {extra} cat")
         replacement.wait_until_succeeds("test -S /run/user/1000/gnupg/S.gpg-agent.extra")
-        bob("keymanager agent add --pgp Alice --passphrase-file pw")
+        bob("keymanager agent add --pgp Alice --approval always --passphrase-file pw")
         assert bob("gpg --batch --decrypt sealed").strip() == "hello"
         assert "on other computers cannot use it" in bob("keymanager agent status")
         bob("systemctl --user stop taken.service")

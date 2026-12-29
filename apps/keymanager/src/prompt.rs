@@ -9,7 +9,7 @@ use anyhow::bail;
 #[cfg(unix)]
 use anyhow::ensure;
 use anyhow::{Context as _, Result};
-use km_agent::policy::{Approver, CardPin, Purpose, Request};
+use km_agent::policy::{Approver, CardPin, Purpose, Request, is_until_forgotten};
 use km_hardware::fido::ASKPASS_MARKER;
 use km_platform::paths::Paths;
 #[cfg(unix)]
@@ -206,6 +206,7 @@ pub fn question(request: &Request) -> String {
 pub fn duration(request: &Request) -> String {
     match request.remember {
         None => "this time".to_owned(),
+        Some(time) if is_until_forgotten(time) => "until the key is forgotten".to_owned(),
         Some(time) => format!("for {}", crate::dates::span(time)),
     }
 }
@@ -395,6 +396,11 @@ impl User {
         Ok((!answer.is_empty()).then(|| SecretString::from(answer.as_str())))
     }
 
+    /// What the log says about a key that was not used.
+    fn refusal(&self) -> &'static str {
+        if self.can_ask() { REFUSED } else { UNASKED }
+    }
+
     fn record(&self, request: &Request, action: &str) {
         let subject = format!("{}, to {}", request.key, request.purpose);
         crate::activity::record(&self.paths, action, &subject);
@@ -403,6 +409,8 @@ impl User {
 
 /// What the log says when the user did not agree or did not answer.
 const REFUSED: &str = "Refused the use of a key";
+/// The same when there was nowhere to ask.
+const UNASKED: &str = "Refused the use of a key, since nobody could be asked";
 
 impl Approver for User {
     fn approve(&self, request: &Request) -> bool {
@@ -410,7 +418,7 @@ impl Approver for User {
         let action = if allowed {
             "Allowed the use of a key"
         } else {
-            REFUSED
+            self.refusal()
         };
         self.record(request, action);
         allowed
@@ -419,7 +427,7 @@ impl Approver for User {
     fn passphrase(&self, request: &Request, wrong: bool) -> Option<SecretString> {
         let answer = self.ask_for_passphrase(request, wrong).ok().flatten();
         if answer.is_none() {
-            self.record(request, REFUSED);
+            self.record(request, self.refusal());
         }
         answer
     }

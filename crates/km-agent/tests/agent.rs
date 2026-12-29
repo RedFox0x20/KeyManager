@@ -268,6 +268,14 @@ fn short(time: u64) -> Policy {
     }
 }
 
+/// Asks at the first use.
+fn first(time: u64) -> Policy {
+    Policy {
+        approval: Approval::FIRST,
+        ..short(time)
+    }
+}
+
 fn setup_at(socket: PathBuf) -> Setup {
     Setup {
         socket,
@@ -1369,6 +1377,116 @@ fn forgotten_key_without_a_passphrase_needs_an_approval() {
     assert!(agent.signs("git"));
     assert_eq!(agent.questions(), 3);
     assert_eq!(agent.unlocked(), [] as [bool; 0]);
+}
+
+#[test]
+fn answer_at_the_first_use_holds_until_the_key_is_forgotten() {
+    if !have_tools(&["ssh-keygen"]) {
+        return;
+    }
+    let agent = Agent::start();
+    let (_, key) = write_locked(&agent.sandbox);
+    let text = key.to_openssh(LineEnding::LF).unwrap();
+    let file = agent.sandbox.write("open", text.as_bytes());
+    let add = || {
+        let policy = first(3);
+        let mut client = agent.client();
+        client
+            .add_ssh("id", &key, None, policy, Some(&file))
+            .unwrap();
+    };
+    add();
+    // A refusal holds only this time.
+    assert!(!agent.signs("git"));
+    agent.user.agrees.store(true, Ordering::SeqCst);
+    assert!(agent.signs("git") && agent.signs("git"));
+    assert_eq!(agent.questions(), 2);
+    // The answer was for another purpose.
+    assert!(agent.signs("file") && agent.signs("file"));
+    assert_eq!(agent.questions(), 3);
+    wait_until("the time of the key is over", || agent.is_waiting());
+    // It returns by itself, but its answers do not.
+    assert!(agent.signs("git") && agent.signs("git"));
+    assert_eq!(agent.questions(), 4);
+    assert!(agent.signs("file"));
+    assert_eq!(agent.questions(), 5);
+    let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+    agent.client().remove(&fingerprint).unwrap();
+    add();
+    assert!(agent.signs("git"));
+    assert_eq!(agent.questions(), 6);
+    assert_eq!(agent.unlocked(), [] as [bool; 0]);
+}
+
+#[test]
+fn passphrase_counts_as_the_answer_at_the_first_use() {
+    if !have_tools(&["ssh-keygen"]) {
+        return;
+    }
+    let agent = Agent::offering(offer_locked);
+    agent.types(&["secret"]);
+    assert!(agent.signs("git") && agent.signs("git"));
+    assert_eq!((agent.unlocked().len(), agent.questions()), (1, 0));
+    // Nobody has agreed to this.
+    assert!(!agent.signs("file"));
+    assert_eq!((agent.unlocked().len(), agent.questions()), (1, 1));
+}
+
+#[test]
+fn offered_key_without_a_passphrase_asks_at_the_first_use() {
+    if !have_tools(&["ssh-keygen"]) {
+        return;
+    }
+    let agent = Agent::offering(|sandbox| {
+        let (_, key) = write_locked(sandbox);
+        let text = key.to_openssh(LineEnding::LF).unwrap();
+        vec![Offer::Ssh {
+            name: "laptop".to_owned(),
+            file: sandbox.write("open", text.as_bytes()),
+            public_key: key.public_key().to_openssh().unwrap(),
+            certificate: None,
+        }]
+    });
+    assert!(!agent.signs("git"));
+    agent.user.agrees.store(true, Ordering::SeqCst);
+    assert!(agent.signs("git") && agent.signs("git"));
+    assert_eq!((agent.unlocked().len(), agent.questions()), (0, 2));
+}
+
+#[test]
+fn passphrase_typed_in_our_program_counts_for_what_it_was_typed() {
+    let agent = Agent::start();
+    let id = agent.generate_pgp();
+    let secret = SecretString::from("secret");
+    let mut client = agent.client();
+    client.add_pgp(&id, Some(&secret), first(1)).unwrap();
+    wait_until("the time of the key is over", || agent.is_waiting());
+    let held = client.status().unwrap().keys.remove(0);
+    let wrong = SecretString::from("guess");
+    let refused = client.give_back(&held, None, Some(&wrong), Purpose::OpenPgp);
+    assert!(refused.is_err());
+    client
+        .give_back(&held, None, Some(&secret), Purpose::OpenPgp)
+        .unwrap();
+    assert!(client.sign_pgp(&id, b"hello").is_ok());
+    assert_eq!(agent.questions(), 0);
+    assert!(client.open_pgp_session_key(&id, b"").is_err());
+    assert_eq!(agent.questions(), 1);
+}
+
+#[test]
+fn refusal_without_anybody_to_ask_says_what_to_do() {
+    let agent = Agent::start();
+    let id = agent.generate_pgp();
+    let secret = SecretString::from("secret");
+    let mut client = agent.client();
+    client.add_pgp(&id, Some(&secret), first(600)).unwrap();
+    assert!(!client.status().unwrap().cannot_ask);
+    let refused = |client: &mut Client| client.sign_pgp(&id, b"hello").unwrap_err().to_string();
+    assert!(refused(&mut client).contains("not approved"));
+    agent.user.absent.store(true, Ordering::SeqCst);
+    assert!(client.status().unwrap().cannot_ask);
+    assert!(refused(&mut client).contains("--approval always"));
 }
 
 #[test]

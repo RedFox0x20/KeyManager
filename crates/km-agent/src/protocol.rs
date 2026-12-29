@@ -4,7 +4,7 @@
 //! After an update, an agent of the version before may still be running. So new
 //! fields need a default, and names that are in use must not change.
 
-use crate::policy::Policy;
+use crate::policy::{Policy, Purpose};
 use serde::{Deserialize, Serialize};
 use ssh_agent_lib::proto::Extension;
 use std::path::PathBuf;
@@ -35,6 +35,10 @@ pub enum Command {
         /// The passphrase is the PIN of this card, which has accepted it.
         #[serde(default)]
         card: Option<String>,
+        /// The user has typed the secret for this just now. That counts as the
+        /// answer of a key which asks at its first use.
+        #[serde(default)]
+        used_for: Option<Purpose>,
     },
     SignPgp {
         fingerprint: String,
@@ -129,6 +133,9 @@ pub struct OtherAgent {
 /// State of the agent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+// Each is a line of the display that says something else, and any mix of them can
+// occur, so there is no combination that could be mistaken for another.
+#[expect(clippy::struct_excessive_bools, reason = "independent facts")]
 pub struct Status {
     /// Whether the agent is locked. Then it does not tell its keys.
     pub locked: bool,
@@ -141,6 +148,9 @@ pub struct Status {
     pub misses_lock: bool,
     /// Whether its memory can get into a swap space that is not encrypted.
     pub can_be_swapped: bool,
+    /// Whether it has nowhere to ask the user, and so refuses keys that need an
+    /// answer.
+    pub cannot_ask: bool,
     /// Whether it stands in for the agent of `GnuPG`.
     pub gnupg: Option<GnupgStatus>,
 }
@@ -210,7 +220,7 @@ mod tests {
             panic!("another reply");
         };
         assert_eq!(status.keys[0].fingerprint, "AB");
-        assert!(!status.misses_lock);
+        assert!(!status.misses_lock && !status.cannot_ask);
     }
 
     #[test]

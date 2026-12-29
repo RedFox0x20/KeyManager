@@ -33,7 +33,7 @@ Without Nix, use `cargo run --release`. On a server, build with
     keymanager encrypt report.pdf -r Alice --sign Me  # writes report.pdf.pgp
     keymanager decrypt report.pdf.pgp
     keymanager agent start                            # agent for git and SSH, in the background
-    keymanager agent add id_work --only git --approval 15
+    keymanager agent add id_work --only git           # asks you at the first use
     keymanager git setup --ssh-key id_work            # only shows the change
     keymanager git setup --ssh-key id_work --save
     keymanager git test                               # signs a commit, not kept
@@ -95,11 +95,12 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
   made in `~/.ssh/backups`. Backups are never deleted automatically.
 - A read-only configuration, for example from home-manager, is never replaced.
   The program can print it as home-manager options instead.
-- The agent keeps unlocked keys in its memory only. Each key can need your approval,
-  end after some time, or be limited to a purpose such as `git` or `login`. It forgets
-  keys after 4 hours, and when the screen is locked, unless the settings say
-  otherwise. At the next use, it asks for the passphrase again. Without a terminal or
-  display to ask in, keys that need an answer are refused.
+- The agent keeps unlocked keys in its memory only. A key asks for your approval at its
+  first use, unless you choose otherwise. It can end after some time, or be limited to a
+  purpose such as `git` or `login`. It forgets keys after 4 hours, and when the screen
+  is locked, unless the settings say otherwise. At the next use, it asks for the
+  passphrase again. Without a terminal or display to ask in, keys that need an answer
+  are refused.
 - Git finds OpenPGP keys through the program `km-gpg`, which is installed next to
   `keymanager`. It leaves options that it does not know, and keys that are not in Key Manager,
   to the real `gpg`. After you typed the passphrase once, the agent keeps the

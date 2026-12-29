@@ -6,7 +6,7 @@ use crate::cards::{self, OnCard};
 use crate::{agent_process, prompt};
 use anyhow::{Result, bail};
 use km_agent::client::{Client, ClientError, HeldKey};
-use km_agent::policy::{CardPin, Policy};
+use km_agent::policy::{CardPin, Policy, Purpose};
 use km_core::settings::Settings;
 use km_hardware::card::Pin;
 use km_hardware::card_key::{TouchNow, tries_left};
@@ -29,6 +29,9 @@ enum Holder {
     Unavailable,
 }
 
+/// What the log says about a key that the agent keeps.
+const ADDED: &str = "Added a key to the agent";
+
 impl Holder {
     fn find(id: &str, paths: &Paths) -> Self {
         let mut client = match Client::connect(&paths.agent_socket()) {
@@ -50,26 +53,38 @@ impl Holder {
         }
     }
 
-    /// Lets the agent keep a key that the user just unlocked, if the settings
-    /// say so. Starts the agent if there is none, since the user would otherwise
+    /// Lets the agent keep a key that the user just unlocked for `purpose`, if the
+    /// settings say so. Then nothing more is asked while it is kept. Starts the agent if there is none, since the user would otherwise
     /// be asked every time. The key works without that, so a failure only means
     /// that the user is asked again.
-    fn keep(self, key: &KeyEntry, secret: &SecretString, card: Option<&str>, paths: &Paths) {
+    fn keep(
+        self,
+        key: &KeyEntry,
+        secret: &SecretString,
+        card: Option<&str>,
+        purpose: Purpose,
+        paths: &Paths,
+    ) {
+        let record = |action| crate::activity::record(paths, action, key.info.name());
+        let holder = match self {
+            Self::Running(mut client, Some(held)) => {
+                // Otherwise, it was typed for another reason, for example since the
+                // message does not tell for whom it is.
+                if held.waiting && client.give_back(&held, card, Some(secret), purpose).is_ok() {
+                    record(ADDED);
+                }
+                return;
+            }
+            Self::Unavailable => return,
+            other => other,
+        };
         let Ok(settings) = Settings::load(paths) else {
             return;
         };
-        let limits = match &self {
-            // Typed for another reason, for example since the message does not
-            // tell for whom it is.
-            Self::Running(_, Some(held)) if !held.waiting => return,
-            // Those of a key that the agent waits for.
-            Self::Running(_, Some(held)) => Some(held.limits()),
-            _ => None,
-        };
-        if limits.is_none() && !settings.agent.keep_openpgp {
+        if !settings.agent.keep_openpgp {
             return;
         }
-        let mut agent = match self {
+        let mut agent = match holder {
             Self::Running(client, _) | Self::Outdated(client) => client,
             Self::NotStarted => match start_agent(paths) {
                 Ok(client) => client,
@@ -82,17 +97,17 @@ impl Holder {
             },
             Self::Unavailable => return,
         };
-        let policy = limits.unwrap_or_else(|| Policy {
+        let policy = Policy {
             lifetime: settings.agent.lifetime(),
             ..Policy::default()
-        });
+        };
         let id = &key.info.fingerprint;
         let added = match card {
             Some(card) => agent.add_pgp_on_card(id, card, secret, policy),
             None => agent.add_pgp(id, Some(secret), policy),
         };
         if added.is_ok() {
-            crate::activity::record(paths, "Added a key to the agent", key.info.name());
+            record(ADDED);
         }
     }
 }
@@ -107,6 +122,7 @@ fn unlock<T>(
     key: &KeyEntry,
     holder: Holder,
     batch: bool,
+    purpose: Purpose,
     paths: &Paths,
     open: impl FnOnce(SecretKey, Option<&SecretString>) -> Result<T, MessageError>,
 ) -> Result<T> {
@@ -121,7 +137,7 @@ fn unlock<T>(
     };
     let opened = open(secret, passphrase.as_ref())?;
     if let Some(passphrase) = &passphrase {
-        holder.keep(key, passphrase, None, paths);
+        holder.keep(key, passphrase, None, purpose, paths);
     }
     Ok(opened)
 }
@@ -137,6 +153,7 @@ fn use_card<T>(
     key: &KeyEntry,
     place: &OnCard,
     batch: bool,
+    purpose: Purpose,
     paths: &Paths,
     work: impl FnOnce(&KeyStore, &Pin, TouchNow) -> Result<T>,
 ) -> Result<T> {
@@ -156,7 +173,7 @@ fn use_card<T>(
     let pin = Pin::new(prompt::pin(key.info.name(), &card)?);
     let touch_now: TouchNow = Arc::new(|| prompt::notice("Touch the card now if it blinks."));
     let done = work(&KeyStore::new(paths.openpgp()), &pin, touch_now)?;
-    holder.keep(key, &pin.text, Some(&place.card), paths);
+    holder.keep(key, &pin.text, Some(&place.card), purpose, paths);
     Ok(done)
 }
 
@@ -187,14 +204,19 @@ pub(super) fn sign_detached(
         _ => {}
     }
     if let Some(place) = cards::signing_card(&KeyStore::new(paths.openpgp()), key)? {
-        return use_card(key, &place, batch, paths, |keys, pin, touch_now| {
-            let signer = cards::signer(keys, key, &place, pin, touch_now)?;
-            Ok(message::sign(&signer, data)?)
-        });
+        return use_card(
+            key,
+            &place,
+            batch,
+            Purpose::OpenPgp,
+            paths,
+            |keys, pin, touch_now| {
+                let signer = cards::signer(keys, key, &place, pin, touch_now)?;
+                Ok(message::sign(&signer, data)?)
+            },
+        );
     }
-    let signer = unlock(key, holder, batch, paths, |key, passphrase| {
-        Signer::new(key, passphrase)
-    })?;
+    let signer = unlock(key, holder, batch, Purpose::OpenPgp, paths, Signer::new)?;
     Ok(message::sign(&signer, data)?)
 }
 
@@ -205,14 +227,17 @@ pub(super) fn signer(key: &KeyEntry, batch: bool, paths: &Paths) -> Result<Signe
         return Ok(signer);
     }
     if let Some(place) = cards::signing_card(&keys, key)? {
-        return use_card(key, &place, batch, paths, |keys, pin, touch_now| {
-            cards::signer(keys, key, &place, pin, touch_now)
-        });
+        return use_card(
+            key,
+            &place,
+            batch,
+            Purpose::OpenPgp,
+            paths,
+            |keys, pin, touch_now| cards::signer(keys, key, &place, pin, touch_now),
+        );
     }
     let holder = Holder::find(&key.info.fingerprint, paths);
-    unlock(key, holder, batch, paths, |key, passphrase| {
-        Signer::new(key, passphrase)
-    })
+    unlock(key, holder, batch, Purpose::OpenPgp, paths, Signer::new)
 }
 
 /// Prepares opening a message.
@@ -227,12 +252,22 @@ pub(super) fn opener(
         return Ok(opener);
     }
     if let Some(place) = cards::opening_card(sealed, &keys, key)? {
-        return use_card(key, &place, batch, paths, |keys, pin, touch_now| {
-            cards::opener(keys, key, &place, pin, touch_now)
-        });
+        return use_card(
+            key,
+            &place,
+            batch,
+            Purpose::OpenPgpDecrypt,
+            paths,
+            |keys, pin, touch_now| cards::opener(keys, key, &place, pin, touch_now),
+        );
     }
     let holder = Holder::find(&key.info.fingerprint, paths);
-    unlock(key, holder, batch, paths, |key, passphrase| {
-        Opener::new(key, passphrase)
-    })
+    unlock(
+        key,
+        holder,
+        batch,
+        Purpose::OpenPgpDecrypt,
+        paths,
+        Opener::new,
+    )
 }

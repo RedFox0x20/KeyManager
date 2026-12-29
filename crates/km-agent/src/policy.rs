@@ -22,7 +22,22 @@ pub enum Approval {
     Remember(Duration),
 }
 
+/// Stands for "until the agent forgets the key". The answer goes with the key, so
+/// this only has to be longer than any agent runs. An agent of an older version
+/// reads it as a time, and both kinds of clocks can count so far on all systems.
+const UNTIL_FORGOTTEN: Duration = Duration::from_hours(100 * 365 * 24);
+
+/// Whether this time stands for "until the agent forgets the key".
+#[must_use]
+pub fn is_until_forgotten(time: Duration) -> bool {
+    time >= UNTIL_FORGOTTEN
+}
+
 impl Approval {
+    /// The user is asked at the first use, and the answer holds until the agent
+    /// forgets the key. This is the usual choice for keys that the user adds.
+    pub const FIRST: Self = Self::Remember(UNTIL_FORGOTTEN);
+
     /// The one of the two that asks more often.
     #[must_use]
     pub fn stricter(self, other: Self) -> Self {
@@ -212,7 +227,8 @@ pub struct Request {
     /// Whether the request comes from another computer, through a connection
     /// with agent forwarding.
     pub forwarded: bool,
-    /// How long a yes will hold, or `None` for this one time.
+    /// How long a yes will hold, or `None` for this one time. See
+    /// [`is_until_forgotten`].
     pub remember: Option<Duration>,
     /// The card whose PIN is needed instead of a passphrase.
     #[serde(default)]
@@ -329,6 +345,8 @@ mod tests {
             (Approval::Always, Approval::Ask, Approval::Ask),
             (Approval::Always, minutes(5), minutes(5)),
             (minutes(15), minutes(5), minutes(5)),
+            (Approval::FIRST, minutes(5), minutes(5)),
+            (Approval::FIRST, Approval::Always, Approval::FIRST),
             (minutes(5), Approval::Ask, Approval::Ask),
             (Approval::Always, Approval::Always, Approval::Always),
         ] {

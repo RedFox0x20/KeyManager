@@ -609,7 +609,7 @@ fn messages_are_signed_and_opened_through_the_agent() {
     let decrypt = "decrypt sealed --output -";
     let fails = |arguments| !home.command(arguments).output().unwrap().status.success();
     assert!(fails(decrypt));
-    home.ok("agent add --pgp Me --passphrase-file pw");
+    home.ok("agent add --pgp Me --approval always --passphrase-file pw");
     assert_eq!(home.ok(decrypt), b"hello");
     home.ok("sign message --key Me --output signature");
     home.ok("verify signature message");
@@ -619,6 +619,45 @@ fn messages_are_signed_and_opened_through_the_agent() {
     home.ok(&format!("{decrypt} --passphrase-file pw"));
     assert_eq!(home.keys(), 1);
     assert_eq!(home.ok(decrypt), b"hello");
+}
+
+#[test]
+fn key_that_needs_an_answer_is_refused_without_anybody_to_ask() {
+    if !have_tools(&["dbus-daemon"]) {
+        return;
+    }
+    let home = Home::start("");
+    home.delays.recv_timeout(PATIENCE).unwrap();
+    home.ok("pgp generate Me --passphrase-file pw");
+    home.sandbox.write("message", "hello");
+    let run = |arguments| {
+        let output = home.command(arguments).output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.success(), error)
+    };
+    let hint = "--approval always";
+    let (added, error) = run("agent add --pgp Me --passphrase-file pw");
+    assert!(added && error.contains(hint), "{error}");
+    let status = home.status();
+    assert_eq!(status["cannot_ask"], true);
+    assert_eq!(status["keys"][0]["approval"], "first");
+    assert_eq!(status["keys"][0]["remember_seconds"], Value::Null);
+    let text = String::from_utf8(home.ok("agent status")).unwrap();
+    assert!(text.contains("asks at the first use by each program"));
+    assert!(text.contains(hint) && !text.contains("876000"), "{text}");
+    let (signed, error) = run("sign message --key Me --output signature");
+    assert!(!signed && error.contains(hint), "{error}");
+    // The passphrase is typed for this, so nothing else has to be asked.
+    home.lock_and_wait();
+    let sign = "sign message --key Me --force --output signature";
+    home.ok(&format!("{sign} --passphrase-file pw"));
+    home.ok(sign);
+    let log = std::fs::read_to_string(home.sandbox.path().join("data/activity.jsonl")).unwrap();
+    assert!(log.contains("nobody could be asked"), "{log}");
+    let command = format!("agent add --pgp Me {hint} --passphrase-file pw");
+    let (added, error) = run(&command);
+    assert!(added && !error.contains(hint), "{error}");
+    home.ok(sign);
 }
 
 #[test]

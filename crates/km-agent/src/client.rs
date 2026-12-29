@@ -1,6 +1,6 @@
 //! Talks to the running agent.
 
-use crate::policy::Policy;
+use crate::policy::{Policy, Purpose};
 use crate::protocol::{Command, Reply, pack, unpack};
 pub use crate::protocol::{GnupgStatus, HeldKey, OtherAgent, Status};
 use km_pgp::remote::{RawSignature, SessionKey};
@@ -239,6 +239,29 @@ impl Client {
             passphrase: passphrase.map(|text| text.expose_secret().to_owned()),
             policy,
             card: None,
+            used_for: None,
+        })
+    }
+
+    /// Gives an OpenPGP key back to the agent that waits for its passphrase, or
+    /// for the PIN of this `card`. The user has just typed that secret here for
+    /// `purpose`, and it was right.
+    ///
+    /// # Errors
+    /// Fails when the agent cannot use the key with it.
+    pub fn give_back(
+        &mut self,
+        held: &HeldKey,
+        card: Option<&str>,
+        secret: Option<&SecretString>,
+        purpose: Purpose,
+    ) -> Result<(), ClientError> {
+        self.order(&Command::AddPgp {
+            fingerprint: held.fingerprint.clone(),
+            passphrase: secret.map(|text| text.expose_secret().to_owned()),
+            policy: held.limits(),
+            card: card.map(str::to_owned),
+            used_for: Some(purpose),
         })
     }
 
@@ -259,6 +282,7 @@ impl Client {
             passphrase: Some(pin.expose_secret().to_owned()),
             policy,
             card: Some(card.to_owned()),
+            used_for: None,
         })
     }
 

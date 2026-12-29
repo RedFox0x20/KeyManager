@@ -463,6 +463,7 @@ impl Connection {
 
     async fn status(&mut self) -> Status {
         self.shared.refresh().await;
+        let cannot_ask = !self.shared.approver.can_ask();
         let mut status = {
             let state = self.shared.state();
             let locked = state.locked.is_some();
@@ -473,6 +474,7 @@ impl Connection {
                 misses_lock: (self.shared.preferences)().forget_on_lock
                     && self.shared.misses_lock.load(Ordering::Relaxed),
                 can_be_swapped: km_platform::process::can_be_swapped(),
+                cannot_ask,
                 gnupg: self.shared.gnupg().clone(),
             }
         };
@@ -540,9 +542,12 @@ impl Connection {
                 passphrase,
                 policy,
                 card,
+                used_for,
             } => {
                 let shared = Arc::clone(&self.shared);
-                let add = move || add_pgp(&shared, &fingerprint, passphrase, &policy, card);
+                let used_for = used_for.map(|purpose| (purpose, self.peer.program.clone()));
+                let add =
+                    move || add_pgp(&shared, &fingerprint, passphrase, &policy, card, used_for);
                 // Other programs must not wait for this.
                 tokio::task::spawn_blocking(add)
                     .await
@@ -805,18 +810,21 @@ impl Connection {
 }
 
 /// Adds an OpenPGP key from our own programs. Deriving a key from the passphrase
-/// takes a while.
+/// takes a while. `used_for` tells for what the user has typed the passphrase, and
+/// in which program.
 fn add_pgp(
     shared: &Shared,
     fingerprint: &str,
     passphrase: Option<String>,
     policy: &Policy,
     card: Option<String>,
+    used_for: Option<(Purpose, Option<String>)>,
 ) -> Result<(), String> {
     if !policy.only.is_empty() {
         return Err("the purpose of OpenPGP signatures cannot be checked".to_owned());
     }
     let passphrase = passphrase.map(SecretString::from);
+    let used_for = used_for.filter(|_| passphrase.is_some());
     let before = shared.state().absences().load(Ordering::Relaxed);
     let store = KeyStore::new(shared.openpgp.clone());
     let entry = store.find(fingerprint).map_err(|e| e.to_string())?;
@@ -867,6 +875,10 @@ fn add_pgp(
         state.forget(|key| key.fingerprint == *id);
     } else if let Some(secret) = secret {
         state.restore(id, &source, &secret);
+        // The question for the passphrase takes the place of the first one.
+        if let Some((purpose, program)) = used_for.filter(|_| returns) {
+            state.has_typed(id, &source, purpose, program);
+        }
     }
     Ok(())
 }
@@ -1334,13 +1346,15 @@ mod tests {
     #[test]
     fn key_is_not_kept_if_the_user_leaves_while_it_is_read() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("key");
-        let made = std::process::Command::new("mkfifo").arg(&file).status();
-        assert!(made.unwrap().success());
         let pair = ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]);
         let key = PrivateKey::from(pair);
         let text = key.to_openssh(ssh_key::LineEnding::LF).unwrap();
         for leaves in [false, true] {
+            // A new one each time. A program that another test starts can hold the
+            // reading end of the last one for a moment, and we would not wait then.
+            let file = dir.path().join(format!("key {leaves}"));
+            let made = std::process::Command::new("mkfifo").arg(&file).status();
+            assert!(made.unwrap().success());
             let (shared, _) = agent();
             {
                 let mut state = shared.state();

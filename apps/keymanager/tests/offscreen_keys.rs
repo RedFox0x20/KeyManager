@@ -208,7 +208,7 @@ fn message_opens_in_the_window_without_the_passphrase_that_the_agent_knows() {
     // Without the agent, the passphrase has to be typed.
     let asks = [&open[..2], &["click:Passphrase of Me"]].concat();
     home.click("Encrypt & decrypt", &asks);
-    home.run(&format!("agent add --pgp Me {pw}"));
+    home.run(&format!("agent add --pgp Me --approval always {pw}"));
     // The button is there once the message is open.
     let opens = [&open[..], &["click:Clear"]].concat();
     home.click("Encrypt & decrypt", &opens);
