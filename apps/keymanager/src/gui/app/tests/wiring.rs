@@ -222,6 +222,8 @@ fn long_dialog_fits_into_a_low_window() {
     let mut harness = harness(&dir);
     harness.set_size(egui::vec2(900.0, 420.0));
     start(&mut harness, Intent::NewHardwareKey);
+    // It opens when the list of keys was read.
+    wait_for(&mut harness, |h| shows(h, "New SSH key on a security key"));
     harness.run_steps(10);
     let title = harness.get_by_label("New SSH key on a security key").rect();
     assert!(title.top() >= 0.0, "{title:?}");
