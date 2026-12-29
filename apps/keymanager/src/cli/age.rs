@@ -5,6 +5,7 @@ use super::output::lines;
 use super::passphrase::{self, Source};
 use super::{Context, Exit};
 use crate::activity;
+use crate::contacts::{Advice, open_book};
 use crate::files::{
     age_keys, decrypted_name, encrypt_path, encrypted_name, is_folder_name, private_state, unpack,
 };
@@ -243,6 +244,12 @@ fn audience(args: &Encrypt, keys: &Identities, cx: &Context) -> Result<Audience>
     }
     let mut recipients = Vec::new();
     for key in &args.recipients {
+        // Whoever types a whole key has it from somewhere else.
+        if let Ok(stored) = keys.get(key)
+            && let Some(note) = Advice::for_age(&open_book(&cx.paths)?, &stored).note()?
+        {
+            cx.message(&format!("note: {note}"));
+        }
         recipients.push(keys.recipient(key)?);
     }
     for file in &args.recipients_file {

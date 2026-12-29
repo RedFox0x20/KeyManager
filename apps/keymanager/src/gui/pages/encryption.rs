@@ -1,13 +1,14 @@
 //! Encrypting for people or with a password, and decrypting.
 
 use super::parts::{
-    Input, KeyList, Keys, SignerField, SigningKey, Source, Subject, collect, output_box, reports,
+    Input, KeyList, Keys, SignerField, SigningKey, Source, Subject, collect, output_box,
+    recipient_box, reports, unverified_notes,
 };
 use super::{Page, Shared};
 use crate::activity::record;
 use crate::agent_keys::InAgent;
 use crate::cards::{self, OnCard};
-use crate::contacts::refuse_rejected;
+use crate::contacts::{Advice, open_book};
 use crate::gui::card_pin::{CardPin, Unlock};
 use crate::gui::commands::Intent;
 use crate::gui::widgets::{
@@ -116,8 +117,10 @@ struct Job {
 
 fn encrypt(job: Job) -> Result<Output> {
     let keys = KeyStore::new(job.paths.openpgp());
+    let contacts = open_book(&job.paths)?;
     let recipients = job.recipients.iter().map(|id| {
-        refuse_rejected(&job.paths, id)?;
+        // The user may have rejected it since the list was read.
+        Advice::for_pgp(&contacts, &keys.find(id)?).note()?;
         let key = keys.public_key(id)?;
         Ok(Recipient::new(&key)?)
     });
@@ -319,9 +322,13 @@ impl Encryption {
 
     fn recipient_list(&mut self, ui: &mut Ui, keys: &Keys) {
         let people: Vec<_> = keys.pgp.iter().filter(|key| can_receive(key)).collect();
-        // Forget keys that were deleted or have expired in the meantime.
-        self.recipients
-            .retain(|id| people.iter().any(|key| key.info.fingerprint == *id));
+        let advice = |id: &str| keys.advice.get(id).unwrap_or(&Advice::Fine);
+        // Forget keys that were deleted or rejected, or have expired in the
+        // meantime.
+        self.recipients.retain(|id| {
+            !matches!(advice(id), Advice::Rejected(_))
+                && people.iter().any(|key| key.info.fingerprint == *id)
+        });
         ui.label("Who can read it");
         if people.is_empty() {
             ui.weak(
@@ -346,9 +353,7 @@ impl Encryption {
                         continue;
                     }
                     ui.horizontal(|ui| {
-                        let note = if key.own { " (you)" } else { "" };
-                        if ui
-                            .checkbox(&mut chosen, format!("{name}{note}"))
+                        if recipient_box(ui, &mut chosen, &name, key.own, advice(id))
                             .on_hover_text(id)
                             .changed()
                         {
@@ -364,6 +369,7 @@ impl Encryption {
                     });
                 }
             });
+        unverified_notes(ui, self.recipients.iter().map(|id| advice(id)));
         let weak = keys.pgp.iter().any(|key| {
             self.recipients.contains(&key.info.fingerprint)
                 && !key.info.strength.is_some_and(Strength::is_quantum_safe)
@@ -588,11 +594,15 @@ impl Encryption {
 
 #[cfg(test)]
 mod tests {
+    use crate::contacts::{self, read_candidates};
+    use crate::files::age_keys;
     use crate::gui::pages::testing::{open, wait};
     use crate::gui::pages::{Page, Pages};
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
     use km_core::algorithm::PgpProfile;
+    use km_discovery::contacts::Trust;
+    use km_files::age::Algorithm;
     use km_pgp::store::KeyStore;
     use km_platform::paths::Paths;
 
@@ -626,5 +636,61 @@ mod tests {
         harness.state_mut().encryption.input.text.push('!');
         harness.run_steps(3);
         assert!(harness.state().encryption.encrypted.is_none());
+    }
+
+    /// Someone whose OpenPGP key and age key are here, but nothing else of whom.
+    fn meet(paths: &Paths, name: &str) -> [String; 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = Paths::below(dir.path());
+        let store = KeyStore::new(theirs.openpgp());
+        let key = store
+            .generate(PgpProfile::GnupgCompatible, name, None, None)
+            .unwrap();
+        let id = key.info.fingerprint;
+        let public = store.export_public(&id).unwrap();
+        KeyStore::new(paths.openpgp())
+            .import(public.as_bytes())
+            .unwrap();
+        let key = age_keys(&theirs)
+            .generate("key", Algorithm::X25519, None)
+            .unwrap();
+        let recipient = key.recipient.to_string();
+        age_keys(paths).import(name, &recipient, None).unwrap();
+        let found = read_candidates(format!("{public}\n{recipient}\n").as_bytes(), "file").unwrap();
+        contacts::add(paths, name, &[], &found, &[]).unwrap();
+        [id, recipient]
+    }
+
+    #[test]
+    fn unverified_recipients_are_named_and_rejected_ones_cannot_be_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        meet(&paths, "Anna");
+        for (name, trust) in [("Ben", Trust::Verified), ("Clara", Trust::Rejected)] {
+            for id in meet(&paths, name) {
+                contacts::set_trust(&paths, name, &id, trust).unwrap();
+            }
+        }
+        for page in [Page::Encryption, Page::Files] {
+            let mut harness = open(page, paths.clone());
+            let checkbox = egui::Role::CheckBox;
+            wait(&mut harness, |h| {
+                h.query_by_role_and_label(checkbox, "Anna").is_some()
+            });
+            let note = "is theirs. If it is somebody else's";
+            assert!(harness.query_by_label_contains(note).is_none());
+            harness.get_by_role_and_label(checkbox, "Ben").click();
+            harness.run_steps(3);
+            assert!(harness.query_by_label_contains(note).is_none());
+            harness.get_by_role_and_label(checkbox, "Anna").click();
+            harness.run_steps(3);
+            assert!(
+                harness
+                    .query_by_label_contains("key of Anna is theirs")
+                    .is_some()
+            );
+            let rejected = harness.get_by_role_and_label(checkbox, "Clara (rejected)");
+            assert!(rejected.accesskit_node().is_disabled());
+        }
     }
 }

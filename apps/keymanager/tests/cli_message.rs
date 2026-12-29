@@ -173,7 +173,6 @@ fn signed_message_travels_to_another_person() {
     let args = ["encrypt", "note", "-r", "Other", "--sign", "Me"];
     let output = me.run(&with_passphrase(&args));
     assert!(output.status.success(), "{output:?}");
-    assert!(output.stderr.is_empty(), "{output:?}");
     // I am not a recipient.
     assert_eq!(me.code(&["decrypt", "note.pgp", "-o", "-"]), 1);
 
@@ -191,6 +190,35 @@ fn signed_message_travels_to_another_person() {
     assert_eq!(output.stdout, b"hello\n");
     let messages = String::from_utf8(output.stderr).unwrap();
     assert!(messages.contains("Valid signature by Me"), "{messages}");
+}
+
+#[test]
+fn note_names_recipients_that_nobody_verified() {
+    let (me, other) = (Home::new("Me"), Home::new("Other"));
+    me.meet(&other, "Other");
+    let encrypt = |name| {
+        let args = ["--batch", "encrypt", "-", "--armor", "-r", name];
+        let output = me.run_with(&args, b"hello");
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stdout.starts_with(b"-----BEGIN PGP MESSAGE"));
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let note = encrypt("Other");
+    assert!(
+        note.contains("not verified that the OpenPGP key of Other is theirs")
+            && note.contains("contacts import"),
+        "{note}"
+    );
+    me.ok(&["contacts", "import", "My friend", "other.asc"]);
+    let note = encrypt("Other");
+    assert!(
+        note.contains("OpenPGP key of My friend is theirs")
+            && note.contains("`keymanager contacts trust 'My friend'`"),
+        "{note}"
+    );
+    me.ok(&["contacts", "trust", "friend", "--yes"]);
+    assert_eq!(encrypt("Other"), "");
+    assert_eq!(encrypt("Me"), "");
 }
 
 #[test]

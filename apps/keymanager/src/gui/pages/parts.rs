@@ -3,11 +3,12 @@
 use super::Shared;
 use crate::agent_keys::InAgent;
 use crate::cards::{self, OnCard};
+use crate::contacts::{Advice, open_book};
 use crate::gui::card_pin::{CardPin, Unlock};
 use crate::gui::widgets::{SecretInput, loaded};
 use crate::gui::worker::Task;
 use crate::messages::{Outcome, Report, can_sign, can_sign_somehow, printable};
-use egui::{ComboBox, RichText, TextEdit, Ui};
+use egui::{Checkbox, ComboBox, Response, RichText, TextEdit, Ui};
 use egui_phosphor::regular as icon;
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::paths::Paths;
@@ -165,6 +166,8 @@ impl Input {
 pub struct Keys {
     pub pgp: Vec<KeyEntry>,
     pub ssh: Vec<SshKeyEntry>,
+    /// What the user decided about each OpenPGP key, by fingerprint.
+    pub advice: HashMap<String, Advice>,
     /// Keys that sign with a card, by fingerprint.
     pub signing_cards: HashMap<String, OnCard>,
     /// Keys that the agent uses without their passphrase or PIN.
@@ -177,8 +180,14 @@ fn load_keys(paths: &Paths) -> anyhow::Result<Keys> {
         SshKeyStore::new(paths.ssh()),
     );
     let keys = pgp.list()?.keys;
-    let mut signing_cards = HashMap::new();
+    // Signing works without the contacts. Encrypting reads them again and fails.
+    let contacts = open_book(paths).ok();
+    let (mut advice, mut signing_cards) = (HashMap::new(), HashMap::new());
     for key in &keys {
+        if let Some(contacts) = &contacts {
+            let id = key.info.fingerprint.clone();
+            advice.insert(id, Advice::for_pgp(contacts, key));
+        }
         if let Some(place) = cards::signing_card(&pgp, key)? {
             signing_cards.insert(key.info.fingerprint.clone(), place);
         }
@@ -186,6 +195,7 @@ fn load_keys(paths: &Paths) -> anyhow::Result<Keys> {
     Ok(Keys {
         pgp: keys,
         ssh: ssh.list()?,
+        advice,
         signing_cards,
         in_agent: InAgent::find(paths),
     })
@@ -212,6 +222,34 @@ impl KeyList {
             })
         });
         loaded(ui, task, "The keys could not be read.").cloned()
+    }
+}
+
+/// A checkbox for someone who can read a message. A key that the user rejected
+/// cannot be chosen.
+pub fn recipient_box(
+    ui: &mut Ui,
+    chosen: &mut bool,
+    name: &str,
+    is_own: bool,
+    advice: &Advice,
+) -> Response {
+    let rejected = matches!(advice, Advice::Rejected(_));
+    let label = match (rejected, is_own) {
+        (true, _) => format!("{name} (rejected)"),
+        (_, true) => format!("{name} (you)"),
+        _ => name.to_owned(),
+    };
+    ui.add_enabled(!rejected, Checkbox::new(chosen, label))
+        .on_disabled_hover_text("You rejected this key on the page Contacts.")
+}
+
+/// Tells which of the chosen keys nobody verified.
+pub fn unverified_notes<'a>(ui: &mut Ui, chosen: impl IntoIterator<Item = &'a Advice>) {
+    for advice in chosen {
+        if let Advice::Unverified(note) = advice {
+            ui.colored_label(ui.visuals().warn_fg_color, note);
+        }
     }
 }
 

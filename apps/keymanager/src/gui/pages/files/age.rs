@@ -3,11 +3,14 @@
 use super::keys::{Key, Keys, Kind};
 use super::{FolderButton, Slow, next_card};
 use crate::activity;
+use crate::contacts::{Advice, open_book};
 use crate::files::{
     age_keys, decrypted_name, encrypt_path, encrypted_name, is_folder_name, open_counted, unpack,
 };
 use crate::gui::pages::Shared;
-use crate::gui::pages::parts::{Input, Source, Subject, output_box};
+use crate::gui::pages::parts::{
+    Input, Source, Subject, output_box, recipient_box, unverified_notes,
+};
 use crate::gui::widgets::{SecretInput, primary_button, strength_badge};
 use crate::gui::worker::Task;
 use crate::messages::{with_extension, write_file};
@@ -103,8 +106,14 @@ fn seal(
         Audience::Password(password)
     } else {
         let keys = age_keys(paths);
-        let keys = recipients.iter().map(|name| keys.recipient(name));
-        Audience::Recipients(keys.collect::<Result<_, _>>()?)
+        let contacts = open_book(paths)?;
+        let recipients = recipients.iter().map(|name| {
+            let key = keys.get(name)?;
+            // The user may have rejected it since the list was read.
+            Advice::for_age(&contacts, &key).note()?;
+            Ok(key.recipient)
+        });
+        Audience::Recipients(recipients.collect::<Result<_>>()?)
     };
     match source {
         Source::Text(text) => {
@@ -243,8 +252,10 @@ impl Age {
     }
 
     fn recipient_list(&mut self, ui: &mut Ui, keys: &[Key]) {
-        self.recipients
-            .retain(|name| keys.iter().any(|key| key.name == *name));
+        self.recipients.retain(|name| {
+            keys.iter()
+                .any(|key| key.name == *name && !matches!(key.advice, Advice::Rejected(_)))
+        });
         ui.label("Who can open it");
         if keys.is_empty() {
             ui.weak("There is no key yet. Create or import one above, or use a password.");
@@ -256,9 +267,8 @@ impl Age {
                 for key in keys {
                     ui.horizontal(|ui| {
                         let mut chosen = self.recipients.contains(&key.name);
-                        let note = if key.is_own() { " (you)" } else { "" };
-                        let label = format!("{}{note}", key.name);
-                        if ui.checkbox(&mut chosen, label).changed() {
+                        let own = key.is_own();
+                        if recipient_box(ui, &mut chosen, &key.name, own, &key.advice).changed() {
                             if chosen {
                                 self.recipients.insert(key.name.clone());
                             } else {
@@ -323,6 +333,7 @@ impl Age {
         }
         let problem = self.problem(&keys);
         let chosen = keys.iter().filter(|k| self.recipients.contains(&k.name));
+        unverified_notes(ui, chosen.clone().map(|key| &key.advice));
         let is_weak = chosen.clone().any(|key| !key.strength.is_quantum_safe());
         if is_weak && problem.is_none() {
             let text = "Not post-quantum: the chosen keys are classical. Someone who records the \

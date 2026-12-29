@@ -23,7 +23,12 @@ another channel, for example by telephone, then say so:
     keymanager contacts trust "Anna Berg" --fingerprint SHA256:... --allow-signing
 
 `--allow-signing` also lets git and `ssh-keygen` accept signatures by that SSH key.
-`keymanager contacts reject` warns about everything that a key signed.
+`keymanager contacts reject` warns about everything that a key signed, and nothing is encrypted
+for that key any more.
+
+When you encrypt with OpenPGP or age for a stored key that you have not verified, a note says so
+and tells what to do. It does not stop you, also not in scripts, where it goes to standard error.
+Your own keys and verified ones cause no note.
 
 ## Give out your own key
 
