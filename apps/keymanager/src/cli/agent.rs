@@ -9,7 +9,7 @@ use crate::agent_process::{self, Started};
 use crate::gnupg_setup;
 use crate::messages::printable;
 use crate::prompt::{self, User};
-use crate::signing_setup::{MISSES_LOCK, describe_key, describe_other};
+use crate::signing_setup::{CAN_BE_SWAPPED, MISSES_LOCK, describe_key, describe_other};
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
 use km_agent::client::{Client, ClientError, HeldKey};
@@ -239,6 +239,7 @@ struct StatusRow<'a> {
     keys: Vec<KeyRow<'a>>,
     others: Vec<OtherRow<'a>>,
     misses_lock: bool,
+    can_be_swapped: bool,
     gnupg: Option<GnupgRow<'a>>,
 }
 
@@ -283,6 +284,10 @@ fn status(socket: &Path, cx: &Context) -> Result<()> {
         text += MISSES_LOCK;
         text.push('\n');
     }
+    if status.can_be_swapped {
+        text += CAN_BE_SWAPPED;
+        text.push('\n');
+    }
     let row = StatusRow {
         socket,
         locked: status.locked,
@@ -296,6 +301,7 @@ fn status(socket: &Path, cx: &Context) -> Result<()> {
             })
             .collect(),
         misses_lock: status.misses_lock,
+        can_be_swapped: status.can_be_swapped,
         gnupg: status.gnupg.as_ref().map(|gnupg| GnupgRow {
             socket: &gnupg.socket,
             problem: gnupg.problem.as_deref(),
@@ -505,6 +511,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                     "The keys in memory are not protected from other programs: {error}"
                 ));
             }
+            // The state of the agent tells whether this was possible.
+            let _ = km_platform::process::lock_memory();
             let user = User {
                 #[cfg(unix)]
                 chosen: std::sync::Mutex::default(),

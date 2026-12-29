@@ -7,6 +7,8 @@ After=graphical-session.target
 [Service]
 ExecStart=/usr/bin/keymanager agent run
 Restart=on-failure
+# Unlocked keys must not get to the disk.
+MemorySwapMax=0
 
 [Install]
 WantedBy=graphical-session.target

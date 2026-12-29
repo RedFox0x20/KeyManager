@@ -125,6 +125,11 @@ pub fn describe_other(other: &OtherAgent) -> String {
 pub const MISSES_LOCK: &str = "The agent cannot notice here when the screen is locked, so it \
                                keeps keys until their time is over.";
 
+/// Told when the memory of the agent is not kept from the disk.
+pub const CAN_BE_SWAPPED: &str = "When memory is short, the system can write unlocked keys to its \
+                                  swap space, which is not encrypted. The service for systemd \
+                                  prevents that.";
+
 /// Describes a key in the agent: its limits, and whether it is ready.
 pub fn describe_key(key: &HeldKey) -> String {
     let policy = describe_policy(&key.policy);

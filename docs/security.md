@@ -46,7 +46,12 @@ The badge next to an algorithm says where you stand:
   far as possible, but copies cannot be ruled out.
 - **The memory of the agent** is kept out of crash reports, and on Linux other programs of
   yours cannot read it. This does not stop the administrator.
-- **Swap and hibernation** can write memory to the disk. Encrypt the disk.
+- **Swap and hibernation** can write memory to the disk. The service for systemd keeps the
+  agent out of the swap space, and so does the agent itself if the system lets you lock
+  unlimited memory. Otherwise `keymanager agent status` warns on Linux when the swap space is
+  not encrypted. Nothing helps against hibernation but an encrypted disk.
+- **On macOS and Windows** the agent looks every 10 seconds whether the screen is locked. This
+  was not tried on a real computer yet.
 - **Agent forwarding** lets the administrator of the other computer use your keys while you
   are connected, within the limits you set. A key that needs approval asks each time then,
   and OpenPGP keys cannot be used from there. The only exception is the socket for other

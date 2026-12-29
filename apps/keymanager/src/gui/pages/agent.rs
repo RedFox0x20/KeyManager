@@ -10,7 +10,7 @@ use crate::gnupg_setup;
 use crate::gui::widgets::{SecretInput, card, page_header, primary_button, sentence};
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
-use crate::signing_setup::{MISSES_LOCK, describe_key, describe_other};
+use crate::signing_setup::{CAN_BE_SWAPPED, MISSES_LOCK, describe_key, describe_other};
 use anyhow::Result;
 use egui::{ComboBox, RichText, Ui};
 use egui_phosphor::regular as icon;
@@ -229,6 +229,9 @@ impl Agent {
         let idle = self.work.is_none();
         if status.misses_lock {
             ui.label(format!("{}  {MISSES_LOCK}", icon::WARNING));
+        }
+        if status.can_be_swapped {
+            ui.label(format!("{}  {CAN_BE_SWAPPED}", icon::WARNING));
         }
         if status.locked {
             ui.label(format!("{}  The agent is locked.", icon::LOCK));

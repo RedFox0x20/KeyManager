@@ -118,6 +118,8 @@ pub struct Status {
     /// Whether keys should be forgotten when the screen is locked, but the
     /// agent cannot notice that on this system.
     pub misses_lock: bool,
+    /// Whether its memory can get into a swap space that is not encrypted.
+    pub can_be_swapped: bool,
     /// Whether it stands in for the agent of `GnuPG`.
     pub gnupg: Option<GnupgStatus>,
 }

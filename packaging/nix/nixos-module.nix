@@ -140,6 +140,8 @@ in
           serviceConfig = {
             ExecStart = "${lib.getExe cfg.package} agent run${lib.concatMapStrings (socket: " --join \"${socket}\"") cfg.agent.join}";
             Restart = "on-failure";
+            # Unlocked keys must not get to the disk.
+            MemorySwapMax = 0;
           };
         };
       })

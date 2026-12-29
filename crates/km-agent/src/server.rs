@@ -518,6 +518,7 @@ impl Connection {
                     others: Vec::new(),
                     misses_lock: (self.shared.preferences)().forget_on_lock
                         && self.shared.misses_lock.load(Ordering::Relaxed),
+                    can_be_swapped: km_platform::process::can_be_swapped(),
                     gnupg: self.shared.gnupg().clone(),
                 }
             };
