@@ -2,8 +2,8 @@
 
 use super::super::{Page, Pages};
 use egui::{Key, Modifiers, OutputCommand, Role};
-use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use egui_kittest::{Harness, HarnessBuilder};
 use km_core::algorithm::CertAlgorithm;
 use km_core::settings::Settings;
 use km_platform::paths::Paths;
@@ -20,9 +20,12 @@ struct Window {
 
 impl Window {
     fn new(sandbox: &Sandbox) -> Self {
-        let paths = Paths::below(sandbox.path());
+        Self::with(Paths::below(sandbox.path()), Harness::builder())
+    }
+
+    fn with(paths: Paths, builder: HarnessBuilder<Pages>) -> Self {
         let store = Store::new(paths.certificates());
-        let harness = Harness::builder()
+        let harness = builder
             .with_size([1100.0, 2000.0])
             .with_max_steps(200)
             .with_context_setup(crate::gui::theme::install_fonts)
@@ -411,4 +414,17 @@ fn dns_records_are_shown_and_awaited() {
         w.harness.state().certificates.order.is_none()
     });
     assert!(window.stored("shop").unwrap().order.is_some());
+}
+
+#[test]
+fn errors_are_shown_without_control_characters() {
+    let sandbox = Sandbox::new();
+    let paths = Paths::below(&sandbox.path().join("a\u{1b}[2Jb"));
+    let certificates = paths.certificates();
+    std::fs::create_dir_all(certificates.parent().unwrap()).unwrap();
+    std::fs::write(&certificates, "not a directory").unwrap();
+    // The fonts show the replacement character as a box.
+    let mut window = Window::with(paths, Harness::builder().allow_missing_glyphs());
+    window.wait_for_label("a\u{fffd}[2Jb");
+    assert!(!window.shows("\u{1b}"));
 }

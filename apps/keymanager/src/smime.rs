@@ -5,7 +5,7 @@ use crate::messages::printable;
 use crate::{activity, dates};
 use anyhow::{Context as _, Result, bail};
 use km_platform::paths::Paths;
-use km_x509::chain::{Authorities, Certificate, Purpose, Trust, check as check_trust};
+use km_x509::chain::{Authorities, Certificate, ChainError, Purpose, Trust, check as check_trust};
 use km_x509::cms::{
     self, Cipher, CmsError, Envelope, Kind, Placement, Recipient, Signer, Verdict, mail,
     mail::Format,
@@ -13,7 +13,7 @@ use km_x509::cms::{
 use km_x509::inspect::read_revocation_lists;
 pub use km_x509::issue::now;
 use km_x509::store::{Entry, PrivatePart, Store};
-use km_x509::timestamp::{self, Timestamp};
+use km_x509::timestamp::{self, Timestamp, TimestampError};
 use km_x509::trust::{Revocation, Trusted};
 use secrecy::SecretString;
 use serde::Serialize;
@@ -291,7 +291,11 @@ pub fn obtain_timestamp(
     trusted: &Trusted,
 ) -> Result<Obtained> {
     let request = timestamp::Request::new(data, hash)?;
-    let answer = timestamp::fetch(server, &request)?;
+    let answer = timestamp::fetch(server, &request).map_err(|error| match error {
+        // On one line, so that it cannot pass for a message of our own.
+        TimestampError::Refused(text) => TimestampError::Refused(printable(&text)),
+        other => other,
+    })?;
     let timestamp = timestamp::verify(&answer, data, Some(&request), trusted, now())?;
     let report = describe_timestamp(&timestamp);
     if matches!(report.outcome, Outcome::Invalid | Outcome::Expired) {
@@ -330,8 +334,14 @@ pub fn read_authority(file: &Path) -> Result<Certificate> {
 
 /// Lets an authority vouch for signers, after the user confirmed it.
 pub fn trust(paths: &Paths, certificate: &Certificate) -> Result<()> {
-    authorities(paths).add(certificate.clone())?;
     let name = printable(&certificate.name);
+    authorities(paths)
+        .add(certificate.clone())
+        .map_err(|error| match error {
+            // On one line, so that it cannot pass for a message of our own.
+            ChainError::NoAuthority(name) => ChainError::NoAuthority(printable(&name)),
+            other => other,
+        })?;
     activity::record(paths, "Trusted an authority", &name);
     Ok(())
 }
@@ -631,9 +641,11 @@ pub fn recipient(paths: &Paths, name: &str) -> Result<(Recipient, Vec<String>)> 
     let mut chain = find(paths, name)?;
     let recipient = match Recipient::new(chain.remove(0)) {
         Err(error @ CmsError::CannotEncrypt { .. }) => bail!(
-            "{error}. Your own authority can issue one with `keymanager cert issue NAME --issuer \
+            "{}. Your own authority can issue one with `keymanager cert issue NAME --issuer \
              AUTHORITY --for ADDRESS --usage email --algorithm ml-kem-768`, \
-             or on the page Certificates of the application"
+             or on the page Certificates of the application",
+            // On one line, so that the name cannot pass for a message of our own.
+            printable(&error.to_string())
         ),
         result => result?,
     };
