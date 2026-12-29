@@ -10,6 +10,8 @@ use egui::{Align, Event, FontId, Key, Layout, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_core::settings::{Appearance, Settings, Sidebar};
 use km_platform::paths::Paths;
+#[cfg(feature = "offscreen")]
+use km_ssh::tailscale::Tailscale;
 use std::collections::BTreeMap;
 
 const PAGE_KEY: &str = "page";
@@ -197,10 +199,14 @@ impl App {
         }
     }
 
-    /// Keeps the application from opening windows of other programs.
+    /// Keeps the application from opening windows of other programs, and from
+    /// asking the user's Tailscale. A sample can be in the home it works with.
     #[cfg(feature = "offscreen")]
-    pub const fn forbid_windows(&mut self) {
+    pub fn forbid_windows(&mut self) {
         self.content.shared.may_open_windows = false;
+        // The devices of the user do not belong into a picture.
+        let sample = self.content.shared.paths.home().join("bin/tailscale");
+        self.content.shared.tailscale = Tailscale::at(sample);
     }
 
     fn show_page(&mut self, page: Page) {
@@ -464,6 +470,8 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    mod tailnet;
     mod walk;
     mod wiring;
 
@@ -481,6 +489,7 @@ mod tests {
 
     fn window(mut app: App) -> Harness<'static, App> {
         app.content.shared.may_open_windows = false;
+        app.content.shared.tailscale = None;
         let mut harness = Harness::builder()
             .with_size([1100.0, 1400.0])
             .with_max_steps(200)

@@ -31,6 +31,7 @@ use egui_phosphor::regular as icon;
 use km_core::settings::{Settings, Sidebar};
 use km_platform::paths::Paths;
 use km_platform::tools::Tool;
+use km_ssh::tailscale::Tailscale;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -251,6 +252,10 @@ pub struct Shared {
     pub key_for_host: Option<String>,
     /// Action to carry out on the page that is about to open.
     pub request: Option<Request>,
+    /// Tailscale, if it is installed.
+    pub tailscale: Option<Tailscale>,
+    /// Whether another page than the editor changed the SSH configuration.
+    pub ssh_config_changed: bool,
     /// Whether buttons may open windows of other programs, such as a terminal.
     pub may_open_windows: bool,
 }
@@ -323,6 +328,8 @@ impl Pages {
                 requested: None,
                 key_for_host: None,
                 request: None,
+                tailscale: Tailscale::find(),
+                ssh_config_changed: false,
                 may_open_windows: true,
             },
             ssh_config: ssh_config::SshConfig::default(),
@@ -352,6 +359,7 @@ impl Pages {
     pub fn opened(&mut self, page: Page) {
         match page {
             Page::Dashboard => self.progress = None,
+            Page::Hosts => self.hosts.refresh(),
             Page::Agent => self.agent.refresh(),
             Page::Git => self.git.refresh(),
             Page::Signing => self.signing.refresh(),

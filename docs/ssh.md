@@ -27,6 +27,20 @@ terminal, test the login, and install a key.
 
 The test also tells whether the connection uses a post-quantum key exchange.
 
+### Devices in your Tailscale network
+
+If [Tailscale](https://tailscale.com) is installed, *Hosts* also lists the devices that it
+connects you with. *Set up* adds one to your SSH configuration with a user name and a key,
+and can install the key there. As always, you see the change before it is saved.
+
+    keymanager ssh tailscale list                     # --all: also phones and offline devices
+    keymanager ssh tailscale add nas --user me --key id_work          # only shows the change
+    keymanager ssh tailscale add nas --user me --key id_work --save
+    keymanager ssh host deploy-key me@nas.example.ts.net --key id_work
+
+The list comes from the Tailscale service on your computer; no server is asked. A device
+marked *Tailscale SSH* lets people in by the rules of the network, so it needs no key.
+
 ## Configuration
 
 *SSH config* edits `~/.ssh/config`. Comments and options that the program does not know

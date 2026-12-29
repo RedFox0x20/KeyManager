@@ -1,5 +1,7 @@
 //! Hosts from the configuration: connect, test and install keys.
 
+mod tailnet;
+
 use super::ssh_keys::SshKeys;
 use super::{Page, Shared};
 use crate::cli::ssh::{client, explain};
@@ -21,12 +23,15 @@ struct HostRow {
 #[derive(Default)]
 pub struct Hosts {
     rows: Option<Result<Vec<HostRow>, String>>,
+    /// Whether to read the configuration again.
+    is_outdated: bool,
     quick: String,
     /// Name of the key to install on a host.
     key: String,
     /// Whether that key is known to exist.
     key_exists: bool,
     tests: BTreeMap<String, Task<Result<TestReport, String>>>,
+    tailnet: tailnet::Tailnet,
 }
 
 fn load(shared: &Shared) -> Result<Vec<HostRow>, String> {
@@ -78,6 +83,11 @@ pub(super) fn in_terminal(shared: &mut Shared, arguments: &[&str]) {
 }
 
 impl Hosts {
+    pub const fn refresh(&mut self) {
+        self.is_outdated = true;
+        self.tailnet.refresh();
+    }
+
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared, keys: &mut SshKeys) {
         page_header(
             ui,
@@ -109,12 +119,13 @@ impl Hosts {
         });
         ui.add_space(4.0);
 
+        let mut names = Vec::new();
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button(format!("{}  Refresh", icon::ARROWS_CLOCKWISE))
                 .clicked()
             {
-                self.rows = None;
+                self.refresh();
             }
             if ui
                 .button(format!("{}  Edit hosts", icon::PENCIL_SIMPLE))
@@ -122,7 +133,7 @@ impl Hosts {
             {
                 shared.requested = Some(Page::SshConfig);
             }
-            let names: Vec<_> = keys
+            names = keys
                 .loaded(ui, shared)
                 .iter()
                 .map(|k| k.name.clone())
@@ -140,7 +151,7 @@ impl Hosts {
                 ComboBox::from_id_salt("deploy-key")
                     .selected_text(&self.key)
                     .show_ui(ui, |ui| {
-                        for name in names {
+                        for name in &names {
                             ui.selectable_value(&mut self.key, name.clone(), name);
                         }
                     })
@@ -149,6 +160,9 @@ impl Hosts {
             }
         });
 
+        if std::mem::take(&mut self.is_outdated) {
+            self.rows = None;
+        }
         let rows = self.rows.take().unwrap_or_else(|| load(shared));
         match &rows {
             Err(error) => {
@@ -166,6 +180,7 @@ impl Hosts {
             }
         }
         self.rows = Some(rows);
+        self.tailnet(ui, shared, &names);
     }
 
     fn host(&mut self, ui: &mut Ui, row: &HostRow, shared: &mut Shared) {

@@ -20,6 +20,7 @@ Without Nix, use `cargo run --release`. On a server, build with
     keymanager ssh generate id_work                   # post-quantum hybrid key
     keymanager ssh generate id_old --algorithm ed25519
     keymanager ssh host test server                   # login and key exchange
+    keymanager ssh tailscale list                     # devices in your Tailscale network
     keymanager ssh config set server User me          # only shows the change
     keymanager ssh config set server User me --save   # makes a backup, then saves
     keymanager pgp generate "Me <me@example.org>"     # post-quantum, expires in 3 years
@@ -115,6 +116,7 @@ Linux. The tests compare the results with other programs where one exists.
 | Area | Compared with |
 |---|---|
 | SSH keys, hosts, configuration, certificates, rotation | OpenSSH |
+| Devices of a Tailscale network | nothing else; a script that stands in for Tailscale |
 | OpenPGP keys, signatures, encryption | GnuPG, Sequoia |
 | Agent, and signing in git with SSH, OpenPGP and X.509 | OpenSSH, git, the agent of GnuPG |
 | Certificates, S/MIME, timestamps, PKCS#12, TLS check | OpenSSL |
@@ -151,6 +153,9 @@ file. Release builds leave this feature out:
 
     env -u DISPLAY -u WAYLAND_DISPLAY -u SSH_AUTH_SOCK KEYMANAGER_HOME=/tmp/sample \
         cargo run --features offscreen -- gui --render hosts.png --step click:Hosts
+
+Pictures never show your own Tailscale devices. For a sample, put a script that prints the
+output of `tailscale status --json` at `bin/tailscale` in `KEYMANAGER_HOME`.
 
 The application is in `apps/`, its libraries are in `crates/`. Tests compare our results
 with the programs named above. In the development shell a missing reference tool is an

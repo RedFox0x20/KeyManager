@@ -273,6 +273,21 @@ pub fn dialog<R>(
     (response.should_close(), response.inner)
 }
 
+/// Shows how a text would change.
+pub fn diff_lines(ui: &mut Ui, old: &str, new: &str) {
+    let diff = similar::TextDiff::from_lines(old, new)
+        .unified_diff()
+        .to_string();
+    for line in diff.lines() {
+        let text = RichText::new(line).monospace();
+        ui.label(match line.as_bytes().first() {
+            Some(b'+') => text.color(ui.visuals().hyperlink_color),
+            Some(b'-') => text.color(ui.visuals().error_fg_color),
+            _ => text.weak(),
+        });
+    }
+}
+
 /// What the user did in a dialog.
 pub enum Action {
     None,

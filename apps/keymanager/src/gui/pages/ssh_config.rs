@@ -3,7 +3,8 @@
 use super::Shared;
 use crate::activity::record;
 use crate::gui::widgets::{
-    card, dialog, icon_button, name_for_screen_readers, page_header, primary_button, text_field,
+    card, dialog, diff_lines, icon_button, name_for_screen_readers, page_header, primary_button,
+    text_field,
 };
 use egui::{RichText, TextEdit, Ui};
 use egui_phosphor::regular as icon;
@@ -196,6 +197,12 @@ impl SshConfig {
             "SSH config",
             "Changes stay in this window until you save them. Every save makes a dated backup.",
         );
+        if std::mem::take(&mut shared.ssh_config_changed) {
+            // Edits stay; saving them reports that the file has changed.
+            for slot in [&mut self.main, &mut self.hosts] {
+                slot.take_if(|editor| !matches!(editor, Ok(editor) if editor.has_changes()));
+            }
+        }
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.show_hosts, false, "Main file");
             ui.selectable_value(&mut self.show_hosts, true, "Separate hosts file")
@@ -444,23 +451,13 @@ fn review(ui: &Ui, editor: &mut Editor, shared: &mut Shared) {
     if !editor.reviewing {
         return;
     }
-    let diff = similar::TextDiff::from_lines(editor.file.text(), &editor.text)
-        .unified_diff()
-        .to_string();
     let (dismissed, (cancel, save)) = dialog(ui.ctx(), "review-config", 620.0, |ui| {
         ui.heading("Save these changes?");
         ui.label("The current file is copied to the backups folder first.");
         egui::ScrollArea::vertical()
             .max_height(360.0)
             .show(ui, |ui| {
-                for line in diff.lines() {
-                    let text = RichText::new(line).monospace();
-                    ui.label(match line.as_bytes().first() {
-                        Some(b'+') => text.color(ui.visuals().hyperlink_color),
-                        Some(b'-') => text.color(ui.visuals().error_fg_color),
-                        _ => text.weak(),
-                    });
-                }
+                diff_lines(ui, editor.file.text(), &editor.text);
             });
         ui.horizontal(|ui| {
             let cancel = ui.button("Cancel").clicked();
