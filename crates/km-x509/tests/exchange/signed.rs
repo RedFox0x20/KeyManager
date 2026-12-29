@@ -280,10 +280,13 @@ fn authorities_vouch_only_for_what_their_certificates_allow() {
         Verdict::Trusted
     );
     let no_signing = "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature\n";
+    let for_servers = format!("{VOUCHING}extendedKeyUsage=serverAuth\n");
     for (root, middle) in [
         (VOUCHING, no_signing),
         (no_signing, VOUCHING),
         (&limited(0), VOUCHING),
+        (VOUCHING, &for_servers),
+        (&for_servers, VOUCHING),
     ] {
         let verdict = verdict_below(&authority, root, middle);
         assert!(matches!(verdict, Verdict::Invalid(_)), "{verdict:?}");
@@ -336,5 +339,35 @@ fn every_kind_of_key_is_named_like_in_other_places() {
             certificate.fingerprint(),
             "{name}"
         );
+    }
+}
+
+#[test]
+fn an_address_in_the_subject_is_bound_by_the_limits_of_the_authority() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    let limited = format!("{VOUCHING}nameConstraints=critical,permitted;email:example.org\n");
+    authority.issue("middle", "P-256", &limited);
+    authority.issue("alice", "P-256", SIGNING);
+    for (address, expected) in [("alice@example.org", true), ("boss@bank.example", false)] {
+        authority
+            .sandbox
+            .write("extensions", "keyUsage=critical,digitalSignature\n");
+        authority.openssl(&format!(
+            "x509 -new -force_pubkey alice.pub -subj /CN=alice/emailAddress={address} \
+             -CA middle.pem -CAkey middle.key -days 30 -extfile extensions -out alice.pem"
+        ));
+        assert_eq!(authority.certificate("alice").emails, [address]);
+        let chain = [authority.read("alice.pem"), authority.read("middle.pem")].concat();
+        let chain = std::str::from_utf8(&chain).unwrap();
+        let signer = km_x509::cms::Signer::new(chain, &authority.key("alice")).unwrap();
+        let message = sign(&signer, MESSAGE, Placement::Attached, now()).unwrap();
+        authority.sandbox.write("message.p7m", &message);
+        let theirs = "cms -verify -inform DER -in message.p7m -binary -CAfile root.pem -out read";
+        assert_eq!(authority.accepts(theirs), expected, "{address}");
+        let verdict = verdict(&authority, &message, None);
+        assert_eq!(verdict == Verdict::Trusted, expected, "{verdict:?}");
     }
 }

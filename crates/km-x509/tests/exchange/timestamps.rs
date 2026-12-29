@@ -198,3 +198,19 @@ fn an_authority_above_a_time_server_needs_no_special_purpose() {
     let result = verify(&bad, DATA, Some(&request), &authority.trusted(), now()).unwrap();
     assert_ne!(result.verdict, Verdict::Trusted);
 }
+
+#[test]
+fn a_time_before_the_certificate_of_the_server_proves_nothing() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = authority();
+    let validity = "-not_before 20400101000000Z -not_after 20410101000000Z";
+    authority.certify("tsa", "root", TIMESTAMP, validity);
+    let request = Request::new(DATA, Hash::Sha256).unwrap();
+    let early = answer(&authority, &request.to_der().unwrap());
+    // In the middle of 2040.
+    let later = 2_224_000_000;
+    let result = verify(&early, DATA, Some(&request), &authority.trusted(), later).unwrap();
+    assert!(matches!(result.verdict, Verdict::Invalid(_)), "{result:?}");
+}

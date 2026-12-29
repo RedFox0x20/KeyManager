@@ -1,8 +1,9 @@
 //! Certificates of others, and whether a trusted authority vouches for them.
 
 use crate::inspect::{address, hex, key_algorithm, parse, seconds};
+use crate::name::Name;
 use crate::trust::{Revocation, Trusted};
-use crate::verify::{Problem, check_authority};
+use crate::verify::{Problem, check_authority, check_constraints};
 use aws_lc_rs::digest::{SHA256, digest};
 use km_core::algorithm::Strength;
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use webpki::{EndEntityCert, ExtendedKeyUsageValidator, KeyPurposeIdIter, VerifiedPath};
 use x509_parser::asn1_rs::{Oid, oid};
-use x509_parser::extensions::GeneralName;
+use x509_parser::extensions::{ExtendedKeyUsage, GeneralName};
 
 /// Backups leave out files with such names.
 const LOCK: &str = ".keymanager-authorities";
@@ -149,7 +150,7 @@ impl Certificate {
                     GeneralName::DNSName(host) => hosts.push((*host).to_owned()),
                     GeneralName::IPAddress(bytes) => {
                         hosts.extend(address(bytes).map(|ip| ip.to_string()));
-                    },
+                    }
                     _ => {}
                 }
             }
@@ -266,6 +267,20 @@ const fn usage(purpose: Purpose) -> AnyOf {
     }
 }
 
+/// Whether the purposes in a certificate include this one.
+fn is_meant_for(usage: &ExtendedKeyUsage<'_>, purpose: Purpose) -> bool {
+    match purpose {
+        Purpose::Message | Purpose::Encryption => {
+            usage.any
+                || usage.email_protection
+                || usage.code_signing
+                || usage.other.contains(&DOCUMENT_SIGNING)
+        }
+        Purpose::Server => usage.server_auth,
+        Purpose::Timestamp => usage.time_stamping,
+    }
+}
+
 /// Reads what the certificate itself allows, which path validation leaves out.
 fn own_limits(certificate: &Certificate, purpose: Purpose) -> Result<(), String> {
     let parsed = parse(&certificate.der).map_err(|_| "it cannot be read".to_owned())?;
@@ -282,21 +297,10 @@ fn own_limits(certificate: &Certificate, purpose: Purpose) -> Result<(), String>
     let extended = parsed
         .extended_key_usage()
         .map_err(|_| "its purposes cannot be read".to_owned())?;
-    let is_meant = extended.as_ref().is_none_or(|usage| {
-        let value = usage.value;
-        match purpose {
-            Purpose::Message | Purpose::Encryption => {
-                value.any
-                    || value.email_protection
-                    || value.code_signing
-                    || value.other.contains(&DOCUMENT_SIGNING)
-            }
-            Purpose::Server => value.server_auth,
-            // Checked in more detail below.
-            Purpose::Timestamp => true,
-        }
-    });
-    if !is_meant {
+    if extended
+        .as_ref()
+        .is_some_and(|usage| !is_meant_for(usage.value, purpose))
+    {
         return Err("it is meant for another purpose".to_owned());
     }
     if purpose == Purpose::Timestamp {
@@ -346,24 +350,48 @@ fn build_path(
         at(time),
         usage(purpose),
         None,
-        Some(&|path| check_issuers(path, authorities)),
+        Some(&|path| check_issuers(path, certificate, authorities, purpose)),
     )
     .map(|_| ())
 }
 
 /// Checks what every issuer in a path may do, including the trusted one at the
-/// top. The library ignores the use of their keys, and all limits of the top.
+/// top. The library ignores the use of their keys, mail addresses in the subject
+/// of the certificate, and most limits of the top.
 fn check_issuers(
     path: &VerifiedPath<'_>,
+    certificate: &Certificate,
     authorities: &[Certificate],
+    purpose: Purpose,
 ) -> Result<(), webpki::Error> {
+    let end = parse(&certificate.der).map_err(|_| webpki::Error::BadDer)?;
+    let emails: Vec<_> = end
+        .subject()
+        .iter_email()
+        .filter_map(|email| email.as_str().ok())
+        .map(|email| Name::Email(email.to_owned()))
+        .collect();
     let may_issue = |der: &[u8], below| {
         let parsed = parse(der).map_err(|_| webpki::Error::BadDer)?;
         match check_authority(&parsed, below) {
-            None => Ok(()),
-            Some(Problem::PathTooLong) => Err(webpki::Error::PathLenConstraintViolated),
-            Some(_) => Err(webpki::Error::EndEntityUsedAsCa),
+            None => {}
+            Some(Problem::PathTooLong) => return Err(webpki::Error::PathLenConstraintViolated),
+            Some(_) => return Err(webpki::Error::EndEntityUsedAsCa),
         }
+        let extended = parsed
+            .extended_key_usage()
+            .map_err(|_| webpki::Error::BadDer)?;
+        if extended.is_some_and(|usage| !is_meant_for(usage.value, purpose)) {
+            return Err(webpki::Error::EmptyEkuExtension);
+        }
+        if !emails.is_empty() {
+            let mut problems = Vec::new();
+            check_constraints(&parsed, &emails, &mut problems);
+            if !problems.is_empty() {
+                return Err(webpki::Error::NameConstraintViolation);
+            }
+        }
+        Ok(())
     };
     let mut below = 0;
     for certificate in path.intermediate_certificates() {

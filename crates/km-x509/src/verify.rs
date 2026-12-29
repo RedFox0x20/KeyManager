@@ -295,7 +295,12 @@ fn find_path<'a>(
             .filter(|found| !used(found) && !names_other_key(last, found))
             .collect();
         // Authorities renew their certificates, so prefer one that is valid.
-        candidates.sort_by_key(|found| !is_valid_at(found, time));
+        // One that signed itself leads no further, unless it is trusted.
+        candidates.sort_by_key(|found| {
+            let is_end = found.subject().as_raw() == found.issuer().as_raw()
+                && !trusted.iter().any(|root| root.as_raw() == found.as_raw());
+            (!is_valid_at(found, time), is_end)
+        });
         if candidates.is_empty() || path.certificates.len() >= LONGEST {
             path.missing_issuer = Some(last.issuer().to_string());
             break;
@@ -435,8 +440,18 @@ fn is_within(name: &Name, rule: &GeneralName) -> Option<bool> {
     }
 }
 
+/// Whether an exception is about a name, or about one that it covers.
+fn is_excluded(name: &Name, rule: &GeneralName) -> bool {
+    is_within(name, rule) == Some(true)
+        || matches!(rule, GeneralName::DNSName(host) if name.covers(&Name::Dns((*host).to_owned())))
+}
+
 /// Checks the names against the rules of an authority above.
-fn check_constraints(authority: &X509Certificate, names: &[Name], problems: &mut Vec<Problem>) {
+pub(crate) fn check_constraints(
+    authority: &X509Certificate,
+    names: &[Name],
+    problems: &mut Vec<Problem>,
+) {
     let rules =
         authority
             .iter_extensions()
@@ -447,11 +462,11 @@ fn check_constraints(authority: &X509Certificate, names: &[Name], problems: &mut
     let Some(rules) = rules else { return };
     let permitted = rules.permitted_subtrees.as_deref().unwrap_or_default();
     let excluded = rules.excluded_subtrees.as_deref().unwrap_or_default();
-    let checkable = |rule: &GeneralName| {
-        matches!(
-            rule,
-            GeneralName::DNSName(_) | GeneralName::RFC822Name(_) | GeneralName::IPAddress(_)
-        )
+    let checkable = |rule: &GeneralName| match rule {
+        GeneralName::DNSName(_) | GeneralName::RFC822Name(_) => true,
+        // An address and its mask.
+        GeneralName::IPAddress(network) => matches!(network.len(), 8 | 32),
+        _ => false,
     };
     if permitted
         .iter()
@@ -461,9 +476,7 @@ fn check_constraints(authority: &X509Certificate, names: &[Name], problems: &mut
         problems.push(Problem::UnknownExtension("name constraints".to_owned()));
     }
     for name in names {
-        let forbidden = excluded
-            .iter()
-            .any(|rule| is_within(name, &rule.base) == Some(true));
+        let forbidden = excluded.iter().any(|rule| is_excluded(name, &rule.base));
         let mut allowed = permitted
             .iter()
             .filter_map(|rule| is_within(name, &rule.base))
@@ -715,5 +728,30 @@ mod tests {
         assert_eq!(within("mail.example.org"), Some(true));
         assert_eq!(within(".example.org"), Some(true));
         assert_eq!(within("example.org"), Some(false));
+    }
+
+    #[test]
+    fn exceptions_apply_to_everything_that_a_name_covers() {
+        let rules = |excluded: &str| {
+            let mut params = rcgen::CertificateParams::default();
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.name_constraints = Some(rcgen::NameConstraints {
+                permitted_subtrees: Vec::new(),
+                excluded_subtrees: vec![rcgen::GeneralSubtree::DnsName(excluded.to_owned())],
+            });
+            let key = rcgen::KeyPair::generate().unwrap();
+            params.self_signed(&key).unwrap().der().to_vec()
+        };
+        let problems = |own: &str, excluded: &str| {
+            let der = rules(excluded);
+            let mut problems = Vec::new();
+            check_constraints(&parse(&der).unwrap(), &[name(own)], &mut problems);
+            problems.len()
+        };
+        assert_eq!(problems("*.example.org", "www.example.org"), 1);
+        assert_eq!(problems("*.example.org", "WWW.example.org"), 1);
+        assert_eq!(problems("a.example.org", "www.example.org"), 0);
+        assert_eq!(problems("*.example.org", "a.www.example.org"), 0);
+        assert_eq!(problems("*.example.org", "example.com"), 0);
     }
 }

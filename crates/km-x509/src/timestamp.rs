@@ -317,6 +317,10 @@ pub fn verify(
             (Verdict::Expired { .. }, Some(certificate)) => Verdict::Expired {
                 when_signed: certificate.is_valid_at(time),
             },
+            // The clock of the server is wrong, or somebody else has its key.
+            (Verdict::Trusted, Some(certificate)) if !certificate.is_valid_at(time) => invalid(
+                "it states a time at which the certificate of the time server was not valid",
+            ),
             _ => verdict.clone(),
         },
     };
