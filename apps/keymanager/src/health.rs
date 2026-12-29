@@ -935,21 +935,34 @@ mod tests {
 
     #[test]
     fn certificates_are_checked_for_age_and_algorithm() {
+        use km_x509::{ca::generate_key, issue};
         let home = home();
         let store = Store::new(home.paths.certificates());
-        let root = km_x509::ca::create_root(CertAlgorithm::MlDsa65, "Root").unwrap();
+        let end = issue::now() + 3650 * 24 * 60 * 60;
+        let subject = issue::Subject {
+            common_name: "Root".to_owned(),
+            ..issue::Subject::default()
+        };
+        let key = generate_key(CertAlgorithm::MlDsa65).unwrap();
+        let root = issue::root(&subject, &key, end, None).unwrap().chain;
         store
-            .save_key("root", &root.key().serialize_der(), Some(&home.secret))
+            .save_key("root", &key.serialize_der(), Some(&home.secret))
             .unwrap();
-        store.save_chain("root", &root.pem()).unwrap();
+        store.save_chain("root", &root).unwrap();
+        let issuer = issue::Issuer::new("root", &root, &key.serialize_der()).unwrap();
         assert_eq!(home.found(), []);
-        let (certificate, key) =
-            km_x509::ca::issue_server(&root, CertAlgorithm::EcdsaP256, &["example.org".to_owned()])
-                .unwrap();
+        let template = issue::Template {
+            names: vec!["example.org".parse().unwrap()],
+            usages: vec![issue::Usage::Server],
+            not_after: end,
+            ..issue::Template::default()
+        };
+        let key = generate_key(CertAlgorithm::EcdsaP256).unwrap();
+        let certificate = issuer.issue(&template, &key).unwrap();
         store.save_key("web", &key.serialize_der(), None).unwrap();
         // Until the certificate arrives, there is only a key.
         assert_eq!(home.found(), [(Severity::Notice, "no-passphrase")]);
-        store.save_chain("web", &certificate.pem()).unwrap();
+        store.save_chain("web", &certificate.chain).unwrap();
         let expected = [
             (Severity::Notice, "not-post-quantum"),
             (Severity::Notice, "no-passphrase"),
@@ -963,9 +976,7 @@ mod tests {
             area: Area::Certificate,
             subject: String::new(),
         };
-        // The end that is used when none is chosen.
-        let after = 67_121_740_800; // 4097
-        super::certificate(&entry, after, &mut findings);
+        super::certificate(&entry, end + 1, &mut findings);
         assert_eq!(list[0].check, "expired");
         store
             .save_chain(
