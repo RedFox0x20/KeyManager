@@ -48,6 +48,10 @@ impl<'a> Part<'a> {
                 None => (rest, &rest[rest.len()..]),
             };
             let line = std::str::from_utf8(line).ok()?.trim_end_matches('\r');
+            // Other programs could see two headers there.
+            if line.contains('\r') {
+                return None;
+            }
             if line.is_empty() {
                 let body = next;
                 return (!headers.is_empty()).then_some(Self { headers, body });
@@ -128,8 +132,9 @@ fn decode_quoted(body: &[u8]) -> Option<Vec<u8>> {
         {
             rest = next;
         } else {
-            let digits = std::str::from_utf8(rest.get(..2)?).ok()?;
-            output.push(u8::from_str_radix(digits, 16).ok()?);
+            let digit = |byte: u8| char::from(byte).to_digit(16);
+            let &[high, low, ..] = rest else { return None };
+            output.push(u8::try_from(digit(high)? * 16 + digit(low)?).ok()?);
             rest = &rest[2..];
         }
     }
@@ -288,8 +293,9 @@ fn split_signed(mail: &Part<'_>) -> Option<(Vec<u8>, Vec<u8>)> {
 }
 
 /// Removes comments and quoted texts from a header, which can contain
-/// anything that looks like an address.
-fn without_comments(header: &str) -> String {
+/// anything that looks like an address. The second result is whether they all
+/// have an end.
+fn without_comments(header: &str) -> (String, bool) {
     let mut output = String::new();
     let mut depth = 0_usize;
     let mut quoted = false;
@@ -306,13 +312,13 @@ fn without_comments(header: &str) -> String {
             _ => {}
         }
     }
-    output
+    (output, !quoted && depth == 0)
 }
 
 /// The addresses in a header such as `From`. One that cannot be read is an
 /// empty text, so that nobody overlooks it.
 fn addresses(header: &str) -> Vec<String> {
-    let plain = without_comments(header);
+    let (plain, is_complete) = without_comments(header);
     let read = |entry: &str| {
         let address = match entry.split_once('<') {
             Some((_, rest)) => rest.strip_suffix('>').unwrap_or_default(),
@@ -324,12 +330,17 @@ fn addresses(header: &str) -> Vec<String> {
                 .contains(|c: char| c.is_whitespace() || c.is_control() || "<>:".contains(c));
         if is_usable { address } else { "" }.to_owned()
     };
-    plain
+    let mut found: Vec<_> = plain
         .split([',', ';'])
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
         .map(read)
-        .collect()
+        .collect();
+    if !is_complete {
+        // Other programs could see an address in the rest.
+        found.push(String::new());
+    }
+    found
 }
 
 /// Everyone who sent a mail, according to all its headers for that.
@@ -414,9 +425,15 @@ mod tests {
             "<a@x.org> b@x.org",
             "a@b@x.org",
             "a@x.org b@x.org",
+            "(a@x.org",
         ] {
             assert_eq!(one(odd), [""], "{odd}");
         }
+        assert_eq!(one("a@x.org \""), ["a@x.org", ""]);
+        assert_eq!(one("a@x.org, \"B <b@x.org>"), ["a@x.org", ""]);
+        assert_eq!(one("a@x.org (, b@x.org"), ["a@x.org", ""]);
+        // Some programs start a new line there.
+        assert!(Part::parse(b"Subject: x\rFrom: a@x.org\r\n\r\n").is_none());
         let mail = b"From: a@x.org\r\nSubject: x\r\nfrom: b@x.org\r\nFrom:\r\n\r\n";
         let mail = Part::parse(mail).unwrap();
         assert_eq!(sender(&mail).unwrap(), ["a@x.org", "b@x.org", ""]);
@@ -468,6 +485,7 @@ mod tests {
         let part = b"Content-Type: text/plain\nContent-Transfer-Encoding: quoted-printable\n\nGr=C3=BC=\n=C3=9Fe=3D";
         assert_eq!(contents(part).unwrap(), "Gr\u{fc}\u{df}e=".as_bytes());
         assert!(decode_quoted(b"=4").is_none());
+        assert!(decode_quoted(b"=+4").is_none());
     }
 
     #[test]
