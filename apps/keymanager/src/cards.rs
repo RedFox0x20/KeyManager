@@ -7,12 +7,14 @@
 use crate::activity;
 use crate::messages::printable;
 use crate::own::{self, PGP_HINT};
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use km_hardware::card::{
     self, CardError, CardInfo, CardSource, NewCardKey, OpenCard, Pin, Readers, Slot,
 };
 use km_hardware::card_key::{self, TouchNow};
-use km_hardware::fido::{Loaded, LoadedKeys, NewFidoKey, Prompts, SecurityKeys, is_security_key};
+use km_hardware::fido::{
+    FidoError, Loaded, LoadedKeys, NewFidoKey, Prompts, SecurityKeys, is_security_key,
+};
 use km_pgp::info::now;
 use km_pgp::message::{Opener, Sealed, Signer, signing_parts};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
@@ -214,6 +216,22 @@ pub fn create_fido(
     let key = program.create(&SshKeyStore::new(paths.ssh()), new, passphrase)?;
     activity::record(paths, "Created an SSH key on a security key", &key.name);
     Ok(key)
+}
+
+/// Adds what to do when a key could not be made, perhaps because the device or
+/// OpenSSH cannot ask for a PIN. `without` tells how to do without one.
+pub fn explain_pin(error: anyhow::Error, new: &NewFidoKey, without: &str) -> anyhow::Error {
+    let may_be_pin = matches!(
+        error.downcast_ref(),
+        Some(FidoError::DeviceTooOld | FidoError::WrongPin | FidoError::Failed(_))
+    );
+    if !new.verify_required || !may_be_pin {
+        return error;
+    }
+    anyhow!(
+        "{error}. The key would need the PIN of the device at each use. If the device has none, \
+         set one with the program of its manufacturer, or {without}"
+    )
 }
 
 /// Copies the keys that are stored on a security key into `~/.ssh`.

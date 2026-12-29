@@ -12,12 +12,14 @@ fails. At the end, run `keymanager agent stop`.
 
 ## Security key (FIDO2)
 
-1. `keymanager hardware fido create id_test` asks for a touch.
+1. `keymanager hardware fido create id_test` asks for the PIN and a touch. With
+   `--no-verify-required`, it asks only for a touch.
 2. `keymanager agent add id_test` works, and `keymanager agent status` says that the key is on
    a security key.
-3. `ssh-keygen -Y sign -n file -f "$KEYMANAGER_HOME/ssh/id_test.pub" FILE` shows a window that
-   asks for a touch. The window closes after the touch.
-4. The same with a key made with `--verify-required` asks for the PIN first.
+3. `ssh-keygen -Y sign -n file -f "$KEYMANAGER_HOME/ssh/id_test.pub" FILE` asks whether to allow
+   it, then for the PIN, and shows a window that asks for a touch. The window closes after the
+   touch. A second time, it asks only for the PIN and the touch.
+4. The same with a key made with `--no-verify-required` does not ask for the PIN.
 5. Without the device, signing fails within a few seconds.
 6. `keymanager agent add id_test --approval ask`: after a refusal, the device does not blink.
 7. Log in to a server with the key.
