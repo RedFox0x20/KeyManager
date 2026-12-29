@@ -690,6 +690,26 @@ mod tests {
     use egui::Role;
     use egui::text_edit::TextEditState;
     use egui_kittest::kittest::Queryable;
+    use std::sync::mpsc::channel;
+
+    #[test]
+    fn backup_that_was_opening_is_forgotten_when_another_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = open(Page::Backup, Paths::below(dir.path()));
+        let (sender, receiver) = channel();
+        harness.state_mut().backup.opening = Some(Task::Running(receiver));
+        harness.run_steps(2);
+        let other = PathBuf::from("/other.tar.pgp");
+        let shared = &mut harness.state_mut().shared;
+        shared.start(Intent::Restore, Some(other.clone()));
+        harness.run_steps(2);
+        let error = anyhow::anyhow!("the first one is broken");
+        // Nobody waits for the result of the first one any more.
+        assert!(sender.send(Err(error)).is_err());
+        let backup = &harness.state().backup;
+        assert!(backup.opening.is_none());
+        assert_eq!(backup.source.path(), other);
+    }
 
     #[test]
     fn typed_secrets_are_not_kept_for_undoing() {
