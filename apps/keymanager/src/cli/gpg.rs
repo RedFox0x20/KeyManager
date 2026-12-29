@@ -5,6 +5,7 @@
 //! expect `gpg` keep working. Nothing is guessed, since a wrong guess could look
 //! like a valid signature.
 
+use crate::agent_process;
 use crate::contacts::open_book;
 use crate::messages::printable;
 use crate::prompt;
@@ -192,17 +193,29 @@ fn real(
     Ok(ExitCode::from(code.unwrap_or(FAILURE)))
 }
 
+/// Where a key can stay after the user unlocked it.
+enum Holder {
+    Running(Client),
+    /// No agent runs, for example since the computer started.
+    NotStarted,
+    /// The agent is locked or does not answer.
+    Unavailable,
+}
+
 fn sign_here(key: &KeyEntry, data: &[u8], batch: bool, paths: &Paths) -> Result<String> {
     let id = &key.info.fingerprint;
     // The agent first, which may know the passphrase.
-    let mut agent = None;
-    if let Ok(mut client) = Client::connect(&paths.agent_socket()) {
-        match client.status() {
+    let holder = match Client::connect(&paths.agent_socket()) {
+        Ok(mut client) => match client.status() {
             Ok(status) => {
                 if status.keys.iter().any(|held| held.fingerprint == *id) {
                     return Ok(client.sign_pgp(id, data)?);
                 }
-                agent = (!status.locked).then_some(client);
+                if status.locked {
+                    Holder::Unavailable
+                } else {
+                    Holder::Running(client)
+                }
             }
             // An agent of another version, for example after an update. Without
             // it, the user would be asked for every signature.
@@ -210,11 +223,13 @@ fn sign_here(key: &KeyEntry, data: &[u8], batch: bool, paths: &Paths) -> Result<
                 if let Ok(signature) = client.sign_pgp(id, data) {
                     return Ok(signature);
                 }
-                agent = Some(client);
+                Holder::Running(client)
             }
-            Err(_) => {}
-        }
-    }
+            Err(_) => Holder::Unavailable,
+        },
+        Err(ClientError::NotRunning) => Holder::NotStarted,
+        Err(_) => Holder::Unavailable,
+    };
     let secret = KeyStore::new(paths.openpgp()).secret_key(id)?;
     let passphrase = match key.secret {
         SecretPart::Encrypted if batch => bail!("the key needs a passphrase"),
@@ -223,22 +238,36 @@ fn sign_here(key: &KeyEntry, data: &[u8], batch: bool, paths: &Paths) -> Result<
     };
     let signer = Signer::new(secret, passphrase.as_ref())?;
     let signature = message::sign(&signer, data)?;
-    if let (Some(mut agent), Some(passphrase)) = (agent, passphrase) {
-        keep(&mut agent, key, &passphrase, paths);
+    if let Some(passphrase) = passphrase {
+        keep(holder, key, &passphrase, paths);
     }
     Ok(signature)
 }
 
 /// Lets the agent keep a key that the user just unlocked, if the settings say
-/// so. The signature is there already, so a failure only means that the user is
-/// asked again next time.
-fn keep(agent: &mut Client, key: &KeyEntry, passphrase: &SecretString, paths: &Paths) {
+/// so. Starts the agent if there is none, since the user would otherwise be
+/// asked for every signature. The signature is there already, so a failure only
+/// means that the user is asked again next time.
+fn keep(holder: Holder, key: &KeyEntry, passphrase: &SecretString, paths: &Paths) {
     let Ok(settings) = Settings::load(paths) else {
         return;
     };
     if !settings.agent.keep_openpgp {
         return;
     }
+    let mut agent = match holder {
+        Holder::Running(client) => client,
+        Holder::NotStarted => match start_agent(paths) {
+            Ok(client) => client,
+            Err(error) => {
+                // Git hides what we print when the signature succeeds.
+                let reason = format!("{error:#}");
+                crate::activity::record(paths, "Could not start the agent", &reason);
+                return;
+            }
+        },
+        Holder::Unavailable => return,
+    };
     let policy = Policy {
         lifetime: settings.agent.lifetime(),
         ..Policy::default()
@@ -247,6 +276,11 @@ fn keep(agent: &mut Client, key: &KeyEntry, passphrase: &SecretString, paths: &P
     if added.is_ok() {
         crate::activity::record(paths, "Added a key to the agent", key.info.name());
     }
+}
+
+fn start_agent(paths: &Paths) -> Result<Client> {
+    agent_process::start(paths)?;
+    Ok(Client::connect(&paths.agent_socket())?)
 }
 
 fn sign(options: &Options, arguments: &[OsString], paths: &Paths) -> Result<ExitCode> {

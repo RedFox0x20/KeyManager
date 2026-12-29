@@ -23,8 +23,8 @@ If your git configuration is read-only, use the home-manager module described in
 
 ## The agent
 
-Without an agent, git asks for the passphrase each time. The agent keeps the unlocked key in
-memory:
+The agent keeps unlocked keys in memory, so that git does not ask for the passphrase each
+time. Signing with an OpenPGP key starts it when needed. For other keys, start it yourself:
 
     keymanager agent start                            # in the background, until `agent stop`
     keymanager agent add id_work --only git --approval 15
@@ -57,8 +57,9 @@ You type a passphrase once, and the key is then ready until one of these happens
 - **You leave.** The agent forgets all keys when the screen is locked or the computer sleeps.
 - The agent stops.
 
-An OpenPGP key gets into the agent by itself: when git asks for its passphrase and the agent
-is running, the agent keeps the key.
+An OpenPGP key gets into the agent by itself: when git asks for its passphrase, the agent
+keeps the key. If no agent is running, for example after a restart of the computer, signing
+starts one. With `keep_openpgp = false`, neither happens.
 
 All of this is in *Settings*, or in the [settings file](customising.md#the-settings-file):
 
@@ -93,7 +94,7 @@ If you already use another agent, see
 
 ### Start it when you log in
 
-It is off by default.
+It is off by default. Git with OpenPGP keys does not need it, see above.
 
 - **Linux:** a user service, see below
 - **NixOS and home-manager:** the option `programs.keymanager.agent.enable`

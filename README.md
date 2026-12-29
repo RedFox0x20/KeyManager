@@ -101,7 +101,8 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
   otherwise. Without a terminal or display to ask in, keys that need approval are refused.
 - Git finds OpenPGP keys through the program `km-gpg`, which is installed next to
   `keymanager`. It leaves everything but signing and checking, and keys that are not in
-  Key Manager, to the real `gpg`.
+  Key Manager, to the real `gpg`. After you typed the passphrase once, the agent keeps the
+  key; `km-gpg` starts the agent if it is not running.
 - For SSH keys, git and `ssh` use the agent once your shell runs
   `eval "$(keymanager agent start)"`, which also starts the agent unless it is running. It
   does not replace your SSH agent by itself.

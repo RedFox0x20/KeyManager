@@ -56,6 +56,27 @@ impl Home {
         self.command(arguments).output().unwrap()
     }
 
+    /// Signs as git does. `answer` is what the user types; without one, nobody
+    /// can be asked.
+    fn sign(&self, answer: Option<&str>) -> Output {
+        self.0.write("commit", "text");
+        let mut command = self.command("gpg-program --status-fd=2 -bsau Me");
+        command
+            .env("KEYMANAGER_PROMPT", "window")
+            .env_remove("KEYMANAGER_TEST_ANSWER")
+            .stdin(std::fs::File::open(self.0.path().join("commit")).unwrap());
+        if let Some(answer) = answer {
+            command.env("KEYMANAGER_TEST_ANSWER", answer);
+        }
+        command.output().unwrap()
+    }
+
+    fn make_protected_key(&self) {
+        self.0.write("pw", "secret\n");
+        let output = self.run("pgp generate Me --passphrase-file pw");
+        assert!(output.status.success(), "{output:?}");
+    }
+
     /// The agents that run for this directory.
     fn agents(&self) -> Vec<u32> {
         let own = format!("{}\0agent\0run\0--detached\0", self.1.display());
@@ -221,4 +242,35 @@ fn stop_ends_the_agent_in_the_background() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(!home.socket().exists());
+}
+
+#[test]
+fn signing_starts_the_agent_so_that_the_user_is_asked_once() {
+    let home = Home::new();
+    home.make_protected_key();
+    let first = home.sign(Some("secret"));
+    assert!(first.status.success(), "{first:?}");
+    home.agent();
+    let second = home.sign(None);
+    assert!(second.status.success(), "{second:?}");
+}
+
+#[test]
+fn wrong_passphrase_does_not_start_the_agent() {
+    let home = Home::new();
+    home.make_protected_key();
+    assert!(!home.sign(Some("wrong")).status.success());
+    assert!(home.agents().is_empty());
+}
+
+#[test]
+fn signing_starts_no_agent_if_it_may_not_keep_the_key() {
+    let home = Home::new();
+    home.make_protected_key();
+    std::fs::create_dir_all(home.0.path().join("config")).unwrap();
+    home.0
+        .write("config/settings.toml", "[agent]\nkeep_openpgp = false\n");
+    let output = home.sign(Some("secret"));
+    assert!(output.status.success(), "{output:?}");
+    assert!(home.agents().is_empty());
 }
