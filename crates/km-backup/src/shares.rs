@@ -140,7 +140,9 @@ impl Share {
         data.extend_from_slice(&self.point);
         let checksum = Sha256::digest(&*data);
         data.extend_from_slice(&checksum[..CHECKSUM]);
-        SecretString::from(format!("{PREFIX}-{}", encode_groups(&data).as_str()))
+        // Only a text that never grows or shrinks leaves no copy in memory.
+        let text = [PREFIX, "-", encode_groups(&data).as_str()].concat();
+        SecretString::from(Zeroizing::new(text).as_str())
     }
 }
 
@@ -238,19 +240,20 @@ pub fn read_all(text: &str) -> Vec<Result<Share, ShareError>> {
         let lines = text.lines().filter(|line| !line.trim().is_empty());
         return lines.map(str::parse).collect();
     }
-    let mut blocks: Vec<Zeroizing<String>> = Vec::new();
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
     let mut inside = false;
     for line in text.lines() {
         if starts(line) {
-            blocks.push(Zeroizing::new(line.to_owned()));
+            blocks.push(vec![line]);
             inside = true;
         } else if line.trim().is_empty() {
             inside = false;
         } else if let Some(block) = blocks.last_mut().filter(|_| inside) {
-            block.push_str(line);
+            block.push(line);
         }
     }
-    blocks.iter().map(|block| block.parse()).collect()
+    let blocks = blocks.iter().map(|lines| Zeroizing::new(lines.concat()));
+    blocks.map(|block| block.parse()).collect()
 }
 
 /// Gets the passphrase back. Shares that are given twice count once.

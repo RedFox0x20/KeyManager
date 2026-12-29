@@ -64,12 +64,13 @@ fn unlock(text: &str, passphrase: Option<&SecretString>) -> Result<Identity, Err
 }
 
 fn describe(identity: &Identity) -> Zeroizing<String> {
-    Zeroizing::new(format!(
-        "# created: {}\n# public key: {}\n{}\n",
+    let head = format!(
+        "# created: {}\n# public key: {}\n",
         Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ"),
         identity.recipient(),
-        identity.to_text().expose_secret()
-    ))
+    );
+    // Text that grows would leave a copy of the key in memory.
+    Zeroizing::new([&head, identity.to_text().expose_secret(), "\n"].concat())
 }
 
 impl Identities {

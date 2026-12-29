@@ -135,16 +135,25 @@ fn with_records(backup: &Backup, items: &[String]) -> Vec<String> {
     all
 }
 
-/// Describes a share in one line, and gives its text in the next one.
-pub fn describe_share(share: &Share, count: Option<usize>) -> Zeroizing<String> {
-    let of = count.map_or_else(String::new, |count| format!(" of {count}"));
-    Zeroizing::new(format!(
-        "Share {}{of}, set {}. Any {} shares are enough.\n{}\n",
-        share.number(),
-        share.set(),
-        share.threshold(),
-        share.to_text().expose_secret()
-    ))
+/// Describes each of these shares in one line, and gives its text in the next
+/// one.
+pub fn share_text(shares: &[Share]) -> Zeroizing<String> {
+    let count = shares.len();
+    let texts: Vec<_> = shares
+        .iter()
+        .map(|share| {
+            let head = format!(
+                "Share {} of {count}, set {}. Any {} shares are enough.\n",
+                share.number(),
+                share.set(),
+                share.threshold()
+            );
+            Zeroizing::new([&head, share.to_text().expose_secret(), "\n"].concat())
+        })
+        .collect();
+    // Putting everything together at once leaves no copies in memory.
+    let texts: Vec<_> = texts.iter().map(|text| text.as_str()).collect();
+    Zeroizing::new(texts.join("\n"))
 }
 
 /// Gets a passphrase back from texts with shares.
@@ -269,9 +278,11 @@ fn key_page(paths: &Paths, key: &PaperKey) -> Result<Page> {
             (format!("Secret key {}", printable(&name)), text, protected)
         }
     };
-    let clean: Vec<_> = text.lines().map(str::trim_end).collect();
-    let mut secret = Zeroizing::new(clean.join("\n"));
-    secret.push('\n');
+    let clean: Vec<_> = text
+        .lines()
+        .flat_map(|line| [line.trim_end(), "\n"])
+        .collect();
+    let secret = Zeroizing::new(clean.concat());
     if paper::read_listing(&paper::listing(&secret)).ok().as_ref() != Some(&secret) {
         bail!("this file contains text that cannot be typed from paper");
     }

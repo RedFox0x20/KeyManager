@@ -59,11 +59,20 @@ pub struct Page {
     pub long: bool,
 }
 
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+fn escape(text: &str) -> Zeroizing<String> {
+    // The longest replacement has 6 characters. A text that grew would leave a
+    // copy of the secret in memory.
+    let mut safe = Zeroizing::new(String::with_capacity(text.len() * 6));
+    for character in text.chars() {
+        match character {
+            '&' => safe.push_str("&amp;"),
+            '<' => safe.push_str("&lt;"),
+            '>' => safe.push_str("&gt;"),
+            '"' => safe.push_str("&quot;"),
+            other => safe.push(other),
+        }
+    }
+    safe
 }
 
 fn picture(secret: &str) -> Result<Zeroizing<String>, PaperError> {
@@ -80,40 +89,50 @@ fn picture(secret: &str) -> Result<Zeroizing<String>, PaperError> {
 /// # Errors
 /// Fails when a secret is too long for a QR code.
 pub fn html(pages: &[Page]) -> Result<Zeroizing<String>, PaperError> {
-    let mut html = Zeroizing::new(String::from(
+    let mut parts = vec![Zeroizing::new(format!(
         "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n\
          <meta http-equiv=\"Content-Security-Policy\" \
          content=\"default-src 'none'; style-src 'unsafe-inline'\">\n\
-         <title>Key Manager</title>\n",
-    ));
-    // Writing to a string cannot fail.
-    let _ = writeln!(html, "<style>{STYLE}</style></head><body>");
+         <title>Key Manager</title>\n\
+         <style>{STYLE}</style></head><body>\n"
+    ))];
     for page in pages {
-        let _ = writeln!(html, "<section><h1>{}</h1>", escape(&page.title));
+        let mut head = format!("<section><h1>{}</h1>\n", escape(&page.title).as_str());
+        // Writing to a string cannot fail.
         for text in &page.text {
-            let _ = writeln!(html, "<p>{}</p>", escape(text));
+            let _ = writeln!(head, "<p>{}</p>", escape(text).as_str());
         }
         if let Some(warning) = &page.warning {
-            let _ = writeln!(html, "<p class=\"warning\">{}</p>", escape(warning));
+            let warning = escape(warning);
+            let _ = writeln!(head, "<p class=\"warning\">{}</p>", warning.as_str());
         }
-        let image = picture(&page.secret)?;
         let size = if page.long { "large" } else { "small" };
-        let _ = writeln!(html, "<div class=\"{size}\">{}</div>", image.as_str());
-        let text = if page.long {
-            Zeroizing::new(escape(&listing(&page.secret)))
-        } else {
-            Zeroizing::new(escape(&page.secret))
-        };
+        let _ = write!(head, "<div class=\"{size}\">");
         let class = if page.long { "" } else { " class=\"code\"" };
-        let _ = writeln!(html, "<pre{class}>{}</pre></section>", text.as_str());
+        let text = if page.long {
+            escape(&listing(&page.secret))
+        } else {
+            escape(&page.secret)
+        };
+        parts.extend([
+            Zeroizing::new(head),
+            picture(&page.secret)?,
+            Zeroizing::new(format!("</div>\n<pre{class}>")),
+            text,
+            Zeroizing::new("</pre></section>\n".to_owned()),
+        ]);
     }
-    html.push_str("</body></html>\n");
-    Ok(html)
+    parts.push(Zeroizing::new("</body></html>\n".to_owned()));
+    let parts: Vec<_> = parts.iter().map(|part| part.as_str()).collect();
+    Ok(Zeroizing::new(parts.concat()))
 }
 
 /// Three characters that change when anything in the line does.
 fn check(number: usize, text: &str) -> String {
-    let hash = Sha256::digest(format!("{number} {text}"));
+    let hash = Sha256::new()
+        .chain_update(format!("{number} "))
+        .chain_update(text)
+        .finalize();
     let code = crate::passphrase::encode_groups(&hash[..2]);
     code.chars().take(3).collect()
 }
@@ -127,7 +146,10 @@ fn squeeze(line: &str) -> String {
 /// mistakes are found when someone types it.
 #[must_use]
 pub fn listing(text: &str) -> Zeroizing<String> {
-    let mut output = Zeroizing::new(String::with_capacity(text.len() * 2));
+    // Enough for the number, the check and the spaces of each line, so that the
+    // text never grows, which would leave a copy in memory.
+    let capacity = text.len() + 32 * (text.lines().count() + 1);
+    let mut output = Zeroizing::new(String::with_capacity(capacity));
     let mut count = 0;
     for line in text.lines() {
         count += 1;

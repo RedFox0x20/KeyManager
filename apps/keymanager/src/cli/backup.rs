@@ -4,8 +4,8 @@ use super::output::lines;
 use super::passphrase::Source;
 use super::{Context, Exit};
 use crate::backups::{
-    self, PAPER_HINT, PaperKey, Parts, Target, combine_text, describe_share, passphrase_page,
-    print_key, refuse_same, share_pages, write_paper,
+    self, PAPER_HINT, PaperKey, Parts, Target, combine_text, passphrase_page, print_key,
+    refuse_same, share_pages, share_text, write_paper,
 };
 use crate::dates;
 use crate::messages::printable;
@@ -16,7 +16,7 @@ use km_backup::archive::{Backup, Entry, Places, Skipped, State, default_name};
 use km_backup::shares::{Share, ShareError, combine, split};
 use km_backup::{RECOVERY_TEXT, paper, passphrase};
 use secrecy::{ExposeSecret, SecretString};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use std::fmt::Write as _;
 use std::io::{BufRead, Read, Write as _};
 use std::path::{Path, PathBuf};
@@ -161,7 +161,12 @@ struct ShareRow {
     number: u8,
     threshold: u8,
     set: String,
-    text: String,
+    #[serde(serialize_with = "expose")]
+    text: SecretString,
+}
+
+fn expose<S: Serializer>(text: &SecretString, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(text.expose_secret())
 }
 
 #[derive(Serialize)]
@@ -210,23 +215,17 @@ fn rows(shares: &[Share]) -> Vec<ShareRow> {
         number: share.number(),
         threshold: share.threshold(),
         set: share.set().to_string(),
-        text: share.to_text().expose_secret().to_owned(),
+        text: share.to_text(),
     };
     shares.iter().map(row).collect()
 }
 
-fn share_text(shares: &[Share]) -> Zeroizing<String> {
-    let texts = shares.iter().map(|s| describe_share(s, Some(shares.len())));
-    let mut all = Zeroizing::new(String::new());
-    for text in texts {
-        all.push_str(&text);
-        all.push('\n');
-    }
-    all
-}
+/// Room for what people type. Text that grows leaves copies of a secret in
+/// memory.
+const TYPED: usize = 64 * 1024;
 
 fn read(file: &Path) -> Result<Zeroizing<String>> {
-    let mut text = Zeroizing::new(String::new());
+    let mut text = Zeroizing::new(String::with_capacity(TYPED));
     if file == Path::new("-") {
         std::io::stdin().read_to_string(&mut text)
     } else {
@@ -270,12 +269,9 @@ fn type_shares(cx: &Context) -> Result<SecretString> {
 }
 
 fn read_shares(files: &[PathBuf]) -> Result<SecretString> {
-    let mut text = Zeroizing::new(String::new());
-    for file in files {
-        text.push_str(&read(file)?);
-        text.push_str("\n\n");
-    }
-    combine_text(&text)
+    let texts: Vec<_> = files.iter().map(|file| read(file)).collect::<Result<_>>()?;
+    let texts: Vec<_> = texts.iter().map(|text| text.as_str()).collect();
+    combine_text(&Zeroizing::new(texts.join("\n\n")))
 }
 
 impl Unlock {

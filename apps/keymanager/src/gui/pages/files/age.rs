@@ -174,8 +174,9 @@ fn open(
     };
     let sealed = read(source, progress)?;
     let file = match source {
-        Source::Text(_) => {
-            let mut output = Zeroizing::new(Vec::new());
+        Source::Text(text) => {
+            // Large enough for the result: growing would leave a copy of it.
+            let mut output = Zeroizing::new(Vec::with_capacity(text.len()));
             sealed.open(&opener, &mut *output)?;
             activity::record(paths, "Decrypted with age", "a text");
             let text = std::str::from_utf8(&output)
