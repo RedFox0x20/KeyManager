@@ -16,6 +16,23 @@ passphrase for the whole key in the program that it comes from, then export it a
 key is already here, the list says `partly-encrypted`, and `keymanager pgp passwd KEY` protects
 all of it.
 
+### When an import replaces your secret key
+
+A file can contain more secret parts of a key than you have, for example the primary key that
+you keep elsewhere. The key then takes the secret parts and the passphrase of the file. Nobody
+can check without that passphrase whether they are genuine, so the program keeps your previous
+secret key in the folder `openpgp/replaced` of its data, as it was, and
+says so. Try the new passphrase, then delete that file.
+
+If the new passphrase does not work, go back to the previous key:
+
+    mv PREVIOUS-FILE ~/previous.asc            # the path that the import named
+    keymanager pgp delete KEY                  # also deletes the files that are still there
+    keymanager pgp import ~/previous.asc --mine
+
+Then delete `~/previous.asc`. Moving a key to a card or changing its passphrase does not touch
+these files.
+
 ## Sign and verify
 
     keymanager sign report.pdf                 # writes report.pdf.asc

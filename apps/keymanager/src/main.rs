@@ -17,6 +17,7 @@ mod gui;
 mod health;
 mod messages;
 mod own;
+mod pgp_import;
 mod prompt;
 mod rotation;
 mod signing_setup;

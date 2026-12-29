@@ -134,6 +134,36 @@ fn revoke_and_delete_need_confirmation() {
     assert_eq!(home.json(&["list"]).as_array().unwrap().len(), 0);
 }
 
+/// The way back that the documentation describes.
+#[test]
+fn secret_key_that_an_import_replaced_can_be_restored() {
+    let (mine, other) = (Home::new(), Home::new());
+    mine.ok(&[&["generate", ME, "--passphrase-file", "pw"], &FAST[..]].concat());
+    let secret = mine.ok(&["export", "me", "--secret"]);
+    std::fs::write(other.0.path().join("key"), secret).unwrap();
+    other.ok(&["import", "key"]);
+    let change = ["passwd", "me", "--passphrase-file", "pw"];
+    other.ok(&[&change[..], &["--new-passphrase-file", "bad"]].concat());
+    other.ok(&["rotate-encryption", "me", "--passphrase-file", "bad"]);
+    let newer = other.ok(&["export", "me", "--secret"]);
+    let output = mine.run_with(&["import", "-"], newer.as_bytes());
+    assert!(output.status.success(), "{output:?}");
+    let expire = ["expire", "me", "never", "--passphrase-file", "pw"];
+    assert_eq!(mine.run(&expire).status.code(), Some(5));
+
+    let folder = mine.0.path().join("data/openpgp/replaced");
+    let copy = std::fs::read_dir(&folder).unwrap().next().unwrap().unwrap();
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains(copy.path().to_str().unwrap()), "{message}");
+    std::fs::copy(copy.path(), mine.0.path().join("previous")).unwrap();
+    let refused = String::from_utf8(mine.run(&["delete", "me"]).stderr).unwrap();
+    assert!(refused.contains("that an import replaced (1)"), "{refused}");
+    mine.ok(&["delete", "me", "--yes"]);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    mine.ok(&["import", "previous", "--mine"]);
+    mine.ok(&expire);
+}
+
 #[test]
 fn control_characters_in_names_do_not_reach_the_terminal() {
     let home = Home::new();
