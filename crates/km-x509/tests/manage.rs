@@ -613,3 +613,27 @@ fn a_second_copy_of_an_authority_does_not_prevent_revoking() {
     manage::revoke(&home.store, &issuer, &der, Reason::KeyCompromise, 30).unwrap();
     assert_eq!(home.check("web").outcome(), Outcome::Invalid);
 }
+
+#[test]
+fn a_certificate_that_cannot_be_read_does_not_hide_what_was_revoked() {
+    let home = Home::with_authorities();
+    home.server("web");
+    let der = home.chain("web").swap_remove(0);
+    manage::revoke(
+        &home.store,
+        &home.open("issuer"),
+        &der,
+        Reason::KeyCompromise,
+        30,
+    )
+    .unwrap();
+    // Not even text.
+    std::fs::write(home.dir.path().join("issuer/certificate.pem"), [0xff]).unwrap();
+    let listed = list(&home.store).unwrap();
+    let issuer = listed.iter().find(|stored| stored.entry.name == "issuer");
+    assert_eq!(issuer.unwrap().kind, Kind::Unreadable);
+    assert!(manage::records(&home.store).is_err());
+    // Other files in the directory are nobody's certificate.
+    std::fs::write(home.dir.path().join("notes.txt"), "").unwrap();
+    assert_eq!(list(&home.store).unwrap().len(), listed.len());
+}

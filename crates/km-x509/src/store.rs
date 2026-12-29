@@ -125,7 +125,8 @@ impl Store {
         Ok(self.dir.join(name))
     }
 
-    /// Lists everything, sorted by name.
+    /// Lists everything, sorted by name. An entry whose files cannot be read has
+    /// no certificate and no key, so that nobody overlooks it.
     ///
     /// # Errors
     /// Fails when the directory exists but cannot be read.
@@ -142,7 +143,16 @@ impl Store {
         names.sort_unstable();
         Ok(names
             .iter()
-            .filter_map(|name| self.get(name).ok())
+            .filter_map(|name| match self.get(name) {
+                Ok(entry) => Some(entry),
+                Err(StoreError::NotFound(_)) => None,
+                // Files between the directories do not belong to the store.
+                Err(_) => self.dir.join(name).is_dir().then(|| Entry {
+                    name: name.clone(),
+                    chain: String::new(),
+                    private: PrivatePart::Missing,
+                }),
+            })
             .collect())
     }
 
