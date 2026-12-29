@@ -49,6 +49,19 @@ pub fn unclaimed_note(imported: &Imported) -> Option<String> {
     is_unclaimed(imported).then(|| format!("The key of {name} is not verified. {PGP_HINT}"))
 }
 
+/// Tells after a key went to a card that earlier copies of its secret are still
+/// on this computer.
+pub fn leftover_note(store: &KeyStore, fingerprint: &str) -> Option<String> {
+    let copies = store.replaced_copies(fingerprint).ok()?;
+    let folder = copies.first()?.parent()?;
+    Some(format!(
+        "This computer still has secret keys that an import replaced ({}), in {}. Delete those \
+         files if the secret should be only on the card.",
+        copies.len(),
+        folder.display()
+    ))
+}
+
 /// What a question about deleting a key has to add, if earlier copies of its
 /// secret are here.
 pub fn copies_note(store: &KeyStore, fingerprint: &str) -> Option<String> {

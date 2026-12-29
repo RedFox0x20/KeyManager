@@ -26,7 +26,8 @@ brings it to another computer. `--verify-required` asks for the PIN, too. This n
 
 `move` deletes the secret from this computer unless you add `--keep`. Make a backup before:
 a card cannot give a key back. A few wrong PINs block the card, and `hardware pgp reset`
-deletes everything on it.
+deletes everything on it. If an [import replaced](openpgp.md#when-an-import-replaces-your-secret-key)
+the secret key before, the previous one stays in a file, and `move` says where.
 
 On Linux, cards need the service `pcscd`. On NixOS, set `programs.keymanager.smartCards`.
 

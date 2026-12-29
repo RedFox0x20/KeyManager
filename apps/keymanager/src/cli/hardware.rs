@@ -5,6 +5,7 @@ use super::pgp::current_passphrase;
 use super::{Context, Exit};
 use crate::cards::{self, Movable, NOT_QUANTUM_SAFE, OnCard};
 use crate::messages::printable;
+use crate::pgp_import::leftover_note;
 use crate::{activity, dates};
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
@@ -705,6 +706,11 @@ fn move_key(command: &Pgp, cx: &Context) -> Result<()> {
     let key = cards::move_to_card(&cx.paths, &mut card, &info, &admin, &request)?;
     for slot in slots {
         cx.message(&format!("The card has the {slot} key."));
+    }
+    if !request.keep
+        && let Some(note) = leftover_note(&keys, &key.info.fingerprint)
+    {
+        cx.message(&note);
     }
     super::pgp::print_key(&key, &cx.out)
 }

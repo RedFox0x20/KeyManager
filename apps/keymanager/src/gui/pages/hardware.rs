@@ -12,6 +12,7 @@ use crate::gui::widgets::{
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
+use crate::pgp_import::leftover_note;
 use crate::{activity, dates};
 use anyhow::Result;
 use egui::{ComboBox, Grid, RichText, Ui};
@@ -837,10 +838,12 @@ fn move_key(
                     replace,
                 };
                 cards::move_to_card(&paths, &mut card, &before, &admin, &request)?;
-                Ok(format!(
-                    "The card has the key of {}.",
-                    printable(key.info.name())
-                ))
+                let mut text = format!("The card has the key of {}.", printable(key.info.name()));
+                let store = KeyStore::new(paths.openpgp());
+                if !keep && let Some(note) = leftover_note(&store, &key.info.fingerprint) {
+                    text = format!("{text} {note}");
+                }
+                Ok(text)
             })
         }
         _ => Action::None,

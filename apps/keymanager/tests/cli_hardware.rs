@@ -166,7 +166,16 @@ fn a_stored_key_moves_to_the_card() {
         "admin",
     ];
     assert_eq!(home.code(&all), 1, "needs a confirmation");
-    home.ok(&[&["--yes"], &all[..]].concat());
+    // An import left an earlier copy of the secret behind.
+    let key = home.json(&["pgp", "show", "Alice"]);
+    let copy = format!("{}-1.asc", key["fingerprint"].as_str().unwrap());
+    let folder = home.0.path().join("data/openpgp/replaced");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join(copy), "secret").unwrap();
+    let output = home.run(&[&["--yes"], &all[..]].concat());
+    assert!(output.status.success(), "{output:?}");
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains(folder.to_str().unwrap()), "{message}");
     let card = home.card();
     assert!(card["keys"][0]["stored_key"].is_string(), "{card}");
     assert!(card["keys"][1]["stored_key"].is_string(), "{card}");
