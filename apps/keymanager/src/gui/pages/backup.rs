@@ -325,6 +325,7 @@ impl Backup {
         if let Some(file) = request.file {
             // A backup that is open already belongs to another file.
             self.opened = None;
+            self.opening = None;
             self.source.path = file.display().to_string();
         }
         let title = match request.intent {
