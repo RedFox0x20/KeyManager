@@ -14,6 +14,7 @@ use km_core::settings::Settings;
 use km_ssh::config::{Document, Scope, to_home_manager};
 use km_ssh::config_file::{self, ConfigFile};
 use km_ssh::login::Login;
+use km_ssh::server::Account;
 use km_ssh::session::{Client, Outcome};
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart};
 use km_ssh::{agent_client, store, way_back};
@@ -566,21 +567,23 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
             if *wait {
                 wait_for_enter();
             }
-            result?;
+            if !result? {
+                return Ok(Exit::Failure);
+            }
         }
     }
     Ok(Exit::Success)
 }
 
 /// Adds a key to the account on a host, and the key of that account here if the
-/// user wants it `both_ways`.
+/// user wants it `both_ways`. Returns false if something is left for the user to do.
 fn deploy(
     client: &Client,
     host: &str,
     key: &KeyEntry,
     both_ways: bool,
     cx: &Context,
-) -> Result<()> {
+) -> Result<bool> {
     if both_ways {
         // Asked first, so that nothing has changed anywhere if the answer is no.
         cx.confirm(&format!(
@@ -592,46 +595,91 @@ fn deploy(
     if !super::keys::may_run_commands(&login, host, cx)? {
         bail!("nothing was sent to {host}; add the key there in another way");
     }
-    login.install_key(&key.public_key)?;
-    let name = &key.name;
-    record(&cx.paths, INSTALLED_SSH_KEY, &format!("{name} on {host}"));
-    cx.message(&format!("{name} can now log in to {host}."));
+    let mut is_complete = install(&login, host, key, cx)?;
     if both_ways {
-        let_in(&login, host, cx)?;
+        is_complete &= let_in(&login, host, cx)?;
     }
-    Ok(())
+    Ok(is_complete)
 }
 
-/// Allows the account on a host to log in to this computer.
-fn let_in(login: &Login, host: &str, cx: &Context) -> Result<()> {
+/// Installs a key on a host. Returns false if the user has to do it instead.
+fn install(login: &Login, host: &str, key: &KeyEntry, cx: &Context) -> Result<bool> {
+    let name = &key.name;
+    let account = login.account()?;
+    if let Some(account) = account.filter(|account| !account.takes_keys()) {
+        if login.knows(&account, &key.public_key)? {
+            cx.message(&format!("{name} can log in to {host} already."));
+            return Ok(true);
+        }
+        cx.message(&format!(
+            "{host} does not take new keys from ~/.ssh/authorized_keys, so {name} cannot log in \
+             there yet. {}",
+            account.instructions(host, &key.public_key)
+        ));
+        return Ok(false);
+    }
+    login.install_key(&key.public_key)?;
+    record(&cx.paths, INSTALLED_SSH_KEY, &format!("{name} on {host}"));
+    cx.message(&format!("{name} can now log in to {host}."));
+    Ok(true)
+}
+
+/// Name of the user on this computer.
+fn user_name(cx: &Context) -> String {
+    let variables = ["USER", "LOGNAME", "USERNAME"];
+    let name = variables.iter().find_map(|name| std::env::var(name).ok());
+    name.filter(|name| !name.is_empty()).unwrap_or_else(|| {
+        let folder = cx.paths.home().file_name().unwrap_or_default();
+        folder.to_string_lossy().into_owned()
+    })
+}
+
+/// Allows the account on a host to log in to this computer. Returns false if the
+/// user has to do it instead.
+fn let_in(login: &Login, host: &str, cx: &Context) -> Result<bool> {
     let algorithm = Settings::load(&cx.paths)?.defaults.ssh;
     let key = login.offered_key(algorithm)?;
     if key.is_new {
         cx.message(&format!("Created a key without a passphrase on {host}."));
     }
+    let fingerprint = &key.fingerprint;
     let list = cx.paths.ssh_authorized_keys();
+    let account = Account::here(
+        cx.paths.system_root(),
+        cx.paths.home(),
+        &list,
+        &user_name(cx),
+    );
+    if !account.takes_keys() {
+        if account.knows_here(&key.public_key) {
+            cx.message(&format!(
+                "This computer accepts the key of {host} ({fingerprint}) already."
+            ));
+            return Ok(true);
+        }
+        cx.message(&format!(
+            "This computer does not take new keys from ~/.ssh/authorized_keys, so {host} \
+             ({fingerprint}) cannot log in here yet. {}",
+            account.instructions("this computer", &key.public_key)
+        ));
+        return Ok(false);
+    }
     let place = list.display();
-    // Another program may manage the list, so the user can add the line there.
+    // The user can add the line there if we may not.
     let is_added = way_back::authorize(&list, &key.public_key)
         .with_context(|| format!("add this line to {place} yourself: {}", key.public_key))?;
     if is_added {
-        record(
-            &cx.paths,
-            LET_HOST_IN,
-            &format!("{host} ({})", key.fingerprint),
-        );
+        record(&cx.paths, LET_HOST_IN, &format!("{host} ({fingerprint})"));
         cx.message(&format!(
-            "Added the key of {host} ({}) to {place}. It can log in here if this computer runs an \
-             SSH server that accepts this type of key. This was not tested.",
-            key.fingerprint
+            "Added the key of {host} ({fingerprint}) to {place}. It can log in here if this \
+             computer runs an SSH server that accepts this type of key. This was not tested."
         ));
     } else {
         cx.message(&format!(
-            "The key of {host} ({}) is in {place} already.",
-            key.fingerprint
+            "The key of {host} ({fingerprint}) is in {place} already."
         ));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// One sentence about the outcome of a connection test.

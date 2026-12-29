@@ -81,6 +81,15 @@ impl Paths {
         self.ssh.join("authorized_keys")
     }
 
+    /// Root of the file system in which the SSH server has its settings.
+    pub fn system_root(&self) -> &Path {
+        if self.relocated {
+            &self.home
+        } else {
+            Path::new("/")
+        }
+    }
+
     /// Hosts kept apart from the main configuration, for systems where that
     /// file is read-only.
     pub fn ssh_hosts(&self) -> PathBuf {

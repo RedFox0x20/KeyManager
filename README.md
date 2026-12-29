@@ -89,6 +89,8 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
   as you, so the program asks first. The server uses its own key, and its private part stays
   there. If it has none, one is created without a passphrase. See
   [Both ways](docs/ssh.md#both-ways).
+- If an SSH server ignores `~/.ssh/authorized_keys`, as NixOS can be set up to do, the program
+  does not write there. It shows the lines for your configuration instead.
 - The SSH configuration is saved only on request, and always after a copy is
   made in `~/.ssh/backups`. Backups are never deleted automatically.
 - A read-only configuration, for example from home-manager, is never replaced.

@@ -48,13 +48,29 @@ also log in to this computer. For a new host, choose it in the form of *Add host
   default algorithm if the host knows it, and otherwise with Ed25519. The private key never
   leaves the host.
 - A key created this way has no passphrase. To set one, run `ssh-keygen -p` on the host.
-- The public key goes into `~/.ssh/authorized_keys` here. If another program manages that
-  file, you get the line to add yourself.
+- The public key goes into `~/.ssh/authorized_keys` here, if the SSH server reads that file.
+  Otherwise, see [below](#keys-managed-by-nixos-or-an-administrator).
 - Whoever controls your account on the host can then log in here as you, so the program asks
   before it does anything. To undo it, remove the line from that file.
 - This computer needs a running SSH server that accepts the type of key. The program does not
   check that, and does not test the way back. On Windows, the server reads another file for
   administrators, so add the line there.
+
+### Keys managed by NixOS or an administrator
+
+An SSH server can take its keys from another place than `~/.ssh/authorized_keys`. NixOS does
+that with `services.openssh.authorizedKeysInHomedir = false`, and a key in your home directory
+then has no effect. The program looks at `AuthorizedKeysFile` in the settings of the server
+before it adds a key, here and on the host. If the key would have no effect, or the list is a
+link into the Nix store, nothing is added. Instead, you see what to add yourself, for example:
+
+    users.users."me".openssh.authorizedKeys.keys = [
+      "ssh-ed25519 AAAA… me@server"
+    ];
+
+The command ends with 1 then, since a step is left. Run it again after rebuilding the system: it
+finds the key and confirms that it is accepted. Settings that you may not read count as the
+usual ones.
 
 ### Devices in your Tailscale network
 

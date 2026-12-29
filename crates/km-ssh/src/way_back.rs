@@ -95,7 +95,7 @@ impl Login {
 }
 
 /// Whether a line of a list of keys has this key, with or without options.
-fn has_key(line: &str, key: &PublicKey) -> bool {
+pub(crate) fn has_key(line: &str, key: &PublicKey) -> bool {
     let line = line.trim();
     if line.starts_with('#') {
         return false;

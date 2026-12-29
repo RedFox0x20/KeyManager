@@ -11,6 +11,7 @@ pub mod health;
 pub mod key;
 pub mod login;
 pub mod rotation;
+pub mod server;
 pub mod session;
 pub mod signature;
 pub mod store;

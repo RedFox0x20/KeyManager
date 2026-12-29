@@ -568,7 +568,7 @@ pub fn check_host_name(name: &str) -> Result<(), InvalidHost> {
 }
 
 /// Writes text as a Nix string.
-fn nix_string(text: &str) -> String {
+pub(crate) fn nix_string(text: &str) -> String {
     let escaped = text
         .replace('\\', "\\\\")
         .replace('"', "\\\"")

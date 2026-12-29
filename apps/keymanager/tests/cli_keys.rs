@@ -87,14 +87,15 @@ fn serve(home: &Home) -> Server {
         ),
     );
     // Sessions run as the developer's own account, so nothing may run in the
-    // real home. A command in the list of keys is only noted.
+    // real home, or depend on the settings of the real server. A command in the list of keys is only noted.
     home.write(
         "session",
         &format!(
             "export HOME={dir}/remote\nread -r _ _ key < \"$SSH_USER_AUTH\"\n\
              case $(grep -F -- \"$key\" \"$HOME/.ssh/authorized_keys\") in\n\
              *command=*) touch \"$HOME/ran\";;\n\
-             *) exec sh -c \"$SSH_ORIGINAL_COMMAND\";;\nesac\n"
+             *) exec sh -c \"$(printf %s \"$SSH_ORIGINAL_COMMAND\" | \
+             sed \"s,/etc/,{dir}/remote/etc/,g\")\";;\nesac\n"
         ),
     );
     let program = find_tool("sshd").unwrap().canonicalize().unwrap();
@@ -567,7 +568,7 @@ fn list_that_cannot_be_changed_leads_to_instructions() {
         return;
     }
     let (home, _server) = world("", &["id"]);
-    // As when another program provides the list, but its target is missing.
+    // Not a list that we recognise as managed, but one that cannot be written.
     std::os::unix::fs::symlink("/no/such/list", home.file("ssh/authorized_keys")).unwrap();
     let (code, messages) = home.fail("ssh host deploy-key test --key id --both-ways --yes");
     assert_eq!(code, 1);
@@ -599,4 +600,39 @@ fn host_needs_no_entry_in_the_configuration() {
     assert!(home.read(LIST).ends_with(&home.ok("ssh public next")));
     let theirs = home.read("remote/.ssh/id_mldsa44_ed25519.pub");
     assert_eq!(home.read("ssh/authorized_keys"), theirs);
+}
+
+#[test]
+fn keys_managed_by_nixos_are_left_to_the_user() {
+    if !have_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let (home, _server) = world("", &["id"]);
+    home.ok("ssh generate next --no-passphrase");
+    let dir = home.0.path().display().to_string();
+    let before = home.read(LIST);
+    let deploy = "ssh host deploy-key test --key next --both-ways --yes";
+    for system in ["remote/", ""] {
+        home.write(&format!("{system}etc/NIXOS"), "");
+        let settings = format!("AuthorizedKeysFile {dir}/{system}etc/keys\n");
+        home.write(&format!("{system}etc/ssh/sshd_config"), &settings);
+    }
+    let (code, messages) = home.fail(deploy);
+    assert_eq!(code, 1);
+    let own = home.ok("ssh public next");
+    let theirs = home.read("remote/.ssh/id_mldsa44_ed25519.pub");
+    for key in [&own, &theirs] {
+        assert!(
+            messages.contains(&format!("\"{}\"", key.trim())),
+            "{messages}"
+        );
+    }
+    assert_eq!(messages.matches("openssh.authorizedKeys.keys").count(), 2);
+    assert_eq!(home.read(LIST), before);
+    assert!(!home.file("ssh/authorized_keys").exists());
+
+    // Once the user has done it, nothing is left to do.
+    home.write("remote/etc/keys", &own);
+    home.write("etc/keys", &theirs);
+    home.ok(deploy);
 }
