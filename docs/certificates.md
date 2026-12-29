@@ -72,8 +72,10 @@ Signs and encrypts files with certificates, as many mail programs do.
     keymanager smime import me.p12 --name copy
 
 Encryption needs a recipient whose certificate can receive it: RSA, ECDSA or ML-KEM. It is
-post-quantum only with ML-KEM, which few programs know. `keymanager cert trust FILE` accepts
-signers of another authority; `keymanager smime trust FILE` does the same.
+post-quantum only with ML-KEM, which few programs know. If nobody you trust vouches for a
+recipient's certificate, the command line says so when it encrypts, and the window as soon as you
+choose the recipient. `keymanager cert trust FILE` accepts signers of another authority;
+`keymanager smime trust FILE` does the same.
 
 ## Timestamps
 
