@@ -114,3 +114,29 @@ fn a_key_file_replaces_nothing_that_is_stored() {
     let entry = store.get("taken").unwrap();
     assert_eq!((entry.chain, entry.private), (old, PrivatePart::Missing));
 }
+
+#[test]
+fn a_key_that_can_only_encrypt_is_compared_with_the_certificate() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    for name in ["ML-KEM-512", "ML-KEM-768", "ML-KEM-1024"] {
+        authority.issue("alice", name, SIGNING);
+        authority.issue("bob", name, SIGNING);
+        let store = Store::new(authority.sandbox.path().join(name));
+        // Puts the key of one beside the certificate of the other.
+        let chain = String::from_utf8(authority.read("alice.pem")).unwrap();
+        for (entry, key) in [("good", "alice"), ("bad", "bob")] {
+            store
+                .add(entry, &chain, Some(&authority.key(key)), None)
+                .unwrap();
+        }
+        let file = |entry| export(&store, entry, None, &secret("pw")).unwrap();
+        assert!(read(&file("good"), &secret("pw")).is_ok(), "{name}");
+        assert!(
+            matches!(read(&file("bad"), &secret("pw")), Err(Pkcs12Error::NoKey)),
+            "{name}"
+        );
+    }
+}

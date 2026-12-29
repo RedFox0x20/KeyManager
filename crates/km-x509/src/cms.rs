@@ -9,6 +9,7 @@ mod key;
 pub mod mail;
 mod signed;
 
+pub(crate) use envelope::ml_kem_public;
 pub use envelope::{Cipher, Envelope, Recipient, encrypt};
 pub(crate) use key::Hash;
 pub use key::Signer;

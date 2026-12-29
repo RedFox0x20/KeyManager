@@ -320,6 +320,11 @@ impl Issuer {
         &self.info
     }
 
+    /// The certificate of the authority as DER.
+    pub(crate) fn certificate(&self) -> &[u8] {
+        &self.certificate
+    }
+
     pub(crate) const fn signer(&self) -> &rcgen::Issuer<'static, KeyPair> {
         &self.signer
     }
@@ -566,6 +571,19 @@ pub(crate) fn belongs(key: &KeyPair, certificate: &[u8]) -> Result<bool, CertErr
     // The key itself is compared, since there are several ways to name its
     // algorithm.
     Ok(certificate.public_key().subject_public_key.data == key.public_key_raw())
+}
+
+/// Whether a private key (PKCS#8) belongs to the certificate (DER). This works
+/// also for keys that can only encrypt.
+///
+/// # Errors
+/// Fails when either cannot be read, or the kind of key is not known.
+pub(crate) fn private_key_belongs(key: &[u8], certificate: &[u8]) -> Result<bool, CertError> {
+    if let Some(public) = crate::cms::ml_kem_public(key) {
+        let certificate = parse(certificate)?;
+        return Ok(certificate.public_key().subject_public_key.data == public);
+    }
+    belongs(&KeyPair::try_from(key)?, certificate)
 }
 
 /// Joins certificates (DER) as PEM, except roots, which others must know

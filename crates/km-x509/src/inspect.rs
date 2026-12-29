@@ -164,14 +164,19 @@ pub(crate) fn serial(number: &BigUint) -> String {
     }
 }
 
+fn pairs(bytes: &[u8]) -> Vec<String> {
+    bytes.iter().map(|byte| format!("{byte:02X}")).collect()
+}
+
+/// Bytes as hexadecimal digits.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    pairs(bytes).concat()
+}
+
 /// SHA-256 as pairs of digits, which is how other programs show it.
 #[must_use]
 pub fn fingerprint(der: &[u8]) -> String {
-    let pairs: Vec<_> = Sha256::digest(der)
-        .iter()
-        .map(|byte| format!("{byte:02X}"))
-        .collect();
-    pairs.join(":")
+    pairs(&Sha256::digest(der)).join(":")
 }
 
 fn known(name: &str, strength: Strength) -> Algorithm {
@@ -237,7 +242,7 @@ fn signature_algorithm(algorithm: &AlgorithmIdentifier) -> Algorithm {
     by_identifier(&algorithm.algorithm.to_id_string())
 }
 
-fn key_algorithm(key: &SubjectPublicKeyInfo) -> Algorithm {
+pub(crate) fn key_algorithm(key: &SubjectPublicKeyInfo) -> Algorithm {
     let curve = key
         .algorithm
         .parameters

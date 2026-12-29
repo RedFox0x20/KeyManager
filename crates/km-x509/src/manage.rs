@@ -4,7 +4,9 @@ use crate::acme;
 use crate::ca::{CertError, generate_key};
 use crate::chain::Certificate;
 use crate::inspect::{self, CertificateInfo, RequestInfo, parse, parse_request};
-use crate::issue::{self, Issued, Issuer, Subject, Template, belongs, chain_without_root, to_pem};
+use crate::issue::{
+    self, Issued, Issuer, Subject, Template, chain_without_root, private_key_belongs, to_pem,
+};
 use crate::kem;
 use crate::revocation::{self, Reason, Record, Revoked};
 use crate::store::{Entry, PrivatePart, Store, decrypt_key};
@@ -263,7 +265,9 @@ pub fn create_request(
     let _lock = store.lock()?;
     store.check_free(key.name)?;
     store.save_key(key.name, pair.serialized_der(), key.passphrase)?;
-    store.write(key.name, REQUEST, &request)?;
+    store
+        .write(key.name, REQUEST, &request)
+        .inspect_err(|_| store.discard_key(key.name))?;
     Ok(request)
 }
 
@@ -361,8 +365,7 @@ pub fn import(
         let chain = arrange(certificates, |_| Ok(true))?;
         return Ok(store.add(name, &chain, None, None)?);
     };
-    let pair = KeyPair::try_from(key)?;
-    let chain = arrange(certificates, |der| belongs(&pair, der))?;
+    let chain = arrange(certificates, |der| private_key_belongs(key, der))?;
     Ok(store.add(name, &chain, Some(key), passphrase)?)
 }
 
@@ -434,7 +437,8 @@ pub fn revoke(
     reason: Reason,
     list_days: u32,
 ) -> Result<String, CertError> {
-    if issuer_of(store, certificate)? != issuer.name() {
+    // Several entries can hold the same authority, so its name does not count.
+    if !crate::verify::issued_by(&parse(certificate)?, &parse(issuer.certificate())?) {
         return Err(CertError::NotIssuedHere);
     }
     let info = inspect::certificate(certificate)?;

@@ -5,7 +5,7 @@
 
 use km_core::algorithm::CertAlgorithm;
 use km_testkit::{Sandbox, have_tools};
-use km_x509::ca::{create_intermediate, create_root, generate_key, issue_server};
+use km_x509::ca::generate_key;
 use km_x509::inspect;
 use km_x509::issue::{self, Issuer, Subject, Template, Usage, now};
 use km_x509::manage::{self, NewKey};
@@ -18,13 +18,33 @@ const NAME: &str = "www.example.org";
 
 /// Writes a root, an intermediate and a server certificate.
 fn write_chain(sandbox: &Sandbox, algorithm: CertAlgorithm) {
-    let root = create_root(algorithm, "Test root").unwrap();
-    let intermediate = create_intermediate(&root, algorithm, "Test issuer").unwrap();
-    let (server, key) = issue_server(&intermediate, algorithm, &[NAME.to_owned()]).unwrap();
-    sandbox.write("root.pem", root.pem());
-    sandbox.write("intermediate.pem", intermediate.pem());
-    sandbox.write("server.pem", server.pem());
-    sandbox.write("server.key", key.serialize_pem());
+    let store = Store::new(sandbox.path().join("store"));
+    let key = |name| NewKey {
+        name,
+        algorithm,
+        passphrase: None,
+    };
+    let root = authority(&store, algorithm);
+    let subject = Subject {
+        common_name: "Test issuer".to_owned(),
+        ..Subject::default()
+    };
+    let end = now() + 60 * DAY;
+    manage::create_authority(&store, &key("issuer"), Some(&root), &subject, end, None).unwrap();
+    let issuer = manage::open_authority(&store, "issuer", None).unwrap();
+    let template = template(&[NAME], Usage::Server);
+    manage::create_certificate(&store, &key("server"), Some(&issuer), &template).unwrap();
+    for (name, file) in [
+        ("root", "root.pem"),
+        ("issuer", "intermediate.pem"),
+        ("server", "server.pem"),
+    ] {
+        sandbox.write(file, store.get(name).unwrap().chain);
+    }
+    sandbox.write(
+        "server.key",
+        store.read("server", "key.pem").unwrap().unwrap(),
+    );
 }
 
 fn verify(sandbox: &Sandbox, name: &str) -> bool {
@@ -55,8 +75,9 @@ fn openssl_rejects_a_chain_from_another_root() {
     }
     let sandbox = Sandbox::new();
     write_chain(&sandbox, CertAlgorithm::default());
-    let other = create_root(CertAlgorithm::default(), "Test root").unwrap();
-    sandbox.write("root.pem", other.pem());
+    let other = Store::new(sandbox.path().join("other"));
+    authority(&other, CertAlgorithm::default());
+    sandbox.write("root.pem", other.get("root").unwrap().chain);
     assert!(!verify(&sandbox, NAME));
 }
 

@@ -11,7 +11,7 @@ use km_x509::issue::{Issuer, Subject, Template, Usage, now};
 use km_x509::manage::{self, Kind, NewKey, find, list};
 use km_x509::revocation::{MAX_LIST_DAYS, Reason};
 use km_x509::store::{PrivatePart, Store};
-use km_x509::verify::{Outcome, Problem, Report, Revocation, SignatureError};
+use km_x509::verify::{Check, Outcome, Problem, Report, Revocation, SignatureError};
 use secrecy::SecretString;
 
 const DAY: u64 = 24 * 60 * 60;
@@ -566,4 +566,101 @@ fn damaged_input_is_an_error() {
     let mut longer = chain[0].clone();
     longer.push(0);
     assert!(inspect::certificate(&longer).is_err());
+}
+
+#[test]
+fn another_certificate_of_the_same_authority_leads_to_a_trusted_one() {
+    let home = Home::new();
+    home.authority("known", None, 100, None).unwrap();
+    let own = km_x509::ca::generate_key(CertAlgorithm::EcdsaP256).unwrap();
+    let end = now() + 90 * DAY;
+    let parse = |pem: &str| {
+        inspect::read_certificates(pem.as_bytes())
+            .unwrap()
+            .swap_remove(0)
+    };
+    let alone = km_x509::issue::root(&subject("Other"), &own, end, None).unwrap();
+    let vouched = home
+        .open("known")
+        .issue_authority(&subject("Other"), &own, end, 0);
+    let issuer = Issuer::new("other", &alone.chain, &own.serialize_der()).unwrap();
+    let web = km_x509::ca::generate_key(CertAlgorithm::EcdsaP256).unwrap();
+    let web = issuer.issue(&template(&["www.example.org"], Usage::Server), &web);
+    let mut check = Check {
+        chain: vec![
+            parse(&web.unwrap().chain),
+            parse(&alone.chain),
+            parse(&vouched.unwrap().chain),
+        ],
+        trusted: home.chain("known"),
+        time: now(),
+        ..Check::default()
+    };
+    assert_eq!(check.run().unwrap().outcome(), Outcome::Trusted);
+    check.trusted.clear();
+    assert_eq!(check.run().unwrap().outcome(), Outcome::UnknownAuthority);
+}
+
+#[test]
+fn a_second_copy_of_an_authority_does_not_prevent_revoking() {
+    let home = Home::with_authorities();
+    home.server("web");
+    let key = home.store.load_key("issuer", None).unwrap();
+    // Listed before the original.
+    manage::import(&home.store, "copy", home.chain("issuer"), Some(&key), None).unwrap();
+    let der = home.chain("web").swap_remove(0);
+    let issuer = home.open("issuer");
+    manage::revoke(&home.store, &issuer, &der, Reason::KeyCompromise, 30).unwrap();
+    assert_eq!(home.check("web").outcome(), Outcome::Invalid);
+}
+
+#[test]
+fn a_certificate_that_cannot_be_read_does_not_hide_what_was_revoked() {
+    let home = Home::with_authorities();
+    home.server("web");
+    let der = home.chain("web").swap_remove(0);
+    manage::revoke(
+        &home.store,
+        &home.open("issuer"),
+        &der,
+        Reason::KeyCompromise,
+        30,
+    )
+    .unwrap();
+    // Not even text.
+    std::fs::write(home.dir.path().join("issuer/certificate.pem"), [0xff]).unwrap();
+    let listed = list(&home.store).unwrap();
+    let issuer = listed.iter().find(|stored| stored.entry.name == "issuer");
+    assert_eq!(issuer.unwrap().kind, Kind::Unreadable);
+    assert!(manage::records(&home.store).is_err());
+    // Other files in the directory are nobody's certificate.
+    std::fs::write(home.dir.path().join("notes.txt"), "").unwrap();
+    assert_eq!(list(&home.store).unwrap().len(), listed.len());
+}
+
+#[test]
+fn a_key_that_can_only_encrypt_is_imported_with_its_certificate() {
+    let home = Home::with_authorities();
+    let other = Home::new();
+    for algorithm in [CertAlgorithm::MlKem768, CertAlgorithm::MlKem1024] {
+        let create = |name| {
+            let key = NewKey {
+                algorithm,
+                ..key(name)
+            };
+            let template = template(&["me@example.org"], Usage::Email);
+            let issuer = home.open("issuer");
+            manage::create_certificate(&home.store, &key, Some(&issuer), &template).unwrap();
+        };
+        let (name, stranger) = (format!("{algorithm}"), format!("other-{algorithm}"));
+        create(&name);
+        create(&stranger);
+        let pem = home.store.read(&name, "key.pem").unwrap().unwrap();
+        let key = manage::read_key(&pem, None).unwrap();
+        let wrong = manage::import(&other.store, &name, home.chain(&stranger), Some(&key), None);
+        assert!(matches!(wrong, Err(CertError::KeyMismatch)), "{wrong:?}");
+        manage::import(&other.store, &name, home.chain(&name), Some(&key), None).unwrap();
+        assert_eq!(other.chain(&name), home.chain(&name));
+        assert_eq!(other.store.load_key(&name, None).unwrap(), key);
+    }
 }

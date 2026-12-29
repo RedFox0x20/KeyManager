@@ -2,7 +2,7 @@
 //! has names such as `me.p12` or `me.pfx`.
 
 use crate::chain::{Certificate, ChainError};
-use crate::cms::{CmsError, Signer};
+use crate::issue::private_key_belongs;
 use crate::store::{Store, StoreError};
 use p12_keystore::{
     Certificate as FileCertificate, EncryptionAlgorithm, KeyStore, KeyStoreEntry, MacAlgorithm,
@@ -60,9 +60,9 @@ fn order(
     linked: Option<usize>,
 ) -> Vec<Certificate> {
     let owner = linked.or_else(|| {
-        certificates
-            .iter()
-            .position(|certificate| Signer::new(&certificate.to_pem(), key).is_ok())
+        certificates.iter().position(|certificate| {
+            private_key_belongs(key, certificate.der()).is_ok_and(|own| own)
+        })
     });
     let Some(owner) = owner else {
         return Vec::new();
@@ -114,11 +114,8 @@ pub fn read(data: &[u8], password: &SecretString) -> Result<Contents, Pkcs12Erro
     let Some(certificate) = chain.first() else {
         return Err(Pkcs12Error::NoKey);
     };
-    // Keys that only decrypt cannot be compared this way.
-    if matches!(
-        Signer::new(&certificate.to_pem(), &key),
-        Err(CmsError::WrongKey(_))
-    ) {
+    // Rare kinds of keys cannot be compared.
+    if matches!(private_key_belongs(&key, certificate.der()), Ok(false)) {
         return Err(Pkcs12Error::NoKey);
     }
     Ok(Contents {

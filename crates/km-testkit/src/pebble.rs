@@ -6,11 +6,13 @@ use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
-/// A free port of this computer. Another program could take it, which is
-/// unlikely in the short time until it is used.
-fn free_port() -> u16 {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.local_addr().unwrap().port()
+/// Different free ports of this computer. Another program could take one, which
+/// is unlikely in the short time until it is used.
+fn free_ports<const N: usize>() -> [u16; N] {
+    // All are held until the last one is known, or one could appear twice.
+    let listeners: [_; N] =
+        std::array::from_fn(|_| TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap());
+    listeners.map(|listener| listener.local_addr().unwrap().port())
 }
 
 /// Pebble, with a DNS server that sends every name to this computer. Both end
@@ -33,8 +35,7 @@ impl Pebble {
     pub fn start(sandbox: &Sandbox, certificate: &str, key: &str) -> Self {
         sandbox.write("pebble.pem", certificate);
         sandbox.write("pebble.key", key);
-        let [port, management, dns, dns_control, http_port, tls_port] =
-            std::array::from_fn(|_| free_port());
+        let [port, management, dns, dns_control, http_port, tls_port] = free_ports();
         let config = format!(
             r#"{{"pebble": {{"listenAddress": "127.0.0.1:{port}",
                 "managementListenAddress": "127.0.0.1:{management}",

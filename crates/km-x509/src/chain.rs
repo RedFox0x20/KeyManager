@@ -1,21 +1,20 @@
 //! Certificates of others, and whether a trusted authority vouches for them.
 
+use crate::inspect::{address, hex, key_algorithm, parse, seconds};
+use crate::name::Name;
 use crate::trust::{Revocation, Trusted};
-use crate::verify::{Problem, check_authority};
+use crate::verify::{Problem, check_authority, check_constraints};
 use aws_lc_rs::digest::{SHA256, digest};
 use km_core::algorithm::Strength;
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
 use rustls::pki_types::{CertificateDer, TrustAnchor, UnixTime};
-use std::fmt::Write as _;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use webpki::{EndEntityCert, ExtendedKeyUsageValidator, KeyPurposeIdIter, VerifiedPath};
 use x509_parser::asn1_rs::{Oid, oid};
-use x509_parser::extensions::GeneralName;
-use x509_parser::prelude::{FromDer, X509Certificate};
-use x509_parser::public_key::PublicKey;
+use x509_parser::extensions::{ExtendedKeyUsage, GeneralName};
 
 /// Backups leave out files with such names.
 const LOCK: &str = ".keymanager-authorities";
@@ -77,7 +76,8 @@ pub struct Certificate {
     pub not_after: u64,
     /// Kind of the public key.
     pub algorithm: String,
-    /// Whether a quantum computer could break the key.
+    /// Whether a quantum computer could break the key. An unknown kind counts
+    /// as one that it could break.
     pub strength: Strength,
     /// Whether it may sign other certificates.
     pub is_authority: bool,
@@ -113,61 +113,13 @@ pub enum Trust {
     Refused(String),
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut text, byte| {
-        // Writing to a string cannot fail.
-        let _ = write!(text, "{byte:02X}");
-        text
-    })
-}
-
-fn describe_key(certificate: &X509Certificate<'_>) -> (String, Strength) {
-    let key = certificate.public_key();
-    let oid = key.algorithm.algorithm.to_id_string();
-    let quantum_safe = match oid.as_str() {
-        "2.16.840.1.101.3.4.3.17" => Some("ML-DSA-44"),
-        "2.16.840.1.101.3.4.3.18" => Some("ML-DSA-65"),
-        "2.16.840.1.101.3.4.3.19" => Some("ML-DSA-87"),
-        "2.16.840.1.101.3.4.4.1" => Some("ML-KEM-512"),
-        "2.16.840.1.101.3.4.4.2" => Some("ML-KEM-768"),
-        "2.16.840.1.101.3.4.4.3" => Some("ML-KEM-1024"),
-        _ => None,
-    };
-    if let Some(name) = quantum_safe {
-        return (name.to_owned(), Strength::PostQuantum);
-    }
-    let name = match key.parsed() {
-        Ok(PublicKey::RSA(key)) => format!("RSA {}", key.key_size()),
-        Ok(PublicKey::EC(point)) => format!("ECDSA P-{}", point.key_size()),
-        _ if oid == "1.3.101.112" => "Ed25519".to_owned(),
-        _ => oid,
-    };
-    (name, Strength::Classical)
-}
-
-fn seconds(time: x509_parser::time::ASN1Time) -> u64 {
-    time.timestamp().try_into().unwrap_or(0)
-}
-
-fn address(bytes: &[u8]) -> Option<String> {
-    let address: std::net::IpAddr = match bytes.len() {
-        4 => <[u8; 4]>::try_from(bytes).ok()?.into(),
-        16 => <[u8; 16]>::try_from(bytes).ok()?.into(),
-        _ => return None,
-    };
-    Some(address.to_string())
-}
-
 impl Certificate {
     /// Reads a certificate in DER format.
     ///
     /// # Errors
     /// Fails when it is something else or damaged.
     pub fn from_der(der: &[u8]) -> Result<Self, ChainError> {
-        let (rest, parsed) = X509Certificate::from_der(der).map_err(|_| ChainError::Certificate)?;
-        if !rest.is_empty() {
-            return Err(ChainError::Certificate);
-        }
+        let parsed = parse(der).map_err(|_| ChainError::Certificate)?;
         let subject = parsed.subject();
         let first = |mut names: Vec<&str>| {
             names.truncate(1);
@@ -196,14 +148,16 @@ impl Certificate {
                 match name {
                     GeneralName::RFC822Name(email) => emails.push((*email).to_owned()),
                     GeneralName::DNSName(host) => hosts.push((*host).to_owned()),
-                    GeneralName::IPAddress(bytes) => hosts.extend(address(bytes)),
+                    GeneralName::IPAddress(bytes) => {
+                        hosts.extend(address(bytes).map(|ip| ip.to_string()));
+                    }
                     _ => {}
                 }
             }
         }
         emails.sort_unstable();
         emails.dedup();
-        let (algorithm, strength) = describe_key(&parsed);
+        let algorithm = key_algorithm(parsed.public_key());
         let name = common
             .or(organisation)
             .or_else(|| emails.first().cloned())
@@ -217,8 +171,8 @@ impl Certificate {
             hosts,
             not_before: seconds(parsed.validity().not_before),
             not_after: seconds(parsed.validity().not_after),
-            algorithm,
-            strength,
+            strength: algorithm.strength.unwrap_or(Strength::Classical),
+            algorithm: algorithm.name,
             is_authority: parsed.is_ca(),
             is_self_issued: subject.as_raw() == parsed.issuer().as_raw(),
             der: der.to_vec().into(),
@@ -313,10 +267,23 @@ const fn usage(purpose: Purpose) -> AnyOf {
     }
 }
 
+/// Whether the purposes in a certificate include this one.
+fn is_meant_for(usage: &ExtendedKeyUsage<'_>, purpose: Purpose) -> bool {
+    match purpose {
+        Purpose::Message | Purpose::Encryption => {
+            usage.any
+                || usage.email_protection
+                || usage.code_signing
+                || usage.other.contains(&DOCUMENT_SIGNING)
+        }
+        Purpose::Server => usage.server_auth,
+        Purpose::Timestamp => usage.time_stamping,
+    }
+}
+
 /// Reads what the certificate itself allows, which path validation leaves out.
 fn own_limits(certificate: &Certificate, purpose: Purpose) -> Result<(), String> {
-    let (_, parsed) =
-        X509Certificate::from_der(&certificate.der).map_err(|_| "it cannot be read".to_owned())?;
+    let parsed = parse(&certificate.der).map_err(|_| "it cannot be read".to_owned())?;
     let key_usage = parsed
         .key_usage()
         .map_err(|_| "its key usage cannot be read".to_owned())?;
@@ -330,21 +297,10 @@ fn own_limits(certificate: &Certificate, purpose: Purpose) -> Result<(), String>
     let extended = parsed
         .extended_key_usage()
         .map_err(|_| "its purposes cannot be read".to_owned())?;
-    let is_meant = extended.as_ref().is_none_or(|usage| {
-        let value = usage.value;
-        match purpose {
-            Purpose::Message | Purpose::Encryption => {
-                value.any
-                    || value.email_protection
-                    || value.code_signing
-                    || value.other.contains(&DOCUMENT_SIGNING)
-            }
-            Purpose::Server => value.server_auth,
-            // Checked in more detail below.
-            Purpose::Timestamp => true,
-        }
-    });
-    if !is_meant {
+    if extended
+        .as_ref()
+        .is_some_and(|usage| !is_meant_for(usage.value, purpose))
+    {
         return Err("it is meant for another purpose".to_owned());
     }
     if purpose == Purpose::Timestamp {
@@ -394,24 +350,48 @@ fn build_path(
         at(time),
         usage(purpose),
         None,
-        Some(&|path| check_issuers(path, authorities)),
+        Some(&|path| check_issuers(path, certificate, authorities, purpose)),
     )
     .map(|_| ())
 }
 
 /// Checks what every issuer in a path may do, including the trusted one at the
-/// top. The library ignores the use of their keys, and all limits of the top.
+/// top. The library ignores the use of their keys, mail addresses in the subject
+/// of the certificate, and most limits of the top.
 fn check_issuers(
     path: &VerifiedPath<'_>,
+    certificate: &Certificate,
     authorities: &[Certificate],
+    purpose: Purpose,
 ) -> Result<(), webpki::Error> {
+    let end = parse(&certificate.der).map_err(|_| webpki::Error::BadDer)?;
+    let emails: Vec<_> = end
+        .subject()
+        .iter_email()
+        .filter_map(|email| email.as_str().ok())
+        .map(|email| Name::Email(email.to_owned()))
+        .collect();
     let may_issue = |der: &[u8], below| {
-        let (_, parsed) = X509Certificate::from_der(der).map_err(|_| webpki::Error::BadDer)?;
+        let parsed = parse(der).map_err(|_| webpki::Error::BadDer)?;
         match check_authority(&parsed, below) {
-            None => Ok(()),
-            Some(Problem::PathTooLong) => Err(webpki::Error::PathLenConstraintViolated),
-            Some(_) => Err(webpki::Error::EndEntityUsedAsCa),
+            None => {}
+            Some(Problem::PathTooLong) => return Err(webpki::Error::PathLenConstraintViolated),
+            Some(_) => return Err(webpki::Error::EndEntityUsedAsCa),
         }
+        let extended = parsed
+            .extended_key_usage()
+            .map_err(|_| webpki::Error::BadDer)?;
+        if extended.is_some_and(|usage| !is_meant_for(usage.value, purpose)) {
+            return Err(webpki::Error::EmptyEkuExtension);
+        }
+        if !emails.is_empty() {
+            let mut problems = Vec::new();
+            check_constraints(&parsed, &emails, &mut problems);
+            if !problems.is_empty() {
+                return Err(webpki::Error::NameConstraintViolation);
+            }
+        }
+        Ok(())
     };
     let mut below = 0;
     for certificate in path.intermediate_certificates() {

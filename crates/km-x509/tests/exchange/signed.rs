@@ -280,10 +280,13 @@ fn authorities_vouch_only_for_what_their_certificates_allow() {
         Verdict::Trusted
     );
     let no_signing = "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature\n";
+    let for_servers = format!("{VOUCHING}extendedKeyUsage=serverAuth\n");
     for (root, middle) in [
         (VOUCHING, no_signing),
         (no_signing, VOUCHING),
         (&limited(0), VOUCHING),
+        (VOUCHING, &for_servers),
+        (&for_servers, VOUCHING),
     ] {
         let verdict = verdict_below(&authority, root, middle);
         assert!(matches!(verdict, Verdict::Invalid(_)), "{verdict:?}");
@@ -308,4 +311,63 @@ fn trusting_a_certificate_does_not_extend_its_purpose() {
         panic!("{verified:?}");
     };
     assert!(reason.contains("meant for another purpose"), "{reason}");
+}
+
+#[test]
+fn every_kind_of_key_is_named_like_in_other_places() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    for (kind, name, is_quantum_safe) in [
+        ("P-256", "ECDSA P-256", false),
+        ("EC -pkeyopt ec_paramgen_curve:P-521", "ECDSA P-521", false),
+        ("RSA", "RSA 2048", false),
+        ("ED448", "Ed448", false),
+        ("X25519", "X25519", false),
+        ("ML-DSA-65", "ML-DSA-65", true),
+        ("SLH-DSA-SHA2-128s", "SLH-DSA-SHA2-128s", true),
+    ] {
+        authority.issue("key", kind, "subjectKeyIdentifier=hash\n");
+        let certificate = authority.certificate("key");
+        assert_eq!(certificate.algorithm, name);
+        assert_eq!(certificate.strength.is_quantum_safe(), is_quantum_safe);
+        let info = km_x509::inspect::certificate(certificate.der()).unwrap();
+        assert_eq!(info.key.name, name);
+        assert_eq!(
+            info.fingerprint.replace(':', ""),
+            certificate.fingerprint(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_address_in_the_subject_is_bound_by_the_limits_of_the_authority() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    let limited = format!("{VOUCHING}nameConstraints=critical,permitted;email:example.org\n");
+    authority.issue("middle", "P-256", &limited);
+    authority.issue("alice", "P-256", SIGNING);
+    for (address, expected) in [("alice@example.org", true), ("boss@bank.example", false)] {
+        authority
+            .sandbox
+            .write("extensions", "keyUsage=critical,digitalSignature\n");
+        authority.openssl(&format!(
+            "x509 -new -force_pubkey alice.pub -subj /CN=alice/emailAddress={address} \
+             -CA middle.pem -CAkey middle.key -days 30 -extfile extensions -out alice.pem"
+        ));
+        assert_eq!(authority.certificate("alice").emails, [address]);
+        let chain = [authority.read("alice.pem"), authority.read("middle.pem")].concat();
+        let chain = std::str::from_utf8(&chain).unwrap();
+        let signer = km_x509::cms::Signer::new(chain, &authority.key("alice")).unwrap();
+        let message = sign(&signer, MESSAGE, Placement::Attached, now()).unwrap();
+        authority.sandbox.write("message.p7m", &message);
+        let theirs = "cms -verify -inform DER -in message.p7m -binary -CAfile root.pem -out read";
+        assert_eq!(authority.accepts(theirs), expected, "{address}");
+        let verdict = verdict(&authority, &message, None);
+        assert_eq!(verdict == Verdict::Trusted, expected, "{verdict:?}");
+    }
 }
