@@ -320,6 +320,11 @@ impl Issuer {
         &self.info
     }
 
+    /// The certificate of the authority as DER.
+    pub(crate) fn certificate(&self) -> &[u8] {
+        &self.certificate
+    }
+
     pub(crate) const fn signer(&self) -> &rcgen::Issuer<'static, KeyPair> {
         &self.signer
     }

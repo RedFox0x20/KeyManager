@@ -434,7 +434,8 @@ pub fn revoke(
     reason: Reason,
     list_days: u32,
 ) -> Result<String, CertError> {
-    if issuer_of(store, certificate)? != issuer.name() {
+    // Several entries can hold the same authority, so its name does not count.
+    if !crate::verify::issued_by(&parse(certificate)?, &parse(issuer.certificate())?) {
         return Err(CertError::NotIssuedHere);
     }
     let info = inspect::certificate(certificate)?;

@@ -600,3 +600,16 @@ fn another_certificate_of_the_same_authority_leads_to_a_trusted_one() {
     check.trusted.clear();
     assert_eq!(check.run().unwrap().outcome(), Outcome::UnknownAuthority);
 }
+
+#[test]
+fn a_second_copy_of_an_authority_does_not_prevent_revoking() {
+    let home = Home::with_authorities();
+    home.server("web");
+    let key = home.store.load_key("issuer", None).unwrap();
+    // Listed before the original.
+    manage::import(&home.store, "copy", home.chain("issuer"), Some(&key), None).unwrap();
+    let der = home.chain("web").swap_remove(0);
+    let issuer = home.open("issuer");
+    manage::revoke(&home.store, &issuer, &der, Reason::KeyCompromise, 30).unwrap();
+    assert_eq!(home.check("web").outcome(), Outcome::Invalid);
+}
