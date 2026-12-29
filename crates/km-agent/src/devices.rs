@@ -19,8 +19,9 @@ use std::process::Child;
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
 
-/// Libraries that may be loaded. Only the owner of the computer can put
-/// something into these directories.
+/// Libraries that may be loaded. On most systems, only an administrator can put
+/// something into these directories. With Nix or Homebrew, the user's own programs
+/// can do so too, and this does not protect from those.
 #[cfg(unix)]
 const LIBRARIES: &str = "/usr/lib*/*,/usr/local/*,/opt/*,/nix/store/*,/Library/OpenSC/*";
 
