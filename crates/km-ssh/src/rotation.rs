@@ -425,9 +425,15 @@ pub(crate) fn replace_key(
             Some(path) => (path, ".pub"),
             None => (value, ""),
         };
-        // Keeps the way in which the folder was written.
-        let folder = path.strip_suffix(old.name.as_str())?;
-        Some(format!("{folder}{new_name}{ending}"))
+        // Keeps the way in which the folder was written, unless the value is a
+        // link with another name or in another folder.
+        let new = old.path.with_file_name(new_name);
+        let similar = path.strip_suffix(old.name.as_str());
+        let path = similar
+            .map(|folder| format!("{folder}{new_name}"))
+            .filter(|path| means_key(path, &new))
+            .unwrap_or_else(|| new.display().to_string());
+        Some(format!("{path}{ending}"))
     })?;
     Ok(count)
 }
@@ -720,6 +726,24 @@ mod tests {
         assert_eq!(replace(&mut document).unwrap(), 2);
         assert_eq!(document.to_string(), expected);
         assert_eq!(replace(&mut document).unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn configuration_never_names_a_file_that_does_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, old, new) = keys(dir.path());
+        let folder = dir.path().display();
+        for link in ["my_old", "old", "other"] {
+            std::os::unix::fs::symlink(&old.path, dir.path().join(link)).unwrap();
+            let mut document = Document::parse(&format!("IdentityFile {folder}/{link}\n"));
+            assert_eq!(
+                replace_key(&mut document, &old, "new", |_| true).unwrap(),
+                1
+            );
+            let expected = format!("IdentityFile {}\n", new.path.display());
+            assert_eq!(document.to_string(), expected);
+        }
     }
 
     #[test]
