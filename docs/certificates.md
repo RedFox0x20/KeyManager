@@ -42,6 +42,20 @@ passphrase for that.
     keymanager tls check www.example.org
     keymanager tls check mail.example.org:587 --starttls smtp
 
+`cert verify` trusts the roots that you made, which are those whose private key is here. A root
+that you only imported is not trusted until you say so. Compare its fingerprint with one from a
+source that you trust first:
+
+    keymanager cert import partner partner-root.pem
+    keymanager cert trust partner                      # shows the fingerprint and asks
+    keymanager cert trusted                            # everything that you chose to trust
+    keymanager cert distrust partner
+
+In the window, open the certificate in the list and choose *Trust it* or *Stop trusting it*. The
+same choice counts for the signers of messages and files, and for time servers. Earlier versions
+trusted every imported root; those now need this step too. `--ca FILE` trusts a root for one check
+only.
+
 `tls check` connects to that server only. It shows the certificates, how long they last, and
 whether the key exchange is post-quantum.
 
@@ -58,8 +72,10 @@ Signs and encrypts files with certificates, as many mail programs do.
     keymanager smime import me.p12 --name copy
 
 Encryption needs a recipient whose certificate can receive it: RSA, ECDSA or ML-KEM. It is
-post-quantum only with ML-KEM, which few programs know. `keymanager smime trust FILE` accepts
-signers of another authority.
+post-quantum only with ML-KEM, which few programs know. If nobody you trust vouches for a
+recipient's certificate, the command line says so when it encrypts, and the window as soon as you
+choose the recipient. `keymanager cert trust FILE` accepts signers of another authority;
+`keymanager smime trust FILE` does the same.
 
 ## Timestamps
 

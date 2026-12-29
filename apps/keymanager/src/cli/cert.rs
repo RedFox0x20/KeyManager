@@ -8,13 +8,14 @@ use crate::certificates::{
     BELOW_ROOT_LIFETIME, LIFETIME, ROOT_LIFETIME, deletion, is_due, last_second, state,
 };
 use crate::messages::{printable, read_secret_text};
-use crate::{activity, dates};
+use crate::{activity, dates, smime};
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use km_core::algorithm::CertAlgorithm;
 use km_core::settings::Settings;
 use km_x509::acme::{self, AcmeError, Client, DnsRecord, Method, Observer, Server};
 use km_x509::ca::CertError;
+use km_x509::chain::Certificate;
 use km_x509::inspect::{self, CertificateInfo, Item, RequestInfo, RevocationListInfo};
 use km_x509::issue::{self, Issued, Issuer, Subject, Template};
 use km_x509::kem;
@@ -133,7 +134,8 @@ pub enum Command {
     /// Check a certificate and the authorities above it
     ///
     /// Ends with 0 if it is trusted, 3 if something is wrong, and 4 if nothing
-    /// is wrong but its authority is not known. Stored roots are trusted.
+    /// is wrong but its authority is not known or not trusted. Trusted are
+    /// roots whose private key is here, and those of `cert trust`.
     Verify(Verify),
     /// Store a certificate from elsewhere, or the answer to a request
     Import {
@@ -149,6 +151,24 @@ pub enum Command {
         /// Store the key without protection
         #[arg(long)]
         no_passphrase: bool,
+    },
+    /// List the certificates that you chose to trust
+    Trusted,
+    /// Trust a certificate that signed itself, or another authority
+    ///
+    /// It can vouch for certificates, for the signers of files and messages, and
+    /// for time servers.
+    Trust {
+        /// A stored certificate, or a file in PEM or DER format
+        #[arg(value_name = "NAME|FILE")]
+        certificate: String,
+    },
+    /// Stop trusting a certificate
+    Distrust {
+        /// A stored certificate, or a fingerprint of which the first 8 digits
+        /// are enough
+        #[arg(value_name = "NAME|FINGERPRINT")]
+        certificate: String,
     },
     /// Print a certificate with those of its issuers
     Export {
@@ -750,14 +770,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             contents,
             expires,
             key,
-        } => {
-            let template = contents.template(*expires, None);
-            template.check()?;
-            key.check(None, cx)?;
-            session.create(name, key, "Created a self-signed certificate", |key| {
-                manage::create_certificate(store, key, None, &template)
-            })?;
-        }
+        } => session.create_self_signed(name, contents, *expires, key)?,
         Command::Request {
             name,
             contents,
@@ -790,6 +803,9 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             cx.out.print(&items, &text.join("\n"))?;
         }
         Command::Verify(arguments) => return session.verify(arguments),
+        Command::Trusted => super::smime::list_trusted(cx)?,
+        Command::Trust { certificate } => session.trust(certificate)?,
+        Command::Distrust { certificate } => session.distrust(certificate)?,
         Command::Import {
             name,
             file,
@@ -903,6 +919,21 @@ impl Session<'_> {
         })
     }
 
+    fn create_self_signed(
+        &self,
+        name: &str,
+        contents: &Contents,
+        expires: u64,
+        key: &KeyOptions,
+    ) -> Result<()> {
+        let template = contents.template(expires, None);
+        template.check()?;
+        key.check(None, self.cx)?;
+        self.create(name, key, "Created a self-signed certificate", |key| {
+            manage::create_certificate(&self.store, key, None, &template)
+        })
+    }
+
     /// Creates a key, and prints a request for a certificate.
     fn request(&self, name: &str, contents: &Contents, key: &KeyOptions) -> Result<()> {
         let template = contents.template(0, None);
@@ -1008,7 +1039,14 @@ impl Session<'_> {
             (None, Some(name)) => self.store.get(name)?.chain.into_bytes(),
             (None, None) => bail!("name a certificate"),
         };
-        let mut check = manage::check(&self.store, inspect::read_certificates(&data)?)?;
+        let certificates = inspect::read_certificates(&data)?;
+        // Only such a file can be trusted as it is.
+        let alone = arguments
+            .file
+            .as_deref()
+            .filter(|_| certificates.len() == 1);
+        let list = smime::authorities(&self.cx.paths);
+        let mut check = manage::check(&self.store, &list, certificates)?;
         for file in &arguments.ca {
             check
                 .trusted
@@ -1024,11 +1062,62 @@ impl Session<'_> {
         let report = check.run()?;
         let text = crate::certificates::report_lines(&report).join("\n") + "\n";
         self.cx.out.print(report_row(&report), &text)?;
+        if let Some(root) = report.root_to_trust() {
+            let is_checked = check.chain.first().is_some_and(|first| first == root);
+            self.explain_trust(root, alone.filter(|_| is_checked))?;
+        }
         Ok(match report.outcome() {
             Outcome::Trusted => Exit::Success,
             Outcome::UnknownAuthority => Exit::UnknownSigner,
             Outcome::Invalid => Exit::BadSignature,
         })
+    }
+
+    fn trust(&self, name: &str) -> Result<()> {
+        super::smime::trust(&smime::find_authority(&self.cx.paths, name)?, self.cx)
+    }
+
+    /// Takes the name of a stored certificate, or a fingerprint.
+    fn distrust(&self, certificate: &str) -> Result<()> {
+        let fingerprint = if self.store.get(certificate).is_ok() {
+            smime::find_authority(&self.cx.paths, certificate)?.fingerprint()
+        } else {
+            certificate.to_owned()
+        };
+        super::smime::distrust(&fingerprint, self.cx)
+    }
+
+    /// Says how to trust the root of a certificate. `file` holds nothing else.
+    fn explain_trust(&self, root: &[u8], file: Option<&Path>) -> Result<()> {
+        let root = Certificate::from_der(root)?;
+        let is_root = |stored: &smime::Stored| stored.certificate == root;
+        let stored = smime::stored(&self.cx.paths)?.into_iter().find(is_root);
+        let file = file.filter(|file| *file != Path::new("-"));
+        let (place, name) = match (stored, file) {
+            (Some(stored), _) => ("", stored.name),
+            (None, Some(file)) => ("", file.display().to_string()),
+            _ => ("save it in a file of its own, and ", "FILE".to_owned()),
+        };
+        self.cx.message(&format!(
+            "The root is {}, with the fingerprint {}.\nIf you know that it is genuine, {place}\
+             trust it with `keymanager cert trust {name}`.",
+            printable(&root.name),
+            root.fingerprint()
+        ));
+        Ok(())
+    }
+
+    /// Shows what was imported, and says so if it is not trusted.
+    fn show_imported(&self, name: &str) -> Result<()> {
+        self.show(name)?;
+        let listed = smime::authorities(&self.cx.paths).list()?;
+        if smime::needs_trust(&self.store.get(name)?, &listed).is_some() {
+            self.cx.message(&format!(
+                "{name} signed itself, so it is not trusted yet. If you know that it is genuine, \
+                 trust it with `keymanager cert trust {name}`."
+            ));
+        }
+        Ok(())
     }
 
     fn import(
@@ -1047,7 +1136,7 @@ impl Session<'_> {
                 manage::import(&self.store, name, certificates, None, None)?;
             }
             self.record("Imported a certificate", name);
-            return self.show(name);
+            return self.show_imported(name);
         };
         self.store.check_free(name)?;
         let text = read_text(key)?;
@@ -1110,19 +1199,6 @@ impl Session<'_> {
         self.record("Deleted a certificate", name);
         self.cx.message(&format!("Deleted {name}."));
         Ok(())
-    }
-}
-
-/// Keeps what a server wrote in an error on one line, so that it cannot pass for
-/// a message of our own.
-fn on_one_line(error: AcmeError) -> AcmeError {
-    match error {
-        AcmeError::Server(text) => AcmeError::Server(printable(&text)),
-        AcmeError::NotConfirmed { name, reason } => AcmeError::NotConfirmed {
-            name: printable(&name),
-            reason: printable(&reason),
-        },
-        other => other,
     }
 }
 
@@ -1242,7 +1318,7 @@ impl Session<'_> {
         let cx = self.cx;
         cx.message(&format!("Contacting {}.", printable(&server.description())));
         if !order.agree_terms {
-            let terms = client.terms(server).map_err(on_one_line)?;
+            let terms = client.terms(server)?;
             let terms = terms.unwrap_or_else(|| "The server names no terms of service.".to_owned());
             cx.message(&format!("Terms of service: {}", printable(&terms)));
             if cx.batch || !std::io::stdin().is_terminal() {
@@ -1257,9 +1333,7 @@ impl Session<'_> {
                 bail!("cancelled");
             }
         }
-        client
-            .accept_terms(server, &order.contact)
-            .map_err(on_one_line)?;
+        client.accept_terms(server, &order.contact)?;
         Ok(())
     }
 
@@ -1285,9 +1359,7 @@ impl Session<'_> {
         let client = self.client();
         self.accept_terms(&client, order, &settings.server)?;
         let mut terminal = Terminal(self.cx);
-        client
-            .obtain(&order.name, &settings, passphrase.as_ref(), &mut terminal)
-            .map_err(on_one_line)?;
+        client.obtain(&order.name, &settings, passphrase.as_ref(), &mut terminal)?;
         self.record("Ordered a certificate", &order.name);
         self.show(&order.name)
     }
@@ -1301,9 +1373,7 @@ impl Session<'_> {
             }
             _ => None,
         };
-        client
-            .renew(name, passphrase.as_ref(), &mut Terminal(self.cx))
-            .map_err(on_one_line)?;
+        client.renew(name, passphrase.as_ref(), &mut Terminal(self.cx))?;
         self.record("Renewed a certificate", name);
         Ok(())
     }
@@ -1343,26 +1413,5 @@ impl Session<'_> {
         self.cx.out.print(&rows, &text)?;
         let failed = rows.iter().any(|row| row.error.is_some());
         Ok(if failed { Exit::Failure } else { Exit::Success })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reasons_of_a_server_stay_on_one_line() {
-        let text = || "no\u{1b}[2J\nerror".to_owned();
-        let refused = on_one_line(AcmeError::Server(text()));
-        assert_eq!(refused.to_string(), "no\u{fffd}[2J\u{fffd}error");
-        let unconfirmed = on_one_line(AcmeError::NotConfirmed {
-            name: "a.org".to_owned(),
-            reason: text(),
-        });
-        assert!(
-            unconfirmed
-                .to_string()
-                .ends_with("no\u{fffd}[2J\u{fffd}error")
-        );
     }
 }

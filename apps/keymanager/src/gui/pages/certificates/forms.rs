@@ -11,6 +11,7 @@ use crate::gui::widgets::{
 };
 use crate::gui::worker::Task;
 use crate::messages::{printable, write_file};
+use crate::smime::{authorities, needs_trust};
 use anyhow::{Context as _, Result, bail};
 use egui::{ComboBox, RichText, Ui};
 use km_core::algorithm::CertAlgorithm;
@@ -866,12 +867,19 @@ impl ImportForm {
         let subject = name.clone();
         if self.answers || self.key.is_empty() {
             let answers = self.answers;
+            let trusted = authorities(&places.paths);
             return places.run(ui, "Imported a certificate", subject, move |store| {
                 let certificates = inspect::read_certificates(&load(source)?)?;
                 if answers {
                     manage::complete_request(store, &name, certificates)?;
                 } else {
                     manage::import(store, &name, certificates, None, None)?;
+                }
+                if needs_trust(&store.get(&name)?, &trusted.list()?).is_some() {
+                    return Ok(format!(
+                        "{done} It signed itself, so it is not trusted yet. Open it in the list \
+                         to trust it."
+                    ));
                 }
                 Ok(done)
             });

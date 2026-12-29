@@ -13,6 +13,7 @@ pub mod name;
 pub mod pkcs12;
 pub mod revocation;
 pub mod store;
+mod text;
 pub mod timestamp;
 pub mod tls;
 pub mod trust;

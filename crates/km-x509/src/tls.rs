@@ -4,6 +4,7 @@
 //! user can see what is wrong with it. Nothing else is ever sent over it.
 
 use crate::chain::{Certificate, Purpose, Trust, apply, check as check_trust};
+use crate::text::one_line;
 use crate::trust::{Revocation, Trusted};
 use km_core::algorithm::Strength;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -305,12 +306,16 @@ fn read_line(stream: &mut impl Read) -> io::Result<String> {
     ))
 }
 
+fn unexpected(answer: &str) -> io::Error {
+    io::Error::other(format!("it said `{}`", one_line(answer)))
+}
+
 /// Reads an answer of a mail server, which can have several lines.
 fn smtp_answer(stream: &mut impl Read, code: &str) -> io::Result<()> {
     for _ in 0..100 {
         let line = read_line(stream)?;
         if !line.starts_with(code) {
-            return Err(io::Error::other(format!("it said `{line}`")));
+            return Err(unexpected(&line));
         }
         if line.as_bytes().get(3) != Some(&b'-') {
             return Ok(());
@@ -333,7 +338,7 @@ fn start_tls(stream: &mut (impl Read + Write), start: Start) -> io::Result<()> {
         Start::Imap => {
             let greeting = read_line(stream)?;
             if !greeting.starts_with("* ") {
-                return Err(io::Error::other(format!("it said `{greeting}`")));
+                return Err(unexpected(&greeting));
             }
             stream.write_all(b"a1 STARTTLS\r\n")?;
             for _ in 0..100 {
@@ -342,7 +347,7 @@ fn start_tls(stream: &mut (impl Read + Write), start: Start) -> io::Result<()> {
                     return if answer.to_ascii_uppercase().starts_with("OK") {
                         Ok(())
                     } else {
-                        Err(io::Error::other(format!("it said `{answer}`")))
+                        Err(unexpected(answer))
                     };
                 }
             }
@@ -369,7 +374,7 @@ fn explain(address: String, error: &io::Error) -> CheckError {
         Some(TlsError::InvalidMessage(_)) => {
             "the server does not speak TLS on this port".to_owned()
         }
-        Some(error) => error.to_string(),
+        Some(error) => one_line(&error.to_string()),
         None if error.kind() == io::ErrorKind::UnexpectedEof => {
             "the server closed the connection".to_owned()
         }

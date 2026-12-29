@@ -11,6 +11,7 @@ use crate::inspect::{self, CertificateInfo};
 use crate::issue::{belongs, chain_without_root, plain_request, to_pem};
 use crate::name::Name;
 use crate::store::{PrivatePart, Store, StoreError};
+use crate::text::one_line;
 use answer::{Answer, Published};
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
@@ -86,6 +87,19 @@ pub enum AcmeError {
         /// The underlying error.
         source: CertError,
     },
+    /// The certificate is there, but not under the name that was asked for.
+    #[error(
+        "the certificate was issued, but could not be stored as `{name}`: {source}. It is stored \
+         as `{kept}` instead"
+    )]
+    KeptElsewhere {
+        /// The name that was asked for.
+        name: String,
+        /// The name that it has now.
+        kept: String,
+        /// The underlying error.
+        source: Box<AcmeError>,
+    },
     /// It was not ordered here.
     #[error("`{0}` was not ordered from an ACME server")]
     NotOrdered(String),
@@ -136,7 +150,7 @@ impl From<instant_acme::Error> for AcmeError {
             }
             source = inner.source();
         }
-        Self::Server(text)
+        Self::Server(one_line(&text))
     }
 }
 
@@ -530,6 +544,41 @@ impl Client {
         drop(self.store.lock()?);
         let (key, chain) = self.order(settings, observer)?;
         self.keep(name, settings, &key, passphrase, &chain)
+            .map_err(|error| self.rescue(name, settings, &key, passphrase, &chain, error))
+    }
+
+    /// Stores a new certificate under a similar name after `error`, since the
+    /// authority issues only a limited number. Returns the error to report.
+    fn rescue(
+        &self,
+        name: &str,
+        settings: &Settings,
+        key: &KeyPair,
+        passphrase: Option<&SecretString>,
+        chain: &str,
+        error: AcmeError,
+    ) -> AcmeError {
+        if matches!(error, AcmeError::NotRenewable { .. }) {
+            // It is stored.
+            return error;
+        }
+        // Leaves room for the number, as names have a limit.
+        let start: String = name.chars().take(90).collect();
+        let mut others = (2..100).map(|number| format!("{start}-{number}"));
+        let kept = others.find(|other| {
+            matches!(
+                self.keep(other, settings, key, passphrase, chain),
+                Ok(()) | Err(AcmeError::NotRenewable { .. })
+            )
+        });
+        match kept {
+            Some(kept) => AcmeError::KeptElsewhere {
+                name: name.to_owned(),
+                kept,
+                source: Box::new(error),
+            },
+            None => error,
+        }
     }
 
     /// Stores a new certificate and how it was ordered. The certificate stays
@@ -560,7 +609,8 @@ impl Client {
     /// protected key keeps its passphrase, which is needed here.
     ///
     /// # Errors
-    /// Fails as [`Client::obtain`] does. The old certificate stays then.
+    /// Fails as [`Client::obtain`] does. The old certificate stays then, and a new
+    /// one that could not replace it is stored under a similar name.
     pub fn renew(
         &self,
         name: &str,
@@ -578,9 +628,9 @@ impl Client {
         drop(self.store.lock()?);
         let (key, chain) = self.order(&settings, observer)?;
         let passphrase = passphrase.filter(|_| protected);
-        Ok(self
-            .store
-            .replace(name, key.serialized_der(), passphrase, &chain)?)
+        self.store
+            .replace(name, key.serialized_der(), passphrase, &chain)
+            .map_err(|error| self.rescue(name, &settings, &key, passphrase, &chain, error.into()))
     }
 
     fn order(
@@ -724,11 +774,11 @@ async fn failure(order: &mut Order) -> Result<Option<AcmeError>, AcmeError> {
         let mut problems = state.challenges.iter().filter_map(|c| c.error.as_ref());
         if let Some(problem) = problems.next() {
             return Ok(Some(AcmeError::NotConfirmed {
-                name: state.identifier().to_string(),
-                reason: problem
-                    .detail
-                    .clone()
-                    .unwrap_or_else(|| problem.to_string()),
+                name: one_line(&state.identifier().to_string()),
+                reason: one_line(&match &problem.detail {
+                    Some(detail) => detail.clone(),
+                    None => problem.to_string(),
+                }),
             }));
         }
     }
@@ -792,6 +842,13 @@ mod tests {
         for url in ["http://example.org/dir", "example.org", "https:///dir", ""] {
             assert!(Server::custom(url, None).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn reasons_of_a_server_stay_on_one_line() {
+        let answer = instant_acme::Error::Other("no\u{1b}[2J\nerror: x".into());
+        let text = AcmeError::from(answer).to_string();
+        assert_eq!(text, "no\u{fffd}[2J\u{fffd}error: x");
     }
 
     #[test]
@@ -891,7 +948,12 @@ mod tests {
 
         keep("c").unwrap();
         assert_eq!(Settings::load(&store, "c").unwrap(), Some(order.clone()));
-        assert!(keep("c").is_err(), "the name is taken now");
+        let error = keep("c").unwrap_err();
+        assert_eq!(store.get("c-2").ok(), None);
+        let error = client.rescue("c", &order, &key, None, "chain", error);
+        assert!(error.to_string().contains("stored as `c-2`"), "{error}");
+        assert_eq!(store.get("c-2").unwrap().chain, "chain");
+        assert_eq!(Settings::load(&store, "c-2").unwrap(), Some(order.clone()));
     }
 
     #[test]

@@ -1,10 +1,11 @@
 //! Whom the user trusts, and which certificates were revoked.
 
 use crate::ca::CertError;
-use crate::chain::Certificate;
+use crate::chain::{Authorities, Certificate};
 use crate::manage;
 use crate::revocation::Record;
-use crate::store::Store;
+use crate::store::{PrivatePart, Store};
+use crate::text::one_line;
 use crate::verify::{Problem, Revocation as Entry, SignatureError, check_issuer, check_revocation};
 use x509_parser::certificate::X509Certificate;
 use x509_parser::prelude::FromDer;
@@ -25,6 +26,48 @@ pub struct Trusted {
     /// Revocation lists (DER) of any authority. Lists without a correct
     /// signature of the issuer are ignored.
     pub lists: Vec<Vec<u8>>,
+}
+
+/// The certificates that the user relies on. Everything else that is stored was
+/// only imported, which is no reason to trust it.
+#[derive(Debug, Clone, Default)]
+pub struct Vouchers {
+    /// Those that the user chose to trust.
+    pub listed: Vec<Certificate>,
+    /// Those whose private keys are here.
+    pub own: Vec<Certificate>,
+}
+
+impl Vouchers {
+    /// Reads the list of the user and the stored certificates.
+    ///
+    /// # Errors
+    /// Fails when one of them cannot be read.
+    pub fn read(store: &Store, list: &Authorities) -> Result<Self, CertError> {
+        let own = manage::list(store)?.into_iter().filter(|stored| {
+            stored.certificate.is_some() && stored.entry.private != PrivatePart::Missing
+        });
+        Ok(Self {
+            listed: list.list()?,
+            own: own
+                .map(|stored| Ok(Certificate::from_der(&manage::first(&stored.entry)?)?))
+                .collect::<Result<_, CertError>>()?,
+        })
+    }
+
+    /// All of them. They vouch for whoever they signed, and for themselves.
+    #[must_use]
+    pub fn all(self) -> Vec<Certificate> {
+        [self.listed, self.own].concat()
+    }
+
+    /// The ends of a way that has to lead to a root. An own certificate that
+    /// somebody else signed is none, since it is only as good as its issuer.
+    #[must_use]
+    pub fn roots(self) -> Vec<Certificate> {
+        let own = self.own.into_iter().filter(|own| own.is_self_issued);
+        self.listed.into_iter().chain(own).collect()
+    }
 }
 
 /// What is known about the revocation of a certificate and those above it.
@@ -143,7 +186,7 @@ fn name(certificate: &X509Certificate<'_>) -> String {
 
 fn describe(certificate: &X509Certificate<'_>, is_first: bool, reason: &str) -> String {
     let kind = if is_first { "" } else { "the authority " };
-    let name = name(certificate);
+    let name = one_line(&name(certificate));
     format!("the certificate of {kind}{name} was revoked ({reason})")
 }
 

@@ -10,6 +10,7 @@ mod timestamps;
 use super::{Page, Shared};
 use crate::gui::commands::{Intent, Request};
 use crate::gui::widgets::{card, page_header, scroll_to_card};
+pub use authorities::{TrustQuestion, stop_trusting};
 use egui::Ui;
 pub use fields::{CertificateField, CertificateList};
 
@@ -31,6 +32,7 @@ impl Smime {
     /// Reads everything again the next time the page is visible.
     pub fn refresh(&mut self) {
         self.certificates.refresh();
+        self.create.refresh();
         self.authorities.refresh();
         self.open.refresh();
     }
@@ -81,6 +83,7 @@ impl Smime {
         ui.add_space(8.0);
         card(ui, "Authorities that you trust", |ui| {
             if self.authorities.show(ui, shared) {
+                self.create.refresh();
                 self.open.refresh();
             }
         });

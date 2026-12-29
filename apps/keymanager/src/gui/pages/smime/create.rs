@@ -5,7 +5,7 @@ use crate::gui::pages::Shared;
 use crate::gui::pages::parts::{FileField, Input, Source, Subject, collect, output_box};
 use crate::gui::widgets::primary_button;
 use crate::gui::worker::Task;
-use crate::messages::{with_extension, write_file};
+use crate::messages::{printable_lines, with_extension, write_file};
 use crate::smime::{
     NO_PROTECTION, Stored, encrypt, extension, recipient, record_protected, sign, signer,
 };
@@ -15,7 +15,7 @@ use km_platform::fs::Access;
 use km_platform::paths::Paths;
 use km_x509::cms::{Cipher, Placement, Recipient, mail::Format};
 use secrecy::SecretString;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
@@ -27,7 +27,8 @@ enum Output {
 
 struct Created {
     output: Output,
-    warnings: Vec<String>,
+    /// What the user should know about each recipient.
+    warnings: Vec<(String, Vec<String>)>,
 }
 
 /// Everything that a protected text depends on.
@@ -54,7 +55,8 @@ pub struct Create {
     /// What the text is the answer to.
     asked: Question,
     text: Option<String>,
-    warnings: Vec<String>,
+    /// What the user should know about each chosen recipient.
+    checks: BTreeMap<String, Task<Result<Vec<String>, String>>>,
 }
 
 struct Job {
@@ -74,7 +76,7 @@ impl Job {
         for name in &self.recipients {
             let (recipient, about) = recipient(&self.paths, name)?;
             recipients.push(recipient);
-            warnings.extend(about);
+            warnings.push((name.clone(), about));
         }
         let signer = match &self.signer {
             Some((name, passphrase)) => Some(signer(&self.paths, name, passphrase.as_ref())?),
@@ -128,9 +130,17 @@ impl Create {
         self.input.choose(path);
     }
 
+    /// Checks the recipients again, since others may be trusted now.
+    pub fn refresh(&mut self) {
+        self.checks.clear();
+    }
+
     pub fn show(&mut self, ui: &mut Ui, certificates: &[Stored], shared: &mut Shared) {
         if let Some(created) = collect(&mut self.work, shared) {
-            self.warnings = created.warnings;
+            // The newest state counts.
+            let newest = created.warnings.into_iter();
+            self.checks
+                .extend(newest.map(|(name, about)| (name, Task::Done(Ok(about)))));
             match created.output {
                 Output::Text(text) => self.text = Some(text),
                 Output::File(path) => {
@@ -147,6 +157,7 @@ impl Create {
             .signer
             .show_passphrase(ui, "Passphrase of the signing key");
         self.show_recipients(ui, certificates, shared);
+        self.show_checks(ui, &shared.paths);
         let encrypts = !self.recipients.is_empty() || !self.other.is_empty();
         if encrypts {
             let text = "For software that knows nothing newer than AES-CBC";
@@ -180,10 +191,6 @@ impl Create {
         if self.text.is_some() && self.asked != self.question() {
             // The text would seem to be for the new recipients.
             self.text = None;
-            self.warnings.clear();
-        }
-        for text in &self.warnings {
-            warning(ui, text);
         }
         if let Some(text) = &self.text {
             output_box(ui, "Protected message", text, shared);
@@ -213,6 +220,31 @@ impl Create {
             .show(ui, "Certificate file of a recipient", hint, shared);
     }
 
+    /// Tells what the user should know about the recipients before encrypting. The
+    /// check reads files, so it runs in the background.
+    fn show_checks(&mut self, ui: &mut Ui, paths: &Paths) {
+        let chosen = self.all_recipients();
+        self.checks.retain(|name, _| chosen.contains(name));
+        for name in chosen {
+            let check = self.checks.entry(name.clone()).or_insert_with(|| {
+                let paths = paths.clone();
+                Task::spawn(ui.ctx(), move || match recipient(&paths, &name) {
+                    Ok((_, warnings)) => Ok(warnings),
+                    Err(error) => Err(format!("{error:#}")),
+                })
+            });
+            check.poll();
+            match check {
+                Task::Running(_) => {
+                    ui.spinner();
+                }
+                Task::Done(Ok(warnings)) => warnings.iter().for_each(|text| warning(ui, text)),
+                Task::Done(Err(error)) => warning(ui, &printable_lines(error)),
+                Task::Failed => warning(ui, "A certificate could not be checked."),
+            }
+        }
+    }
+
     /// Names of stored certificates, and the file.
     fn all_recipients(&self) -> Vec<String> {
         let mut recipients: Vec<_> = self.recipients.iter().cloned().collect();
@@ -237,7 +269,6 @@ impl Create {
 
     fn start(&mut self, ui: &Ui, shared: &Shared) {
         self.text = None;
-        self.warnings.clear();
         self.asked = self.question();
         let passphrase = self.signer.take_passphrase();
         let job = Job {
@@ -267,31 +298,72 @@ mod tests {
     use super::*;
     use crate::gui::pages::Page;
     use crate::gui::pages::testing::{open, wait};
-    use crate::smime::store;
+    use crate::smime::{store, trust};
     use egui_kittest::kittest::Queryable;
     use km_core::activity::Log;
     use km_core::algorithm::CertAlgorithm;
+    use km_x509::chain::Certificate;
     use km_x509::issue::{Template, Usage, now};
     use km_x509::manage::{NewKey, create_certificate};
+
+    /// Makes a certificate that signs itself, and its key.
+    fn certify(paths: &Paths, name: &str) {
+        let key = NewKey {
+            name,
+            algorithm: CertAlgorithm::EcdsaP256,
+            passphrase: None,
+        };
+        let template = Template {
+            names: vec![format!("{name}@example.org").parse().unwrap()],
+            usages: vec![Usage::Email],
+            not_after: now() + 86_400,
+            ..Template::default()
+        };
+        create_certificate(&store(paths), &key, None, &template).unwrap();
+    }
+
+    #[test]
+    fn recipients_are_judged_before_encrypting() {
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = Paths::below(&dir.path().join("theirs"));
+        let paths = Paths::below(&dir.path().join("own"));
+        certify(&theirs, "eve");
+        certify(&paths, "alice");
+        let chain = store(&theirs).get("eve").unwrap().chain;
+        store(&paths).add("eve", &chain, None, None).unwrap();
+
+        let mut harness = open(Page::Smime, paths.clone());
+        wait(&mut harness, |h| {
+            h.query_by_label_contains("eve (").is_some()
+        });
+        let doubt = "No authority that you trust vouches for the certificate of eve@example.org";
+        harness.get_by_label_contains("alice (").click();
+        wait(&mut harness, |h| {
+            h.query_by_label_contains("key of alice@example.org")
+                .is_some()
+        });
+        assert!(harness.query_by_label_contains(doubt).is_none());
+        harness.get_by_label_contains("eve (").click();
+        wait(&mut harness, |h| h.query_by_label_contains(doubt).is_some());
+        assert!(harness.state().smime.create.work.is_none());
+
+        // Not any more once the user trusts it.
+        let certificate = Certificate::read_all(chain.as_bytes()).unwrap().remove(0);
+        trust(&paths, &certificate).unwrap();
+        harness.state_mut().opened(Page::Smime);
+        wait(&mut harness, |h| {
+            h.query_by_label_contains("key of eve@example.org")
+                .is_some()
+        });
+        assert!(harness.query_by_label_contains(doubt).is_none());
+    }
 
     #[test]
     fn a_message_disappears_when_the_recipients_change() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::below(dir.path());
-        for name in ["alice", "bob"] {
-            let key = NewKey {
-                name,
-                algorithm: CertAlgorithm::EcdsaP256,
-                passphrase: None,
-            };
-            let template = Template {
-                names: vec![format!("{name}@example.org").parse().unwrap()],
-                usages: vec![Usage::Email],
-                not_after: now() + 86_400,
-                ..Template::default()
-            };
-            create_certificate(&store(&paths), &key, None, &template).unwrap();
-        }
+        certify(&paths, "alice");
+        certify(&paths, "bob");
         let mut harness = open(Page::Smime, paths.clone());
         wait(&mut harness, |h| {
             h.query_by_label_contains("bob (").is_some()
@@ -307,12 +379,10 @@ mod tests {
         harness.run_steps(3);
         harness.get_by_label("Encrypt").click();
         wait(&mut harness, |h| h.state().smime.create.text.is_some());
-        assert_ne!(harness.state().smime.create.warnings.len(), 0);
 
         harness.get_by_label_contains("bob (").click();
         harness.run_steps(3);
         assert!(harness.state().smime.create.text.is_none());
-        assert_eq!(harness.state().smime.create.warnings.len(), 0);
 
         // Everyone is in one entry, as on the command line.
         harness.get_by_label("Encrypt").click();

@@ -4,6 +4,7 @@ mod examine;
 mod forms;
 mod order;
 
+use super::smime::{TrustQuestion, stop_trusting};
 use super::{Page, Shared, finish_work, parts};
 use crate::certificates::{
     Severity, certificate_parts, is_due, report_lines, request_parts, state,
@@ -15,6 +16,7 @@ use crate::gui::widgets::{
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable, printable_lines};
+use crate::smime::{authorities, needs_trust};
 use crate::{activity, dates};
 use anyhow::{Context as _, Result};
 use egui::{Grid, RichText, Ui};
@@ -22,6 +24,7 @@ use egui_phosphor::regular as icon;
 use examine::Examine;
 use forms::{Dialog, Purpose};
 use km_platform::paths::Paths;
+use km_x509::chain::Certificate;
 use km_x509::inspect;
 use km_x509::manage::{self, Kind, Stored};
 use km_x509::store::{PrivatePart, Store};
@@ -72,10 +75,11 @@ struct Checked {
 
 impl Checked {
     fn start(ctx: &egui::Context, stored: &Stored, places: &Places) -> Self {
-        let (store, chain) = (places.store.clone(), stored.entry.chain.clone());
+        let (places, chain) = (places.clone(), stored.entry.chain.clone());
         let work = Task::spawn(ctx, move || {
             let chain = inspect::read_certificates(chain.as_bytes())?;
-            Ok(manage::check(&store, chain)?.run()?)
+            let trusted = authorities(&places.paths);
+            Ok(manage::check(&places.store, &trusted, chain)?.run()?)
         });
         Self {
             name: stored.entry.name.clone(),
@@ -85,9 +89,18 @@ impl Checked {
     }
 }
 
+/// What the page shows.
+struct Listing {
+    all: Vec<Stored>,
+    /// The certificates that the user chose to trust.
+    trusted: Vec<Certificate>,
+}
+
 #[derive(Default)]
 pub struct Certificates {
-    list: Option<Task<Result<Vec<Stored>, String>>>,
+    list: Option<Task<Result<Listing, String>>>,
+    trusted: Vec<Certificate>,
+    question: TrustQuestion,
     selected: Option<String>,
     checked: Option<Checked>,
     dialog: Option<Dialog>,
@@ -103,6 +116,7 @@ impl Certificates {
     pub fn refresh(&mut self) {
         self.list = None;
         self.checked = None;
+        self.examine.forget();
     }
 
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
@@ -129,7 +143,11 @@ impl Certificates {
         if let Some(order) = &mut self.order {
             match order.show(ui, shared, &places) {
                 Progress::Open => {}
-                Progress::Closed => self.order = None,
+                Progress::Closed => {
+                    self.order = None;
+                    // A failed order can still leave a certificate.
+                    self.refresh();
+                }
                 Progress::Finished(name) => {
                     shared.notices.success(format!("{name} is ready."));
                     self.order = None;
@@ -151,7 +169,12 @@ impl Certificates {
             self.table(ui, all, shared, &places);
         }
         ui.add_space(12.0);
-        self.examine.show(ui, shared, &places);
+        if let Some(root) = self.examine.show(ui, shared, &places) {
+            self.question.ask(root);
+        }
+        if let Some(work) = self.question.show(ui, &places.paths) {
+            self.work = Some(work);
+        }
         self.dialog(ui, all.as_deref().unwrap_or_default(), shared, &places);
     }
 
@@ -181,9 +204,12 @@ impl Certificates {
     /// Returns the stored certificates once they are there.
     fn load_list(&mut self, ui: &mut Ui, places: &Places) -> Option<Vec<Stored>> {
         let list = self.list.get_or_insert_with(|| {
-            let store = places.store.clone();
+            let places = places.clone();
             Task::spawn(ui.ctx(), move || {
-                manage::list(&store).map_err(|e| e.to_string())
+                let all = manage::list(&places.store).map_err(|e| e.to_string())?;
+                // A check reports a damaged list. It should not hide everything.
+                let trusted = authorities(&places.paths).list().unwrap_or_default();
+                Ok(Listing { all, trusted })
             })
         });
         list.poll();
@@ -200,7 +226,10 @@ impl Certificates {
                 ui.label(printable_lines(error));
                 None
             }
-            Task::Done(Ok(all)) => Some(all.clone()),
+            Task::Done(Ok(listing)) => {
+                self.trusted.clone_from(&listing.trusted);
+                Some(listing.all.clone())
+            }
         }
     }
 
@@ -292,6 +321,7 @@ impl Certificates {
         if open {
             card(ui, name, |ui| {
                 details(ui, stored);
+                self.show_trust(ui, stored, places);
                 self.show_check(ui, name, shared);
                 ui.add_space(4.0);
                 self.actions(ui, stored, all, shared, places);
@@ -311,7 +341,29 @@ impl Certificates {
         }
         if let Some(report) = &checked.report {
             ui.add_space(4.0);
-            show_report(ui, report);
+            if let Some(root) = show_report(ui, report) {
+                self.question.ask(root);
+            }
+        }
+    }
+
+    /// Lets the user decide about a certificate that was only imported.
+    fn show_trust(&mut self, ui: &mut Ui, stored: &Stored, places: &Places) {
+        if stored.entry.private != PrivatePart::Missing {
+            return;
+        }
+        let is_idle = self.work.is_none();
+        let button = |ui: &mut Ui, label| ui.add_enabled(is_idle, egui::Button::new(label));
+        if let Some(certificate) = needs_trust(&stored.entry, &self.trusted) {
+            ui.label("It signed itself, and you did not choose to trust it.");
+            if button(ui, "Trust it").clicked() {
+                self.question.ask(certificate);
+            }
+        } else if let Some(certificate) = listed(stored, &self.trusted) {
+            ui.label("You chose to trust it.");
+            if button(ui, "Stop trusting it").clicked() {
+                self.work = Some(stop_trusting(ui, &places.paths, certificate));
+            }
         }
     }
 
@@ -379,6 +431,14 @@ impl Certificates {
             Action::None => {}
         }
     }
+}
+
+/// Finds a stored certificate among those that the user chose to trust.
+fn listed<'a>(stored: &Stored, trusted: &'a [Certificate]) -> Option<&'a Certificate> {
+    let der = inspect::read_certificates(stored.entry.chain.as_bytes()).ok()?;
+    trusted
+        .iter()
+        .find(|c| Some(c.der()) == der.first().map(Vec::as_slice))
 }
 
 /// Whether one of our authorities may have issued a certificate, going by the
@@ -498,8 +558,9 @@ fn show_parts(ui: &mut Ui, id: &str, parts: &[(&str, String)]) {
         });
 }
 
-/// Shows the result of a check, and every certificate on the way.
-fn show_report(ui: &mut Ui, report: &Report) {
+/// Shows the result of a check, and every certificate on the way. Returns the
+/// root if the user wants to trust it.
+fn show_report(ui: &mut Ui, report: &Report) -> Option<Certificate> {
     let visuals = ui.visuals();
     let (symbol, color) = match report.outcome() {
         Outcome::Trusted => (icon::SEAL_CHECK, visuals.strong_text_color()),
@@ -516,6 +577,12 @@ fn show_report(ui: &mut Ui, report: &Report) {
     for line in lines {
         ui.label(RichText::new(line.trim()).weak());
     }
+    let root = report.root_to_trust()?;
+    ui.label("If you know that the root is genuine, you can trust it.");
+    let is_wanted = ui.button("Trust the root").clicked();
+    is_wanted
+        .then(|| Certificate::from_der(root).ok())
+        .flatten()
 }
 
 #[cfg(test)]

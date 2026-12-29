@@ -273,6 +273,39 @@ fn wrong_answer_is_explained_and_stores_nothing() {
     );
 }
 
+/// Takes the name of the certificate while it is being ordered.
+struct Rival<'a>(&'a Store);
+
+impl Observer for Rival<'_> {
+    fn note(&mut self, _: &str) {
+        if self.0.check_free("web").is_ok() {
+            self.0.add("web", "other", None, None).unwrap();
+        }
+    }
+
+    fn add_records(&mut self, _: &[DnsRecord]) -> bool {
+        false
+    }
+}
+
+#[test]
+fn an_issued_certificate_is_not_lost_when_its_name_is_taken() {
+    let Some(world) = World::with_account() else {
+        return;
+    };
+    let settings = world.settings(&["a.example.org"], world.listen());
+    let mut rival = Rival(&world.store);
+    let error = world.client.obtain("web", &settings, None, &mut rival);
+    let error = error.unwrap_err();
+    assert!(
+        matches!(&error, AcmeError::KeptElsewhere { kept, .. } if kept == "web-2"),
+        "{error}"
+    );
+    assert_eq!(world.store.get("web").unwrap().chain, "other");
+    assert_eq!(world.certificate("web-2").names, ["a.example.org"]);
+    assert!(world.store.load_key("web-2", None).is_ok());
+}
+
 #[test]
 fn renewal_uses_a_new_key_with_the_same_protection() {
     let Some(world) = World::with_account() else {

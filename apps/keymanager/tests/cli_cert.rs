@@ -329,3 +329,64 @@ fn acme_refuses_what_cannot_work_before_contacting_anyone() {
     let both = "--for example.org --production --server https://127.0.0.1:1/dir";
     assert_eq!(home.code(&format!("{order} {both}")), Some(2));
 }
+
+#[test]
+fn imported_root_is_trusted_only_if_the_user_wants_it() {
+    let theirs = Home::with_authorities();
+    theirs.ok(WEB);
+    let ours = Home::new();
+    ours.0.write("web.pem", theirs.ok("export web"));
+    ours.0.write("root.pem", theirs.ok("export root"));
+
+    let messages = |arguments: &str| {
+        let output = ours.run(arguments);
+        (
+            output.status.code(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let how = "`keymanager cert trust root`";
+    let (code, hint) = messages("import root root.pem");
+    assert_eq!(code, Some(0));
+    assert!(hint.contains(how), "{hint}");
+    let (code, hint) = messages("verify web.pem");
+    assert_eq!(code, Some(4));
+    assert!(hint.contains(how), "{hint}");
+    assert_eq!(ours.code("verify --stored root"), Some(4));
+
+    // Nothing is trusted without an answer.
+    assert_eq!(ours.code("trust root --batch"), Some(1));
+    assert_eq!(ours.code("verify web.pem"), Some(4));
+    ours.ok("trust root --yes");
+    assert_eq!(ours.code("verify web.pem"), Some(0));
+    assert_eq!(ours.code("verify --stored root"), Some(0));
+    assert_eq!(ours.json("trusted").as_array().unwrap().len(), 1);
+    ours.ok("distrust root");
+    assert_eq!(ours.code("verify web.pem"), Some(4));
+
+    // A file that is not stored can be trusted too.
+    ours.ok("delete root --yes");
+    let (code, hint) = messages("verify root.pem");
+    assert_eq!(code, Some(4));
+    assert!(hint.contains("`keymanager cert trust root.pem`"), "{hint}");
+    ours.ok("trust root.pem --yes");
+    assert_eq!(ours.code("verify web.pem"), Some(0));
+    assert_eq!(ours.code("trust nothing --yes"), Some(1));
+}
+
+#[test]
+fn root_with_its_private_key_is_trusted() {
+    let theirs = Home::with_authorities();
+    theirs.ok(WEB);
+    assert_eq!(theirs.code("verify --stored web"), Some(0));
+    let ours = Home::new();
+    for (file, export) in [
+        ("web.pem", "export web"),
+        ("root.pem", "export root"),
+        ("root.key", "export root --key"),
+    ] {
+        ours.0.write(file, theirs.ok(export));
+    }
+    ours.ok("import root root.pem --key root.key --no-passphrase");
+    assert_eq!(ours.code("verify web.pem"), Some(0));
+}

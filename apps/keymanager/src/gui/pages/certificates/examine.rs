@@ -7,8 +7,10 @@ use crate::gui::pages::{Shared, parts};
 use crate::gui::widgets::{card, primary_button, strength_badge, text_field};
 use crate::gui::worker::Task;
 use crate::messages::printable;
+use crate::smime::authorities;
 use anyhow::Result;
 use egui::{ComboBox, RichText, Ui};
+use km_x509::chain::Certificate;
 use km_x509::inspect::{self, Item};
 use km_x509::issue::Usage;
 use km_x509::manage;
@@ -48,6 +50,11 @@ impl Examine {
         self.input.choose(path);
     }
 
+    /// Drops the result, which may depend on what changed.
+    pub fn forget(&mut self) {
+        self.findings = None;
+    }
+
     fn question(&self) -> Question {
         Question {
             subject: self.input.subject(),
@@ -65,10 +72,17 @@ impl Examine {
         Ok(names.pop())
     }
 
-    pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared, places: &Places) {
+    /// Returns a root if the user wants to trust it.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        shared: &mut Shared,
+        places: &Places,
+    ) -> Option<Certificate> {
+        let mut wanted_root = None;
         card(ui, TITLE, |ui| {
             let text = "Shows any certificate, request or revocation list. Certificates are \
-                        checked against the authorities above.";
+                        checked against your own authorities and those that you trust.";
             ui.label(RichText::new(text).weak());
             self.input.show(ui, "Certificate to inspect", shared);
             text_field(ui, "Has to be valid for", &mut self.name, "Any name");
@@ -94,9 +108,10 @@ impl Examine {
             if self.asked.as_ref() == Some(&self.question())
                 && let Some(findings) = &self.findings
             {
-                show_findings(ui, findings);
+                wanted_root = show_findings(ui, findings);
             }
         });
+        wanted_root
     }
 
     fn show_usage(&mut self, ui: &mut Ui) {
@@ -115,7 +130,7 @@ impl Examine {
     }
 
     fn start(&mut self, ui: &Ui, name: Option<Name>, places: &Places) {
-        let (source, usage, store) = (self.input.source(), self.usage, places.store.clone());
+        let (source, usage, places) = (self.input.source(), self.usage, places.clone());
         self.findings = None;
         self.asked = Some(self.question());
         self.work = Some(Task::spawn(ui.ctx(), move || {
@@ -127,7 +142,8 @@ impl Examine {
             let report = has_certificate
                 .then(|| -> Result<_> {
                     let chain = inspect::read_certificates(&data)?;
-                    let mut check = manage::check(&store, chain)?;
+                    let mut check =
+                        manage::check(&places.store, &authorities(&places.paths), chain)?;
                     check.name = name;
                     check.usage = usage;
                     Ok(check.run()?)
@@ -138,11 +154,10 @@ impl Examine {
     }
 }
 
-fn show_findings(ui: &mut Ui, findings: &Findings) {
+fn show_findings(ui: &mut Ui, findings: &Findings) -> Option<Certificate> {
     ui.add_space(8.0);
-    if let Some(report) = &findings.report {
-        show_report(ui, report);
-    }
+    let report = findings.report.as_ref();
+    let wanted_root = report.and_then(|report| show_report(ui, report));
     for (index, item) in findings.items.iter().enumerate() {
         ui.add_space(8.0);
         let (title, key) = match item {
@@ -168,6 +183,7 @@ fn show_findings(ui: &mut Ui, findings: &Findings) {
             show_revoked(ui, info);
         }
     }
+    wanted_root
 }
 
 fn show_revoked(ui: &mut Ui, info: &inspect::RevocationListInfo) {

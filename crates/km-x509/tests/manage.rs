@@ -97,8 +97,13 @@ impl Home {
         inspect::read_certificates(chain.as_bytes()).unwrap()
     }
 
+    /// The list of authorities that the user chose to trust.
+    fn trusted(&self) -> Authorities {
+        Authorities::below(self.dir.path())
+    }
+
     fn check(&self, name: &str) -> Report {
-        manage::check(&self.store, self.chain(name))
+        manage::check(&self.store, &self.trusted(), self.chain(name))
             .unwrap()
             .run()
             .unwrap()
@@ -238,7 +243,7 @@ fn revoked_certificate_is_refused_everywhere() {
     );
 
     // Someone else has only the published list.
-    let mut check = manage::check(&home.store, home.chain("web")).unwrap();
+    let mut check = manage::check(&home.store, &home.trusted(), home.chain("web")).unwrap();
     check.records.clear();
     assert_eq!(check.run().unwrap().outcome(), Outcome::Trusted);
     check.lists = inspect::read_revocation_lists(pem.as_bytes()).unwrap();
@@ -275,7 +280,7 @@ fn simultaneous_changes_do_not_get_lost() {
     for name in &roots {
         home.authority(name, None, 90, None).unwrap();
     }
-    let authorities = Authorities::below(home.dir.path());
+    let authorities = home.trusted();
     std::thread::scope(|scope| {
         for name in &roots {
             scope.spawn(|| {
@@ -355,7 +360,7 @@ fn revocation_lists_have_increasing_numbers_and_an_end() {
     assert_eq!(number(&first).as_deref(), Some("1"));
     assert_eq!(number(&second).as_deref(), Some("2"));
 
-    let mut check = manage::check(&home.store, home.chain("web")).unwrap();
+    let mut check = manage::check(&home.store, &home.trusted(), home.chain("web")).unwrap();
     check.records.clear();
     check.lists = second;
     assert_eq!(
@@ -372,7 +377,7 @@ fn list_of_another_authority_is_ignored() {
     let home = Home::with_authorities();
     home.server("web");
     let pem = manage::renew_list(&home.store, &home.open("root"), 7).unwrap();
-    let mut check = manage::check(&home.store, home.chain("web")).unwrap();
+    let mut check = manage::check(&home.store, &home.trusted(), home.chain("web")).unwrap();
     check.records.clear();
     check.lists = inspect::read_revocation_lists(pem.as_bytes()).unwrap();
     assert_eq!(
@@ -385,11 +390,57 @@ fn list_of_another_authority_is_ignored() {
 fn unknown_authority_is_not_the_same_as_an_invalid_certificate() {
     let home = Home::with_authorities();
     home.server("web");
-    let mut check = manage::check(&home.store, home.chain("web")).unwrap();
+    let mut check = manage::check(&home.store, &home.trusted(), home.chain("web")).unwrap();
     check.trusted.clear();
+    check.chain = home.chain("web");
     let report = check.run().unwrap();
     assert_eq!(report.outcome(), Outcome::UnknownAuthority);
     assert_eq!(report.missing_issuer.as_deref(), Some("CN=Test root"));
+}
+
+#[test]
+fn imported_roots_are_trusted_only_if_the_user_wants_it() {
+    let theirs = Home::with_authorities();
+    theirs.server("web");
+    let root = theirs.chain("root").swap_remove(0);
+    let ours = Home::new();
+    let import = |home: &Home, name, chain, key: Option<&[u8]>| {
+        manage::import(&home.store, name, chain, key, None).unwrap();
+    };
+    import(&ours, "root", vec![root.clone()], None);
+    import(&ours, "web", theirs.chain("web"), None);
+    let result = |name| {
+        let report = ours.check(name);
+        (report.outcome(), report.root_to_trust() == Some(&root[..]))
+    };
+    for name in ["root", "web"] {
+        assert_eq!(result(name), (Outcome::UnknownAuthority, true), "{name}");
+    }
+    let certificate = Certificate::from_der(&root).unwrap();
+    ours.trusted().add(certificate.clone()).unwrap();
+    for name in ["root", "web"] {
+        assert_eq!(result(name), (Outcome::Trusted, false), "{name}");
+    }
+    let fingerprint = certificate.fingerprint();
+    ours.trusted().remove(&fingerprint).unwrap();
+    assert_eq!(result("web"), (Outcome::UnknownAuthority, true));
+
+    // Whoever has the key made it, or could have made it.
+    let key = theirs.store.load_key("root", None).unwrap();
+    import(&ours, "with-key", vec![root.clone()], Some(&key));
+    assert_eq!(result("web"), (Outcome::Trusted, false));
+}
+
+#[test]
+fn own_key_does_not_vouch_for_a_certificate_of_a_stranger() {
+    let theirs = Home::with_authorities();
+    theirs.server("web");
+    let ours = Home::new();
+    let key = theirs.store.load_key("web", None).unwrap();
+    manage::import(&ours.store, "web", theirs.chain("web"), Some(&key), None).unwrap();
+    let report = ours.check("web");
+    assert_eq!(report.outcome(), Outcome::UnknownAuthority);
+    assert_eq!(report.root_to_trust(), None, "the root is not known");
 }
 
 #[test]
@@ -402,7 +453,10 @@ fn changed_certificate_is_invalid() {
         .position(|w| w == b"www.example.org")
         .unwrap();
     chain[0][at] = b'x';
-    let report = manage::check(&home.store, chain).unwrap().run().unwrap();
+    let report = manage::check(&home.store, &home.trusted(), chain)
+        .unwrap()
+        .run()
+        .unwrap();
     let wrong = Problem::Signature(SignatureError::Wrong);
     assert_eq!(problems(&report), [&wrong]);
 }
@@ -411,7 +465,7 @@ fn changed_certificate_is_invalid() {
 fn dates_names_and_uses_are_checked() {
     let home = Home::with_authorities();
     home.server("web");
-    let mut check = manage::check(&home.store, home.chain("web")).unwrap();
+    let mut check = manage::check(&home.store, &home.trusted(), home.chain("web")).unwrap();
     check.name = Some("www.example.org".parse().unwrap());
     check.usage = Some(Usage::Server);
     assert_eq!(check.run().unwrap().outcome(), Outcome::Trusted);
@@ -449,7 +503,10 @@ fn chain_through_an_ordinary_certificate_is_refused() {
     let victim = rcgen::KeyPair::generate().unwrap();
     let forged = params.signed_by(&victim, &issuer).unwrap();
     let chain = inspect::read_certificates((forged.pem() + &web.chain).as_bytes()).unwrap();
-    let report = manage::check(&home.store, chain).unwrap().run().unwrap();
+    let report = manage::check(&home.store, &home.trusted(), chain)
+        .unwrap()
+        .run()
+        .unwrap();
     assert_eq!(report.outcome(), Outcome::Invalid);
     assert_eq!(report.links[1].problems, [Problem::NotAuthority]);
 }

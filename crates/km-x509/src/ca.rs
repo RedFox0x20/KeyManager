@@ -1,5 +1,6 @@
 //! New keys for certificates, and what can go wrong with certificates.
 
+use crate::chain::ChainError;
 use crate::name::InvalidName;
 use crate::store::StoreError;
 use km_core::algorithm::CertAlgorithm;
@@ -14,6 +15,9 @@ pub enum CertError {
     /// The stored files could not be used.
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// The list of trusted authorities could not be used.
+    #[error(transparent)]
+    Chain(#[from] ChainError),
     /// A name is not usable.
     #[error(transparent)]
     Name(#[from] InvalidName),

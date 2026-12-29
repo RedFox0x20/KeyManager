@@ -2,6 +2,7 @@
 
 use super::CmsError;
 use crate::chain::{Certificate, ChainError};
+use crate::text::one_line;
 use aws_lc_rs::digest::{self, SHA256, SHA384, SHA512, digest};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::rsa::KeyPair as RsaKeyPair;
@@ -169,7 +170,7 @@ impl Signer {
             Private::Rsa(pair) => pair.public_key().as_ref(),
         };
         if own != public_key(&certificate)?.1 {
-            return Err(CmsError::WrongKey(certificate.name));
+            return Err(CmsError::WrongKey(one_line(&certificate.name)));
         }
         Ok(Self {
             certificate,
