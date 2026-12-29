@@ -173,6 +173,10 @@ pub fn read_listing(typed: &str) -> Result<Zeroizing<String>, ListingError> {
         if number != expected || !check(number, text).eq_ignore_ascii_case(code) {
             wrong.push(number.to_string());
         }
+        if number < expected {
+            // Someone typed a line twice, so the next one still has its number.
+            continue;
+        }
         expected += 1;
         if text == "END" {
             ended = true;
@@ -220,6 +224,11 @@ mod tests {
         );
         assert_eq!(read_listing(&without(7)).unwrap_err(), ListingError::NoEnd);
         assert_eq!(read_listing("").unwrap_err(), ListingError::NoEnd);
+        // A line that was typed twice does not make the others wrong.
+        let third = typed.lines().nth(2).unwrap();
+        let twice = typed.replace(third, &format!("{third}\n{third}"));
+        let expected = ListingError::Mistyped(vec!["3".to_owned()]);
+        assert_eq!(read_listing(&twice).unwrap_err(), expected);
     }
 
     #[test]
