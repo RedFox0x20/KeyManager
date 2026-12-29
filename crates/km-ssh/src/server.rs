@@ -33,7 +33,7 @@ const EXAMINE: &str = "echo keymanager-user; id -un; echo keymanager-home; echo 
 
 /// Prints the lines with a key from the files whose names follow the encoded
 /// key on standard input.
-const SEARCH: &str = "read -r key && [ -n \"$key\" ] || exit 4; \
+const SEARCH: &str = "LC_ALL=C; export LC_ALL; read -r key && [ -n \"$key\" ] || exit 4; \
     while IFS= read -r f; do if [ -r \"$f\" ]; then grep -hF -- \"$key\" \"$f\"; fi; done; \
     echo keymanager-end";
 

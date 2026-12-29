@@ -32,13 +32,17 @@ const NEW_KEY_MISSING: i32 = 3;
 /// Removes the key on the first line of standard input from the account's
 /// authorized keys, if the one on the second line is there.
 ///
+/// In other languages than C, `grep` leaves out lines with letters that are not
+/// UTF-8. The number of lines is compared too, so that no other key gets lost.
+///
 /// Contains no single quotes, because the remote shell gets it as `sh -c '…'`.
-const REMOVE_KEY: &str = "umask 077; f=~/.ssh/authorized_keys; \
+const REMOVE_KEY: &str = "umask 077; LC_ALL=C; export LC_ALL; f=~/.ssh/authorized_keys; \
     if [ -L \"$f\" ]; then f=$(readlink -f \"$f\"); fi; \
     read -r old && read -r new && [ -n \"$old\" ] && [ -n \"$new\" ] || exit 4; \
     grep -qF -- \"$new\" \"$f\" || exit 3; \
     t=$(mktemp \"$f.XXXXXX\") || exit 5; \
     cp -p \"$f\" \"$t\" && { grep -vF -- \"$old\" \"$f\" > \"$t\"; [ $? -le 1 ]; } && \
+    [ \"$(grep -cvF -- \"$old\" \"$f\")\" -eq \"$(wc -l < \"$t\")\" ] && \
     grep -qF -- \"$new\" \"$t\" && mv -f \"$t\" \"$f\" || { rm -f \"$t\"; exit 5; }; echo keymanager-end";
 
 /// A step of a rotation failed.
@@ -759,6 +763,7 @@ mod tests {
         let mut child = Command::new("sh")
             .args(["-c", REMOVE_KEY])
             .env("HOME", home)
+            .env("LC_ALL", "C.UTF-8")
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
@@ -793,6 +798,29 @@ mod tests {
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
         let mode = file.metadata().unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o640);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_script_loses_no_line_with_unusual_letters() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(".ssh/authorized_keys");
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"ssh-x OTHER caf\xe9\na OLD \xe9\na NEW\n").unwrap();
+        assert_eq!(remove(home.path(), "OLD\nNEW\n"), Some(0));
+        let left = std::fs::read(&file).unwrap();
+        assert_eq!(left, b"ssh-x OTHER caf\xe9\na NEW\n");
+
+        // Some versions of grep refuse to print this, and none may lose it.
+        let all = b"a OTHER \0\na OLD\na NEW\n";
+        std::fs::write(&file, all).unwrap();
+        let code = remove(home.path(), "OLD\nNEW\n");
+        let left = std::fs::read(&file).unwrap();
+        if code == Some(0) {
+            assert_eq!(left, b"a OTHER \0\na NEW\n");
+        } else {
+            assert_eq!(left, all);
+        }
     }
 
     #[cfg(unix)]
