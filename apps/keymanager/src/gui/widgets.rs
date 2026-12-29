@@ -1,7 +1,7 @@
 //! Small building blocks shared by the pages.
 
 use super::theme;
-use super::worker::Work;
+use super::worker::{Task, Work};
 use egui::{CornerRadius, Frame, Margin, Response, RichText, Role, Stroke, Ui, WidgetInfo};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::Strength;
@@ -26,6 +26,27 @@ pub fn card<R>(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui) -> R) ->
     });
     keep_in_view(ui, title, shown.response.rect);
     shown.inner
+}
+
+/// Returns what is read in the background once it is there. Until then it shows
+/// progress, and afterwards the error, or `failed` if the work broke off.
+pub fn loaded<'a, T: Send + 'static>(
+    ui: &mut Ui,
+    task: &'a mut Task<Result<T, String>>,
+    failed: &str,
+) -> Option<&'a T> {
+    task.poll();
+    let error = match task {
+        Task::Running(_) => {
+            ui.spinner();
+            return None;
+        }
+        Task::Done(Ok(value)) => return Some(value),
+        Task::Done(Err(error)) => error.as_str(),
+        Task::Failed => failed,
+    };
+    ui.colored_label(ui.visuals().error_fg_color, error);
+    None
 }
 
 /// How long the page follows a card, in seconds: until everything above it is

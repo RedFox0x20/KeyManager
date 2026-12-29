@@ -8,7 +8,7 @@ use super::theme;
 use super::widgets::{dialog, follow_focus};
 use egui::{Align, Event, FontId, Key, Layout, RichText, Ui};
 use egui_phosphor::regular as icon;
-use km_core::settings::{Appearance, Settings, Sidebar};
+use km_core::settings::{Appearance, Settings, SettingsError, Sidebar};
 use km_platform::paths::Paths;
 #[cfg(feature = "offscreen")]
 use km_ssh::tailscale::Tailscale;
@@ -28,12 +28,15 @@ pub struct App {
     content: Pages,
     /// Settings that the window currently shows.
     applied: Option<Settings>,
-    /// Settings that are stored on disk.
+    /// Settings that are stored on disk, as far as the window knows.
     saved: Settings,
+    /// Settings that could not be saved, so that this is not tried in every
+    /// frame.
+    unsaved: Option<Settings>,
+    /// Whether the file may have changed while the user was elsewhere.
+    outdated: bool,
+    /// What is wrong with the settings.
     problem: Option<String>,
-    /// Why the settings file could not be read. It is left alone then, so that
-    /// the user can repair it.
-    unreadable: Option<String>,
     /// Whether to ask about unsaved changes before closing.
     closing: bool,
     /// The command palette while it is open.
@@ -177,11 +180,11 @@ fn help_table(ui: &mut Ui, shortcuts: &BTreeMap<String, String>) {
 }
 
 impl App {
-    /// `unreadable` tells why the settings are not the ones from the file.
+    /// `problem` tells why the settings are not the ones from the file.
     pub fn new(
         paths: Paths,
         settings: Settings,
-        unreadable: Option<String>,
+        problem: Option<String>,
         page: Option<Page>,
     ) -> Self {
         Self {
@@ -190,8 +193,9 @@ impl App {
             content: Pages::new(paths, settings.clone()),
             applied: None,
             saved: settings,
-            problem: unreadable.clone(),
-            unreadable,
+            unsaved: None,
+            outdated: false,
+            problem,
             closing: false,
             palette: None,
             help: false,
@@ -215,24 +219,52 @@ impl App {
         self.page = page;
     }
 
-    /// Writes changed settings, once the user has let go of the mouse.
-    fn save_settings(&mut self, ui: &Ui) {
-        if self.content.shared.settings == self.saved || ui.input(|i| i.pointer.any_down()) {
+    /// Writes changed settings, once the user has let go of the mouse, and takes
+    /// over what other processes changed.
+    fn sync_settings(&mut self, ui: &Ui) {
+        self.outdated |= ui.input(|input| {
+            let focus = |event: &Event| matches!(event, Event::WindowFocused(true));
+            input.events.iter().any(focus)
+        });
+        if ui.input(|i| i.pointer.any_down()) {
             return;
         }
-        self.saved = self.content.shared.settings.clone();
-        if let Some(error) = &self.unreadable {
-            self.problem = Some(format!(
-                "Your change is not saved, because that would overwrite a settings file with a \
-                 mistake in it. Correct the file, then start the program again. {error}"
-            ));
+        let shared = &mut self.content.shared;
+        let outdated = std::mem::take(&mut self.outdated);
+        let stored = if shared.settings != self.saved {
+            if !outdated && self.unsaved.as_ref() == Some(&shared.settings) {
+                return;
+            }
+            shared.settings.save_changes(&self.saved, &shared.paths)
+        } else if outdated {
+            Settings::load(&shared.paths)
+        } else {
             return;
+        };
+        match stored {
+            Ok(settings) => {
+                self.saved = settings.clone();
+                self.unsaved = None;
+                self.problem = None;
+                shared.settings = settings;
+            }
+            // The file is left alone, so that the user can repair it.
+            Err(
+                error @ (SettingsError::Read { .. }
+                | SettingsError::Parse { .. }
+                | SettingsError::Combine(_)),
+            ) if shared.settings != self.saved => {
+                self.problem = Some(format!(
+                    "Your change is not saved, because the settings file cannot be used. Correct \
+                     the file, then come back to this window. {error}"
+                ));
+                self.unsaved = Some(shared.settings.clone());
+            }
+            Err(error) => {
+                self.problem = Some(error.to_string());
+                self.unsaved = Some(shared.settings.clone());
+            }
         }
-        self.problem = self
-            .saved
-            .save(&self.content.shared.paths)
-            .err()
-            .map(|error| error.to_string());
     }
 
     fn sidebar(&mut self, ui: &mut Ui) {
@@ -446,7 +478,7 @@ impl App {
         }
         self.content.shared.notices.show(ui);
         self.confirm_close(ui);
-        self.save_settings(ui);
+        self.sync_settings(ui);
         theme::show_focus(ui.ctx());
     }
 }
@@ -561,6 +593,42 @@ mod tests {
                 .query_by_label_contains("Your change is not saved")
                 .is_some()
         );
+        // Once it is correct, the change goes there without a new start.
+        std::fs::write(&file, "terminal = \"kitty\"\n").unwrap();
+        come_back(&mut harness);
+        assert!(harness.state().problem.is_none());
+        let stored = Settings::load(&Paths::below(dir.path())).unwrap();
+        assert_eq!(stored.terminal.as_deref(), Some("kitty"));
+        assert_eq!(stored.defaults.ssh, SshAlgorithm::Ed25519);
+        assert_eq!(harness.state().content.shared.settings, stored);
+    }
+
+    fn come_back(harness: &mut Harness<'static, App>) {
+        harness.event(Event::WindowFocused(true));
+        harness.run_steps(2);
+    }
+
+    #[test]
+    fn settings_changed_on_the_command_line_are_kept_and_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let mut harness = harness(&dir);
+        let join = |name: &str| {
+            Settings::update(&paths, |settings| {
+                settings.agent.add(std::path::Path::new(name));
+            })
+            .unwrap()
+        };
+        join("/run/a");
+        harness.state_mut().content.shared.settings.defaults.ssh = SshAlgorithm::Ed25519;
+        harness.run_steps(2);
+        let stored = Settings::load(&paths).unwrap();
+        assert_eq!(stored.agent.join.len(), 1);
+        assert_eq!(stored.defaults.ssh, SshAlgorithm::Ed25519);
+        assert_eq!(harness.state().content.shared.settings, stored);
+        let stored = join("/run/b");
+        come_back(&mut harness);
+        assert_eq!(harness.state().content.shared.settings, stored);
     }
 
     #[test]

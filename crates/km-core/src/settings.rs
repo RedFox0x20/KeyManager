@@ -1,7 +1,7 @@
 //! User settings, stored as a TOML file that is safe to edit by hand.
 
 use crate::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm};
-use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
+use km_platform::fs::{Existing, WriteError, create_private_dir, lock, write_private};
 use km_platform::paths::Paths;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -338,23 +338,7 @@ impl Settings {
     fn layered(files: &[PathBuf]) -> Result<Self, SettingsError> {
         let mut combined = Table::new();
         for path in files {
-            let text = match std::fs::read_to_string(path) {
-                Ok(text) => text,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(source) => {
-                    return Err(SettingsError::Read {
-                        path: path.clone(),
-                        source,
-                    });
-                }
-            };
-            let invalid = |source| SettingsError::Parse {
-                path: path.clone(),
-                source: Box::new(source),
-            };
-            // Checked one by one, so that the error names the file and line.
-            toml::from_str::<Self>(&text).map_err(invalid)?;
-            overlay(&mut combined, toml::from_str(&text).map_err(invalid)?);
+            overlay(&mut combined, read_table(path)?);
         }
         let mut settings: Self = combined.try_into().map_err(SettingsError::Combine)?;
         settings.appearance.clamp();
@@ -372,16 +356,75 @@ impl Settings {
         Ok(toml::to_string_pretty(self)?)
     }
 
-    /// Writes what differs from [`Self::usual`], creating the directory if
-    /// needed. Everything else follows later changes of the defaults.
+    /// Changes the settings in the file and returns the ones in use then.
+    ///
+    /// The file is read again right before, while other processes wait, so that
+    /// nobody undoes the changes of another. `change` may therefore run twice,
+    /// and has to give the same result for the same settings. If it changes
+    /// nothing, nothing is written.
     ///
     /// # Errors
-    /// Fails when the file cannot be written, or the defaults cannot be read.
-    pub fn save(&self, paths: &Paths) -> Result<(), SettingsError> {
+    /// Fails when a file is unreadable or invalid, or cannot be written. The
+    /// file stays as it was then.
+    pub fn update(paths: &Paths, mut change: impl FnMut(&mut Self)) -> Result<Self, SettingsError> {
+        Self::try_update(paths, |settings| {
+            change(settings);
+            Ok(())
+        })
+    }
+
+    /// Writes only what differs from `before`, and returns the settings in use
+    /// then. Other values can have changed in the file since `before` was read,
+    /// and stay.
+    ///
+    /// # Errors
+    /// Like [`Self::update`].
+    pub fn save_changes(&self, before: &Self, paths: &Paths) -> Result<Self, SettingsError> {
+        let (before, after) = (Table::try_from(before)?, Table::try_from(self)?);
+        Self::try_update(paths, |settings| {
+            let mut current = Table::try_from(&*settings)?;
+            merge(&mut current, &before, &after);
+            *settings = current.try_into().map_err(SettingsError::Combine)?;
+            Ok(())
+        })
+    }
+
+    fn try_update(
+        paths: &Paths,
+        mut change: impl FnMut(&mut Self) -> Result<(), SettingsError>,
+    ) -> Result<Self, SettingsError> {
+        let mut changed = || {
+            let before = Self::load(paths)?;
+            let mut after = before.clone();
+            change(&mut after)?;
+            Ok::<_, SettingsError>((before, after))
+        };
+        // Without a change, a home that cannot be written to does no harm.
+        let (before, after) = changed()?;
+        if before == after {
+            return Ok(after);
+        }
+        // Where backups leave out such files.
+        let path = paths.data().join("settings.lock");
+        let _lock = lock(&path).map_err(|source| WriteError::Io { path, source })?;
+        let (before, after) = changed()?;
+        if before != after {
+            after.write(&before, paths)?;
+        }
+        Ok(after)
+    }
+
+    /// Takes the difference from `before`, which is what the files say now, over
+    /// into the file of the user. A value that is the same as in
+    /// [`Self::usual`] is removed there, so that it follows later changes of the
+    /// defaults. Entries that this version does not know stay.
+    fn write(&self, before: &Self, paths: &Paths) -> Result<(), SettingsError> {
         let usual = Table::try_from(Self::usual(paths)?)?;
-        let changes = changes(Table::try_from(self)?, &usual);
-        let text = toml::to_string_pretty(&changes)?;
         let path = paths.settings_file();
+        let mut file = read_table(&path)?;
+        let (before, after) = (Table::try_from(before)?, Table::try_from(self)?);
+        edit(&mut file, &before, &after, &usual);
+        let text = toml::to_string_pretty(&file)?;
         if let Some(parent) = path.parent() {
             create_private_dir(parent).map_err(|source| WriteError::Io {
                 path: parent.to_owned(),
@@ -391,6 +434,27 @@ impl Settings {
         write_private(&path, text.as_bytes(), Existing::Replace)?;
         Ok(())
     }
+}
+
+/// Reads a settings file, which may be missing, and checks it.
+fn read_table(path: &Path) -> Result<Table, SettingsError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Table::new()),
+        Err(source) => {
+            return Err(SettingsError::Read {
+                path: path.to_owned(),
+                source,
+            });
+        }
+    };
+    let invalid = |source| SettingsError::Parse {
+        path: path.to_owned(),
+        source: Box::new(source),
+    };
+    // Checked one by one, so that the error names the file and line.
+    toml::from_str::<Settings>(&text).map_err(invalid)?;
+    toml::from_str(&text).map_err(invalid)
 }
 
 /// Sections whose names the user chooses. They count as one value, or an entry
@@ -413,36 +477,89 @@ fn overlay(settings: &mut Table, file: Table) {
     }
 }
 
-/// The opposite of [`overlay`]: what a file must contain to turn `usual` into
-/// `settings`.
-fn changes(settings: Table, usual: &Table) -> Table {
-    // Empty values are not written, unless they replace one of the defaults.
-    let emptied: Vec<_> = usual
-        .iter()
-        .filter(|(name, _)| !settings.contains_key(*name))
-        .filter_map(|(name, value)| {
-            let empty = match value {
-                Value::String(_) => Value::String(String::new()),
-                Value::Array(_) => Value::Array(Vec::new()),
-                Value::Table(_) => Value::Table(Table::new()),
-                _ => return None,
+/// The names of the values that differ between two tables.
+fn differences<'a>(before: &'a Table, after: &'a Table) -> impl Iterator<Item = &'a String> {
+    let new = after.keys().filter(|name| !before.contains_key(*name));
+    let names = before.keys().chain(new);
+    names.filter(|name| before.get(*name) != after.get(*name))
+}
+
+/// The opposite of [`overlay`]: changes what `file` contains so that it turns
+/// `usual` into `after`, if it turned `usual` into `before` until now.
+fn edit(file: &mut Table, before: &Table, after: &Table, usual: &Table) {
+    let none = Table::new();
+    for name in differences(before, after) {
+        let sections = (before.get(name), after.get(name));
+        if let (Some(Value::Table(before)), Some(Value::Table(after))) = sections
+            && !WHOLE.contains(&name.as_str())
+        {
+            let usual = usual.get(name).and_then(Value::as_table).unwrap_or(&none);
+            let mut section = match file.remove(name) {
+                Some(Value::Table(section)) => section,
+                _ => Table::new(),
             };
-            Some((name.clone(), empty))
-        })
-        .collect();
-    settings
-        .into_iter()
-        .filter_map(|(name, value)| match (usual.get(&name), value) {
-            (Some(before), value) if *before == value => None,
-            (Some(Value::Table(before)), Value::Table(section))
-                if !WHOLE.contains(&name.as_str()) =>
-            {
-                Some((name, Value::Table(changes(section, before))))
+            for name in differences(before, after) {
+                edit_value(&mut section, name, after, usual);
             }
-            (_, value) => Some((name, value)),
-        })
-        .chain(emptied)
-        .collect()
+            if !section.is_empty() {
+                file.insert(name.clone(), Value::Table(section));
+            }
+        } else {
+            edit_value(file, name, after, usual);
+        }
+    }
+}
+
+fn edit_value(file: &mut Table, name: &str, after: &Table, usual: &Table) {
+    let (value, usual) = (after.get(name), usual.get(name));
+    let written = match (value, usual) {
+        (value, usual) if value == usual => None,
+        (Some(value), _) => Some(value.clone()),
+        // Empty values are not in the settings, but must replace the default.
+        (None, Some(Value::String(_))) => Some(Value::String(String::new())),
+        (None, Some(Value::Array(_))) => Some(Value::Array(Vec::new())),
+        (None, Some(Value::Table(_))) => Some(Value::Table(Table::new())),
+        (None, _) => None,
+    };
+    set(file, name, written);
+}
+
+fn set(table: &mut Table, name: &str, value: Option<Value>) {
+    match value {
+        Some(value) => table.insert(name.to_owned(), value),
+        None => table.remove(name),
+    };
+}
+
+/// Takes the changes from `before` to `after` over into `current`, which may
+/// have other changes.
+fn merge(current: &mut Table, before: &Table, after: &Table) {
+    let section = |table: &Table, name: &String| match table.get(name) {
+        Some(Value::Table(section)) => Some(section.clone()),
+        // One without entries is left out.
+        None => Some(Table::new()),
+        Some(_) => None,
+    };
+    for name in differences(before, after) {
+        let is_section = [before, after]
+            .iter()
+            .any(|table| table.get(name).is_some_and(Value::is_table));
+        let sections = (
+            section(current, name),
+            section(before, name),
+            section(after, name),
+        );
+        if let (Some(mut current_section), Some(before), Some(after)) = sections
+            && is_section
+        {
+            for name in differences(&before, &after) {
+                set(&mut current_section, name, after.get(name).cloned());
+            }
+            current.insert(name.clone(), Value::Table(current_section));
+        } else {
+            set(current, name, after.get(name).cloned());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -462,6 +579,12 @@ mod tests {
         std::fs::write(&paths.default_settings_files()[0], defaults).unwrap();
         std::fs::write(&file, own).unwrap();
         paths
+    }
+
+    /// Makes these the settings of the user.
+    fn replace(settings: &Settings, paths: &Paths) {
+        let stored = Settings::update(paths, |stored| stored.clone_from(settings)).unwrap();
+        assert_eq!(stored, *settings);
     }
 
     #[test]
@@ -507,7 +630,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.defaults.pgp = PgpProfile::GnupgCompatible;
         settings.appearance.accent = [1, 2, 3];
-        settings.save(&paths).unwrap();
+        replace(&settings, &paths);
         assert_eq!(Settings::load(&paths).unwrap(), settings);
     }
 
@@ -538,7 +661,7 @@ mod tests {
         settings
             .themes
             .insert("My \"sea\"".into(), Appearance::default());
-        settings.save(&paths).unwrap();
+        replace(&settings, &paths);
         assert_eq!(Settings::load(&paths).unwrap(), settings);
     }
 
@@ -561,7 +684,7 @@ mod tests {
         let paths = prepare(&dir, "[appearance]\nfont_size = 15.1\n", "");
         let mut settings = Settings::load(&paths).unwrap();
         settings.agent.forget_on_lock = false;
-        settings.save(&paths).unwrap();
+        replace(&settings, &paths);
         let text = std::fs::read_to_string(paths.settings_file()).unwrap();
         assert_eq!(text, "[agent]\nforget_on_lock = false\n");
         // What the user left alone follows the new defaults.
@@ -582,9 +705,88 @@ mod tests {
         one_less.shortcuts.remove("help").unwrap();
         one_less.themes.remove("Sea").unwrap();
         for settings in [one_less, Settings::default()] {
-            settings.save(&paths).unwrap();
+            replace(&settings, &paths);
             assert_eq!(Settings::load(&paths).unwrap(), settings);
         }
+    }
+
+    #[test]
+    fn changes_made_elsewhere_survive_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = prepare(&dir, "", "terminal = \"foot\"\n");
+        let before = Settings::load(&paths).unwrap();
+        // Another process changes something in the meantime.
+        Settings::update(&paths, |settings| {
+            settings.agent.add(Path::new("/run/a"));
+            settings.agent.gnupg = true;
+            settings.terminal = None;
+            settings.themes.insert("Sea".into(), Appearance::default());
+        })
+        .unwrap();
+        let mut ours = before.clone();
+        ours.agent.forget_on_lock = false;
+        ours.themes.insert("Sun".into(), Appearance::default());
+        let merged = ours.save_changes(&before, &paths).unwrap();
+        assert_eq!(merged, Settings::load(&paths).unwrap());
+        assert_eq!(merged.agent.join, [Path::new("/run/a")]);
+        assert!(merged.agent.gnupg && !merged.agent.forget_on_lock);
+        assert_eq!(merged.terminal, None);
+        assert!(merged.themes.keys().eq(["Sea", "Sun"]));
+        // What was removed here goes, although the file still has it.
+        let mut ours = merged.clone();
+        ours.themes.clear();
+        ours.agent.join.clear();
+        let stored = ours.save_changes(&merged, &paths).unwrap();
+        assert_eq!((&stored, stored.themes.len()), (&ours, 0));
+    }
+
+    #[test]
+    fn processes_do_not_undo_the_changes_of_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        std::thread::scope(|scope| {
+            for number in 0..8 {
+                let paths = &paths;
+                scope.spawn(move || {
+                    let socket = PathBuf::from(format!("/run/{number}"));
+                    Settings::update(paths, |settings| {
+                        settings.agent.add(&socket);
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(Settings::load(&paths).unwrap().agent.join.len(), 8);
+    }
+
+    #[test]
+    fn entries_of_a_newer_version_survive_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = "from_the_future = 1\n[agent]\nforget_on_lock = false\nnovelty = \"x\"\n";
+        let paths = prepare(&dir, "", own);
+        let changed = Settings::update(&paths, |s| s.agent.forget_on_lock = true).unwrap();
+        assert_eq!(changed, Settings::default());
+        let text = std::fs::read_to_string(paths.settings_file()).unwrap();
+        assert_eq!(text, "from_the_future = 1\n\n[agent]\nnovelty = \"x\"\n");
+    }
+
+    #[test]
+    fn file_with_a_mistake_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = "[defaults]\nssh = \"from-the-future\"\n";
+        let paths = prepare(&dir, "", own);
+        let changed = Settings::update(&paths, |s| s.agent.gnupg = true);
+        assert!(matches!(changed, Err(SettingsError::Parse { .. })));
+        let text = std::fs::read_to_string(paths.settings_file()).unwrap();
+        assert_eq!(text, own);
+    }
+
+    #[test]
+    fn nothing_is_written_without_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        Settings::update(&paths, |s| s.agent.gnupg = false).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

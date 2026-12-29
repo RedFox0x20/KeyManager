@@ -17,9 +17,13 @@ let
       "${config.home.homeDirectory}/Library/Application Support"
     else
       config.xdg.configHome;
-  # The agent tells the sockets apart by their names.
-  socket = name: path: {
-    Unit.Description = "Socket of the agent of Key Manager (${name})";
+  # The agent tells the sockets apart by their names. Those for GnuPG take the
+  # place of its own, which other packages of the system may turn on.
+  socket = name: path: conflicts: {
+    Unit = {
+      Description = "Socket of the agent of Key Manager (${name})";
+    }
+    // lib.optionalAttrs (conflicts != [ ]) { Conflicts = conflicts; };
     Socket = {
       ListenStream = "%t/${path}";
       FileDescriptorName = name;
@@ -158,11 +162,13 @@ in
         ];
         systemd.user.sockets = lib.mkMerge [
           (lib.mkIf cfg.agent.socketActivation {
-            keymanager-agent = socket "ssh" "keymanager/agent.sock";
+            keymanager-agent = socket "ssh" "keymanager/agent.sock" [ ];
           })
           (lib.mkIf cfg.agent.gnupg {
-            keymanager-agent-gnupg = socket "gnupg" "gnupg/S.gpg-agent";
-            keymanager-agent-gnupg-extra = socket "gnupg-extra" "gnupg/S.gpg-agent.extra";
+            keymanager-agent-gnupg = socket "gnupg" "gnupg/S.gpg-agent" [ "gpg-agent.socket" ];
+            keymanager-agent-gnupg-extra = socket "gnupg-extra" "gnupg/S.gpg-agent.extra" [
+              "gpg-agent-extra.socket"
+            ];
           })
         ];
         systemd.user.services.keymanager-agent = {

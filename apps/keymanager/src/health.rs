@@ -35,6 +35,9 @@ const NIST_SIGNATURES: &str = "2.16.840.1.101.3.4.3.";
 const NIST_KEY_EXCHANGE: &str = "2.16.840.1.101.3.4.4.";
 const FIRST_PQ_SIGNATURE: u32 = 17;
 
+/// What to say when there is no finding.
+pub const ALL_GOOD: &str = "All keys that were found are in good shape.";
+
 /// How bad something is, worst first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -230,6 +233,18 @@ impl Findings<'_> {
     }
 }
 
+/// A name or path as one word of a command that the user copies into a shell.
+fn word(text: &str) -> String {
+    // Elsewhere, a shell would drop the backslash.
+    let is_plain =
+        |c: char| c.is_alphanumeric() || "/._-@+:".contains(c) || (cfg!(windows) && c == '\\');
+    if !text.is_empty() && text.chars().all(is_plain) {
+        text.to_owned()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
 fn last_day(end: u64) -> String {
     dates::format_expiry(Some(end))
 }
@@ -261,7 +276,7 @@ fn ssh_keys(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> {
         };
         let replace = Solution::command(
             "Replace it.",
-            format!("keymanager keys rotate {}", key.name),
+            format!("keymanager keys rotate {}", word(&key.name)),
         );
         let files = examine(&key);
         ssh_key(&key, &files, &replace, &mut findings);
@@ -269,7 +284,7 @@ fn ssh_keys(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> {
             let problem = "It has no passphrase. Anyone who copies the file can use it.";
             let solution = Solution::command(
                 "Add a passphrase.",
-                format!("keymanager ssh passwd {}", key.name),
+                format!("keymanager ssh passwd {}", word(&key.name)),
             );
             findings.add(Severity::Warning, "no-passphrase", problem, solution);
         }
@@ -288,7 +303,7 @@ fn ssh_keys(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> {
                        be checked.";
         let solution = Solution::command(
             "Convert it, in the folder of the key.",
-            format!("ssh-keygen -p -f {name}"),
+            format!("ssh-keygen -p -f {}", word(&name)),
         );
         findings.add(Severity::Warning, "old-format", problem, solution);
         let path = paths.ssh().join(&name);
@@ -329,7 +344,7 @@ fn ssh_key(key: &SshKey, files: &Files, replace: &Solution, findings: &mut Findi
         let problem = "It is in an older format with weak protection of the passphrase.";
         let solution = Solution::command(
             "Convert it.",
-            format!("ssh-keygen -p -f {}", key.path.display()),
+            format!("ssh-keygen -p -f {}", word(&key.path.display().to_string())),
         );
         findings.add(Severity::Warning, "old-format", problem, solution);
     }
@@ -456,7 +471,12 @@ fn openpgp_key(key: &PgpKey, rsa_bits: Option<u32>, now: u64, findings: &mut Fin
     if let Some(bits) = rsa_bits {
         findings.rsa(bits as usize, replace);
     }
-    let algorithms = subkeys.iter().map(|subkey| subkey.algorithm.as_str());
+    // Others no longer encrypt for one that has expired. It stays for old messages.
+    let used = || {
+        let in_use = subkeys.iter().filter(|s| in_use(s.expires));
+        in_use.copied()
+    };
+    let algorithms = used().map(|subkey| subkey.algorithm.as_str());
     let old = algorithms
         .chain([info.algorithm.as_str()])
         .find(|name| *name == "DSA" || *name == "Elgamal");
@@ -465,10 +485,7 @@ fn openpgp_key(key: &PgpKey, rsa_bits: Option<u32>, now: u64, findings: &mut Fin
         findings.add(Severity::Serious, "weak-algorithm", problem, replace);
     }
     let classical = Some(Strength::Classical);
-    if subkeys
-        .iter()
-        .any(|s| s.encrypts && s.strength == classical)
-    {
+    if used().any(|s| s.encrypts && s.strength == classical) {
         let problem = "Encryption is not post-quantum. Someone who records your messages now could \
                        read them with a future quantum computer.";
         findings.add(Severity::Warning, "not-post-quantum", problem, replace);
@@ -816,6 +833,46 @@ mod tests {
             (Severity::Warning, "no-revocation"),
         ];
         assert_eq!(home.found(), expected);
+    }
+
+    #[test]
+    fn expired_subkey_for_old_messages_is_no_problem() {
+        let home = home();
+        let store = PgpStore::new(home.paths.openpgp());
+        let mut key = store
+            .generate(PgpProfile::default(), "Me", None, Some(&home.secret))
+            .unwrap();
+        let mut old = key
+            .info
+            .subkeys
+            .iter()
+            .find(|s| s.encrypts)
+            .unwrap()
+            .clone();
+        old.strength = Some(Strength::Classical);
+        old.algorithm = "Elgamal".to_owned();
+        key.info.subkeys.push(old);
+        let checks = |key: &PgpKey| {
+            let mut list = Vec::new();
+            let mut findings = Findings {
+                list: &mut list,
+                area: Area::Openpgp,
+                subject: String::new(),
+            };
+            openpgp_key(key, None, now(), &mut findings);
+            list.iter().map(|f| f.check).collect::<Vec<_>>()
+        };
+        assert_eq!(checks(&key), ["weak-algorithm", "not-post-quantum"]);
+        key.info.subkeys.last_mut().unwrap().expires = Some(now() - DAY);
+        assert_eq!(checks(&key), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn commands_can_be_copied_into_a_shell() {
+        assert_eq!(word("/home/me/.ssh/id_rsa"), "/home/me/.ssh/id_rsa");
+        assert_eq!(word("Jo's key; ls"), "'Jo'\\''s key; ls'");
+        #[cfg(not(windows))]
+        assert_eq!(word("a\\b"), "'a\\b'");
     }
 
     #[test]

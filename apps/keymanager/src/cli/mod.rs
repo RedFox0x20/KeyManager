@@ -26,7 +26,7 @@ mod tailscale;
 mod timestamp;
 mod tls;
 
-use crate::messages::printable_lines;
+use crate::messages::{printable, printable_lines};
 use anyhow::{Context as _, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
@@ -79,14 +79,11 @@ impl Context {
         if self.batch || !std::io::stdin().is_terminal() {
             return Ok(false);
         }
-        eprint!(
-            "Is the key of {name} your own? Say no if somebody sent it to you. Signatures by your \
-             own keys count as trusted. [y/N] "
-        );
-        std::io::stderr().flush()?;
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
-        Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+        ask(&format!(
+            "Is the key of {} your own? Say no if somebody sent it to you. Signatures by your own \
+             keys count as trusted.",
+            printable(name)
+        ))
     }
 
     /// Asks before doing something that cannot be undone.
@@ -97,16 +94,21 @@ impl Context {
         if self.batch || !std::io::stdin().is_terminal() {
             bail!("{question} Add --yes to confirm.");
         }
-        eprint!("{} [y/N] ", printable_lines(question));
-        std::io::stderr().flush()?;
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
-        if matches!(answer.trim(), "y" | "Y" | "yes") {
+        if ask(question)? {
             Ok(())
         } else {
             bail!("cancelled")
         }
     }
+}
+
+/// Asks a question in the terminal. Anything but yes counts as no.
+fn ask(question: &str) -> Result<bool> {
+    eprint!("{} [y/N] ", printable_lines(question));
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }
 
 /// Manage SSH and OpenPGP keys, certificates, signing and encryption.

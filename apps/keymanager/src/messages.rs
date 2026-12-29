@@ -29,11 +29,16 @@ pub fn printable(text: &str) -> String {
 
 /// Like [`printable`], for text that may have several lines.
 pub fn printable_lines(text: &str) -> String {
+    clean_lines(text).collect()
+}
+
+/// The characters of [`printable_lines`], for secrets that must not be copied to
+/// ordinary memory.
+pub fn clean_lines(text: &str) -> impl Iterator<Item = char> {
     let is_kept = |c: char| matches!(c, '\n' | '\t') || !c.is_control();
-    text.replace("\r\n", "\n")
-        .chars()
-        .map(|c| if is_kept(c) { c } else { '\u{fffd}' })
-        .collect()
+    text.char_indices()
+        .filter(|&(at, c)| c != '\r' || !text[at + 1..].starts_with('\n'))
+        .map(move |(_, c)| if is_kept(c) { c } else { '\u{fffd}' })
 }
 
 /// What a signature means for the user.

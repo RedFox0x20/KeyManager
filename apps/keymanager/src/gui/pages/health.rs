@@ -5,10 +5,11 @@ use super::{Page, Shared, finish_work};
 use crate::activity::record;
 use crate::gui::commands::Intent;
 use crate::gui::widgets::{
-    NewPassphrase, buttons, card, dialog, page_header, primary_button, strength_badge, text_field,
+    NewPassphrase, buttons, card, dialog, loaded, page_header, primary_button, strength_badge,
+    text_field,
 };
 use crate::gui::worker::{Task, Work};
-use crate::health::{Area, Finding, Severity, check};
+use crate::health::{ALL_GOOD, Area, Finding, Severity, check};
 use crate::messages::printable;
 use crate::rotation::{Successor, describe_step, start, successor_name, usage};
 use egui::{ComboBox, RichText, Ui};
@@ -119,28 +120,16 @@ impl Health {
                 load(&paths).map_err(|error| format!("{error:#}"))
             })
         });
-        task.poll();
         let mut reload = false;
-        match &task {
-            Task::Running(_) => {
-                ui.spinner();
-            }
-            Task::Failed => {
-                ui.label("The keys could not be checked.");
-            }
-            Task::Done(Err(error)) => {
-                ui.colored_label(ui.visuals().error_fg_color, error.as_str());
-            }
-            Task::Done(Ok(state)) => {
-                let button = format!("{}  Check again", icon::ARROWS_CLOCKWISE);
-                reload = ui.button(button).clicked();
-                ui.add_space(4.0);
-                self.findings(ui, state, shared);
-                card(ui, "Replace an SSH key", |ui| {
-                    self.rotations(ui, state, shared);
-                });
-                self.dialog(ui, state, shared);
-            }
+        if let Some(state) = loaded(ui, &mut task, "The keys could not be checked.") {
+            let button = format!("{}  Check again", icon::ARROWS_CLOCKWISE);
+            reload = ui.button(button).clicked();
+            ui.add_space(4.0);
+            self.findings(ui, state, shared);
+            card(ui, "Replace an SSH key", |ui| {
+                self.rotations(ui, state, shared);
+            });
+            self.dialog(ui, state, shared);
         }
         if !reload {
             self.state = Some(task);
@@ -150,10 +139,7 @@ impl Health {
     fn findings(&mut self, ui: &mut Ui, state: &State, shared: &mut Shared) {
         if state.findings.is_empty() {
             card(ui, "Nothing to improve", |ui| {
-                ui.label(format!(
-                    "{}  All keys that were found are in good shape.",
-                    icon::CHECK_CIRCLE
-                ));
+                ui.label(format!("{}  {ALL_GOOD}", icon::CHECK_CIRCLE));
             });
             ui.add_space(4.0);
         }

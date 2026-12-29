@@ -10,9 +10,11 @@ self:
 let
   cfg = config.programs.keymanager;
   toml = pkgs.formats.toml { };
-  # The agent tells the sockets apart by their names.
-  socket = name: path: {
+  # The agent tells the sockets apart by their names. Those for GnuPG take the
+  # place of its own, which must not listen at the same time.
+  socket = name: path: conflicts: {
     description = "Socket of the agent of Key Manager (${name})";
+    inherit conflicts;
     wantedBy = [ "sockets.target" ];
     socketConfig = {
       ListenStream = "%t/${path}";
@@ -121,11 +123,13 @@ in
         ];
         systemd.user.sockets = lib.mkMerge [
           (lib.mkIf cfg.agent.socketActivation {
-            keymanager-agent = socket "ssh" "keymanager/agent.sock";
+            keymanager-agent = socket "ssh" "keymanager/agent.sock" [ ];
           })
           (lib.mkIf cfg.agent.gnupg {
-            keymanager-agent-gnupg = socket "gnupg" "gnupg/S.gpg-agent";
-            keymanager-agent-gnupg-extra = socket "gnupg-extra" "gnupg/S.gpg-agent.extra";
+            keymanager-agent-gnupg = socket "gnupg" "gnupg/S.gpg-agent" [ "gpg-agent.socket" ];
+            keymanager-agent-gnupg-extra = socket "gnupg-extra" "gnupg/S.gpg-agent.extra" [
+              "gpg-agent-extra.socket"
+            ];
           })
         ];
         # Complete, because an addition to the unit of the package could not
@@ -145,7 +149,7 @@ in
           };
         };
       })
-      (lib.mkIf cfg.agent.sshAuthSock {
+      (lib.mkIf (cfg.agent.enable && cfg.agent.sshAuthSock) {
         assertions = [
           {
             assertion = !config.programs.ssh.startAgent;

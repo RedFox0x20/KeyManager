@@ -4,7 +4,7 @@ use super::Shared;
 use crate::agent_keys::InAgent;
 use crate::cards::{self, OnCard};
 use crate::gui::card_pin::{CardPin, Unlock};
-use crate::gui::widgets::SecretInput;
+use crate::gui::widgets::{SecretInput, loaded};
 use crate::gui::worker::Task;
 use crate::messages::{Outcome, Report, can_sign, can_sign_somehow, printable};
 use egui::{ComboBox, RichText, TextEdit, Ui};
@@ -208,22 +208,7 @@ impl KeyList {
                 load_keys(&paths).map_err(|error| format!("{error:#}"))
             })
         });
-        task.poll();
-        match task {
-            Task::Running(_) => {
-                ui.spinner();
-                None
-            }
-            Task::Failed => {
-                ui.label("The keys could not be read.");
-                None
-            }
-            Task::Done(Err(error)) => {
-                ui.label(error.as_str());
-                None
-            }
-            Task::Done(Ok(keys)) => Some(keys.clone()),
-        }
+        loaded(ui, task, "The keys could not be read.").cloned()
     }
 }
 
