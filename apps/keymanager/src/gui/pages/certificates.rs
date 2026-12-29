@@ -14,7 +14,7 @@ use crate::gui::widgets::{
     strength_badge,
 };
 use crate::gui::worker::{Task, Work};
-use crate::messages::printable;
+use crate::messages::{printable, printable_lines};
 use crate::{activity, dates};
 use anyhow::{Context as _, Result};
 use egui::{Grid, RichText, Ui};
@@ -197,7 +197,7 @@ impl Certificates {
                 None
             }
             Task::Done(Err(error)) => {
-                ui.label(error.as_str());
+                ui.label(printable_lines(error));
                 None
             }
             Task::Done(Ok(all)) => Some(all.clone()),
