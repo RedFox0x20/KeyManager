@@ -4,8 +4,8 @@ use super::output::lines;
 use super::passphrase::Source;
 use super::{Context, Exit};
 use crate::backups::{
-    self, PAPER_HINT, PaperKey, Parts, Target, combine_text, describe_share, key_page,
-    passphrase_page, share_pages, write_paper,
+    self, PAPER_HINT, PaperKey, Parts, Target, combine_text, describe_share, passphrase_page,
+    print_key, refuse_same, share_pages, write_paper,
 };
 use crate::dates;
 use crate::messages::printable;
@@ -15,7 +15,6 @@ use clap::{ArgGroup, Args, Subcommand};
 use km_backup::archive::{Backup, Entry, Places, Skipped, State, default_name};
 use km_backup::shares::{Share, ShareError, combine, split};
 use km_backup::{RECOVERY_TEXT, paper, passphrase};
-use km_platform::fs::is_same_file;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -495,14 +494,9 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 (_, _, Some(file)) => PaperKey::File(file.clone()),
                 _ => bail!("choose a key"),
             };
-            if let PaperKey::File(file) = &key {
-                refuse_same(file, &args.output)?;
+            if let Some(warning) = print_key(&cx.paths, &key, &args.output, args.force)? {
+                cx.message(&warning);
             }
-            let page = key_page(&cx.paths, &key)?;
-            if let Some(warning) = &page.warning {
-                cx.message(warning);
-            }
-            write_paper(&cx.paths, &[page], &args.output, args.force)?;
             cx.out.path(&args.output)?;
             cx.message(PAPER_HINT);
         }
@@ -526,15 +520,4 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Explain => cx.out.print(RECOVERY_TEXT, RECOVERY_TEXT)?,
     }
     Ok(Exit::Success)
-}
-
-/// Refuses to replace the file that is being read.
-fn refuse_same(input: &Path, output: &Path) -> Result<()> {
-    if is_same_file(input, output) {
-        bail!(
-            "{} would be replaced by its own copy; choose another name for the output",
-            output.display()
-        );
-    }
-    Ok(())
 }

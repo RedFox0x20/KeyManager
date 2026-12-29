@@ -207,8 +207,46 @@ pub enum PaperKey {
     File(PathBuf),
 }
 
+/// Refuses to replace the file that is being read.
+pub fn refuse_same(input: &Path, output: &Path) -> Result<()> {
+    if is_same_file(input, output) {
+        bail!(
+            "{} would be replaced by its own copy; choose another name for the output",
+            output.display()
+        );
+    }
+    Ok(())
+}
+
+/// Writes a page with one secret key into a file for printing. Returns what to
+/// be careful about.
+pub fn print_key(
+    paths: &Paths,
+    key: &PaperKey,
+    output: &Path,
+    replace: bool,
+) -> Result<Option<String>> {
+    match key {
+        PaperKey::Ssh(name) => {
+            let key = km_ssh::store::KeyStore::new(paths.ssh()).get(name)?;
+            refuse_same(&key.path, output)?;
+        }
+        PaperKey::File(file) => refuse_same(file, output)?,
+        // The key has several files, so none in their folder may be replaced.
+        PaperKey::Pgp(_) => {
+            for file in std::fs::read_dir(paths.openpgp())? {
+                refuse_same(&file?.path(), output)?;
+            }
+        }
+    }
+    let page = key_page(paths, key)?;
+    let warning = page.warning.clone();
+    write_paper(paths, &[page], output, replace)?;
+    Ok(warning)
+}
+
 /// Makes a page with one secret key.
-pub fn key_page(paths: &Paths, key: &PaperKey) -> Result<Page> {
+fn key_page(paths: &Paths, key: &PaperKey) -> Result<Page> {
     let (title, text, protected) = match key {
         PaperKey::Ssh(name) => {
             let entry = km_ssh::store::KeyStore::new(paths.ssh()).get(name)?;

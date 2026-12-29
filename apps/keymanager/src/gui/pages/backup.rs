@@ -3,7 +3,7 @@
 use super::parts::{FileField, collect, output_box};
 use super::{Page, Shared};
 use crate::backups::{
-    self, PAPER_HINT, PaperKey, Target, combine_text, describe_share, key_page, passphrase_page,
+    self, PAPER_HINT, PaperKey, Target, combine_text, describe_share, passphrase_page, print_key,
     share_pages, write_paper,
 };
 use crate::dates;
@@ -650,8 +650,7 @@ impl Backup {
             let (paths, replace) = (shared.paths.clone(), self.replace_paper);
             let file = PathBuf::from(self.paper_file.trim());
             self.printing = Some(Task::spawn(ui.ctx(), move || {
-                let page = key_page(&paths, &key)?;
-                write_paper(&paths, &[page], &file, replace)
+                print_key(&paths, &key, &file, replace)
                     .with_context(|| format!("cannot make {}", file.display()))?;
                 Ok(format!("Wrote {}. {PAPER_HINT}", file.display()))
             }));

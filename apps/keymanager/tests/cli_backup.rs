@@ -235,6 +235,26 @@ fn page_never_replaces_the_backup() {
     let key = home.read("ssh/id_a");
     assert_eq!(home.code(&[&paper[..], &["ssh/id_a"]].concat()), 1);
     assert_eq!(home.read("ssh/id_a"), key);
+    // Also if the key is chosen by its name.
+    home.ok(&[
+        "ssh",
+        "generate",
+        "small",
+        "--no-passphrase",
+        "--algorithm",
+        "ed25519",
+    ]);
+    let paper = ["backup", "paper", "--ssh", "small", "--force", "-o"];
+    let key = home.read("ssh/small");
+    assert_eq!(home.code(&[&paper[..], &["ssh/small"]].concat()), 1);
+    assert_eq!(home.read("ssh/small"), key);
+    let file = openpgp_item(&home);
+    let paper = ["backup", "paper", "--pgp", "Me", "--force", "-o", &file];
+    let key = home.read(&file);
+    let output = home.run(&paper);
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("its own copy"), "{message}");
+    assert_eq!(home.read(&file), key);
 }
 
 #[test]
