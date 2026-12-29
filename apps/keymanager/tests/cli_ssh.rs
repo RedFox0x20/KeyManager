@@ -153,6 +153,16 @@ fn config_save_makes_a_backup_that_can_be_restored() {
 }
 
 #[test]
+fn new_host_gets_all_values_of_an_option() {
+    let home = Home::with_config("");
+    home.ok("ssh config add-host b User=me IdentityFile=~/x IdentityFile=~/y --save");
+    assert_eq!(
+        home.config(),
+        "Host b\n  User me\n  IdentityFile ~/x\n  IdentityFile ~/y\n"
+    );
+}
+
+#[test]
 fn config_that_openssh_rejects_is_not_saved() {
     if !km_testkit::have_tools(&["ssh"]) {
         return;

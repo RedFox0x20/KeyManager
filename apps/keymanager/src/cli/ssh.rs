@@ -739,7 +739,7 @@ fn config(command: &Config, cx: &Context) -> Result<()> {
                 let Some((name, value)) = option.split_once('=') else {
                     bail!("`{option}` is not in the form OPTION=VALUE");
                 };
-                document.set(host, name, value)?;
+                document.add_value(host, name, value)?;
             }
             save
         }

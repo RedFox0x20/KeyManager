@@ -112,6 +112,27 @@ struct Directive<'a> {
     value: Range<usize>,
 }
 
+/// Follows quotes, which are single or double ones. Inside of one kind, the
+/// other has no meaning.
+#[derive(Default)]
+struct Quotes(Option<char>);
+
+impl Quotes {
+    const fn is_open(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Whether the letter starts or ends quotes, so that it is no part of a word.
+    fn toggle(&mut self, letter: char) -> bool {
+        match self.0 {
+            None if matches!(letter, '"' | '\'') => self.0 = Some(letter),
+            Some(open) if open == letter => self.0 = None,
+            _ => return false,
+        }
+        true
+    }
+}
+
 fn parse_line(line: &str) -> Option<Directive<'_>> {
     let start = line.len() - line.trim_start().len();
     let rest = &line[start..];
@@ -132,17 +153,13 @@ fn parse_line(line: &str) -> Option<Directive<'_>> {
         value_start += c.len_utf8();
     }
     // A comment starts at a # that begins a word outside quotes.
-    let mut quoted = false;
+    let mut quotes = Quotes::default();
     let mut previous = ' ';
     let mut value_end = line.len();
     for (index, c) in line[value_start..].char_indices() {
-        match c {
-            '"' => quoted = !quoted,
-            '#' if !quoted && previous.is_whitespace() => {
-                value_end = value_start + index;
-                break;
-            }
-            _ => {}
+        if !quotes.toggle(c) && c == '#' && !quotes.is_open() && previous.is_whitespace() {
+            value_end = value_start + index;
+            break;
         }
         previous = c;
     }
@@ -155,10 +172,12 @@ fn parse_line(line: &str) -> Option<Directive<'_>> {
 
 /// Removes the quotes around a value that is quoted as a whole.
 fn unquote(value: &str) -> &str {
-    value
-        .strip_prefix('"')
-        .and_then(|v| v.strip_suffix('"'))
-        .filter(|v| !v.contains('"'))
+    ['"', '\'']
+        .iter()
+        .find_map(|&quote| {
+            let inner = value.strip_prefix(quote)?.strip_suffix(quote)?;
+            (!inner.contains(quote)).then_some(inner)
+        })
         .unwrap_or(value)
 }
 
@@ -166,16 +185,15 @@ fn unquote(value: &str) -> &str {
 fn split_words(text: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
-    let mut quoted = false;
+    let mut quotes = Quotes::default();
     for c in text.chars() {
-        match c {
-            '"' => quoted = !quoted,
-            c if c.is_whitespace() && !quoted => {
-                if !word.is_empty() {
-                    words.push(std::mem::take(&mut word));
-                }
-            }
-            c => word.push(c),
+        if quotes.toggle(c) {
+            continue;
+        }
+        if !c.is_whitespace() || quotes.is_open() {
+            word.push(c);
+        } else if !word.is_empty() {
+            words.push(std::mem::take(&mut word));
         }
     }
     if !word.is_empty() {
@@ -204,7 +222,8 @@ fn check_value(value: &str) -> Result<(), EditError> {
     }
 }
 
-/// Quotes a path with spaces. Other options treat spaces as separators.
+/// Quotes a path with spaces or an apostrophe. Other options treat spaces as
+/// separators.
 fn format_value(option: &str, value: &str) -> String {
     let is_path = [
         "IdentityFile",
@@ -214,7 +233,8 @@ fn format_value(option: &str, value: &str) -> String {
     ]
     .iter()
     .any(|name| name.eq_ignore_ascii_case(option));
-    if (is_path && value.contains(char::is_whitespace)) || value.contains(" #") {
+    if (is_path && value.contains(|c: char| c.is_whitespace() || c == '\'')) || value.contains(" #")
+    {
         format!("\"{value}\"")
     } else {
         value.to_owned()
@@ -356,7 +376,9 @@ impl Document {
         let line = &mut self.lines[first];
         if let Some(range) = parse_line(line).map(|d| d.value) {
             if range.is_empty() {
-                line.insert_str(range.start, &format!(" {value}"));
+                // Before the line break and the space in front of a comment.
+                let end = line[..range.start].trim_end().len();
+                line.insert_str(end, &format!(" {value}"));
             } else {
                 line.replace_range(range, &value);
             }
@@ -443,12 +465,16 @@ impl Document {
         Ok(())
     }
 
-    /// First line of the comment block directly above a line.
+    /// First line of the comment block directly above a header. Comments that are
+    /// indented further belong to the section before, such as an option that is
+    /// switched off.
     fn leading_comments(&self, line: usize) -> usize {
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        let own = indent(&self.lines[line]);
         let comments = self.lines[..line]
             .iter()
             .rev()
-            .take_while(|l| l.trim_start().starts_with('#'))
+            .take_while(|l| l.trim_start().starts_with('#') && indent(l) <= own)
             .count();
         line - comments
     }
@@ -479,12 +505,15 @@ impl Document {
             )
     }
 
-    /// Adds a value to an option of a host that can have several, after those
-    /// that are there.
+    /// Adds a value to an option of a host, after those that are there. An option
+    /// that can have only one value gets this one instead.
     ///
     /// # Errors
     /// Fails when there is no such host, or the option or value is not valid.
     pub fn add_value(&mut self, host: &str, option: &str, value: &str) -> Result<(), EditError> {
+        if !is_repeatable(option) {
+            return self.set(host, option, value);
+        }
         check_option(option)?;
         check_value(value)?;
         let section = self.require_host(host)?;
@@ -721,8 +750,9 @@ Match host x exec \"test -f /tmp/x\"
     /// Feeds pseudo-random lines made from meaningful fragments to the parser.
     #[test]
     fn unedited_random_documents_are_unchanged() {
-        const PARTS: [&str; 14] = [
+        const PARTS: [&str; 15] = [
             "Host", "Match", "User", " ", "\t", "=", "\"", "#", "*", "é", "\n", "\r\n", "x", "!",
+            "'",
         ];
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
         for _ in 0..5000 {
@@ -731,7 +761,7 @@ Match host x exec \"test -f /tmp/x\"
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
-                text += PARTS[(state % 14) as usize];
+                text += PARTS[(state % 15) as usize];
             }
             let document = Document::parse(&text);
             let _ = (document.sections(), to_home_manager(&document));
@@ -749,6 +779,56 @@ Match host x exec \"test -f /tmp/x\"
     fn get_removes_quotes() {
         let host = Document::parse(SAMPLE).host("build").unwrap();
         assert_eq!(host.get("IdentityFile"), Some("~/.ssh/my key"));
+    }
+
+    #[test]
+    fn single_quotes_are_understood() {
+        let text = "Include 'a b' c\nHost 'x'\n  IdentityFile '/my #\" key' # it's mine\n";
+        let document = Document::parse(text);
+        assert_eq!(document.includes()[0].1, ["a b", "c"]);
+        let host = document.host("x").unwrap();
+        assert_eq!(host.get("IdentityFile"), Some("/my #\" key"));
+    }
+
+    #[test]
+    fn option_without_a_value_gets_one_on_its_own_line() {
+        for (line, expected) in [
+            ("User", "User me"),
+            ("User=", "User= me"),
+            ("User   # none", "User me   # none"),
+        ] {
+            let mut document = Document::parse(&format!("Host a\n  {line}\n  Port 1\n"));
+            document.set("a", "User", "me").unwrap();
+            let expected = format!("Host a\n  {expected}\n  Port 1\n");
+            assert_eq!(document.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn several_values_are_added_only_where_all_count() {
+        let mut document = Document::parse("Host a\n");
+        for (option, value) in [
+            ("LocalForward", "1 a:1"),
+            ("LocalForward", "2 a:2"),
+            ("User", "x"),
+            ("User", "y"),
+            ("IdentityFile", "/home/o'brien/id"),
+        ] {
+            document.add_value("a", option, value).unwrap();
+        }
+        assert_eq!(
+            document.to_string(),
+            "Host a\n  LocalForward 1 a:1\n  LocalForward 2 a:2\n  User y\n  \
+             IdentityFile \"/home/o'brien/id\"\n"
+        );
+    }
+
+    #[test]
+    fn option_that_is_switched_off_stays_with_its_host() {
+        let text = "Host a\n  User x\n  # Port 22\n# About b\nHost b\n  User y\n";
+        let mut document = Document::parse(text);
+        document.remove_host("b").unwrap();
+        assert_eq!(document.to_string(), "Host a\n  User x\n  # Port 22\n");
     }
 
     #[test]
