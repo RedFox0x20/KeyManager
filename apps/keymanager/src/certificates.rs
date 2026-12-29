@@ -9,6 +9,13 @@ use km_x509::manage::{Kind, Stored};
 use km_x509::store::Store;
 use km_x509::verify::{Outcome, Report, Revocation};
 
+/// Lifetime of a new root authority unless the user chooses another one.
+pub const ROOT_LIFETIME: &str = "10y";
+/// The same for an authority below another one.
+pub const BELOW_ROOT_LIFETIME: &str = "5y";
+/// The same for a certificate that is no authority.
+pub const LIFETIME: &str = "1y";
+
 /// Reads the last day of use. Unlike a key, a certificate has to end.
 pub fn last_second(text: &str) -> Result<u64, String> {
     dates::parse_expiry(text)?
@@ -100,6 +107,22 @@ pub fn state(stored: &Stored, all: &[Stored]) -> State {
         new("renewal is due", Severity::Attention)
     } else {
         new("valid", Severity::Fine)
+    }
+}
+
+/// Tells what is lost when something stored is deleted.
+pub const fn deletion(kind: Kind, has_key: bool) -> &'static str {
+    match (kind, has_key) {
+        (Kind::Authority, true) => {
+            "This deletes the private key and the record of revoked certificates. The authority \
+             can never issue or revoke anything again."
+        }
+        (Kind::Request, true) => {
+            "This deletes the request and its private key permanently. A certificate for it would \
+             be of no use."
+        }
+        (_, true) => "This deletes the certificate and its private key permanently.",
+        _ => "This deletes the copy of the certificate that is stored here.",
     }
 }
 

@@ -210,6 +210,33 @@ fn shortened_lifetime_is_mentioned() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("because its authority does"));
 }
 
+#[test]
+fn a_request_is_exported_in_both_forms_or_not_at_all() {
+    let home = Home::new();
+    let request = home.ok("request web --for www.example.org --no-passphrase");
+    assert_eq!(home.ok("export web"), request);
+    let binary = home.run("export web --der").stdout;
+    assert_eq!(binary.first(), Some(&0x30), "{binary:?}");
+    home.0.write("web.der", binary);
+    assert_eq!(home.json("inspect web.der")[0]["type"], "request");
+    std::fs::remove_file(home.0.path().join("data/certificates/web/request.pem")).unwrap();
+    let output = home.run("export web");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+}
+
+#[test]
+fn options_without_an_effect_are_refused() {
+    let home = Home::new();
+    let own = "self-signed web --for example.org --no-passphrase";
+    assert_eq!(
+        home.code(&format!("{own} --crl-url http://example.org/crl")),
+        Some(2)
+    );
+    home.ok(own);
+    let order = "acme issue site --for example.org --server https://127.0.0.1:1/dir";
+    assert_eq!(home.code(&format!("{order} --http-port 0")), Some(2));
+}
+
 /// Starts Pebble with a certificate from our own authority.
 fn pebble(home: &Home) -> Option<(Pebble, String)> {
     if !have_tools(&["pebble", "pebble-challtestsrv"]) {

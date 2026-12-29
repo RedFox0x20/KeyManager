@@ -3,7 +3,9 @@
 use super::output::lines;
 use super::passphrase::{self, Source};
 use super::{Context, Exit};
-use crate::certificates::{is_due, last_second, state};
+use crate::certificates::{
+    BELOW_ROOT_LIFETIME, LIFETIME, ROOT_LIFETIME, deletion, is_due, last_second, state,
+};
 use crate::messages::printable;
 use crate::{activity, dates};
 use anyhow::{Context as _, Result, bail};
@@ -60,8 +62,9 @@ pub enum Command {
         name: String,
         #[command(flatten)]
         contents: Contents,
-        #[command(flatten)]
-        lifetime: Lifetime,
+        /// A lifetime such as 90d, 6m or 3y, or the last day of use
+        #[arg(long, default_value = LIFETIME, value_parser = last_second)]
+        expires: u64,
         #[command(flatten)]
         key: KeyOptions,
     },
@@ -267,7 +270,8 @@ pub struct Order {
 #[derive(Debug, Args)]
 struct Proof {
     /// Answer the server at this port; port 80 must lead to it
-    #[arg(long, value_name = "PORT", default_value_t = 80)]
+    #[arg(long, value_name = "PORT", default_value_t = 80,
+        value_parser = clap::value_parser!(u16).range(1..))]
     http_port: u16,
     /// Listen only at this address
     #[arg(long, value_name = "ADDRESS")]
@@ -316,7 +320,7 @@ pub struct Contents {
 #[derive(Debug, Args)]
 pub struct Lifetime {
     /// A lifetime such as 90d, 6m or 3y, or the last day of use
-    #[arg(long, default_value = "1y", value_parser = last_second)]
+    #[arg(long, default_value = LIFETIME, value_parser = last_second)]
     expires: u64,
     /// Address where you publish the revocation list of the authority
     #[arg(long, value_name = "URL")]
@@ -611,7 +615,13 @@ impl KeyOptions {
 }
 
 impl Contents {
-    fn template(&self, lifetime: Option<&Lifetime>) -> Template {
+    /// For a certificate that an authority signs.
+    fn template_for(&self, lifetime: &Lifetime) -> Template {
+        self.template(lifetime.expires, lifetime.crl_url.clone())
+    }
+
+    /// `not_after` does not matter for a request.
+    fn template(&self, not_after: u64, revocation_list: Option<String>) -> Template {
         let mut usages = Vec::new();
         for usage in &self.usage {
             let usage = (*usage).into();
@@ -627,8 +637,8 @@ impl Contents {
             },
             names: self.names.clone(),
             usages,
-            not_after: lifetime.map_or(0, |lifetime| lifetime.expires),
-            revocation_list: lifetime.and_then(|lifetime| lifetime.crl_url.clone()),
+            not_after,
+            revocation_list,
         }
     }
 }
@@ -727,7 +737,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             key,
             unlock,
         } => {
-            let template = contents.template(Some(lifetime));
+            let template = contents.template_for(lifetime);
             template.check()?;
             key.check(Some(&template.usages), cx)?;
             store.check_free(name)?;
@@ -739,10 +749,10 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::SelfSigned {
             name,
             contents,
-            lifetime,
+            expires,
             key,
         } => {
-            let template = contents.template(Some(lifetime));
+            let template = contents.template(*expires, None);
             template.check()?;
             key.check(None, cx)?;
             session.create(name, key, "Created a self-signed certificate", |key| {
@@ -871,7 +881,11 @@ impl Session<'_> {
             country: country.clone(),
         };
         self.store.check_free(name)?;
-        let default = if issuer.is_some() { "5y" } else { "10y" };
+        let default = if issuer.is_some() {
+            BELOW_ROOT_LIFETIME
+        } else {
+            ROOT_LIFETIME
+        };
         let end = expires.map_or_else(|| last_second(default), Ok);
         let end = end.map_err(anyhow::Error::msg)?;
         let issuer = issuer
@@ -892,7 +906,7 @@ impl Session<'_> {
 
     /// Creates a key, and prints a request for a certificate.
     fn request(&self, name: &str, contents: &Contents, key: &KeyOptions) -> Result<()> {
-        let template = contents.template(None);
+        let template = contents.template(0, None);
         template.check()?;
         key.check(None, self.cx)?;
         self.store.check_free(name)?;
@@ -921,7 +935,7 @@ impl Session<'_> {
         unlock: &Unlock,
     ) -> Result<()> {
         let request = inspect::read_request(&read(file)?)?;
-        let mut template = contents.template(Some(lifetime));
+        let mut template = contents.template_for(lifetime);
         manage::fill_from_request(&mut template, &request)?;
         template.check()?;
         self.store.check_free(name)?;
@@ -1067,9 +1081,13 @@ impl Session<'_> {
             return self.cx.out.print(&*text, &text);
         }
         if entry.chain.is_empty() {
-            let request = manage::request_of(&self.store, name)?.unwrap_or_default();
+            let request = manage::request_of(&self.store, name)?
+                .with_context(|| format!("{name} has neither a certificate nor a request"))?;
             self.cx
                 .message("There is no certificate yet, so this is the request.");
+            if der {
+                return self.cx.out.raw(&inspect::read_request(request.as_bytes())?);
+            }
             return self.cx.out.print(&request, &request);
         }
         let first = inspect::read_certificates(entry.chain.as_bytes())?.swap_remove(0);
@@ -1086,12 +1104,9 @@ impl Session<'_> {
 
     fn delete(&self, name: &str) -> Result<()> {
         let stored = manage::find(&self.store, name)?;
-        let note = match stored.kind {
-            Kind::Authority => " It can never issue or revoke certificates again.",
-            _ => "",
-        };
-        self.cx
-            .confirm(&format!("Delete {name} with its private key?{note}"))?;
+        let has_key = stored.entry.private != PrivatePart::Missing;
+        let note = deletion(stored.kind, has_key);
+        self.cx.confirm(&format!("Delete {name}? {note}"))?;
         self.store.delete(name)?;
         self.record("Deleted a certificate", name);
         self.cx.message(&format!("Deleted {name}."));

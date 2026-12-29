@@ -1,7 +1,9 @@
 //! The dialogs that create, sign, store, export, revoke and delete.
 
 use super::{Places, load, scrolling, show_parts};
-use crate::certificates::{last_second, request_parts};
+use crate::certificates::{
+    BELOW_ROOT_LIFETIME, LIFETIME, ROOT_LIFETIME, deletion, last_second, request_parts,
+};
 use crate::dates;
 use crate::gui::pages::{Shared, parts};
 use crate::gui::widgets::{
@@ -24,9 +26,6 @@ use secrecy::SecretString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
-
-const ROOT_LIFETIME: &str = "10y";
-const BELOW_ROOT_LIFETIME: &str = "5y";
 
 /// What a form creates.
 pub enum Purpose {
@@ -211,7 +210,7 @@ impl Dialog {
             .flatten();
         let expires = match purpose {
             Purpose::Authority => ROOT_LIFETIME,
-            _ => "1y",
+            _ => LIFETIME,
         };
         Self::Create(Box::new(Form {
             purpose,
@@ -1050,14 +1049,7 @@ fn delete(
     places: &Places,
 ) -> Action {
     ui.heading(format!("Delete {name}?"));
-    ui.label(match (kind, has_key) {
-        (Kind::Authority, true) => {
-            "This deletes the private key and the record of revoked certificates. The authority \
-             can never issue or revoke anything again."
-        }
-        (_, true) => "This deletes the certificate and its private key permanently.",
-        _ => "This deletes the copy of the certificate that is stored here.",
-    });
+    ui.label(deletion(kind, has_key));
     let confirmed = !has_key || {
         text_field(ui, "Type the name to confirm", typed, "");
         typed.trim() == name
