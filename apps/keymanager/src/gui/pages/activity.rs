@@ -3,7 +3,7 @@
 use super::{Page, Shared, finish_work};
 use crate::cli::log::matches;
 use crate::dates;
-use crate::gui::widgets::{buttons, card, dialog, page_header, search_field};
+use crate::gui::widgets::{buttons, card, dialog, loaded, page_header, search_field};
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
 use egui::{Grid, RichText, Ui};
@@ -50,21 +50,8 @@ impl Activity {
             let log = log.clone();
             Task::spawn(ui.ctx(), move || log.entries().map_err(|e| e.to_string()))
         });
-        task.poll();
-        let entries = match task {
-            Task::Running(_) => {
-                ui.spinner();
-                return;
-            }
-            Task::Failed => {
-                ui.label("The list could not be read.");
-                return;
-            }
-            Task::Done(Err(error)) => {
-                ui.colored_label(ui.visuals().error_fg_color, error.as_str());
-                return;
-            }
-            Task::Done(Ok(entries)) => entries,
+        let Some(entries) = loaded(ui, task, "The list could not be read.") else {
+            return;
         };
         let mut reload = false;
         ui.horizontal_wrapped(|ui| {
