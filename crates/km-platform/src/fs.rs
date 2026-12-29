@@ -42,12 +42,37 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
     if path.is_dir() {
         return Ok(());
     }
+    let missing = path.ancestors().take_while(|folder| !folder.exists());
+    let missing: Vec<_> = missing.filter(|p| !p.as_os_str().is_empty()).collect();
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(path)?;
+    for folder in missing {
+        keep_names(folder_of(folder));
+    }
     restrict_to_owner(path)
+}
+
+/// The folder that contains a file.
+pub(crate) fn folder_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Makes sure that new names in a folder survive a power failure, which the
+/// contents of the files alone do not ensure.
+///
+/// Some disks cannot do this, and a folder may be closed to its owner. By now, the
+/// files have their names, so that is no failure.
+pub(crate) fn keep_names(folder: &Path) {
+    #[cfg(unix)]
+    let _ = std::fs::File::open(folder).and_then(|folder| folder.sync_all());
+    // Windows has no such request.
+    #[cfg(not(unix))]
+    let _ = folder;
 }
 
 /// Who may read a new file.
@@ -100,10 +125,6 @@ impl Staged {
             Existing::Replace => &target(path).map_err(io_error)?,
             Existing::Keep => path,
         };
-        let directory = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
         let mut builder = tempfile::Builder::new();
         builder.prefix(TEMPORARY);
         // Created with mode 0600 on Unix unless another one is requested, from
@@ -114,7 +135,7 @@ impl Staged {
         if access == Access::Default {
             builder.permissions(shared);
         }
-        let file = builder.tempfile_in(directory).map_err(io_error)?;
+        let file = builder.tempfile_in(folder_of(path)).map_err(io_error)?;
         if access == Access::Private {
             restrict_to_owner(file.path()).map_err(io_error)?;
         }
@@ -161,6 +182,7 @@ impl Staged {
                 }
             })?,
         };
+        keep_names(folder_of(&path));
         Ok(())
     }
 }
@@ -313,6 +335,22 @@ mod tests {
         let error = write_private(&path, b"new", Existing::Keep).unwrap_err();
         assert!(matches!(error, WriteError::Exists(_)), "{error}");
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_is_written_to_a_folder_that_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("inbox");
+        std::fs::create_dir(&folder).unwrap();
+        let allow = |mode| std::fs::set_permissions(&folder, PermissionsExt::from_mode(mode));
+        // Such a folder cannot be opened, so its names cannot be made permanent.
+        allow(0o300).unwrap();
+        let written = write_private(&folder.join("key"), b"new", Existing::Keep);
+        allow(0o700).unwrap();
+        written.unwrap();
+        assert_eq!(std::fs::read(folder.join("key")).unwrap(), b"new");
     }
 
     #[cfg(unix)]
