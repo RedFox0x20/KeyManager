@@ -364,3 +364,29 @@ fn ssh_key_typed_from_paper_needs_a_confirmation_among_those_of_ssh() {
     me.ok(&["--yes", "ssh", "claim", "id_a"]);
     me.ok(&["verify", "note.sig"]);
 }
+
+/// Without the record, the key of a stranger would count as the user's own.
+#[test]
+fn ssh_key_from_paper_is_not_saved_when_the_doubt_cannot_be_recorded() {
+    let home = Home::empty();
+    let args = ["ssh", "generate", "small", "--no-passphrase"];
+    home.ok(&[&args[..], &["--algorithm", "ed25519"]].concat());
+    home.ok(&["backup", "paper", "--ssh", "small", "-o", "page.html"]);
+    let html = String::from_utf8(home.read("page.html")).unwrap();
+    let (_, text) = html.split_once("<pre>").unwrap();
+    let me = Home::empty();
+    me.write("typed", text.split_once("</pre>").unwrap().0);
+    for folder in ["ssh", "data"] {
+        std::fs::create_dir(me.0.path().join(folder)).unwrap();
+    }
+    // A file takes the place of the folder with the records.
+    me.write("data/unconfirmed-ssh", "");
+    let output = me.run(&["backup", "from-paper", "typed", "-o", "ssh/id_a"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!me.exists("ssh/id_a"));
+    // Elsewhere, ssh does not use the key, and nothing is left behind.
+    std::fs::remove_file(me.0.path().join("data/unconfirmed-ssh")).unwrap();
+    me.ok(&["backup", "from-paper", "typed", "-o", "elsewhere"]);
+    let records = me.0.path().join("data/unconfirmed-ssh");
+    assert_eq!(std::fs::read_dir(records).map_or(0, Iterator::count), 0);
+}

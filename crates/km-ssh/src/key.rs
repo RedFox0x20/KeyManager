@@ -80,6 +80,16 @@ pub fn unlock(text: &[u8], passphrase: Option<&SecretString>) -> Result<PrivateK
         .map_err(|_| KeyError::WrongPassphrase)
 }
 
+/// Fingerprint of a private key, as the list of keys shows it. The passphrase
+/// is not needed.
+///
+/// # Errors
+/// Fails when the text is not an OpenSSH private key.
+pub fn fingerprint(text: &[u8]) -> Result<String, KeyError> {
+    let key = PrivateKey::from_openssh(text)?;
+    Ok(key.fingerprint(HashAlg::Sha256).to_string())
+}
+
 /// Description of a public key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicInfo {

@@ -287,19 +287,22 @@ pub fn write_paper(paths: &Paths, pages: &[Page], file: &Path, replace: bool) ->
 /// that nobody confirmed, among those that ssh uses.
 pub fn type_in(paths: &Paths, typed: &str, file: &Path, replace: bool) -> Result<bool> {
     let text = paper::read_listing(typed)?;
-    let own = own::own_ssh(paths)?;
-    write_private(file, text.as_bytes(), existing(replace))?;
-    let keys = km_ssh::store::KeyStore::new(paths.ssh()).list()?;
-    let new = keys.iter().find(|key| {
-        key.private != PrivatePart::Missing && is_same_file(&paths.ssh().join(&key.name), file)
-    });
-    let doubtful = new.filter(|key| !own.contains(&key.fingerprint));
-    if let Some(key) = doubtful {
-        own::doubt_ssh(paths, key)?;
-    }
+    let store = km_ssh::store::KeyStore::new(paths.ssh());
+    let key_here = || -> Result<_> {
+        let mut keys = store.list()?.into_iter();
+        Ok(keys.find(|key| is_same_file(&key.path, file)))
+    };
+    let mut fingerprints = Vec::new();
+    fingerprints.extend(km_ssh::key::fingerprint(text.as_bytes()).ok());
+    // Older formats are listed with the public key next to them.
+    fingerprints.extend(key_here()?.map(|key| key.fingerprint));
+    own::with_doubt(paths, &fingerprints, || {
+        Ok(write_private(file, text.as_bytes(), existing(replace))?)
+    })?;
     let subject = file.display().to_string();
     activity::record(paths, "Typed in a key from paper", &subject);
-    Ok(doubtful.is_some())
+    let key = key_here()?.filter(|key| key.private != PrivatePart::Missing);
+    Ok(key.is_some_and(|key| !own::is_own_ssh(paths, &key.fingerprint)))
 }
 
 /// What to do with the file for printing.
