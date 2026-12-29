@@ -8,6 +8,7 @@ use km_agent::gnupg;
 use km_agent::policy::{Approver, Policy, Purpose, Request};
 use km_agent::server::{self, Offer, Preferences, Setup};
 use km_core::algorithm::PgpProfile;
+use km_pgp::edit;
 use km_pgp::store::KeyStore;
 use km_testkit::{Sandbox, find_tool, have_tools};
 use secrecy::SecretString;
@@ -262,6 +263,29 @@ fn gpg_uses_our_key_after_one_question() {
     assert_eq!(questions.len(), 1);
     assert_eq!(questions[0].purpose, Purpose::OpenPgpDecrypt);
     assert_eq!(questions[0].program.as_deref(), Some("gpg"));
+}
+
+#[test]
+fn new_subkeys_work_without_starting_the_agent_again() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let id = agent.generate();
+    agent.decrypts(&id);
+    let store = KeyStore::new(agent.sandbox.path().join("openpgp"));
+    let passphrase = SecretString::from("secret");
+    let add = |key: &mut _, password: &_| edit::add_encryption_subkey(key, password, None);
+    store.edit(&id, Some(&passphrase), add).unwrap();
+    let public = store.export_public(&id).unwrap();
+    agent.gpg("--import", public.as_ref());
+    // The agent looks at the files again after two seconds.
+    std::thread::sleep(Duration::from_millis(2100));
+    agent.decrypts(&id);
+    assert_eq!(agent.unlocked(), 2);
+    agent.decrypts(&id);
+    agent.signs(&id);
+    assert_eq!(agent.unlocked(), 2);
 }
 
 #[test]

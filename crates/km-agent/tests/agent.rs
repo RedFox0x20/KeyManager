@@ -6,7 +6,7 @@ use km_agent::cards::ReadCards;
 use km_agent::client::{Client, ClientError};
 use km_agent::devices;
 use km_agent::policy::{Approval, Approver, Policy, Purpose, Request};
-use km_agent::server::{self, Offer, Preferences, Setup};
+use km_agent::server::{self, Offer, Preferences, ReadOffers, Setup};
 use km_core::algorithm::{PgpProfile, SshAlgorithm};
 use km_hardware::card::{
     self, CardAlgorithm, CardError, CardSource, NewCardKey, OpenCard, Pin, PinKind,
@@ -58,6 +58,8 @@ impl Approver for User {
 struct Extras {
     others: Vec<PathBuf>,
     offers: Vec<Offer>,
+    /// Finds offers that change, in place of those above.
+    find: Option<ReadOffers>,
     devices: Option<devices::Setup>,
     cards: Option<ReadCards>,
 }
@@ -121,6 +123,7 @@ impl Agent {
         let Extras {
             others,
             offers,
+            find,
             devices,
             cards,
         } = prepare(&sandbox);
@@ -137,7 +140,7 @@ impl Agent {
                 passed: None,
                 openpgp: keys,
                 others,
-                offers: Box::new(move || offers.clone()),
+                offers: find.unwrap_or_else(|| Box::new(move || offers.clone())),
                 devices,
                 cards,
                 gnupg: None,
@@ -1358,6 +1361,48 @@ fn forgotten_key_that_another_program_adds_keeps_its_time() {
     let held = client.status().unwrap().keys;
     assert!(held[0].policy.lifetime.unwrap() <= Duration::from_secs(1));
     wait_until("the time is over again", || agent.is_waiting());
+}
+
+#[test]
+fn renamed_file_of_a_key_is_found_again() {
+    if !have_tools(&["ssh-keygen"]) {
+        return;
+    }
+    let directory = Arc::new(Mutex::new(PathBuf::new()));
+    let place = Arc::clone(&directory);
+    let agent = Agent::launch(
+        move |sandbox| {
+            *directory.lock().unwrap() = sandbox.path().to_owned();
+            let offer = offer_locked(sandbox).remove(0);
+            Extras {
+                find: Some(Box::new(move || {
+                    let mut offer = offer.clone();
+                    let new = place.lock().unwrap().join("new");
+                    if let Offer::Ssh { file, .. } = &mut offer
+                        && new.exists()
+                    {
+                        *file = new;
+                    }
+                    vec![offer]
+                })),
+                ..Extras::default()
+            }
+        },
+        Preferences {
+            lifetime: Some(Duration::from_secs(3)),
+            ..Preferences::default()
+        },
+    );
+    agent.types(&["secret", "secret"]);
+    assert!(agent.signs("git"));
+    let file = |name: &str| agent.sandbox.path().join(name);
+    std::fs::rename(file("id"), file("new")).unwrap();
+    // Its secret stays until its time is over.
+    std::thread::sleep(Duration::from_millis(2100));
+    assert!(!agent.is_waiting());
+    wait_until("the time of the key is over", || agent.is_waiting());
+    assert!(agent.signs("git"));
+    assert_eq!(agent.unlocked().len(), 2);
 }
 
 #[test]

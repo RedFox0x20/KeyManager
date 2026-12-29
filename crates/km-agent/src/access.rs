@@ -87,6 +87,15 @@ impl Shared {
         let keys = keys.filter(|key| self.devices.is_some() || !key.needs_security_key());
         let keys = keys.collect();
         self.state().offer(keys);
+        // These may have changed as well, even if no keys are offered.
+        let added = self.state().added();
+        for id in added {
+            let entry = store.find(&id).map_err(|error| error.to_string());
+            let keys = entry.and_then(|e| Held::openpgp(&e, &store, has_cards, &policy));
+            for key in keys.unwrap_or_default() {
+                self.state().update(key);
+            }
+        }
         *last = Some(Instant::now());
     }
 

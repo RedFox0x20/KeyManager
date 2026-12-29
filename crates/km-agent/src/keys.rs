@@ -282,6 +282,8 @@ pub struct Held {
     pub openpgp: bool,
     /// The parts of an OpenPGP key that `GnuPG` can use.
     pub parts: Vec<Part>,
+    /// Fingerprints of all subkeys, which tell whether the key has changed.
+    subkeys: Vec<String>,
     /// The part that signs, if this is the entry for a card and it is there.
     signs_with: Option<String>,
     /// Parts on the card that open messages.
@@ -323,6 +325,8 @@ impl Held {
             let mut held = Self::new(id, name, fingerprint, algorithm, None, policy.clone());
             held.source = Some(source);
             held.expires = None;
+            let subkeys = entry.info.subkeys.iter();
+            held.subkeys = subkeys.map(|subkey| subkey.fingerprint.clone()).collect();
             held
         };
         let card_of = |part: &str| {
@@ -508,6 +512,7 @@ impl Held {
             algorithm: self.algorithm.clone(),
             openpgp: self.openpgp,
             parts: self.parts.clone(),
+            subkeys: self.subkeys.clone(),
             signs_with: self.signs_with.clone(),
             opens: self.opens.clone(),
             login: self.login.clone(),
@@ -538,6 +543,7 @@ impl Held {
             algorithm: algorithm.to_owned(),
             openpgp: false,
             parts: Vec::new(),
+            subkeys: Vec::new(),
             signs_with: None,
             opens: Vec::new(),
             login: None,
@@ -580,6 +586,28 @@ impl Held {
                 (new, old) => old.or(new),
             };
         }
+    }
+
+    /// Erases the secret.
+    fn forget(&mut self) {
+        self.secret = None;
+        self.expires = None;
+        self.approved.clear();
+        self.lapsed = true;
+    }
+
+    /// Takes over what has changed in the files since. The limits stay.
+    fn update(&mut self, new: Self) {
+        if self.subkeys != new.subkeys {
+            // The secret in memory lacks the new parts.
+            self.forget();
+        }
+        self.name = new.name;
+        self.source = new.source;
+        self.parts = new.parts;
+        self.subkeys = new.subkeys;
+        self.signs_with = new.signs_with;
+        self.opens = new.opens;
     }
 
     pub fn describe(&self) -> HeldKey {
@@ -637,10 +665,7 @@ impl State {
             if !which(key) {
                 return true;
             }
-            key.secret = None;
-            key.expires = None;
-            key.approved.clear();
-            key.lapsed = true;
+            key.forget();
             key.source.is_some()
         });
     }
@@ -726,16 +751,44 @@ impl State {
         found
     }
 
-    /// Brings the keys that wait for their first use up to date.
+    /// Brings the keys up to date with the files.
     pub fn offer(&mut self, offers: Vec<Held>) {
         let is_known = |key: &Held| offers.iter().any(|offer| offer.id == key.id);
         self.keys.retain(|key| !key.offered || is_known(key));
-        for offer in offers {
-            let is_here = self.keys.iter().any(|key| key.id == offer.id);
-            if !is_here && !self.removed.contains(&offer.fingerprint) {
+        for mut offer in offers {
+            if self.keys.iter().any(|key| key.id == offer.id) {
+                self.update(offer);
+            } else if !self.removed.contains(&offer.fingerprint) {
+                // A new subkey must not escape the limits of its key.
+                let mut own = self.keys.iter().filter(|key| !key.offered);
+                if let Some(whole) = own.find(|key| key.fingerprint == offer.fingerprint) {
+                    offer.policy = whole.policy.clone();
+                    offer.lapsed = whole.lapsed;
+                }
                 self.keys.push(offer);
             }
         }
+    }
+
+    /// Brings a key up to date if it is here.
+    pub fn update(&mut self, mut new: Held) {
+        let Some(key) = self.find(&new.id) else {
+            return;
+        };
+        if key.offered {
+            // Never used, so there is nothing to keep but this.
+            new.lapsed = key.lapsed;
+            *key = new;
+        } else {
+            key.update(new);
+        }
+    }
+
+    /// OpenPGP keys that the user added and that are stored here.
+    pub fn added(&self) -> BTreeSet<String> {
+        let keys = self.keys.iter();
+        let keys = keys.filter(|key| key.openpgp && !key.offered && key.source.is_some());
+        keys.map(|key| key.fingerprint.clone()).collect()
     }
 
     /// Adds a key from another program, which cannot lift limits.
