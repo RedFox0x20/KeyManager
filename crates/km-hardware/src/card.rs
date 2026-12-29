@@ -103,6 +103,18 @@ pub enum CardError {
     /// The stored keys could not be read or changed.
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// The card has a new key, whose public half would be lost.
+    #[error(
+        "{source}. The card has a new key, but its public half could not be stored here. Save the \
+         text below in a file, import it with `keymanager pgp import`, and then use `keymanager \
+         hardware pgp link`:\n\n{public}"
+    )]
+    NotStored {
+        /// What went wrong.
+        source: Box<CardError>,
+        /// The public half as text.
+        public: String,
+    },
     /// The passphrase does not open the key that should go to the card.
     #[error(transparent)]
     Key(#[from] km_pgp::key::KeyError),
@@ -464,7 +476,8 @@ impl CardInfo {
         self.slots.iter().find(|info| info.slot == slot)
     }
 
-    fn fingerprints(&self) -> impl Iterator<Item = &String> {
+    /// Fingerprints of the keys on the card.
+    pub fn fingerprints(&self) -> impl Iterator<Item = &String> {
         self.slots
             .iter()
             .filter_map(|slot| slot.fingerprint.as_ref())
@@ -628,14 +641,31 @@ fn read_slot(tx: &mut Card<Transaction<'_>>, slot: Slot) -> Result<SlotInfo, Car
     })
 }
 
+/// The cards that are plugged in.
+#[derive(Debug, Default)]
+pub struct Cards {
+    /// Those that answered.
+    pub readable: Vec<CardInfo>,
+    /// Names of the others, and what is wrong.
+    pub unreadable: Vec<(String, CardError)>,
+}
+
 /// Lists the cards that are plugged in.
 ///
 /// # Errors
-/// Fails when the system cannot look for cards or there is none.
-pub fn list(source: &dyn CardSource) -> Result<Vec<CardInfo>, CardError> {
-    let mut cards = Vec::new();
+/// Fails when the system cannot look for cards, or none can be read.
+pub fn list(source: &dyn CardSource) -> Result<Cards, CardError> {
+    let mut cards = Cards::default();
     for mut card in open_all(source)? {
-        cards.push(card.info()?);
+        match card.info() {
+            Ok(info) => cards.readable.push(info),
+            Err(error) => cards.unreadable.push((card.name, error)),
+        }
+    }
+    if cards.readable.is_empty()
+        && let Some((_, error)) = cards.unreadable.pop()
+    {
+        return Err(error);
     }
     Ok(cards)
 }
@@ -943,6 +973,19 @@ pub fn link(card: &CardInfo, store: &KeyStore) -> Result<Vec<KeyEntry>, StoreErr
         }
     }
     Ok(linked)
+}
+
+/// Explains how to keep a key that a card has just made, although its public
+/// half could not be stored. Nothing else can make that half again.
+#[must_use]
+pub fn not_stored(key: &SignedPublicKey, error: CardError) -> CardError {
+    match key.to_armored_string(ArmorOptions::default()) {
+        Ok(public) => CardError::NotStored {
+            source: Box::new(error),
+            public,
+        },
+        Err(_) => error,
+    }
 }
 
 /// Stores the public half of a key that a card has just made.

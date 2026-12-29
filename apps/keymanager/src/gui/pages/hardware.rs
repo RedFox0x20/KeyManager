@@ -17,7 +17,7 @@ use anyhow::Result;
 use egui::{ComboBox, Grid, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_hardware::card::{
-    CardAlgorithm, CardInfo, NewCardKey, OpenCard, Pin, PinKind, Slot, Touch, list, tries,
+    CardAlgorithm, CardInfo, NewCardKey, OpenCard, Pin, PinKind, Slot, Touch, tries,
 };
 use km_hardware::card_key::TouchNow;
 use km_hardware::fido::{FidoAlgorithm, NewFidoKey};
@@ -126,7 +126,7 @@ enum Dialog {
 #[derive(Default)]
 pub struct Hardware {
     keys: KeyList,
-    cards: Option<Task<Result<Vec<CardInfo>, String>>>,
+    cards: Option<Task<Result<cards::Found, String>>>,
     dialog: Option<Dialog>,
     work: Option<Work>,
     /// Whether the running work changes a card.
@@ -143,10 +143,6 @@ fn run(ui: &Ui, work: impl FnOnce() -> Result<String> + Send + 'static) -> Actio
     }))
 }
 
-fn look() -> Result<Vec<CardInfo>> {
-    Ok(list(&*cards::source()?)?)
-}
-
 impl Hardware {
     /// Reads everything again the next time the page is visible.
     pub fn refresh(&mut self) {
@@ -157,7 +153,7 @@ impl Hardware {
 
     fn look_for_cards(&mut self, ui: &Ui) {
         self.cards = Some(Task::spawn(ui.ctx(), || {
-            look().map_err(|error| format!("{error:#}"))
+            cards::list().map_err(|error| error.to_string())
         }));
     }
 
@@ -249,8 +245,11 @@ impl Hardware {
             Err(problem) => {
                 ui.colored_label(ui.visuals().warn_fg_color, problem);
             }
-            Ok(found) => {
-                for info in &found {
+            Ok(cards::Found { cards, problems }) => {
+                for problem in problems {
+                    ui.colored_label(ui.visuals().warn_fg_color, problem);
+                }
+                for info in &cards {
                     ui.separator();
                     let title = format!("{}  {}", printable(&info.manufacturer), info.name());
                     ui.label(RichText::new(title).strong());
