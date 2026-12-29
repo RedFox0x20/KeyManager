@@ -5,7 +5,7 @@ use super::passphrase::Source;
 use super::{Context, Exit};
 use crate::activity;
 use crate::files::{MinisignKeys, minisign_keys, private_state};
-use crate::messages::{Outcome, Report, with_extension};
+use crate::messages::{Outcome, Report, read_secret_text, with_extension};
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
 use km_files::PrivatePart;
@@ -16,7 +16,6 @@ use serde::Serialize;
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::PathBuf;
-use zeroize::Zeroizing;
 
 /// The default kind of key, Ed25519, is not post-quantum. SLH-DSA is, but
 /// minisign 0.12 and older cannot read it.
@@ -177,9 +176,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             no_passphrase,
         } => {
             keys.check_free(name)?;
-            let mut text = Zeroizing::new(String::new());
-            open(file)?
-                .read_to_string(&mut text)
+            let text = read_secret_text(open(file)?)
                 .with_context(|| format!("cannot read {}", file.display()))?;
             let secret = if is_protected(&text) {
                 Some(source.existing("Passphrase of the key: ", cx.batch)?)

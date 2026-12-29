@@ -19,6 +19,7 @@ use serde::Serialize;
 use std::fmt::Write as _;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 /// Whether a character controls the terminal, or changes the order in which the
 /// text around it is shown. The second kind can disguise a name or an address.
@@ -64,6 +65,45 @@ pub fn write_stdout(bytes: &[u8]) -> io::Result<()> {
     {
         stdout.write_all(bytes)?;
         stdout.flush()
+    }
+}
+
+/// Room that a read always gets. With at least this much, the buffers of the
+/// standard library pass the data through and keep no copy.
+const SPARE: usize = 8 * 1024;
+
+/// Reads a secret to its end. A buffer that grows by itself would leave copies
+/// in memory, so each one is wiped here when the next larger one replaces it.
+pub fn read_secret(mut input: impl Read) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut data = Zeroizing::new(vec![0; 8 * SPARE]);
+    let mut length = 0;
+    loop {
+        if data.len() - length < SPARE {
+            let mut larger = Zeroizing::new(vec![0; 2 * data.len()]);
+            larger[..length].copy_from_slice(&data[..length]);
+            data = larger;
+        }
+        match input.read(&mut data[length..]) {
+            Ok(0) => break,
+            Ok(count) => length += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    data.truncate(length);
+    Ok(data)
+}
+
+/// Like [`read_secret`], for text.
+pub fn read_secret_text(input: impl Read) -> io::Result<Zeroizing<String>> {
+    let mut data = read_secret(input)?;
+    match String::from_utf8(std::mem::take(&mut *data)) {
+        Ok(text) => Ok(Zeroizing::new(text)),
+        Err(error) => {
+            let problem = error.utf8_error();
+            drop(Zeroizing::new(error.into_bytes()));
+            Err(io::Error::new(io::ErrorKind::InvalidData, problem))
+        }
     }
 }
 
@@ -516,6 +556,33 @@ pub fn write_file<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gives a few bytes at a time, as a pipe does.
+    struct Pipe<'a>(&'a [u8]);
+
+    impl Read for Pipe<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            // With less room, the standard library keeps a copy of its own.
+            assert!(buffer.len() >= 8 * 1024, "{}", buffer.len());
+            let room = buffer.len().min(5000);
+            self.0.read(&mut buffer[..room])
+        }
+    }
+
+    #[test]
+    fn long_secret_is_read_completely_and_with_enough_room() {
+        for length in [0, 1, 64 * 1024 - 1, 64 * 1024, 300_000] {
+            let text = "0123456789".repeat(length / 10 + 1);
+            let text = &text[..length];
+            assert_eq!(
+                read_secret(Pipe(text.as_bytes())).unwrap()[..],
+                *text.as_bytes()
+            );
+            assert_eq!(*read_secret_text(Pipe(text.as_bytes())).unwrap(), text);
+        }
+        let error = read_secret_text(&b"\xff"[..]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 
     #[test]
     fn text_from_others_cannot_control_the_terminal() {

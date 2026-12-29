@@ -1,12 +1,13 @@
 //! `keymanager cert`: certificate authorities, certificates and requests.
 
+use super::message::open;
 use super::output::lines;
 use super::passphrase::{self, Source};
 use super::{Context, Exit};
 use crate::certificates::{
     BELOW_ROOT_LIFETIME, LIFETIME, ROOT_LIFETIME, deletion, is_due, last_second, state,
 };
-use crate::messages::printable;
+use crate::messages::{printable, read_secret_text};
 use crate::{activity, dates};
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
@@ -581,9 +582,7 @@ fn read(file: &Path) -> Result<Vec<u8>> {
 }
 
 fn read_text(file: &Path) -> Result<zeroize::Zeroizing<String>> {
-    let text = String::from_utf8(read(file)?);
-    let text = text.map_err(|_| anyhow::anyhow!("{} is not a text file", file.display()))?;
-    Ok(zeroize::Zeroizing::new(text))
+    read_secret_text(open(file)?).with_context(|| format!("cannot read {}", file.display()))
 }
 
 /// Everything that the commands need.

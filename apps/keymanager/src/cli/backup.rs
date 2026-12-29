@@ -1,5 +1,6 @@
 //! `keymanager backup`: encrypted backups, shares of a passphrase, and paper.
 
+use super::message::open;
 use super::output::lines;
 use super::passphrase::Source;
 use super::{Context, Exit};
@@ -8,7 +9,7 @@ use crate::backups::{
     refuse_same, share_pages, share_text, write_paper,
 };
 use crate::dates;
-use crate::messages::printable;
+use crate::messages::{printable, read_secret_text};
 use crate::own::SSH_HINT;
 use anyhow::{Context as _, Result, bail};
 use clap::{ArgGroup, Args, Subcommand};
@@ -18,7 +19,7 @@ use km_backup::{RECOVERY_TEXT, paper, passphrase};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Serialize, Serializer};
 use std::fmt::Write as _;
-use std::io::{BufRead, Read, Write as _};
+use std::io::{BufRead, Write as _};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -220,19 +221,8 @@ fn rows(shares: &[Share]) -> Vec<ShareRow> {
     shares.iter().map(row).collect()
 }
 
-/// Room for what people type. Text that grows leaves copies of a secret in
-/// memory.
-const TYPED: usize = 64 * 1024;
-
 fn read(file: &Path) -> Result<Zeroizing<String>> {
-    let mut text = Zeroizing::new(String::with_capacity(TYPED));
-    if file == Path::new("-") {
-        std::io::stdin().read_to_string(&mut text)
-    } else {
-        std::fs::File::open(file).and_then(|mut file| file.read_to_string(&mut text))
-    }
-    .with_context(|| format!("cannot read {}", file.display()))?;
-    Ok(text)
+    read_secret_text(open(file)?).with_context(|| format!("cannot read {}", file.display()))
 }
 
 /// Asks for one share after the other until there are enough.

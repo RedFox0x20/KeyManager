@@ -1,6 +1,7 @@
 //! The list of keys for age or minisign, with dialogs to change it.
 
 use crate::activity;
+use crate::contacts::{Advice, open_book};
 use crate::files::{age_keys, minisign_keys};
 use crate::gui::pages::parts::FileField;
 use crate::gui::pages::{Shared, finish_work};
@@ -35,6 +36,8 @@ pub struct Key {
     pub private: PrivatePart,
     /// What to give to other people.
     pub public: String,
+    /// What the user decided about a key that others can encrypt for.
+    pub advice: Advice,
 }
 
 impl Key {
@@ -66,8 +69,14 @@ impl Kind {
     fn list(self, paths: &Paths) -> Result<Vec<Key>> {
         Ok(match self {
             Self::Age => {
+                // The list works without the contacts. Encrypting reads them
+                // again and fails.
+                let contacts = open_book(paths).ok();
                 let keys = age_keys(paths).list()?.into_iter();
                 keys.map(|key| Key {
+                    advice: contacts
+                        .as_ref()
+                        .map_or(Advice::Fine, |book| Advice::for_age(book, &key)),
                     algorithm: key.algorithm().label().to_owned(),
                     strength: key.algorithm().strength(),
                     public: key.recipient.to_string(),
@@ -82,6 +91,7 @@ impl Kind {
                     algorithm: key.key.algorithm().label().to_owned(),
                     strength: key.key.algorithm().strength(),
                     public: key.key.line(),
+                    advice: Advice::Fine,
                     name: key.name,
                     private: key.private,
                 })

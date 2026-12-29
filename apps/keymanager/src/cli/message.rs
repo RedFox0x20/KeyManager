@@ -7,7 +7,7 @@ use super::{Context, Exit};
 use crate::activity::record;
 use crate::agent_keys::{self, Asking};
 use crate::cards;
-use crate::contacts::refuse_rejected;
+use crate::contacts::{Advice, open_book};
 use crate::messages::{
     DEFAULT_NAMESPACE, KnownKeys, Outcome, Report, can_sign_somehow, forged, keys_for, overall,
     printable, quantum_warning, with_extension, without_extension, write_file,
@@ -407,9 +407,12 @@ pub fn encrypt(args: &Encrypt, cx: &Context) -> Result<Exit> {
         .file(&args.file, Some(with_extension(&args.file, "pgp")), cx)?;
     let file = target.as_deref();
     let mut recipients = Vec::new();
+    let contacts = open_book(&cx.paths)?;
     for query in &args.recipients {
         let key = keys.find(query)?;
-        refuse_rejected(&cx.paths, &key.info.fingerprint)?;
+        if let Some(note) = Advice::for_pgp(&contacts, &key).note()? {
+            cx.message(&format!("note: {note}"));
+        }
         recipients.push(Recipient::new(&keys.public_key(&key.info.fingerprint)?)?);
     }
     if recipients.is_empty() && !args.password && args.password_file.is_none() {

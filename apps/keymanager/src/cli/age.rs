@@ -5,9 +5,11 @@ use super::output::lines;
 use super::passphrase::{self, Source};
 use super::{Context, Exit};
 use crate::activity;
+use crate::contacts::{Advice, open_book};
 use crate::files::{
     age_keys, decrypted_name, encrypt_path, encrypted_name, is_folder_name, private_state, unpack,
 };
+use crate::messages::read_secret_text;
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
 use km_files::PrivatePart;
@@ -20,7 +22,6 @@ use serde::Serialize;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use zeroize::Zeroizing;
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -220,9 +221,7 @@ fn show(key: &Entry, cx: &Context) -> Result<()> {
 
 fn import(args: &Import, keys: &Identities, cx: &Context) -> Result<Entry> {
     keys.check_free(&args.name)?;
-    let mut text = Zeroizing::new(String::new());
-    open(&args.file)?
-        .read_to_string(&mut text)
+    let text = read_secret_text(open(&args.file)?)
         .with_context(|| format!("cannot read {}", args.file.display()))?;
     let secret = if is_protected(&text) {
         Some(args.source.existing("Passphrase of the key: ", cx.batch)?)
@@ -243,6 +242,12 @@ fn audience(args: &Encrypt, keys: &Identities, cx: &Context) -> Result<Audience>
     }
     let mut recipients = Vec::new();
     for key in &args.recipients {
+        // Whoever types a whole key has it from somewhere else.
+        if let Ok(stored) = keys.get(key)
+            && let Some(note) = Advice::for_age(&open_book(&cx.paths)?, &stored).note()?
+        {
+            cx.message(&format!("note: {note}"));
+        }
         recipients.push(keys.recipient(key)?);
     }
     for file in &args.recipients_file {

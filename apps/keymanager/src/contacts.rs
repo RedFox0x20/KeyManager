@@ -3,7 +3,7 @@
 
 use crate::activity;
 use crate::dates;
-use crate::messages::{allowed_signers_file, printable};
+use crate::messages::{allowed_signers_file, printable, shell_quote};
 use crate::own::PGP_HINT;
 use anyhow::{Context as _, Result, bail};
 use km_agent::git::{Plan, Scope};
@@ -13,9 +13,10 @@ use km_discovery::forge;
 use km_discovery::keyserver::{self, Query};
 use km_discovery::server::Server;
 use km_discovery::wkd;
+use km_files::{PrivatePart, identities};
 use km_pgp::certificate::{self, Certificate};
 use km_pgp::info::{Status, now};
-use km_pgp::store::KeyStore;
+use km_pgp::store::{KeyEntry, KeyStore};
 use km_platform::fs::lock;
 use km_platform::paths::Paths;
 use km_ssh::key::{PublicInfo, describe_public};
@@ -386,15 +387,75 @@ pub fn allow_signing(paths: &Paths, name: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Stops the use of an OpenPGP key that the user rejected.
-pub fn refuse_rejected(paths: &Paths, fingerprint: &str) -> Result<()> {
-    let book = open_book(paths)?;
-    match book.owner(Kind::OpenPgp, fingerprint) {
-        Some((owner, key)) if key.trust == Trust::Rejected => bail!(
-            "you rejected the key {fingerprint} of {}, so nothing is encrypted for it",
-            printable(&owner.name)
-        ),
-        _ => Ok(()),
+/// What the user decided about a key that something is encrypted for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Advice {
+    /// The key is the user's own, or verified.
+    #[default]
+    Fine,
+    /// Nobody confirmed whose key it is. Says what that means.
+    Unverified(String),
+    /// The user decided against the key. Says why nothing is encrypted for it.
+    Rejected(String),
+}
+
+impl Advice {
+    /// What to tell the user before encrypting.
+    ///
+    /// # Errors
+    /// Fails for a rejected key.
+    pub fn note(self) -> Result<Option<String>> {
+        match self {
+            Self::Fine => Ok(None),
+            Self::Unverified(note) => Ok(Some(note)),
+            Self::Rejected(reason) => bail!(reason),
+        }
+    }
+
+    pub fn for_pgp(book: &Book, key: &KeyEntry) -> Self {
+        let (id, name) = (&key.info.fingerprint, key.info.name());
+        let advice = Self::new(book, (Kind::OpenPgp, id), name, key.own);
+        match advice {
+            Self::Unverified(note) if key.has_secret() => {
+                Self::Unverified(format!("{note} {PGP_HINT}"))
+            }
+            advice => advice,
+        }
+    }
+
+    /// For a stored key, which has a name that the user chose.
+    pub fn for_age(book: &Book, key: &identities::Entry) -> Self {
+        let is_own = key.private != PrivatePart::Missing;
+        let id = key.recipient.to_string();
+        Self::new(book, (Kind::Age, &id), &key.name, is_own)
+    }
+
+    /// `name` is the one on the key; the name of a contact is better.
+    fn new(book: &Book, (kind, id): (Kind, &str), name: &str, is_own: bool) -> Self {
+        let owner = book.owner(kind, id);
+        let name = printable(owner.map_or(name, |(owner, _)| &owner.name));
+        let how = match owner {
+            Some((_, key)) if key.trust == Trust::Rejected => {
+                return Self::Rejected(format!(
+                    "you rejected the {} key of {name}, so nothing is encrypted for it",
+                    kind.label()
+                ));
+            }
+            _ if is_own => return Self::Fine,
+            Some((_, key)) if key.trust == Trust::Verified => return Self::Fine,
+            Some(_) => format!(
+                "confirm it on the page Contacts or with `keymanager contacts trust {}`",
+                shell_quote(&name)
+            ),
+            None => "add it on the page Contacts and confirm it there, or use `keymanager \
+                     contacts import` and `keymanager contacts trust`"
+                .to_owned(),
+        };
+        Self::Unverified(format!(
+            "You have not verified that the {} key of {name} is theirs. If it is somebody else's, \
+             that person can read this. Compare the key with its owner, then {how}.",
+            kind.label()
+        ))
     }
 }
 

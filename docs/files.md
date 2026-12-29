@@ -14,6 +14,9 @@ A simple format for files and whole folders. New keys are hybrid.
     keymanager age decrypt photos.tar.age --unpack -o restored  # an existing folder
     keymanager age encrypt report.pdf --password
 
+If you have not verified the key of a recipient, a note says so. Add the key to
+[Contacts](contacts.md) and confirm it there. An `age1…` key that you type causes no note.
+
 The program `age` before version 1.3 cannot use the post-quantum keys. For it, create a key
 with `--algorithm x25519`.
 

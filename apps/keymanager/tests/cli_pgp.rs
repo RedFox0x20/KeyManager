@@ -156,6 +156,12 @@ fn secret_key_that_an_import_replaced_can_be_restored() {
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(message.contains(copy.path().to_str().unwrap()), "{message}");
     std::fs::copy(copy.path(), mine.0.path().join("previous")).unwrap();
+    // The old passphrase still opens the copy.
+    let change = ["passwd", "me", "--passphrase-file", "bad"];
+    let output = mine.run(&[&change[..], &["--new-passphrase-file", "pw"]].concat());
+    assert!(output.status.success(), "{output:?}");
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains(folder.to_str().unwrap()), "{message}");
     let refused = String::from_utf8(mine.run(&["delete", "me"]).stderr).unwrap();
     assert!(refused.contains("that an import replaced (1)"), "{refused}");
     mine.ok(&["delete", "me", "--yes"]);

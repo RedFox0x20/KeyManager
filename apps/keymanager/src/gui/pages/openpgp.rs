@@ -11,7 +11,7 @@ use crate::gui::widgets::{
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
-use crate::pgp_import::{copies_note, replaced_note, settle, unclaimed_note};
+use crate::pgp_import::{copies_note, old_passphrase_note, replaced_note, settle, unclaimed_note};
 use egui::{ComboBox, Grid, RichText, ScrollArea, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::PgpProfile;
@@ -953,12 +953,19 @@ fn change_passphrase(
         (_, true) => {
             let (store, id) = (places.store.clone(), key.info.fingerprint.clone());
             let (old, new) = (encrypted.then(|| old.take()), new.take());
+            let copies = store.clone();
             run(
                 ui,
                 places,
                 ("Changed a passphrase", key.info.name().to_owned()),
                 move || store.change_passphrase(&id, old.as_ref(), Some(&new)),
-                |key| format!("Changed the passphrase of {}.", name_of(&key)),
+                move |key| {
+                    let text = format!("Changed the passphrase of {}.", name_of(&key));
+                    match old_passphrase_note(&copies, &key.info.fingerprint) {
+                        Some(note) => format!("{text} {note}"),
+                        None => text,
+                    }
+                },
             )
         }
         _ => Action::None,
@@ -1141,5 +1148,60 @@ fn delete(ui: &mut Ui, key: &KeyEntry, typed: &mut String, places: &Places) -> A
             )
         }
         _ => Action::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Dialog, SecretInput};
+    use crate::gui::pages::Page;
+    use crate::gui::pages::testing::{open, wait};
+    use egui::Role;
+    use egui_kittest::kittest::Queryable;
+    use km_core::algorithm::PgpProfile;
+    use km_pgp::store::KeyStore;
+    use km_platform::paths::Paths;
+
+    #[test]
+    fn new_passphrase_reminds_of_copies_with_an_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let store = KeyStore::new(paths.openpgp());
+        let key = store
+            .generate(PgpProfile::GnupgCompatible, "Anna", None, None)
+            .unwrap();
+        let replaced = paths.openpgp().join("replaced");
+        std::fs::create_dir_all(&replaced).unwrap();
+        let copy = format!("{}-1.asc", key.info.fingerprint);
+        std::fs::write(replaced.join(copy), "older").unwrap();
+
+        let mut harness = open(Page::OpenPgp, paths);
+        harness.state_mut().openpgp.dialog = Some(Dialog::Passphrase {
+            key,
+            old: SecretInput::default(),
+            new: SecretInput::default(),
+            repeat: SecretInput::default(),
+        });
+        harness.run_steps(6);
+        for label in ["New passphrase", "Repeat the new passphrase"] {
+            let field = |h: &egui_kittest::Harness<'_, _>, text: Option<&str>| {
+                let field = h.get_by_role_and_label(Role::PasswordInput, label);
+                match text {
+                    Some(text) => field.type_text(text),
+                    None => field.focus(),
+                }
+            };
+            field(&harness, None);
+            harness.run_steps(2);
+            field(&harness, Some("secret"));
+            harness.run_steps(6);
+        }
+        harness
+            .get_by_role_and_label(Role::Button, "Change passphrase")
+            .click();
+        wait(&mut harness, |h| {
+            h.query_by_label_contains("Changed the passphrase of Anna. This computer still has")
+                .is_some()
+        });
     }
 }

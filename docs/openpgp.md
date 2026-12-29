@@ -31,7 +31,8 @@ If the new passphrase does not work, go back to the previous key:
     keymanager pgp import ~/previous.asc --mine
 
 Then delete `~/previous.asc`. Moving a key to a card or changing its passphrase does not touch
-these files.
+the files in `openpgp/replaced`. They still open with the passphrase that they had, and the
+program reminds you of them.
 
 ## Sign and verify
 

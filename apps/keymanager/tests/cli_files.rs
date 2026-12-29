@@ -99,6 +99,35 @@ fn age_file_travels_between_people() {
 }
 
 #[test]
+fn age_note_names_stored_recipients_that_nobody_verified() {
+    let (me, other) = (Home::new(), Home::new());
+    let public = other.ok("age generate other --algorithm x25519 --no-passphrase");
+    me.write("other.pub", &public);
+    me.ok("age generate me --no-passphrase");
+    me.ok("age import friend other.pub");
+    let encrypt = |recipient: &str| {
+        let output = me.run_with(&format!("--batch age encrypt - -r {recipient}"), b"hi");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let unverified = "not verified that the age key of";
+    let note = encrypt("friend");
+    assert!(note.contains(&format!("{unverified} friend")), "{note}");
+    // A key that was typed, and an own one.
+    let typed = String::from_utf8(public).unwrap();
+    assert!(!encrypt(typed.trim()).contains(unverified));
+    assert_eq!(encrypt("me"), "");
+    me.ok("contacts import Ben other.pub");
+    let note = encrypt("friend");
+    assert!(note.contains(&format!("{unverified} Ben")), "{note}");
+    me.ok("contacts trust Ben --yes");
+    assert!(!encrypt("friend").contains(unverified));
+    me.ok("contacts reject Ben");
+    assert_eq!(me.code("age encrypt note -r friend"), 1);
+    assert!(!me.path("note.age").exists());
+}
+
+#[test]
 fn age_explains_mixed_and_classical_recipients() {
     let me = Home::new();
     me.ok("age generate new --no-passphrase");
