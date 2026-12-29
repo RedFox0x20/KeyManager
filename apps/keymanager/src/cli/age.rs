@@ -194,11 +194,12 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             }
         }
         Command::Delete { name } => {
-            let key = keys.get(name)?;
-            let loss = if key.private == PrivatePart::Missing {
-                ""
-            } else {
+            // Also if its public file is lost.
+            let loss = if keys.private_path(name)?.exists() {
                 " Files encrypted for it can then not be opened any more."
+            } else {
+                keys.get(name)?;
+                ""
             };
             cx.confirm(&format!("Delete the age key {name} permanently?{loss}"))?;
             keys.delete(name)?;

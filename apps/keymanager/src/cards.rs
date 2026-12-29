@@ -12,7 +12,7 @@ use km_hardware::card::{
     self, CardError, CardInfo, CardSource, NewCardKey, OpenCard, Pin, Readers, Slot,
 };
 use km_hardware::card_key::{self, TouchNow};
-use km_hardware::fido::{Loaded, NewFidoKey, Prompts, SecurityKeys, is_security_key};
+use km_hardware::fido::{Loaded, LoadedKeys, NewFidoKey, Prompts, SecurityKeys, is_security_key};
 use km_pgp::info::now;
 use km_pgp::message::{Opener, Sealed, Signer, signing_parts};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
@@ -67,6 +67,24 @@ pub fn source() -> Result<Box<dyn CardSource>, CardError> {
         }
     }
     Ok(Box::new(Readers))
+}
+
+/// The cards that are plugged in.
+#[derive(Debug, Clone, Default)]
+pub struct Found {
+    pub cards: Vec<CardInfo>,
+    /// What is wrong with those that cannot be read.
+    pub problems: Vec<String>,
+}
+
+/// Looks for cards.
+pub fn list() -> Result<Found, CardError> {
+    let cards = card::list(&*source()?)?;
+    let tell = |(name, error)| format!("The card {name} cannot be read: {error}.");
+    Ok(Found {
+        problems: cards.unreadable.into_iter().map(tell).collect(),
+        cards: cards.readable,
+    })
 }
 
 /// Runs `ssh-keygen` for security keys, which asks for the PIN in this way.
@@ -204,7 +222,18 @@ pub fn load_fido(
     program: &SecurityKeys,
     passphrase: Option<&SecretString>,
 ) -> Result<Vec<Loaded>> {
-    let loaded = program.load(&SshKeyStore::new(paths.ssh()), passphrase)?;
+    settle_loaded(
+        paths,
+        program.load(&SshKeyStore::new(paths.ssh()), passphrase)?,
+    )
+}
+
+/// Records what was loaded, also if some keys are missing.
+fn settle_loaded(paths: &Paths, loaded: LoadedKeys) -> Result<Vec<Loaded>> {
+    let LoadedKeys {
+        keys: loaded,
+        error,
+    } = loaded;
     for key in loaded.iter().filter(|key| key.new) {
         let action = "Loaded an SSH key from a security key";
         activity::record(paths, action, &key.key.name);
@@ -213,7 +242,17 @@ pub fn load_fido(
     for key in &loaded {
         own::claim_ssh(paths, &key.key.fingerprint)?;
     }
-    Ok(loaded)
+    let Some(error) = error else {
+        return Ok(loaded);
+    };
+    if loaded.is_empty() {
+        return Err(error.into());
+    }
+    let names: Vec<_> = loaded.iter().map(|key| printable(&key.key.name)).collect();
+    Err(anyhow::Error::from(error).context(format!(
+        "only these keys of the device are here now: {}",
+        names.join(", ")
+    )))
 }
 
 /// Uses a card for the stored public keys that belong to it. Returns what to
@@ -250,8 +289,29 @@ pub fn generate(
     new: &NewCardKey,
     touch_now: &TouchNow,
 ) -> Result<KeyEntry> {
-    let key = card.generate(admin, user, new, &**touch_now)?;
-    let key = card::store_generated(&card.info()?, &key, &KeyStore::new(paths.openpgp()))?;
+    let before = card.info()?;
+    let key = match card.generate(admin, user, new, &**touch_now) {
+        Ok(key) => key,
+        Err(error) => {
+            let is_changed = card
+                .info()
+                .is_ok_and(|after| !after.fingerprints().eq(before.fingerprints()));
+            let error = anyhow::Error::from(error);
+            return Err(if is_changed {
+                error.context(
+                    "the card has new keys already, but they are of no use, because their public \
+                     half is not complete; create them again and replace those on the card",
+                )
+            } else {
+                error
+            });
+        }
+    };
+    let store = KeyStore::new(paths.openpgp());
+    let stored = card
+        .info()
+        .and_then(|info| card::store_generated(&info, &key, &store));
+    let key = stored.map_err(|error| card::not_stored(&key, error))?;
     activity::record(paths, "Created a key on a card", key.info.name());
     Ok(key)
 }
@@ -394,4 +454,74 @@ pub fn describe_security_key(key: &SecurityKey) -> String {
     };
     let purpose = printable(&key.application);
     format!("On a security key for `{purpose}`; {needs}.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use km_core::algorithm::SshAlgorithm;
+    use km_hardware::fido::FidoError;
+
+    #[test]
+    fn keys_that_were_loaded_before_an_error_belong_to_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let sent = SshKeyStore::new(dir.path().join("sent"));
+        let sent = sent.generate("rk", SshAlgorithm::Ed25519, "", None);
+        let key = own::import_ssh(&paths, &sent.unwrap().path, "rk").unwrap();
+        let id = key.fingerprint.clone();
+        assert!(!own::is_own_ssh(&paths, &id));
+        let loaded = LoadedKeys {
+            keys: vec![Loaded { key, new: true }],
+            error: Some(FidoError::NothingStored),
+        };
+        let error = settle_loaded(&paths, loaded).unwrap_err();
+        assert!(error.to_string().ends_with("here now: rk"), "{error}");
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(FidoError::NothingStored)
+        ));
+        assert!(own::is_own_ssh(&paths, &id));
+    }
+
+    #[cfg(feature = "offscreen")]
+    #[test]
+    fn a_move_that_stops_halfway_says_what_the_card_has() {
+        use km_core::algorithm::PgpProfile;
+        use km_hardware::simulation::SimulatedCards;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let keys = KeyStore::new(paths.openpgp());
+        let cards = SimulatedCards::new(&[1]);
+        let mut card = OpenCard::open(&cards, None).unwrap();
+        let info = card.info().unwrap();
+        let admin = Pin::new(SecretString::from("12345678"));
+        let mut move_parts = |name: &str, slots: &[Slot]| {
+            let profile = PgpProfile::GnupgCompatible;
+            let key = keys.generate(profile, name, None, None).unwrap();
+            let mut parts = movable(&keys, &key).unwrap();
+            parts.retain(|part| slots.contains(&part.slot));
+            let request = Move {
+                key: &key,
+                parts: &parts,
+                passphrase: None,
+                keep: false,
+                replace: false,
+            };
+            move_to_card(&paths, &mut card, &info, &admin, &request)
+        };
+        move_parts("First", &[Slot::Decryption]).unwrap();
+        let error = move_parts("Second", &[Slot::Signing, Slot::Decryption]).unwrap_err();
+        assert!(
+            error.to_string().starts_with("only the part for signing"),
+            "{error}"
+        );
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(CardError::SlotTaken(Slot::Decryption))
+        ));
+        let moved = keys.find("Second").unwrap();
+        assert_eq!(moved.on_card.len(), 1);
+    }
 }

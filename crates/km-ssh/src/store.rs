@@ -483,7 +483,10 @@ pub(crate) fn read_small(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
-pub(crate) fn is_private_key(text: &str) -> bool {
+/// Whether the text of a file is a private key in any of the formats that ssh
+/// reads, by its first line.
+#[must_use]
+pub fn is_private_key(text: &str) -> bool {
     text.trim_start()
         .lines()
         .next()

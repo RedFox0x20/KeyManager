@@ -10,8 +10,7 @@ use crate::{activity, dates};
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use km_hardware::card::{
-    CardAlgorithm, CardError, CardInfo, NewCardKey, OpenCard, Pin, PinKind, Slot, Touch, list,
-    tries,
+    CardAlgorithm, CardError, CardInfo, NewCardKey, OpenCard, Pin, PinKind, Slot, Touch, tries,
 };
 use km_hardware::card_key::TouchNow;
 use km_hardware::fido::{FidoAlgorithm, NewFidoKey, Prompts};
@@ -421,13 +420,19 @@ fn show(info: &CardInfo, cx: &Context) -> Result<()> {
 }
 
 fn list_cards(cx: &Context) -> Result<()> {
-    let found = match list(&*cards::source()?) {
-        Err(error @ (CardError::NoReader | CardError::NoCard)) => {
-            cx.message(&error.to_string());
-            Vec::new()
-        }
+    let cards::Found {
+        cards: found,
+        problems,
+    } = match cards::list() {
+        Err(error @ (CardError::NoReader | CardError::NoCard)) => cards::Found {
+            problems: vec![error.to_string()],
+            ..Default::default()
+        },
         found => found?,
     };
+    for problem in &problems {
+        cx.message(problem);
+    }
     let stored = KeyStore::new(cx.paths.openpgp()).list()?.keys;
     let rows: Vec<_> = found.iter().map(|c| CardRow::new(c, &stored)).collect();
     cx.out

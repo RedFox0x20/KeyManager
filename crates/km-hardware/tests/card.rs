@@ -83,7 +83,9 @@ fn encrypt_to(store: &KeyStore, key: &KeyEntry) -> Vec<u8> {
 
 #[test]
 fn new_card_is_described_without_a_pin() {
-    let info = &card::list(&SimulatedCards::new(&[0x1234_5678])).unwrap()[0];
+    let info = &card::list(&SimulatedCards::new(&[0x1234_5678]))
+        .unwrap()
+        .readable[0];
     assert_eq!(info.name(), "FFFE:12345678");
     assert_eq!(info.version, "3.4");
     assert_eq!((info.user_tries, info.admin_tries), (3, 3));

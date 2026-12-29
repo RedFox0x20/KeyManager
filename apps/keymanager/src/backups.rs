@@ -16,6 +16,7 @@ use km_ssh::authority::Authorities;
 use km_ssh::key::KeyError;
 use km_ssh::store::PrivatePart;
 use secrecy::{ExposeSecret, SecretString};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use zeroize::Zeroizing;
@@ -67,7 +68,7 @@ pub fn check_outputs(backup: &Path, paper: Option<&Path>) -> Result<()> {
     }
 }
 
-/// Makes a backup of everything and reads it again to be sure that it works.
+/// Makes a backup of everything.
 pub fn create(
     paths: &Paths,
     passphrase: &SecretString,
@@ -76,7 +77,6 @@ pub fn create(
 ) -> Result<Created> {
     let places = Places::of(paths);
     let created = km_backup::archive::create(&places, passphrase, file, existing(replace))?;
-    Backup::open(file, passphrase).context("the new backup cannot be read again")?;
     activity::record(paths, activity::BACKED_UP, &file.display().to_string());
     Ok(created)
 }
@@ -332,6 +332,28 @@ pub fn write_paper(paths: &Paths, pages: &[Page], file: &Path, replace: bool) ->
     Ok(())
 }
 
+/// Whether ssh would find this file among its keys, also through links.
+fn is_used_by_ssh(paths: &Paths, file: &Path) -> Result<bool> {
+    let folder = paths.ssh();
+    let real = file.canonicalize().or_else(|_| std::path::absolute(file))?;
+    if real
+        .parent()
+        .is_some_and(|parent| is_same_file(parent, folder))
+    {
+        return Ok(true);
+    }
+    let entries = match std::fs::read_dir(folder) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        entries => entries.with_context(|| format!("cannot read {}", folder.display()))?,
+    };
+    for entry in entries {
+        if is_same_file(&entry?.path(), file) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Saves a key that someone typed from paper. Returns whether it is an SSH key
 /// that nobody confirmed, among those that ssh uses.
 pub fn type_in(paths: &Paths, typed: &str, file: &Path, replace: bool) -> Result<bool> {
@@ -341,11 +363,18 @@ pub fn type_in(paths: &Paths, typed: &str, file: &Path, replace: bool) -> Result
         let mut keys = store.list()?.into_iter();
         Ok(keys.find(|key| is_same_file(&key.path, file)))
     };
-    let mut fingerprints = Vec::new();
-    fingerprints.extend(km_ssh::key::fingerprint(text.as_bytes()).ok());
-    // Older formats are listed with the public key next to them.
-    fingerprints.extend(key_here()?.map(|key| key.fingerprint));
-    own::with_doubt(paths, &fingerprints, || {
+    let fingerprint = km_ssh::key::fingerprint(text.as_bytes()).ok();
+    if fingerprint.is_none() && km_ssh::store::is_private_key(&text) && is_used_by_ssh(paths, file)?
+    {
+        // Without the fingerprint, no doubt can be recorded, and the key would
+        // count as the user's own as soon as its public key is next to it.
+        bail!(
+            "this key has an older format, which does not tell whose key it is; save it in another \
+             folder, convert it there with `ssh-keygen -p -f FILE`, and import it on the page SSH \
+             keys or with `keymanager ssh import`"
+        );
+    }
+    own::with_doubt(paths, fingerprint.as_slice(), || {
         Ok(write_private(file, text.as_bytes(), existing(replace))?)
     })?;
     let subject = file.display().to_string();

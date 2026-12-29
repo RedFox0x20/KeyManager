@@ -146,6 +146,13 @@ impl Staged {
         })
     }
 
+    /// Where the contents are until the file gets its final name, to read them
+    /// again before that.
+    #[must_use]
+    pub fn temporary_path(&self) -> &Path {
+        self.file.path()
+    }
+
     /// Closes the file without giving it its final name, which is the second
     /// part of the result.
     pub(crate) fn close(self) -> Result<(tempfile::TempPath, PathBuf), WriteError> {

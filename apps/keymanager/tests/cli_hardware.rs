@@ -264,6 +264,49 @@ fn a_reset_needs_the_serial_number_and_a_confirmation() {
 }
 
 #[test]
+fn a_card_that_cannot_be_read_does_not_hide_the_others() {
+    let home = Home::with_card_key();
+    let mut cards: Value = serde_json::from_slice(&home.read("card.json")).unwrap();
+    let mut broken = cards[0].clone();
+    broken["serial"] = 7.into();
+    broken["keys"][0]["fingerprint"] = Value::Array(vec![1.into()]);
+    cards.as_array_mut().unwrap().insert(0, broken);
+    home.write("card.json", cards.to_string());
+    let output = home.run(&["hardware", "list"]);
+    assert!(output.status.success(), "{output:?}");
+    let list = String::from_utf8(output.stdout).unwrap();
+    assert!(list.contains("12345678"), "{list}");
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("00000007 cannot be read"), "{message}");
+
+    // Without any other card, there is nothing to list.
+    cards.as_array_mut().unwrap().truncate(1);
+    home.write("card.json", cards.to_string());
+    assert_eq!(home.code(&["hardware", "list"]), 1);
+}
+
+#[test]
+fn a_new_key_on_the_card_is_not_lost_when_it_cannot_be_stored() {
+    let home = Home::new();
+    std::fs::create_dir(home.0.path().join("data")).unwrap();
+    // A file takes the place of the folder for the keys.
+    home.write("data/openpgp", "");
+    let pins = ["--pin-file", "pin", "--admin-pin-file", "admin"];
+    let output = home.run(&[&["hardware", "pgp", "generate", NAME][..], &pins].concat());
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("The card has a new key"), "{message}");
+    // The message has all that is needed.
+    let start = message.find("-----BEGIN PGP PUBLIC KEY BLOCK").unwrap();
+    home.write("alice.asc", &message[start..]);
+    std::fs::remove_file(home.0.path().join("data/openpgp")).unwrap();
+    home.ok(&["pgp", "import", "alice.asc"]);
+    home.ok(&["hardware", "pgp", "link"]);
+    home.ok(&["sign", "note", "--passphrase-file", "pin"]);
+    home.ok(&["verify", "note.asc"]);
+}
+
+#[test]
 fn a_missing_card_and_a_missing_service_are_explained() {
     let home = Home::with_card_key();
     home.write("card.json", "[]");
@@ -393,6 +436,30 @@ fn the_window_opens_a_message_with_the_card() {
         // Only there once the text was decrypted.
         "click:Clear",
     ]);
+}
+
+#[test]
+fn the_page_to_print_does_not_replace_its_key_in_the_window() {
+    let home = Home::new();
+    let generate = ["ssh", "generate", "id", "--no-passphrase"];
+    home.ok(&[&generate[..], &["--algorithm", "ed25519"]].concat());
+    let key = home.read("ssh/id");
+    let steps = |file: &str| {
+        let output = format!("type:{file}");
+        home.window(&[
+            "click:Backup",
+            "click:Page to write",
+            "key:Ctrl+A",
+            &output,
+            "click:Replace the page if there is one",
+            "click:Make page",
+        ]);
+    };
+    steps(home.0.path().join("ssh/id").to_str().unwrap());
+    assert_eq!(home.read("ssh/id"), key);
+    // The same steps make a page elsewhere.
+    steps(home.0.path().join("page.html").to_str().unwrap());
+    assert!(home.read("page.html").starts_with(b"<!DOCTYPE html>"));
 }
 
 #[test]

@@ -64,6 +64,9 @@ pub enum BackupError {
     /// Other files would be lost.
     #[error("these files exist already with other contents: {}", .0.join(", "))]
     Exists(Vec<String>),
+    /// A new backup does not work, and an older one stays.
+    #[error("the new backup cannot be read again, so it was not saved: {0}")]
+    Unreadable(Box<BackupError>),
     /// Encryption failed.
     #[error(transparent)]
     Message(MessageError),
@@ -441,11 +444,11 @@ pub fn default_name() -> String {
 }
 
 /// Writes an encrypted backup of the folders to a file that only the owner can
-/// read.
+/// read. It is read again to be sure that it works, before it gets its name.
 ///
 /// # Errors
 /// Fails when there is nothing to back up, the file exists and must stay, or
-/// something cannot be read or written.
+/// something cannot be read or written. An older backup is intact then.
 pub fn create(
     places: &Places,
     passphrase: &SecretString,
@@ -476,6 +479,9 @@ pub fn create(
         ..Options::default()
     };
     message::encrypt(&options, &archive[..], &mut output).map_err(BackupError::Message)?;
+    // Before it replaces an older backup, which would still work.
+    Backup::open(output.temporary_path(), passphrase)
+        .map_err(|error| BackupError::Unreadable(Box::new(error)))?;
     output.commit()?;
     Ok(Created {
         files,

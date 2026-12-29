@@ -172,6 +172,15 @@ pub struct Loaded {
     pub new: bool,
 }
 
+/// What became of the keys on a security key.
+#[derive(Debug, Default)]
+pub struct LoadedKeys {
+    /// The keys that are here now.
+    pub keys: Vec<Loaded>,
+    /// Why others are missing.
+    pub error: Option<FidoError>,
+}
+
 /// Whether a private key works only together with a security key.
 #[must_use]
 pub fn is_security_key(key: &PrivateKey) -> bool {
@@ -314,7 +323,7 @@ impl SecurityKeys {
     }
 
     /// Loads the keys that are stored on a security key. The new files get the
-    /// passphrase.
+    /// passphrase. A key that cannot be stored does not stop the others.
     ///
     /// # Errors
     /// Fails when no security key is there, it holds no keys, or the PIN is
@@ -323,7 +332,7 @@ impl SecurityKeys {
         &self,
         store: &KeyStore,
         passphrase: Option<&SecretString>,
-    ) -> Result<Vec<Loaded>, FidoError> {
+    ) -> Result<LoadedKeys, FidoError> {
         let directory = private_directory()?;
         self.run(
             directory.path(),
@@ -337,10 +346,7 @@ impl SecurityKeys {
         if files.is_empty() {
             return Err(FidoError::NothingStored);
         }
-        files
-            .iter()
-            .map(|file| store_loaded(store, file, passphrase))
-            .collect()
+        Ok(store_all(store, &files, passphrase))
     }
 
     /// Signs data in the format of `ssh-keygen -Y`.
@@ -400,6 +406,17 @@ fn file_name(file: &Path) -> String {
         .collect()
 }
 
+fn store_all(store: &KeyStore, files: &[PathBuf], passphrase: Option<&SecretString>) -> LoadedKeys {
+    let mut loaded = LoadedKeys::default();
+    for file in files {
+        match store_loaded(store, file, passphrase) {
+            Ok(key) => loaded.keys.push(key),
+            Err(error) => loaded.error = loaded.error.or(Some(error)),
+        }
+    }
+    loaded
+}
+
 fn store_loaded(
     store: &KeyStore,
     file: &Path,
@@ -428,6 +445,21 @@ fn store_loaded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_that_cannot_be_stored_does_not_stop_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = KeyStore::new(dir.path().join("from"));
+        let algorithm = km_core::algorithm::SshAlgorithm::Ed25519;
+        let good = from.generate("good", algorithm, "", None).unwrap();
+        let bad = dir.path().join("bad");
+        std::fs::write(&bad, "no key").unwrap();
+        let store = KeyStore::new(dir.path().join("ssh"));
+        let loaded = store_all(&store, &[bad, good.path], None);
+        assert_eq!(loaded.keys.len(), 1);
+        assert_eq!(loaded.keys[0].key.fingerprint, good.fingerprint);
+        assert!(loaded.error.is_some());
+    }
 
     #[test]
     fn messages_of_openssh_are_explained() {
