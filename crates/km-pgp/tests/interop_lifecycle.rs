@@ -333,3 +333,33 @@ fn gnupg_reports_a_post_quantum_key_as_an_error() {
     let result = gnupg.import(public.as_bytes());
     assert!(result.is_err() || gnupg.list().unwrap().is_empty());
 }
+
+/// A new directory of GnuPG has this setting. Then `gpg` needs another service
+/// than its agent, which must not be started.
+#[test]
+fn gnupg_with_a_key_service_works_without_its_agent() {
+    if !have_tools(&["gpg", "gpgconf", "gpg-agent"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    sandbox.write("common.conf", "use-keyboxd\n");
+    let store = KeyStore::new(sandbox.path().join("openpgp"));
+    let key = store
+        .generate(PgpProfile::GnupgCompatible, "Me", None, None)
+        .unwrap();
+    let id = key.info.fingerprint;
+    let gnupg = Gnupg::new(Some(sandbox.path().to_owned())).without_agent();
+    let listed = gnupg.list();
+    let imported = gnupg.import(store.export_public(&id).unwrap().as_ref());
+    let trusted = gnupg.trust_as_own(&id);
+    let after = gnupg.list();
+    let has_agent = gnupg.agent().unwrap().socket.exists();
+    let home = sandbox.path().display().to_string();
+    let stop = ["--homedir", &home, "--kill", "all"];
+    sandbox.run("gpgconf", &stop, b"");
+    assert_eq!(listed.unwrap(), []);
+    imported.unwrap();
+    trusted.unwrap();
+    assert_eq!(after.unwrap()[0].fingerprint, id);
+    assert!(!has_agent, "the agent was started");
+}

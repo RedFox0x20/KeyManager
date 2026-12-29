@@ -67,7 +67,7 @@ impl Gnupg {
         self
     }
 
-    fn command(&self) -> Command {
+    fn command(&self, arguments: &[&str]) -> Command {
         let mut command = background_command("gpg");
         command.args(["--batch", "--no-tty", "--quiet"]);
         if let Some(home) = &self.home {
@@ -76,7 +76,44 @@ impl Gnupg {
         if self.without_agent {
             command.arg("--no-autostart");
         }
+        command.args(arguments);
         command
+    }
+
+    /// Runs `gpg`, which also needs its key service if the user has that. With
+    /// the agent, we also kept it from being started.
+    fn gpg(&self, command: impl Fn() -> Command, input: &[u8]) -> Result<Vec<u8>, GnupgError> {
+        let result = Self::run(command(), input);
+        // GnuPG may have made this setting just now, in a new directory.
+        if result.is_err() && self.without_agent && self.uses_key_service() {
+            self.configuration(&["--launch", "keyboxd"])?;
+            return Self::run(command(), input);
+        }
+        result
+    }
+
+    fn uses_key_service(&self) -> bool {
+        let home = match &self.home {
+            Some(home) => Some(home.clone()),
+            None => self
+                .configuration(&["--list-dirs", "homedir"])
+                .ok()
+                .map(|home| PathBuf::from(home.trim_end())),
+        };
+        let settings = home.map(|home| std::fs::read_to_string(home.join("common.conf")));
+        settings.is_some_and(|text| {
+            text.is_ok_and(|text| text.lines().any(|line| line.trim() == "use-keyboxd"))
+        })
+    }
+
+    fn configuration(&self, arguments: &[&str]) -> Result<String, GnupgError> {
+        let mut command = background_command("gpgconf");
+        if let Some(home) = &self.home {
+            command.arg("--homedir").arg(home);
+        }
+        command.args(arguments);
+        let answer = Self::run(command, b"")?;
+        Ok(String::from_utf8_lossy(&answer).into_owned())
     }
 
     /// Finds out where GnuPG has its agent.
@@ -84,17 +121,8 @@ impl Gnupg {
     /// # Errors
     /// Fails when GnuPG is missing or reports an error.
     pub fn agent(&self) -> Result<AgentPlace, GnupgError> {
-        let ask = |arguments: &[&str]| {
-            let mut command = background_command("gpgconf");
-            if let Some(home) = &self.home {
-                command.arg("--homedir").arg(home);
-            }
-            command.args(arguments);
-            let answer = Self::run(command, b"")?;
-            Ok::<_, GnupgError>(String::from_utf8_lossy(&answer).into_owned())
-        };
-        let directories = ask(&["--list-dirs"])?;
-        let components = ask(&["--list-components"])?;
+        let directories = self.configuration(&["--list-dirs"])?;
+        let components = self.configuration(&["--list-components"])?;
         let find = |text: &str, name: &str, field| {
             let mut lines = text.lines().map(|line| line.split(':'));
             let mut line = lines.find(|line| line.clone().next() == Some(name))?;
@@ -115,10 +143,10 @@ impl Gnupg {
     /// # Errors
     /// Fails when GnuPG is missing or reports an error.
     pub fn trust_as_own(&self, fingerprint: &str) -> Result<(), GnupgError> {
-        let mut command = self.command();
-        command.arg("--import-ownertrust");
+        let command = || self.command(&["--import-ownertrust"]);
         // The number means `ultimate`.
-        Self::run(command, format!("{fingerprint}:6:\n").as_bytes()).map(drop)
+        self.gpg(command, format!("{fingerprint}:6:\n").as_bytes())
+            .map(drop)
     }
 
     fn run(mut command: Command, input: &[u8]) -> Result<Vec<u8>, GnupgError> {
@@ -161,11 +189,9 @@ impl Gnupg {
         if self.home.as_ref().is_some_and(|home| !home.exists()) {
             return Ok(Vec::new());
         }
-        let mut command = self.command();
-        command.args(["--with-colons", "--with-secret", "--list-keys"]);
-        Ok(parse_listing(&String::from_utf8_lossy(&Self::run(
-            command, b"",
-        )?)))
+        let command = || self.command(&["--with-colons", "--with-secret", "--list-keys"]);
+        let listing = self.gpg(command, b"")?;
+        Ok(parse_listing(&String::from_utf8_lossy(&listing)))
     }
 
     /// Copies a public key out of the keyring.
@@ -173,9 +199,8 @@ impl Gnupg {
     /// # Errors
     /// Fails when GnuPG does not have the key.
     pub fn export_public(&self, fingerprint: &str) -> Result<Vec<u8>, GnupgError> {
-        let mut command = self.command();
-        command.args(["--export", "--", fingerprint]);
-        found(Self::run(command, b"")?)
+        let command = || self.command(&["--export", "--", fingerprint]);
+        found(self.gpg(command, b"")?)
     }
 
     /// Copies a secret key out of the keyring. The copy has the same
@@ -188,15 +213,18 @@ impl Gnupg {
         fingerprint: &str,
         passphrase: Option<&SecretString>,
     ) -> Result<SecretString, GnupgError> {
-        let mut command = self.command();
-        // Otherwise GnuPG would open a window of its own.
-        command.args(["--pinentry-mode", "loopback", "--passphrase-fd", "0"]);
-        command.args(["--armor", "--export-secret-keys", "--", fingerprint]);
+        let command = || {
+            // Otherwise GnuPG would open a window of its own.
+            let mut command =
+                self.command(&["--pinentry-mode", "loopback", "--passphrase-fd", "0"]);
+            command.args(["--armor", "--export-secret-keys", "--", fingerprint]);
+            command
+        };
         let passphrase = passphrase.map_or("", ExposeSecret::expose_secret);
         let mut input = zeroize::Zeroizing::new(String::with_capacity(passphrase.len() + 1));
         input.push_str(passphrase);
         input.push('\n');
-        let key = found(Self::run(command, input.as_bytes())?)?;
+        let key = found(self.gpg(command, input.as_bytes())?)?;
         String::from_utf8(key)
             .map(SecretString::from)
             .map_err(|_| GnupgError::Failed("the exported key is not text".to_owned()))
@@ -211,9 +239,7 @@ impl Gnupg {
         if let Some(home) = &self.home {
             km_platform::fs::create_private_dir(home)?;
         }
-        let mut command = self.command();
-        command.arg("--import");
-        Self::run(command, key).map(drop)
+        self.gpg(|| self.command(&["--import"]), key).map(drop)
     }
 }
 
