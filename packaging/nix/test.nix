@@ -189,6 +189,16 @@ pkgs.testers.runNixOSTest {
             replacement.fail(f"su -l alice -c 'XDG_RUNTIME_DIR=/run/user/1000 systemctl --user is-active {unit}'")
         assert "gpg` uses this agent" in bob("keymanager agent status")
 
+    with subtest("Without the socket for other computers, the rest works"):
+        extra = "$XDG_RUNTIME_DIR/gnupg/S.gpg-agent.extra"
+        bob("systemctl --user stop keymanager-agent-gnupg-extra.socket keymanager-agent.service")
+        bob(f"systemd-run --user --unit taken systemd-socket-activate --accept -l {extra} cat")
+        replacement.wait_until_succeeds("test -S /run/user/1000/gnupg/S.gpg-agent.extra")
+        bob("keymanager agent add --pgp Alice --passphrase-file pw")
+        assert bob("gpg --batch --decrypt sealed").strip() == "hello"
+        assert "on other computers cannot use it" in bob("keymanager agent status")
+        bob("systemctl --user stop taken.service")
+
     with subtest("The agent starts again when it is needed"):
         bob("keymanager agent stop")
         assert "asks for the passphrase" in bob("keymanager agent status")
