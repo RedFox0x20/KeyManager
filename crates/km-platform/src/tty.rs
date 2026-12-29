@@ -41,6 +41,11 @@ impl Chosen {
         })
     }
 
+    /// The name of the terminal.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Opens the terminal.
     ///
     /// # Errors
@@ -112,6 +117,14 @@ impl Tty {
             metadata.ctime().into(),
             metadata.ctime_nsec().into(),
         ])
+    }
+
+    /// Shows a text.
+    ///
+    /// # Errors
+    /// Fails when the terminal is gone.
+    pub fn show(&mut self, text: &str) -> io::Result<()> {
+        (&self.0).write_all(text.as_bytes())
     }
 
     /// Shows a text and waits for a line. Returns `None` when no answer comes in

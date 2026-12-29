@@ -16,6 +16,7 @@ use km_agent::client::{Client, ClientError, HeldKey};
 use km_agent::policy::{Approval, Policy};
 use km_agent::server::{Preferences, Setup};
 use km_core::settings::{Agent as AgentSettings, Settings};
+use km_pgp::message::works_here;
 use km_pgp::store::{KeyStore, SecretPart};
 use km_ssh::agent_client;
 use km_ssh::authority::certificate_for;
@@ -195,6 +196,8 @@ struct KeyRow<'a> {
     certificate: Option<&'a str>,
     /// Whether the passphrase is needed at the next use.
     waiting: bool,
+    /// The card, security key or token that has the secret.
+    device: Option<&'a str>,
     /// SSH fingerprints of the subkeys of an OpenPGP key that log in.
     logs_in_with: &'a [String],
 }
@@ -216,6 +219,7 @@ impl<'a> From<&'a HeldKey> for KeyRow<'a> {
             only: &key.policy.only,
             certificate: key.certificate.as_deref(),
             waiting: key.waiting,
+            device: key.device.as_deref(),
             logs_in_with: &key.logs_in_with,
         }
     }
@@ -314,10 +318,19 @@ fn add(args: &Add, client: &mut Client, cx: &Context) -> Result<()> {
     let name = match (&args.pgp, &args.name) {
         (Some(query), _) => {
             let key = KeyStore::new(cx.paths.openpgp()).find(query)?;
-            if key.secret == SecretPart::Missing {
+            if !key.has_secret() {
                 bail!("only the public part of this key is here");
             }
-            let passphrase = current_passphrase(&key, &args.source, cx)?;
+            let store = KeyStore::new(cx.paths.openpgp());
+            let is_here = key.secret != SecretPart::Missing
+                && works_here(&store.secret_key(&key.info.fingerprint)?);
+            let passphrase = if is_here {
+                current_passphrase(&key, &args.source, cx)?
+            } else if args.source.is_named() {
+                bail!("the agent asks for the PIN of the card itself, at the first use");
+            } else {
+                None
+            };
             client.add_pgp(&key.info.fingerprint, passphrase.as_ref(), policy)?;
             key.info.name().to_owned()
         }
@@ -536,6 +549,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 openpgp,
                 others,
                 offers,
+                devices: agent_process::devices(&cx.paths),
+                cards: Some(Box::new(crate::cards::source)),
                 #[cfg(unix)]
                 gnupg,
                 approver: Arc::new(user),

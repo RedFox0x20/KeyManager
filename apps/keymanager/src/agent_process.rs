@@ -2,11 +2,11 @@
 
 use anyhow::{Context as _, Result, bail};
 use km_agent::client::{Client, ClientError};
+use km_agent::devices;
 use km_agent::server::Offer;
 use km_core::settings::Settings;
-use km_pgp::store::SecretPart;
 use km_platform::paths::Paths;
-use km_platform::tools::background_command;
+use km_platform::tools::{background_command, find_program};
 use km_ssh::authority::certificate_for;
 use km_ssh::store::PrivatePart;
 use std::fs::File;
@@ -147,11 +147,22 @@ pub fn offers(paths: &Paths) -> Vec<Offer> {
     offers
 }
 
+/// How to reach security keys and tokens, if OpenSSH is installed.
+pub fn devices(paths: &Paths) -> Option<devices::Setup> {
+    // On Windows, its agent is a service of the system. One can join it.
+    let program = find_program("ssh-agent").filter(|_| cfg!(unix))?;
+    Some(devices::Setup {
+        program,
+        directory: paths.agent_socket().with_file_name("devices"),
+        provider: std::env::var("SSH_SK_PROVIDER").ok(),
+    })
+}
+
 fn ssh_offers(paths: &Paths) -> impl Iterator<Item = Offer> {
     let now = km_pgp::info::now();
     let keys = km_ssh::store::KeyStore::new(paths.ssh());
     let keys = keys.list().unwrap_or_default().into_iter();
-    keys.filter(|key| key.private != PrivatePart::Missing && key.security_key.is_none())
+    keys.filter(|key| key.private != PrivatePart::Missing)
         .map(move |key| Offer::Ssh {
             certificate: certificate_for(&key, now).map(|certificate| certificate.text),
             name: key.name,
@@ -164,7 +175,7 @@ fn openpgp_offers(paths: &Paths) -> impl Iterator<Item = Offer> {
     let keys = km_pgp::store::KeyStore::new(paths.openpgp());
     let keys = keys.list().unwrap_or_default().keys.into_iter();
     // An expired key still opens old messages.
-    keys.filter(|key| key.secret != SecretPart::Missing)
+    keys.filter(|key| key.has_secret())
         .map(|key| Offer::OpenPgp {
             name: key.info.name().to_owned(),
             fingerprint: key.info.fingerprint,

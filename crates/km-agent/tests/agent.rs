@@ -2,17 +2,24 @@
 #![cfg(unix)]
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
+use km_agent::cards::ReadCards;
 use km_agent::client::{Client, ClientError};
+use km_agent::devices;
 use km_agent::policy::{Approval, Approver, Policy, Purpose, Request};
 use km_agent::server::{self, Offer, Preferences, Setup};
 use km_core::algorithm::{PgpProfile, SshAlgorithm};
+use km_hardware::card::{
+    self, CardAlgorithm, CardError, CardSource, NewCardKey, OpenCard, Pin, PinKind,
+};
+use km_hardware::simulation::SimulatedCards;
+use km_pgp::store::KeyStore;
 use km_ssh::key::generate;
 use km_testkit::{Sandbox, have_tools};
 use secrecy::SecretString;
 use ssh_key::{HashAlg, LineEnding, PrivateKey};
 use std::path::PathBuf;
 use std::process::Output;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -46,6 +53,15 @@ impl Approver for User {
     }
 }
 
+/// What the agent has to work with, besides its own keys.
+#[derive(Default)]
+struct Extras {
+    others: Vec<PathBuf>,
+    offers: Vec<Offer>,
+    devices: Option<devices::Setup>,
+    cards: Option<ReadCards>,
+}
+
 struct Agent {
     sandbox: Sandbox,
     user: Arc<User>,
@@ -64,21 +80,50 @@ impl Agent {
 
     /// By default, the preferences leave the logind of the developer alone.
     fn start_as(prepare: impl FnOnce(&Sandbox) -> Vec<PathBuf>, preferences: Preferences) -> Self {
-        Self::launch(|sandbox| (prepare(sandbox), Vec::new()), preferences)
+        let prepare = |sandbox: &Sandbox| Extras {
+            others: prepare(sandbox),
+            ..Extras::default()
+        };
+        Self::launch(prepare, preferences)
     }
 
     /// Starts it with keys that it only knows.
     fn offering(prepare: impl FnOnce(&Sandbox) -> Vec<Offer>) -> Self {
-        let prepare = |sandbox: &Sandbox| (Vec::new(), prepare(sandbox));
+        let prepare = |sandbox: &Sandbox| Extras {
+            offers: prepare(sandbox),
+            ..Extras::default()
+        };
         Self::launch(prepare, Preferences::default())
     }
 
-    fn launch(
-        prepare: impl FnOnce(&Sandbox) -> (Vec<PathBuf>, Vec<Offer>),
-        preferences: Preferences,
-    ) -> Self {
+    /// Starts it with the help of OpenSSH for devices, which sees `environment`.
+    fn with_devices(environment: &str) -> Self {
+        let prepare = |sandbox: &Sandbox| {
+            let program = sandbox.path().join("ssh-agent");
+            let script = format!("#!/bin/sh\n{environment} exec ssh-agent \"$@\"\n");
+            sandbox.write("ssh-agent", script);
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+            std::fs::set_permissions(&program, mode).unwrap();
+            Extras {
+                devices: Some(devices::Setup {
+                    program,
+                    directory: sandbox.path().join("run/devices"),
+                    provider: std::env::var("KM_SK_DUMMY").ok(),
+                }),
+                ..Extras::default()
+            }
+        };
+        Self::launch(prepare, Preferences::default())
+    }
+
+    fn launch(prepare: impl FnOnce(&Sandbox) -> Extras, preferences: Preferences) -> Self {
         let sandbox = Sandbox::new();
-        let (others, offers) = prepare(&sandbox);
+        let Extras {
+            others,
+            offers,
+            devices,
+            cards,
+        } = prepare(&sandbox);
         let user = Arc::new(User::default());
         let (sender, ready) = mpsc::channel();
         let socket = sandbox.path().join("run/agent.sock");
@@ -93,6 +138,8 @@ impl Agent {
                 openpgp: keys,
                 others,
                 offers: Box::new(move || offers.clone()),
+                devices,
+                cards,
                 gnupg: None,
                 approver,
                 preferences: read,
@@ -223,6 +270,8 @@ fn setup_at(socket: PathBuf) -> Setup {
         openpgp: PathBuf::new(),
         others: Vec::new(),
         offers: Box::new(Vec::new),
+        devices: None,
+        cards: None,
         gnupg: None,
         approver: Arc::new(User::default()),
         preferences: Box::new(Preferences::default),
@@ -1030,6 +1079,178 @@ fn security_key_is_left_to_an_agent_that_can_use_it() {
     assert!(!run("ssh-add", &["id_sk"]).status.success());
 }
 
+/// A library that a test needs. `variable` names it.
+fn library(variable: &str) -> Option<String> {
+    let library = std::env::var(variable).ok();
+    let required = std::env::var_os("KM_REQUIRE_INTEROP").is_some_and(|value| value == "1");
+    assert!(library.is_some() || !required, "{variable} is not set");
+    library
+}
+
+/// Starts an agent that uses a security key in software, whose key is in the
+/// file `id_sk`.
+fn with_security_key() -> Option<Agent> {
+    let provider = library("KM_SK_DUMMY")?;
+    if !have_tools(&AGENT_TOOLS) {
+        return None;
+    }
+    let agent = Agent::with_devices("");
+    let make = ["-q", "-t", "ed25519-sk", "-N", "", "-f", "id_sk"];
+    let mut command = agent.sandbox.command("ssh-keygen");
+    let made = command.env("SSH_SK_PROVIDER", provider).args(make).output();
+    assert!(made.unwrap().status.success());
+    Some(agent)
+}
+
+fn sign_with(agent: &Agent, key: &str, namespace: &str) -> Output {
+    let arguments = format!("-Y sign -n {namespace} -f {key}");
+    agent.run("ssh-keygen", &arguments, b"data")
+}
+
+/// Checks a signature with the program of OpenSSH.
+fn is_signed(agent: &Agent, output: &Output, key: &str) -> bool {
+    let public = std::fs::read_to_string(agent.sandbox.path().join(key)).unwrap();
+    agent.sandbox.write("allowed", format!("me {public}"));
+    agent.sandbox.write("data.sig", &output.stdout);
+    let arguments = "-Y verify -n git -f allowed -I me -s data.sig";
+    let checked = agent.run("ssh-keygen", arguments, b"data");
+    output.status.success() && checked.status.success()
+}
+
+#[test]
+fn security_key_signs_within_its_limits() {
+    let Some(agent) = with_security_key() else {
+        return;
+    };
+    let text = std::fs::read(agent.sandbox.path().join("id_sk")).unwrap();
+    let key = PrivateKey::from_openssh(text).unwrap();
+    let policy = Policy {
+        approval: Approval::Ask,
+        ..only("git")
+    };
+    let mut client = agent.client();
+    client.add_ssh("id", &key, None, policy, None).unwrap();
+    let held = client.status().unwrap().keys.remove(0);
+    assert_eq!(held.device.as_deref(), Some("a security key"));
+
+    // Refused before the device is asked.
+    assert!(!sign_with(&agent, "id_sk.pub", "file").status.success());
+    assert_eq!(agent.questions(), 0);
+    assert!(!sign_with(&agent, "id_sk.pub", "git").status.success());
+    assert_eq!(agent.questions(), 1);
+    agent.user.agrees.store(true, Ordering::SeqCst);
+    let output = sign_with(&agent, "id_sk.pub", "git");
+    assert!(is_signed(&agent, &output, "id_sk.pub"), "{output:?}");
+    assert_eq!(agent.questions(), 2);
+    // Nobody else could reach the agent of OpenSSH.
+    let left = std::fs::read_dir(agent.sandbox.path().join("run/devices"));
+    assert_eq!(left.unwrap().count(), 0);
+}
+
+#[test]
+fn ssh_add_gives_us_a_security_key() {
+    let Some(agent) = with_security_key() else {
+        return;
+    };
+    let add = |provider: &str| {
+        let mut command = agent.sandbox.command("ssh-add");
+        command
+            .env("SSH_AUTH_SOCK", agent.socket())
+            .env("SSH_SK_PROVIDER", provider)
+            .args(["-c", "id_sk"]);
+        command.output().unwrap()
+    };
+    // One that OpenSSH would not load must not seem to be added.
+    assert!(!add("/tmp/other.so").status.success());
+    let provider = library("KM_SK_DUMMY").unwrap();
+    let added = add(&provider);
+    assert!(added.status.success(), "{added:?}");
+    agent.user.agrees.store(true, Ordering::SeqCst);
+    let output = sign_with(&agent, "id_sk.pub", "git");
+    assert!(is_signed(&agent, &output, "id_sk.pub"), "{output:?}");
+    // Asked by us, and not once more by OpenSSH.
+    assert_eq!(agent.questions(), 1);
+    assert!(agent.run("ssh-add", "-d id_sk", b"").status.success());
+    assert!(!sign_with(&agent, "id_sk.pub", "git").status.success());
+}
+
+/// Starts an agent with a PKCS#11 token in software, whose PIN is `123456`.
+fn with_token() -> Option<(Agent, String)> {
+    let library = library("KM_SOFTHSM")?;
+    if !have_tools(&["ssh-add", "ssh-agent", "openssl", "softhsm2-util"]) {
+        return None;
+    }
+    let agent = Agent::with_devices("SOFTHSM2_CONF=\"${0%/*}/softhsm.conf\"");
+    let sandbox = &agent.sandbox;
+    let tokens = sandbox.path().join("tokens");
+    std::fs::create_dir(&tokens).unwrap();
+    let settings = format!("directories.tokendir = {}\n", tokens.display());
+    sandbox.write("softhsm.conf", settings);
+    let make = "genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out key.pem";
+    let make: Vec<_> = make.split(' ').collect();
+    sandbox.run_ok("openssl", &make, b"");
+    for arguments in [
+        "--init-token --free --label test --so-pin 12345678 --pin 123456",
+        "--import key.pem --token test --label login --id A1 --pin 123456",
+    ] {
+        let mut command = sandbox.command("softhsm2-util");
+        command
+            .env("SOFTHSM2_CONF", sandbox.path().join("softhsm.conf"))
+            .args(arguments.split(' '));
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    Some((agent, library))
+}
+
+/// Runs `ssh-add` for a token. The answer to its question is `pin`.
+fn ssh_add_token(agent: &Agent, arguments: &[&str], pin: &str) -> bool {
+    let askpass = agent.sandbox.path().join("askpass");
+    agent
+        .sandbox
+        .write("askpass", format!("#!/bin/sh\necho {pin}\n"));
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(&askpass, mode).unwrap();
+    let mut command = agent.sandbox.command("ssh-add");
+    command
+        .env("SSH_AUTH_SOCK", agent.socket())
+        .env("SSH_ASKPASS", askpass)
+        .env("SSH_ASKPASS_REQUIRE", "force")
+        .args(arguments);
+    command.output().unwrap().status.success()
+}
+
+#[test]
+fn token_signs_until_it_is_removed() {
+    let Some((agent, library)) = with_token() else {
+        return;
+    };
+    assert!(!ssh_add_token(&agent, &["-s", &library], "654321"));
+    assert!(agent.client().status().unwrap().keys.is_empty());
+
+    assert!(ssh_add_token(&agent, &["-c", "-s", &library], "123456"));
+    let held = agent.client().status().unwrap().keys.remove(0);
+    assert_eq!(held.device, Some(format!("the token of {library}")));
+    assert_eq!(held.policy.approval, Approval::Ask);
+    let public = agent.run("ssh-add", "-L", b"").stdout;
+    agent.sandbox.write("token.pub", public);
+    assert!(!sign_with(&agent, "token.pub", "git").status.success());
+    agent.user.agrees.store(true, Ordering::SeqCst);
+    let output = sign_with(&agent, "token.pub", "git");
+    assert!(is_signed(&agent, &output, "token.pub"), "{output:?}");
+    assert_eq!(agent.questions(), 2);
+
+    // Adding it again works, and lifts no limit.
+    assert!(ssh_add_token(&agent, &["-s", &library], "123456"));
+    let held = agent.client().status().unwrap().keys;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].policy.approval, Approval::Ask);
+
+    assert!(ssh_add_token(&agent, &["-e", &library], ""));
+    assert!(agent.client().status().unwrap().keys.is_empty());
+    assert!(!sign_with(&agent, "token.pub", "git").status.success());
+}
+
 #[test]
 fn gnupg_key_logs_in_through_our_agent() {
     if !have_tools(&["ssh", "sshd", "gpg", "gpgconf", "gpg-connect-agent"]) {
@@ -1187,4 +1408,168 @@ fn openpgp_key_signs_digests_and_opens_messages() {
     assert_eq!(agent.unlocked(), [false]);
     let asked = &agent.user.unlocked.lock().unwrap()[0].0;
     assert_eq!(asked.purpose, Purpose::OpenPgpDecrypt);
+}
+
+/// A key that is only on a card, whose PIN is 123456.
+struct Card {
+    agent: Agent,
+    cards: SimulatedCards,
+    /// How often the agent used the card.
+    uses: Arc<AtomicUsize>,
+    store: KeyStore,
+    id: String,
+}
+
+fn pin(text: &str) -> Pin {
+    Pin::new(SecretString::from(text))
+}
+
+impl Card {
+    fn new(policy: Policy) -> Self {
+        let (cards, uses) = (SimulatedCards::new(&[1]), Arc::<AtomicUsize>::default());
+        let mut made = None;
+        let prepare = |sandbox: &Sandbox| {
+            let store = KeyStore::new(sandbox.path().join("openpgp"));
+            let mut card = OpenCard::open(&cards, None).unwrap();
+            let new = NewCardKey {
+                user_id: "Me <me@example.org>".to_owned(),
+                algorithm: CardAlgorithm::Curve25519,
+                replace: false,
+            };
+            let key = card.generate(&pin("12345678"), &pin("123456"), &new, &|| {});
+            let info = card.info().unwrap();
+            let entry = card::store_generated(&info, &key.unwrap(), &store).unwrap();
+            made = Some((store, entry.info.fingerprint));
+            let (cards, uses) = (cards.clone(), Arc::clone(&uses));
+            let read = move || -> Result<Box<dyn CardSource>, CardError> {
+                uses.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(cards.clone()))
+            };
+            Extras {
+                cards: Some(Box::new(read)),
+                ..Extras::default()
+            }
+        };
+        let agent = Agent::launch(prepare, Preferences::default());
+        let (store, id) = made.unwrap();
+        agent.client().add_pgp(&id, None, policy).unwrap();
+        Self {
+            agent,
+            cards,
+            uses,
+            store,
+            id,
+        }
+    }
+
+    fn signs(&self) -> Result<String, ClientError> {
+        self.agent.client().sign_pgp(&self.id, b"hello")
+    }
+
+    /// Opens a message with the help of the agent.
+    fn opens(&self) -> Vec<u8> {
+        use km_pgp::message::{Options, Recipient, Sealed, encrypt};
+        let public = self.store.public_key(&self.id).unwrap();
+        let options = Options {
+            recipients: vec![Recipient::new(&public).unwrap()],
+            ..Options::default()
+        };
+        let (mut sealed, mut opened) = (Vec::new(), Vec::new());
+        encrypt(&options, &b"secret text"[..], &mut sealed).unwrap();
+        let message = Sealed::read(&sealed[..]).unwrap();
+        let packets = message.packets_for(&public);
+        let mut client = self.agent.client();
+        let session = client.open_pgp_session_key(&self.id, &packets[0]).unwrap();
+        let openers = [km_pgp::remote::opener(session)];
+        message.open(&openers, &[], &[], &mut opened).unwrap();
+        opened
+    }
+}
+
+#[test]
+fn card_works_after_its_pin_was_asked_for_once() {
+    let card = Card::new(Policy::default());
+    let keys = card.agent.client().status().unwrap().keys;
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].device.as_deref(), Some("the card FFFE:00000001"));
+    assert!(keys[0].waiting && keys[0].opens && keys[0].signs_with.is_some());
+    assert_eq!(keys[0].logs_in_with.len(), 1);
+    assert_eq!(card.uses.load(Ordering::SeqCst), 0);
+
+    card.agent.types(&["654321", "123456"]);
+    let signature = card.signs().unwrap();
+    let public = [card.store.public_key(&card.id).unwrap()];
+    let checked = km_pgp::message::verify(signature.as_bytes(), || Ok(&b"hello"[..]), &public);
+    assert_eq!(checked.unwrap()[0].verdict, km_pgp::message::Verdict::Valid);
+    assert_eq!(card.opens(), b"secret text");
+    assert_eq!(card.agent.unlocked(), [false, true]);
+    let asked = card.agent.user.unlocked.lock().unwrap();
+    let tries = asked.iter().map(|(request, _)| {
+        let card = request.card.as_ref().unwrap();
+        assert_eq!(card.name, "FFFE:00000001");
+        card.tries
+    });
+    assert_eq!(tries.collect::<Vec<_>>(), [3, 2]);
+}
+
+#[test]
+fn card_logs_in_over_ssh() {
+    if !have_tools(&["ssh", "sshd", "ssh-add"]) {
+        return;
+    }
+    let card = Card::new(Policy::default());
+    let public = card.store.export_login(&card.id).unwrap();
+    let listed = card.agent.run("ssh-add", "-L", b"").stdout;
+    assert_eq!(listed, public.as_bytes());
+    card.agent.sandbox.write("id.pub", public);
+    card.agent.types(&["123456"]);
+    let output = log_in(&card.agent, "", "echo welcome");
+    assert_eq!(output.stdout, b"welcome\n", "{output:?}");
+}
+
+#[test]
+fn limits_apply_before_a_card_is_used() {
+    let ask = Policy {
+        approval: Approval::Ask,
+        ..Policy::default()
+    };
+    let card = Card::new(ask);
+    card.agent.types(&["123456"]);
+    assert!(card.signs().is_err());
+    assert_eq!(card.agent.questions(), 1);
+    let key = card.agent.run("ssh-add", "-L", b"").stdout;
+    card.agent.sandbox.write("id.pub", key);
+    card.agent.sandbox.write("message", "hello");
+    assert!(!card.agent.signs("git"));
+    card.agent.user.agrees.store(true, Ordering::SeqCst);
+    assert!(card.signs().is_ok());
+}
+
+#[test]
+fn agent_does_not_block_a_card() {
+    let card = Card::new(Policy::default());
+    card.agent.types(&["654321", "654321", "654321"]);
+    assert!(card.signs().is_err());
+    assert_eq!(card.cards.tries(PinKind::User), 1);
+    // Nobody is asked for the last try.
+    assert!(card.signs().is_err());
+    assert_eq!(card.agent.unlocked().len(), 2);
+    assert_eq!(card.cards.tries(PinKind::User), 1);
+}
+
+#[test]
+fn agent_forgets_a_pin_that_was_changed() {
+    let card = Card::new(Policy::default());
+    card.agent.types(&["123456"]);
+    card.signs().unwrap();
+    let mut open = OpenCard::open(&card.cards, None).unwrap();
+    open.change_pin(PinKind::User, &pin("123456"), &"222222".into())
+        .unwrap();
+    drop(open);
+    assert!(card.signs().is_err());
+    assert_eq!(card.cards.tries(PinKind::User), 2);
+    assert!(card.agent.is_waiting());
+    card.agent.types(&["222222"]);
+    card.signs().unwrap();
+    assert_eq!(card.cards.tries(PinKind::User), 3);
 }

@@ -1,6 +1,6 @@
 //! Signs, checks, encrypts and decrypts for programs that call `gpg`.
 
-use super::unlock::{opener, sign_detached, signer};
+use super::unlock::{is_held, opener, sign_detached, signer};
 use super::{
     Action, Known, Options, all_unknown, created_line, has_real, input_file, leave_to, read_input,
     real, report, trust_of,
@@ -99,6 +99,14 @@ impl Call<'_> {
         Ok(result)
     }
 
+    /// Whether we have the secret of a key, or can ask for the PIN of its card.
+    fn can_use(&self, key: &KeyEntry) -> bool {
+        // The real one can do more for a program that forbids questions.
+        key.secret != SecretPart::Missing
+            || (key.has_secret()
+                && (!self.options.batch || !has_real("gpg") || is_held(key, self.paths)))
+    }
+
     /// The key to sign with, or `None` if only the real `gpg` may have it.
     fn signing_key(&self) -> Result<Option<KeyEntry>> {
         // Without a name, the real one has a default key.
@@ -106,7 +114,7 @@ impl Call<'_> {
             return Ok(None);
         };
         match KeyStore::new(self.paths.openpgp()).find(query) {
-            Ok(key) => Ok((key.secret != SecretPart::Missing).then_some(key)),
+            Ok(key) => Ok(self.can_use(&key).then_some(key)),
             Err(StoreError::NotFound(_)) => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -285,7 +293,7 @@ impl Call<'_> {
         }
         let keys = KeyStore::new(self.paths.openpgp());
         let mut candidates = keys_for(&sealed, &keys)?;
-        candidates.retain(|key| key.secret != SecretPart::Missing);
+        candidates.retain(|key| self.can_use(key));
         let [key] = &candidates[..] else {
             let reason = if candidates.is_empty() {
                 let ids = sealed.addressees();

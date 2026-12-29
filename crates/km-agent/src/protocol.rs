@@ -32,6 +32,9 @@ pub enum Command {
         fingerprint: String,
         passphrase: Option<String>,
         policy: Policy,
+        /// The passphrase is the PIN of this card, which has accepted it.
+        #[serde(default)]
+        card: Option<String>,
     },
     SignPgp {
         fingerprint: String,
@@ -88,6 +91,9 @@ pub struct HeldKey {
     /// SSH fingerprints of the subkeys of an OpenPGP key that log in.
     #[serde(default)]
     pub logs_in_with: Vec<String>,
+    /// The device that holds the secret, if one does.
+    #[serde(default)]
+    pub device: Option<String>,
 }
 
 /// Another agent whose keys ours offers as well.

@@ -1,14 +1,19 @@
 //! The keys that the agent holds, with their limits.
 
-use crate::policy::{Policy, Purpose};
+use crate::cards::{CardKey, Cards};
+use crate::devices::{SecurityKey, TokenKey};
+use crate::policy::{CardPin, Policy, Purpose};
 use crate::protocol::{HeldKey, whole_seconds};
 use crate::server::Offer;
+use crate::wire::Identity;
+use km_hardware::card::{CardError, Pin};
 use km_pgp::SecretKey;
+use km_pgp::card::CardPart;
 use km_pgp::key::KeyError as PgpKeyError;
-use km_pgp::login::{LoginKey, usable_login_keys};
-use km_pgp::message::{MessageError, Opener, Signer};
+use km_pgp::login::{LoginKey, login_keys, usable_login_keys};
+use km_pgp::message::{MessageError, Opener, Signer, parts_for_packet, signing_parts, works_here};
 use km_pgp::raw::{Part, RawKey, parts};
-use km_pgp::store::{KeyStore, SecretPart};
+use km_pgp::store::{KeyEntry, KeyStore, SecretPart, StoreError};
 use km_ssh::key::KeyError;
 use secrecy::SecretString;
 use signature::Signer as _;
@@ -17,9 +22,10 @@ use ssh_agent_lib::proto::{PrivateKeyData, PublicCredential, SignRequest};
 use ssh_key::private::{EcdsaKeypair, KeypairData, RsaKeypair};
 use ssh_key::public::{EcdsaPublicKey, KeyData};
 use ssh_key::{Certificate, HashAlg, PrivateKey, PublicKey, Signature};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroizing;
 
@@ -52,10 +58,52 @@ impl Deadline {
     }
 }
 
+/// Why a key makes no signature.
+pub const CANNOT_SIGN: &str = "the key cannot sign";
+const NOT_OPENPGP: &str = "this is not an OpenPGP key";
+
 #[derive(Clone)]
 pub enum Secret {
     Ssh(Arc<PrivateKey>),
     Pgp(Arc<PgpKey>),
+    SecurityKey(Arc<SecurityKey>),
+    Token(Arc<TokenKey>),
+    Card(Arc<CardKey>),
+}
+
+impl Secret {
+    pub fn ssh(key: PrivateKey, provider: Option<String>) -> Self {
+        if needs_device(&key) {
+            Self::SecurityKey(Arc::new(SecurityKey { key, provider }))
+        } else {
+            Self::Ssh(Arc::new(key))
+        }
+    }
+
+    /// Lets `work` make an OpenPGP signature.
+    pub fn sign_with<T>(
+        &self,
+        work: impl FnOnce(&Signer) -> Result<T, String>,
+    ) -> Result<T, String> {
+        match self {
+            Self::Pgp(key) => work(key.signer.as_ref().ok_or(CANNOT_SIGN)?),
+            Self::Card(key) => key.sign_with(work),
+            _ => Err(NOT_OPENPGP.to_owned()),
+        }
+    }
+
+    /// Lets `work` open the encrypted session key in `packet`.
+    pub fn open_with<T>(
+        &self,
+        packet: &[u8],
+        work: impl FnOnce(&Opener) -> Result<T, String>,
+    ) -> Result<T, String> {
+        match self {
+            Self::Pgp(key) => work(key.opener.as_ref().ok_or("the key cannot open messages")?),
+            Self::Card(key) => key.open_with(packet, work),
+            _ => Err(NOT_OPENPGP.to_owned()),
+        }
+    }
 }
 
 /// What an OpenPGP key can do.
@@ -107,6 +155,8 @@ pub enum Source {
     File(PathBuf),
     /// The application's store of OpenPGP keys.
     Store,
+    /// The card with this name.
+    Card(String),
 }
 
 /// A key could not be read again.
@@ -115,6 +165,9 @@ pub enum LoadError {
     /// Another passphrase may work.
     #[error("the passphrase is missing or wrong")]
     Passphrase,
+    /// The PIN of the card is missing or wrong, but may be tried again.
+    #[error("the PIN of the card is missing or wrong")]
+    Pin(CardPin),
     /// Nothing the user types would help.
     #[error("{0}")]
     Other(String),
@@ -134,6 +187,7 @@ pub fn load(
     source: &Source,
     fingerprint: &str,
     store: &KeyStore,
+    cards: Option<&Arc<Cards>>,
     passphrase: Option<&SecretString>,
 ) -> Result<Secret, LoadError> {
     let other = |error: &dyn std::fmt::Display| LoadError::Other(error.to_string());
@@ -144,7 +198,7 @@ pub fn load(
             if key.fingerprint(HashAlg::Sha256).to_string() != fingerprint {
                 return Err(other(&"the file contains another key now"));
             }
-            Ok(Secret::Ssh(Arc::new(key)))
+            Ok(Secret::ssh(key, None))
         }
         Source::Store => {
             let entry = store.find(fingerprint).map_err(|e| other(&e))?;
@@ -162,7 +216,50 @@ pub fn load(
             let key = PgpKey::unlock(key, passphrase).map_err(LoadError::Other)?;
             Ok(Secret::Pgp(Arc::new(key)))
         }
+        Source::Card(card) => {
+            let cards = cards.ok_or_else(|| other(&"this agent does not use cards"))?;
+            let question = |tries| {
+                let name = card.clone();
+                LoadError::Pin(CardPin { name, tries })
+            };
+            // Nobody is asked when the answer could block the card.
+            let tries = cards.tries_left(card).map_err(|e| other(&e))?;
+            let pin = Pin::new(passphrase.ok_or_else(|| question(tries))?.clone());
+            match cards.check_pin(card, &pin) {
+                Ok(()) => {}
+                Err(CardError::WrongPin { left, .. }) if left > 1 => return Err(question(left)),
+                Err(CardError::PinLength { .. }) => return Err(question(tries)),
+                Err(error) => return Err(other(&error)),
+            }
+            on_card(card, fingerprint, store, cards, pin).map_err(|e| other(&e))
+        }
     }
+}
+
+/// The parts of a key on this card, whose PIN is known.
+pub fn on_card(
+    card: &str,
+    fingerprint: &str,
+    store: &KeyStore,
+    cards: &Arc<Cards>,
+    pin: Pin,
+) -> Result<Secret, StoreError> {
+    let entry = store.find(fingerprint)?;
+    Ok(Secret::Card(Arc::new(CardKey {
+        cards: Arc::clone(cards),
+        name: entry.info.name().to_owned(),
+        key: store.public_key(fingerprint)?,
+        parts: parts_on(&entry.on_card, card),
+        card: card.to_owned(),
+        pin,
+        spoiled: AtomicBool::new(false),
+    })))
+}
+
+/// Fingerprints of the parts that are on this card.
+fn parts_on(parts: &[CardPart], card: &str) -> Vec<String> {
+    let parts = parts.iter().filter(|part| part.card_name() == card);
+    parts.map(|part| part.fingerprint.clone()).collect()
 }
 
 /// A yes of the user that still holds. It covers only what the question named.
@@ -185,6 +282,10 @@ pub struct Held {
     pub openpgp: bool,
     /// The parts of an OpenPGP key that `GnuPG` can use.
     pub parts: Vec<Part>,
+    /// The part that signs, if this is the entry for a card and it is there.
+    signs_with: Option<String>,
+    /// Parts on the card that open messages.
+    opens: Vec<String>,
     /// Fingerprint for SSH, if this is an OpenPGP key's subkey that logs in.
     pub login: Option<String>,
     /// Whether it is here only because the settings say so, and was not used.
@@ -201,46 +302,149 @@ pub struct Held {
 }
 
 impl Held {
-    pub fn pgp(
-        name: String,
-        fingerprint: String,
-        key: PgpKey,
-        parts: Vec<Part>,
-        policy: Policy,
-    ) -> Self {
-        let id = fingerprint.clone().into_bytes();
-        let secret = Some(Secret::Pgp(Arc::new(key)));
-        let mut held = Self::new(id, name, fingerprint, "openpgp", secret, policy);
-        held.openpgp = true;
-        held.parts = parts;
-        held.source = Some(Source::Store);
-        held
-    }
-
-    /// The subkeys of this OpenPGP key that log in. They share its secret and
-    /// its limits.
-    pub fn logins(&self, key: &SecretKey) -> Result<Vec<Self>, ssh_key::Error> {
-        let logins = usable_login_keys(key).into_iter().map(|login| {
-            let algorithm = login.key.algorithm();
-            let (name, id) = (self.name.clone(), self.fingerprint.clone());
-            let secret = self.secret.clone();
-            let policy = self.policy.clone();
-            let blob = login.key.to_bytes()?;
-            let mut held = Self::new(blob, name, id, algorithm.as_str(), secret, policy);
+    /// An OpenPGP key, whose secrets are still locked. There is one entry for
+    /// what is stored here, one for each card, and one for each subkey that logs
+    /// in.
+    pub fn openpgp(
+        entry: &KeyEntry,
+        store: &KeyStore,
+        has_cards: bool,
+        policy: &Policy,
+    ) -> Result<Vec<Self>, String> {
+        let text = |error: &dyn std::fmt::Display| error.to_string();
+        let id = &entry.info.fingerprint;
+        let public = store.public_key(id).map_err(|e| text(&e))?;
+        let new = |id: Vec<u8>, algorithm: &str, source: Source| {
+            let (name, fingerprint) =
+                (entry.info.name().to_owned(), entry.info.fingerprint.clone());
+            let mut held = Self::new(id, name, fingerprint, algorithm, None, policy.clone());
+            held.source = Some(source);
+            held.expires = None;
+            held
+        };
+        let card_of = |part: &str| {
+            let mut parts = entry.on_card.iter();
+            Some(
+                parts
+                    .find(|on_card| on_card.fingerprint == part)?
+                    .card_name(),
+            )
+        };
+        let secret = store.secret_key(id).ok().filter(works_here);
+        let mut keys = Vec::new();
+        if secret.is_some() {
+            let mut held = new(id.clone().into_bytes(), "openpgp", Source::Store);
+            held.openpgp = true;
+            held.parts = parts(&public);
+            held.parts
+                .retain(|part| card_of(&part.fingerprint).is_none());
+            keys.push(held);
+        }
+        // The first part that signs, wherever it is.
+        let signing = signing_parts(&public).unwrap_or_default();
+        let is_here = |part: &String| {
+            let here = |key: &SecretKey| km_pgp::store::is_part_here(key, part);
+            card_of(part).is_some() || secret.as_ref().is_some_and(here)
+        };
+        let signing = signing.into_iter().find(is_here);
+        let names: BTreeSet<_> = entry.on_card.iter().map(CardPart::card_name).collect();
+        for card in names.into_iter().filter(|_| has_cards) {
+            let source = Source::Card(card.clone());
+            let mut held = new(format!("{card} {id}").into_bytes(), "openpgp", source);
+            let on_card = parts_on(&entry.on_card, &card);
+            held.openpgp = true;
+            held.parts = parts(&public);
+            held.parts
+                .retain(|part| on_card.contains(&part.fingerprint));
+            held.signs_with = signing.clone().filter(|part| on_card.contains(part));
+            let opens = entry.info.subkeys.iter().filter(|subkey| subkey.encrypts);
+            let opens = opens.map(|subkey| subkey.fingerprint.clone());
+            held.opens = opens.filter(|part| on_card.contains(part)).collect();
+            keys.push(held);
+        }
+        let here = secret.as_ref().map(usable_login_keys).unwrap_or_default();
+        for login in login_keys(&public) {
+            let source = match card_of(&login.part) {
+                Some(card) if has_cards => Source::Card(card),
+                None if here.contains(&login) => Source::Store,
+                _ => continue,
+            };
+            let blob = login.key.to_bytes().map_err(|e| text(&e))?;
+            let mut held = new(blob, login.key.algorithm().as_str(), source);
             held.login = Some(login.key.fingerprint(HashAlg::Sha256).to_string());
-            held.source.clone_from(&self.source);
-            held.expires = self.expires;
-            Ok(held)
-        });
-        logins.collect()
+            keys.push(held);
+        }
+        Ok(keys)
     }
 
-    pub fn ssh(name: String, key: Arc<PrivateKey>, policy: Policy) -> Result<Self, ssh_key::Error> {
-        let id = key.public_key().to_bytes()?;
+    /// `secret` is that of `key`.
+    pub fn ssh(
+        name: String,
+        key: &PublicKey,
+        secret: Secret,
+        policy: Policy,
+    ) -> Result<Self, ssh_key::Error> {
+        let id = key.to_bytes()?;
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-        let algorithm = key.algorithm().as_str().to_owned();
-        let secret = Some(Secret::Ssh(key));
-        Ok(Self::new(id, name, fingerprint, &algorithm, secret, policy))
+        let algorithm = key.algorithm();
+        let algorithm = algorithm.as_str();
+        Ok(Self::new(
+            id,
+            name,
+            fingerprint,
+            algorithm,
+            Some(secret),
+            policy,
+        ))
+    }
+
+    /// A key on a PKCS#11 token.
+    pub fn token(key: Identity, provider: &str, policy: Policy) -> Result<Self, ssh_key::Error> {
+        let name = String::from_utf8_lossy(&key.comment).into_owned();
+        let certificate = Certificate::from_bytes(&key.blob).ok();
+        let public = match &certificate {
+            Some(certificate) => certificate.public_key().clone().into(),
+            None => PublicKey::from_bytes(&key.blob)?,
+        };
+        let secret = Secret::Token(Arc::new(TokenKey {
+            blob: key.blob,
+            provider: provider.to_owned(),
+        }));
+        let held = Self::ssh(name, &public, secret, policy)?;
+        certificate
+            .map_or(Ok(None), |c| held.certified(&c).map(Some))
+            .map(|c| c.unwrap_or(held))
+    }
+
+    /// The library of the token that holds this key.
+    pub fn token_provider(&self) -> Option<&str> {
+        match &self.secret {
+            Some(Secret::Token(key)) => Some(&key.provider),
+            _ => None,
+        }
+    }
+
+    /// Whether it is on a security key.
+    pub fn needs_security_key(&self) -> bool {
+        self.algorithm.starts_with("sk-")
+    }
+
+    fn device(&self) -> Option<String> {
+        if self.needs_security_key() {
+            return Some("a security key".to_owned());
+        }
+        if let Some(card) = self.card() {
+            return Some(format!("the card {card}"));
+        }
+        self.token_provider()
+            .map(|provider| format!("the token of {provider}"))
+    }
+
+    fn card(&self) -> Option<&str> {
+        match &self.source {
+            Some(Source::Card(card)) => Some(card),
+            _ => None,
+        }
     }
 
     /// A key that the agent only knows. It asks for the passphrase at the first
@@ -248,34 +452,13 @@ impl Held {
     pub fn offered(
         offer: Offer,
         store: &KeyStore,
+        has_cards: bool,
         policy: Policy,
-    ) -> Result<Vec<Self>, ssh_key::Error> {
-        let mut keys = Self::waiting(offer, store, policy)?;
-        for key in &mut keys {
-            key.offered = true;
-            key.expires = None;
-        }
-        Ok(keys)
-    }
-
-    fn waiting(
-        offer: Offer,
-        store: &KeyStore,
-        policy: Policy,
-    ) -> Result<Vec<Self>, ssh_key::Error> {
-        match offer {
-            Offer::OpenPgp { name, fingerprint } => {
-                let id = fingerprint.clone().into_bytes();
-                let secret = store.secret_key(&fingerprint).ok();
-                let mut held = Self::new(id, name, fingerprint, "openpgp", None, policy);
-                held.openpgp = true;
-                held.source = Some(Source::Store);
-                let mut logins = Vec::new();
-                if let Some(secret) = secret {
-                    held.parts = parts(&secret.to_public_key());
-                    logins = held.logins(&secret)?;
-                }
-                Ok(std::iter::once(held).chain(logins).collect())
+    ) -> Result<Vec<Self>, String> {
+        let mut keys = match offer {
+            Offer::OpenPgp { fingerprint, .. } => {
+                let entry = store.find(&fingerprint).map_err(|e| e.to_string())?;
+                Self::openpgp(&entry, store, has_cards, &policy)?
             }
             Offer::Ssh {
                 name,
@@ -283,18 +466,33 @@ impl Held {
                 public_key,
                 certificate,
             } => {
-                let key = PublicKey::from_openssh(&public_key)?;
-                let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-                let algorithm = key.algorithm();
-                let id = key.to_bytes()?;
-                let mut held = Self::new(id, name, fingerprint, algorithm.as_str(), None, policy);
-                held.source = Some(Source::File(file));
-                let certified = certificate
-                    .map(|text| held.certified(&Certificate::from_openssh(&text)?))
-                    .transpose()?;
-                Ok(std::iter::once(held).chain(certified).collect())
+                let key = (name, public_key, certificate);
+                Self::in_file(key, file, policy).map_err(|e| e.to_string())?
             }
+        };
+        for key in &mut keys {
+            key.offered = true;
+            key.expires = None;
         }
+        Ok(keys)
+    }
+
+    /// A locked SSH key, and the same with its certificate.
+    fn in_file(
+        (name, public_key, certificate): (String, String, Option<String>),
+        file: PathBuf,
+        policy: Policy,
+    ) -> Result<Vec<Self>, ssh_key::Error> {
+        let key = PublicKey::from_openssh(&public_key)?;
+        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        let algorithm = key.algorithm();
+        let id = key.to_bytes()?;
+        let mut held = Self::new(id, name, fingerprint, algorithm.as_str(), None, policy);
+        held.source = Some(Source::File(file));
+        let certified = certificate
+            .map(|text| held.certified(&Certificate::from_openssh(&text)?))
+            .transpose()?;
+        Ok(std::iter::once(held).chain(certified).collect())
     }
 
     /// The same key, but offered with a certificate.
@@ -307,6 +505,8 @@ impl Held {
             algorithm: self.algorithm.clone(),
             openpgp: self.openpgp,
             parts: self.parts.clone(),
+            signs_with: self.signs_with.clone(),
+            opens: self.opens.clone(),
             login: self.login.clone(),
             offered: self.offered,
             secret: self.secret.clone(),
@@ -334,6 +534,8 @@ impl Held {
             algorithm: algorithm.to_owned(),
             openpgp: false,
             parts: Vec::new(),
+            signs_with: None,
+            opens: Vec::new(),
             login: None,
             offered: false,
             secret,
@@ -386,9 +588,12 @@ impl Held {
             certificate: self.certificate.clone(),
             policy,
             waiting,
-            signs_with: pgp.and_then(|key| Some(key.signer.as_ref()?.part())),
-            opens: pgp.is_some_and(|key| key.opener.is_some()),
+            signs_with: pgp
+                .and_then(|key| Some(key.signer.as_ref()?.part()))
+                .or_else(|| self.signs_with.clone()),
+            opens: pgp.is_some_and(|key| key.opener.is_some()) || !self.opens.is_empty(),
             logs_in_with: Vec::new(),
+            device: self.device(),
         }
     }
 }
@@ -403,7 +608,13 @@ pub struct State {
 
 impl State {
     pub fn clean(&mut self) {
-        self.forget(|key| key.expires.is_some_and(|end| end.is_over()));
+        self.forget(|key| {
+            let is_spoiled = match &key.secret {
+                Some(Secret::Card(card)) => card.spoiled.load(Ordering::Relaxed),
+                _ => false,
+            };
+            is_spoiled || key.expires.is_some_and(|end| end.is_over())
+        });
     }
 
     /// Erases the secrets of these keys. Those that can be read again stay
@@ -421,9 +632,10 @@ impl State {
     }
 
     /// Puts a secret that was read again into the key and its certificates.
-    pub fn restore(&mut self, fingerprint: &str, secret: &Secret) {
+    pub fn restore(&mut self, fingerprint: &str, source: &Source, secret: &Secret) {
         for key in &mut self.keys {
-            if key.fingerprint == fingerprint && key.secret.is_none() {
+            let is_same = key.fingerprint == fingerprint && key.source.as_ref() == Some(source);
+            if is_same && key.secret.is_none() {
                 key.secret = Some(secret.clone());
                 key.offered = false;
                 key.expires = key.policy.lifetime.and_then(Deadline::after);
@@ -431,19 +643,58 @@ impl State {
         }
     }
 
-    /// The keys for our own programs. A subkey that logs in is a part of its key.
+    /// The keys for our own programs. An OpenPGP key is one of them, although it
+    /// has several entries here.
     pub fn describe(&self) -> Vec<HeldKey> {
-        let keys = self.keys.iter().filter(|key| key.login.is_none());
-        keys.map(|key| {
-            let logins = self.keys.iter().filter(|login| {
-                key.openpgp && login.login.is_some() && login.fingerprint == key.fingerprint
-            });
-            HeldKey {
-                logs_in_with: logins.filter_map(|login| login.login.clone()).collect(),
-                ..key.describe()
+        let mut all: Vec<HeldKey> = Vec::new();
+        for key in &self.keys {
+            let mut others = all.iter_mut();
+            let whole = others.find(|other| other.openpgp && other.fingerprint == key.fingerprint);
+            match (whole, &key.login) {
+                (Some(whole), Some(login)) => whole.logs_in_with.push(login.clone()),
+                (Some(whole), None) => {
+                    let part = key.describe();
+                    // What is on a card there is not used here.
+                    whole.signs_with = part.signs_with.or(whole.signs_with.take());
+                    whole.opens |= part.opens;
+                    whole.waiting |= part.waiting;
+                    whole.device = whole.device.take().or(part.device);
+                }
+                // One that only logs in follows its key.
+                (None, Some(_)) => {}
+                (None, None) => all.push(key.describe()),
             }
-        })
-        .collect()
+        }
+        all
+    }
+
+    /// The entry of an OpenPGP key that can do this. `data` is what to sign, or
+    /// the packet to open.
+    pub fn entry_for(
+        &self,
+        fingerprint: &str,
+        purpose: &Purpose,
+        data: &[u8],
+        store: &KeyStore,
+    ) -> Vec<u8> {
+        let mut on_cards = self
+            .keys
+            .iter()
+            .filter(|key| key.openpgp && key.fingerprint == fingerprint && key.card().is_some());
+        let wanted = match purpose {
+            Purpose::OpenPgpDecrypt => {
+                // Only a key with a card needs to be read.
+                let has_card = on_cards.clone().next().is_some();
+                let key = has_card.then(|| store.public_key(fingerprint).ok());
+                key.flatten().map(|key| parts_for_packet(data, &key))
+            }
+            _ => None,
+        };
+        let entry = on_cards.find(|key| match &wanted {
+            Some(parts) => key.opens.iter().any(|part| parts.contains(part)),
+            None => key.signs_with.is_some(),
+        });
+        entry.map_or_else(|| fingerprint.as_bytes().to_vec(), |key| key.id.clone())
     }
 
     pub fn add(&mut self, key: Held) {
@@ -488,9 +739,9 @@ impl State {
     }
 }
 
-/// Security keys need a device, which this agent does not talk to.
-pub fn can_sign(key: &PrivateKey) -> bool {
-    !matches!(
+/// Whether a key works only together with its security key.
+pub fn needs_device(key: &PrivateKey) -> bool {
+    matches!(
         key.key_data(),
         KeypairData::SkEd25519(_) | KeypairData::SkEcdsaSha2NistP256(_)
     )

@@ -166,7 +166,7 @@ pub struct Keys {
     pub ssh: Vec<SshKeyEntry>,
     /// Keys that sign with a card, by fingerprint.
     pub signing_cards: HashMap<String, OnCard>,
-    /// Keys that the agent uses without their passphrase.
+    /// Keys that the agent uses without their passphrase or PIN.
     pub in_agent: InAgent,
 }
 
@@ -255,7 +255,8 @@ struct Choice {
 
 fn choices(keys: &Keys, with_ssh: bool, with_cards: bool) -> Vec<Choice> {
     let usable = |key: &&KeyEntry| {
-        if with_cards && keys.signing_cards.contains_key(&key.info.fingerprint) {
+        // Without a PIN here, the agent or `km-gpg` asks for it.
+        if keys.signing_cards.contains_key(&key.info.fingerprint) {
             can_sign_somehow(key)
         } else {
             can_sign(key)
@@ -263,7 +264,9 @@ fn choices(keys: &Keys, with_ssh: bool, with_cards: bool) -> Vec<Choice> {
     };
     let pgp = keys.pgp.iter().filter(usable).map(|key| {
         let id = &key.info.fingerprint;
-        let place = keys.signing_cards.get(id).filter(|_| with_cards).cloned();
+        let is_ready = with_cards && keys.in_agent.signing.contains(id);
+        let place = keys.signing_cards.get(id);
+        let place = place.filter(|_| with_cards && !is_ready).cloned();
         Choice {
             key: SigningKey::Pgp(id.clone()),
             label: format!(
@@ -272,9 +275,7 @@ fn choices(keys: &Keys, with_ssh: bool, with_cards: bool) -> Vec<Choice> {
                 printable(key.info.name()),
                 &id[..id.len().min(8)]
             ),
-            locked: place.is_none()
-                && key.secret == SecretPart::Encrypted
-                && !(with_cards && keys.in_agent.signing.contains(id)),
+            locked: place.is_none() && key.secret == SecretPart::Encrypted && !is_ready,
             place,
         }
     });
@@ -328,7 +329,7 @@ impl SignerField {
         !self.locked || !self.passphrase.is_empty()
     }
 
-    /// Shows only the choice, without the passphrase and without keys on cards.
+    /// Shows only the choice, without the passphrase or the PIN.
     /// Returns whether there is anything to choose.
     pub fn show_choice(
         &mut self,

@@ -6,8 +6,10 @@ mod access;
 #[cfg(unix)]
 mod assuan;
 mod away;
+pub mod cards;
 pub mod client;
 mod destination;
+pub mod devices;
 pub mod git;
 #[cfg(unix)]
 pub mod gnupg;

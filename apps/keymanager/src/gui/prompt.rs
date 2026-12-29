@@ -2,10 +2,12 @@
 
 use super::theme;
 use super::widgets::{SecretInput, buttons, primary_button};
+use crate::messages::printable;
 use crate::prompt::{Prompt, duration, question};
 use anyhow::{Result, anyhow, bail};
 use egui::{Pos2, RawInput, Rect, RichText, ScrollArea, Ui, Vec2, vec2};
 use km_core::settings::{Appearance, Settings};
+use km_hardware::card::tries;
 use km_platform::paths::Paths;
 use secrecy::{ExposeSecret, SecretString};
 use std::path::PathBuf;
@@ -135,7 +137,7 @@ impl Dialog {
                 ui.heading("Allow the use of your key?");
                 ui.label(question(request));
                 ui.add_space(8.0);
-                ui.label(RichText::new(crate::messages::printable(&request.key)).strong());
+                ui.label(RichText::new(printable(&request.key)).strong());
                 let id = RichText::new(&request.fingerprint).monospace().weak();
                 ui.add(egui::Label::new(id).wrap());
                 ui.add_space(8.0);
@@ -161,18 +163,38 @@ impl Dialog {
                 let labels = ["Passphrase needed", &text, "Passphrase", "Sign"];
                 ask_secret(ui, field, &mut self.focused, labels)
             }
-            Prompt::Unlock { request, wrong } => {
-                let mut text = format!(
-                    "{} The agent needs the passphrase of {}.",
-                    question(request),
-                    crate::messages::printable(&request.key)
+            Prompt::CardPin { key, card } => {
+                let text = format!(
+                    "The key of {key} is on the card {}. {}.",
+                    printable(&card.name),
+                    tries(card.tries)
                 );
-                if *wrong {
+                let field = &mut self.passphrase;
+                let labels = ["PIN needed", &text, "PIN", "Continue"];
+                ask_secret(ui, field, &mut self.focused, labels)
+            }
+            Prompt::Unlock { request, wrong } => {
+                let key = printable(&request.key);
+                let (title, name, needs) = match &request.card {
+                    Some(card) => {
+                        let (card, left) = (printable(&card.name), tries(card.tries));
+                        let needs =
+                            format!("the PIN of the card {card} with the key of {key}. {left}");
+                        ("Unlock your card?", "PIN", needs)
+                    }
+                    None => {
+                        let needs = format!("the passphrase of {key}");
+                        ("Unlock your key?", "Passphrase", needs)
+                    }
+                };
+                let mut text = format!("{} The agent needs {needs}.", question(request));
+                if *wrong && request.card.is_some() {
+                    text.insert_str(0, "That was not the right PIN. ");
+                } else if *wrong {
                     text.insert_str(0, "That was not the right passphrase. ");
                 }
                 let field = &mut self.passphrase;
-                let labels = ["Unlock your key?", &text, "Passphrase", "Unlock"];
-                ask_secret(ui, field, &mut self.focused, labels)
+                ask_secret(ui, field, &mut self.focused, [title, &text, name, "Unlock"])
             }
             Prompt::Pin(question) => {
                 let labels = ["PIN of the security key", question, "PIN", "Continue"];
@@ -182,9 +204,14 @@ impl Dialog {
                 ui.label(RichText::new(note).weak());
                 decision
             }
-            Prompt::Touch(question) => {
-                ui.heading("Touch your security key");
-                ui.label(question);
+            Prompt::Touch(_) | Prompt::TouchCard(_) => {
+                if let Prompt::Touch(question) = &self.prompt {
+                    ui.heading("Touch your security key");
+                    ui.label(question);
+                } else if let Prompt::TouchCard(key) = &self.prompt {
+                    ui.heading("Touch your card");
+                    ui.label(format!("The card with the key of {key} waits for a touch."));
+                }
                 ui.add_space(8.0);
                 let note = "This window closes by itself after the touch.";
                 ui.label(RichText::new(note).weak());
@@ -278,7 +305,7 @@ pub fn run(paths: &Paths, prompt: Prompt) -> Result<Option<Answer>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use km_agent::policy::{Purpose, Request};
+    use km_agent::policy::{CardPin, Purpose, Request};
     use km_core::settings::Density;
 
     fn request(key: &str) -> Request {
@@ -290,6 +317,7 @@ mod tests {
             program: Some("ssh".to_owned()),
             forwarded: true,
             remember: Some(Duration::from_secs(3600)),
+            card: None,
         }
     }
 
@@ -297,9 +325,24 @@ mod tests {
         Prompt::Approve(request(key))
     }
 
-    fn prompts() -> [Prompt; 5] {
+    fn prompts() -> [Prompt; 8] {
         let question = "Confirm user presence for key ED25519-SK SHA256:".to_owned();
+        let key = "somebody@example.org".to_owned();
+        let card = CardPin {
+            name: "0006:12345678".to_owned(),
+            tries: 2,
+        };
+        let on_card = Request {
+            card: Some(card.clone()),
+            ..request(&key)
+        };
         [
+            Prompt::Unlock {
+                request: on_card,
+                wrong: true,
+            },
+            Prompt::TouchCard(key.clone()),
+            Prompt::CardPin { key, card },
             approval("somebody@example.org"),
             Prompt::Passphrase("somebody@example.org".to_owned()),
             Prompt::Unlock {

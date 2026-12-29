@@ -128,11 +128,17 @@ pub const MISSES_LOCK: &str = "The agent cannot notice here when the screen is l
 /// Describes a key in the agent: its limits, and whether it is ready.
 pub fn describe_key(key: &HeldKey) -> String {
     let policy = describe_policy(&key.policy);
+    let mut text = match &key.device {
+        Some(device) => format!("on {}; ", printable(device)),
+        None => String::new(),
+    };
     if key.waiting {
-        format!("asks for the passphrase at the next use; then {policy}")
-    } else {
-        policy
+        // Security keys and tokens ask for theirs in their own way.
+        let is_card = key.openpgp && key.device.is_some();
+        let secret = if is_card { "PIN" } else { "passphrase" };
+        text += &format!("asks for the {secret} at the next use; then ");
     }
+    text + &policy
 }
 
 /// Describes the limits of a key in the agent.

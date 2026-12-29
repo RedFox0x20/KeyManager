@@ -64,7 +64,8 @@ added again, because the agent does not know their file.
 
 An OpenPGP key gets into the agent by itself: when git asks for its passphrase, the agent
 keeps the key. If no agent is running, for example after a restart of the computer, signing
-starts one. With `keep_openpgp = false`, neither happens.
+starts one. With `keep_openpgp = false`, neither happens. The PIN of an
+[OpenPGP card](hardware.md#use-them-through-the-agent) is treated like the passphrase.
 
 All of this is in *Settings*, or in the [settings file](customising.md#the-settings-file):
 

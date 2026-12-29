@@ -30,4 +30,27 @@ deletes everything on it.
 
 On Linux, cards need the service `pcscd`. On NixOS, set `programs.keymanager.smartCards`.
 
+## Use them through the agent
+
+The agent of Key Manager also uses the keys on your devices, with the same approval, purposes
+and time limits as other keys. A limit is checked before the device is asked.
+
+    keymanager agent add id_token                      # an SSH key on a security key
+    keymanager agent add --pgp me@example.org          # an OpenPGP key on a card
+    ssh-add -s /usr/lib/opensc-pkcs11.so               # all keys of a PKCS#11 token
+    ssh-add -e /usr/lib/opensc-pkcs11.so               # remove them again
+
+- **OpenPGP cards:** the agent asks for the PIN at the first use, and keeps it as long as it
+  would keep an unlocked key. It then signs, opens messages, and logs in over SSH with the
+  authentication key, also [for `gpg`](openpgp.md#use-your-keys-in-programs-that-need-gpg).
+  It never uses the last try of a PIN. After each use it lets go of the card, so that other
+  programs can have it.
+- **Security keys and PKCS#11 tokens:** a separate `ssh-agent` of OpenSSH, which only the agent
+  can reach, talks to the device. So the library of a manufacturer never gets to your other
+  keys. It must be in one of the usual directories for libraries. Questions for a PIN or a
+  touch appear where the agent asks everything else.
+- A token has to be added again after the screen was locked. A card is only asked for its PIN.
+- On Windows, the agent uses OpenPGP cards only. For the others,
+  [join](ssh.md#together-with-other-agents) the agent of OpenSSH.
+
 This was tested with simulated devices only.

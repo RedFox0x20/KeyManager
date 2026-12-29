@@ -83,6 +83,7 @@
               git
               # For smart cards.
               pcsclite
+              softhsm
               # A private bus and a terminal, for the tests of the agent.
               dbus
               util-linux
@@ -99,6 +100,8 @@
             KM_REQUIRE_INTEROP = "1";
             # A security key in software, for the tests.
             KM_SK_DUMMY = "${sk-dummy}/lib/sk-dummy.so";
+            # A PKCS#11 token in software.
+            KM_SOFTHSM = "${pkgs.softhsm}/lib/softhsm/libsofthsm2.so";
           };
         }
       );

@@ -394,3 +394,74 @@ fn the_only_signing_secret_stays_when_it_goes_to_the_authentication_slot() {
     home.ok(&[&sign[..], &["pin"]].concat());
     home.ok(&["verify", "note.asc"]);
 }
+
+/// Ends the agent of a home.
+#[cfg(all(unix, debug_assertions))]
+struct Agent<'a>(&'a Home);
+
+#[cfg(all(unix, debug_assertions))]
+impl Drop for Agent<'_> {
+    fn drop(&mut self) {
+        self.0.run(&["agent", "stop"]);
+    }
+}
+
+#[cfg(all(unix, debug_assertions))]
+impl Home {
+    /// Signs as a program does that calls `gpg`. `pin` is what the user types;
+    /// without one, nobody can be asked.
+    fn gpg_signs(&self, options: &[&str], pin: Option<&str>) -> Output {
+        let mut command = self.command(&["gpg-program", "--status-fd=2"]);
+        command
+            .args(options)
+            .args(["-bsau", "Alice"])
+            .env("KEYMANAGER_PROMPT", "window")
+            .write_stdin("hello");
+        if let Some(pin) = pin {
+            command.env("KEYMANAGER_TEST_ANSWER", pin);
+        }
+        command.output().unwrap()
+    }
+}
+
+#[test]
+#[cfg(all(unix, debug_assertions))]
+fn the_agent_asks_for_the_pin_and_then_uses_the_card() {
+    let home = Home::with_card_key();
+    let agent = Agent(&home);
+    let mut start = home.command(&["agent", "start"]);
+    start.env("KEYMANAGER_TEST_ANSWER", "123456");
+    assert!(start.output().unwrap().status.success());
+    home.ok(&["agent", "add", "--pgp", "Alice"]);
+    let key = || home.json(&["agent", "status"])["keys"][0].clone();
+    assert_eq!(key()["waiting"], true);
+    assert_eq!(key()["device"], "the card FFFE:12345678");
+    let text = String::from_utf8(home.ok(&["agent", "status"])).unwrap();
+    assert!(text.contains("asks for the PIN"), "{text}");
+    // Here, the user would have to type it, and there is no terminal.
+    assert_ne!(home.code(&["sign", "note", "--key", "Alice"]), 0);
+    let signed = home.gpg_signs(&["--batch"], None);
+    assert!(signed.status.success(), "{signed:?}");
+    assert_eq!(key()["waiting"], false);
+    home.ok(&["sign", "note", "--key", "Alice"]);
+    home.ok(&["encrypt", "note", "-r", "Alice", "--output", "note.gpg"]);
+    let opened = home.ok(&["decrypt", "note.gpg", "--output", "-"]);
+    assert_eq!(opened, b"hello\n");
+    drop(agent);
+}
+
+#[test]
+#[cfg(all(unix, debug_assertions))]
+fn the_pin_for_git_is_typed_once() {
+    let home = Home::with_card_key();
+    let _agent = Agent(&home);
+    let refused = home.gpg_signs(&[], None);
+    let error = String::from_utf8(refused.stderr).unwrap();
+    assert!(error.contains("nowhere to ask"), "{error}");
+    let first = home.gpg_signs(&[], Some("123456"));
+    assert!(first.status.success(), "{first:?}");
+    // The agent has the PIN now.
+    let second = home.gpg_signs(&[], None);
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(home.card()["pin_tries"], 3);
+}

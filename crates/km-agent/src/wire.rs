@@ -11,6 +11,7 @@ pub const SUCCESS: u8 = 6;
 pub const REQUEST_IDENTITIES: u8 = 11;
 pub const IDENTITIES_ANSWER: u8 = 12;
 pub const SIGN_REQUEST: u8 = 13;
+pub const SIGN_RESPONSE: u8 = 14;
 pub const ADD_IDENTITY: u8 = 17;
 pub const REMOVE_IDENTITY: u8 = 18;
 pub const REMOVE_ALL_IDENTITIES: u8 = 19;
@@ -46,6 +47,13 @@ fn length(number: usize) -> io::Result<[u8; 4]> {
         .map_err(io::Error::other)
 }
 
+/// Adds a string as SSH encodes it.
+pub fn put(message: &mut Vec<u8>, string: &[u8]) -> io::Result<()> {
+    message.extend(length(string.len())?);
+    message.extend(string);
+    Ok(())
+}
+
 /// Reads one message. Returns `None` when the other side has finished.
 pub async fn read(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<Vec<u8>>> {
     let length = match stream.read_u32().await {
@@ -77,8 +85,7 @@ pub fn encode_identities(identities: &[Identity]) -> io::Result<Vec<u8>> {
     let mut message = vec![IDENTITIES_ANSWER];
     message.extend(length(identities.len())?);
     for part in identities.iter().flat_map(|i| [&i.blob, &i.comment]) {
-        message.extend(length(part.len())?);
-        message.extend(part);
+        put(&mut message, part)?;
     }
     Ok(message)
 }

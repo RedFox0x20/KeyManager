@@ -4,17 +4,21 @@
 #[cfg(feature = "gui")]
 use crate::gui::can_open_window;
 use crate::messages::printable;
-use anyhow::{Context as _, Result, bail};
-use km_agent::policy::{Approver, Purpose, Request};
+#[cfg(not(feature = "gui"))]
+use anyhow::bail;
+use anyhow::{Context as _, Result};
+use km_agent::policy::{Approver, CardPin, Purpose, Request};
+use km_hardware::fido::ASKPASS_MARKER;
 use km_platform::paths::Paths;
 #[cfg(unix)]
 use km_platform::tty::{Chosen, Tty};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::io::{IsTerminal, Write as _};
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 #[cfg(unix)]
 use std::sync::{Mutex, PoisonError};
 #[cfg(unix)]
@@ -28,7 +32,9 @@ pub enum Prompt {
     Approve(Request),
     /// The passphrase of the key with this name.
     Passphrase(String),
-    /// The passphrase of a key that the agent forgot.
+    /// The PIN of the card that has the key with this name.
+    CardPin { key: String, card: CardPin },
+    /// The passphrase of a key that the agent forgot, or the PIN of its card.
     Unlock {
         request: Request,
         /// Whether the answer before was wrong.
@@ -38,28 +44,60 @@ pub enum Prompt {
     Pin(String),
     /// Tells the user to touch the security key. OpenSSH closes the window.
     Touch(String),
+    /// Tells the user to touch the card that has this key. The agent closes the
+    /// window.
+    TouchCard(String),
 }
 
-/// Answers `ssh-keygen`, which starts this program again to ask for the PIN of a
-/// security key, or for a touch.
-#[cfg(feature = "gui")]
+/// Names the terminal in which OpenSSH asks for our agent.
+#[cfg(unix)]
+const ASKPASS_TERMINAL: &str = "KEYMANAGER_ASKPASS_TERMINAL";
+
+/// Answers `ssh-keygen` or the `ssh-agent` behind our agent, which start this
+/// program again to ask for the PIN of a security key, or for a touch.
 pub fn answer_openssh(question: &str) -> Result<bool> {
     let question = printable(question.trim());
     let only_informs = std::env::var_os("SSH_ASKPASS_PROMPT").is_some_and(|kind| kind == "none");
-    let prompt = if only_informs {
-        Prompt::Touch(question)
-    } else {
-        Prompt::Pin(question)
-    };
-    // In this process, since OpenSSH ends it after the touch.
-    let paths = km_platform::paths::Paths::for_user()?;
-    let Some(answer) = crate::gui::prompt::run(&paths, prompt)? else {
+    let Some(answer) = ask_for_openssh(question, only_informs)? else {
         return Ok(false);
     };
     let mut output = std::io::stdout();
-    output.write_all(answer.as_bytes())?;
+    output.write_all(&answer)?;
     output.write_all(b"\n")?;
     Ok(true)
+}
+
+fn ask_for_openssh(question: String, only_informs: bool) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    if let Some(answer) = simulated_answer() {
+        return Ok((!answer.is_empty()).then(|| Zeroizing::new(answer)));
+    }
+    #[cfg(unix)]
+    if let Some(terminal) = std::env::var_os(ASKPASS_TERMINAL) {
+        let mut terminal = Tty::open(terminal.as_ref())?;
+        if only_informs {
+            terminal.show(&format!("\n{question}\n"))?;
+            return Ok(Some(Zeroizing::default()));
+        }
+        let answer = terminal.ask(&format!("\n{question} "), true, PATIENCE)?;
+        return Ok(answer.map(|text| Zeroizing::new(text.as_bytes().to_vec())));
+    }
+    ask_in_this_process(if only_informs {
+        Prompt::Touch(question)
+    } else {
+        Prompt::Pin(question)
+    })
+}
+
+/// Opens the window here, since OpenSSH ends this process after the touch.
+#[cfg(feature = "gui")]
+fn ask_in_this_process(prompt: Prompt) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let answer = crate::gui::prompt::run(&Paths::for_user()?, prompt)?;
+    Ok(answer.map(|answer| Zeroizing::new(answer.as_bytes().to_vec())))
+}
+
+#[cfg(not(feature = "gui"))]
+fn ask_in_this_process(_: Prompt) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    bail!("there is nowhere to ask")
 }
 
 /// The answer that a test gives in place of the user, so that no window opens.
@@ -83,11 +121,7 @@ fn can_open_window() -> bool {
     false
 }
 
-/// Asks in a new window. Returns the answer, or `None` when the user refuses.
-fn ask_in_window(prompt: &Prompt) -> Result<Option<Vec<u8>>> {
-    if let Some(answer) = simulated_answer() {
-        return Ok((!answer.is_empty()).then_some(answer));
-    }
+fn open_window(prompt: &Prompt) -> Result<Child> {
     let mut child = Command::new(std::env::current_exe()?)
         .args(["agent", "ask"])
         .stdin(Stdio::piped())
@@ -97,7 +131,25 @@ fn ask_in_window(prompt: &Prompt) -> Result<Option<Vec<u8>>> {
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(&serde_json::to_vec(prompt)?)?;
     }
-    let output = child.wait_with_output()?;
+    Ok(child)
+}
+
+/// A window that closes together with this value.
+struct Notice(Child);
+
+impl Drop for Notice {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Asks in a new window. Returns the answer, or `None` when the user refuses.
+fn ask_in_window(prompt: &Prompt) -> Result<Option<Vec<u8>>> {
+    if let Some(answer) = simulated_answer() {
+        return Ok((!answer.is_empty()).then_some(answer));
+    }
+    let output = open_window(prompt)?.wait_with_output()?;
     Ok(output.status.success().then_some(output.stdout))
 }
 
@@ -210,8 +262,16 @@ impl User {
     }
 
     fn ask_for_passphrase(&self, request: &Request, wrong: bool) -> Result<Option<SecretString>> {
-        let wrong_text = if wrong { "Wrong passphrase.\n" } else { "" };
-        let text = format!("{}{wrong_text}Passphrase: ", Self::describe(request));
+        let (secret, name) = match &request.card {
+            Some(card) => ("PIN", describe_pin(card)),
+            None => ("passphrase", "Passphrase".to_owned()),
+        };
+        let wrong_text = if wrong {
+            format!("Wrong {secret}.\n")
+        } else {
+            String::new()
+        };
+        let text = format!("{}{wrong_text}{name}: ", Self::describe(request));
         let answer = match self.place() {
             None => return Ok(None),
             Some(Place::Here) => Zeroizing::new(rpassword::prompt_password(text)?),
@@ -229,7 +289,7 @@ impl User {
                 Zeroizing::new(std::str::from_utf8(&answer)?.to_owned())
             }
         };
-        // An empty line is a refusal, as no key has an empty passphrase.
+        // An empty line is a refusal, as nothing is protected by an empty answer.
         Ok((!answer.is_empty()).then(|| SecretString::from(answer.as_str())))
     }
 
@@ -261,6 +321,58 @@ impl Approver for User {
         self.place().is_some()
     }
 
+    fn touch_now(&self, key: &str) -> Box<dyn Send> {
+        let key = printable(key);
+        let text = format!("Touch the card with the key of {key} now if it blinks.");
+        match self.place() {
+            None => {}
+            Some(Place::Here) => eprintln!("{text}"),
+            #[cfg(unix)]
+            Some(Place::Chosen(mut terminal)) => {
+                let _ = terminal.show(&format!("\n{text}\n"));
+            }
+            Some(Place::Window) if simulated_answer().is_some() => {}
+            Some(Place::Window) => {
+                if let Ok(window) = open_window(&Prompt::TouchCard(key)) {
+                    return Box::new(Notice(window));
+                }
+            }
+        }
+        Box::new(())
+    }
+
+    fn device_prompts(&self) -> Vec<(OsString, OsString)> {
+        let nobody = || vec![("SSH_ASKPASS_REQUIRE".into(), "never".into())];
+        let (Some(place), Ok(program)) = (self.place(), std::env::current_exe()) else {
+            return nobody();
+        };
+        let mut variables = vec![
+            ("SSH_ASKPASS_REQUIRE".into(), "force".into()),
+            ("SSH_ASKPASS".into(), program.into()),
+            (ASKPASS_MARKER.into(), "1".into()),
+        ];
+        #[cfg(unix)]
+        {
+            let terminal = match place {
+                Place::Window => return variables,
+                Place::Here => km_platform::tty::current(),
+                Place::Chosen(_) => {
+                    let chosen = self.chosen.lock().unwrap_or_else(PoisonError::into_inner);
+                    chosen.as_ref().map(|chosen| chosen.path().to_owned())
+                }
+            };
+            let Some(terminal) = terminal else {
+                return nobody();
+            };
+            variables.push((ASKPASS_TERMINAL.into(), terminal.into()));
+        }
+        #[cfg(not(unix))]
+        if matches!(place, Place::Here) {
+            return nobody();
+        }
+        variables
+    }
+
     #[cfg(unix)]
     fn use_terminal(&self, terminal: Option<PathBuf>) -> Result<(), String> {
         let describe = |path: &PathBuf, error| format!("cannot ask in {}: {error}", path.display());
@@ -282,27 +394,64 @@ fn has_terminal() -> bool {
     }
 }
 
+/// Whether to ask in the terminal. Set `KEYMANAGER_PROMPT=window` to leave it
+/// alone.
+fn may_use_terminal() -> bool {
+    let window_only = std::env::var_os("KEYMANAGER_PROMPT").is_some_and(|v| v == "window");
+    !window_only && has_terminal()
+}
+
+/// Asks in the terminal or in a window. `None` means that neither is there.
+fn secret(text: &str, prompt: &Prompt) -> Result<Option<SecretString>> {
+    if may_use_terminal() {
+        return Ok(Some(rpassword::prompt_password(text)?.into()));
+    }
+    if !has_window() {
+        return Ok(None);
+    }
+    let answer = Zeroizing::new(ask_in_window(prompt)?.context("cancelled")?);
+    Ok(Some(std::str::from_utf8(&answer)?.into()))
+}
+
 /// Asks for the passphrase of a key while standard input is in use.
-///
-/// Set `KEYMANAGER_PROMPT=window` to leave the terminal alone.
 pub fn passphrase(name: &str) -> Result<SecretString> {
     let name = printable(name);
-    let window_only = std::env::var_os("KEYMANAGER_PROMPT").is_some_and(|v| v == "window");
-    if !window_only && has_terminal() {
-        let text = format!("Passphrase of {name}: ");
-        return Ok(SecretString::from(rpassword::prompt_password(text)?));
+    let text = format!("Passphrase of {name}: ");
+    secret(&text, &Prompt::Passphrase(name.clone()))?.with_context(|| {
+        format!(
+            "the key of {name} needs a passphrase, and there is nowhere to ask for it; add the \
+             key to the agent first with `keymanager agent add`"
+        )
+    })
+}
+
+/// Names a card, and tells how many tries are left.
+fn describe_pin(card: &CardPin) -> String {
+    let left = km_hardware::card::tries(card.tries);
+    format!("PIN of the card {} ({left})", printable(&card.name))
+}
+
+/// Asks for the PIN of the card that has a key, while standard input is in use.
+pub fn pin(name: &str, card: &CardPin) -> Result<SecretString> {
+    let prompt = Prompt::CardPin {
+        key: printable(name),
+        card: card.clone(),
+    };
+    secret(&format!("{}: ", describe_pin(card)), &prompt)?.with_context(|| {
+        format!(
+            "the card {} needs its PIN, and there is nowhere to ask for it",
+            printable(&card.name)
+        )
+    })
+}
+
+/// Shows a text where the user sees it, while the other streams are in use.
+pub fn notice(text: &str) {
+    let terminal = std::fs::OpenOptions::new().write(true).open("/dev/tty");
+    match terminal.ok().filter(|_| cfg!(unix) && may_use_terminal()) {
+        Some(mut terminal) => {
+            let _ = writeln!(terminal, "{text}");
+        }
+        None => eprintln!("{text}"),
     }
-    if has_window() {
-        return match ask_in_window(&Prompt::Passphrase(name))? {
-            Some(answer) => {
-                let answer = Zeroizing::new(answer);
-                Ok(SecretString::from(std::str::from_utf8(&answer)?))
-            }
-            None => bail!("cancelled"),
-        };
-    }
-    bail!(
-        "the key of {name} needs a passphrase, and there is nowhere to ask for it; add the key to \
-         the agent first with `keymanager agent add`"
-    )
 }

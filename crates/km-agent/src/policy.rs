@@ -3,6 +3,7 @@
 use crate::wire::string;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -212,6 +213,18 @@ pub struct Request {
     pub forwarded: bool,
     /// How long a yes will hold, or `None` for this one time.
     pub remember: Option<Duration>,
+    /// The card whose PIN is needed instead of a passphrase.
+    #[serde(default)]
+    pub card: Option<CardPin>,
+}
+
+/// A card that wants its PIN.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardPin {
+    /// Manufacturer and serial number.
+    pub name: String,
+    /// How many tries are left before the card blocks itself.
+    pub tries: u8,
 }
 
 /// Asks the user. Called outside the threads that serve other requests, one
@@ -220,7 +233,8 @@ pub trait Approver: Send + Sync {
     /// Whether the user agrees. When nobody can be asked, the answer is no.
     fn approve(&self, request: &Request) -> bool;
 
-    /// Asks for the passphrase of a key that was forgotten. `wrong` tells that
+    /// Asks for the passphrase of a key that was forgotten, or for the PIN of the
+    /// card if the request names one. `wrong` tells that
     /// the answer before was wrong. When nobody can be asked, there is none.
     fn passphrase(&self, _request: &Request, _wrong: bool) -> Option<SecretString> {
         None
@@ -229,6 +243,18 @@ pub trait Approver: Send + Sync {
     /// Whether anybody can be asked now.
     fn can_ask(&self) -> bool {
         false
+    }
+
+    /// Tells the user to touch the card with this key. The message goes away
+    /// together with the result.
+    fn touch_now(&self, _key: &str) -> Box<dyn Send> {
+        Box::new(())
+    }
+
+    /// Variables for the programs of OpenSSH that ask for the PIN of a security
+    /// key, or for a touch. By default, they ask nobody.
+    fn device_prompts(&self) -> Vec<(OsString, OsString)> {
+        vec![("SSH_ASKPASS_REQUIRE".into(), "never".into())]
     }
 
     /// Asks in this terminal from now on, or no longer in a terminal.

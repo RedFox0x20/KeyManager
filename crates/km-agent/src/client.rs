@@ -163,6 +163,27 @@ impl Client {
             fingerprint: fingerprint.to_owned(),
             passphrase: passphrase.map(|text| text.expose_secret().to_owned()),
             policy,
+            card: None,
+        })
+    }
+
+    /// Lets the agent use an OpenPGP key on a card. The card has just accepted
+    /// this PIN.
+    ///
+    /// # Errors
+    /// Fails when the key is not on this card.
+    pub fn add_pgp_on_card(
+        &mut self,
+        fingerprint: &str,
+        card: &str,
+        pin: &SecretString,
+        policy: Policy,
+    ) -> Result<(), ClientError> {
+        self.order(&Command::AddPgp {
+            fingerprint: fingerprint.to_owned(),
+            passphrase: Some(pin.expose_secret().to_owned()),
+            policy,
+            card: Some(card.to_owned()),
         })
     }
 

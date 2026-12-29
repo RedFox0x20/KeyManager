@@ -9,7 +9,8 @@
 - The agent keeps unlocked keys only in memory. It forgets them after 4 hours, and on Linux
   also when the screen is locked or the computer sleeps, unless you
   [choose otherwise](git-signing.md#when-it-forgets-keys). It then still knows the public
-  half of your keys, and asks for the passphrase at the next use.
+  half of your keys, and asks for the passphrase at the next use. The same holds for the PIN of
+  an OpenPGP card.
 - The agent never hands out a private key. To open a message, it hands out the key of that
   message alone.
 - Decrypted contents are written after the whole message was checked.

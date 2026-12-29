@@ -142,8 +142,8 @@ example those of OpenSSH, GnuPG or GNOME:
 - While Key Manager's agent is locked, it does not offer the other keys either. They can
   still be used through the other agent.
 - When the screen is locked, Key Manager forgets only the keys in its own agent.
-- `ssh-add` works as usual. Security keys and PKCS#11 tokens go to the first other agent
-  that accepts them. `ssh-add -D` empties all.
+- `ssh-add` works as usual. [Security keys and PKCS#11 tokens](hardware.md#use-them-through-the-agent)
+  work too, on Windows only with another agent that accepts them. `ssh-add -D` empties all.
 - To log in with keys of GnuPG, put `enable-ssh-support` into `gpg-agent.conf`. GnuPG does not
   remove keys on request: delete them from its file `sshcontrol`.
 - Agents that you start with `eval "$(ssh-agent)"` get a new socket each time, so join them

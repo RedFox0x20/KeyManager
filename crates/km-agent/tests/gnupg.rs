@@ -2,6 +2,7 @@
 #![cfg(unix)]
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
+use km_agent::cards::ReadCards;
 use km_agent::client::Client;
 use km_agent::gnupg;
 use km_agent::policy::{Approver, Policy, Purpose, Request};
@@ -35,7 +36,12 @@ impl Approver for User {
 
     fn passphrase(&self, request: &Request, _: bool) -> Option<SecretString> {
         self.unlocked.lock().unwrap().push(request.clone());
-        (!self.refuses.load(Ordering::SeqCst)).then(|| "secret".into())
+        let answer = if request.card.is_some() {
+            "123456"
+        } else {
+            "secret"
+        };
+        (!self.refuses.load(Ordering::SeqCst)).then(|| answer.into())
     }
 
     fn can_ask(&self) -> bool {
@@ -68,7 +74,12 @@ fn offers(directory: &Path) -> Vec<Offer> {
 
 impl Agent {
     fn start() -> Self {
+        Self::with_cards(|_| None)
+    }
+
+    fn with_cards(prepare: impl FnOnce(&Sandbox) -> Option<ReadCards>) -> Self {
         let sandbox = Sandbox::new();
+        let cards = prepare(&sandbox);
         let (socket, extra) = (
             place(&sandbox, "agent-socket"),
             place(&sandbox, "agent-extra-socket"),
@@ -82,6 +93,8 @@ impl Agent {
             openpgp: keys.clone(),
             others: Vec::new(),
             offers: Box::new(move || offers(&keys)),
+            devices: None,
+            cards,
             gnupg: Some(gnupg::Setup {
                 socket: socket.clone(),
                 extra: Some(extra.clone()),
@@ -252,6 +265,37 @@ fn gpg_uses_our_key_after_one_question() {
 }
 
 #[test]
+fn gpg_uses_a_card_through_us() {
+    use km_hardware::card::{self, CardAlgorithm, NewCardKey, OpenCard, Pin};
+    use km_hardware::simulation::SimulatedCards;
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let mut id = String::new();
+    let agent = Agent::with_cards(|sandbox| {
+        let cards = SimulatedCards::new(&[1]);
+        let mut card = OpenCard::open(&cards, None).unwrap();
+        let new = NewCardKey {
+            user_id: "Me".to_owned(),
+            algorithm: CardAlgorithm::Curve25519,
+            replace: false,
+        };
+        let pin = |text: &str| Pin::new(SecretString::from(text));
+        let key = card.generate(&pin("12345678"), &pin("123456"), &new, &|| {});
+        let info = card.info().unwrap();
+        let store = KeyStore::new(sandbox.path().join("openpgp"));
+        let entry = card::store_generated(&info, &key.unwrap(), &store).unwrap();
+        id = entry.info.fingerprint;
+        Some(Box::new(move || Ok(Box::new(cards.clone()))))
+    });
+    let store = KeyStore::new(agent.sandbox.path().join("openpgp"));
+    agent.gpg("--import", store.export_public(&id).unwrap().as_ref());
+    agent.decrypts(&id);
+    agent.signs(&id);
+    assert_eq!(agent.unlocked(), 1);
+}
+
+#[test]
 fn users_no_reaches_gpg() {
     if !have_tools(&TOOLS) {
         return;
@@ -354,6 +398,8 @@ fn agent_of_gnupg_is_not_pushed_aside() {
         openpgp: PathBuf::new(),
         others: Vec::new(),
         offers: Box::new(Vec::new),
+        devices: None,
+        cards: None,
         gnupg: Some(gnupg::Setup {
             socket: first.socket.clone(),
             extra: None,

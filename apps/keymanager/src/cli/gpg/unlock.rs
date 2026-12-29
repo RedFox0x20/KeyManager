@@ -2,16 +2,20 @@
 //! asking for the passphrase, which the agent then keeps.
 
 use crate::agent_keys::{self, Asking};
+use crate::cards::{self, OnCard};
 use crate::{agent_process, prompt};
 use anyhow::{Result, bail};
 use km_agent::client::{Client, ClientError, HeldKey};
-use km_agent::policy::Policy;
+use km_agent::policy::{CardPin, Policy};
 use km_core::settings::Settings;
+use km_hardware::card::Pin;
+use km_hardware::card_key::{TouchNow, tries_left};
 use km_pgp::SecretKey;
 use km_pgp::message::{self, MessageError, Opener, Sealed, Signer};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::paths::Paths;
 use secrecy::SecretString;
+use std::sync::Arc;
 
 /// Where a key can stay after the user unlocked it.
 enum Holder {
@@ -50,7 +54,7 @@ impl Holder {
     /// say so. Starts the agent if there is none, since the user would otherwise
     /// be asked every time. The key works without that, so a failure only means
     /// that the user is asked again.
-    fn keep(self, key: &KeyEntry, passphrase: &SecretString, paths: &Paths) {
+    fn keep(self, key: &KeyEntry, secret: &SecretString, card: Option<&str>, paths: &Paths) {
         let Ok(settings) = Settings::load(paths) else {
             return;
         };
@@ -79,7 +83,11 @@ impl Holder {
             lifetime: settings.agent.lifetime(),
             ..Policy::default()
         });
-        let added = agent.add_pgp(&key.info.fingerprint, Some(passphrase), policy);
+        let id = &key.info.fingerprint;
+        let added = match card {
+            Some(card) => agent.add_pgp_on_card(id, card, secret, policy),
+            None => agent.add_pgp(id, Some(secret), policy),
+        };
         if added.is_ok() {
             crate::activity::record(paths, "Added a key to the agent", key.info.name());
         }
@@ -110,9 +118,43 @@ fn unlock<T>(
     };
     let opened = open(secret, passphrase.as_ref())?;
     if let Some(passphrase) = &passphrase {
-        holder.keep(key, passphrase, paths);
+        holder.keep(key, passphrase, None, paths);
     }
     Ok(opened)
+}
+
+/// Whether the agent knows this key, so that it can ask for what it needs.
+pub(super) fn is_held(key: &KeyEntry, paths: &Paths) -> bool {
+    let holder = Holder::find(&key.info.fingerprint, paths);
+    matches!(holder, Holder::Running(_, Some(_)))
+}
+
+/// Uses a card in this process.
+fn use_card<T>(
+    key: &KeyEntry,
+    place: &OnCard,
+    batch: bool,
+    paths: &Paths,
+    work: impl FnOnce(&KeyStore, &Pin, TouchNow) -> Result<T>,
+) -> Result<T> {
+    if batch {
+        bail!(
+            "the card {} needs its PIN, and --batch forbids to ask for it; add the key to the \
+             agent first with `keymanager agent add`",
+            place.card
+        );
+    }
+    let holder = Holder::find(&key.info.fingerprint, paths);
+    // Nobody is asked when the answer could block the card.
+    let card = CardPin {
+        name: place.card.clone(),
+        tries: tries_left(&*cards::source()?, &place.card)?,
+    };
+    let pin = Pin::new(prompt::pin(key.info.name(), &card)?);
+    let touch_now: TouchNow = Arc::new(|| prompt::notice("Touch the card now if it blinks."));
+    let done = work(&KeyStore::new(paths.openpgp()), &pin, touch_now)?;
+    holder.keep(key, &pin.text, Some(&place.card), paths);
+    Ok(done)
 }
 
 const fn asking(batch: bool) -> Asking {
@@ -141,6 +183,12 @@ pub(super) fn sign_detached(
         }
         _ => {}
     }
+    if let Some(place) = cards::signing_card(&KeyStore::new(paths.openpgp()), key)? {
+        return use_card(key, &place, batch, paths, |keys, pin, touch_now| {
+            let signer = cards::signer(keys, key, &place, pin, touch_now)?;
+            Ok(message::sign(&signer, data)?)
+        });
+    }
     let signer = unlock(key, holder, batch, paths, |key, passphrase| {
         Signer::new(key, passphrase)
     })?;
@@ -152,6 +200,11 @@ pub(super) fn signer(key: &KeyEntry, batch: bool, paths: &Paths) -> Result<Signe
     let keys = KeyStore::new(paths.openpgp());
     if let Some(signer) = agent_keys::signer(paths, &keys, key, asking(batch))? {
         return Ok(signer);
+    }
+    if let Some(place) = cards::signing_card(&keys, key)? {
+        return use_card(key, &place, batch, paths, |keys, pin, touch_now| {
+            cards::signer(keys, key, &place, pin, touch_now)
+        });
     }
     let holder = Holder::find(&key.info.fingerprint, paths);
     unlock(key, holder, batch, paths, |key, passphrase| {
@@ -169,6 +222,11 @@ pub(super) fn opener(
     let keys = KeyStore::new(paths.openpgp());
     if let Some(opener) = agent_keys::opener(paths, &keys, key, sealed, asking(batch))? {
         return Ok(opener);
+    }
+    if let Some(place) = cards::opening_card(sealed, &keys, key)? {
+        return use_card(key, &place, batch, paths, |keys, pin, touch_now| {
+            cards::opener(keys, key, &place, pin, touch_now)
+        });
     }
     let holder = Holder::find(&key.info.fingerprint, paths);
     unlock(key, holder, batch, paths, |key, passphrase| {

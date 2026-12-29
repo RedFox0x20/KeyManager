@@ -238,13 +238,15 @@ fn signing_key(keys: &KeyStore, query: Option<&str>) -> Result<KeyEntry> {
 }
 
 fn signer(keys: &KeyStore, key: &KeyEntry, source: &Source, cx: &Context) -> Result<Signer> {
-    if let Some(place) = cards::signing_card(keys, key)? {
-        let pin = pin_for(&place, cx, |text| source.existing(text, cx.batch))?;
-        return cards::signer(keys, key, &place, &pin, touch_now());
-    }
     if !source.is_named()
         && let Some(signer) = agent_keys::signer(&cx.paths, keys, key, Asking::Here)?
     {
+        return Ok(signer);
+    }
+    if let Some(place) = cards::signing_card(keys, key)? {
+        let pin = pin_for(&place, cx, |text| source.existing(text, cx.batch))?;
+        let signer = cards::signer(keys, key, &place, &pin, touch_now())?;
+        agent_keys::give_back_pin(&cx.paths, key, &place, &pin);
         return Ok(signer);
     }
     let secret = keys.secret_key(&key.info.fingerprint)?;
@@ -504,13 +506,12 @@ fn find_opener(
         None => keys_for(sealed, keys)?,
     };
     if let [entry] = &candidates[..] {
-        if let Some(place) = cards::opening_card(sealed, keys, entry)? {
-            let pin = pin_for(&place, cx, |text| args.source.existing(text, cx.batch))?;
-            let opener = cards::opener(keys, entry, &place, &pin, touch_now())?;
-            return Ok((vec![opener], Vec::new()));
-        }
-        let key = keys.secret_key(&entry.info.fingerprint)?;
-        if !sealed.is_for(&key) {
+        let place = cards::opening_card(sealed, keys, entry)?;
+        let key = match place {
+            Some(_) => None,
+            None => Some(keys.secret_key(&entry.info.fingerprint)?),
+        };
+        if key.as_ref().is_some_and(|key| !sealed.is_for(key)) {
             return Err(MessageError::CannotOpen.into());
         }
         if !args.source.is_named()
@@ -518,9 +519,21 @@ fn find_opener(
         {
             return Ok((vec![opener], Vec::new()));
         }
-        let passphrase = current_passphrase(entry, &args.source, cx)?;
-        let opener = Opener::new(key, passphrase.as_ref())?;
-        agent_keys::give_back(&cx.paths, entry, passphrase.as_ref());
+        let opener = match (place, key) {
+            (Some(place), _) => {
+                let pin = pin_for(&place, cx, |text| args.source.existing(text, cx.batch))?;
+                let opener = cards::opener(keys, entry, &place, &pin, touch_now())?;
+                agent_keys::give_back_pin(&cx.paths, entry, &place, &pin);
+                opener
+            }
+            (None, Some(key)) => {
+                let passphrase = current_passphrase(entry, &args.source, cx)?;
+                let opener = Opener::new(key, passphrase.as_ref())?;
+                agent_keys::give_back(&cx.paths, entry, passphrase.as_ref());
+                opener
+            }
+            (None, None) => return Err(MessageError::CannotOpen.into()),
+        };
         return Ok((vec![opener], Vec::new()));
     }
     if !candidates.is_empty() {

@@ -6,7 +6,7 @@ use km_agent::gnupg::Setup;
 use km_core::settings::Settings;
 use km_pgp::gnupg::{AgentPlace, Gnupg};
 use km_pgp::raw::parts;
-use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
+use km_pgp::store::{KeyEntry, KeyStore};
 use km_platform::paths::Paths;
 use std::fmt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -63,7 +63,7 @@ pub fn plan(paths: &Paths) -> Result<Plan> {
     let (mut keys, mut unusable) = (Vec::new(), Vec::new());
     for key in store.list()?.keys {
         let id = &key.info.fingerprint;
-        if key.secret == SecretPart::Missing {
+        if !key.has_secret() {
             continue;
         }
         if parts(&store.public_key(id)?).is_empty() {

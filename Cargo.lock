@@ -3304,6 +3304,7 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "km-core",
+ "km-hardware",
  "km-pgp",
  "km-platform",
  "km-ssh",

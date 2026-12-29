@@ -1,7 +1,9 @@
 //! Who may use which key, and the question to the user about it.
 
 use crate::away::Watch;
+use crate::cards::Cards;
 use crate::destination::Bindings;
+use crate::devices::Devices;
 use crate::keys::{self, Approved, Deadline, Held, LoadError, Secret, Source, State};
 use crate::policy::{Approval, Approver, Policy, Purpose, Request};
 use crate::protocol::GnupgStatus;
@@ -27,6 +29,10 @@ pub struct Shared {
     /// Other agents whose keys are offered as well.
     pub others: Mutex<Vec<PathBuf>>,
     pub approver: Arc<dyn Approver>,
+    /// Uses security keys and tokens, if OpenSSH is there to help.
+    pub devices: Option<Devices>,
+    /// Uses OpenPGP cards.
+    pub cards: Option<Arc<Cards>>,
     pub preferences: ReadPreferences,
     /// Finds the keys that are offered although they are still locked.
     pub offers: ReadOffers,
@@ -73,9 +79,12 @@ impl Shared {
         };
         let store = KeyStore::new(self.openpgp.clone());
         let offers = (self.offers)().into_iter();
+        let has_cards = self.cards.is_some();
         // One damaged key must not keep the others from being used.
-        let keys =
-            offers.flat_map(|o| Held::offered(o, &store, policy.clone()).unwrap_or_default());
+        let keys = offers
+            .flat_map(|o| Held::offered(o, &store, has_cards, policy.clone()).unwrap_or_default());
+        // Without help, a security key could never sign.
+        let keys = keys.filter(|key| self.devices.is_some() || !key.needs_security_key());
         let keys = keys.collect();
         self.state().offer(keys);
         *last = Some(Instant::now());
@@ -96,11 +105,23 @@ impl Shared {
                         // It may have been turned off in the meantime.
                         if (self.preferences)().forget_on_lock {
                             self.state().forget(|_| true);
+                            self.close_devices().await;
                         }
                     }
                 }
             }
             tokio::time::sleep(RETRY).await;
+        }
+    }
+
+    /// Forgets the PINs of tokens when no key on them is in use any more.
+    pub async fn close_devices(&self) {
+        let in_use = || {
+            let state = self.state();
+            state.keys.iter().any(|key| key.token_provider().is_some())
+        };
+        if let Some(devices) = &self.devices {
+            devices.close(in_use).await;
         }
     }
 
@@ -169,6 +190,7 @@ impl Shared {
             program: from.program.clone(),
             forwarded: from.is_forwarded(),
             remember: found.ask.flatten(),
+            card: None,
         };
         if found.secret.is_none() {
             self.unlock(&found, &request).await?;
@@ -204,26 +226,31 @@ impl Shared {
     async fn unlock(&self, found: &Found, request: &Request) -> Result<(), String> {
         let source = found.source.clone();
         let source = source.ok_or("the agent does not hold this key")?;
-        let (approver, request) = (Arc::clone(&self.approver), request.clone());
+        let (approver, mut request) = (Arc::clone(&self.approver), request.clone());
         let store = KeyStore::new(self.openpgp.clone());
+        let (cards, known) = (self.cards.clone(), source.clone());
         let work = move || {
-            let id = &request.fingerprint;
+            let id = request.fingerprint.clone();
+            let load =
+                |answer: Option<&_>| keys::load(&source, &id, &store, cards.as_ref(), answer);
             // Without a passphrase, there is nothing to ask.
-            let mut loaded = keys::load(&source, id, &store, None);
+            let mut loaded = load(None);
             for wrong in [false, true, true] {
-                if !matches!(loaded, Err(LoadError::Passphrase)) {
-                    break;
-                }
+                request.card = match &loaded {
+                    Err(LoadError::Passphrase) => None,
+                    Err(LoadError::Pin(card)) => Some(card.clone()),
+                    _ => break,
+                };
                 let Some(passphrase) = approver.passphrase(&request, wrong) else {
                     return Err("the key was not unlocked".to_owned());
                 };
-                loaded = keys::load(&source, id, &store, Some(&passphrase));
+                loaded = load(Some(&passphrase));
             }
             loaded.map_err(|error| error.to_string())
         };
         let secret = tokio::task::spawn_blocking(work).await;
         let secret = secret.map_err(|_| "unlocking failed unexpectedly".to_owned())??;
-        self.state().restore(&found.fingerprint, &secret);
+        self.state().restore(&found.fingerprint, &known, &secret);
         Ok(())
     }
 }

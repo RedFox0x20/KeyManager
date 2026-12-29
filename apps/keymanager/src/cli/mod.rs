@@ -236,7 +236,6 @@ pub fn run() -> ExitCode {
         Some(name) if name == gpgsm::COMMAND => return gpgsm::run(arguments),
         _ => {}
     }
-    #[cfg(feature = "gui")]
     if std::env::var_os(km_hardware::fido::ASKPASS_MARKER).is_some() {
         return askpass();
     }
@@ -257,8 +256,7 @@ fn print_error(prefix: &str, error: &anyhow::Error) {
     eprintln!("{prefix}: {}", printable_lines(&format!("{error:#}")));
 }
 
-/// Shows the question that `ssh-keygen` passes as the only argument.
-#[cfg(feature = "gui")]
+/// Shows the question that OpenSSH passes as the only argument.
 fn askpass() -> ExitCode {
     let question = std::env::args().nth(1).unwrap_or_default();
     match crate::prompt::answer_openssh(&question) {

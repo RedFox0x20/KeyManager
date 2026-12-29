@@ -156,8 +156,8 @@ pub struct Unlock {
 impl Unlock {
     /// The form asks for no passphrase if the agent had the key a moment ago.
     fn check(&self, key: &KeyEntry) -> Result<()> {
-        if self.passphrase.is_none() && key.secret == SecretPart::Encrypted {
-            bail!("the agent has forgotten this key; open the page again to type the passphrase");
+        if self.passphrase.is_none() && key.secret != SecretPart::Unencrypted {
+            bail!("the agent has forgotten this key; open the page again to unlock it");
         }
         Ok(())
     }
@@ -166,7 +166,9 @@ impl Unlock {
         let keys = KeyStore::new(paths.openpgp());
         let key = keys.find(id)?;
         if let Some(card) = self.card {
-            return cards::signer(&keys, &key, &card.place, &card.pin, card.touch_now);
+            let signer = cards::signer(&keys, &key, &card.place, &card.pin, card.touch_now)?;
+            agent_keys::give_back_pin(paths, &key, &card.place, &card.pin);
+            return Ok(signer);
         }
         if self.passphrase.is_none()
             && let Some(signer) = agent_keys::signer(paths, &keys, &key, Asking::Here)?
@@ -183,7 +185,9 @@ impl Unlock {
         let keys = KeyStore::new(paths.openpgp());
         let key = keys.find(id)?;
         if let Some(card) = self.card {
-            return cards::opener(&keys, &key, &card.place, &card.pin, card.touch_now);
+            let opener = cards::opener(&keys, &key, &card.place, &card.pin, card.touch_now)?;
+            agent_keys::give_back_pin(paths, &key, &card.place, &card.pin);
+            return Ok(opener);
         }
         if self.passphrase.is_none()
             && let Some(opener) = agent_keys::opener(paths, &keys, &key, sealed, Asking::Here)?

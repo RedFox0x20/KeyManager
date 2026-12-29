@@ -1,18 +1,22 @@
 //! The agent itself. It speaks the protocol of the OpenSSH agent.
 
 use crate::access::{Origin, Shared};
+use crate::cards::{Cards, ReadCards};
 use crate::destination::{Bindings, read_limits};
+use crate::devices::{self, Devices};
 #[cfg(unix)]
 use crate::gnupg;
-use crate::keys::{Held, PgpKey, Secret, Source, can_sign, id_of, key_pair, sign_ssh};
+use crate::keys::{
+    Held, LoadError, Secret, Source, id_of, key_pair, load, needs_device, on_card, sign_ssh,
+};
 use crate::others::Others;
 use crate::policy::{Approval, Approver, Policy, Purpose};
 use crate::protocol::{self, Command, GnupgStatus, Reply, Status, pack, unpack};
 #[cfg(unix)]
 use crate::socket::Socket;
 use crate::wire::{self, Identity};
+use km_hardware::card::Pin;
 use km_pgp::message;
-use km_pgp::raw::parts;
 use km_pgp::store::KeyStore;
 use secrecy::{ExposeSecret, SecretString};
 #[cfg(windows)]
@@ -23,8 +27,9 @@ use ssh_agent_lib::proto::extension::{
     MessageExtension, QueryResponse, RestrictDestination, SessionBind,
 };
 use ssh_agent_lib::proto::{
-    AddIdentity, AddIdentityConstrained, Extension, KeyConstraint, PrivateCredential,
-    RemoveIdentity, Request as Message, Response, SignRequest,
+    AddIdentity, AddIdentityConstrained, AddSmartcardKeyConstrained, Extension, KeyConstraint,
+    PrivateCredential, RemoveIdentity, Request as Message, Response, SignRequest, SmartcardKey,
+    signature,
 };
 use ssh_agent_lib::ssh_encoding::{Decode, Decoder, Encode};
 use ssh_key::{Certificate, PrivateKey, PublicKey, Signature};
@@ -36,9 +41,6 @@ use std::time::Duration;
 #[cfg(unix)]
 use tokio::net::UnixListener as Listener;
 use tokio::sync::Notify;
-
-/// Why a key makes no signature.
-const CANNOT_SIGN: &str = "the key cannot sign";
 
 /// How often keys whose time is over are erased.
 const CLEANING: Duration = Duration::from_secs(5);
@@ -117,6 +119,11 @@ pub struct Setup {
     /// Where to stand in for the agent of `GnuPG`, if at all.
     #[cfg(unix)]
     pub gnupg: Option<crate::gnupg::Setup>,
+    /// How to use security keys and PKCS#11 tokens. Without this, only another
+    /// agent can use them.
+    pub devices: Option<devices::Setup>,
+    /// Finds the OpenPGP cards that are plugged in, if they may be used.
+    pub cards: Option<ReadCards>,
     /// Asks the user.
     pub approver: Arc<dyn Approver>,
     /// Reads what the user wants for keys in general. The lifetime is only for
@@ -138,6 +145,41 @@ pub(crate) struct Peer {
     pub program: Option<String>,
     /// Whether another user is at the other end.
     pub stranger: bool,
+}
+
+/// What a program demands for a key that it adds.
+#[derive(Default)]
+struct Limits {
+    policy: Policy,
+    /// The library for a security key.
+    provider: Option<String>,
+}
+
+impl Limits {
+    /// Without limits that are understood, accepting a key would promise what is
+    /// not kept.
+    fn read(constraints: Vec<KeyConstraint>) -> Result<Self, AgentError> {
+        let mut limits = Self::default();
+        for constraint in constraints {
+            match constraint {
+                KeyConstraint::Lifetime(seconds) => {
+                    limits.policy.lifetime = Some(Duration::from_secs(seconds.into()));
+                }
+                KeyConstraint::Confirm => limits.policy.approval = Approval::Ask,
+                KeyConstraint::Extension(extension) if extension.name == devices::PROVIDER => {
+                    let provider = extension.details.as_ref().to_vec();
+                    let provider = String::from_utf8(provider).map_err(AgentError::other)?;
+                    limits.provider = Some(provider);
+                }
+                KeyConstraint::Extension(extension) => {
+                    let hosts = extension.parse_key_constraint::<RestrictDestination>();
+                    let hosts = hosts.ok().flatten().and_then(read_limits);
+                    limits.policy.destinations = hosts.ok_or(AgentError::Failure)?;
+                }
+            }
+        }
+        Ok(limits)
+    }
 }
 
 struct Connection {
@@ -252,19 +294,28 @@ impl Connection {
 
     /// Adds a key from our own programs. It replaces the same key together with
     /// its certificates, so that no limit of the past stays in force.
-    fn add_ssh(
+    async fn add_ssh(
         &self,
         name: String,
         key: PrivateKey,
         certificate: Option<&Certificate>,
         policy: Policy,
         file: Option<PathBuf>,
-    ) -> Result<(), ssh_key::Error> {
+    ) -> Result<(), String> {
         let comment = key.comment().to_string();
         let name = if comment.is_empty() { name } else { comment };
-        let mut held = Held::ssh(name, Arc::new(key), policy)?;
+        let public = key.public_key().clone();
+        let secret = Secret::ssh(key, None);
+        if !self.can_use(&secret).await {
+            let text = "this needs an OpenSSH that can use security keys; `ssh` can also work \
+                        with the key directly";
+            return Err(text.to_owned());
+        }
+        let held = Held::ssh(name, &public, secret, policy);
+        let mut held = held.map_err(|e| e.to_string())?;
         held.source = file.map(Source::File);
-        let certified = certificate.map(|c| held.certified(c)).transpose()?;
+        let certified = certificate.map(|c| held.certified(c)).transpose();
+        let certified = certified.map_err(|e| e.to_string())?;
         let mut state = self.shared.state();
         state.keys.retain(|key| key.fingerprint != held.fingerprint);
         state.add(held);
@@ -272,6 +323,15 @@ impl Connection {
             state.add(certified);
         }
         Ok(())
+    }
+
+    /// Whether a key can ever sign. Security keys need the help of OpenSSH.
+    async fn can_use(&self, secret: &Secret) -> bool {
+        match (secret, &self.shared.devices) {
+            (Secret::SecurityKey(key), Some(devices)) => devices.accept(key).await,
+            (Secret::SecurityKey(_), None) => false,
+            _ => true,
+        }
     }
 
     /// Adds a certificate for a key that is here already. `ssh-add` sends the
@@ -298,6 +358,7 @@ impl Connection {
         fingerprint: &str,
         passphrase: Option<String>,
         policy: Policy,
+        card: Option<String>,
     ) -> Result<(), String> {
         if !policy.only.is_empty() {
             return Err("the purpose of OpenPGP signatures cannot be checked".to_owned());
@@ -306,16 +367,49 @@ impl Connection {
         let store = KeyStore::new(self.shared.openpgp.clone());
         let entry = store.find(fingerprint).map_err(|e| e.to_string())?;
         let id = &entry.info.fingerprint;
-        let key = store.secret_key(id).map_err(|e| e.to_string())?;
-        let parts = parts(&key.to_public_key());
-        let unlocked = PgpKey::unlock(key.clone(), passphrase.as_ref())?;
-        let name = entry.info.name().to_owned();
-        let held = Held::pgp(name, id.clone(), unlocked, parts, policy);
-        let logins = held.logins(&key).map_err(|e| e.to_string())?;
+        let cards = self.shared.cards.as_ref();
+        let keys = Held::openpgp(&entry, &store, cards.is_some(), &policy)?;
+        if keys.is_empty() {
+            return Err("there is no secret here that signs, opens messages or logs in".to_owned());
+        }
+        let source = card.map_or(Source::Store, Source::Card);
+        if matches!(source, Source::Card(_))
+            && keys.iter().all(|k| k.source.as_ref() != Some(&source))
+        {
+            return Err("the key is not on this card".to_owned());
+        }
+        let has_card = keys.iter().any(|key| key.source != Some(Source::Store));
+        let secret = match (&source, passphrase) {
+            (Source::Card(card), Some(pin)) => {
+                let cards = cards.ok_or("this agent does not use cards")?;
+                let pin = Pin::new(pin);
+                // The card has checked the PIN, and may still be in use.
+                Some(on_card(card, id, &store, cards, pin).map_err(|e| e.to_string())?)
+            }
+            (_, passphrase) if keys.iter().any(|key| key.source == Some(Source::Store)) => {
+                match load(&Source::Store, id, &store, cards, passphrase.as_ref()) {
+                    // The card may be all that is needed.
+                    Err(LoadError::Passphrase) if passphrase.is_none() && has_card => None,
+                    secret => Some(secret.map_err(|error| error.to_string())?),
+                }
+            }
+            // A card asks for its PIN at the first use.
+            _ => None,
+        };
         let mut state = self.shared.state();
-        state.keys.retain(|key| key.fingerprint != *id);
-        for key in std::iter::once(held).chain(logins) {
-            state.add(key);
+        // Other parts of the key stay as they are when this one only returns.
+        let returns = state.keys.iter().any(|key| {
+            let is_same = key.fingerprint == *id && key.source.as_ref() == Some(&source);
+            is_same && key.secret.is_none() && key.policy == policy
+        });
+        if !returns {
+            state.keys.retain(|key| key.fingerprint != *id);
+            for key in keys {
+                state.add(key);
+            }
+        }
+        if let Some(secret) = secret {
+            state.restore(id, &source, &secret);
         }
         Ok(())
     }
@@ -326,7 +420,7 @@ impl Connection {
         fingerprint: &str,
         purpose: Purpose,
         data: Vec<u8>,
-        work: impl FnOnce(&PgpKey, &[u8]) -> Result<T, String> + Send + 'static,
+        work: impl FnOnce(&Secret, &[u8]) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
         // Unlike with SSH, no format shows what the data is for, and forwarding
         // is meant for logging in.
@@ -334,21 +428,20 @@ impl Connection {
             let text = "OpenPGP keys work only for programs on the computer of the agent";
             return Err(text.to_owned());
         }
-        let secret = self
-            .authorize(fingerprint.as_bytes(), purpose, &data)
-            .await?;
-        let Secret::Pgp(key) = secret else {
-            return Err("this is not an OpenPGP key".to_owned());
+        let store = KeyStore::new(self.shared.openpgp.clone());
+        let id = {
+            let state = self.shared.state();
+            state.entry_for(fingerprint, &purpose, &data, &store)
         };
-        tokio::task::spawn_blocking(move || work(&key, &data))
+        let secret = self.authorize(&id, purpose, &data).await?;
+        tokio::task::spawn_blocking(move || work(&secret, &data))
             .await
             .map_err(|_| "the key failed unexpectedly".to_owned())?
     }
 
     async fn sign_pgp(&self, fingerprint: &str, data: Vec<u8>) -> Result<Reply, String> {
-        let work = |key: &PgpKey, data: &[u8]| {
-            let signer = key.signer.as_ref().ok_or(CANNOT_SIGN)?;
-            message::sign(signer, data).map_err(|e| e.to_string())
+        let work = |key: &Secret, data: &[u8]| {
+            key.sign_with(|signer| message::sign(signer, data).map_err(|e| e.to_string()))
         };
         self.use_pgp(fingerprint, Purpose::OpenPgp, data, work)
             .await
@@ -362,12 +455,13 @@ impl Connection {
         hash: u8,
         digest: Vec<u8>,
     ) -> Result<Reply, String> {
-        let work = move |key: &PgpKey, digest: &[u8]| {
-            let signer = key.signer.as_ref().ok_or(CANNOT_SIGN)?;
-            if signer.part() != part {
-                return Err("another part of the key signs now".to_owned());
-            }
-            signer.sign_digest(hash, digest).map_err(|e| e.to_string())
+        let work = move |key: &Secret, digest: &[u8]| {
+            key.sign_with(|signer| {
+                if signer.part() != part {
+                    return Err("another part of the key signs now".to_owned());
+                }
+                signer.sign_digest(hash, digest).map_err(|e| e.to_string())
+            })
         };
         let signature = self
             .use_pgp(fingerprint, Purpose::OpenPgp, digest, work)
@@ -379,9 +473,9 @@ impl Connection {
     }
 
     async fn open_session_key(&self, fingerprint: &str, packet: Vec<u8>) -> Result<Reply, String> {
-        let work = |key: &PgpKey, packet: &[u8]| {
-            let opener = key.opener.as_ref().ok_or("the key cannot open messages")?;
-            opener.open_session_key(packet).map_err(|e| e.to_string())
+        let work = |key: &Secret, packet: &[u8]| {
+            let open = |opener: &message::Opener| opener.open_session_key(packet);
+            key.open_with(packet, |opener| open(opener).map_err(|e| e.to_string()))
         };
         let mut session = self
             .use_pgp(fingerprint, Purpose::OpenPgpDecrypt, packet, work)
@@ -447,11 +541,6 @@ impl Connection {
                 if key.is_encrypted() {
                     return Err("the key is locked".to_owned());
                 }
-                if !can_sign(&key) {
-                    let text = "this agent cannot use security keys; `ssh` and the agent of \
-                                OpenSSH work with them directly";
-                    return Err(text.to_owned());
-                }
                 let certificate = certificate
                     .map(|text| Certificate::from_openssh(&text))
                     .transpose()
@@ -463,13 +552,14 @@ impl Connection {
                     return Err("the certificate is for another key".to_owned());
                 }
                 self.add_ssh(name, key, certificate.as_ref(), policy, file)
-                    .map_err(|e| e.to_string())?;
+                    .await?;
             }
             Command::AddPgp {
                 fingerprint,
                 passphrase,
                 policy,
-            } => self.add_pgp(&fingerprint, passphrase, policy)?,
+                card,
+            } => self.add_pgp(&fingerprint, passphrase, policy, card)?,
             Command::Remove { fingerprint } => {
                 if !self
                     .shared
@@ -478,6 +568,7 @@ impl Connection {
                 {
                     return Err("the agent does not hold this key".to_owned());
                 }
+                self.shared.close_devices().await;
             }
             Command::Join(socket) => {
                 let mut others = self.shared.others();
@@ -499,8 +590,16 @@ impl Connection {
         self.check_control().map_err(|_| AgentError::Failure)
     }
 
-    fn add_credential(&self, identity: AddIdentity, mut policy: Policy) -> Result<(), AgentError> {
+    async fn add_credential(
+        &self,
+        identity: AddIdentity,
+        limits: Limits,
+    ) -> Result<(), AgentError> {
         self.control()?;
+        let Limits {
+            mut policy,
+            provider,
+        } = limits;
         policy.lifetime = policy
             .lifetime
             .or_else(|| (self.shared.preferences)().lifetime);
@@ -518,7 +617,7 @@ impl Connection {
             }
         };
         let key = PrivateKey::new(pair, comment.clone()).map_err(AgentError::other)?;
-        if !can_sign(&key) {
+        if provider.is_some() && !needs_device(&key) {
             return Err(AgentError::Failure);
         }
         let name = if comment.is_empty() {
@@ -526,7 +625,13 @@ impl Connection {
         } else {
             comment
         };
-        let mut held = Held::ssh(name, Arc::new(key), policy).map_err(AgentError::other)?;
+        let public = key.public_key().clone();
+        let secret = Secret::ssh(key, provider);
+        if !self.can_use(&secret).await {
+            return Err(AgentError::Failure);
+        }
+        let held = Held::ssh(name, &public, secret, policy);
+        let mut held = held.map_err(AgentError::other)?;
         if let Some(certificate) = certificate {
             // Alone: other programs send only this when they want only this.
             held = held.certified(&certificate).map_err(AgentError::other)?;
@@ -534,6 +639,48 @@ impl Connection {
         held.own = false;
         self.shared.state().add_foreign(held);
         Ok(())
+    }
+
+    /// Adds the keys of a PKCS#11 token.
+    async fn add_token(&self, token: SmartcardKey, limits: Limits) -> Result<(), AgentError> {
+        self.control()?;
+        let Limits {
+            mut policy,
+            provider,
+        } = limits;
+        let devices = self.shared.devices.as_ref();
+        let devices = devices.filter(|_| provider.is_none());
+        let devices = devices.ok_or(AgentError::Failure)?;
+        let lifetime = policy.lifetime;
+        policy.lifetime = lifetime.or_else(|| (self.shared.preferences)().lifetime);
+        let is_there = |key: &Held| key.token_provider() == Some(&*token.id);
+        let mut added = false;
+        let add = |keys: Vec<Identity>| {
+            let keys = keys.into_iter().filter_map(|key| {
+                // One of a kind that we cannot name must not hide the others.
+                let mut held = Held::token(key, &token.id, policy.clone()).ok()?;
+                held.own = false;
+                Some(held)
+            });
+            let keys: Vec<_> = keys.collect();
+            let mut state = self.shared.state();
+            let is_gone = |old: &Held| is_there(old) && keys.iter().all(|key| key.id != old.id);
+            state.keys.retain(|key| !is_gone(key));
+            added = !keys.is_empty();
+            for key in keys {
+                state.add_foreign(key);
+            }
+        };
+        let prompts = self.shared.approver.device_prompts();
+        let loaded = devices.load(&token, prompts, add).await;
+        if loaded.is_err() {
+            // The attempt has closed the token.
+            self.shared.state().keys.retain(|key| !is_there(key));
+        }
+        self.shared.close_devices().await;
+        (loaded.is_ok() && added)
+            .then_some(())
+            .ok_or(AgentError::Failure)
     }
 
     /// The other agents, if this connection may use them now.
@@ -621,6 +768,12 @@ impl Connection {
                     None => None,
                 }
             }
+            // A wrong PIN must not use up another try there.
+            wire::ADD_SMARTCARD_KEY | wire::ADD_SMARTCARD_KEY_CONSTRAINED
+                if self.shared.devices.is_some() =>
+            {
+                None
+            }
             // What we cannot hold, such as security keys and PKCS#11 tokens.
             wire::ADD_IDENTITY
             | wire::ADD_ID_CONSTRAINED
@@ -662,10 +815,33 @@ fn others_except(sockets: Vec<PathBuf>, own: &Path) -> Vec<PathBuf> {
 impl Session for Connection {
     async fn sign(&mut self, request: SignRequest) -> Result<Signature, AgentError> {
         let id = id_of(&request.credential)?;
+        let safe = signature::RSA_SHA2_256 | signature::RSA_SHA2_512;
+        let kind = wire::string(&mut &id[..]).unwrap_or_default();
+        if kind.starts_with(b"ssh-rsa") && request.flags & safe == 0 {
+            // Would mean SHA-1, which is broken.
+            return Err(AgentError::Failure);
+        }
         let purpose = Purpose::of(&request.data);
         let key = match self.authorize(&id, purpose, &request.data).await {
             Ok(Secret::Ssh(key)) => key,
             Ok(Secret::Pgp(key)) => key.login(&id).ok_or(AgentError::Failure)?,
+            Ok(Secret::SecurityKey(key)) => {
+                let devices = self.shared.devices.as_ref().ok_or(AgentError::Failure)?;
+                let prompts = self.shared.approver.device_prompts();
+                let signature = devices.sign_with_key(&key, &request, prompts).await;
+                return signature.map_err(AgentError::other);
+            }
+            Ok(Secret::Card(key)) => {
+                let work = move || key.log_in(&id, &request);
+                let signature = tokio::task::spawn_blocking(work).await;
+                let signature = signature.map_err(AgentError::other)?;
+                return signature.map_err(|_| AgentError::Failure);
+            }
+            Ok(Secret::Token(key)) => {
+                let devices = self.shared.devices.as_ref().ok_or(AgentError::Failure)?;
+                let signature = devices.sign_with_token(&key, &request).await;
+                return signature.map_err(AgentError::other);
+            }
             Err(_) => return Err(AgentError::Failure),
         };
         tokio::task::spawn_blocking(move || sign_ssh(&key, &request))
@@ -674,43 +850,55 @@ impl Session for Connection {
     }
 
     async fn add_identity(&mut self, identity: AddIdentity) -> Result<(), AgentError> {
-        self.add_credential(identity, Policy::default())
+        self.add_credential(identity, Limits::default()).await
     }
 
     async fn add_identity_constrained(
         &mut self,
         identity: AddIdentityConstrained,
     ) -> Result<(), AgentError> {
-        let mut policy = Policy::default();
-        for constraint in identity.constraints {
-            match constraint {
-                KeyConstraint::Lifetime(seconds) => {
-                    policy.lifetime = Some(Duration::from_secs(seconds.into()));
-                }
-                KeyConstraint::Confirm => policy.approval = Approval::Ask,
-                // Without limits that are understood, accepting the key would
-                // promise what is not kept.
-                KeyConstraint::Extension(extension) => {
-                    let limits = extension.parse_key_constraint::<RestrictDestination>();
-                    let limits = limits.ok().flatten().and_then(read_limits);
-                    policy.destinations = limits.ok_or(AgentError::Failure)?;
-                }
-            }
+        let limits = Limits::read(identity.constraints)?;
+        self.add_credential(identity.identity, limits).await
+    }
+
+    async fn add_smartcard_key(&mut self, key: SmartcardKey) -> Result<(), AgentError> {
+        self.add_token(key, Limits::default()).await
+    }
+
+    async fn add_smartcard_key_constrained(
+        &mut self,
+        key: AddSmartcardKeyConstrained,
+    ) -> Result<(), AgentError> {
+        self.add_token(key.key, Limits::read(key.constraints)?)
+            .await
+    }
+
+    async fn remove_smartcard_key(&mut self, key: SmartcardKey) -> Result<(), AgentError> {
+        self.control()?;
+        let is_there = |held: &Held| held.token_provider() == Some(&*key.id);
+        if !self.shared.state().remove(is_there) {
+            return Err(AgentError::Failure);
         }
-        self.add_credential(identity.identity, policy)
+        if let Some(devices) = &self.shared.devices {
+            // If this fails, the token is closed the hard way.
+            let _ = devices.unload(&key).await;
+        }
+        self.shared.close_devices().await;
+        Ok(())
     }
 
     async fn remove_identity(&mut self, identity: RemoveIdentity) -> Result<(), AgentError> {
         self.control()?;
         let id = id_of(&identity.credential)?;
-        let mut state = self.shared.state();
-        let removed = state.remove(|key| key.id == id);
+        let removed = self.shared.state().remove(|key| key.id == id);
+        self.shared.close_devices().await;
         removed.then_some(()).ok_or(AgentError::Failure)
     }
 
     async fn remove_all_identities(&mut self) -> Result<(), AgentError> {
         self.control()?;
         self.shared.state().remove(|_| true);
+        self.shared.close_devices().await;
         Ok(())
     }
 
@@ -843,6 +1031,8 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
         openpgp,
         others,
         offers,
+        devices,
+        cards,
         approver,
         preferences,
         #[cfg(unix)]
@@ -870,7 +1060,9 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
             openpgp,
             socket: socket.to_owned(),
             others: Mutex::new(others_except(others, socket)),
+            cards: cards.map(|read| Arc::new(Cards::new(read, Arc::clone(&approver)))),
             approver,
+            devices: devices.map(Devices::new),
             preferences,
             offers,
             offered: Mutex::default(),
@@ -885,7 +1077,8 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
         let clean = async {
             loop {
                 tokio::time::sleep(CLEANING).await;
-                drop(shared.state());
+                shared.state().clean();
+                shared.close_devices().await;
             }
         };
         let result = tokio::select! {
@@ -957,6 +1150,8 @@ mod tests {
             socket: PathBuf::from("/nonexistent"),
             others: Mutex::default(),
             approver: Arc::clone(&user) as Arc<dyn Approver>,
+            devices: None,
+            cards: None,
             preferences: Box::new(Preferences::default),
             offers: Box::new(Vec::new),
             offered: Mutex::default(),

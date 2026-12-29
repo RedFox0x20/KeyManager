@@ -429,11 +429,15 @@ impl Client {
         let Some((hash, digest)) = self.digest.clone() else {
             return self.refuse(Refusal::NoData).await;
         };
-        let Ok((Secret::Pgp(key), part)) = self.authorize(Purpose::OpenPgp, &digest).await else {
+        let Ok((secret, part)) = self.authorize(Purpose::OpenPgp, &digest).await else {
             return self.refuse(Refusal::Canceled).await;
         };
         let work = move || {
-            let signature = key.raw.sign(&part.fingerprint, hash, &digest).ok()?;
+            let signature = match &secret {
+                Secret::Pgp(key) => key.raw.sign(&part.fingerprint, hash, &digest).ok(),
+                Secret::Card(key) => key.sign(&part.fingerprint, hash, &digest).ok(),
+                _ => None,
+            }?;
             write_signature(&part, &signature)
         };
         match tokio::task::spawn_blocking(work).await {
@@ -474,11 +478,15 @@ impl Client {
             return self.refuse(Refusal::BadData).await;
         };
         let secret = self.authorize(Purpose::OpenPgpDecrypt, &data).await;
-        let Ok((Secret::Pgp(key), part)) = secret else {
+        let Ok((secret, part)) = secret else {
             return self.refuse(Refusal::Canceled).await;
         };
         let is_rsa = matches!(encrypted, Encrypted::Rsa(_));
-        let work = move || key.raw.decrypt(&part.fingerprint, &encrypted).ok();
+        let work = move || match &secret {
+            Secret::Pgp(key) => key.raw.decrypt(&part.fingerprint, &encrypted).ok(),
+            Secret::Card(key) => key.decrypt(&part.fingerprint, &encrypted).ok(),
+            _ => None,
+        };
         let Ok(Some(opened)) = tokio::task::spawn_blocking(work).await else {
             return self.refuse(Refusal::BadData).await;
         };

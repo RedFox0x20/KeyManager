@@ -492,7 +492,7 @@ impl Encryption {
                 };
                 key = Some(entry.info.fingerprint.clone());
                 let name = printable(entry.info.name());
-                if let Some(found) = place {
+                if let Some(found) = place.as_ref().filter(|_| !in_agent) {
                     ui.label(format!("Opens with the key of {name}."));
                     ready = self.card.show(ui, &found.card);
                     on_card = Some(found.clone());

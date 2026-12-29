@@ -117,17 +117,19 @@ fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
     if let Some(query) = &args.key {
         let keys = KeyStore::new(cx.paths.openpgp());
         let key = keys.find(query)?;
-        let signer = if let Some(place) = cards::signing_card(&keys, &key)? {
+        let signer = if !args.source.is_named()
+            && let Some(signer) = agent_keys::signer(&cx.paths, &keys, &key, Asking::Here)?
+        {
+            signer
+        } else if let Some(place) = cards::signing_card(&keys, &key)? {
             // A passphrase of another key would cost one of the few tries.
             let only = args.ssh_key.is_none() && args.minisign_key.is_none();
             let pin = pin_for(&place, cx, |text| match &given {
                 Some(given) if only => Ok(given.clone()),
                 _ => ask_pin(text, cx.batch),
             })?;
-            cards::signer(&keys, &key, &place, &pin, touch_now())?
-        } else if !args.source.is_named()
-            && let Some(signer) = agent_keys::signer(&cx.paths, &keys, &key, Asking::Here)?
-        {
+            let signer = cards::signer(&keys, &key, &place, &pin, touch_now())?;
+            agent_keys::give_back_pin(&cx.paths, &key, &place, &pin);
             signer
         } else {
             let secret = match key.secret {

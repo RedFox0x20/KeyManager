@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+km-hardware.workspace = true
 km-pgp.workspace = true
 km-platform.workspace = true
 km-ssh.workspace = true
@@ -29,5 +30,6 @@ futures-util.workspace = true
 zbus.workspace = true
 
 [dev-dependencies]
+km-hardware = { workspace = true, features = ["simulation"] }
 km-core.workspace = true
 km-testkit.workspace = true
