@@ -13,6 +13,7 @@ mod unlock;
 
 pub(super) use options::{Action, Options};
 
+use super::output;
 use crate::contacts::open_book;
 use crate::messages::printable;
 use anyhow::{Context as _, Result, bail};
@@ -39,10 +40,9 @@ pub(super) const FAILURE: u8 = 2;
 
 /// Writes lines for the calling program.
 pub(super) fn report(status: Option<u32>, lines: &str) -> Result<()> {
-    let text: String = lines
-        .lines()
-        .map(|line| format!("[GNUPG:] {line}\n"))
-        .collect();
+    let text = output::lines(lines.lines(), |text, line| {
+        writeln!(text, "[GNUPG:] {line}")
+    });
     match status {
         None => Ok(()),
         Some(1) => io::stdout().write_all(text.as_bytes()),
@@ -161,10 +161,9 @@ fn status_lines(checked: &Checked, trust: &str) -> String {
     };
     let expired = signer.status(now()) == Status::Expired;
     let word = match checked.verdict {
-        Verdict::Valid if expired => "EXPKEYSIG",
+        Verdict::Valid | Verdict::Expired if expired => "EXPKEYSIG",
         Verdict::Valid => "GOODSIG",
         Verdict::Revoked => "REVKEYSIG",
-        Verdict::Expired if expired => "EXPKEYSIG",
         Verdict::Expired => "EXPSIG",
         Verdict::Invalid | Verdict::UnknownKey => "BADSIG",
     };

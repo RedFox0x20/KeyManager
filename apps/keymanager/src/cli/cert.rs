@@ -1,5 +1,6 @@
 //! `keymanager cert`: certificate authorities, certificates and requests.
 
+use super::output::lines;
 use super::passphrase::{self, Source};
 use super::{Context, Exit};
 use crate::messages::printable;
@@ -571,13 +572,10 @@ fn item_text(item: &Item) -> String {
 }
 
 fn revoked_lines(info: &RevocationListInfo) -> String {
-    let entries = info.revoked.iter();
-    entries
-        .map(|entry| {
-            let day = dates::format(entry.time);
-            format!("  {} {day} {}\n", entry.serial, entry.reason)
-        })
-        .collect()
+    lines(&info.revoked, |text, entry| {
+        let day = dates::format(entry.time);
+        writeln!(text, "  {} {day} {}", entry.serial, entry.reason)
+    })
 }
 
 fn read(file: &Path) -> Result<Vec<u8>> {
@@ -763,25 +761,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             name,
             contents,
             key,
-        } => {
-            let template = contents.template(None);
-            template.check()?;
-            key.check(None, cx)?;
-            store.check_free(name)?;
-            let passphrase = key.passphrase(cx)?;
-            let key = NewKey {
-                name,
-                algorithm: key.algorithm(cx)?,
-                passphrase: passphrase.as_ref(),
-            };
-            let request = manage::create_request(store, &key, &template)?;
-            session.record("Created a certificate request", name);
-            cx.message(&format!(
-                "Send this request to an authority. Store its answer with `keymanager cert import \
-                 {name} FILE`."
-            ));
-            cx.out.print(&request, &request)?;
-        }
+        } => session.request(name, contents, key)?,
         Command::SignRequest {
             file,
             name,
@@ -789,24 +769,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             contents,
             lifetime,
             unlock,
-        } => {
-            let request = inspect::read_request(&read(file)?)?;
-            let mut template = contents.template(Some(lifetime));
-            manage::fill_from_request(&mut template, &request)?;
-            template.check()?;
-            store.check_free(name)?;
-            let issuer = session.open(issuer, unlock)?;
-            let issued = manage::sign_request(store, name, &issuer, &template, &request)?;
-            session.mention(&issued);
-            session.record("Signed a certificate request", name);
-            let names: Vec<_> = template.names.iter().map(ToString::to_string).collect();
-            cx.message(&format!(
-                "Signed for {}.\nSubject: {}",
-                printable(&names.join(", ")),
-                printable(&manage::subject_of(&issued)?)
-            ));
-            cx.out.print(&issued.chain, &issued.chain)?;
-        }
+        } => session.sign_request(file, name, issuer, contents, lifetime, unlock)?,
         Command::Revoke {
             name,
             file,
@@ -819,18 +782,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             latest,
             list,
             unlock,
-        } => {
-            let text = if *latest {
-                revocation::latest(store, authority)?
-                    .with_context(|| format!("{authority} has no revocation list yet"))?
-            } else {
-                let issuer = session.open_to_revoke(authority, unlock)?;
-                let text = manage::renew_list(store, &issuer, list.list_days)?;
-                session.record("Signed a revocation list", authority);
-                text
-            };
-            cx.out.print(&text, &text)?;
-        }
+        } => session.print_list(authority, *latest, list, unlock)?,
         Command::Inspect { file } => {
             let items = inspect::inspect(&read(file)?)?;
             let text: Vec<_> = items.iter().map(item_text).collect();
@@ -850,46 +802,14 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             single,
             der,
         } => session.export(name, *key, *single, *der)?,
-        Command::Delete { name } => {
-            let stored = manage::find(store, name)?;
-            let note = match stored.kind {
-                Kind::Authority => " It can never issue or revoke certificates again.",
-                _ => "",
-            };
-            cx.confirm(&format!("Delete {name} with its private key?{note}"))?;
-            store.delete(name)?;
-            session.record("Deleted a certificate", name);
-            cx.message(&format!("Deleted {name}."));
-        }
+        Command::Delete { name } => session.delete(name)?,
         Command::Acme(AcmeCommand::Issue(order)) => session.order(order)?,
         Command::Acme(AcmeCommand::Renew {
             names,
             early,
             source,
         }) => return session.renew(names, *early, source),
-        Command::Acme(AcmeCommand::List) => {
-            let mut all = manage::list(store)?;
-            all.retain(|stored| stored.order.is_some());
-            let rows: Vec<_> = all.iter().map(Row::from).collect();
-            let text: String = all
-                .iter()
-                .map(|stored| {
-                    let end = stored
-                        .certificate
-                        .as_ref()
-                        .map(|info| dates::format(info.not_after));
-                    let host = stored.order.as_ref().map(|order| order.server.host());
-                    format!(
-                        "{:<24} {:<11} {:<8} {}\n",
-                        stored.entry.name,
-                        end.unwrap_or_default(),
-                        if is_due(stored) { "due" } else { "" },
-                        printable(host.unwrap_or_default())
-                    )
-                })
-                .collect();
-            cx.out.print(&rows, &text)?;
-        }
+        Command::Acme(AcmeCommand::List) => session.list_orders()?,
     }
     Ok(Exit::Success)
 }
@@ -978,6 +898,54 @@ impl Session<'_> {
         })
     }
 
+    /// Creates a key, and prints a request for a certificate.
+    fn request(&self, name: &str, contents: &Contents, key: &KeyOptions) -> Result<()> {
+        let template = contents.template(None);
+        template.check()?;
+        key.check(None, self.cx)?;
+        self.store.check_free(name)?;
+        let passphrase = key.passphrase(self.cx)?;
+        let key = NewKey {
+            name,
+            algorithm: key.algorithm(self.cx)?,
+            passphrase: passphrase.as_ref(),
+        };
+        let request = manage::create_request(&self.store, &key, &template)?;
+        self.record("Created a certificate request", name);
+        self.cx.message(&format!(
+            "Send this request to an authority. Store its answer with `keymanager cert import \
+             {name} FILE`."
+        ));
+        self.cx.out.print(&request, &request)
+    }
+
+    fn sign_request(
+        &self,
+        file: &Path,
+        name: &str,
+        issuer: &str,
+        contents: &Contents,
+        lifetime: &Lifetime,
+        unlock: &Unlock,
+    ) -> Result<()> {
+        let request = inspect::read_request(&read(file)?)?;
+        let mut template = contents.template(Some(lifetime));
+        manage::fill_from_request(&mut template, &request)?;
+        template.check()?;
+        self.store.check_free(name)?;
+        let issuer = self.open(issuer, unlock)?;
+        let signed = manage::sign_request(&self.store, name, &issuer, &template, &request)?;
+        self.mention(&signed);
+        self.record("Signed a certificate request", name);
+        let names: Vec<_> = template.names.iter().map(ToString::to_string).collect();
+        self.cx.message(&format!(
+            "Signed for {}.\nSubject: {}",
+            printable(&names.join(", ")),
+            printable(&manage::subject_of(&signed)?)
+        ));
+        self.cx.out.print(&signed.chain, &signed.chain)
+    }
+
     fn revoke(
         &self,
         name: Option<&str>,
@@ -1005,6 +973,27 @@ impl Session<'_> {
         self.cx.message(&format!(
             "Revoked. Publish this new list of {authority}, so that others notice."
         ));
+        self.cx.out.print(&text, &text)
+    }
+
+    /// Prints the revocation list of an authority, a new one unless the `latest`
+    /// is wanted.
+    fn print_list(
+        &self,
+        authority: &str,
+        latest: bool,
+        list: &ListOptions,
+        unlock: &Unlock,
+    ) -> Result<()> {
+        let text = if latest {
+            revocation::latest(&self.store, authority)?
+                .with_context(|| format!("{authority} has no revocation list yet"))?
+        } else {
+            let issuer = self.open_to_revoke(authority, unlock)?;
+            let text = manage::renew_list(&self.store, &issuer, list.list_days)?;
+            self.record("Signed a revocation list", authority);
+            text
+        };
         self.cx.out.print(&text, &text)
     }
 
@@ -1102,6 +1091,20 @@ impl Session<'_> {
         };
         self.cx.out.print(&text, &text)
     }
+
+    fn delete(&self, name: &str) -> Result<()> {
+        let stored = manage::find(&self.store, name)?;
+        let note = match stored.kind {
+            Kind::Authority => " It can never issue or revoke certificates again.",
+            _ => "",
+        };
+        self.cx
+            .confirm(&format!("Delete {name} with its private key?{note}"))?;
+        self.store.delete(name)?;
+        self.record("Deleted a certificate", name);
+        self.cx.message(&format!("Deleted {name}."));
+        Ok(())
+    }
 }
 
 /// Follows an order in the terminal.
@@ -1188,6 +1191,28 @@ struct RenewalRow<'a> {
 impl Session<'_> {
     fn client(&self) -> Client {
         crate::certificates::client(&self.cx.paths)
+    }
+
+    fn list_orders(&self) -> Result<()> {
+        let mut all = manage::list(&self.store)?;
+        all.retain(|stored| stored.order.is_some());
+        let rows: Vec<_> = all.iter().map(Row::from).collect();
+        let text = lines(&all, |text, stored| {
+            let end = stored
+                .certificate
+                .as_ref()
+                .map(|info| dates::format(info.not_after));
+            let host = stored.order.as_ref().map(|order| order.server.host());
+            writeln!(
+                text,
+                "{:<24} {:<11} {:<8} {}",
+                stored.entry.name,
+                end.unwrap_or_default(),
+                if is_due(stored) { "due" } else { "" },
+                printable(host.unwrap_or_default())
+            )
+        });
+        self.cx.out.print(&rows, &text)
     }
 
     /// Makes sure that the user accepted the terms of service of the server.
@@ -1285,13 +1310,10 @@ impl Session<'_> {
                 error,
             });
         }
-        let text: String = rows
-            .iter()
-            .map(|row| {
-                let error = row.error.as_deref().map(printable).unwrap_or_default();
-                format!("{:<24} {:<8} {error}\n", row.name, row.result)
-            })
-            .collect();
+        let text = lines(&rows, |text, row| {
+            let error = row.error.as_deref().map(printable).unwrap_or_default();
+            writeln!(text, "{:<24} {:<8} {error}", row.name, row.result)
+        });
         self.cx.out.print(&rows, &text)?;
         let failed = rows.iter().any(|row| row.error.is_some());
         Ok(if failed { Exit::Failure } else { Exit::Success })

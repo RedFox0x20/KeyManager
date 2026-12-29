@@ -3,6 +3,7 @@
 //! Everything happens on a private bus with a stand-in for logind, so the
 //! session of the developer is neither watched nor changed.
 #![cfg(target_os = "linux")]
+// Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use km_testkit::{Sandbox, have_tools};
@@ -39,7 +40,9 @@ struct Manager {
 
 #[zbus::interface(name = "org.freedesktop.login1.Manager")]
 impl Manager {
-    fn inhibit(&self, what: &str, _who: &str, _why: &str, mode: &str) -> OwnedFd {
+    fn inhibit(&self, what: &str, who: &str, why: &str, mode: &str) -> OwnedFd {
+        // Only for people.
+        let _ = (who, why);
         assert_eq!((what, mode), ("sleep", "delay"));
         let (reader, writer) = std::io::pipe().unwrap();
         self.delays.send(reader).unwrap();
@@ -66,6 +69,14 @@ struct Home {
     delays: Receiver<std::io::PipeReader>,
     address: String,
     sandbox: Sandbox,
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !done() {
+        assert!(Instant::now() < deadline, "not in time: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 impl Home {
@@ -99,7 +110,7 @@ impl Home {
             address,
             sandbox,
         };
-        home.wait_until("the agent runs", || {
+        wait_until("the agent runs", || {
             home.command("agent status")
                 .output()
                 .unwrap()
@@ -133,20 +144,12 @@ impl Home {
 
     fn lock_and_wait(&self) {
         self.lock(OWN_SESSION);
-        self.wait_until("no key is ready after a lock", || self.keys() == 0);
+        wait_until("no key is ready after a lock", || self.keys() == 0);
     }
 
     fn add_key(&self) {
         self.ok("agent add id --passphrase-file pw");
         assert_eq!(self.keys(), 1);
-    }
-
-    fn wait_until(&self, what: &str, mut done: impl FnMut() -> bool) {
-        let deadline = Instant::now() + PATIENCE;
-        while !done() {
-            assert!(Instant::now() < deadline, "not in time: {what}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
     }
 
     fn lock(&self, session: &str) {
@@ -256,10 +259,10 @@ fn agent_forgets_keys_when_the_user_leaves() {
     assert_eq!(home.keys(), 1);
 
     home.lock(OWN_SESSION);
-    home.wait_until("keys are gone after a lock", || home.keys() == 0);
+    wait_until("keys are gone after a lock", || home.keys() == 0);
     home.add_key();
     home.hint(true);
-    home.wait_until("keys are gone after a hint", || home.keys() == 0);
+    wait_until("keys are gone after a hint", || home.keys() == 0);
 
     home.add_key();
     home.sleep(true);
@@ -281,7 +284,7 @@ fn agent_forgets_keys_when_nobody_can_tell_that_the_user_leaves() {
     home.ok("ssh generate id --passphrase-file pw");
     home.add_key();
     home.bus.0.kill().unwrap();
-    home.wait_until("keys are gone without the bus", || home.keys() == 0);
+    wait_until("keys are gone without the bus", || home.keys() == 0);
 }
 
 #[test]
@@ -470,7 +473,7 @@ fn agent_asks_for_programs_elsewhere_in_a_terminal_that_waits() {
     };
     let signs = |mut program: Running| {
         let mut status = None;
-        home.wait_until("the program ends", || {
+        wait_until("the program ends", || {
             status = program.0.try_wait().unwrap();
             status.is_some()
         });
@@ -540,7 +543,7 @@ fn passphrase_for_git_is_typed_once() {
     assert!(!sign_in_terminal(&home), "asked again");
 
     home.lock(OWN_SESSION);
-    home.wait_until("keys are gone after a lock", || home.keys() == 0);
+    wait_until("keys are gone after a lock", || home.keys() == 0);
     assert!(sign_in_terminal(&home));
 }
 

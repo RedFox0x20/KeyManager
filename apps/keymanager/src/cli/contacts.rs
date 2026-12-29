@@ -326,6 +326,46 @@ fn trust(
     show(&name, cx)
 }
 
+/// Removes a person, or only one key.
+fn forget(contact: &str, key: Option<&str>, cx: &Context) -> Result<()> {
+    let book = open_book(&cx.paths)?;
+    let contact = book.find(contact)?;
+    let what = match key {
+        Some(key) => format!("the key {} of {}", contact.key(Some(key))?.id, contact.name),
+        None => contact.name.clone(),
+    };
+    cx.confirm(&format!("Remove {}?", printable(&what)))?;
+    remove(&cx.paths, &contact.name, key)?;
+    cx.message(&format!("Removed {}.", printable(&what)));
+    if contact.keys.iter().any(|key| key.kind == Kind::OpenPgp) {
+        cx.message("OpenPGP keys stay in the key list; see `keymanager pgp delete`.");
+    }
+    Ok(())
+}
+
+/// Sends an own key to a server.
+fn send(key: &str, server: &Server, cx: &Context) -> Result<()> {
+    let key = KeyStore::new(cx.paths.openpgp()).find(key)?;
+    let names: Vec<_> = key
+        .info
+        .user_ids
+        .iter()
+        .map(|u| printable(&u.name))
+        .collect();
+    cx.message(&format!("{}\n{}", key.info.fingerprint, names.join("\n")));
+    cx.confirm(&format!(
+        "Send this key with its names and addresses to {server}? Everyone can see them \
+         there, for good."
+    ))?;
+    cx.message(&format!("Contacting {server}…"));
+    publish(&cx.paths, server, &key.info.fingerprint)?;
+    cx.message(&format!(
+        "{server} accepted the key. Some servers show your name only after you confirm \
+         your address there."
+    ));
+    Ok(())
+}
+
 pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
     match command {
         Command::List => {
@@ -388,40 +428,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             warn_about_list(&key, cx);
             show(&name, cx)?;
         }
-        Command::Remove { contact, key } => {
-            let book = open_book(&cx.paths)?;
-            let contact = book.find(contact)?;
-            let what = match key {
-                Some(key) => format!("the key {} of {}", contact.key(Some(key))?.id, contact.name),
-                None => contact.name.clone(),
-            };
-            cx.confirm(&format!("Remove {}?", printable(&what)))?;
-            remove(&cx.paths, &contact.name, key.as_deref())?;
-            cx.message(&format!("Removed {}.", printable(&what)));
-            if contact.keys.iter().any(|key| key.kind == Kind::OpenPgp) {
-                cx.message("OpenPGP keys stay in the key list; see `keymanager pgp delete`.");
-            }
-        }
-        Command::Publish { key, server } => {
-            let key = KeyStore::new(cx.paths.openpgp()).find(key)?;
-            let names: Vec<_> = key
-                .info
-                .user_ids
-                .iter()
-                .map(|u| printable(&u.name))
-                .collect();
-            cx.message(&format!("{}\n{}", key.info.fingerprint, names.join("\n")));
-            cx.confirm(&format!(
-                "Send this key with its names and addresses to {server}? Everyone can see them \
-                 there, for good."
-            ))?;
-            cx.message(&format!("Contacting {server}…"));
-            publish(&cx.paths, server, &key.info.fingerprint)?;
-            cx.message(&format!(
-                "{server} accepted the key. Some servers show your name only after you confirm \
-                 your address there."
-            ));
-        }
+        Command::Remove { contact, key } => forget(contact, key.as_deref(), cx)?,
+        Command::Publish { key, server } => send(key, server, cx)?,
         Command::Export { contact } => {
             let book = open_book(&cx.paths)?;
             let text = export(&cx.paths, book.find(contact)?)?;

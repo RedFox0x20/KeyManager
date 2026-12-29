@@ -1,4 +1,5 @@
 //! Signs, checks, encrypts and decrypts from scripts.
+// Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
@@ -284,7 +285,7 @@ fn damaged_message_produces_no_file() {
     assert_eq!(me.code(&with_passphrase(&["decrypt", "damaged.pgp"])), 1);
     assert!(!me.exists("damaged"));
     let output = me.run(&with_passphrase(&["decrypt", "damaged.pgp", "-o", "-"]));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, [] as [u8; 0]);
 }
 
 #[test]

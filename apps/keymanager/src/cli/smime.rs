@@ -72,12 +72,11 @@ impl Form {
             Some(output) => !is_stream(output),
             None => !is_stream(input),
         };
-        match chosen {
-            Some(Self::Mail) => Format::Mail,
-            Some(Self::Pem) => Format::Pem,
-            Some(Self::Der) => Format::Der,
-            None if is_file => Format::Der,
-            None => Format::Pem,
+        let usual = if is_file { Self::Der } else { Self::Pem };
+        match chosen.unwrap_or(usual) {
+            Self::Mail => Format::Mail,
+            Self::Pem => Format::Pem,
+            Self::Der => Format::Der,
         }
     }
 }
@@ -516,12 +515,11 @@ fn export(args: &Export, cx: &Context) -> Result<()> {
     let usual = PathBuf::from(format!("{}.p12", own.name));
     let target = args.target.file(Path::new(&own.name), Some(usual), cx)?;
     let passphrase = unlock(&own, &args.source, cx)?;
-    let password = match &args.password_file {
-        Some(file) => passphrase::read_file(file)?,
-        None => {
-            cx.message("Choose a password for the file.");
-            passphrase::ask_new(cx.batch)?
-        }
+    let password = if let Some(file) = &args.password_file {
+        passphrase::read_file(file)?
+    } else {
+        cx.message("Choose a password for the file.");
+        passphrase::ask_new(cx.batch)?
     };
     let store = shared::store(&cx.paths);
     let data = pkcs12::export(&store, &own.name, passphrase.as_ref(), &password)?;

@@ -1,5 +1,6 @@
 //! `keymanager backup`: encrypted backups, shares of a passphrase, and paper.
 
+use super::output::lines;
 use super::passphrase::Source;
 use super::{Context, Exit};
 use crate::backups::{
@@ -17,7 +18,8 @@ use km_backup::{RECOVERY_TEXT, paper, passphrase};
 use km_platform::fs::is_same_file;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
-use std::io::{BufRead, Read, Write};
+use std::fmt::Write as _;
+use std::io::{BufRead, Read, Write as _};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -122,6 +124,8 @@ pub struct Restore {
     /// Restore chosen items to where they belong
     #[arg(long, requires = "items")]
     in_place: bool,
+    // This is the help text, which shows backticks as they are.
+    #[expect(clippy::doc_markdown, reason = "part of the help text")]
     /// File or folder as `backup inspect` lists it, such as ssh/id_work or
     /// data/openpgp; can be repeated
     #[arg(long = "item", value_name = "PATH")]
@@ -337,7 +341,14 @@ fn create(args: &Create, cx: &Context) -> Result<()> {
     let shown_shares = if on_paper { &[][..] } else { &shares };
     let mut text = Zeroizing::new(format!("{}\n", file.display()));
     if shown {
-        text.push_str(&format!("Passphrase: {}\n", passphrase.expose_secret()));
+        // No formatting and no growing afterwards: both would leave a copy of the
+        // passphrase in memory.
+        let label = "Passphrase: ";
+        let passphrase = passphrase.expose_secret();
+        text.reserve(label.len() + passphrase.len() + 1);
+        text.push_str(label);
+        text.push_str(passphrase);
+        text.push('\n');
     }
     if !shown_shares.is_empty() {
         text.push('\n');
@@ -389,10 +400,11 @@ fn test(backup: &Backup, cx: &Context) -> Result<()> {
             State::PublicOnly => "is just the public half of a key whose secret half is here",
             State::Provided => "holds provided settings, which are not restored",
         };
-        text += &format!("{} {note}\n", printable(path));
+        // Writing to a string cannot fail.
+        let _ = writeln!(text, "{} {note}", printable(path));
     }
     for path in &comparison.not_in_backup {
-        text += &format!("{} is NOT in the backup\n", printable(path));
+        let _ = writeln!(text, "{} is NOT in the backup", printable(path));
     }
     let files = comparison.files.iter();
     let tested = Tested {
@@ -412,11 +424,9 @@ fn restore(args: &Restore, cx: &Context) -> Result<()> {
     let backup = args.unlock.open(&args.file, cx)?;
     let target = args.to.clone().map_or(Target::InPlace, Target::Folder);
     let restored = backups::restore(&cx.paths, &backup, &target, &args.items, args.force)?;
-    let text: String = restored
-        .written
-        .iter()
-        .map(|path| format!("{}\n", printable(path)))
-        .collect();
+    let text = lines(&restored.written, |text, path| {
+        writeln!(text, "{}", printable(path))
+    });
     let row = RestoredRow {
         written: &restored.written,
         unchanged: restored.same,
@@ -502,18 +512,15 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             force,
         } => {
             let typed = read(file)?;
-            match output.as_deref().filter(|path| *path != Path::new("-")) {
-                Some(path) => {
-                    refuse_same(file, path)?;
-                    if backups::type_in(&cx.paths, &typed, path, *force)? {
-                        cx.message(&format!("The key is not verified. {SSH_HINT}"));
-                    }
-                    cx.out.path(path)?;
+            if let Some(path) = output.as_deref().filter(|path| *path != Path::new("-")) {
+                refuse_same(file, path)?;
+                if backups::type_in(&cx.paths, &typed, path, *force)? {
+                    cx.message(&format!("The key is not verified. {SSH_HINT}"));
                 }
-                None => {
-                    let text = paper::read_listing(&typed)?;
-                    cx.out.print(text.as_str(), &text)?;
-                }
+                cx.out.path(path)?;
+            } else {
+                let text = paper::read_listing(&typed)?;
+                cx.out.print(text.as_str(), &text)?;
             }
         }
         Command::Explain => cx.out.print(RECOVERY_TEXT, RECOVERY_TEXT)?,

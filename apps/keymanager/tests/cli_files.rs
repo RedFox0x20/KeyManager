@@ -1,4 +1,5 @@
 //! age, minisign and releases from scripts.
+// Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
@@ -94,7 +95,7 @@ fn age_file_travels_between_people() {
     me.write("damaged.age", damaged);
     let output = me.run_with("age decrypt damaged.age -o - --passphrase-file pw", b"");
     assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, [] as [u8; 0]);
 }
 
 #[test]

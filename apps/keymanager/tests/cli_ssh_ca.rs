@@ -1,4 +1,5 @@
 //! Issues, inspects and withdraws SSH certificates from scripts.
+// Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;

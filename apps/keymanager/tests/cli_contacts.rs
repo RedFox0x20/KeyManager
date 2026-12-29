@@ -1,4 +1,5 @@
 //! Finds, stores and judges the keys of other people from scripts.
+// Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
@@ -102,12 +103,12 @@ fn found_key_is_stored_only_on_request() {
     let found = home.json(&find);
     assert_eq!(found[0]["name"], ANNA);
     assert_eq!(found[0]["strength"], "hybrid");
-    assert!(home.ok(&["contacts", "list"]).is_empty());
-    assert!(home.ok(&["pgp", "list"]).is_empty());
+    assert_eq!(home.ok(&["contacts", "list"]), "");
+    assert_eq!(home.ok(&["pgp", "list"]), "");
 
     let import = [&find[..], &["--import"]].concat();
     assert!(home.fails(&import).contains("--yes"));
-    assert!(home.ok(&["pgp", "list"]).is_empty());
+    assert_eq!(home.ok(&["pgp", "list"]), "");
     let contact = home.json(&[&import[..], &["--yes"]].concat());
     assert_eq!(contact["name"], "Anna Berg");
     assert_eq!(contact["addresses"][0], "anna@example.org");

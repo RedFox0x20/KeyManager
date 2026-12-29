@@ -674,7 +674,9 @@ fn chosen_parts(keys: &KeyStore, key: &KeyEntry, slot: Option<Slot>) -> Result<V
         if slot == Slot::Authentication {
             // A signing key may log in too, if it is there twice.
             parts.retain(|part| part.slot == Slot::Signing);
-            parts.iter_mut().for_each(|part| part.slot = slot);
+            for part in &mut parts {
+                part.slot = slot;
+            }
         } else {
             parts.retain(|part| part.slot == slot);
         }

@@ -1,4 +1,5 @@
 //! Runs the real program the way a script would.
+// Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
@@ -63,7 +64,7 @@ fn invalid_settings_are_reported_on_standard_error() {
     std::fs::write(home.path().join("config/settings.toml"), "defaults = 3").unwrap();
     let output = keymanager(&home).arg("algorithms").output().unwrap();
     assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, [] as [u8; 0]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("settings.toml"));
 }
 

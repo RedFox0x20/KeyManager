@@ -1,5 +1,6 @@
 //! Uses `km-gpg` like programs that expect `gpg`.
 #![cfg(unix)]
+// Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use km_testkit::{Sandbox, have_tools};
@@ -246,8 +247,8 @@ fn real_programs_read_messages_for_a_classical_key() {
     }
     let home = Home::empty();
     let make = "--batch --passphrase= --quick-generate-key Old default default";
-    let made = home.start("gpg", make, None);
-    assert!(made.status.success(), "{made:?}");
+    let created = home.start("gpg", make, None);
+    assert!(created.status.success(), "{created:?}");
     let secret = home.start("gpg", "--batch --armor --export-secret-keys Old", None);
     home.0.write("old.asc", text(&secret.stdout));
     home.ok("pgp import old.asc");

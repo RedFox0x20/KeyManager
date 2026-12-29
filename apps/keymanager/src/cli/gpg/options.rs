@@ -24,6 +24,9 @@ pub(in crate::cli) enum Action {
 }
 
 /// Arguments in the manner of `gpg` and `gpgsm`.
+// Each stands for an argument of its own and is read by its name, so no two can
+// be mixed up.
+#[expect(clippy::struct_excessive_bools, reason = "independent arguments")]
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(in crate::cli) struct Options {
     commands: Vec<Word>,

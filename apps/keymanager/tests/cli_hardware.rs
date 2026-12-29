@@ -1,5 +1,6 @@
 //! Smart cards and security keys from scripts, always with simulated devices.
 #![cfg(feature = "offscreen")]
+// Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
@@ -366,7 +367,7 @@ fn a_question_of_openssh_is_not_answered_without_a_display() {
     let mut command = home.command(&["Enter PIN for authenticator: "]);
     let output = command.env("KEYMANAGER_ASKPASS", "1").output().unwrap();
     assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, [] as [u8; 0]);
 }
 
 #[test]

@@ -6,6 +6,7 @@ use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm, Strength};
 use km_core::settings::{Defaults, Settings};
 use km_platform::tools::Tool;
 use serde::Serialize;
+use std::fmt::{self, Write as _};
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -43,6 +44,19 @@ pub fn is_closed_pipe(error: &anyhow::Error) -> bool {
         .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
 }
 
+/// The text for a list, to which `write` adds a line or more for each item.
+pub fn lines<T>(
+    items: impl IntoIterator<Item = T>,
+    mut write: impl FnMut(&mut String, T) -> fmt::Result,
+) -> String {
+    let mut text = String::new();
+    for item in items {
+        // Writing to a string cannot fail.
+        let _ = write(&mut text, item);
+    }
+    text
+}
+
 /// Prints results in the format the user asked for.
 pub struct Output {
     json: bool,
@@ -58,6 +72,7 @@ impl Output {
     }
 
     /// Prints bytes unchanged.
+    // An unused `self` does no harm, and keeps all output in this one place.
     #[expect(clippy::unused_self, reason = "all output goes through this type")]
     pub fn raw(&self, bytes: &[u8]) -> Result<()> {
         let mut stdout = io::stdout().lock();
@@ -109,19 +124,17 @@ impl Output {
         add!("openpgp", PgpProfile, defaults.pgp);
         add!("certificate", CertAlgorithm, defaults.certificate);
 
-        let text: String = rows
-            .iter()
-            .map(|row| {
-                format!(
-                    "{} {:<12} {:<18} {:<13} {}\n",
-                    if row.default { '*' } else { ' ' },
-                    row.purpose,
-                    row.id,
-                    row.strength.label(),
-                    row.note
-                )
-            })
-            .collect();
+        let text = lines(&rows, |text, row| {
+            writeln!(
+                text,
+                "{} {:<12} {:<18} {:<13} {}",
+                if row.default { '*' } else { ' ' },
+                row.purpose,
+                row.id,
+                row.strength.label(),
+                row.note
+            )
+        });
         self.print(&rows, &text)
     }
 
@@ -134,18 +147,15 @@ impl Output {
                 post_quantum: tool.post_quantum,
             })
             .collect();
-        let text: String = rows
-            .iter()
-            .map(|row| {
-                let support = match row.post_quantum {
-                    Some(true) => " (post-quantum keys supported)",
-                    Some(false) => " (no post-quantum keys)",
-                    None => "",
-                };
-                let version = row.version.unwrap_or("not installed");
-                format!("{:<9} {version}{support}\n", row.name)
-            })
-            .collect();
+        let text = lines(&rows, |text, row| {
+            let support = match row.post_quantum {
+                Some(true) => " (post-quantum keys supported)",
+                Some(false) => " (no post-quantum keys)",
+                None => "",
+            };
+            let version = row.version.unwrap_or("not installed");
+            writeln!(text, "{:<9} {version}{support}", row.name)
+        });
         self.print(&rows, &text)
     }
 }

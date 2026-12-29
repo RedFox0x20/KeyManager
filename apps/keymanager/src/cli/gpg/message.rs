@@ -164,11 +164,11 @@ impl Call<'_> {
                     .read_to_string(&mut text)
                     .context("only text can be signed with --clear-sign")?;
                 let signer = signer(&key, batch, paths)?;
-                let signed = message::sign_text(&signer, &text)?;
-                let (checked, _) = message::verify_text(&signed, &[])?;
+                let clear_signed = message::sign_text(&signer, &text)?;
+                let (checked, _) = message::verify_text(&clear_signed, &[])?;
                 let usual = file.map(|file| with_extension(file, "asc"));
                 self.write(usual, Access::Default, |output| {
-                    Ok(output.write_all(signed.as_bytes())?)
+                    Ok(output.write_all(clear_signed.as_bytes())?)
                 })?;
                 let checked = checked.into_iter().next();
                 ('C', checked.context("the signature is empty")?.details)
@@ -414,13 +414,12 @@ impl Call<'_> {
         };
         let source = Source::new(file)?;
         let kind = detect(source.open()?.fill_buf()?);
-        match kind {
-            Some(Kind::SignedText | Kind::Message) => self.signed(&source, false),
+        if let Some(Kind::SignedText | Kind::Message) = kind {
+            self.signed(&source, false)
+        } else {
             // Next to a file of the same name.
-            _ => {
-                let reason = anyhow!("--verify needs the signature and the signed file");
-                self.leave_with(&source, reason)
-            }
+            let reason = anyhow!("--verify needs the signature and the signed file");
+            self.leave_with(&source, reason)
         }
     }
 }

@@ -1,4 +1,5 @@
 //! Backs up and recovers from scripts.
+// Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
@@ -188,7 +189,7 @@ fn key_returns_from_typed_paper() {
     let mistake = html[start..end].replacen("b3Bl", "b3BI", 1);
     let output = home.run_with(&["backup", "from-paper", "-"], mistake.as_bytes());
     assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, [] as [u8; 0]);
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(message.contains("check these lines"), "{message}");
 

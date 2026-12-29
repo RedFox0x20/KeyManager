@@ -1,5 +1,6 @@
 //! `keymanager ssh-ca`: certificates for people and hosts.
 
+use super::output::lines;
 use super::passphrase::{self, Source};
 use super::{Context, Exit};
 use crate::activity::record;
@@ -557,6 +558,155 @@ pub fn setup_steps(authority: &Authority, hosts: &str) -> [(String, String); 4] 
     ]
 }
 
+fn create(args: &Create, authorities: &Authorities, cx: &Context) -> Result<()> {
+    // Checked before asking for a passphrase twice.
+    check_name(&args.name)?;
+    let algorithm = match args.algorithm {
+        Some(algorithm) => algorithm,
+        None => Settings::load(&cx.paths)?.defaults.ssh,
+    };
+    let secret = if args.no_passphrase {
+        None
+    } else {
+        Some(args.source.new_one(cx.batch)?)
+    };
+    let authority = authorities.create(&args.name, algorithm, secret.as_ref())?;
+    record(&cx.paths, "Created an SSH authority", &args.name);
+    cx.out.print(
+        AuthorityRow::from(&authority),
+        &describe_authority(&authority),
+    )?;
+    cx.message(&format!(
+        "See `keymanager ssh-ca setup {}` for the lines that servers need.",
+        args.name
+    ));
+    Ok(())
+}
+
+fn certify_user(args: &User, cx: &Context) -> Result<()> {
+    let (valid_after, valid_before) = validity(args.valid);
+    let extensions = args.allow.iter().filter_map(|p| p.extension());
+    let request = Request {
+        kind: Kind::User,
+        key_id: String::new(),
+        principals: args.principals.clone(),
+        valid_after,
+        valid_before,
+        force_command: args.command.clone(),
+        source_addresses: args.from.clone(),
+        extensions: extensions.map(str::to_owned).collect(),
+    };
+    issue(&args.common, request, cx)
+}
+
+fn certify_host(args: &Host, cx: &Context) -> Result<()> {
+    let (valid_after, valid_before) = validity(args.valid);
+    let request = Request {
+        kind: Kind::Host,
+        key_id: String::new(),
+        principals: args.names.clone(),
+        valid_after,
+        valid_before,
+        force_command: None,
+        source_addresses: Vec::new(),
+        extensions: Vec::new(),
+    };
+    issue(&args.common, request, cx)
+}
+
+fn list_issued(authority: &str, authorities: &Authorities, cx: &Context) -> Result<()> {
+    let list = authorities.issued(authority)?;
+    let rows: Vec<_> = list
+        .iter()
+        .map(|issued| row(&issued.certificate, Some(authority), issued.revoked, None))
+        .collect();
+    let text = lines(&list, |text, issued| {
+        let certificate = &issued.certificate;
+        writeln!(
+            text,
+            "{:>6}  {}  {:<13} until {}  {} ({})",
+            certificate.serial,
+            kind_name(certificate.kind),
+            state(certificate, issued.revoked),
+            end(certificate),
+            printable(&certificate.principals.join(", ")),
+            printable(&certificate.key_id)
+        )
+    });
+    cx.out.print(&rows, &text)
+}
+
+fn revoke(
+    authority: &str,
+    wish: &Withdrawal,
+    authorities: &Authorities,
+    cx: &Context,
+) -> Result<()> {
+    let what = wish.describe();
+    cx.confirm(&format!("Revoke {what} of {authority} permanently?"))?;
+    let list = match wish {
+        Withdrawal::Serial(serial) => authorities.revoke(authority, *serial)?,
+        Withdrawal::Certificate(certificate) => {
+            authorities.revoke_certificate(authority, &certificate.text)?
+        }
+        Withdrawal::Key(key) => authorities.revoke_key(authority, key)?,
+    };
+    let subject = format!("{what} of {authority}");
+    record(&cx.paths, "Revoked an SSH certificate", &subject);
+    cx.out.path(&list)?;
+    cx.message(
+        "Copy this list to your servers, or for the certificate of a server to the people \
+         who use it. Until then, the certificate is still accepted.",
+    );
+    Ok(())
+}
+
+/// Prints the lines that servers and users need.
+fn print_setup(
+    authority: &str,
+    hosts: &str,
+    authorities: &Authorities,
+    cx: &Context,
+) -> Result<()> {
+    #[derive(Serialize)]
+    struct Row<'a> {
+        public_key_file: &'a Path,
+        revocation_list: &'a Path,
+        accept_users: &'a str,
+        present_host: &'a str,
+        trust_hosts: &'a str,
+        refuse_hosts: &'a str,
+    }
+    let authority = authorities.get(authority)?;
+    let steps = setup_steps(&authority, hosts);
+    let list = authorities.revocation_list(&authority.name)?;
+    let public_key = authority.key.path.with_extension("pub");
+    let mut text = format!(
+        "# Public key: {}\n# Revocation list: {}\n",
+        public_key.display(),
+        list.display()
+    );
+    // Writing to a string cannot fail.
+    for (title, lines) in &steps {
+        let _ = write!(text, "\n# {title}:\n{lines}");
+    }
+    let [
+        (_, accept_users),
+        (_, present_host),
+        (_, trust_hosts),
+        (_, refuse_hosts),
+    ] = &steps;
+    let row = Row {
+        public_key_file: &public_key,
+        revocation_list: &list,
+        accept_users,
+        present_host,
+        trust_hosts,
+        refuse_hosts,
+    };
+    cx.out.print(row, &text)
+}
+
 pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
     execute(command, cx).map_err(|error| match error.downcast() {
         // Lets the caller recognise a wrong passphrase.
@@ -578,29 +728,7 @@ fn execute(command: &Command, cx: &Context) -> Result<Exit> {
                 &list.iter().map(describe_authority).collect::<String>(),
             )?;
         }
-        Command::Create(args) => {
-            // Checked before asking for a passphrase twice.
-            check_name(&args.name)?;
-            let algorithm = match args.algorithm {
-                Some(algorithm) => algorithm,
-                None => Settings::load(&cx.paths)?.defaults.ssh,
-            };
-            let secret = if args.no_passphrase {
-                None
-            } else {
-                Some(args.source.new_one(cx.batch)?)
-            };
-            let authority = authorities.create(&args.name, algorithm, secret.as_ref())?;
-            record(&cx.paths, "Created an SSH authority", &args.name);
-            out.print(
-                AuthorityRow::from(&authority),
-                &describe_authority(&authority),
-            )?;
-            cx.message(&format!(
-                "See `keymanager ssh-ca setup {}` for the lines that servers need.",
-                args.name
-            ));
-        }
+        Command::Create(args) => create(args, &authorities, cx)?,
         Command::Passwd {
             authority,
             source,
@@ -617,57 +745,9 @@ fn execute(command: &Command, cx: &Context) -> Result<Exit> {
             record(&cx.paths, "Changed a passphrase", authority);
             cx.message("Passphrase changed.");
         }
-        Command::User(args) => {
-            let (valid_after, valid_before) = validity(args.valid);
-            let extensions = args.allow.iter().filter_map(|p| p.extension());
-            let request = Request {
-                kind: Kind::User,
-                key_id: String::new(),
-                principals: args.principals.clone(),
-                valid_after,
-                valid_before,
-                force_command: args.command.clone(),
-                source_addresses: args.from.clone(),
-                extensions: extensions.map(str::to_owned).collect(),
-            };
-            issue(&args.common, request, cx)?;
-        }
-        Command::Host(args) => {
-            let (valid_after, valid_before) = validity(args.valid);
-            let request = Request {
-                kind: Kind::Host,
-                key_id: String::new(),
-                principals: args.names.clone(),
-                valid_after,
-                valid_before,
-                force_command: None,
-                source_addresses: Vec::new(),
-                extensions: Vec::new(),
-            };
-            issue(&args.common, request, cx)?;
-        }
-        Command::Issued { authority } => {
-            let list = authorities.issued(authority)?;
-            let rows: Vec<_> = list
-                .iter()
-                .map(|issued| row(&issued.certificate, Some(authority), issued.revoked, None))
-                .collect();
-            let text = list.iter().fold(String::new(), |mut text, issued| {
-                let certificate = &issued.certificate;
-                let _ = writeln!(
-                    text,
-                    "{:>6}  {}  {:<13} until {}  {} ({})",
-                    certificate.serial,
-                    kind_name(certificate.kind),
-                    state(certificate, issued.revoked),
-                    end(certificate),
-                    printable(&certificate.principals.join(", ")),
-                    printable(&certificate.key_id)
-                );
-                text
-            });
-            out.print(&rows, &text)?;
-        }
+        Command::User(args) => certify_user(args, cx)?,
+        Command::Host(args) => certify_host(args, cx)?,
+        Command::Issued { authority } => list_issued(authority, &authorities, cx)?,
         Command::Inspect { file } => return inspect(file, cx),
         Command::Revoke {
             authority,
@@ -676,64 +756,12 @@ fn execute(command: &Command, cx: &Context) -> Result<Exit> {
             key,
         } => {
             let wish = Withdrawal::new(*serial, certificate.as_deref(), key.as_deref(), cx)?;
-            let what = wish.describe();
-            cx.confirm(&format!("Revoke {what} of {authority} permanently?"))?;
-            let list = match &wish {
-                Withdrawal::Serial(serial) => authorities.revoke(authority, *serial)?,
-                Withdrawal::Certificate(certificate) => {
-                    authorities.revoke_certificate(authority, &certificate.text)?
-                }
-                Withdrawal::Key(key) => authorities.revoke_key(authority, key)?,
-            };
-            let subject = format!("{what} of {authority}");
-            record(&cx.paths, "Revoked an SSH certificate", &subject);
-            out.path(&list)?;
-            cx.message(
-                "Copy this list to your servers, or for the certificate of a server to the people \
-                 who use it. Until then, the certificate is still accepted.",
-            );
+            revoke(authority, &wish, &authorities, cx)?;
         }
         Command::RevocationList { authority } => {
             out.path(&authorities.revocation_list(authority)?)?;
         }
-        Command::Setup { authority, hosts } => {
-            let authority = authorities.get(authority)?;
-            let steps = setup_steps(&authority, hosts);
-            let list = authorities.revocation_list(&authority.name)?;
-            let public_key = authority.key.path.with_extension("pub");
-            let mut text = format!(
-                "# Public key: {}\n# Revocation list: {}\n",
-                public_key.display(),
-                list.display()
-            );
-            for (title, lines) in &steps {
-                let _ = write!(text, "\n# {title}:\n{lines}");
-            }
-            #[derive(Serialize)]
-            struct Row<'a> {
-                public_key_file: &'a Path,
-                revocation_list: &'a Path,
-                accept_users: &'a str,
-                present_host: &'a str,
-                trust_hosts: &'a str,
-                refuse_hosts: &'a str,
-            }
-            let [
-                (_, accept_users),
-                (_, present_host),
-                (_, trust_hosts),
-                (_, refuse_hosts),
-            ] = &steps;
-            let row = Row {
-                public_key_file: &public_key,
-                revocation_list: &list,
-                accept_users,
-                present_host,
-                trust_hosts,
-                refuse_hosts,
-            };
-            out.print(row, &text)?;
-        }
+        Command::Setup { authority, hosts } => print_setup(authority, hosts, &authorities, cx)?,
     }
     Ok(Exit::Success)
 }

@@ -1,9 +1,11 @@
 //! Checks keys, replaces an old one on a throwaway server, and keeps a log.
 #![cfg(unix)]
+// Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
 use km_testkit::{find_tool, have_tools};
+use std::fmt::Write as _;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Output};
@@ -139,10 +141,10 @@ fn world(options: &str, keys: &[&str]) -> (Home, Server) {
     let dir = home.0.path().display();
     let host_key = home.read("host/ssh/host.pub");
     home.write("known", &format!("test {host_key}"));
-    let files: String = keys
-        .iter()
-        .map(|key| format!("  IdentityFile {dir}/ssh/{key}\n"))
-        .collect();
+    let mut files = String::new();
+    for key in keys {
+        writeln!(files, "  IdentityFile {dir}/ssh/{key}").unwrap();
+    }
     home.write(
         "ssh/config",
         &format!(

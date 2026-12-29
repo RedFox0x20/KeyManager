@@ -1,6 +1,7 @@
 //! `keymanager age`: keys, files and folders in the format of age.
 
 use super::message::{Target, is_stream, open, say_where};
+use super::output::lines;
 use super::passphrase::{self, Source};
 use super::{Context, Exit};
 use crate::activity;
@@ -16,6 +17,7 @@ use km_files::progress::Progress;
 use km_platform::fs::Access;
 use secrecy::SecretString;
 use serde::Serialize;
+use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
@@ -372,14 +374,9 @@ fn unpack_file(args: &Decrypt, keys: &Identities, cx: &Context) -> Result<()> {
     let opener = find_opener(args, &sealed, keys, cx)?;
     let created = unpack(sealed, &opener, &folder, args.target.force)?;
     record(&cx.paths, "Decrypted with age", &args.file);
-    let text: String = created
-        .iter()
-        .map(|path| {
-            format!(
-                "{}\n",
-                crate::messages::printable(&path.display().to_string())
-            )
-        })
-        .collect();
+    let text = lines(&created, |text, path| {
+        let path = path.display().to_string();
+        writeln!(text, "{}", crate::messages::printable(&path))
+    });
     cx.out.print(&created, &text)
 }

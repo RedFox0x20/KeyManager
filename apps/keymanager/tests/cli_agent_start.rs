@@ -1,5 +1,6 @@
 //! The agent runs in the background, apart from the program that started it.
 #![cfg(target_os = "linux")]
+// Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use km_testkit::{Sandbox, have_tools};
@@ -296,7 +297,7 @@ fn wrong_passphrase_does_not_start_the_agent() {
     let home = Home::new();
     home.make_protected_key();
     assert!(!home.sign(Some("wrong")).status.success());
-    assert!(home.agents().is_empty());
+    assert_eq!(home.agents(), [] as [u32; 0]);
 }
 
 #[cfg(debug_assertions)]
@@ -309,7 +310,7 @@ fn signing_starts_no_agent_if_it_may_not_keep_the_key() {
         .write("config/settings.toml", "[agent]\nkeep_openpgp = false\n");
     let output = home.sign(Some("secret"));
     assert!(output.status.success(), "{output:?}");
-    assert!(home.agents().is_empty());
+    assert_eq!(home.agents(), [] as [u32; 0]);
 }
 
 #[test]

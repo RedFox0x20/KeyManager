@@ -1,6 +1,7 @@
 //! Signs, encrypts and checks with certificates that OpenSSL issued, through
 //! the command line only.
 #![cfg(unix)]
+// Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use km_testkit::{Sandbox, have_tools};

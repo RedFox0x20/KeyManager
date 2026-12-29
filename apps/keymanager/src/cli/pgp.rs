@@ -1,6 +1,6 @@
 //! `keymanager pgp`: OpenPGP keys and their exchange with GnuPG.
 
-use super::output::Output;
+use super::output::{Output, lines};
 use super::passphrase::{self, Source};
 use super::{Context, Exit};
 use crate::activity::record;
@@ -200,6 +200,12 @@ struct NameRow<'a> {
     revoked: bool,
 }
 
+// These are the fields of the JSON output, which has to stay as it is. They are
+// facts that do not depend on each other.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts in the output"
+)]
 #[derive(Serialize)]
 struct SubkeyRow<'a> {
     fingerprint: &'a str,
@@ -408,6 +414,88 @@ pub fn current_passphrase(
     }
 }
 
+fn list(keys: &KeyStore, cx: &Context) -> Result<()> {
+    let listing = keys.list()?;
+    for path in &listing.damaged {
+        cx.message(&format!("warning: cannot read {}", path.display()));
+    }
+    let rows: Vec<_> = listing.keys.iter().map(KeyRow::from).collect();
+    let text: String = listing.keys.iter().map(line).collect();
+    cx.out.print(&rows, &text)
+}
+
+fn generate(args: &Generate, keys: &KeyStore, cx: &Context) -> Result<()> {
+    // Checked before asking for a passphrase twice.
+    km_pgp::key::check_user_id(&args.name)?;
+    let algorithm = match args.algorithm {
+        Some(algorithm) => algorithm,
+        None => Settings::load(&cx.paths)?.defaults.pgp,
+    };
+    let secret = if args.no_passphrase {
+        None
+    } else {
+        Some(args.source.new_one(cx.batch)?)
+    };
+    let key = keys.generate(algorithm, &args.name, args.expires.0, secret.as_ref())?;
+    record(&cx.paths, "Created an OpenPGP key", key.info.name());
+    let revocation = keys.revocation_path(&key.info.fingerprint);
+    cx.message(&format!(
+        "If you ever lose the key, publish this revocation: {}",
+        revocation.display()
+    ));
+    print_key(&key, &cx.out)
+}
+
+fn export(key: &str, secret: bool, ssh: bool, keys: &KeyStore, cx: &Context) -> Result<()> {
+    let id = keys.find(key)?.info.fingerprint;
+    if ssh {
+        let text = keys.export_login(&id)?;
+        cx.out.print(&text, &text)?;
+    } else if secret {
+        let text = keys.export_secret(&id)?;
+        record(&cx.paths, "Exported a secret OpenPGP key", &id);
+        cx.out.print(text.expose_secret(), text.expose_secret())?;
+    } else {
+        let text = keys.export_public(&id)?;
+        cx.out.print(&text, &text)?;
+    }
+    Ok(())
+}
+
+/// Asks for the new passphrase only after the current one.
+fn change_passphrase(
+    key: &str,
+    source: &Source,
+    new: impl FnOnce() -> Result<Option<SecretString>>,
+    keys: &KeyStore,
+    cx: &Context,
+) -> Result<()> {
+    let key = keys.find(key)?;
+    let old = current_passphrase(&key, source, cx)?;
+    let new = new()?;
+    keys.change_passphrase(&key.info.fingerprint, old.as_ref(), new.as_ref())?;
+    record(&cx.paths, "Changed a passphrase", key.info.name());
+    cx.message("Passphrase changed.");
+    Ok(())
+}
+
+fn revoke(
+    key: &str,
+    reason: edit::Reason,
+    message: &str,
+    source: &Source,
+    keys: &KeyStore,
+    cx: &Context,
+) -> Result<KeyEntry> {
+    let key = keys.find(key)?;
+    cx.confirm(&question("Revoke", &key))?;
+    let passphrase = current_passphrase(&key, source, cx)?;
+    let id = &key.info.fingerprint;
+    let key = keys.revoke(id, passphrase.as_ref(), reason, message)?;
+    record(&cx.paths, "Revoked an OpenPGP key", key.info.name());
+    Ok(key)
+}
+
 pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
     let keys = KeyStore::new(cx.paths.openpgp());
     let show = |key: &KeyEntry| print_key(key, &cx.out);
@@ -419,37 +507,9 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         show(&key)
     };
     match command {
-        Command::List => {
-            let listing = keys.list()?;
-            for path in &listing.damaged {
-                cx.message(&format!("warning: cannot read {}", path.display()));
-            }
-            let rows: Vec<_> = listing.keys.iter().map(KeyRow::from).collect();
-            let text: String = listing.keys.iter().map(line).collect();
-            cx.out.print(&rows, &text)?;
-        }
+        Command::List => list(&keys, cx)?,
         Command::Show { key } => show(&keys.find(key)?)?,
-        Command::Generate(args) => {
-            // Checked before asking for a passphrase twice.
-            km_pgp::key::check_user_id(&args.name)?;
-            let algorithm = match args.algorithm {
-                Some(algorithm) => algorithm,
-                None => Settings::load(&cx.paths)?.defaults.pgp,
-            };
-            let secret = if args.no_passphrase {
-                None
-            } else {
-                Some(args.source.new_one(cx.batch)?)
-            };
-            let key = keys.generate(algorithm, &args.name, args.expires.0, secret.as_ref())?;
-            record(&cx.paths, "Created an OpenPGP key", key.info.name());
-            let revocation = keys.revocation_path(&key.info.fingerprint);
-            cx.message(&format!(
-                "If you ever lose the key, publish this revocation: {}",
-                revocation.display()
-            ));
-            show(&key)?;
-        }
+        Command::Generate(args) => generate(args, &keys, cx)?,
         Command::Import { file, mine } => {
             let imported = report_import(keys.import(&read(file)?)?, *mine, &keys, cx)?;
             let rows: Vec<_> = imported.iter().map(|i| KeyRow::from(&i.key)).collect();
@@ -467,36 +527,19 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             record(&cx.paths, "Confirmed an own OpenPGP key", key.info.name());
             show(&key)?;
         }
-        Command::Export { key, secret, ssh } => {
-            let id = keys.find(key)?.info.fingerprint;
-            if *ssh {
-                let text = keys.export_login(&id)?;
-                cx.out.print(&text, &text)?;
-            } else if *secret {
-                let text = keys.export_secret(&id)?;
-                record(&cx.paths, "Exported a secret OpenPGP key", &id);
-                cx.out.print(text.expose_secret(), text.expose_secret())?;
-            } else {
-                let text = keys.export_public(&id)?;
-                cx.out.print(&text, &text)?;
-            }
-        }
+        Command::Export { key, secret, ssh } => export(key, *secret, *ssh, &keys, cx)?,
         Command::Passwd {
             key,
             source,
             new_passphrase_file,
             no_passphrase,
         } => {
-            let key = keys.find(key)?;
-            let old = current_passphrase(&key, source, cx)?;
-            let new = match new_passphrase_file {
-                _ if *no_passphrase => None,
-                Some(file) => Some(passphrase::read_file(file)?),
-                None => Some(passphrase::ask_new(cx.batch)?),
+            let new = || match new_passphrase_file {
+                _ if *no_passphrase => Ok(None),
+                Some(file) => passphrase::read_file(file).map(Some),
+                None => passphrase::ask_new(cx.batch).map(Some),
             };
-            keys.change_passphrase(&key.info.fingerprint, old.as_ref(), new.as_ref())?;
-            record(&cx.paths, "Changed a passphrase", key.info.name());
-            cx.message("Passphrase changed.");
+            change_passphrase(key, source, new, &keys, cx)?;
         }
         Command::Expire { key, date, source } => {
             let date = date.0;
@@ -538,13 +581,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             message,
             source,
         } => {
-            let key = keys.find(key)?;
-            cx.confirm(&question("Revoke", &key))?;
-            let passphrase = current_passphrase(&key, source, cx)?;
-            let id = &key.info.fingerprint;
-            let key = keys.revoke(id, passphrase.as_ref(), (*reason).into(), message)?;
-            record(&cx.paths, "Revoked an OpenPGP key", key.info.name());
-            show(&key)?;
+            show(&revoke(key, (*reason).into(), message, source, &keys, cx)?)?;
         }
         Command::Delete { key } => {
             let key = keys.find(key)?;
@@ -627,17 +664,15 @@ fn exchange(command: &Exchange, keys: &KeyStore, cx: &Context) -> Result<()> {
                     usable: !key.unusable,
                 })
                 .collect();
-            let text: String = list
-                .iter()
-                .map(|key| {
-                    format!(
-                        "{} {:<6} {}\n",
-                        key.fingerprint,
-                        if key.secret { "secret" } else { "public" },
-                        printable(&key.user_ids.join(", "))
-                    )
-                })
-                .collect();
+            let text = lines(&list, |text, key| {
+                writeln!(
+                    text,
+                    "{} {:<6} {}",
+                    key.fingerprint,
+                    if key.secret { "secret" } else { "public" },
+                    printable(&key.user_ids.join(", "))
+                )
+            });
             cx.out.print(&rows, &text)?;
         }
         Exchange::Import {

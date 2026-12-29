@@ -1,5 +1,6 @@
 //! `keymanager keys`: the health of all keys, and replacing old ones.
 
+use super::output::lines;
 use super::passphrase::Source;
 use super::ssh::{client, explain};
 use super::{Context, Exit};
@@ -52,6 +53,9 @@ pub enum Command {
     },
 }
 
+// Each is a flag of its own on the command line and is read by its name, so no
+// two can be mixed up.
+#[expect(clippy::struct_excessive_bools, reason = "independent flags")]
 #[derive(Debug, Args)]
 pub struct Rotate {
     /// Name of the old key
@@ -304,13 +308,13 @@ impl Work<'_> {
 
     /// Explains why the new key does not work.
     fn explain(&mut self, host: &str, test: &KeyTest) {
-        let text = match test.report.outcome {
+        let reason = match test.report.outcome {
             Outcome::Success | Outcome::AuthenticationFailed => {
                 "The server does not accept the new key."
             }
             other => explain(other),
         };
-        self.fail(host, text);
+        self.fail(host, reason);
         for line in test.report.messages.lines() {
             // The server can put text of its own in here.
             self.cx.message(&format!("  {}", printable(line)));
@@ -573,10 +577,9 @@ impl Work<'_> {
             return Ok(true);
         }
         let old = &self.old.name;
-        let list: String = places
-            .iter()
-            .map(|p| format!("- {}\n", printable(p)))
-            .collect();
+        let list = lines(places, |text, place| {
+            writeln!(text, "- {}", printable(place))
+        });
         self.cx.message(&format!(
             "The SSH configuration may use {old} for hosts that are not listed here:\n{list}"
         ));
@@ -614,13 +617,14 @@ impl Work<'_> {
     }
 }
 
-fn rotate(args: &Rotate, cx: &Context) -> Result<Exit> {
-    for host in &args.hosts {
-        km_ssh::config::check_host_name(host)?;
-    }
-    let keys = KeyStore::new(cx.paths.ssh());
-    let rotations = Rotations::new(cx.paths.ssh_rotations());
-    let (mut rotation, mut passphrase) = match rotations.get(&args.name) {
+/// The rotation that was begun earlier, or a new one. Returns also the
+/// passphrase of the new key if it is known.
+fn continue_or_begin(
+    args: &Rotate,
+    rotations: &Rotations,
+    cx: &Context,
+) -> Result<(Rotation, Option<SecretString>)> {
+    match rotations.get(&args.name) {
         Ok(rotation) => {
             if let Some(name) = args.to.as_ref().filter(|name| **name != rotation.new) {
                 bail!(
@@ -631,16 +635,22 @@ fn rotate(args: &Rotate, cx: &Context) -> Result<Exit> {
                     rotation.old
                 );
             }
-            (rotation, None)
+            Ok((rotation, None))
         }
-        Err(RotationError::NotFound(_)) => begin(args, cx)?,
-        Err(error) => return Err(error.into()),
-    };
-    // The configuration may have changed since the last time.
-    let old = keys.get(&rotation.old)?;
-    let found = usage(&cx.paths, &old)?;
-    rotation = rotations.update(&rotation.old, |rotation| {
-        for host in &found.hosts {
+        Err(RotationError::NotFound(_)) => begin(args, cx),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Adds the hosts that were `found` or named, and leaves out the unwanted ones.
+fn update_hosts(
+    args: &Rotate,
+    rotations: &Rotations,
+    rotation: &Rotation,
+    found: &[String],
+) -> Result<Rotation> {
+    let rotation = rotations.update(&rotation.old, |rotation| {
+        for host in found {
             rotation.add_found(host);
         }
         for host in &args.hosts {
@@ -658,6 +668,20 @@ fn rotate(args: &Rotate, cx: &Context) -> Result<Exit> {
             hosts.collect::<Vec<_>>().join(", ")
         );
     }
+    Ok(rotation)
+}
+
+fn rotate(args: &Rotate, cx: &Context) -> Result<Exit> {
+    for host in &args.hosts {
+        km_ssh::config::check_host_name(host)?;
+    }
+    let keys = KeyStore::new(cx.paths.ssh());
+    let rotations = Rotations::new(cx.paths.ssh_rotations());
+    let (rotation, mut passphrase) = continue_or_begin(args, &rotations, cx)?;
+    // The configuration may have changed since the last time.
+    let old = keys.get(&rotation.old)?;
+    let found = usage(&cx.paths, &old)?;
+    let rotation = update_hosts(args, &rotations, &rotation, &found.hosts)?;
     let new = keys.get(&rotation.new)?;
     rotation.check_successor(&new)?;
     cx.message(&describe(&rotation));

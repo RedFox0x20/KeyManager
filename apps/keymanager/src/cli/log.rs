@@ -1,5 +1,6 @@
 //! `keymanager log`: what this program did.
 
+use super::output::lines;
 use super::{Context, Exit};
 use crate::dates;
 use crate::messages::printable;
@@ -7,6 +8,7 @@ use anyhow::Result;
 use clap::Subcommand;
 use km_core::activity::{Entry, Log};
 use km_core::settings::Settings;
+use std::fmt::Write as _;
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -42,14 +44,11 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             if let Some(last) = last {
                 entries.drain(..entries.len().saturating_sub(*last));
             }
-            let text: String = entries
-                .iter()
-                .map(|entry| {
-                    let (action, subject) = (printable(&entry.action), printable(&entry.subject));
-                    let time = dates::format_time(entry.time);
-                    format!("{time}  {action}: {subject}\n")
-                })
-                .collect();
+            let text = lines(&entries, |text, entry| {
+                let (action, subject) = (printable(&entry.action), printable(&entry.subject));
+                let time = dates::format_time(entry.time);
+                writeln!(text, "{time}  {action}: {subject}")
+            });
             cx.out.print(&entries, &text)?;
             if !Settings::load(&cx.paths)?.activity.enabled {
                 cx.message("The log is turned off in the settings, so nothing is added.");

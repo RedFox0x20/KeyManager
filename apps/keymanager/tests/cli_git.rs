@@ -1,5 +1,6 @@
 //! Lets real git sign commits with our keys and check them.
 #![cfg(unix)]
+// Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use km_testkit::{Sandbox, have_tools};
@@ -318,10 +319,11 @@ fn setup_for_one_repository_leaves_the_others_alone() {
 
 #[test]
 fn read_only_configuration_is_not_changed() {
+    use std::os::unix::fs::PermissionsExt;
+
     if !have_tools(&["git"]) {
         return;
     }
-    use std::os::unix::fs::PermissionsExt;
     let home = Home::new();
     home.ok("ssh generate id --no-passphrase");
     let file = home.path().join("config/gitconfig");

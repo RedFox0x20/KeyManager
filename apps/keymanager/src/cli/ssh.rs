@@ -1,6 +1,6 @@
 //! `keymanager ssh`: keys, agent, hosts and configuration.
 
-use super::output::Output;
+use super::output::{Output, lines};
 use super::passphrase::{self, Source};
 use super::{Context, Exit, tailscale};
 use crate::activity::{INSTALLED_SSH_KEY, LET_HOST_IN, record};
@@ -410,13 +410,10 @@ fn agent(command: &Agent, keys: &KeyStore, cx: &Context) -> Result<()> {
                     comment: key.comment,
                 })
                 .collect();
-            let text: String = rows
-                .iter()
-                .map(|r| {
-                    let (algorithm, comment) = (printable(&r.algorithm), printable(&r.comment));
-                    format!("{algorithm:<20} {} {comment}\n", r.fingerprint)
-                })
-                .collect();
+            let text = lines(&rows, |text, row| {
+                let (algorithm, comment) = (printable(&row.algorithm), printable(&row.comment));
+                writeln!(text, "{algorithm:<20} {} {comment}", row.fingerprint)
+            });
             cx.out.print(&rows, &text)
         }
         Agent::Add {
@@ -452,54 +449,95 @@ pub fn wait_for_enter() {
     }
 }
 
+/// Lists the hosts that have a section in the configuration.
+fn list_hosts(cx: &Context) -> Result<()> {
+    #[derive(Serialize)]
+    struct Row {
+        host: String,
+        host_name: Option<String>,
+        user: Option<String>,
+        port: Option<String>,
+        file: PathBuf,
+    }
+    let mut rows = Vec::new();
+    for file in user_files(&cx.paths)? {
+        for section in file.document.sections() {
+            let Scope::Host(names) = &section.scope else {
+                continue;
+            };
+            if section.scope.is_general() {
+                continue;
+            }
+            let get = |option| section.get(option).map(str::to_owned);
+            rows.extend(names.iter().map(|name| Row {
+                host: name.clone(),
+                host_name: get("HostName"),
+                user: get("User"),
+                port: get("Port"),
+                file: file.path.clone(),
+            }));
+        }
+    }
+    let text = lines(&rows, |text, row| {
+        let name = row.host_name.as_deref().unwrap_or(&row.host);
+        let user = row
+            .user
+            .as_deref()
+            .map(|u| format!("{u}@"))
+            .unwrap_or_default();
+        let port = row
+            .port
+            .as_deref()
+            .map(|p| format!(":{p}"))
+            .unwrap_or_default();
+        writeln!(text, "{:<24} {user}{name}{port}", row.host)
+    });
+    cx.out.print(&rows, &text)
+}
+
+fn test_host(client: &Client, host: &str, cx: &Context) -> Result<Exit> {
+    #[derive(Serialize)]
+    struct Row {
+        success: bool,
+        key_exchange: Option<String>,
+        quantum_safe: Option<bool>,
+        messages: String,
+    }
+    let report = client.test(host)?;
+    let success = report.outcome == Outcome::Success;
+    let mut text = format!("{}\n", explain(report.outcome));
+    if let Some(kex) = &report.key_exchange {
+        let kind = match report.is_quantum_safe() {
+            Some(true) => "post-quantum",
+            _ => "not post-quantum",
+        };
+        // Writing to a string cannot fail.
+        let _ = writeln!(text, "Key exchange: {kex} ({kind})");
+    }
+    if !success && !report.messages.is_empty() {
+        // The server can put text of its own in here.
+        for line in report.messages.lines() {
+            let _ = writeln!(text, "{}", printable(line));
+        }
+    }
+    let row = Row {
+        success,
+        quantum_safe: report.is_quantum_safe(),
+        key_exchange: report.key_exchange,
+        messages: report.messages,
+    };
+    cx.out.print(row, &text)?;
+    Ok(if success {
+        Exit::Success
+    } else {
+        Exit::Failure
+    })
+}
+
 fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
     let client = client(&cx.paths);
     match command {
-        Host::List => {
-            #[derive(Serialize)]
-            struct Row {
-                host: String,
-                host_name: Option<String>,
-                user: Option<String>,
-                port: Option<String>,
-                file: PathBuf,
-            }
-            let mut rows = Vec::new();
-            for file in user_files(&cx.paths)? {
-                for section in file.document.sections() {
-                    let Scope::Host(names) = &section.scope else {
-                        continue;
-                    };
-                    if section.scope.is_general() {
-                        continue;
-                    }
-                    let get = |option| section.get(option).map(str::to_owned);
-                    rows.extend(names.iter().map(|name| Row {
-                        host: name.clone(),
-                        host_name: get("HostName"),
-                        user: get("User"),
-                        port: get("Port"),
-                        file: file.path.clone(),
-                    }));
-                }
-            }
-            let text = rows.iter().fold(String::new(), |mut text, row| {
-                let name = row.host_name.as_deref().unwrap_or(&row.host);
-                let user = row
-                    .user
-                    .as_deref()
-                    .map(|u| format!("{u}@"))
-                    .unwrap_or_default();
-                let port = row
-                    .port
-                    .as_deref()
-                    .map(|p| format!(":{p}"))
-                    .unwrap_or_default();
-                let _ = writeln!(text, "{:<24} {user}{name}{port}", row.host);
-                text
-            });
-            cx.out.print(&rows, &text)?;
-        }
+        Host::List => list_hosts(cx)?,
         Host::Connect {
             host,
             wait_on_error,
@@ -514,41 +552,7 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
                 return Ok(Exit::Failure);
             }
         }
-        Host::Test { host } => {
-            #[derive(Serialize)]
-            struct Row {
-                success: bool,
-                key_exchange: Option<String>,
-                quantum_safe: Option<bool>,
-                messages: String,
-            }
-            let report = client.test(host)?;
-            let success = report.outcome == Outcome::Success;
-            let mut text = format!("{}\n", explain(report.outcome));
-            if let Some(kex) = &report.key_exchange {
-                let kind = match report.is_quantum_safe() {
-                    Some(true) => "post-quantum",
-                    _ => "not post-quantum",
-                };
-                let _ = writeln!(text, "Key exchange: {kex} ({kind})");
-            }
-            if !success && !report.messages.is_empty() {
-                // The server can put text of its own in here.
-                for line in report.messages.lines() {
-                    let _ = writeln!(text, "{}", printable(line));
-                }
-            }
-            let row = Row {
-                success,
-                quantum_safe: report.is_quantum_safe(),
-                key_exchange: report.key_exchange,
-                messages: report.messages,
-            };
-            cx.out.print(row, &text)?;
-            if !success {
-                return Ok(Exit::Failure);
-            }
-        }
+        Host::Test { host } => return test_host(&client, host, cx),
         Host::DeployKey {
             host,
             key,
@@ -722,7 +726,7 @@ fn config(command: &Config, cx: &Context) -> Result<()> {
                 .iter()
                 .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
                 .collect();
-            let text: String = names.iter().map(|name| format!("{name}\n")).collect();
+            let text = lines(&names, |text, name| writeln!(text, "{name}"));
             return cx.out.print(&names, &text);
         }
         ConfigAction::AddHost {

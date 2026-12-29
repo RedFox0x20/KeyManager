@@ -3,6 +3,7 @@
 use super::hardware::{pin_for, touch_now};
 use super::message::describe;
 use super::minisign::signing_key;
+use super::output::lines;
 use super::passphrase::{Source, ask_pin};
 use super::{Context, Exit};
 use crate::agent_keys::{self, Asking};
@@ -105,12 +106,11 @@ fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
     // A pipe can be read only once.
     let given = args.source.given()?;
     let passphrase = |name: &str| -> Result<Option<SecretString>> {
-        match &given {
-            Some(given) => Ok(Some(given.clone())),
-            None => {
-                let text = format!("Passphrase of {}: ", printable(name));
-                args.source.existing(&text, cx.batch).map(Some)
-            }
+        if let Some(given) = &given {
+            Ok(Some(given.clone()))
+        } else {
+            let text = format!("Passphrase of {}: ", printable(name));
+            args.source.existing(&text, cx.batch).map(Some)
         }
     };
     let mut signers = Vec::new();
@@ -164,10 +164,7 @@ fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
     }
     let progress = Progress::default();
     let written = sign_release(&cx.paths, &args.files, &signers, args.force, &progress)?;
-    let text: String = written
-        .iter()
-        .map(|path| format!("{}\n", path.display()))
-        .collect();
+    let text = lines(&written, |text, path| writeln!(text, "{}", path.display()));
     cx.out.print(&written, &text)?;
     Ok(Exit::Success)
 }

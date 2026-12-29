@@ -27,6 +27,7 @@ use km_ssh::authority::certificate_for;
 use km_ssh::store::{KeyStore as SshKeyStore, PrivatePart};
 use serde::Serialize;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -79,6 +80,8 @@ pub enum Command {
     /// Programs then find all keys through this agent. The other agent keeps
     /// its keys and decides about their use.
     Join {
+        // This is the help text, which shows backticks as they are.
+        #[expect(clippy::doc_markdown, reason = "part of the help text")]
         /// Socket of the other agent; by default the one that SSH programs use
         /// now, from SSH_AUTH_SOCK
         socket: Option<PathBuf>,
@@ -269,26 +272,28 @@ fn status(socket: &Path, cx: &Context) -> Result<()> {
         String::new()
     };
     for key in &status.keys {
-        text += &format!(
-            "{}  {}\n  {}, {}\n",
+        // Writing to a string cannot fail.
+        let _ = writeln!(
+            text,
+            "{}  {}\n  {}, {}",
             printable(&key.name),
             key.fingerprint,
             printable(&key.algorithm),
             describe_key(key)
         );
         for login in &key.logs_in_with {
-            text += &format!("  logs in as {login}\n");
+            let _ = writeln!(text, "  logs in as {login}");
         }
         if let Some(certificate) = &key.certificate {
-            text += &format!("  with the certificate `{}`\n", printable(certificate));
+            let _ = writeln!(text, "  with the certificate `{}`", printable(certificate));
         }
     }
     for other in &status.others {
-        text += &format!("Also offered: {}\n", describe_other(other));
+        let _ = writeln!(text, "Also offered: {}", describe_other(other));
     }
     #[cfg(unix)]
     if let Some(gnupg) = &status.gnupg {
-        text += &format!("{}\n", gnupg_setup::describe(gnupg));
+        let _ = writeln!(text, "{}", gnupg_setup::describe(gnupg));
     }
     if status.misses_lock {
         text += MISSES_LOCK;
@@ -514,6 +519,97 @@ fn print_env(socket: &Path, cx: &Context) -> Result<()> {
     cx.out.print(socket, &text)
 }
 
+/// Runs the agent until it is stopped.
+fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Result<()> {
+    #[cfg(unix)]
+    let passed = agent_process::Passed::take()?;
+    if detached {
+        km_platform::process::leave_terminal().context("cannot leave the terminal")?;
+    }
+    // Before the first key arrives.
+    if let Err(error) = km_platform::process::protect_memory() {
+        cx.message(&format!(
+            "The keys in memory are not protected from other programs: {error}"
+        ));
+    }
+    // The state of the agent tells whether this was possible.
+    let _ = km_platform::process::lock_memory();
+    let user = User {
+        #[cfg(unix)]
+        chosen: std::sync::Mutex::default(),
+        terminal: !cx.batch && std::io::stdin().is_terminal(),
+        paths: cx.paths.clone(),
+    };
+    if !user.terminal && !prompt::has_window() {
+        cx.message("There is no terminal or display, so keys that need approval are refused.");
+    }
+    // A mistake in the settings must not leave the user without an agent.
+    let settings = Settings::load(&cx.paths)
+        .inspect_err(|error| cx.message(&format!("error: {error}")))
+        .unwrap_or_default()
+        .agent;
+    let paths = cx.paths.clone();
+    let offers = Box::new(move || agent_process::offers(&paths));
+    #[cfg(unix)]
+    let gnupg = (settings.gnupg || passed.gnupg.iter().any(Option::is_some))
+        .then(|| gnupg_setup::for_agent(&cx.paths, passed.gnupg));
+    #[cfg(unix)]
+    if let Some(Err(broken)) = &gnupg {
+        let problem = &broken.problem;
+        cx.message(&format!("error: cannot serve GnuPG: {problem}"));
+    }
+    let mut others = settings.join;
+    others.extend(join.iter().cloned());
+    let paths = cx.paths.clone();
+    let preferences = Box::new(move || {
+        let agent = Settings::load(&paths).unwrap_or_default().agent;
+        Preferences {
+            lifetime: agent.lifetime(),
+            forget_on_lock: agent.forget_on_lock,
+        }
+    });
+    let openpgp = cx.paths.openpgp();
+    let setup = Setup {
+        socket: socket.to_owned(),
+        #[cfg(unix)]
+        passed: passed.ssh,
+        openpgp,
+        others,
+        offers,
+        devices: agent_process::devices(&cx.paths),
+        cards: Some(Box::new(crate::cards::source)),
+        #[cfg(unix)]
+        gnupg,
+        approver: Arc::new(user),
+        preferences,
+    };
+    km_agent::server::run(setup, || {
+        cx.message(&format!("The agent is ready at {}.", socket.display()));
+    })?;
+    Ok(())
+}
+
+/// Chooses whether the agent asks its questions in this terminal.
+#[cfg(unix)]
+fn ask_here(socket: &Path, off: bool, wait: bool, cx: &Context) -> Result<()> {
+    if off {
+        Client::connect(socket)?.use_terminal(None)?;
+        cx.message("The agent no longer asks in a terminal.");
+        return Ok(());
+    }
+    let terminal = km_platform::tty::current().context("this is not a terminal")?;
+    if wait {
+        return wait_for_questions(socket, &terminal, cx);
+    }
+    Client::connect(socket)?.use_terminal(Some(&terminal))?;
+    cx.message(
+        "The agent asks in this terminal from now on, for programs that you start here, such as \
+         ssh and git. For questions from programs elsewhere, use `keymanager agent terminal \
+         --wait`.",
+    );
+    Ok(())
+}
+
 pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
     let socket: PathBuf = cx.paths.agent_socket();
     match command {
@@ -524,75 +620,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             }
             print_env(&socket, cx)?;
         }
-        Command::Run { join, detached } => {
-            #[cfg(unix)]
-            let passed = agent_process::Passed::take()?;
-            if *detached {
-                km_platform::process::leave_terminal().context("cannot leave the terminal")?;
-            }
-            // Before the first key arrives.
-            if let Err(error) = km_platform::process::protect_memory() {
-                cx.message(&format!(
-                    "The keys in memory are not protected from other programs: {error}"
-                ));
-            }
-            // The state of the agent tells whether this was possible.
-            let _ = km_platform::process::lock_memory();
-            let user = User {
-                #[cfg(unix)]
-                chosen: std::sync::Mutex::default(),
-                terminal: !cx.batch && std::io::stdin().is_terminal(),
-                paths: cx.paths.clone(),
-            };
-            if !user.terminal && !prompt::has_window() {
-                cx.message(
-                    "There is no terminal or display, so keys that need approval are refused.",
-                );
-            }
-            // A mistake in the settings must not leave the user without an agent.
-            let settings = Settings::load(&cx.paths)
-                .inspect_err(|error| cx.message(&format!("error: {error}")))
-                .unwrap_or_default()
-                .agent;
-            let paths = cx.paths.clone();
-            let offers = Box::new(move || agent_process::offers(&paths));
-            #[cfg(unix)]
-            let gnupg = (settings.gnupg || passed.gnupg.iter().any(Option::is_some))
-                .then(|| gnupg_setup::for_agent(&cx.paths, passed.gnupg));
-            #[cfg(unix)]
-            if let Some(Err(broken)) = &gnupg {
-                let problem = &broken.problem;
-                cx.message(&format!("error: cannot serve GnuPG: {problem}"));
-            }
-            let mut others = settings.join;
-            others.extend(join.iter().cloned());
-            let paths = cx.paths.clone();
-            let preferences = Box::new(move || {
-                let agent = Settings::load(&paths).unwrap_or_default().agent;
-                Preferences {
-                    lifetime: agent.lifetime(),
-                    forget_on_lock: agent.forget_on_lock,
-                }
-            });
-            let openpgp = cx.paths.openpgp();
-            let setup = Setup {
-                socket: socket.clone(),
-                #[cfg(unix)]
-                passed: passed.ssh,
-                openpgp,
-                others,
-                offers,
-                devices: agent_process::devices(&cx.paths),
-                cards: Some(Box::new(crate::cards::source)),
-                #[cfg(unix)]
-                gnupg,
-                approver: Arc::new(user),
-                preferences,
-            };
-            km_agent::server::run(setup, || {
-                cx.message(&format!("The agent is ready at {}.", socket.display()));
-            })?;
-        }
+        Command::Run { join, detached } => serve(&socket, join, *detached, cx)?,
         Command::Status => status(&socket, cx)?,
         Command::Add(args) => add(args, &mut Client::connect(&socket)?, cx)?,
         Command::Remove { key } => remove(key, &mut Client::connect(&socket)?, cx)?,
@@ -617,24 +645,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Join { socket } => join(socket.as_deref(), cx)?,
         Command::Leave { socket } => leave(socket, cx)?,
         #[cfg(unix)]
-        Command::Terminal { off, wait } => {
-            if *off {
-                Client::connect(&socket)?.use_terminal(None)?;
-                cx.message("The agent no longer asks in a terminal.");
-            } else {
-                let terminal = km_platform::tty::current().context("this is not a terminal")?;
-                if *wait {
-                    wait_for_questions(&socket, &terminal, cx)?;
-                } else {
-                    Client::connect(&socket)?.use_terminal(Some(&terminal))?;
-                    cx.message(
-                        "The agent asks in this terminal from now on, for programs that you start \
-                         here, such as ssh and git. For questions from programs elsewhere, use \
-                         `keymanager agent terminal --wait`.",
-                    );
-                }
-            }
-        }
+        Command::Terminal { off, wait } => ask_here(&socket, *off, *wait, cx)?,
         #[cfg(unix)]
         Command::Gnupg(GnupgCommand::Setup { save }) => set_up_gnupg(*save, cx)?,
         #[cfg(unix)]

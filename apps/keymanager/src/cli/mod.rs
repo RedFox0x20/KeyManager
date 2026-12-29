@@ -67,6 +67,7 @@ pub struct Context {
 
 impl Context {
     /// Tells the user what happened, without disturbing the results.
+    // An unused `self` does no harm, and shows that messages need a command.
     #[expect(clippy::unused_self, reason = "all messages go through this type")]
     pub fn message(&self, text: &str) {
         eprintln!("{}", printable_lines(text));
@@ -271,9 +272,6 @@ fn askpass() -> ExitCode {
 
 /// Tells scripts apart what they can react to.
 fn exit_code(error: &anyhow::Error) -> Exit {
-    if error.is::<message::BadSignature>() {
-        return Exit::BadSignature;
-    }
     use km_hardware::card::CardError;
     use km_hardware::fido::FidoError;
     use km_pgp::key::KeyError as PgpKeyError;
@@ -283,6 +281,10 @@ fn exit_code(error: &anyhow::Error) -> Exit {
     use km_ssh::store::StoreError;
     use km_x509::pkcs12::Pkcs12Error;
     use km_x509::store::StoreError as CertificateError;
+
+    if error.is::<message::BadSignature>() {
+        return Exit::BadSignature;
+    }
     let passphrase = error.is::<passphrase::PassphraseError>()
         || error
             .downcast_ref()
