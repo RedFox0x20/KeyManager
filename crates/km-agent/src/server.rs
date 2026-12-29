@@ -13,7 +13,7 @@ use crate::keys::{
 use crate::others::Reach;
 use crate::others::{Behind, Others, new_id};
 use crate::policy::{Approval, Approver, Policy, Purpose};
-use crate::protocol::{self, Command, Reply, Status, pack, unpack};
+use crate::protocol::{self, Command, Reply, SecretBytes, SecretText, Status, pack, unpack};
 #[cfg(unix)]
 use crate::socket::Socket;
 use crate::wire::{self, Identity};
@@ -43,6 +43,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use tokio::net::UnixListener as Listener;
 use tokio::sync::Notify;
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// How often keys whose time is over are erased.
 const CLEANING: Duration = Duration::from_secs(5);
@@ -451,13 +452,13 @@ impl Connection {
             let open = |opener: &message::Opener| opener.open_session_key(packet);
             key.open_with(packet, |opener| open(opener).map_err(|e| e.to_string()))
         };
-        let mut session = self
+        let session = self
             .use_pgp(fingerprint, Purpose::OpenPgpDecrypt, packet, work)
             .await?;
         Ok(Reply::SessionKey {
             version: session.version,
             cipher: session.cipher,
-            key: std::mem::take(&mut *session.key),
+            key: SecretBytes(session.key),
         })
     }
 
@@ -520,7 +521,7 @@ impl Connection {
                 policy,
                 file,
             } => {
-                let key = PrivateKey::from_openssh(&key).map_err(|e| e.to_string())?;
+                let key = PrivateKey::from_openssh(&*key.0).map_err(|e| e.to_string())?;
                 if key.is_encrypted() {
                     return Err("the key is locked".to_owned());
                 }
@@ -717,7 +718,7 @@ impl Connection {
     }
 
     /// Answers with our own keys only.
-    async fn answer_alone(&mut self, message: &[u8]) -> Vec<u8> {
+    async fn answer_alone(&mut self, message: &[u8]) -> wire::Message {
         let request = Decoder::from_bytes(message)
             .ok()
             .and_then(|mut decoder| Message::decode(&mut decoder).ok());
@@ -726,10 +727,16 @@ impl Connection {
             None if self.attach_certificate(message).is_some() => Response::Success,
             None => Response::Failure,
         };
-        let mut answer = Vec::new();
-        match response.encode(&mut answer) {
+        let length = response.encoded_len().unwrap_or_default();
+        let mut answer = Zeroizing::new(Vec::with_capacity(length));
+        let encoded = response.encode(&mut *answer);
+        if let Response::ExtensionResponse(extension) = response {
+            // It may be the key of a message.
+            extension.details.into_bytes().zeroize();
+        }
+        match encoded {
             Ok(()) => answer,
-            Err(_) => vec![wire::FAILURE],
+            Err(_) => vec![wire::FAILURE].into(),
         }
     }
 
@@ -748,10 +755,10 @@ impl Connection {
     }
 
     /// Answers a message, with the help of the other agents if necessary.
-    async fn answer(&mut self, message: Vec<u8>) -> Vec<u8> {
+    async fn answer(&mut self, message: wire::Message) -> wire::Message {
         let kind = message.first().copied().unwrap_or_default();
         if kind == wire::REQUEST_IDENTITIES {
-            return self.identities().await;
+            return self.identities().await.into();
         }
         let answer = self.answer_alone(&message).await;
         let failed = answer.first() == Some(&wire::FAILURE);
@@ -761,7 +768,7 @@ impl Connection {
             // Told even while we are locked, or else they would take later
             // requests from another computer for ones from here.
             wire::EXTENSION if subject == SessionBind::NAME.as_bytes() => {
-                self.others.bind(message).await;
+                self.others.bind(message.to_vec()).await;
                 None
             }
             wire::SIGN_REQUEST | wire::REMOVE_IDENTITY if failed => {
@@ -815,7 +822,7 @@ impl Connection {
 fn add_pgp(
     shared: &Shared,
     fingerprint: &str,
-    passphrase: Option<String>,
+    passphrase: Option<SecretText>,
     policy: &Policy,
     card: Option<String>,
     used_for: Option<(Purpose, Option<String>)>,
@@ -823,7 +830,7 @@ fn add_pgp(
     if !policy.only.is_empty() {
         return Err("the purpose of OpenPGP signatures cannot be checked".to_owned());
     }
-    let passphrase = passphrase.map(SecretString::from);
+    let passphrase = passphrase.map(|text| SecretString::from(text.0.as_str()));
     let used_for = used_for.filter(|_| passphrase.is_some());
     let before = shared.state().absences().load(Ordering::Relaxed);
     let store = KeyStore::new(shared.openpgp.clone());
@@ -1034,7 +1041,7 @@ impl Session for Connection {
                 details: names.into(),
             }));
         }
-        let command = unpack(&extension).ok_or(AgentError::Failure)?;
+        let command = unpack(extension).ok_or(AgentError::Failure)?;
         if let Command::Through(way) = command {
             // Only takes possibilities away, so everybody may say it.
             self.others.come_through(way);

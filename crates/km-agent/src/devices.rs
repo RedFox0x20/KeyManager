@@ -5,7 +5,7 @@
 //! socket is gone as soon as we are connected, so nobody can use a device there
 //! without our limits.
 
-use crate::wire::{self, Identity};
+use crate::wire::{self, Identity, Message};
 use ssh_agent_lib::proto::{
     AddIdentity, AddIdentityConstrained, Extension, KeyConstraint, PrivateCredential, SignRequest,
     SmartcardKey,
@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::process::Child;
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
+use zeroize::Zeroizing;
 
 /// Libraries that may be loaded. On most systems, only an administrator can put
 /// something into these directories. With Nix or Homebrew, the user's own programs
@@ -113,7 +114,7 @@ impl Worker {
         Err(io::ErrorKind::Unsupported.into())
     }
 
-    async fn ask(&mut self, message: &[u8]) -> io::Result<Vec<u8>> {
+    async fn ask(&mut self, message: &[u8]) -> io::Result<Message> {
         wire::write(&mut self.stream, message).await?;
         let answer = wire::read(&mut self.stream).await?;
         answer.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
@@ -363,9 +364,12 @@ impl Devices {
     }
 }
 
-fn token_message(kind: u8, token: &SmartcardKey) -> io::Result<Vec<u8>> {
-    let mut message = vec![kind];
-    token.encode(&mut message).map_err(io::Error::other)?;
+/// Names a token. Contains its PIN.
+fn token_message(kind: u8, token: &SmartcardKey) -> io::Result<Message> {
+    let length = token.encoded_len().map_err(io::Error::other)?;
+    let mut message = Zeroizing::new(Vec::with_capacity(1 + length));
+    message.push(kind);
+    token.encode(&mut *message).map_err(io::Error::other)?;
     Ok(message)
 }
 

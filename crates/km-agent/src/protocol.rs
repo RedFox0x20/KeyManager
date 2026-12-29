@@ -5,12 +5,65 @@
 //! fields need a default, and names that are in use must not change.
 
 use crate::policy::{Policy, Purpose};
-use serde::{Deserialize, Serialize};
+use crate::wire::{self, Message};
+use serde::de::{SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use ssh_agent_lib::proto::Extension;
+use std::fmt;
+use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 pub const NAME: &str = "request@keymanager";
+
+/// A secret text, which is erased at its end. Looks like any other in a message.
+#[derive(Deserialize)]
+#[serde(from = "String")]
+pub struct SecretText(pub Zeroizing<String>);
+
+impl From<String> for SecretText {
+    fn from(text: String) -> Self {
+        Self(Zeroizing::new(text))
+    }
+}
+
+impl Serialize for SecretText {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+/// The same for bytes.
+pub struct SecretBytes(pub Message);
+
+impl Serialize for SecretBytes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'a> Deserialize<'a> for SecretBytes {
+    fn deserialize<D: Deserializer<'a>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Bytes;
+        impl<'a> Visitor<'a> for Bytes {
+            type Value = SecretBytes;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("bytes")
+            }
+
+            fn visit_seq<A: SeqAccess<'a>>(self, mut bytes: A) -> Result<SecretBytes, A::Error> {
+                let mut all = Message::default();
+                while let Some(byte) = bytes.next_element()? {
+                    wire::add(&mut all, &[byte]);
+                }
+                Ok(SecretBytes(all))
+            }
+        }
+        deserializer.deserialize_seq(Bytes)
+    }
+}
 
 /// Not `Debug`, because it can contain secrets.
 #[derive(Serialize, Deserialize)]
@@ -20,7 +73,7 @@ pub enum Command {
         /// Shown when the key has no comment.
         name: String,
         /// An unlocked private key in the format of OpenSSH.
-        key: String,
+        key: SecretText,
         /// A certificate for the key, in the format of OpenSSH.
         certificate: Option<String>,
         policy: Policy,
@@ -30,7 +83,7 @@ pub enum Command {
     },
     AddPgp {
         fingerprint: String,
-        passphrase: Option<String>,
+        passphrase: Option<SecretText>,
         policy: Policy,
         /// The passphrase is the PIN of this card, which has accepted it.
         #[serde(default)]
@@ -182,7 +235,7 @@ pub enum Reply {
     SessionKey {
         version: u8,
         cipher: u8,
-        key: Vec<u8>,
+        key: SecretBytes,
     },
     Failed(String),
 }
@@ -192,19 +245,38 @@ pub fn whole_seconds(time: Duration) -> Duration {
     Duration::from_secs(time.as_secs())
 }
 
-pub fn pack(message: &impl Serialize) -> serde_json::Result<Extension> {
+/// The whole message with a command.
+pub fn request(command: &Command) -> io::Result<Message> {
+    let mut message = Zeroizing::new(vec![wire::EXTENSION]);
+    wire::put(&mut message, NAME.as_bytes())?;
+    serde_json::to_writer(wire::Writer(&mut message), command)?;
+    Ok(message)
+}
+
+/// Reads the answer to [`request`]. Returns `None` for something else.
+pub fn read_reply(message: &[u8]) -> Option<Reply> {
+    let mut rest = message.strip_prefix(&[wire::EXTENSION_RESPONSE])?;
+    let name = wire::string(&mut rest)?;
+    (name == NAME.as_bytes()).then(|| serde_json::from_slice(rest).ok())?
+}
+
+/// Packs a reply into the form of the library, which does not erase it.
+pub fn pack(reply: &Reply) -> serde_json::Result<Extension> {
+    let mut details = Message::default();
+    serde_json::to_writer(wire::Writer(&mut details), reply)?;
     Ok(Extension {
         name: NAME.to_owned(),
-        details: serde_json::to_vec(message)?.into(),
+        details: std::mem::take(&mut *details).into(),
     })
 }
 
-/// Returns `None` for something else.
-pub fn unpack<T: for<'a> Deserialize<'a>>(extension: &Extension) -> Option<T> {
+/// Reads a command. Returns `None` for something else.
+pub fn unpack(extension: Extension) -> Option<Command> {
+    let details = Zeroizing::new(extension.details.into_bytes());
     if extension.name != NAME {
         return None;
     }
-    serde_json::from_slice(extension.details.as_ref()).ok()
+    serde_json::from_slice(&details).ok()
 }
 
 #[cfg(test)]
@@ -221,6 +293,35 @@ mod tests {
         };
         assert_eq!(status.keys[0].fingerprint, "AB");
         assert!(!status.misses_lock && !status.cannot_ask);
+    }
+
+    #[test]
+    fn secrets_look_like_any_other_text_and_bytes() {
+        let command = Command::AddPgp {
+            fingerprint: "AB".to_owned(),
+            passphrase: Some("a \"b\"\n".to_owned().into()),
+            policy: Policy::default(),
+            card: None,
+            used_for: None,
+        };
+        let message = request(&command).unwrap();
+        let text = r#""passphrase":"a \"b\"\n","policy""#;
+        let message = String::from_utf8(message.to_vec()).unwrap();
+        assert!(message.contains(text), "{message}");
+
+        // Longer than what a message has room for at first.
+        let key: Vec<u8> = (0..=255).cycle().take(1000).collect();
+        let reply = Reply::SessionKey {
+            version: 6,
+            cipher: 0,
+            key: SecretBytes(Zeroizing::new(key.clone())),
+        };
+        let json = serde_json::to_string(&reply).unwrap();
+        assert!(json.contains(r#""key":[0,1,2,"#), "{json}");
+        let Reply::SessionKey { key: read, .. } = serde_json::from_str(&json).unwrap() else {
+            panic!("another reply");
+        };
+        assert_eq!(*read.0, key);
     }
 
     #[test]
