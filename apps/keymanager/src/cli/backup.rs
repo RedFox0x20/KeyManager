@@ -456,7 +456,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Passphrase => {
             let passphrase = passphrase::generate();
             let text = passphrase.expose_secret();
-            cx.out.print(text, &format!("{text}\n"))?;
+            cx.out.print(text, &Zeroizing::new([text, "\n"].concat()))?;
         }
         Command::Split {
             parts,
@@ -481,7 +481,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 read_shares(files)?
             };
             let text = passphrase.expose_secret();
-            cx.out.print(text, &format!("{text}\n"))?;
+            cx.out.print(text, &Zeroizing::new([text, "\n"].concat()))?;
         }
         Command::Paper(args) => {
             let key = match (&args.ssh, &args.pgp, &args.file) {
