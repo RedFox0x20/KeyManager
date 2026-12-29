@@ -531,8 +531,7 @@ fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Resul
     let user = User {
         #[cfg(unix)]
         chosen: std::sync::Mutex::default(),
-        #[cfg(unix)]
-        asking: std::sync::Mutex::default(),
+        open: prompt::Open::default(),
         terminal: !cx.batch && std::io::stdin().is_terminal(),
         paths: cx.paths.clone(),
     };

@@ -17,6 +17,8 @@ use egui::{ComboBox, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_agent::client::{Client, ClientError, Status};
 use km_agent::policy::{Approval, Policy};
+#[cfg(unix)]
+use km_core::settings::Settings;
 use km_platform::paths::Paths;
 use km_ssh::agent_client::{self, AgentKey};
 use secrecy::SecretString;
@@ -77,6 +79,9 @@ impl Default for NewKey {
 pub struct Agent {
     status: Option<Task<Result<Option<Status>, String>>>,
     work: Option<Work>,
+    /// Whether that work lets GnuPG use the agent.
+    #[cfg(unix)]
+    sets_up_gnupg: bool,
     new_key: NewKey,
     password: SecretInput,
     list: Option<Task<Result<Vec<AgentKey>, String>>>,
@@ -149,6 +154,8 @@ impl Agent {
             "An agent holds unlocked keys in memory, so programs can use them without asking for \
              a passphrase.",
         );
+        #[cfg(unix)]
+        self.finish_gnupg(&mut shared.settings);
         if finish_work(&mut self.work, shared) {
             self.status = None;
             self.list = None;
@@ -159,6 +166,20 @@ impl Agent {
         card(ui, "Agent of Key Manager", |ui| self.own(ui, shared));
         ui.add_space(4.0);
         card(ui, "SSH agent in use", |ui| self.system(ui, shared));
+    }
+
+    /// Takes the setting over that is saved once GnuPG has the keys.
+    #[cfg(unix)]
+    fn finish_gnupg(&mut self, settings: &mut Settings) {
+        let Some(work) = self.work.as_mut().filter(|_| self.sets_up_gnupg) else {
+            return;
+        };
+        work.poll();
+        if matches!(work, Task::Running(_)) {
+            return;
+        }
+        self.sets_up_gnupg = false;
+        settings.agent.gnupg |= matches!(work, Task::Done(Ok(_)));
     }
 
     /// Runs an order to the agent in the background.
@@ -370,12 +391,12 @@ impl Agent {
             };
             let button = egui::Button::new(format!("{}  {text}", icon::PLUGS_CONNECTED));
             if ui.add_enabled(idle, button).clicked() {
-                shared.settings.agent.gnupg = true;
+                self.sets_up_gnupg = true;
                 let paths = shared.paths.clone();
                 self.work = Some(Task::spawn(ui.ctx(), move || {
                     let copy = || {
                         let plan = gnupg_setup::plan(&paths)?;
-                        gnupg_setup::copy_keys(&paths, &plan)?;
+                        gnupg_setup::apply(&paths, &plan)?;
                         let done = "GnuPG has your public keys.";
                         Ok(match plan.unconfirmed_note() {
                             Some(note) => format!("{done} {note}"),
@@ -502,5 +523,26 @@ impl Agent {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gnupg_is_set_only_after_it_has_the_keys() {
+        let run = |result| {
+            let mut settings = Settings::default();
+            let mut page = Agent {
+                work: Some(Task::Done(result)),
+                sets_up_gnupg: true,
+                ..Agent::default()
+            };
+            page.finish_gnupg(&mut settings);
+            settings.agent.gnupg
+        };
+        assert!(run(Ok("done".to_owned())));
+        assert!(!run(Err("no gpg".to_owned())));
     }
 }

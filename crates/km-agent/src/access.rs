@@ -9,8 +9,10 @@ use crate::others::Behind;
 use crate::policy::{Approval, Approver, Policy, Purpose, Request};
 use crate::protocol::GnupgStatus;
 use crate::server::{ReadOffers, ReadPreferences};
-use km_pgp::store::KeyStore;
-use std::path::PathBuf;
+use km_pgp::store::{KeyEntry, KeyStore};
+use std::collections::HashSet;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -19,10 +21,28 @@ use tokio::sync::Notify;
 /// Wait before another attempt to find out when the screen is locked.
 const RETRY: Duration = Duration::from_secs(5);
 
+/// Wait before a question is taken back once more.
+const AGAIN: Duration = Duration::from_millis(250);
+
 /// How long the list of keys on the disk is trusted.
 const FRESH: Duration = Duration::from_secs(2);
 
+/// More than it takes to replace a file.
+const REPLACING: Duration = Duration::from_millis(100);
+
+/// Whether a file is missing although its folder is there. The folder may be on a
+/// disk that is not connected now.
+fn is_deleted(file: &Path) -> bool {
+    let error = file.symlink_metadata().err();
+    error.is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+        && file
+            .parent()
+            .is_some_and(|folder| folder.read_dir().is_ok())
+}
+
 pub struct Shared {
+    /// Tells this agent apart from others of ours.
+    pub id: u64,
     pub state: Mutex<State>,
     /// The directory with the application's OpenPGP keys.
     pub openpgp: PathBuf,
@@ -47,10 +67,82 @@ pub struct Shared {
     pub misses_lock: AtomicBool,
     /// Held while the user is asked, so that questions come one by one.
     pub asking: tokio::sync::Mutex<()>,
+    /// For whom the user is asked now.
+    pub asks_for: Mutex<Option<Arc<Caller>>>,
     pub stop: Notify,
 }
 
+/// The program at the other end of a connection.
+#[derive(Default)]
+pub struct Caller {
+    /// Whether it does not wait for an answer any more.
+    gone: AtomicBool,
+}
+
+/// The right to ask the user, until it goes out of use.
+struct Turn<'a> {
+    shared: &'a Shared,
+    /// Given back after the other steps of the end.
+    _asking: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        *self.shared.asks_for() = None;
+    }
+}
+
 impl Shared {
+    fn asks_for(&self) -> MutexGuard<'_, Option<Arc<Caller>>> {
+        self.asks_for.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits until no other question is open.
+    async fn turn(&self, caller: &Arc<Caller>) -> Result<Turn<'_>, String> {
+        let asking = self.asking.lock().await;
+        *self.asks_for() = Some(Arc::clone(caller));
+        let turn = Turn {
+            shared: self,
+            _asking: asking,
+        };
+        if caller.gone.load(Ordering::SeqCst) {
+            return Err("the program has ended".to_owned());
+        }
+        Ok(turn)
+    }
+
+    /// Does `work` for a program. When it is `gone`, its questions to the user are
+    /// taken back, which ends the work.
+    pub async fn ask_for<T>(
+        &self,
+        caller: &Arc<Caller>,
+        work: impl Future<Output = T>,
+        gone: impl Future<Output = ()>,
+    ) -> T {
+        let (mut work, mut gone) = (std::pin::pin!(work), std::pin::pin!(gone));
+        tokio::select! {
+            result = &mut work => return result,
+            () = &mut gone => caller.gone.store(true, Ordering::SeqCst),
+        }
+        loop {
+            {
+                // The lock keeps the turn from going to another program meanwhile.
+                let asks_for = self.asks_for();
+                if asks_for
+                    .as_ref()
+                    .is_some_and(|now| Arc::ptr_eq(now, caller))
+                {
+                    self.approver.withdraw();
+                }
+            }
+            // Repeated, since the question may be about to open.
+            tokio::select! {
+                result = &mut work => return result,
+                () = tokio::time::sleep(AGAIN) => {}
+            }
+        }
+    }
+
     /// The state without keys whose time is over.
     pub fn state(&self) -> MutexGuard<'_, State> {
         // No operation leaves the state half changed when it panics.
@@ -99,7 +191,47 @@ impl Shared {
                 self.state().update(key);
             }
         }
+        self.drop_deleted(&store);
         *last = Some(Instant::now());
+    }
+
+    /// Lets go of the keys whose files the user has deleted.
+    fn drop_deleted(&self, store: &KeyStore) {
+        let find = || {
+            let mut sources = self.state().sources();
+            // Read once for all of them, and only if there are any.
+            let stored = std::cell::OnceCell::new();
+            sources.retain(|(id, source)| match source {
+                Source::File(file) => is_deleted(file),
+                Source::Store | Source::Card(_) => stored
+                    .get_or_init(|| self.stored(store))
+                    .as_ref()
+                    .is_some_and(|stored| !stored.contains(id)),
+            });
+            sources
+        };
+        let first = find();
+        if first.is_empty() {
+            return;
+        }
+        // Some programs move a file away just before they write the new one.
+        std::thread::sleep(REPLACING);
+        let second = find();
+        let gone = first.iter().filter(|key| second.contains(key));
+        for (id, source) in gone {
+            self.state().drop_deleted(id, source);
+        }
+    }
+
+    /// Fingerprints of the OpenPGP keys with a secret part here or on a card.
+    /// `None` if that is not certain.
+    fn stored(&self, store: &KeyStore) -> Option<HashSet<String>> {
+        self.openpgp.read_dir().ok()?;
+        let listing = store.list().ok()?;
+        // One that cannot be read now may be any of them.
+        let is_complete = listing.damaged.is_empty();
+        let keys = listing.keys.into_iter().filter(KeyEntry::has_secret);
+        is_complete.then(|| keys.map(|key| key.info.fingerprint).collect())
     }
 
     pub fn others(&self) -> MutexGuard<'_, Vec<PathBuf>> {
@@ -215,7 +347,7 @@ impl Shared {
         if let (Some(secret), Question::None) = (found.secret, found.ask) {
             return Ok(secret);
         }
-        let _turn = self.asking.lock().await;
+        let _turn = self.turn(from.caller).await?;
         // The answer to the question before may cover this one as well.
         let mut found = self.lookup(id, &purpose, &from)?;
         let request = Request {
@@ -292,6 +424,7 @@ impl Shared {
                 };
                 before = absences.load(Ordering::Relaxed);
                 loaded = load(Some(&passphrase));
+                approver.unlocked(&request, loaded.is_ok());
             }
             loaded
                 .map(|secret| (secret, before))
@@ -311,6 +444,7 @@ impl Shared {
 /// Where a request comes from.
 pub struct Origin<'a> {
     pub program: Option<String>,
+    pub caller: &'a Arc<Caller>,
     pub bindings: &'a Bindings,
     /// What is to be signed or opened.
     pub data: &'a [u8],

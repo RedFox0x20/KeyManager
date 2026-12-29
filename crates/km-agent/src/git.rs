@@ -180,16 +180,26 @@ impl Git {
 
     /// Reads an option as it applies in this scope.
     fn get(&self, scope: &Scope, name: &str) -> Result<Option<String>, GitError> {
+        self.read(scope, &["--get", name])
+    }
+
+    /// Whether an option is on, by the rules of git: a name alone means yes, and
+    /// an empty value no.
+    fn is_on(&self, scope: &Scope, name: &str) -> bool {
+        // Git refuses a value that is none of its words for yes and no. It then
+        // cannot sign either, and the user can choose a better one.
+        let value = self.read(scope, &["--type=bool", "--get", name]);
+        value.is_ok_and(|value| value.as_deref() == Some("true"))
+    }
+
+    fn read(&self, scope: &Scope, arguments: &[&str]) -> Result<Option<String>, GitError> {
         let mut command = self.command(scope);
         command.arg("config");
         if *scope == Scope::Global {
             // Otherwise the repository in the current directory counts too.
             command.args(["--global", "--includes"]);
         }
-        let output = command
-            .args(["--get", name])
-            .output()
-            .map_err(GitError::Start)?;
+        let output = command.args(arguments).output().map_err(GitError::Start)?;
         match output.status.code() {
             Some(0) => {
                 let value = String::from_utf8_lossy(&output.stdout);
@@ -207,16 +217,8 @@ impl Git {
     /// # Errors
     /// Fails when git is missing or its configuration is broken.
     pub fn current(&self, scope: &Scope) -> Result<Current, GitError> {
-        let is_true = |value: Option<String>| {
-            value.is_some_and(|text| {
-                matches!(
-                    text.to_ascii_lowercase().as_str(),
-                    "" | "true" | "yes" | "on" | "1"
-                )
-            })
-        };
         Ok(Current {
-            signs_commits: is_true(self.get(scope, "commit.gpgsign")?),
+            signs_commits: self.is_on(scope, "commit.gpgsign"),
             format: self
                 .get(scope, "gpg.format")?
                 .unwrap_or_else(|| "openpgp".to_owned()),
@@ -506,6 +508,28 @@ mod tests {
             line,
             "\"me@a.org* ssh-ed25519 BBBB\" namespaces=\"git\" ssh-ed25519 AAAA"
         );
+    }
+
+    #[test]
+    fn option_is_on_by_the_rules_of_git() {
+        if !km_testkit::have_tools(&["git"]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config");
+        for (line, is_on) in [
+            ("gpgsign", true),
+            ("gpgsign = Yes", true),
+            ("gpgsign = 2", true),
+            ("gpgsign =", false),
+            ("gpgsign = off", false),
+            ("gpgsign = perhaps", false),
+            ("", false),
+        ] {
+            std::fs::write(&file, format!("[commit]\n{line}\n")).unwrap();
+            let current = Git::new(Some(file.clone())).current(&Scope::Global);
+            assert_eq!(current.unwrap().signs_commits, is_on, "{line}");
+        }
     }
 
     #[test]

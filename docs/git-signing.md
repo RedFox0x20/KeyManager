@@ -56,6 +56,8 @@ You type a passphrase once, and the key is then ready until one of these happens
   the key. It applies to keys from `ssh-add` and from `AddKeysToAgent yes` in
   `~/.ssh/config` too.
 - **You leave.** The agent forgets all keys when the screen is locked or the computer sleeps.
+- **You delete its file.** The agent then does not know the key any more. This does not apply
+  to keys from `ssh-add`.
 - The agent stops.
 
 In the first two cases, the agent still knows which key it was and with which limits. It asks

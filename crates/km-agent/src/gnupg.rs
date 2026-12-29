@@ -451,15 +451,25 @@ impl Client {
     }
 
     /// Asks the user if necessary, like for SSH.
-    async fn authorize(&self, purpose: Purpose, data: &[u8]) -> Result<(Secret, Part), String> {
+    async fn authorize(&mut self, purpose: Purpose, data: &[u8]) -> Result<(Secret, Part), String> {
         let chosen = self.chosen.as_ref().ok_or("no key was chosen")?;
+        let caller = Arc::default();
         let from = Origin {
             program: self.program.clone(),
+            caller: &caller,
             bindings: &Bindings::default(),
             data,
             remote: self.extra,
         };
-        let secret = self.shared.authorize(&chosen.id, purpose, from).await?;
+        let input = &mut self.input;
+        let gone = async {
+            if input.fill_buf().await.is_ok_and(|more| !more.is_empty()) {
+                // Further commands wait, and hide the end from now on.
+                std::future::pending::<()>().await;
+            }
+        };
+        let work = self.shared.authorize(&chosen.id, purpose, from);
+        let secret = self.shared.ask_for(&caller, work, gone).await?;
         Ok((secret, chosen.part.clone()))
     }
 

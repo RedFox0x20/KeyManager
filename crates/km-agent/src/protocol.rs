@@ -62,6 +62,10 @@ pub enum Command {
     /// Offers the keys of another agent as well.
     Join(PathBuf),
     Leave(PathBuf),
+    /// Tells an agent that the requests on this connection have come through
+    /// these ones of ours, so that agents that joined each other do not ask in a
+    /// circle. An older agent refuses this, which does no harm.
+    Through(Vec<u64>),
     Stop,
 }
 

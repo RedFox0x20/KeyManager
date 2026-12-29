@@ -13,7 +13,7 @@ use km_agent::policy::{Approver, CardPin, Purpose, Request};
 use km_hardware::fido::ASKPASS_MARKER;
 use km_platform::paths::Paths;
 #[cfg(unix)]
-use km_platform::tty::{Chosen, Kept, Tty};
+use km_platform::tty::{Chosen, Tty};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -21,10 +21,9 @@ use std::io::{IsTerminal, Write as _};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-#[cfg(unix)]
-use std::sync::{Mutex, MutexGuard, PoisonError};
-#[cfg(unix)]
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// What to ask in a window.
@@ -81,7 +80,12 @@ fn ask_for_openssh(question: String, only_informs: bool) -> Result<Option<Zeroiz
             terminal.show(&format!("\n{question}\n"))?;
             return Ok(Some(Zeroizing::default()));
         }
-        let answer = terminal.ask(&format!("\n{question} "), true, PATIENCE)?;
+        let answer = terminal.ask(
+            &format!("\n{question} "),
+            true,
+            PATIENCE,
+            &AtomicBool::new(false),
+        )?;
         return Ok(answer.map(|text| Zeroizing::new(text.as_bytes().to_vec())));
     }
     ask_in_this_process(if only_informs {
@@ -138,22 +142,45 @@ fn open_window(prompt: &Prompt) -> Result<Child> {
 }
 
 /// A window that closes together with this value.
-struct Notice(Child);
+struct Notice(Arc<Mutex<Child>>);
 
 impl Drop for Notice {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        close(&self.0);
     }
 }
 
+/// Ends the program of a window that we have opened.
+fn close(window: &Mutex<Child>) {
+    let mut window = lock(window);
+    // Does nothing if it has ended already.
+    let _ = window.kill();
+    let _ = window.wait();
+}
+
+/// How often to look for the answer of a window.
+const LOOK: Duration = Duration::from_millis(50);
+
+/// Waits for the answer of a window, and closes it if the question is `withdrawn`.
+fn wait_for_answer(mut window: Child, withdrawn: &AtomicBool) -> Result<Option<Vec<u8>>> {
+    while window.try_wait()?.is_none() {
+        if withdrawn.load(Ordering::SeqCst) {
+            close(&Mutex::new(window));
+            return Ok(None);
+        }
+        std::thread::sleep(LOOK);
+    }
+    // An answer is so short that the window did not have to wait for us.
+    let output = window.wait_with_output()?;
+    Ok(output.status.success().then_some(output.stdout))
+}
+
 /// Asks in a new window. Returns the answer, or `None` when the user refuses.
-fn ask_in_window(prompt: &Prompt) -> Result<Option<Vec<u8>>> {
+fn ask_in_window(prompt: &Prompt, withdrawn: &AtomicBool) -> Result<Option<Vec<u8>>> {
     if let Some(answer) = simulated_answer() {
         return Ok((!answer.is_empty()).then_some(answer));
     }
-    let output = open_window(prompt)?.wait_with_output()?;
-    Ok(output.status.success().then_some(output.stdout))
+    wait_for_answer(open_window(prompt)?, withdrawn)
 }
 
 /// Describes a request in a sentence.
@@ -194,11 +221,58 @@ pub struct User {
     /// Another terminal that the user chose for questions.
     #[cfg(unix)]
     pub chosen: Mutex<Option<Chosen>>,
-    /// The terminal with an open question, as it was before.
-    #[cfg(unix)]
-    pub asking: Mutex<Option<Kept>>,
+    /// The questions that are open now.
+    pub open: Open,
     /// Where the answers are recorded.
     pub paths: Paths,
+}
+
+/// The questions of an agent that the user has not answered yet.
+#[derive(Default)]
+pub struct Open {
+    /// Set when nobody waits for the answer any more. There is one question at a
+    /// time.
+    question: Mutex<Option<Arc<AtomicBool>>>,
+    /// The window that tells the user to touch a card.
+    notice: Mutex<Option<Arc<Mutex<Child>>>>,
+    /// Whether the agent ends.
+    over: AtomicBool,
+}
+
+/// How long the agent waits at its end for a question to disappear. A terminal
+/// notices it within a quarter of a second.
+const ENDING: Duration = Duration::from_secs(1);
+
+impl Open {
+    /// Asks something that can be taken back.
+    fn ask<T>(&self, ask: impl FnOnce(&AtomicBool) -> T) -> T {
+        let withdrawn = Arc::new(AtomicBool::new(false));
+        *lock(&self.question) = Some(Arc::clone(&withdrawn));
+        if self.over.load(Ordering::SeqCst) {
+            withdrawn.store(true, Ordering::SeqCst);
+        }
+        let answer = ask(&withdrawn);
+        *lock(&self.question) = None;
+        answer
+    }
+
+    fn withdraw(&self) {
+        if let Some(withdrawn) = &*lock(&self.question) {
+            withdrawn.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn end(&self) {
+        self.over.store(true, Ordering::SeqCst);
+        self.withdraw();
+        if let Some(window) = lock(&self.notice).take() {
+            close(&window);
+        }
+        let start = Instant::now();
+        while lock(&self.question).is_some() && start.elapsed() < ENDING {
+            std::thread::sleep(LOOK);
+        }
+    }
 }
 
 /// Where to ask.
@@ -211,30 +285,11 @@ enum Place {
     Window,
 }
 
-#[cfg(unix)]
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
     value.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl User {
-    /// Asks in a terminal, which gets its modes back even if this program ends
-    /// before the answer.
-    #[cfg(unix)]
-    fn ask_in(
-        &self,
-        mut terminal: Tty,
-        text: &str,
-        hidden: bool,
-    ) -> Result<Option<Zeroizing<String>>> {
-        *lock(&self.asking) = Some(terminal.duplicate()?.keep()?);
-        let answer = terminal.ask(text, hidden, PATIENCE);
-        // The question has restored them itself.
-        if let Some(kept) = lock(&self.asking).take() {
-            kept.release();
-        }
-        Ok(answer?)
-    }
-
     /// Finds out where to ask, or `None` if nobody can be asked.
     fn place(&self) -> Option<Place> {
         if self.terminal {
@@ -291,12 +346,14 @@ impl User {
                 Ok(is_yes(&answer))
             }
             #[cfg(unix)]
-            Some(Place::Terminal(terminal, _)) => {
-                let answer = self.ask_in(terminal, &text, false)?;
+            Some(Place::Terminal(mut terminal, _)) => {
+                let ask = |withdrawn: &_| terminal.ask(&text, false, PATIENCE, withdrawn);
+                let answer = self.open.ask(ask)?;
                 Ok(answer.is_some_and(|answer| is_yes(&answer)))
             }
             Some(Place::Window) => {
-                let answer = ask_in_window(&Prompt::Approve(request.clone()))?;
+                let prompt = Prompt::Approve(request.clone());
+                let answer = self.open.ask(|w| ask_in_window(&prompt, w))?;
                 Ok(answer.is_some())
             }
         }
@@ -317,13 +374,17 @@ impl User {
             None => return Ok(None),
             Some(Place::Here) => Zeroizing::new(rpassword::prompt_password(text)?),
             #[cfg(unix)]
-            Some(Place::Terminal(terminal, _)) => match self.ask_in(terminal, &text, true)? {
-                Some(answer) => answer,
-                None => return Ok(None),
-            },
+            Some(Place::Terminal(mut terminal, _)) => {
+                let ask = |withdrawn: &_| terminal.ask(&text, true, PATIENCE, withdrawn);
+                match self.open.ask(ask)? {
+                    Some(answer) => answer,
+                    None => return Ok(None),
+                }
+            }
             Some(Place::Window) => {
                 let request = request.clone();
-                let Some(answer) = ask_in_window(&Prompt::Unlock { request, wrong })? else {
+                let prompt = Prompt::Unlock { request, wrong };
+                let Some(answer) = self.open.ask(|w| ask_in_window(&prompt, w))? else {
                     return Ok(None);
                 };
                 let answer = Zeroizing::new(answer);
@@ -334,28 +395,42 @@ impl User {
         Ok((!answer.is_empty()).then(|| SecretString::from(answer.as_str())))
     }
 
-    fn record(&self, request: &Request, allowed: bool) {
-        let action = if allowed {
-            "Allowed the use of a key"
-        } else {
-            "Refused the use of a key"
-        };
+    fn record(&self, request: &Request, action: &str) {
         let subject = format!("{}, to {}", request.key, request.purpose);
         crate::activity::record(&self.paths, action, &subject);
     }
 }
 
+/// What the log says when the user did not agree or did not answer.
+const REFUSED: &str = "Refused the use of a key";
+
 impl Approver for User {
     fn approve(&self, request: &Request) -> bool {
         let allowed = self.ask_to_approve(request).unwrap_or(false);
-        self.record(request, allowed);
+        let action = if allowed {
+            "Allowed the use of a key"
+        } else {
+            REFUSED
+        };
+        self.record(request, action);
         allowed
     }
 
     fn passphrase(&self, request: &Request, wrong: bool) -> Option<SecretString> {
         let answer = self.ask_for_passphrase(request, wrong).ok().flatten();
-        self.record(request, answer.is_some());
+        if answer.is_none() {
+            self.record(request, REFUSED);
+        }
         answer
+    }
+
+    fn unlocked(&self, request: &Request, success: bool) {
+        let action = if success {
+            "Unlocked a key"
+        } else {
+            "Could not unlock a key"
+        };
+        self.record(request, action);
     }
 
     fn can_ask(&self) -> bool {
@@ -375,6 +450,8 @@ impl Approver for User {
             Some(Place::Window) if simulated_answer().is_some() => {}
             Some(Place::Window) => {
                 if let Ok(window) = open_window(&Prompt::TouchCard(key)) {
+                    let window = Arc::new(Mutex::new(window));
+                    *lock(&self.open.notice) = Some(Arc::clone(&window));
                     return Box::new(Notice(window));
                 }
             }
@@ -427,10 +504,12 @@ impl Approver for User {
         drop(lock(&self.chosen).take_if(is_same));
     }
 
-    #[cfg(unix)]
+    fn withdraw(&self) {
+        self.open.withdraw();
+    }
+
     fn end(&self) {
-        // This also ends the question.
-        drop(lock(&self.asking).take());
+        self.open.end();
     }
 }
 
@@ -459,7 +538,8 @@ fn secret(text: &str, prompt: &Prompt) -> Result<Option<SecretString>> {
     if !has_window() {
         return Ok(None);
     }
-    let answer = Zeroizing::new(ask_in_window(prompt)?.context("cancelled")?);
+    let answer =
+        Zeroizing::new(ask_in_window(prompt, &AtomicBool::new(false))?.context("cancelled")?);
     Ok(Some(std::str::from_utf8(&answer)?.into()))
 }
 
@@ -503,5 +583,41 @@ pub fn notice(text: &str) {
             let _ = writeln!(terminal, "{text}");
         }
         None => eprintln!("{text}"),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_closes_when_its_question_is_taken_back() {
+        let open = Arc::new(Open::default());
+        // Stands in for a window that nobody answers.
+        let window = Command::new("sleep").arg("60").spawn().unwrap();
+        let start = Instant::now();
+        let asking = {
+            let open = Arc::clone(&open);
+            std::thread::spawn(move || open.ask(|withdrawn| wait_for_answer(window, withdrawn)))
+        };
+        while lock(&open.question).is_none() {
+            std::thread::yield_now();
+        }
+        open.end();
+        // The agent ends only after the window.
+        assert!(lock(&open.question).is_none());
+        assert!(asking.join().unwrap().unwrap().is_none());
+        assert!(start.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn answer_of_a_window_is_read_after_its_end() {
+        let window = |line: &str| {
+            let mut shell = Command::new("sh");
+            let shell = shell.args(["-c", line]).stdout(Stdio::piped());
+            wait_for_answer(shell.spawn().unwrap(), &AtomicBool::new(false)).unwrap()
+        };
+        assert_eq!(window("printf secret"), Some(b"secret".to_vec()));
+        assert_eq!(window("exit 1"), None);
     }
 }

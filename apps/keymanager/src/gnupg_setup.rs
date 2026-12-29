@@ -98,7 +98,7 @@ pub fn apply(paths: &Paths, plan: &Plan) -> Result<()> {
 
 /// Gives `GnuPG` the public halves that it does not have, and marks the user's own
 /// keys as such.
-pub fn copy_keys(paths: &Paths, plan: &Plan) -> Result<()> {
+fn copy_keys(paths: &Paths, plan: &Plan) -> Result<()> {
     let gnupg = gnupg(paths);
     let store = KeyStore::new(paths.openpgp());
     let failed = |key: &KeyEntry| format!("GnuPG did not take the key of {}", key.info.name());

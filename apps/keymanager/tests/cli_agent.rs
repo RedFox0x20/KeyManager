@@ -538,6 +538,38 @@ fn terminal_that_waits_ends_only_its_own_choice() {
 }
 
 #[test]
+fn question_ends_with_the_program_that_needs_the_key() {
+    if !have_tools(&["dbus-daemon", "script", "ssh-keygen"]) {
+        return;
+    }
+    let home = home_with_forgotten_key();
+    let waiting = Waiting::start(&home);
+    let program = sign(&home);
+    waiting.sees("Passphrase:");
+    // Waits for its turn behind the first one.
+    let next = sign(&home);
+    drop(program);
+    let shown = waiting.sees("no longer needed");
+    let (_, after) = shown.split_once("no longer needed").unwrap();
+    // The next question may have come together with this.
+    if !after.contains("Passphrase:") {
+        waiting.sees("Passphrase:");
+    }
+    waiting.types("guess\n");
+    waiting.sees("Wrong passphrase.");
+    waiting.types("secret\n");
+    assert!(signs(next));
+
+    // The log tells what really happened.
+    let log = std::fs::read_to_string(home.sandbox.path().join("data/activity.jsonl")).unwrap();
+    let count = |action: &str| log.matches(action).count();
+    assert_eq!(count("Refused the use of a key"), 1, "{log}");
+    assert_eq!(count("Could not unlock a key"), 1, "{log}");
+    assert_eq!(count("Unlocked a key"), 1, "{log}");
+    assert_eq!(count("Allowed the use of a key"), 0, "{log}");
+}
+
+#[test]
 fn terminal_shows_what_is_typed_after_the_agent_ends_during_a_question() {
     if !have_tools(&["dbus-daemon", "script", "ssh-keygen", "stty"]) {
         return;

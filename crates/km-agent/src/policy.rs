@@ -269,7 +269,15 @@ pub trait Approver: Send + Sync {
     /// No longer asks in this terminal. A choice of another one stays.
     fn leave_terminal(&self, _terminal: &Path) {}
 
-    /// The program ends, even if a question is still open.
+    /// Learns whether the answer to [`Self::passphrase`] was right.
+    fn unlocked(&self, _request: &Request, _success: bool) {}
+
+    /// Ends the open question without an answer, because nobody waits for it any
+    /// more.
+    fn withdraw(&self) {}
+
+    /// The agent ends, even if a question is still open. Nobody is asked from now
+    /// on.
     fn end(&self) {}
 }
 

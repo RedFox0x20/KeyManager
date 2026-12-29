@@ -1,6 +1,6 @@
 //! The agent itself. It speaks the protocol of the OpenSSH agent.
 
-use crate::access::{Origin, Shared};
+use crate::access::{Caller, Origin, Shared};
 use crate::cards::{Cards, ReadCards};
 use crate::destination::{Bindings, read_limits};
 use crate::devices::{self, Devices};
@@ -11,7 +11,7 @@ use crate::keys::{
 };
 #[cfg(unix)]
 use crate::others::Reach;
-use crate::others::{Behind, Others};
+use crate::others::{Behind, Others, new_id};
 use crate::policy::{Approval, Approver, Policy, Purpose};
 use crate::protocol::{self, Command, Reply, Status, pack, unpack};
 #[cfg(unix)]
@@ -48,6 +48,9 @@ use tokio::sync::Notify;
 const CLEANING: Duration = Duration::from_secs(5);
 /// Wait before the next connection after one failed.
 const BREAK: Duration = Duration::from_millis(200);
+/// How often to look whether a program still waits for its answer.
+#[cfg(unix)]
+const LOOK: Duration = Duration::from_millis(500);
 /// Wait after a wrong password for unlocking.
 const PENALTY: Duration = Duration::from_secs(1);
 
@@ -187,6 +190,7 @@ impl Limits {
 struct Connection {
     shared: Arc<Shared>,
     peer: Peer,
+    caller: Arc<Caller>,
     bindings: Bindings,
     others: Others,
 }
@@ -217,6 +221,28 @@ fn peer(_: &tokio::net::windows::named_pipe::NamedPipeServer) -> Peer {
     Peer::default()
 }
 
+/// Returns when the program has closed the connection. One that only says that it
+/// will send nothing more still waits for its answer.
+#[cfg(unix)]
+async fn hung_up(stream: &tokio::net::UnixStream) {
+    use tokio::io::Interest;
+    loop {
+        // Nothing tells the end apart from further messages without reading them,
+        // so it is looked for from time to time.
+        tokio::time::sleep(LOOK).await;
+        match stream.ready(Interest::READABLE | Interest::WRITABLE).await {
+            Ok(ready) if !ready.is_write_closed() => {}
+            _ => return,
+        }
+    }
+}
+
+/// Cannot be noticed here. The question ends when its time is over.
+#[cfg(windows)]
+async fn hung_up(_: &tokio::net::windows::named_pipe::NamedPipeServer) {
+    std::future::pending().await
+}
+
 /// Serves programs until the socket fails.
 async fn listen(listener: &mut Listener, shared: Arc<Shared>) -> io::Result<()> {
     let mut failing = false;
@@ -241,14 +267,20 @@ async fn listen(listener: &mut Listener, shared: Arc<Shared>) -> io::Result<()> 
         let mut connection = Connection {
             shared: Arc::clone(&shared),
             peer: peer(&stream),
+            caller: Arc::default(),
             bindings: Bindings::default(),
-            others: Others::default(),
+            others: Others::new(shared.id),
         };
         tokio::spawn(async move {
             // An error means that the program is gone or does not speak the
             // protocol. Either way, there is nobody to tell.
             while let Ok(Some(message)) = wire::read(&mut stream).await {
-                let answer = connection.answer(message).await;
+                let (shared, caller) = (
+                    Arc::clone(&connection.shared),
+                    Arc::clone(&connection.caller),
+                );
+                let answer = connection.answer(message);
+                let answer = shared.ask_for(&caller, answer, hung_up(&stream)).await;
                 if wire::write(&mut stream, &answer).await.is_err() {
                     break;
                 }
@@ -276,6 +308,7 @@ impl Connection {
         }
         let from = Origin {
             program: self.peer.program.clone(),
+            caller: &self.caller,
             bindings: &self.bindings,
             data,
             remote: false,
@@ -535,6 +568,7 @@ impl Connection {
             Command::Terminal(terminal) => self.shared.approver.use_terminal(terminal)?,
             Command::LeaveTerminal(terminal) => self.shared.approver.leave_terminal(&terminal),
             Command::Status
+            | Command::Through(_)
             | Command::SignPgp { .. }
             | Command::SignPgpDigest { .. }
             | Command::OpenPgpSessionKey { .. } => {}
@@ -989,6 +1023,11 @@ impl Session for Connection {
             }));
         }
         let command = unpack(&extension).ok_or(AgentError::Failure)?;
+        if let Command::Through(way) = command {
+            // Only takes possibilities away, so everybody may say it.
+            self.others.come_through(way);
+            return pack(&Reply::Done).map(Some).map_err(AgentError::other);
+        }
         let reply = self.command(command).await.unwrap_or_else(Reply::Failed);
         pack(&reply).map(Some).map_err(AgentError::other)
     }
@@ -1100,6 +1139,7 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
         let (socket, listener) = (&*socket, &mut bind(&socket)?);
         let owner = owner(socket).map_err(io_error)?;
         let shared = Arc::new(Shared {
+            id: new_id(),
             state: Mutex::default(),
             openpgp,
             socket: socket.to_owned(),
@@ -1114,6 +1154,7 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
             behind: OnceLock::new(),
             misses_lock: AtomicBool::new(false),
             asking: tokio::sync::Mutex::default(),
+            asks_for: Mutex::default(),
             stop: Notify::new(),
         });
         #[cfg(unix)]
@@ -1192,6 +1233,7 @@ mod tests {
             policy,
         ));
         let shared = Shared {
+            id: 0,
             state: Mutex::new(state),
             openpgp: PathBuf::from("/nonexistent"),
             socket: PathBuf::from("/nonexistent"),
@@ -1206,6 +1248,7 @@ mod tests {
             behind: OnceLock::new(),
             misses_lock: AtomicBool::new(false),
             asking: tokio::sync::Mutex::default(),
+            asks_for: Mutex::default(),
             stop: Notify::new(),
         };
         (Arc::new(shared), user)
@@ -1223,8 +1266,9 @@ mod tests {
                 program: Some(program.to_owned()),
                 stranger: false,
             },
+            caller: Arc::default(),
             bindings,
-            others: Others::default(),
+            others: Others::new(0),
         }
     }
 

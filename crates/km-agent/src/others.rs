@@ -5,8 +5,8 @@
 //! their use; our limits apply only to our own keys.
 
 use crate::destination::MOST_BINDINGS;
-use crate::protocol::OtherAgent;
-use crate::wire::{self, Identity, REQUEST_IDENTITIES, SUCCESS};
+use crate::protocol::{Command, NAME, OtherAgent};
+use crate::wire::{self, EXTENSION, Identity, REQUEST_IDENTITIES, SUCCESS};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -21,6 +21,25 @@ type Stream = tokio::net::UnixStream;
 /// Time for an answer that needs nobody's approval. An agent that hangs must
 /// not keep the keys of the others from being used.
 const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Through how many of our agents a request may go. Each of them waits for the
+/// others, so more would not answer in time.
+const LONGEST_WAY: usize = 8;
+
+/// A name for this agent that no other one has.
+pub fn new_id() -> u64 {
+    use std::hash::{BuildHasher as _, RandomState};
+    // Each such state begins with other random numbers.
+    RandomState::new().hash_one(std::process::id())
+}
+
+/// The message that names the agents on the way.
+fn announce(way: &[u64]) -> io::Result<Vec<u8>> {
+    let mut message = vec![EXTENSION];
+    wire::put(&mut message, NAME.as_bytes())?;
+    message.extend(serde_json::to_vec(&Command::Through(way.to_vec()))?);
+    Ok(message)
+}
 
 // The callers are the same on all systems and have to wait on the others.
 #[cfg_attr(
@@ -55,15 +74,24 @@ pub struct Behind {
 struct Other {
     socket: PathBuf,
     behind: Option<Arc<Behind>>,
+    /// Tells it through which agents we were asked.
+    announcement: Vec<u8>,
     /// Kept, since agents remember for whom a connection was opened.
     stream: Option<Stream>,
 }
 
 impl Other {
     async fn open(&self, bindings: &[Vec<u8>]) -> io::Result<Stream> {
-        let mut stream = match &self.behind {
-            Some(behind) => (behind.open)().await?,
-            None => open(&self.socket).await?,
+        let mut stream = if let Some(behind) = &self.behind {
+            (behind.open)().await?
+        } else {
+            let mut stream = open(&self.socket).await?;
+            match exchange(&mut stream, &self.announcement).await {
+                // Agents that are not ours refuse the message.
+                Ok(_) => stream,
+                // Or they hang up, although the protocol says otherwise.
+                Err(_) => open(&self.socket).await?,
+            }
         };
         for binding in bindings {
             // Agents that do not know this message refuse it. OpenSSH then
@@ -101,27 +129,51 @@ impl Other {
 }
 
 /// Connections to the other agents, on behalf of one connection to ours.
-#[derive(Default)]
 pub struct Others {
     agents: Vec<Other>,
+    /// Our agents through which the requests come, and this one as the last.
+    way: Vec<u64>,
     /// Messages that tell for whom the connection was opened.
     bindings: Vec<Vec<u8>>,
     /// Whether nobody can be asked any more, because the other agents could not
-    /// be told for whom the connection was opened.
+    /// be told for whom the connection was opened, or because one of them asks
+    /// through us.
     closed: bool,
 }
 
 impl Others {
+    /// `id` names our agent.
+    pub fn new(id: u64) -> Self {
+        Self {
+            agents: Vec::new(),
+            way: vec![id],
+            bindings: Vec::new(),
+            closed: false,
+        }
+    }
+
+    /// Learns through which agents the requests come. Whoever asks us through
+    /// ourselves has the keys of the others already.
+    pub fn come_through(&mut self, mut way: Vec<u64>) {
+        self.closed |= way.len() >= LONGEST_WAY || way.iter().any(|id| self.way.contains(id));
+        way.append(&mut self.way);
+        self.way = way;
+        // They were told another way.
+        self.agents.clear();
+    }
+
     /// Takes over a changed list.
     pub fn choose(&mut self, sockets: &[PathBuf], behind: Option<&Arc<Behind>>) {
         if self.closed {
             self.agents.clear();
         } else if !self.agents.iter().map(|a| &a.socket).eq(sockets) {
+            let announcement = announce(&self.way).unwrap_or_default();
             self.agents = sockets
                 .iter()
                 .map(|socket| Other {
                     socket: socket.clone(),
                     behind: behind.filter(|behind| behind.name == *socket).cloned(),
+                    announcement: announcement.clone(),
                     stream: None,
                 })
                 .collect();

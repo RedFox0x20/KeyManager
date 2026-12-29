@@ -771,6 +771,24 @@ impl State {
         found
     }
 
+    /// Where the keys can be read again that the user added or has used.
+    pub fn sources(&self) -> Vec<(String, Source)> {
+        let keys = self.keys.iter().filter(|key| !key.offered);
+        let mut sources: Vec<_> = keys
+            .filter_map(|key| Some((key.fingerprint.clone(), key.source.clone()?)))
+            .collect();
+        sources.dedup();
+        sources
+    }
+
+    /// Lets go of a key that is not there any more. Unlike after
+    /// [`Self::remove`], it is offered again if it comes back.
+    pub fn drop_deleted(&mut self, fingerprint: &str, source: &Source) {
+        let is_gone =
+            |key: &Held| key.fingerprint == fingerprint && key.source.as_ref() == Some(source);
+        self.keys.retain(|key| !is_gone(key));
+    }
+
     /// Brings the keys up to date with the files.
     pub fn offer(&mut self, offers: Vec<Held>) {
         let is_known = |key: &Held| offers.iter().any(|offer| offer.id == key.id);

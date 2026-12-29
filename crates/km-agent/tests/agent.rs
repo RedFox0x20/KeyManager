@@ -1434,6 +1434,90 @@ fn renamed_file_of_a_key_is_found_again() {
     assert_eq!(agent.unlocked().len(), 2);
 }
 
+/// Longer than the agent trusts what it knows about the files.
+fn let_the_agent_look() {
+    std::thread::sleep(Duration::from_millis(2100));
+}
+
+#[test]
+fn key_goes_with_its_file() {
+    let agent = Agent::start();
+    let mut client = agent.client();
+    let sandbox = &agent.sandbox;
+    let mut add = |name: &str, has_file: bool| {
+        let key = generate(SshAlgorithm::Ed25519, name, None).unwrap();
+        let text = key.to_openssh(LineEnding::LF).unwrap();
+        std::fs::create_dir_all(sandbox.path().join(name).parent().unwrap()).unwrap();
+        let file = sandbox.write(name, text.as_bytes());
+        let file = has_file.then_some(&*file);
+        client
+            .add_ssh(name, &key, None, Policy::default(), file)
+            .unwrap();
+    };
+    add("deleted", true);
+    add("no-file", false);
+    add("disk/away", true);
+    add("closed/unreadable", true);
+    let pgp = agent.generate_pgp();
+    let passphrase = SecretString::from("secret");
+    let mut client = agent.client();
+    client
+        .add_pgp(&pgp, Some(&passphrase), Policy::default())
+        .unwrap();
+    let path = |name: &str| agent.sandbox.path().join(name);
+    let names = || -> Vec<_> {
+        let keys = agent.client().status().unwrap().keys;
+        keys.into_iter().map(|key| key.name).collect()
+    };
+    assert_eq!(names().len(), 5);
+
+    // A failed look removes nothing: neither when a disk is not connected, nor
+    // when a folder cannot be read.
+    let allow = |mode| {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(path("closed"), mode).unwrap();
+    };
+    std::fs::rename(path("disk"), path("unplugged")).unwrap();
+    std::fs::rename(path("openpgp"), path("openpgp-unplugged")).unwrap();
+    allow(0o000);
+    let_the_agent_look();
+    let kept = names().len();
+    allow(0o700);
+    std::fs::rename(path("openpgp-unplugged"), path("openpgp")).unwrap();
+    assert_eq!(kept, 5);
+
+    std::fs::remove_file(path("deleted")).unwrap();
+    km_pgp::store::KeyStore::new(path("openpgp"))
+        .delete(&pgp)
+        .unwrap();
+    let_the_agent_look();
+    assert_eq!(names(), ["no-file", "disk/away", "closed/unreadable"]);
+}
+
+#[test]
+fn agents_that_joined_each_other_do_not_ask_in_a_circle() {
+    if !have_tools(&["ssh-add", "ssh-keygen"]) {
+        return;
+    }
+    let (first, second) = (Agent::start(), Agent::start());
+    first.client().join(&second.socket()).unwrap();
+    second.client().join(&first.socket()).unwrap();
+    first.add(SshAlgorithm::Ed25519, Policy::default());
+    let key = second.add(SshAlgorithm::Ed25519, Policy::default());
+    let public = key.public_key().to_openssh().unwrap();
+    first.sandbox.write("id.pub", public);
+    let start = std::time::Instant::now();
+    for agent in [&first, &second] {
+        assert_eq!(lines(&agent.run("ssh-add", "-L", b"")), 2);
+    }
+    // The key is in the other agent.
+    assert!(first.signs("git"));
+    first.run("ssh-add", "-D", b"");
+    assert!(!first.signs("git"));
+    // Without a way out, they wait for each other until their patience is over.
+    assert!(start.elapsed() < Duration::from_secs(4), "{start:?}");
+}
+
 #[test]
 fn key_stays_locked_without_the_right_passphrase() {
     if !have_tools(&["ssh-keygen", "ssh-add"]) {

@@ -12,6 +12,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal as _, Read as _, Write as _};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -79,6 +80,13 @@ fn in_use() -> io::Error {
     io::Error::new(io::ErrorKind::ResourceBusy, text)
 }
 
+/// How the wait for an answer ended.
+enum Waited {
+    Ready,
+    TooLong,
+    Withdrawn,
+}
+
 /// A question in a terminal. Leaves the terminal as it was when it goes out of
 /// use.
 struct Question<'a> {
@@ -127,8 +135,8 @@ impl<'a> Question<'a> {
         tcgetattr(self.terminal).is_ok_and(|modes| modes.local_modes & Self::WATCHED == self.local)
     }
 
-    /// Waits until something can be read. Returns whether that came in time.
-    fn wait(&self, patience: Duration) -> io::Result<bool> {
+    /// Waits until something can be read, or the question is `withdrawn`.
+    fn wait(&self, patience: Duration, withdrawn: &AtomicBool) -> io::Result<Waited> {
         let start = Instant::now();
         loop {
             let left = patience.saturating_sub(start.elapsed());
@@ -141,8 +149,14 @@ impl<'a> Question<'a> {
             if !self.is_ours() {
                 return Err(in_use());
             }
-            if ready > 0 || left.is_zero() {
-                return Ok(ready > 0);
+            if ready > 0 {
+                return Ok(Waited::Ready);
+            }
+            if withdrawn.load(Ordering::SeqCst) {
+                return Ok(Waited::Withdrawn);
+            }
+            if left.is_zero() {
+                return Ok(Waited::TooLong);
             }
         }
     }
@@ -172,24 +186,14 @@ impl Drop for Question<'_> {
 #[derive(Debug)]
 pub struct Kept {
     terminal: Tty,
-    /// `None` if the terminal is to be left alone.
-    old: Option<Termios>,
-}
-
-impl Kept {
-    /// Leaves the terminal as it is now.
-    pub fn release(mut self) {
-        self.old = None;
-    }
+    old: Termios,
 }
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        if let Some(old) = &self.old {
-            // The terminal may be gone, and then nothing has to be restored.
-            let _ = tcflush(&self.terminal.0, QueueSelector::IFlush);
-            let _ = tcsetattr(&self.terminal.0, OptionalActions::Now, old);
-        }
+        // The terminal may be gone, and then nothing has to be restored.
+        let _ = tcflush(&self.terminal.0, QueueSelector::IFlush);
+        let _ = tcsetattr(&self.terminal.0, OptionalActions::Now, &self.old);
     }
 }
 
@@ -259,14 +263,6 @@ impl Tty {
         !tcgetattr(&self.0).is_ok_and(|modes| passes_lines(&modes))
     }
 
-    /// The same terminal once more.
-    ///
-    /// # Errors
-    /// Fails when too many files are open.
-    pub fn duplicate(&self) -> io::Result<Self> {
-        self.0.try_clone().map(Self)
-    }
-
     /// Remembers the modes, for a program that stays in the foreground.
     ///
     /// # Errors
@@ -275,12 +271,12 @@ impl Tty {
         let old = tcgetattr(&self.0)?;
         Ok(Kept {
             terminal: self,
-            old: Some(old),
+            old,
         })
     }
 
     /// Shows a text and waits for a line. Returns `None` when no answer comes in
-    /// time. What was typed before the question does not count, and an answer that
+    /// time, or soon after `withdrawn` is set. What was typed before the question does not count, and an answer that
     /// was not finished is thrown away.
     ///
     /// # Errors
@@ -291,11 +287,17 @@ impl Tty {
         text: &str,
         hidden: bool,
         patience: Duration,
+        withdrawn: &AtomicBool,
     ) -> io::Result<Option<Zeroizing<String>>> {
         let mut question = Question::open(&self.0, hidden)?;
         (&self.0).write_all(text.as_bytes())?;
-        if !question.wait(patience)? {
-            (&self.0).write_all(b"\nNo answer came in time.\n")?;
+        let reason = match question.wait(patience, withdrawn)? {
+            Waited::Ready => None,
+            Waited::TooLong => Some("\nNo answer came in time.\n"),
+            Waited::Withdrawn => Some("\nThe question is no longer needed.\n"),
+        };
+        if let Some(reason) = reason {
+            (&self.0).write_all(reason.as_bytes())?;
             return Ok(None);
         }
         let mut line = Zeroizing::new(vec![0; LONGEST]);
@@ -330,6 +332,7 @@ mod tests {
     mod in_a_terminal {
         use super::*;
         use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        use std::sync::Arc;
         use std::sync::mpsc::channel;
         use std::thread;
 
@@ -408,9 +411,22 @@ mod tests {
 
         /// Asks for a passphrase, and does something once the question is there.
         fn ask(person: &Person, patience: Duration, then: impl FnOnce()) -> Answer {
+            ask_until(person, patience, &Arc::default(), then)
+        }
+
+        /// The same, but the question can be taken back.
+        fn ask_until(
+            person: &Person,
+            patience: Duration,
+            withdrawn: &Arc<AtomicBool>,
+            then: impl FnOnce(),
+        ) -> Answer {
             let mut terminal = person.terminal();
+            let withdrawn = Arc::clone(withdrawn);
             let (sender, answer) = channel();
-            thread::spawn(move || sender.send(terminal.ask("Passphrase: ", true, patience)));
+            thread::spawn(move || {
+                sender.send(terminal.ask("Passphrase: ", true, patience, &withdrawn))
+            });
             person.sees("Passphrase: ");
             then();
             answer.recv_timeout(LIMIT).unwrap()
@@ -455,7 +471,12 @@ mod tests {
             assert!(terminal.is_busy());
             let before = modes(&terminal);
             person.types("ls");
-            let answer = terminal.ask("Passphrase: ", true, Duration::from_secs(1));
+            let answer = terminal.ask(
+                "Passphrase: ",
+                true,
+                Duration::from_secs(1),
+                &AtomicBool::new(false),
+            );
             assert_eq!(answer.unwrap_err().kind(), io::ErrorKind::ResourceBusy);
             assert_eq!(modes(&terminal), before);
             assert_eq!(left_over(&terminal), "ls");
@@ -473,16 +494,19 @@ mod tests {
         }
 
         #[test]
-        fn released_terminal_is_left_alone() {
+        fn question_that_is_taken_back_leaves_the_terminal_as_it_was() {
             let person = Person::new();
             let terminal = person.terminal();
-            let kept = person.terminal().keep().unwrap();
-            change(&terminal, Termios::make_raw);
             let before = modes(&terminal);
-            person.types("ls");
-            kept.release();
+            let withdrawn = Arc::new(AtomicBool::new(false));
+            let answer = ask_until(&person, LIMIT * 2, &withdrawn, || {
+                person.types("secr");
+                withdrawn.store(true, Ordering::SeqCst);
+            });
+            assert!(answer.unwrap().is_none());
+            person.sees("no longer needed");
             assert_eq!(modes(&terminal), before);
-            assert_eq!(left_over(&terminal), "ls");
+            assert_eq!(left_over(&terminal), "");
         }
 
         #[test]
