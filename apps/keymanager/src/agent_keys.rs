@@ -4,11 +4,14 @@
 use crate::cards::OnCard;
 use anyhow::{Result, anyhow};
 use km_agent::client::{Client, HeldKey};
+use km_agent::policy::Policy;
 use km_hardware::card::Pin;
 use km_pgp::message::{self, Opener, Sealed, Signer};
 use km_pgp::remote;
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::paths::Paths;
+use km_ssh::authority::certificate_for;
+use km_ssh::store::KeyStore as SshKeyStore;
 use secrecy::SecretString;
 #[cfg(feature = "gui")]
 use std::collections::HashSet;
@@ -136,6 +139,24 @@ pub fn opener(
     failure.map_or(Ok(None), |error| {
         Err(anyhow!("the agent did not open the message: {error}"))
     })
+}
+
+/// Gives an SSH key to the agent, with its certificate if it has one that is
+/// valid now.
+pub fn add_ssh(
+    client: &mut Client,
+    paths: &Paths,
+    name: &str,
+    passphrase: Option<&SecretString>,
+    policy: Policy,
+) -> Result<()> {
+    let keys = SshKeyStore::new(paths.ssh());
+    let entry = keys.get(name)?;
+    let certificate = certificate_for(&entry, km_pgp::info::now());
+    let certificate = certificate.as_ref().map(|c| c.text.as_str());
+    let key = keys.load(name, passphrase)?;
+    client.add_ssh(name, &key, certificate, policy, Some(&entry.path))?;
+    Ok(())
 }
 
 /// Gives a key back to the agent that waits for its passphrase. The user has

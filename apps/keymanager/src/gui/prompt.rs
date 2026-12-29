@@ -158,9 +158,10 @@ impl Dialog {
                 .inner
             }
             Prompt::Passphrase(name) => {
-                let text = format!("A signature with the key of {name} was requested.");
+                // To sign or to open a message.
+                let text = format!("The key of {name} is needed.");
                 let field = &mut self.passphrase;
-                let labels = ["Passphrase needed", &text, "Passphrase", "Sign"];
+                let labels = ["Passphrase needed", &text, "Passphrase", "Continue"];
                 ask_secret(ui, field, &mut self.focused, labels)
             }
             Prompt::CardPin { key, card } => {

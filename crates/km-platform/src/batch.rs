@@ -1,6 +1,7 @@
 //! Changes to several files that happen together or not at all.
 
-use crate::fs::{Access, Existing, Staged, WriteError, create_private_dir};
+use crate::fs::{Access, Existing, Staged, WriteError, create_private_dir, folder_of, keep_names};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -180,6 +181,10 @@ impl Batch {
             let stuck = undo(done);
             return Err(BatchError { cause, stuck });
         }
+        // Before the old files disappear.
+        let mut folders = BTreeSet::new();
+        folders.extend(done.iter().map(|done| folder_of(&done.path)));
+        folders.into_iter().for_each(keep_names);
         self.folders.clear();
         // The old files disappear together with `done`.
         Ok(())
@@ -259,8 +264,6 @@ fn set_aside(path: &Path) -> io::Result<Option<TempPath>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
-    let folder = folder.unwrap_or(Path::new("."));
     let make = |name: &Path| {
         // With a second name, there is no moment without the file. Some disks
         // have no such names, and some systems would follow a link.
@@ -274,7 +277,7 @@ fn set_aside(path: &Path) -> io::Result<Option<TempPath>> {
     };
     let old = tempfile::Builder::new()
         .prefix(crate::fs::TEMPORARY)
-        .make_in(folder, make)?;
+        .make_in(folder_of(path), make)?;
     Ok(Some(old.into_temp_path()))
 }
 

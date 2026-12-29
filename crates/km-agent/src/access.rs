@@ -117,7 +117,7 @@ impl Shared {
                         let is_there = watch.left().await.is_some();
                         // It may have been turned off in the meantime.
                         if (self.preferences)().forget_on_lock {
-                            self.state().forget(|_| true);
+                            self.state().leave();
                             self.leave_devices().await;
                         }
                         // Nobody would notice a lock until the next one is open,
@@ -268,10 +268,13 @@ impl Shared {
         let (cards, known) = (self.cards.clone(), source.clone());
         // Otherwise, the question follows anyway.
         let must_agree = found.lapsed && found.ask == Question::None;
+        let absences = self.state().absences();
         let work = move || {
             let id = request.fingerprint.clone();
             let load =
                 |answer: Option<&_>| keys::load(&source, &id, &store, cards.as_ref(), answer);
+            // From the last answer on, since that needed the user here.
+            let mut before = absences.load(Ordering::Relaxed);
             // Without a passphrase, there is nothing to ask.
             let mut loaded = load(None);
             // But a limit would mean nothing if the key returned by itself.
@@ -287,13 +290,20 @@ impl Shared {
                 let Some(passphrase) = approver.passphrase(&request, wrong) else {
                     return Err("the key was not unlocked".to_owned());
                 };
+                before = absences.load(Ordering::Relaxed);
                 loaded = load(Some(&passphrase));
             }
-            loaded.map_err(|error| error.to_string())
+            loaded
+                .map(|secret| (secret, before))
+                .map_err(|error| error.to_string())
         };
         let secret = tokio::task::spawn_blocking(work).await;
-        let secret = secret.map_err(|_| "unlocking failed unexpectedly".to_owned())??;
-        self.state().restore(&found.fingerprint, &known, &secret);
+        let (secret, before) = secret.map_err(|_| "unlocking failed unexpectedly".to_owned())??;
+        let mut state = self.state();
+        if state.absences().load(Ordering::Relaxed) != before {
+            return Err("the user left while the key was read".to_owned());
+        }
+        state.restore(&found.fingerprint, &known, &secret);
         Ok(())
     }
 }

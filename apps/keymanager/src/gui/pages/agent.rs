@@ -3,6 +3,7 @@
 use super::parts::{KeyList, SignerField, SigningKey, output_box};
 use super::{Shared, finish_work};
 use crate::activity::record;
+use crate::agent_keys;
 use crate::agent_process;
 use crate::dates;
 #[cfg(unix)]
@@ -18,7 +19,6 @@ use km_agent::client::{Client, ClientError, Status};
 use km_agent::policy::{Approval, Policy};
 use km_platform::paths::Paths;
 use km_ssh::agent_client::{self, AgentKey};
-use km_ssh::authority::certificate_for;
 use secrecy::SecretString;
 use std::time::Duration;
 
@@ -101,12 +101,7 @@ fn add(
     let mut client = Client::connect(&paths.agent_socket())?;
     let name = match key {
         SigningKey::Ssh(name) => {
-            let store = km_ssh::store::KeyStore::new(paths.ssh());
-            let entry = store.get(name)?;
-            let certificate = certificate_for(&entry, km_pgp::info::now());
-            let certificate = certificate.as_ref().map(|c| c.text.as_str());
-            let key = store.load(name, passphrase)?;
-            client.add_ssh(name, &key, certificate, policy, Some(&entry.path))?;
+            agent_keys::add_ssh(&mut client, paths, name, passphrase, policy)?;
             name
         }
         SigningKey::Pgp(id) => {

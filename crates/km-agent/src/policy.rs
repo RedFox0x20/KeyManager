@@ -5,7 +5,7 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Who decides about each use of a key.
@@ -265,6 +265,12 @@ pub trait Approver: Send + Sync {
     fn use_terminal(&self, _terminal: Option<PathBuf>) -> Result<(), String> {
         Err("this agent cannot ask in a terminal".to_owned())
     }
+
+    /// No longer asks in this terminal. A choice of another one stays.
+    fn leave_terminal(&self, _terminal: &Path) {}
+
+    /// The program ends, even if a question is still open.
+    fn end(&self) {}
 }
 
 #[cfg(test)]

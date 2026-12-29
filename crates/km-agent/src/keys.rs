@@ -25,7 +25,7 @@ use ssh_key::{Certificate, HashAlg, PrivateKey, PublicKey, Signature};
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroizing;
 
@@ -648,6 +648,8 @@ pub struct State {
     pub locked: Option<SecretString>,
     /// Fingerprints of keys that the user removed, so they are not offered.
     removed: HashSet<String>,
+    /// How often the user left the computer.
+    absences: Arc<AtomicU64>,
 }
 
 impl State {
@@ -671,6 +673,19 @@ impl State {
             key.forget();
             key.source.is_some()
         });
+    }
+
+    /// Forgets all keys because the user leaves. Also those that are being read
+    /// at this moment, see [`Self::absences`].
+    pub fn leave(&mut self) {
+        self.absences.fetch_add(1, Ordering::Relaxed);
+        self.forget(|_| true);
+    }
+
+    /// Counts how often the user left. If that has changed while a key was read,
+    /// the key must not be kept. It can be read without holding the state.
+    pub fn absences(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.absences)
     }
 
     /// Puts a secret that was read again into the key and its certificates.
@@ -741,6 +756,8 @@ impl State {
     }
 
     pub fn add(&mut self, key: Held) {
+        // The user wants it again.
+        self.removed.remove(&key.fingerprint);
         self.keys.retain(|old| old.id != key.id);
         self.keys.push(key);
     }
@@ -762,9 +779,7 @@ impl State {
             if self.keys.iter().any(|key| key.id == offer.id) {
                 self.update(offer);
             } else if !self.removed.contains(&offer.fingerprint) {
-                // A new subkey must not escape the limits of its key.
-                let mut own = self.keys.iter().filter(|key| !key.offered);
-                if let Some(whole) = own.find(|key| key.fingerprint == offer.fingerprint) {
+                if let Some(whole) = self.in_use(&offer.fingerprint) {
                     offer.policy = whole.policy.clone();
                     offer.lapsed = whole.lapsed;
                 }
@@ -773,14 +788,26 @@ impl State {
         }
     }
 
+    /// The entry of this key that the user added or has used. An offered subkey
+    /// or certificate must not escape its limits.
+    pub fn in_use(&self, fingerprint: &str) -> Option<&Held> {
+        let mut keys = self.keys.iter().filter(|key| !key.offered);
+        keys.find(|key| key.fingerprint == fingerprint)
+    }
+
     /// Brings a key up to date if it is here.
     pub fn update(&mut self, mut new: Held) {
+        let limits = self.in_use(&new.fingerprint).map(|key| key.policy.clone());
         let Some(key) = self.find(&new.id) else {
             return;
         };
         if key.offered {
             // Never used, so there is nothing to keep but this.
             new.lapsed = key.lapsed;
+            new.offered = true;
+            if let Some(limits) = limits {
+                new.policy = limits;
+            }
             *key = new;
         } else {
             key.update(new);
@@ -870,4 +897,56 @@ pub fn id_of(credential: &PublicCredential) -> Result<Vec<u8>, AgentError> {
         PublicCredential::Cert(certificate) => certificate.to_bytes(),
     }
     .map_err(AgentError::other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::Approval;
+
+    fn held(id: &str, approval: Approval) -> Held {
+        let policy = Policy {
+            approval,
+            ..Policy::default()
+        };
+        let (id, name) = (id.as_bytes().to_vec(), "me".to_owned());
+        Held::new(id, name, "AB".to_owned(), "openpgp", None, policy)
+    }
+
+    fn offer(id: &str) -> Held {
+        let mut key = held(id, Approval::Always);
+        key.offered = true;
+        key
+    }
+
+    #[test]
+    fn new_subkey_keeps_the_limits_of_its_key() {
+        let mut state = State::default();
+        state.add(held("key", Approval::Ask));
+        // The agent looks at the files again and again.
+        for _ in 0..3 {
+            state.offer(vec![offer("subkey")]);
+            assert_eq!(
+                state.find(b"subkey").unwrap().policy.approval,
+                Approval::Ask
+            );
+            // This is how it looks for changes of keys that the user added.
+            state.update(held("subkey", Approval::Always));
+            let subkey = state.find(b"subkey").unwrap();
+            assert_eq!(subkey.policy.approval, Approval::Ask);
+            assert!(subkey.offered);
+        }
+    }
+
+    #[test]
+    fn removed_key_is_offered_again_once_the_user_adds_it() {
+        let mut state = State::default();
+        state.offer(vec![offer("key")]);
+        state.remove(|_| true);
+        state.offer(vec![offer("key")]);
+        assert!(state.keys.is_empty());
+        state.add(held("key", Approval::Always));
+        state.offer(vec![offer("subkey")]);
+        assert_eq!(state.keys.len(), 2);
+    }
 }

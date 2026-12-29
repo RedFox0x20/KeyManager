@@ -81,15 +81,50 @@ async fn bind(path: &Path) -> Result<Socket, ServeError> {
         if !metadata.file_type().is_socket() {
             return Err(error(io::ErrorKind::AlreadyExists.into()));
         }
-        if UnixStream::connect(path).await.is_ok() {
-            return Err(ServeError::AlreadyRunning);
+        match UnixStream::connect(path).await {
+            // Left behind by an agent that was killed.
+            Err(refused) if refused.kind() == io::ErrorKind::ConnectionRefused => {
+                std::fs::remove_file(path).map_err(&error)?;
+            }
+            // It was removed in the meantime.
+            Err(gone) if gone.kind() == io::ErrorKind::NotFound => {}
+            // So many programs wait for the agent that no other one can.
+            Err(busy) if busy.kind() == io::ErrorKind::WouldBlock => {
+                return Err(ServeError::AlreadyRunning);
+            }
+            Err(other) => return Err(error(other)),
+            Ok(_) => return Err(ServeError::AlreadyRunning),
         }
-        // Left behind by an agent that was killed.
-        std::fs::remove_file(path).map_err(&error)?;
     }
     Ok(Socket {
         listener: UnixListener::bind(path).map_err(error)?,
         path: path.to_owned(),
         is_ours: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn socket_of_a_busy_agent_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run/agent.sock");
+        create_private_dir(path.parent().unwrap()).unwrap();
+        let socket = tokio::net::UnixSocket::new_stream().unwrap();
+        socket.bind(&path).unwrap();
+        // It accepts nothing, so its queue gets full.
+        let _busy = socket.listen(1).unwrap();
+        let mut waiting = Vec::new();
+        while let Ok(stream) = UnixStream::connect(&path).await {
+            waiting.push(stream);
+        }
+        let refused = Socket::open(&path, None).await.err();
+        assert!(
+            matches!(refused, Some(ServeError::AlreadyRunning)),
+            "{refused:?}"
+        );
+        assert!(path.exists());
+    }
 }

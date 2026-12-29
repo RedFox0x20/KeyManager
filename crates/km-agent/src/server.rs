@@ -355,67 +355,6 @@ impl Connection {
         Some(())
     }
 
-    fn add_pgp(
-        &self,
-        fingerprint: &str,
-        passphrase: Option<String>,
-        policy: &Policy,
-        card: Option<String>,
-    ) -> Result<(), String> {
-        if !policy.only.is_empty() {
-            return Err("the purpose of OpenPGP signatures cannot be checked".to_owned());
-        }
-        let passphrase = passphrase.map(SecretString::from);
-        let store = KeyStore::new(self.shared.openpgp.clone());
-        let entry = store.find(fingerprint).map_err(|e| e.to_string())?;
-        let id = &entry.info.fingerprint;
-        let cards = self.shared.cards.as_ref();
-        let keys = Held::openpgp(&entry, &store, cards.is_some(), policy)?;
-        if keys.is_empty() {
-            return Err("there is no secret here that signs, opens messages or logs in".to_owned());
-        }
-        let source = card.map_or(Source::Store, Source::Card);
-        if matches!(source, Source::Card(_))
-            && keys.iter().all(|k| k.source.as_ref() != Some(&source))
-        {
-            return Err("the key is not on this card".to_owned());
-        }
-        let has_card = keys.iter().any(|key| key.source != Some(Source::Store));
-        let secret = match (&source, passphrase) {
-            (Source::Card(card), Some(pin)) => {
-                let cards = cards.ok_or("this agent does not use cards")?;
-                let pin = Pin::new(pin);
-                // The card has checked the PIN, and may still be in use.
-                Some(on_card(card, id, &store, cards, pin).map_err(|e| e.to_string())?)
-            }
-            (_, passphrase) if keys.iter().any(|key| key.source == Some(Source::Store)) => {
-                match load(&Source::Store, id, &store, cards, passphrase.as_ref()) {
-                    // The card may be all that is needed.
-                    Err(LoadError::Passphrase) if passphrase.is_none() && has_card => None,
-                    secret => Some(secret.map_err(|error| error.to_string())?),
-                }
-            }
-            // A card asks for its PIN at the first use.
-            _ => None,
-        };
-        let mut state = self.shared.state();
-        // Other parts of the key stay as they are when this one only returns.
-        let returns = state.keys.iter().any(|key| {
-            let is_same = key.fingerprint == *id && key.source.as_ref() == Some(&source);
-            is_same && key.secret.is_none() && key.policy == *policy
-        });
-        if !returns {
-            state.keys.retain(|key| key.fingerprint != *id);
-            for key in keys {
-                state.add(key);
-            }
-        }
-        if let Some(secret) = secret {
-            state.restore(id, &source, &secret);
-        }
-        Ok(())
-    }
-
     /// Finds an OpenPGP key and lets it do something with the data.
     async fn use_pgp<T: Send + 'static>(
         &self,
@@ -489,6 +428,27 @@ impl Connection {
         })
     }
 
+    async fn status(&mut self) -> Status {
+        self.shared.refresh().await;
+        let mut status = {
+            let state = self.shared.state();
+            let locked = state.locked.is_some();
+            Status {
+                locked,
+                keys: if locked { Vec::new() } else { state.describe() },
+                others: Vec::new(),
+                misses_lock: (self.shared.preferences)().forget_on_lock
+                    && self.shared.misses_lock.load(Ordering::Relaxed),
+                can_be_swapped: km_platform::process::can_be_swapped(),
+                gnupg: self.shared.gnupg().clone(),
+            }
+        };
+        if let Some(others) = self.others() {
+            status.others = others.describe().await;
+        }
+        status
+    }
+
     async fn command(&mut self, command: Command) -> Result<Reply, String> {
         let command = match command {
             Command::SignPgp { fingerprint, data } => {
@@ -510,26 +470,11 @@ impl Connection {
             && !self.peer.stranger
             && !self.bindings.is_forwarded()
         {
-            self.shared.refresh().await;
-            let mut status = {
-                let state = self.shared.state();
-                let locked = state.locked.is_some();
-                Status {
-                    locked,
-                    keys: if locked { Vec::new() } else { state.describe() },
-                    others: Vec::new(),
-                    misses_lock: (self.shared.preferences)().forget_on_lock
-                        && self.shared.misses_lock.load(Ordering::Relaxed),
-                    can_be_swapped: km_platform::process::can_be_swapped(),
-                    gnupg: self.shared.gnupg().clone(),
-                }
-            };
-            if let Some(others) = self.others() {
-                status.others = others.describe().await;
-            }
-            return Ok(Reply::Status(status));
+            return Ok(Reply::Status(self.status().await));
         }
-        if !matches!(command, Command::Stop) || self.peer.stranger || self.bindings.is_forwarded() {
+        // These give nobody access to anything.
+        let is_harmless = matches!(command, Command::Stop | Command::LeaveTerminal(_));
+        if !is_harmless || self.peer.stranger || self.bindings.is_forwarded() {
             self.check_control()?;
         }
         match command {
@@ -562,7 +507,14 @@ impl Connection {
                 passphrase,
                 policy,
                 card,
-            } => self.add_pgp(&fingerprint, passphrase, &policy, card)?,
+            } => {
+                let shared = Arc::clone(&self.shared);
+                let add = move || add_pgp(&shared, &fingerprint, passphrase, &policy, card);
+                // Other programs must not wait for this.
+                tokio::task::spawn_blocking(add)
+                    .await
+                    .map_err(|_| "the key failed unexpectedly".to_owned())??;
+            }
             Command::Remove { fingerprint } => {
                 if !self
                     .shared
@@ -581,6 +533,7 @@ impl Connection {
             Command::Leave(socket) => self.shared.others().retain(|known| *known != socket),
             Command::Stop => self.shared.stop.notify_one(),
             Command::Terminal(terminal) => self.shared.approver.use_terminal(terminal)?,
+            Command::LeaveTerminal(terminal) => self.shared.approver.leave_terminal(&terminal),
             Command::Status
             | Command::SignPgp { .. }
             | Command::SignPgpDigest { .. }
@@ -741,6 +694,20 @@ impl Connection {
         }
     }
 
+    /// Whether we would have the key only if someone could unlock it. Then we do
+    /// not tell that it is here, and leave it to another agent.
+    fn only_offers(&self, id: &[u8]) -> bool {
+        if self.shared.approver.can_ask() {
+            return false;
+        }
+        let mut state = self.shared.state();
+        let Some(key) = state.find(id) else {
+            return false;
+        };
+        let (offered, fingerprint) = (key.offered, key.fingerprint.clone());
+        offered && state.in_use(&fingerprint).is_none()
+    }
+
     /// Answers a message, with the help of the other agents if necessary.
     async fn answer(&mut self, message: Vec<u8>) -> Vec<u8> {
         let kind = message.first().copied().unwrap_or_default();
@@ -761,7 +728,7 @@ impl Connection {
             wire::SIGN_REQUEST | wire::REMOVE_IDENTITY if failed => {
                 // Our no is final for a key that we hold. Another agent with the
                 // same key must not undo a limit or the refusal of the user.
-                if self.shared.state().find(subject).is_some() {
+                if self.shared.state().find(subject).is_some() && !self.only_offers(subject) {
                     return answer;
                 }
                 if kind == wire::REMOVE_IDENTITY && self.check_control().is_err() {
@@ -801,6 +768,73 @@ impl Connection {
         };
         help.unwrap_or(answer)
     }
+}
+
+/// Adds an OpenPGP key from our own programs. Deriving a key from the passphrase
+/// takes a while.
+fn add_pgp(
+    shared: &Shared,
+    fingerprint: &str,
+    passphrase: Option<String>,
+    policy: &Policy,
+    card: Option<String>,
+) -> Result<(), String> {
+    if !policy.only.is_empty() {
+        return Err("the purpose of OpenPGP signatures cannot be checked".to_owned());
+    }
+    let passphrase = passphrase.map(SecretString::from);
+    let before = shared.state().absences().load(Ordering::Relaxed);
+    let store = KeyStore::new(shared.openpgp.clone());
+    let entry = store.find(fingerprint).map_err(|e| e.to_string())?;
+    let id = &entry.info.fingerprint;
+    let cards = shared.cards.as_ref();
+    let keys = Held::openpgp(&entry, &store, cards.is_some(), policy)?;
+    if keys.is_empty() {
+        return Err("there is no secret here that signs, opens messages or logs in".to_owned());
+    }
+    let source = card.map_or(Source::Store, Source::Card);
+    if matches!(source, Source::Card(_)) && keys.iter().all(|k| k.source.as_ref() != Some(&source))
+    {
+        return Err("the key is not on this card".to_owned());
+    }
+    let has_card = keys.iter().any(|key| key.source != Some(Source::Store));
+    let secret = match (&source, passphrase) {
+        (Source::Card(card), Some(pin)) => {
+            let cards = cards.ok_or("this agent does not use cards")?;
+            let pin = Pin::new(pin);
+            // The card has checked the PIN, and may still be in use.
+            Some(on_card(card, id, &store, cards, pin).map_err(|e| e.to_string())?)
+        }
+        (_, passphrase) if keys.iter().any(|key| key.source == Some(Source::Store)) => {
+            match load(&Source::Store, id, &store, cards, passphrase.as_ref()) {
+                // The card may be all that is needed.
+                Err(LoadError::Passphrase) if passphrase.is_none() && has_card => None,
+                secret => Some(secret.map_err(|error| error.to_string())?),
+            }
+        }
+        // A card asks for its PIN at the first use.
+        _ => None,
+    };
+    let mut state = shared.state();
+    // Other parts of the key stay as they are when this one only returns.
+    let returns = state.keys.iter().any(|key| {
+        let is_same = key.fingerprint == *id && key.source.as_ref() == Some(&source);
+        is_same && key.secret.is_none() && key.policy == *policy
+    });
+    if !returns {
+        state.keys.retain(|key| key.fingerprint != *id);
+        for key in keys {
+            state.add(key);
+        }
+    }
+    // If the user left in the meantime, the key waits like the others.
+    let is_here = state.absences().load(Ordering::Relaxed) == before;
+    if !is_here {
+        state.forget(|key| key.fingerprint == *id);
+    } else if let Some(secret) = secret {
+        state.restore(id, &source, &secret);
+    }
+    Ok(())
 }
 
 /// The list without repetitions and without ourselves, which would never end.
@@ -1056,6 +1090,7 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
         .enable_all()
         .build()
         .map_err(io_error)?;
+    let user = Arc::clone(&approver);
     let result = runtime.block_on(async {
         #[cfg(unix)]
         let mut opened = Socket::open(&socket, passed).await?;
@@ -1063,7 +1098,7 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
         let (socket, listener) = (&*opened.path, &mut opened.listener);
         #[cfg(windows)]
         let (socket, listener) = (&*socket, &mut bind(&socket)?);
-        let user = owner(socket).map_err(io_error)?;
+        let owner = owner(socket).map_err(io_error)?;
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             openpgp,
@@ -1095,7 +1130,7 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
             result = listen(listener, Arc::clone(&shared)) => result.map_err(io_error),
             () = interrupted() => Ok(()),
             () = clean => Ok(()),
-            () = shared.forget_on_lock(user) => Ok(()),
+            () = shared.forget_on_lock(owner) => Ok(()),
             () = serve_gnupg(gnupg.as_ref(), &shared) => Ok(()),
             () = shared.stop.notified() => {
                 // Time for the answer to the program that asked for this.
@@ -1112,7 +1147,9 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
         }
         result
     });
-    // A question that is still open must not keep the program running.
+    // A question that is still open must not keep the program running, nor leave
+    // a terminal in which nothing is shown.
+    user.end();
     runtime.shutdown_background();
     result
 }
@@ -1246,5 +1283,46 @@ mod tests {
             "{refused}"
         );
         assert!(user.0.lock().unwrap().is_empty());
+    }
+
+    /// The secret is read from a pipe, so the user can leave while that goes on.
+    #[cfg(unix)]
+    #[test]
+    fn key_is_not_kept_if_the_user_leaves_while_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("key");
+        let made = std::process::Command::new("mkfifo").arg(&file).status();
+        assert!(made.unwrap().success());
+        let pair = ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]);
+        let key = PrivateKey::from(pair);
+        let text = key.to_openssh(ssh_key::LineEnding::LF).unwrap();
+        for leaves in [false, true] {
+            let (shared, _) = agent();
+            {
+                let mut state = shared.state();
+                let held = state.find(ID).unwrap();
+                held.fingerprint = key.fingerprint(ssh_key::HashAlg::Sha256).to_string();
+                held.source = Some(Source::File(file.clone()));
+                held.secret = None;
+            }
+            let program = {
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || {
+                    let connection = connect(&shared, "ssh", false);
+                    let purpose = Purpose::Login("me".to_owned());
+                    run(connection.authorize(ID, purpose, b"")).is_ok()
+                })
+            };
+            // Returns once the agent begins to read.
+            let mut pipe = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+            if leaves {
+                shared.state().leave();
+            }
+            pipe.write_all(text.as_bytes()).unwrap();
+            drop(pipe);
+            assert_eq!(program.join().unwrap(), !leaves);
+            let is_kept = shared.state().find(ID).unwrap().secret.is_some();
+            assert_eq!(is_kept, !leaves);
+        }
     }
 }

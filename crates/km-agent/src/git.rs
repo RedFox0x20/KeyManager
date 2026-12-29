@@ -449,12 +449,12 @@ fn expand_home(path: &str) -> PathBuf {
 fn signer_line(address: &str, public_key: &str) -> String {
     // The comment says nothing, and could contain anything.
     let key: Vec<_> = public_key.split_whitespace().take(2).collect();
-    let quoted = address.contains([' ', '"', '\t']);
-    let address = if quoted {
-        format!("\"{}\"", address.replace('"', ""))
-    } else {
-        address.to_owned()
-    };
+    // The address can come from the configuration of someone else's repository,
+    // and must not become a line of its own.
+    let mut address = address.replace(|c: char| c == '"' || c.is_control(), "");
+    if address.contains(' ') {
+        address = format!("\"{address}\"");
+    }
     format!("{address} namespaces=\"git\" {}", key.join(" "))
 }
 
@@ -496,6 +496,15 @@ mod tests {
         assert_eq!(
             signer_line("me@example.org", "ssh-ed25519 AAAA my laptop\n"),
             "me@example.org namespaces=\"git\" ssh-ed25519 AAAA"
+        );
+    }
+
+    #[test]
+    fn address_does_not_add_a_signer() {
+        let line = signer_line("me@a.org\n* ssh-ed25519 BBBB\n", "ssh-ed25519 AAAA");
+        assert_eq!(
+            line,
+            "\"me@a.org* ssh-ed25519 BBBB\" namespaces=\"git\" ssh-ed25519 AAAA"
         );
     }
 

@@ -1460,6 +1460,39 @@ fn locked_key_is_offered_only_if_someone_can_unlock_it() {
 }
 
 #[test]
+fn another_agent_signs_with_a_key_that_nobody_can_unlock_here() {
+    if !have_tools(&AGENT_TOOLS) {
+        return;
+    }
+    let mut other = None;
+    let prepare = |sandbox: &Sandbox| {
+        let started = other.insert(OpenSshAgent::start(sandbox));
+        let offers = offer_locked(sandbox);
+        let passphrase = SecretString::from("secret");
+        let text = std::fs::read(sandbox.path().join("id")).unwrap();
+        let key = km_ssh::key::unlock(&text, Some(&passphrase)).unwrap();
+        sandbox.write("id", key.to_openssh(LineEnding::LF).unwrap().as_bytes());
+        let mut add = sandbox.command("ssh-add");
+        let add = add.env("SSH_AUTH_SOCK", &started.socket);
+        assert!(add.args(["-q", "id"]).status().unwrap().success());
+        // Or else `ssh-keygen` would do without an agent.
+        std::fs::remove_file(sandbox.path().join("id")).unwrap();
+        Extras {
+            others: vec![started.socket.clone()],
+            offers,
+            ..Extras::default()
+        }
+    };
+    let agent = Agent::launch(prepare, Preferences::default());
+    // The user could unlock it here, but does not.
+    assert_eq!(lines(&agent.run("ssh-add", "-L", b"")), 1);
+    assert!(!agent.signs("git"));
+    agent.user.absent.store(true, Ordering::SeqCst);
+    assert_eq!(lines(&agent.run("ssh-add", "-L", b"")), 1);
+    assert!(agent.signs("git"));
+}
+
+#[test]
 fn unlocked_key_still_needs_the_approval() {
     if !have_tools(&["ssh-keygen"]) {
         return;

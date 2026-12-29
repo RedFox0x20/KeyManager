@@ -411,15 +411,23 @@ fn agent_does_not_ask_where_a_line_editor_reads() {
     assert!(!busy.contains("PIN of the key:"), "{shown}");
 }
 
-/// A terminal in which the agent may ask until its program ends.
+/// A terminal whose output is read as it comes.
 struct Waiting {
     terminal: Running,
     shown: Receiver<String>,
 }
 
 impl Waiting {
+    /// Lets the agent ask there until the program ends.
     fn start(home: &Home) -> Self {
-        let mut terminal = open_terminal(home, "exec $PROGRAM agent terminal --wait");
+        let waiting = Self::open(home, "exec $PROGRAM agent terminal --wait");
+        waiting.sees("until you press Ctrl+C");
+        waiting
+    }
+
+    /// Runs a line like [`open_terminal`].
+    fn open(home: &Home, line: &str) -> Self {
+        let mut terminal = open_terminal(home, line);
         let mut output = terminal.stdout.take().unwrap();
         let (sender, shown) = channel();
         std::thread::spawn(move || {
@@ -432,9 +440,7 @@ impl Waiting {
             }
         });
         let terminal = Running(terminal);
-        let waiting = Self { terminal, shown };
-        waiting.sees("until you press Ctrl+C");
-        waiting
+        Self { terminal, shown }
     }
 
     /// Waits until this appears. Returns everything new up to then.
@@ -455,50 +461,107 @@ impl Waiting {
     }
 }
 
+/// Starts a program that needs the key, outside of any terminal.
+fn sign(home: &Home) -> Running {
+    let mut command = home.sandbox.command("ssh-keygen");
+    command
+        .args(["-Y", "sign", "-n", "git", "-f", "id.pub"])
+        .env("SSH_AUTH_SOCK", home.sandbox.path().join("run/agent.sock"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Running(command.spawn().unwrap())
+}
+
+/// Waits until the program ends. Returns whether it got its signature.
+fn signs(mut program: Running) -> bool {
+    let mut status = None;
+    wait_until("the program ends", || {
+        status = program.0.try_wait().unwrap();
+        status.is_some()
+    });
+    status.unwrap().success()
+}
+
 #[test]
 fn agent_asks_for_programs_elsewhere_in_a_terminal_that_waits() {
     if !have_tools(&["dbus-daemon", "script", "ssh-keygen"]) {
         return;
     }
     let home = home_with_forgotten_key();
-    let sign = || {
-        let mut command = home.sandbox.command("ssh-keygen");
-        command
-            .args(["-Y", "sign", "-n", "git", "-f", "id.pub"])
-            .env("SSH_AUTH_SOCK", home.sandbox.path().join("run/agent.sock"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        Running(command.spawn().unwrap())
-    };
-    let signs = |mut program: Running| {
-        let mut status = None;
-        wait_until("the program ends", || {
-            status = program.0.try_wait().unwrap();
-            status.is_some()
-        });
-        status.unwrap().success()
-    };
-
     let waiting = Waiting::start(&home);
-    let program = sign();
+    let program = sign(&home);
     waiting.sees("Passphrase:");
     waiting.types("secret\n");
     assert!(signs(program));
 
     // Ctrl+C also ends a question that is still open.
     home.lock_and_wait();
-    let program = sign();
+    let program = sign(&home);
     waiting.sees("Passphrase:");
     waiting.types("\x03");
     let shown = waiting.sees("no longer asks");
     assert!(!shown.contains("secret"), "{shown}");
     assert!(!signs(program));
-    assert!(!signs(sign()), "asked in a terminal that was given back");
+    assert!(
+        !signs(sign(&home)),
+        "asked in a terminal that was given back"
+    );
 
     let waiting = Waiting::start(&home);
     home.ok("agent stop");
     waiting.sees("The agent has stopped");
+}
+
+#[test]
+fn terminal_that_waits_ends_only_its_own_choice() {
+    if !have_tools(&["dbus-daemon", "script", "ssh-keygen"]) {
+        return;
+    }
+    let home = home_with_forgotten_key();
+    let first = Waiting::start(&home);
+    let second = Waiting::start(&home);
+    first.types("\x03");
+    first.sees("no longer asks");
+    let program = sign(&home);
+    second.sees("Passphrase:");
+    second.types("secret\n");
+    assert!(signs(program));
+
+    // Ctrl+C counts even while the agent is locked.
+    home.lock_and_wait();
+    home.ok("agent lock --passphrase-file pw");
+    second.types("\x03");
+    second.sees("no longer asks");
+    home.ok("agent unlock --passphrase-file pw");
+    assert!(!signs(sign(&home)));
+}
+
+#[test]
+fn terminal_shows_what_is_typed_after_the_agent_ends_during_a_question() {
+    if !have_tools(&["dbus-daemon", "script", "ssh-keygen", "stty"]) {
+        return;
+    }
+    let ends_with_echo = |home: &Home, terminal: &Waiting| {
+        terminal.sees("Passphrase:");
+        home.ok("agent stop");
+        let modes = terminal.sees("end of modes");
+        assert!(modes.contains(" echo "), "{modes}");
+    };
+    let home = home_with_forgotten_key();
+    let line = "$PROGRAM agent terminal; ssh-keygen -Y sign -n git -f id.pub < pw; stty -a; \
+                echo end of modes";
+    ends_with_echo(&home, &Waiting::open(&home, line));
+
+    // In its own terminal, it asks there.
+    let terminal = Waiting::open(&home, "$PROGRAM agent run; stty -a; echo end of modes");
+    terminal.sees("The agent is ready");
+    home.delays.recv_timeout(PATIENCE).unwrap();
+    home.add_key();
+    home.lock_and_wait();
+    let program = sign(&home);
+    ends_with_echo(&home, &terminal);
+    assert!(!signs(program));
 }
 
 #[test]

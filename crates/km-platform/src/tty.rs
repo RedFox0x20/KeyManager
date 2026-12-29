@@ -172,14 +172,24 @@ impl Drop for Question<'_> {
 #[derive(Debug)]
 pub struct Kept {
     terminal: Tty,
-    old: Termios,
+    /// `None` if the terminal is to be left alone.
+    old: Option<Termios>,
+}
+
+impl Kept {
+    /// Leaves the terminal as it is now.
+    pub fn release(mut self) {
+        self.old = None;
+    }
 }
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        // The terminal may be gone, and then nothing has to be restored.
-        let _ = tcflush(&self.terminal.0, QueueSelector::IFlush);
-        let _ = tcsetattr(&self.terminal.0, OptionalActions::Now, &self.old);
+        if let Some(old) = &self.old {
+            // The terminal may be gone, and then nothing has to be restored.
+            let _ = tcflush(&self.terminal.0, QueueSelector::IFlush);
+            let _ = tcsetattr(&self.terminal.0, OptionalActions::Now, old);
+        }
     }
 }
 
@@ -249,6 +259,14 @@ impl Tty {
         !tcgetattr(&self.0).is_ok_and(|modes| passes_lines(&modes))
     }
 
+    /// The same terminal once more.
+    ///
+    /// # Errors
+    /// Fails when too many files are open.
+    pub fn duplicate(&self) -> io::Result<Self> {
+        self.0.try_clone().map(Self)
+    }
+
     /// Remembers the modes, for a program that stays in the foreground.
     ///
     /// # Errors
@@ -257,7 +275,7 @@ impl Tty {
         let old = tcgetattr(&self.0)?;
         Ok(Kept {
             terminal: self,
-            old,
+            old: Some(old),
         })
     }
 
@@ -452,6 +470,19 @@ mod tests {
             });
             assert_eq!(answer.unwrap_err().kind(), io::ErrorKind::ResourceBusy);
             assert!(terminal.is_busy(), "the modes were changed");
+        }
+
+        #[test]
+        fn released_terminal_is_left_alone() {
+            let person = Person::new();
+            let terminal = person.terminal();
+            let kept = person.terminal().keep().unwrap();
+            change(&terminal, Termios::make_raw);
+            let before = modes(&terminal);
+            person.types("ls");
+            kept.release();
+            assert_eq!(modes(&terminal), before);
+            assert_eq!(left_over(&terminal), "ls");
         }
 
         #[test]

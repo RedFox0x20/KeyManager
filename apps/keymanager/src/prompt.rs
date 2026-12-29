@@ -13,16 +13,16 @@ use km_agent::policy::{Approver, CardPin, Purpose, Request};
 use km_hardware::fido::ASKPASS_MARKER;
 use km_platform::paths::Paths;
 #[cfg(unix)]
-use km_platform::tty::{Chosen, Tty};
+use km_platform::tty::{Chosen, Kept, Tty};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write as _};
 #[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 #[cfg(unix)]
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 #[cfg(unix)]
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -194,6 +194,9 @@ pub struct User {
     /// Another terminal that the user chose for questions.
     #[cfg(unix)]
     pub chosen: Mutex<Option<Chosen>>,
+    /// The terminal with an open question, as it was before.
+    #[cfg(unix)]
+    pub asking: Mutex<Option<Kept>>,
     /// Where the answers are recorded.
     pub paths: Paths,
 }
@@ -202,29 +205,61 @@ pub struct User {
 enum Place {
     /// In the terminal of this program.
     Here,
+    /// In a terminal that need not be that of this program. Its name follows.
     #[cfg(unix)]
-    Chosen(Tty),
+    Terminal(Tty, PathBuf),
     Window,
 }
 
+#[cfg(unix)]
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl User {
+    /// Asks in a terminal, which gets its modes back even if this program ends
+    /// before the answer.
+    #[cfg(unix)]
+    fn ask_in(
+        &self,
+        mut terminal: Tty,
+        text: &str,
+        hidden: bool,
+    ) -> Result<Option<Zeroizing<String>>> {
+        *lock(&self.asking) = Some(terminal.duplicate()?.keep()?);
+        let answer = terminal.ask(text, hidden, PATIENCE);
+        // The question has restored them itself.
+        if let Some(kept) = lock(&self.asking).take() {
+            kept.release();
+        }
+        Ok(answer?)
+    }
+
     /// Finds out where to ask, or `None` if nobody can be asked.
     fn place(&self) -> Option<Place> {
         if self.terminal {
+            #[cfg(unix)]
+            if let Some(path) = km_platform::tty::current()
+                && let Ok(terminal) = Tty::open(&path)
+                && !terminal.is_busy()
+            {
+                return Some(Place::Terminal(terminal, path));
+            }
+            // For example, the terminal belongs to the user before `su`.
             return Some(Place::Here);
         }
         #[cfg(unix)]
         {
-            let mut chosen = self.chosen.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut chosen = lock(&self.chosen);
             // The user said so, perhaps because the desktop is out of sight.
-            match chosen.as_ref().map(Chosen::open) {
-                Some(Ok(terminal)) if !terminal.is_busy() => {
-                    return Some(Place::Chosen(terminal));
+            match chosen.as_ref().map(|c| (c.open(), c.path())) {
+                Some((Ok(terminal), path)) if !terminal.is_busy() => {
+                    return Some(Place::Terminal(terminal, path.to_owned()));
                 }
                 // It was closed. Its name may go to another one.
-                Some(Err(_)) => *chosen = None,
+                Some((Err(_), _)) => *chosen = None,
                 // A busy one may be free again at the next question.
-                Some(Ok(_)) | None => {}
+                Some((Ok(_), _)) | None => {}
             }
         }
         has_window().then_some(Place::Window)
@@ -256,8 +291,8 @@ impl User {
                 Ok(is_yes(&answer))
             }
             #[cfg(unix)]
-            Some(Place::Chosen(mut terminal)) => {
-                let answer = terminal.ask(&text, false, PATIENCE)?;
+            Some(Place::Terminal(terminal, _)) => {
+                let answer = self.ask_in(terminal, &text, false)?;
                 Ok(answer.is_some_and(|answer| is_yes(&answer)))
             }
             Some(Place::Window) => {
@@ -282,7 +317,7 @@ impl User {
             None => return Ok(None),
             Some(Place::Here) => Zeroizing::new(rpassword::prompt_password(text)?),
             #[cfg(unix)]
-            Some(Place::Chosen(mut terminal)) => match terminal.ask(&text, true, PATIENCE)? {
+            Some(Place::Terminal(terminal, _)) => match self.ask_in(terminal, &text, true)? {
                 Some(answer) => answer,
                 None => return Ok(None),
             },
@@ -334,7 +369,7 @@ impl Approver for User {
             None => {}
             Some(Place::Here) => eprintln!("{text}"),
             #[cfg(unix)]
-            Some(Place::Chosen(mut terminal)) => {
+            Some(Place::Terminal(mut terminal, _)) => {
                 let _ = terminal.show(&format!("\n{text}\n"));
             }
             Some(Place::Window) if simulated_answer().is_some() => {}
@@ -362,10 +397,7 @@ impl Approver for User {
             let terminal = match place {
                 Place::Window => return variables,
                 Place::Here => km_platform::tty::current(),
-                Place::Chosen(_) => {
-                    let chosen = self.chosen.lock().unwrap_or_else(PoisonError::into_inner);
-                    chosen.as_ref().map(|chosen| chosen.path().to_owned())
-                }
+                Place::Terminal(_, path) => Some(path),
             };
             let Some(terminal) = terminal else {
                 return nobody();
@@ -385,8 +417,20 @@ impl Approver for User {
         let chosen = terminal
             .map(|path| Chosen::new(&path).map_err(|error| describe(&path, error)))
             .transpose()?;
-        *self.chosen.lock().unwrap_or_else(PoisonError::into_inner) = chosen;
+        *lock(&self.chosen) = chosen;
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn leave_terminal(&self, terminal: &Path) {
+        let is_same = |chosen: &mut Chosen| chosen.path() == terminal;
+        drop(lock(&self.chosen).take_if(is_same));
+    }
+
+    #[cfg(unix)]
+    fn end(&self) {
+        // This also ends the question.
+        drop(lock(&self.asking).take());
     }
 }
 

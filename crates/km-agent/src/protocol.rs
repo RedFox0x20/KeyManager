@@ -54,6 +54,8 @@ pub enum Command {
     },
     /// Asks the user in this terminal, or no longer in one.
     Terminal(Option<PathBuf>),
+    /// No longer asks in this terminal, if it is still the chosen one.
+    LeaveTerminal(PathBuf),
     Remove {
         fingerprint: String,
     },
