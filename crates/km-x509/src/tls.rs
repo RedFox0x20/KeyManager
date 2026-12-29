@@ -271,12 +271,16 @@ fn connect(target: &Target) -> io::Result<Deadline> {
     let port = target.port.unwrap_or_else(|| target.start.port());
     let end = Instant::now() + TIMEOUT;
     let mut last = io::Error::new(io::ErrorKind::NotFound, "the name is not known");
-    for address in (target.host.as_str(), port).to_socket_addrs()? {
+    let addresses: Vec<_> = (target.host.as_str(), port).to_socket_addrs()?.collect();
+    for (address, count) in addresses.iter().zip((1..=addresses.len()).rev()) {
+        // One that never answers must leave time for the others, as when only
+        // one of the two kinds of addresses works here.
         let left = end.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        let share = left / u32::try_from(count).unwrap_or(u32::MAX);
+        if share.is_zero() {
             break;
         }
-        match TcpStream::connect_timeout(&address, left) {
+        match TcpStream::connect_timeout(address, share) {
             Ok(stream) => return Ok(Deadline { stream, end }),
             Err(error) => last = error,
         }
@@ -470,7 +474,6 @@ fn judge(
 ) -> (bool, Vec<String>) {
     let mut problems = Vec::new();
     let now = options.now;
-    let is_current = chain.iter().all(|c| c.is_valid_at(now)) || end.is_valid_at(now);
     if now > end.not_after {
         let since = days((now - end.not_after) / DAY);
         problems.push(format!("The certificate expired {since} ago."));
@@ -492,7 +495,7 @@ fn judge(
     let is_trusted = trust == Ok(Trust::Trusted);
     match trust {
         Ok(Trust::Unknown) => problems.push(explain_unknown(chain, end)),
-        Ok(Trust::Expired) if is_current && end.is_valid_at(now) => {
+        Ok(Trust::Expired) if end.is_valid_at(now) => {
             problems.push("The certificate of an authority above it has expired.".to_owned());
         }
         // The dates were compared above.
