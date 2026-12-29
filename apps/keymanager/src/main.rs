@@ -18,6 +18,7 @@ mod prompt;
 mod rotation;
 mod signing_setup;
 mod smime;
+mod tailnet;
 
 use std::process::ExitCode;
 

@@ -22,6 +22,7 @@ mod release;
 mod smime;
 pub mod ssh;
 pub mod ssh_ca;
+mod tailscale;
 mod timestamp;
 mod tls;
 

@@ -47,6 +47,27 @@ pub fn have_tools(names: &[&str]) -> bool {
     false
 }
 
+/// Creates a program that prints a text, whatever it is asked.
+///
+/// # Panics
+/// Panics when the file cannot be written.
+#[cfg(unix)]
+pub fn write_fake_tool(path: &Path, output: &str) {
+    // Written by another process: if this one had the file open while another
+    // thread starts a program, running the file could fail as busy.
+    let script = "mkdir -p \"$(dirname \"$1\")\" && cat > \"$1\" && chmod 700 \"$1\"";
+    let mut child = Command::new("sh")
+        .args(["-c", script, "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    write!(input, "#!/bin/sh\ncat <<'END'\n{output}\nEND\n").unwrap();
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
 /// A temporary home directory in which reference tools run.
 pub struct Sandbox {
     dir: tempfile::TempDir,

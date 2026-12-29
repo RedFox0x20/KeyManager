@@ -2,7 +2,7 @@
 
 use super::output::Output;
 use super::passphrase::{self, Source};
-use super::{Context, Exit};
+use super::{Context, Exit, tailscale};
 use crate::activity::{INSTALLED_SSH_KEY, record};
 use crate::messages::printable;
 use crate::own;
@@ -65,6 +65,9 @@ pub enum Command {
     /// Connect to hosts
     #[command(subcommand)]
     Host(Host),
+    /// Find devices in your Tailscale network
+    #[command(subcommand)]
+    Tailscale(tailscale::Command),
     /// View and edit the OpenSSH configuration
     Config(Config),
 }
@@ -147,7 +150,7 @@ pub struct Config {
 
 /// Nothing is written without `--save`.
 #[derive(Debug, Args)]
-struct Save {
+pub(super) struct Save {
     /// Write the change, after making a dated backup
     #[arg(long)]
     save: bool,
@@ -374,6 +377,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         }
         Command::Agent(command) => agent(command, &keys, cx)?,
         Command::Host(command) => return host(command, &keys, cx),
+        Command::Tailscale(command) => tailscale::run(command, cx)?,
         Command::Config(command) => config(command, cx)?,
     }
     Ok(Exit::Success)
@@ -657,7 +661,7 @@ fn config(command: &Config, cx: &Context) -> Result<()> {
 }
 
 /// Shows the change, and saves it if that was requested.
-fn finish(
+pub(super) fn finish(
     file: &mut ConfigFile,
     text: &str,
     save: &Save,

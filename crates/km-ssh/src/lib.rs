@@ -14,5 +14,6 @@ pub mod rotation;
 pub mod session;
 pub mod signature;
 pub mod store;
+pub mod tailscale;
 
 pub use ssh_key::PrivateKey;
