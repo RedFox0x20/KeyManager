@@ -1,6 +1,6 @@
 //! Results for people and for scripts.
 
-use crate::messages::clean_lines;
+use crate::messages::{clean_lines, write_stdout};
 use anyhow::Result;
 use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm, Strength};
 use km_core::settings::{Defaults, Settings};
@@ -114,10 +114,7 @@ impl Output {
     // An unused `self` does no harm, and keeps all output in this one place.
     #[expect(clippy::unused_self, reason = "all output goes through this type")]
     pub fn raw(&self, bytes: &[u8]) -> Result<()> {
-        let mut stdout = io::stdout().lock();
-        stdout.write_all(bytes)?;
-        stdout.flush()?;
-        Ok(())
+        Ok(write_stdout(bytes)?)
     }
 
     /// Prints the data as JSON, or else the text without control characters.

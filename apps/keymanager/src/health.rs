@@ -3,7 +3,7 @@
 use crate::activity::BACKED_UP;
 use crate::dates;
 use crate::files::{age_keys, minisign_keys};
-use crate::messages::printable;
+use crate::messages::{printable, shell_quote};
 use anyhow::Result;
 use km_core::activity::Log;
 use km_core::algorithm::Strength;
@@ -15,6 +15,7 @@ use km_platform::paths::Paths;
 use km_ssh::authority::{Authorities, Certificate as SshCertificate};
 use km_ssh::health::{Files, PublicFile, examine, restore_public_file, unlisted_keys};
 use km_ssh::store::{KeyEntry as SshKey, KeyStore as SshStore, PrivatePart};
+use km_x509::manage::request_of;
 use km_x509::store::{Entry as CertificateEntry, PrivatePart as CertificateKey, Store};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -199,6 +200,12 @@ impl Findings<'_> {
         }
     }
 
+    fn unreadable_certificate(&mut self) {
+        let problem = "The files of this certificate cannot be read.";
+        let solution = "Restore them from a backup, or create it again.";
+        self.add(Severity::Serious, "damaged", problem, solution);
+    }
+
     fn rsa(&mut self, bits: usize, solution: impl Into<Solution>) {
         let (severity, text) = if bits < BROKEN_RSA {
             (Severity::Serious, "can be broken")
@@ -241,7 +248,7 @@ fn word(text: &str) -> String {
     if !text.is_empty() && text.chars().all(is_plain) {
         text.to_owned()
     } else {
-        format!("'{}'", text.replace('\'', "'\\''"))
+        shell_quote(text)
     }
 }
 
@@ -523,8 +530,13 @@ fn certificates(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> 
             area: Area::Certificate,
             subject: entry.name.clone(),
         };
-        if entry.private != CertificateKey::Missing {
-            findings.exposed_key(store.directory(&entry.name)?.join("key.pem"));
+        // Also if the store could not read it.
+        findings.exposed_key(store.directory(&entry.name)?.join("key.pem"));
+        if entry.chain.is_empty()
+            && entry.private == CertificateKey::Missing
+            && !matches!(request_of(&store, &entry.name), Ok(Some(_)))
+        {
+            findings.unreadable_certificate();
         }
         certificate(&entry, now, &mut findings);
     }
@@ -533,18 +545,17 @@ fn certificates(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> 
 
 fn certificate(entry: &CertificateEntry, now: u64, findings: &mut Findings<'_>) {
     // A request that still waits for its certificate has none.
-    let first = Pem::iter_from_buffer(entry.chain.as_bytes()).next();
+    let is_waiting = entry.chain.is_empty();
     let unprotected = entry.private == CertificateKey::Unencrypted;
     let mut is_authority = false;
-    if let Some(pem) = first {
-        let pem = pem.ok();
+    if !is_waiting {
+        let pem = Pem::iter_from_buffer(entry.chain.as_bytes()).next();
+        let pem = pem.and_then(Result::ok);
         if let Some(certificate) = pem.as_ref().and_then(|pem| pem.parse_x509().ok()) {
             is_authority = certificate.is_ca();
             x509(&certificate, now, findings);
         } else {
-            let problem = "The certificate cannot be read.";
-            let solution = "Restore the file from a backup, or create it again.";
-            findings.add(Severity::Serious, "damaged", problem, solution);
+            findings.unreadable_certificate();
         }
     }
     if unprotected && is_authority {
@@ -1042,6 +1053,20 @@ mod tests {
             )
             .unwrap();
         assert_eq!(home.found()[0], (Severity::Serious, "damaged"));
+    }
+
+    #[test]
+    fn unreadable_certificates_are_damaged() {
+        let home = home();
+        let store = Store::new(home.paths.certificates());
+        for text in ["", "nonsense"] {
+            store.save_chain("web", text).unwrap();
+            assert_eq!(home.found(), [(Severity::Serious, "damaged")], "{text}");
+        }
+        // One that waits for its certificate is fine.
+        store.save_chain("web", "").unwrap();
+        store.write("web", "request.pem", "request").unwrap();
+        assert_eq!(home.found(), []);
     }
 
     #[test]

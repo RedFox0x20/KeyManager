@@ -3279,6 +3279,7 @@ dependencies = [
 name = "keymanager-window"
 version = "0.1.0"
 dependencies = [
+ "rfd",
  "winresource",
 ]
 

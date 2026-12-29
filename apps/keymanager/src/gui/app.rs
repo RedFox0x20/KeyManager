@@ -219,14 +219,24 @@ impl App {
         self.page = page;
     }
 
-    /// Writes changed settings, once the user has let go of the mouse, and takes
+    /// Whether the user is still changing a setting, with the mouse or by typing.
+    fn is_changing(&self, ui: &Ui) -> bool {
+        let is_typing = self.page == Page::Settings && self.content.settings.is_typing();
+        ui.input(|input| {
+            // Nothing may be lost when the window closes, or while it waits.
+            let stays = input.focused && !input.viewport().close_requested();
+            stays && (input.pointer.any_down() || is_typing)
+        })
+    }
+
+    /// Writes changed settings, once the user has finished the change, and takes
     /// over what other processes changed.
     fn sync_settings(&mut self, ui: &Ui) {
         self.outdated |= ui.input(|input| {
             let focus = |event: &Event| matches!(event, Event::WindowFocused(true));
             input.events.iter().any(focus)
         });
-        if ui.input(|i| i.pointer.any_down()) {
+        if self.is_changing(ui) {
             return;
         }
         let shared = &mut self.content.shared;
@@ -602,6 +612,34 @@ mod tests {
         assert_eq!(stored.terminal.as_deref(), Some("kitty"));
         assert_eq!(stored.defaults.ssh, SshAlgorithm::Ed25519);
         assert_eq!(harness.state().content.shared.settings, stored);
+    }
+
+    #[test]
+    fn typed_setting_is_saved_when_it_is_complete() {
+        let field = "Command that opens a terminal and runs the program after it";
+        for way in ["enter", "other page", "other window", "close"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut harness = harness(&dir);
+            open(&mut harness, Page::Settings);
+            harness.get_by_label(field).focus();
+            harness.run_steps(2);
+            harness.get_by_label(field).type_text("kitty");
+            harness.run_steps(2);
+            let stored = || Settings::load(&Paths::below(dir.path())).unwrap().terminal;
+            assert_eq!(stored(), None, "{way}");
+            match way {
+                "enter" => harness.key_press(Key::Enter),
+                "other page" => harness.state_mut().show_page(Page::Dashboard),
+                "other window" => harness.input_mut().focused = false,
+                _ => {
+                    let input = harness.input_mut();
+                    let viewport = input.viewports.entry(input.viewport_id).or_default();
+                    viewport.events.push(egui::ViewportEvent::Close);
+                }
+            }
+            harness.run_steps(2);
+            assert_eq!(stored().as_deref(), Some("kitty"), "{way}");
+        }
     }
 
     fn come_back(harness: &mut Harness<'static, App>) {

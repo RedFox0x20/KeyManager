@@ -7,7 +7,7 @@ use crate::activity::record;
 use crate::agent_process::{self, Started};
 #[cfg(unix)]
 use crate::gnupg_setup;
-use crate::messages::printable;
+use crate::messages::{printable, shell_quote};
 use crate::prompt::{self, User};
 use crate::signing_setup::{CAN_BE_SWAPPED, MISSES_LOCK, describe_key, describe_other};
 use anyhow::{Context as _, Result, bail};
@@ -462,11 +462,6 @@ fn leave(socket: &Path, cx: &Context) -> Result<()> {
     Ok(())
 }
 
-/// A path as a word for the shell.
-fn shell_quote(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
-}
-
 #[cfg(unix)]
 #[derive(Serialize)]
 struct GnupgPlanRow<'a> {
@@ -515,7 +510,10 @@ fn set_up_gnupg(save: bool, cx: &Context) -> Result<()> {
 /// Prints how SSH programs find the agent.
 fn print_env(socket: &Path, cx: &Context) -> Result<()> {
     // Understood by fish as well as by POSIX shells.
-    let text = format!("export SSH_AUTH_SOCK={}\n", shell_quote(socket));
+    let text = format!(
+        "export SSH_AUTH_SOCK={}\n",
+        shell_quote(&socket.display().to_string())
+    );
     cx.out.print(socket, &text)
 }
 
@@ -717,10 +715,5 @@ mod tests {
         for wrong in ["", "0", "4h", "525601"] {
             assert!(parse_lifetime(wrong).is_err(), "{wrong}");
         }
-    }
-
-    #[test]
-    fn quoted_path_is_one_word_for_the_shell() {
-        assert_eq!(shell_quote(Path::new("/a b/it's")), r"'/a b/it'\''s'");
     }
 }

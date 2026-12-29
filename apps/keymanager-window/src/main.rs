@@ -10,8 +10,26 @@ use std::process::{Command, ExitCode};
 fn main() -> ExitCode {
     match start() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
+        Err(error) => {
+            report(&error);
+            ExitCode::FAILURE
+        }
     }
+}
+
+/// There is no console that could show the error.
+#[cfg(windows)]
+fn report(error: &io::Error) {
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("Key Manager")
+        .set_description(format!("keymanager.exe cannot be started: {error}"))
+        .show();
+}
+
+#[cfg(not(windows))]
+fn report(error: &io::Error) {
+    eprintln!("keymanager cannot be started: {error}");
 }
 
 fn start() -> io::Result<()> {

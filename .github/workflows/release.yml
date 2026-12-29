@@ -90,7 +90,7 @@ jobs:
   arch:
     needs: version
     runs-on: ubuntu-24.04
-    container: archlinux:base-devel-20261220.0.641360
+    container: archlinux:base-devel-20261220.0.641360@sha256:754e5935939a70ad97ee24578ecab61bd0d04575d9d6ad0a4063bda57c825d36
     timeout-minutes: 90
     steps:
       - run: pacman -Syu --noconfirm --needed cargo clang cmake git pcsclite

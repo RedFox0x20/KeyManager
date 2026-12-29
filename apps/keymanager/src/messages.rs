@@ -48,6 +48,30 @@ pub fn clean_lines(text: &str) -> impl Iterator<Item = char> {
         .map(move |(_, c)| if is_kept(c) { c } else { '\u{fffd}' })
 }
 
+/// Writes to standard output. The buffer of the standard library would keep
+/// copies of secrets, so this goes around it where that is possible.
+pub fn write_stdout(bytes: &[u8]) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    // What is already there comes first.
+    stdout.flush()?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+        std::fs::File::from(stdout.as_fd().try_clone_to_owned()?).write_all(bytes)
+    }
+    // Consoles of Windows need the conversion that the standard library does.
+    #[cfg(not(unix))]
+    {
+        stdout.write_all(bytes)?;
+        stdout.flush()
+    }
+}
+
+/// One word for a shell, whatever it contains.
+pub fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
 /// What a signature means for the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -504,6 +528,11 @@ mod tests {
         assert_eq!(printable_lines("a\u{2067}b\n"), "a\u{fffd}b\n");
         // Text that runs from right to left needs none of these characters.
         assert_eq!(printable("אנה"), "אנה");
+    }
+
+    #[test]
+    fn quoted_text_is_one_word_for_the_shell() {
+        assert_eq!(shell_quote("/a b/it's"), r"'/a b/it'\''s'");
     }
 
     fn report(outcome: Outcome) -> Report {
