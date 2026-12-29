@@ -13,18 +13,17 @@ use crate::gui::widgets::{
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
 use crate::{activity, dates};
-use anyhow::{Result, bail};
+use anyhow::Result;
 use egui::{ComboBox, Grid, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_hardware::card::{
-    CardAlgorithm, CardInfo, NewCardKey, OpenCard, Pin, PinKind, Slot, Touch, link, list,
-    store_generated, tries,
+    CardAlgorithm, CardInfo, NewCardKey, OpenCard, Pin, PinKind, Slot, Touch, list, tries,
 };
 use km_hardware::card_key::TouchNow;
 use km_hardware::fido::{FidoAlgorithm, NewFidoKey};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::paths::Paths;
-use km_ssh::store::{KeyStore as SshKeyStore, check_name};
+use km_ssh::store::check_name;
 use std::fmt::Write as _;
 
 struct FidoForm {
@@ -427,26 +426,7 @@ fn card_details(ui: &mut Ui, info: &CardInfo, keys: &Keys) {
 
 fn link_card(ui: &Ui, info: CardInfo, paths: &Paths) -> Action {
     let paths = paths.clone();
-    run(ui, move || {
-        let linked = link(&info, &KeyStore::new(paths.openpgp()))?;
-        if linked.is_empty() {
-            bail!(
-                "No stored key belongs to this card. Import its public key on the page OpenPGP \
-                 keys first."
-            );
-        }
-        let names: Vec<_> = linked
-            .iter()
-            .map(|key| printable(key.info.name()))
-            .collect();
-        for name in &names {
-            activity::record(&paths, "Linked a key to a card", name);
-        }
-        Ok(format!(
-            "The card is used for the key of {}.",
-            names.join(", ")
-        ))
-    })
+    run(ui, move || Ok(cards::link(&paths, &info)?.join(" ")))
 }
 
 fn create_fido(ui: &mut Ui, form: &mut FidoForm, paths: &Paths) -> Action {
@@ -508,9 +488,7 @@ fn create_fido(ui: &mut Ui, form: &mut FidoForm, paths: &Paths) -> Action {
             let (paths, passphrase) = (paths.clone(), form.passphrase.take());
             run(ui, move || {
                 let program = cards::security_keys(cards::window_prompts()?)?;
-                let store = SshKeyStore::new(paths.ssh());
-                let key = program.create(&store, &new, passphrase.as_ref())?;
-                activity::record(&paths, "Created an SSH key on a security key", &key.name);
+                let key = cards::create_fido(&paths, &program, &new, passphrase.as_ref())?;
                 Ok(format!("Created {}.", key.name))
             })
         }
@@ -535,20 +513,12 @@ fn load_fido(ui: &mut Ui, passphrase: &mut NewPassphrase, paths: &Paths) -> Acti
             let (paths, passphrase) = (paths.clone(), passphrase.take());
             run(ui, move || {
                 let program = cards::security_keys(cards::window_prompts()?)?;
-                let store = SshKeyStore::new(paths.ssh());
-                let loaded = program.load(&store, passphrase.as_ref())?;
-                // The device is here, and its PIN was right.
-                for loaded in &loaded {
-                    crate::own::claim_ssh(&paths, &loaded.key.fingerprint)?;
-                }
+                let loaded = cards::load_fido(&paths, &program, passphrase.as_ref())?;
                 let new: Vec<_> = loaded.iter().filter(|key| key.new).collect();
                 if new.is_empty() {
                     return Ok("All keys of the device are here already.".to_owned());
                 }
                 let names: Vec<_> = new.iter().map(|key| key.key.name.as_str()).collect();
-                for name in &names {
-                    activity::record(&paths, "Loaded an SSH key from a security key", name);
-                }
                 Ok(format!("Loaded {}.", names.join(", ")))
             })
         }
@@ -560,13 +530,24 @@ fn load_fido(ui: &mut Ui, passphrase: &mut NewPassphrase, paths: &Paths) -> Acti
 fn with_card(
     ui: &Ui,
     info: &CardInfo,
+    work: impl FnOnce(OpenCard) -> Result<String> + Send + 'static,
+) -> Action {
+    let name = info.name();
+    run(ui, move || {
+        work(OpenCard::open(&*cards::source()?, Some(&name))?)
+    })
+}
+
+/// Changes the card itself, and records that under its name.
+fn change_card(
+    ui: &Ui,
+    info: &CardInfo,
     action: &'static str,
     paths: &Paths,
     work: impl FnOnce(OpenCard) -> Result<String> + Send + 'static,
 ) -> Action {
     let (name, paths) = (info.name(), paths.clone());
-    run(ui, move || {
-        let card = OpenCard::open(&*cards::source()?, Some(&name))?;
+    with_card(ui, info, move |card| {
         let message = work(card)?;
         activity::record(&paths, action, &name);
         Ok(message)
@@ -605,7 +586,7 @@ fn card_dialog(
                 (true, _) => Action::Close,
                 (_, true) => {
                     let (name, admin) = (name.clone(), pin.take());
-                    with_card(
+                    change_card(
                         ui,
                         info,
                         "Set the name on a card",
@@ -652,7 +633,7 @@ fn set_touch(
         (_, true) => {
             let (slot, touch, admin) = (*slot, *touch, pin.take());
             let action = "Changed the touch policy";
-            with_card(ui, info, action, paths, move |mut card| {
+            change_card(ui, info, action, paths, move |mut card| {
                 card.set_touch(&admin, slot, touch)?;
                 Ok(format!("Touch for the {slot} key: {touch}."))
             })
@@ -688,7 +669,7 @@ fn reset(ui: &mut Ui, info: &CardInfo, typed: &mut String, paths: &Paths) -> Act
     let serial = typed.trim().to_owned();
     match buttons(ui, "Delete everything", serial.eq_ignore_ascii_case(&name)) {
         (true, _) => Action::Close,
-        (_, true) => with_card(ui, info, "Reset a card", paths, move |card| {
+        (_, true) => change_card(ui, info, "Reset a card", paths, move |card| {
             card.factory_reset(&serial)?;
             Ok(
                 "The card is empty. The PIN is 123456 and the admin PIN is 12345678. Change both."
@@ -725,7 +706,7 @@ fn change_pin(
         (_, true) => {
             let (change, old, new) = (*change, pin.take(), new.take());
             *repeat = SecretInput::default();
-            with_card(ui, info, "Changed a PIN", paths, move |mut card| {
+            change_card(ui, info, "Changed a PIN", paths, move |mut card| {
                 let kind = match change {
                     PinChange::User => PinKind::User,
                     PinChange::Admin => PinKind::Admin,
@@ -785,11 +766,9 @@ fn generate(
                 replace: *replace,
             };
             let (user, admin): (Pin, Pin) = (user.take(), admin.take());
-            let store = KeyStore::new(paths.openpgp());
-            let action = "Created a key on a card";
-            with_card(ui, info, action, paths, move |mut card| {
-                let key = card.generate(&admin, &user, &new, &*touch_now)?;
-                let key = store_generated(&card.info()?, &key, &store)?;
+            let paths = paths.clone();
+            with_card(ui, info, move |mut card| {
+                let key = cards::generate(&paths, &mut card, &admin, &user, &new, &touch_now)?;
                 Ok(format!(
                     "Created the key of {} on the card.",
                     printable(key.info.name())
@@ -848,9 +827,8 @@ fn move_key(
             let (key, parts) = (key.clone(), parts.clone());
             let passphrase = locked.then(|| form.passphrase.take());
             let (keep, replace, admin) = (form.keep, form.replace, pin.take());
-            let store = KeyStore::new(paths.openpgp());
-            let (action, info_copy) = ("Moved a key to a card", info.clone());
-            with_card(ui, info, action, paths, move |mut card| {
+            let (paths, before) = (paths.clone(), info.clone());
+            with_card(ui, info, move |mut card| {
                 let request = cards::Move {
                     key: &key,
                     parts: &parts,
@@ -858,7 +836,7 @@ fn move_key(
                     keep,
                     replace,
                 };
-                cards::move_to_card(&store, &mut card, &info_copy, &admin, &request)?;
+                cards::move_to_card(&paths, &mut card, &before, &admin, &request)?;
                 Ok(format!(
                     "The card has the key of {}.",
                     printable(key.info.name())
