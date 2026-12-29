@@ -637,3 +637,30 @@ fn a_certificate_that_cannot_be_read_does_not_hide_what_was_revoked() {
     std::fs::write(home.dir.path().join("notes.txt"), "").unwrap();
     assert_eq!(list(&home.store).unwrap().len(), listed.len());
 }
+
+#[test]
+fn a_key_that_can_only_encrypt_is_imported_with_its_certificate() {
+    let home = Home::with_authorities();
+    let other = Home::new();
+    for algorithm in [CertAlgorithm::MlKem768, CertAlgorithm::MlKem1024] {
+        let create = |name| {
+            let key = NewKey {
+                algorithm,
+                ..key(name)
+            };
+            let template = template(&["me@example.org"], Usage::Email);
+            let issuer = home.open("issuer");
+            manage::create_certificate(&home.store, &key, Some(&issuer), &template).unwrap();
+        };
+        let (name, stranger) = (format!("{algorithm}"), format!("other-{algorithm}"));
+        create(&name);
+        create(&stranger);
+        let pem = home.store.read(&name, "key.pem").unwrap().unwrap();
+        let key = manage::read_key(&pem, None).unwrap();
+        let wrong = manage::import(&other.store, &name, home.chain(&stranger), Some(&key), None);
+        assert!(matches!(wrong, Err(CertError::KeyMismatch)), "{wrong:?}");
+        manage::import(&other.store, &name, home.chain(&name), Some(&key), None).unwrap();
+        assert_eq!(other.chain(&name), home.chain(&name));
+        assert_eq!(other.store.load_key(&name, None).unwrap(), key);
+    }
+}

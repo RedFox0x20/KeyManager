@@ -474,6 +474,27 @@ fn expanded_key(oid: ObjectIdentifier, key: &[u8]) -> Option<Secret> {
     Some(Zeroizing::new(expanded))
 }
 
+/// The public key that belongs to a private key of ML-KEM in PKCS#8 form.
+/// `None` if it is another kind of key, or damaged.
+pub fn ml_kem_public(key: &[u8]) -> Option<Vec<u8>> {
+    let private = PrivateKeyInfoRef::try_from(key).ok()?;
+    let oid = private.algorithm.oid;
+    let rank = match oid {
+        ML_KEM_512 => 2,
+        ML_KEM_768 => 3,
+        ML_KEM_1024 => 4,
+        _ => return None,
+    };
+    let expanded = expanded_key(oid, private.private_key.as_bytes())?;
+    // The long form has the secret part, the public key, its hash and a random
+    // value, see FIPS 203.
+    let secret = 384 * rank;
+    let public = secret + 32;
+    (expanded.len() == secret + public + 64)
+        .then(|| expanded.get(secret..secret + public).map(<[u8]>::to_vec))
+        .flatten()
+}
+
 fn gcm(key: &[u8]) -> Result<LessSafeKey, CmsError> {
     let algorithm = if key.len() == 16 {
         &AES_128_GCM

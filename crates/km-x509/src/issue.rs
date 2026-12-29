@@ -573,6 +573,19 @@ pub(crate) fn belongs(key: &KeyPair, certificate: &[u8]) -> Result<bool, CertErr
     Ok(certificate.public_key().subject_public_key.data == key.public_key_raw())
 }
 
+/// Whether a private key (PKCS#8) belongs to the certificate (DER). This works
+/// also for keys that can only encrypt.
+///
+/// # Errors
+/// Fails when either cannot be read, or the kind of key is not known.
+pub(crate) fn private_key_belongs(key: &[u8], certificate: &[u8]) -> Result<bool, CertError> {
+    if let Some(public) = crate::cms::ml_kem_public(key) {
+        let certificate = parse(certificate)?;
+        return Ok(certificate.public_key().subject_public_key.data == public);
+    }
+    belongs(&KeyPair::try_from(key)?, certificate)
+}
+
 /// Joins certificates (DER) as PEM, except roots, which others must know
 /// already.
 pub(crate) fn chain_without_root(certificates: &[Vec<u8>]) -> Result<String, CertError> {

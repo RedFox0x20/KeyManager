@@ -4,7 +4,9 @@ use crate::acme;
 use crate::ca::{CertError, generate_key};
 use crate::chain::Certificate;
 use crate::inspect::{self, CertificateInfo, RequestInfo, parse, parse_request};
-use crate::issue::{self, Issued, Issuer, Subject, Template, belongs, chain_without_root, to_pem};
+use crate::issue::{
+    self, Issued, Issuer, Subject, Template, chain_without_root, private_key_belongs, to_pem,
+};
 use crate::kem;
 use crate::revocation::{self, Reason, Record, Revoked};
 use crate::store::{Entry, PrivatePart, Store, decrypt_key};
@@ -363,8 +365,7 @@ pub fn import(
         let chain = arrange(certificates, |_| Ok(true))?;
         return Ok(store.add(name, &chain, None, None)?);
     };
-    let pair = KeyPair::try_from(key)?;
-    let chain = arrange(certificates, |der| belongs(&pair, der))?;
+    let chain = arrange(certificates, |der| private_key_belongs(key, der))?;
     Ok(store.add(name, &chain, Some(key), passphrase)?)
 }
 
