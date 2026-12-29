@@ -55,6 +55,14 @@ impl Kind {
         }
     }
 
+    /// One key, as the records of the command line call it too.
+    const fn one(self) -> &'static str {
+        match self {
+            Self::Age => "an age key",
+            Self::Minisign => "a minisign key",
+        }
+    }
+
     fn list(self, paths: &Paths) -> Result<Vec<Key>> {
         Ok(match self {
             Self::Age => {
@@ -130,7 +138,7 @@ impl Kind {
                 minisign_keys(paths).import(name, &text, passphrase)?;
             }
         }
-        activity::record(paths, &format!("Imported a key for {}", self.label()), name);
+        activity::record(paths, &format!("Imported {}", self.one()), name);
         Ok(())
     }
 
@@ -139,7 +147,7 @@ impl Kind {
             Self::Age => age_keys(paths).delete(name)?,
             Self::Minisign => minisign_keys(paths).delete(name)?,
         }
-        activity::record(paths, &format!("Deleted a key for {}", self.label()), name);
+        activity::record(paths, &format!("Deleted {}", self.one()), name);
         Ok(())
     }
 }
@@ -191,7 +199,7 @@ impl Algorithm {
                 Kind::Minisign
             }
         };
-        activity::record(paths, &format!("Created a key for {}", kind.label()), name);
+        activity::record(paths, &format!("Created {}", kind.one()), name);
         Ok(())
     }
 }
