@@ -207,7 +207,10 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             }
         }
         Command::Delete { name } => {
-            keys.get(name)?;
+            // Also if its public file is lost.
+            if !keys.private_path(name)?.exists() {
+                keys.get(name)?;
+            }
             cx.confirm(&format!("Delete the minisign key {name} permanently?"))?;
             keys.delete(name)?;
             activity::record(&cx.paths, "Deleted a minisign key", name);

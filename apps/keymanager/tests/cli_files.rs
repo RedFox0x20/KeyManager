@@ -340,6 +340,18 @@ fn other_programs_accept_our_release() {
 }
 
 #[test]
+fn private_key_without_its_public_file_can_be_deleted() {
+    let me = Home::new();
+    for kind in ["age", "minisign"] {
+        me.ok(&format!("{kind} generate lost --no-passphrase"));
+        std::fs::remove_file(me.path(&format!("home/data/{kind}/lost.pub"))).unwrap();
+        me.ok(&format!("{kind} delete lost --yes"));
+        assert!(!me.path(&format!("home/data/{kind}/lost.key")).exists());
+        assert_eq!(me.code(&format!("{kind} delete lost --yes")), 1);
+    }
+}
+
+#[test]
 fn health_looks_at_keys_for_files() {
     let me = Home::new();
     me.ok("age generate laptop --passphrase-file pw");

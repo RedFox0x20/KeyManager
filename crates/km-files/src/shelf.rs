@@ -153,8 +153,11 @@ impl Shelf {
         Ok(written?)
     }
 
+    /// Deletes both files of a key, or the one that is left.
     pub fn delete(&self, name: &str) -> Result<(), Error> {
-        self.public(name)?;
+        if self.check_free(name).is_ok() {
+            return Err(Error::NotFound(name.to_owned()));
+        }
         for extension in ["key", "pub"] {
             let path = self.file(name, extension)?;
             match std::fs::remove_file(&path) {
