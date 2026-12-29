@@ -467,14 +467,18 @@ fn shell_quote(path: &Path) -> String {
 struct GnupgPlanRow<'a> {
     socket: &'a Path,
     public_keys: Vec<&'a str>,
+    /// Keys that `GnuPG` will trust as the user's own.
+    trusted: Vec<&'a str>,
+    /// Keys that `GnuPG` gets without trust.
+    unconfirmed: Vec<&'a str>,
     unusable: Vec<&'a str>,
     in_use: bool,
     saved: bool,
 }
 
 #[cfg(unix)]
-fn fingerprints(keys: &[km_pgp::store::KeyEntry]) -> Vec<&str> {
-    keys.iter().map(|key| &*key.info.fingerprint).collect()
+fn fingerprints<'a>(keys: impl IntoIterator<Item = &'a km_pgp::store::KeyEntry>) -> Vec<&'a str> {
+    keys.into_iter().map(|key| &*key.info.fingerprint).collect()
 }
 
 #[cfg(unix)]
@@ -487,12 +491,14 @@ fn set_up_gnupg(save: bool, cx: &Context) -> Result<()> {
     let row = GnupgPlanRow {
         socket: &plan.place.socket,
         public_keys: fingerprints(&plan.keys),
+        trusted: fingerprints(plan.newly_trusted()),
+        unconfirmed: fingerprints(plan.unconfirmed()),
         unusable: fingerprints(&plan.unusable),
         in_use: plan.state == gnupg_setup::State::Ours,
         saved: save,
     };
     cx.out.print(row, &plan.to_string())?;
-    let is_done = plan.is_set && plan.keys.is_empty();
+    let is_done = plan.is_set && plan.keys.is_empty() && plan.unmarked.is_empty();
     cx.message(&if save || is_done {
         plan.next_steps()
     } else {

@@ -67,9 +67,10 @@ they use your keys without a copy of them in GnuPG:
     keymanager agent gnupg setup           # shows what would change
     keymanager agent gnupg setup --save
 
-GnuPG gets the public halves of your keys and marks them as your own. Then turn its agent
-off and start that of Key Manager again; the program shows the commands for your situation.
-`keymanager agent status` says whether it worked, and `keymanager agent gnupg undo` ends it.
+GnuPG gets the public half of each key whose secret you have, and trusts those that are your
+own. Then turn its agent off and start that of Key Manager again; the program shows the
+commands for your situation. `keymanager agent status` says whether it worked, and
+`keymanager agent gnupg undo` ends it.
 
 - The agent asks for the passphrase at the first use, and forgets keys as described in
   [When it forgets keys](git-signing.md#when-it-forgets-keys).
@@ -85,6 +86,9 @@ off and start that of Key Manager again; the program shows the commands for your
 - Run the setup again after you created a key, so that GnuPG learns its public half.
 - If the restricted socket below cannot be used, only programs on other computers notice, and
   `keymanager agent status` says why. If nothing works, `gpg` gets an error at once.
+- GnuPG gets an imported key without trust, because somebody may have sent it to you. If it
+  is yours, confirm this with `keymanager pgp claim KEY` and run the setup again. A trust that
+  you chose in GnuPG itself stays as it is.
 - While no agent runs, `gpg` starts its own, which then has the place. Key Manager never
   pushes it aside: end it with `gpgconf --kill gpg-agent`, and start the agent again.
 

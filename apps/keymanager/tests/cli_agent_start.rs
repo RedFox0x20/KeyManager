@@ -458,6 +458,60 @@ fn passphrase_for_a_hidden_recipient_does_not_shorten_the_time() {
 }
 
 #[test]
+fn gnupg_trusts_only_confirmed_keys() {
+    if !have_tools(&["gpg", "gpg-agent", "gpgconf"]) {
+        return;
+    }
+    let (home, stranger) = (Home::new(), Home::new());
+    let ok = |home: &Home, arguments: &str| {
+        let output = home.run(arguments);
+        assert!(output.status.success(), "{arguments}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let make = "--algorithm gnupg-compatible --no-passphrase";
+    ok(&home, &format!("pgp generate Me {make}"));
+    ok(&stranger, &format!("pgp generate Stranger {make}"));
+    let sent = ok(&stranger, "pgp export Stranger --secret");
+    home.0.write("sent.asc", sent);
+    ok(&home, "pgp import sent.asc");
+    let fingerprint = |name: &str| {
+        let key = ok(&home, &format!("--json pgp show {name}"));
+        let key: serde_json::Value = serde_json::from_str(&key).unwrap();
+        key["data"]["fingerprint"].as_str().unwrap().to_owned()
+    };
+    let (mine, theirs) = (fingerprint("Me"), fingerprint("Stranger"));
+    let gpg = |arguments: &[&str]| {
+        let common = ["--batch", "--no-autostart", "--homedir", "gnupg"];
+        let output = home.0.run("gpg", &[&common, arguments].concat(), b"");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let trusted = || -> Vec<String> {
+        let list = gpg(&["--export-ownertrust"]);
+        let lines = list.lines().filter(|line| !line.starts_with('#'));
+        lines.map(str::to_owned).collect()
+    };
+
+    let shown = ok(&home, "agent gnupg setup --save");
+    assert!(shown.contains("keymanager pgp claim"), "{shown}");
+    assert_eq!(trusted(), [format!("{mine}:6:")]);
+    // It is there all the same.
+    let list = gpg(&["--with-colons", "--list-keys"]);
+    assert!(list.contains(&theirs), "{list}");
+    ok(&home, "agent gnupg setup --save");
+    assert_eq!(trusted(), [format!("{mine}:6:")]);
+
+    ok(&home, "--yes pgp claim Stranger");
+    let shown = ok(&home, "agent gnupg setup --save");
+    assert!(shown.contains(&theirs), "{shown}");
+    let mut expected = [format!("{mine}:6:"), format!("{theirs}:6:")];
+    expected.sort();
+    let mut now = trusted();
+    now.sort();
+    assert_eq!(now, expected);
+}
+
+#[test]
 fn gpg_uses_the_agent_after_the_setup() {
     if !have_tools(&["gpg", "gpg-agent", "gpgconf"]) {
         return;

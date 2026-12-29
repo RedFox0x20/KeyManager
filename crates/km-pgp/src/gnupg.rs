@@ -31,6 +31,9 @@ pub struct GnupgKey {
     pub secret: bool,
     /// Whether GnuPG considers the key revoked, expired or invalid.
     pub unusable: bool,
+    /// Whether somebody decided how far to trust the owner of the key, be it
+    /// fully or not at all.
+    pub owner_judged: bool,
 }
 
 /// Where GnuPG has its agent.
@@ -267,6 +270,7 @@ fn parse_listing(text: &str) -> Vec<GnupgKey> {
                 user_ids: Vec::new(),
                 secret: field(14) == "+",
                 unusable: matches!(field(1), "r" | "e" | "i" | "d" | "n"),
+                owner_judged: matches!(field(8), "n" | "m" | "f" | "u"),
             });
         }
         let Some(key) = keys.last_mut() else { continue };
@@ -345,12 +349,14 @@ mod tests {
                     user_ids: vec!["Me: me <me@example.org>".to_owned()],
                     secret: true,
                     unusable: false,
+                    owner_judged: true,
                 },
                 GnupgKey {
                     fingerprint: "3333".to_owned(),
                     user_ids: vec![],
                     secret: false,
                     unusable: true,
+                    owner_judged: false,
                 },
             ]
         );

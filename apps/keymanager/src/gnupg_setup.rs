@@ -19,6 +19,9 @@ pub struct Plan {
     pub is_set: bool,
     /// Keys whose public half GnuPG does not have yet.
     pub keys: Vec<KeyEntry>,
+    /// The user's own keys that `GnuPG` has, but does not know to be theirs. They
+    /// may have confirmed them after an earlier setup.
+    pub unmarked: Vec<KeyEntry>,
     /// Keys that GnuPG cannot use.
     pub unusable: Vec<KeyEntry>,
     pub state: State,
@@ -60,7 +63,7 @@ pub fn plan(paths: &Paths) -> Result<Plan> {
     let place = gnupg.agent()?;
     let known = gnupg.list()?;
     let store = KeyStore::new(paths.openpgp());
-    let (mut keys, mut unusable) = (Vec::new(), Vec::new());
+    let (mut keys, mut unmarked, mut unusable) = (Vec::new(), Vec::new(), Vec::new());
     for key in store.list()?.keys {
         let id = &key.info.fingerprint;
         if !key.has_secret() {
@@ -68,8 +71,13 @@ pub fn plan(paths: &Paths) -> Result<Plan> {
         }
         if parts(&store.public_key(id)?).is_empty() {
             unusable.push(key);
-        } else if known.iter().all(|known| known.fingerprint != *id) {
-            keys.push(key);
+            continue;
+        }
+        match known.iter().find(|known| known.fingerprint == *id) {
+            None => keys.push(key),
+            // What the user decided in GnuPG stays.
+            Some(known) if key.own && !known.owner_judged => unmarked.push(key),
+            Some(_) => {}
         }
     }
     Ok(Plan {
@@ -77,6 +85,7 @@ pub fn plan(paths: &Paths) -> Result<Plan> {
         state: state(paths, &place),
         place,
         keys,
+        unmarked,
         unusable,
     })
 }
@@ -87,16 +96,20 @@ pub fn apply(paths: &Paths, plan: &Plan) -> Result<()> {
     set(paths, true)
 }
 
-/// Gives GnuPG the public halves that it does not have.
+/// Gives `GnuPG` the public halves that it does not have, and marks the user's own
+/// keys as such.
 pub fn copy_keys(paths: &Paths, plan: &Plan) -> Result<()> {
     let gnupg = gnupg(paths);
     let store = KeyStore::new(paths.openpgp());
+    let failed = |key: &KeyEntry| format!("GnuPG did not take the key of {}", key.info.name());
     for key in &plan.keys {
-        let id = &key.info.fingerprint;
-        let name = || format!("GnuPG did not take the key of {}", key.info.name());
-        let public = store.export_public(id)?;
-        gnupg.import(public.as_ref()).with_context(name)?;
-        gnupg.trust_as_own(id).with_context(name)?;
+        let public = store.export_public(&key.info.fingerprint)?;
+        let imported = gnupg.import(public.as_ref());
+        imported.with_context(|| failed(key))?;
+    }
+    for key in plan.newly_trusted() {
+        let trusted = gnupg.trust_as_own(&key.info.fingerprint);
+        trusted.with_context(|| failed(key))?;
     }
     Ok(())
 }
@@ -144,6 +157,32 @@ gpgconf --kill gpg-agent";
 pub const RESTART: &str = "keymanager agent stop && keymanager agent start";
 
 impl Plan {
+    /// Keys that `GnuPG` will trust as the user's own. It then believes them about
+    /// the keys of others too, so a secret that anyone can have sent is not
+    /// enough.
+    pub fn newly_trusted(&self) -> impl Iterator<Item = &KeyEntry> {
+        let new = self.keys.iter().filter(|key| key.own);
+        new.chain(&self.unmarked)
+    }
+
+    /// New keys for `GnuPG` that may belong to somebody else.
+    pub fn unconfirmed(&self) -> impl Iterator<Item = &KeyEntry> {
+        self.keys.iter().filter(|key| !key.own)
+    }
+
+    /// What to do about keys that nobody confirmed, if there are any.
+    pub fn unconfirmed_note(&self) -> Option<String> {
+        let names: Vec<_> = self.unconfirmed().map(describe_key).collect();
+        (!names.is_empty()).then(|| {
+            format!(
+                "You have not said that these keys are yours, so GnuPG gets them without trust: \
+                 {}. If one is, confirm this on the page OpenPGP keys or with `keymanager pgp \
+                 claim`, and then repeat this step.",
+                names.join(", ")
+            )
+        })
+    }
+
     /// What the user has to do afterwards.
     pub fn next_steps(&self) -> String {
         let used = std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from);
@@ -169,19 +208,28 @@ impl Plan {
     }
 }
 
+fn describe_key(key: &KeyEntry) -> String {
+    let name = crate::messages::printable(key.info.name());
+    format!("{name}  {}", key.info.fingerprint)
+}
+
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if !self.is_set {
             writeln!(f, "Setting  agent.gnupg = true")?;
         }
         for key in &self.keys {
-            let name = crate::messages::printable(key.info.name());
-            let id = &key.info.fingerprint;
-            writeln!(f, "Public key for GnuPG  {name}  {id}")?;
+            writeln!(f, "Public key for GnuPG  {}", describe_key(key))?;
+        }
+        for key in self.newly_trusted() {
+            writeln!(f, "Your own key for GnuPG to trust  {}", describe_key(key))?;
         }
         for key in &self.unusable {
             let name = crate::messages::printable(key.info.name());
             writeln!(f, "GnuPG cannot use this post-quantum key  {name}")?;
+        }
+        if let Some(note) = self.unconfirmed_note() {
+            writeln!(f, "{note}")?;
         }
         Ok(())
     }

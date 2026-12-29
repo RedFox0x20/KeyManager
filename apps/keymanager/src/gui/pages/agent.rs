@@ -378,10 +378,16 @@ impl Agent {
                 shared.settings.agent.gnupg = true;
                 let paths = shared.paths.clone();
                 self.work = Some(Task::spawn(ui.ctx(), move || {
-                    gnupg_setup::plan(&paths)
-                        .and_then(|plan| gnupg_setup::copy_keys(&paths, &plan))
-                        .map(|()| "GnuPG has your public keys.".to_owned())
-                        .map_err(|error| format!("{error:#}"))
+                    let copy = || {
+                        let plan = gnupg_setup::plan(&paths)?;
+                        gnupg_setup::copy_keys(&paths, &plan)?;
+                        let done = "GnuPG has your public keys.";
+                        Ok(match plan.unconfirmed_note() {
+                            Some(note) => format!("{done} {note}"),
+                            None => done.to_owned(),
+                        })
+                    };
+                    copy().map_err(|error: anyhow::Error| format!("{error:#}"))
                 }));
             }
             let button = egui::Button::new("Leave GnuPG to its own agent");
