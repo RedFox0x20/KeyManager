@@ -68,7 +68,7 @@ pub fn check_outputs(backup: &Path, paper: Option<&Path>) -> Result<()> {
     }
 }
 
-/// Makes a backup of everything and reads it again to be sure that it works.
+/// Makes a backup of everything.
 pub fn create(
     paths: &Paths,
     passphrase: &SecretString,
@@ -77,7 +77,6 @@ pub fn create(
 ) -> Result<Created> {
     let places = Places::of(paths);
     let created = km_backup::archive::create(&places, passphrase, file, existing(replace))?;
-    Backup::open(file, passphrase).context("the new backup cannot be read again")?;
     activity::record(paths, activity::BACKED_UP, &file.display().to_string());
     Ok(created)
 }
@@ -332,6 +331,7 @@ pub fn write_paper(paths: &Paths, pages: &[Page], file: &Path, replace: bool) ->
     activity::record(paths, "Made pages to print", &file.display().to_string());
     Ok(())
 }
+
 /// Whether ssh would find this file among its keys, also through links.
 fn is_used_by_ssh(paths: &Paths, file: &Path) -> Result<bool> {
     let folder = paths.ssh();
@@ -353,7 +353,6 @@ fn is_used_by_ssh(paths: &Paths, file: &Path) -> Result<bool> {
     }
     Ok(false)
 }
-
 
 /// Saves a key that someone typed from paper. Returns whether it is an SSH key
 /// that nobody confirmed, among those that ssh uses.
