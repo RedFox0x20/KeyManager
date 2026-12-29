@@ -371,3 +371,33 @@ fn an_address_in_the_subject_is_bound_by_the_limits_of_the_authority() {
         assert_eq!(verdict == Verdict::Trusted, expected, "{verdict:?}");
     }
 }
+
+#[test]
+fn a_limit_that_cannot_be_checked_is_not_called_a_violation() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    let limited = format!("{VOUCHING}nameConstraints=critical,permitted;email:example.org\n");
+    authority.issue("middle", "P-256", &limited);
+    authority.issue("alice", "P-256", SIGNING);
+    for (address, is_allowed, words) in [
+        ("alice@example.org", true, "cannot be checked here"),
+        ("boss@bank.example", false, "may not vouch for this name"),
+    ] {
+        let extensions = SIGNING.replace("alice@example.org", address);
+        authority.certify("alice", "middle", &extensions, "-days 30");
+        let chain = [authority.read("alice.pem"), authority.read("middle.pem")].concat();
+        let chain = std::str::from_utf8(&chain).unwrap();
+        let signer = km_x509::cms::Signer::new(chain, &authority.key("alice")).unwrap();
+        let message = sign(&signer, MESSAGE, Placement::Attached, now()).unwrap();
+        authority.sandbox.write("message.p7m", &message);
+        let theirs = "cms -verify -inform DER -in message.p7m -binary -CAfile root.pem -out read";
+        assert_eq!(authority.accepts(theirs), is_allowed, "{address}");
+        let verdict = verdict(&authority, &message, None);
+        assert!(
+            matches!(&verdict, Verdict::Invalid(why) if why.contains(words)),
+            "{verdict:?}"
+        );
+    }
+}

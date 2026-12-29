@@ -9,7 +9,7 @@ use crate::issue::{
 };
 use crate::kem;
 use crate::revocation::{self, Reason, Record, Revoked};
-use crate::store::{Entry, PrivatePart, Store, decrypt_key};
+use crate::store::{Entry, KEY, PrivatePart, Store, decrypt_key};
 use crate::trust::{Revocation, Trusted};
 use crate::verify::Check;
 use km_core::algorithm::CertAlgorithm;
@@ -267,7 +267,7 @@ pub fn create_request(
     store.save_key(key.name, pair.serialized_der(), key.passphrase)?;
     store
         .write(key.name, REQUEST, &request)
-        .inspect_err(|_| store.discard_key(key.name))?;
+        .inspect_err(|_| store.discard(key.name, KEY))?;
     Ok(request)
 }
 
