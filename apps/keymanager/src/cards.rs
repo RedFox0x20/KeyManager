@@ -44,6 +44,12 @@ pub use simulated::forbid_devices;
 ///
 /// Builds for developers use a simulated card when `KEYMANAGER_SIMULATED_CARD`
 /// names a file for its contents.
+// Builds for developers can fail here, and the callers are the same in all builds.
+// It only looks like a failure that cannot happen in the others.
+#[cfg_attr(
+    not(feature = "offscreen"),
+    expect(clippy::unnecessary_wraps, reason = "can fail for developers")
+)]
 pub fn source() -> Result<Box<dyn CardSource>, CardError> {
     #[cfg(feature = "offscreen")]
     {
