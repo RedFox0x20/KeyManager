@@ -146,13 +146,18 @@ fn template(name: &str) -> Template {
 
 /// Creates an authority without a passphrase.
 fn authority(store: &Store) -> Issuer {
+    named_authority(store, "root")
+}
+
+/// All of these have the same name in their certificates.
+fn named_authority(store: &Store, name: &str) -> Issuer {
     let subject = Subject {
         common_name: "Test root".to_owned(),
         ..Subject::default()
     };
     let end = now() + 86_400 * 365;
-    manage::create_authority(store, &key("root"), None, &subject, end, None).unwrap();
-    manage::open_authority(store, "root", None).unwrap()
+    manage::create_authority(store, &key(name), None, &subject, end, None).unwrap();
+    manage::open_authority(store, name, None).unwrap()
 }
 
 #[test]
@@ -197,6 +202,24 @@ fn own_authority_issues_and_revokes_a_certificate() {
     window.wait_for_label("Revoked: ");
     window.press("Check");
     window.wait_for_label("NOT valid.");
+}
+
+#[test]
+fn authorities_of_the_same_name_are_told_apart() {
+    let sandbox = Sandbox::new();
+    let store = Store::new(Paths::below(sandbox.path()).certificates());
+    named_authority(&store, "first");
+    let issuer = named_authority(&store, "second");
+    manage::create_certificate(&store, &key("web"), Some(&issuer), &template("b.org")).unwrap();
+    let mut window = Window::new(&sandbox);
+    window.wait_for_label("  web");
+    window.press("web");
+    window.press("Revoke");
+    window.press("Revoke");
+    window.wait("the work ends", |w| {
+        w.harness.state().certificates.work.is_none()
+    });
+    assert!(window.stored("web").unwrap().revoked.is_some());
 }
 
 #[test]

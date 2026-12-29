@@ -294,7 +294,7 @@ impl Certificates {
                 details(ui, stored);
                 self.show_check(ui, name, shared);
                 ui.add_space(4.0);
-                self.actions(ui, stored, all, places);
+                self.actions(ui, stored, all, shared, places);
             });
         }
     }
@@ -315,7 +315,14 @@ impl Certificates {
         }
     }
 
-    fn actions(&mut self, ui: &mut Ui, stored: &Stored, all: &[Stored], places: &Places) {
+    fn actions(
+        &mut self,
+        ui: &mut Ui,
+        stored: &Stored,
+        all: &[Stored],
+        shared: &mut Shared,
+        places: &Places,
+    ) {
         let mut next = None;
         let ctx = ui.ctx().clone();
         ui.horizontal_wrapped(|ui| {
@@ -337,10 +344,11 @@ impl Certificates {
                     next = Some(Dialog::revocation_list(stored));
                 }
             }
-            if let Some(authority) = issuer(stored, all)
-                && button(icon::PROHIBIT, "Revoke")
-            {
-                next = Some(Dialog::revoke(stored, authority));
+            if is_revocable(stored, all) && button(icon::PROHIBIT, "Revoke") {
+                match revoke(stored, all, &places.store) {
+                    Ok(dialog) => next = Some(dialog),
+                    Err(error) => shared.notices.error(format!("{error:#}")),
+                }
             }
             if stored.kind != Kind::Unreadable && button(icon::FLOPPY_DISK, "Export") {
                 next = Some(Dialog::export(stored));
@@ -373,16 +381,27 @@ impl Certificates {
     }
 }
 
-/// The authority of ours that can revoke a certificate.
-fn issuer<'a>(stored: &Stored, all: &'a [Stored]) -> Option<&'a Stored> {
-    let info = stored.certificate.as_ref()?;
-    if info.self_signed || stored.revoked.is_some() {
-        return None;
-    }
-    all.iter().find(|other| {
+/// Whether one of our authorities may have issued a certificate, going by the
+/// names.
+fn is_revocable(stored: &Stored, all: &[Stored]) -> bool {
+    let Some(info) = &stored.certificate else {
+        return false;
+    };
+    let is_issuer = |other: &Stored| {
         let subject = other.certificate.as_ref().map(|info| &info.subject);
         other.can_issue() && subject == Some(&info.issuer)
-    })
+    };
+    !info.self_signed && stored.revoked.is_none() && all.iter().any(is_issuer)
+}
+
+/// Starts to revoke a certificate with the authority that signed it. Others can
+/// have the same name.
+fn revoke(stored: &Stored, all: &[Stored], store: &Store) -> Result<Dialog> {
+    let der = inspect::read_certificates(stored.entry.chain.as_bytes())?.swap_remove(0);
+    let name = manage::issuer_of(store, &der)?;
+    let authority = all.iter().find(|other| other.entry.name == name);
+    let authority = authority.context("The authority is new. Press Refresh.")?;
+    Ok(Dialog::revoke(stored, authority))
 }
 
 /// What matters most, beside the name.
