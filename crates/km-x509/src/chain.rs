@@ -1,12 +1,12 @@
 //! Certificates of others, and whether a trusted authority vouches for them.
 
+use crate::inspect::{address, hex, key_algorithm, parse, seconds};
 use crate::trust::{Revocation, Trusted};
 use crate::verify::{Problem, check_authority};
 use aws_lc_rs::digest::{SHA256, digest};
 use km_core::algorithm::Strength;
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
 use rustls::pki_types::{CertificateDer, TrustAnchor, UnixTime};
-use std::fmt::Write as _;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,8 +14,6 @@ use std::time::Duration;
 use webpki::{EndEntityCert, ExtendedKeyUsageValidator, KeyPurposeIdIter, VerifiedPath};
 use x509_parser::asn1_rs::{Oid, oid};
 use x509_parser::extensions::GeneralName;
-use x509_parser::prelude::{FromDer, X509Certificate};
-use x509_parser::public_key::PublicKey;
 
 /// Backups leave out files with such names.
 const LOCK: &str = ".keymanager-authorities";
@@ -77,7 +75,8 @@ pub struct Certificate {
     pub not_after: u64,
     /// Kind of the public key.
     pub algorithm: String,
-    /// Whether a quantum computer could break the key.
+    /// Whether a quantum computer could break the key. An unknown kind counts
+    /// as one that it could break.
     pub strength: Strength,
     /// Whether it may sign other certificates.
     pub is_authority: bool,
@@ -113,61 +112,13 @@ pub enum Trust {
     Refused(String),
 }
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut text, byte| {
-        // Writing to a string cannot fail.
-        let _ = write!(text, "{byte:02X}");
-        text
-    })
-}
-
-fn describe_key(certificate: &X509Certificate<'_>) -> (String, Strength) {
-    let key = certificate.public_key();
-    let oid = key.algorithm.algorithm.to_id_string();
-    let quantum_safe = match oid.as_str() {
-        "2.16.840.1.101.3.4.3.17" => Some("ML-DSA-44"),
-        "2.16.840.1.101.3.4.3.18" => Some("ML-DSA-65"),
-        "2.16.840.1.101.3.4.3.19" => Some("ML-DSA-87"),
-        "2.16.840.1.101.3.4.4.1" => Some("ML-KEM-512"),
-        "2.16.840.1.101.3.4.4.2" => Some("ML-KEM-768"),
-        "2.16.840.1.101.3.4.4.3" => Some("ML-KEM-1024"),
-        _ => None,
-    };
-    if let Some(name) = quantum_safe {
-        return (name.to_owned(), Strength::PostQuantum);
-    }
-    let name = match key.parsed() {
-        Ok(PublicKey::RSA(key)) => format!("RSA {}", key.key_size()),
-        Ok(PublicKey::EC(point)) => format!("ECDSA P-{}", point.key_size()),
-        _ if oid == "1.3.101.112" => "Ed25519".to_owned(),
-        _ => oid,
-    };
-    (name, Strength::Classical)
-}
-
-fn seconds(time: x509_parser::time::ASN1Time) -> u64 {
-    time.timestamp().try_into().unwrap_or(0)
-}
-
-fn address(bytes: &[u8]) -> Option<String> {
-    let address: std::net::IpAddr = match bytes.len() {
-        4 => <[u8; 4]>::try_from(bytes).ok()?.into(),
-        16 => <[u8; 16]>::try_from(bytes).ok()?.into(),
-        _ => return None,
-    };
-    Some(address.to_string())
-}
-
 impl Certificate {
     /// Reads a certificate in DER format.
     ///
     /// # Errors
     /// Fails when it is something else or damaged.
     pub fn from_der(der: &[u8]) -> Result<Self, ChainError> {
-        let (rest, parsed) = X509Certificate::from_der(der).map_err(|_| ChainError::Certificate)?;
-        if !rest.is_empty() {
-            return Err(ChainError::Certificate);
-        }
+        let parsed = parse(der).map_err(|_| ChainError::Certificate)?;
         let subject = parsed.subject();
         let first = |mut names: Vec<&str>| {
             names.truncate(1);
@@ -196,14 +147,16 @@ impl Certificate {
                 match name {
                     GeneralName::RFC822Name(email) => emails.push((*email).to_owned()),
                     GeneralName::DNSName(host) => hosts.push((*host).to_owned()),
-                    GeneralName::IPAddress(bytes) => hosts.extend(address(bytes)),
+                    GeneralName::IPAddress(bytes) => {
+                        hosts.extend(address(bytes).map(|ip| ip.to_string()));
+                    },
                     _ => {}
                 }
             }
         }
         emails.sort_unstable();
         emails.dedup();
-        let (algorithm, strength) = describe_key(&parsed);
+        let algorithm = key_algorithm(parsed.public_key());
         let name = common
             .or(organisation)
             .or_else(|| emails.first().cloned())
@@ -217,8 +170,8 @@ impl Certificate {
             hosts,
             not_before: seconds(parsed.validity().not_before),
             not_after: seconds(parsed.validity().not_after),
-            algorithm,
-            strength,
+            strength: algorithm.strength.unwrap_or(Strength::Classical),
+            algorithm: algorithm.name,
             is_authority: parsed.is_ca(),
             is_self_issued: subject.as_raw() == parsed.issuer().as_raw(),
             der: der.to_vec().into(),
@@ -315,8 +268,7 @@ const fn usage(purpose: Purpose) -> AnyOf {
 
 /// Reads what the certificate itself allows, which path validation leaves out.
 fn own_limits(certificate: &Certificate, purpose: Purpose) -> Result<(), String> {
-    let (_, parsed) =
-        X509Certificate::from_der(&certificate.der).map_err(|_| "it cannot be read".to_owned())?;
+    let parsed = parse(&certificate.der).map_err(|_| "it cannot be read".to_owned())?;
     let key_usage = parsed
         .key_usage()
         .map_err(|_| "its key usage cannot be read".to_owned())?;
@@ -406,7 +358,7 @@ fn check_issuers(
     authorities: &[Certificate],
 ) -> Result<(), webpki::Error> {
     let may_issue = |der: &[u8], below| {
-        let (_, parsed) = X509Certificate::from_der(der).map_err(|_| webpki::Error::BadDer)?;
+        let parsed = parse(der).map_err(|_| webpki::Error::BadDer)?;
         match check_authority(&parsed, below) {
             None => Ok(()),
             Some(Problem::PathTooLong) => Err(webpki::Error::PathLenConstraintViolated),

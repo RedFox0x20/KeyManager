@@ -4,8 +4,9 @@
 //! Everything about the crate `x509-tsp` stays in this module. The server sees
 //! only a hash of the file.
 
-use crate::chain::{Certificate, Purpose, hex};
+use crate::chain::{Certificate, Purpose};
 use crate::cms::{CmsError, Hash as Digest, Judge, Verdict, attribute, verify_for};
+use crate::inspect::hex;
 use crate::trust::{Revocation, Trusted};
 use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use der::asn1::{Int, ObjectIdentifier, OctetString};
