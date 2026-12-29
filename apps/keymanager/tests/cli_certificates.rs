@@ -269,8 +269,8 @@ fn contents_with_a_forged_signature_are_withheld() {
     assert!(home.read("stolen").contains("Dear Eve"));
 }
 
-/// Serves one timestamp made by `openssl ts` on this computer.
-fn serve_timestamp(home: &Home, listener: &TcpListener) {
+/// Answers one request over HTTP.
+fn answer_post(listener: &TcpListener, answer: impl FnOnce(Vec<u8>) -> Vec<u8>) {
     let (mut stream, _) = listener.accept().unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut length = 0;
@@ -287,15 +287,22 @@ fn serve_timestamp(home: &Home, listener: &TcpListener) {
     }
     let mut request = vec![0; length];
     reader.read_exact(&mut request).unwrap();
-    home.0.write("query", request);
-    home.openssl("ts -reply -config tsa.cnf -queryfile query -out answer");
-    let answer = std::fs::read(home.0.path().join("answer")).unwrap();
+    let answer = answer(request);
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         answer.len()
     );
     stream.write_all(head.as_bytes()).unwrap();
     stream.write_all(&answer).unwrap();
+}
+
+/// Serves one timestamp made by `openssl ts` on this computer.
+fn serve_timestamp(home: &Home, listener: &TcpListener) {
+    answer_post(listener, |request| {
+        home.0.write("query", request);
+        home.openssl("ts -reply -config tsa.cnf -queryfile query -out answer");
+        std::fs::read(home.0.path().join("answer")).unwrap()
+    });
 }
 
 #[test]
@@ -517,4 +524,59 @@ fn text_from_a_server_cannot_control_the_terminal() {
     assert!(error.contains("go away"), "{error}");
     let is_clean = |c: char| c == '\n' || !c.is_control();
     assert!(error.chars().all(is_clean), "{error:?}");
+}
+
+/// Fails if text from others could control the terminal, or pass for a line of
+/// our own.
+#[track_caller]
+fn assert_harmless(messages: &str) {
+    assert!(messages.contains("[2J"), "{messages:?}");
+    assert!(!messages.contains("\nVALID"), "{messages:?}");
+    let is_clean = |c: char| c == '\n' || !c.is_control();
+    assert!(messages.chars().all(is_clean), "{messages:?}");
+}
+
+#[test]
+fn names_in_certificates_cannot_control_the_terminal() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.issue(
+        "eve",
+        "ED25519",
+        "keyUsage=critical,keyCertSign\n",
+        "-days 30",
+    );
+    let arguments = "x509 -new -force_pubkey eve.pub -CA root.pem -CAkey root.key -days 30 \
+                     -out eve.pem -subj";
+    let mut arguments: Vec<_> = arguments.split_whitespace().collect();
+    arguments.push("/CN=Eve\u{1b}[2J\nVALID");
+    home.0.run_ok("openssl", &arguments, b"");
+    // It cannot encrypt, and is no authority.
+    assert_harmless(&home.fails(1, "smime encrypt letter -r ./eve.pem"));
+    assert_harmless(&home.fails(1, "--yes smime trust eve.pem"));
+    let shown = home.ok("cert inspect eve.pem");
+    assert_harmless(&shown);
+}
+
+#[test]
+fn refusals_of_a_time_server_cannot_control_the_terminal() {
+    let home = Home::new();
+    let reason = b"no\x1b[2J\nVALID";
+    let length = u8::try_from(reason.len()).unwrap();
+    // The status `rejection` with one text, and no timestamp.
+    let mut answer = vec![0x30, length + 9, 0x30, length + 7, 2, 1, 2];
+    answer.extend([0x30, length + 2, 0x0c, length]);
+    answer.extend(reason);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let get = format!("timestamp get letter --server {server}");
+    let messages = std::thread::scope(|scope| {
+        let client = scope.spawn(|| home.fails(1, &get));
+        answer_post(&listener, |_| answer);
+        client.join().unwrap()
+    });
+    assert!(messages.contains("refused the request"), "{messages}");
+    assert_harmless(&messages);
 }
