@@ -147,6 +147,11 @@ pub struct GnupgStatus {
     pub socket: PathBuf,
     /// Why it does not work.
     pub problem: Option<String>,
+    /// Why it does not work for other computers. The rest does.
+    pub extra_problem: Option<String>,
+    /// The socket under which SSH programs know the agent of `GnuPG`. Our agent
+    /// reaches that one behind it, if the user has joined it.
+    pub ssh: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize)]

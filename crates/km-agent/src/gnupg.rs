@@ -8,6 +8,7 @@ use crate::assuan::{MOST_DATA, Refusal, data_lines, decode, read_line, split};
 use crate::destination::Bindings;
 use crate::keys::Secret;
 use crate::policy::Purpose;
+use crate::protocol::GnupgStatus;
 use crate::server::{Peer, ServeError, peer};
 use crate::sexp::{Sexp, list};
 use crate::socket::Socket;
@@ -17,13 +18,14 @@ use km_platform::tools::background_command;
 use std::collections::HashSet;
 use std::io;
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::os::unix::net::UnixListener as Passed;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{UnixListener, UnixStream};
 
 /// Time for the real agent to start and to greet.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -33,8 +35,8 @@ const BREAK: Duration = Duration::from_millis(200);
 /// Hands the sockets over. The program expects them behind the usual three, and
 /// checks that they are meant for this process.
 const START: &str = r#"
-exec 3<&0 4<&1 </dev/null >/dev/null 2>&1
-export LISTEN_PID=$$ LISTEN_FDS=2 LISTEN_FDNAMES=std:extra
+exec 3<&0 4<&1 5<&2 </dev/null >/dev/null 2>&1
+export LISTEN_PID=$$ LISTEN_FDS=3 LISTEN_FDNAMES=std:extra:ssh
 exec "$0" --supervised
 "#;
 
@@ -45,8 +47,11 @@ pub struct Setup {
     pub socket: PathBuf,
     /// The socket for other computers, which can only sign and decrypt.
     pub extra: Option<PathBuf>,
+    /// Where SSH programs look for the keys of `GnuPG`. Nothing is opened there,
+    /// but an agent that the user joined under this name is the real one.
+    pub ssh: Option<PathBuf>,
     /// These two sockets, if a service manager has opened them already.
-    pub passed: [Option<std::os::unix::net::UnixListener>; 2],
+    pub passed: [Option<Passed>; 2],
     /// A directory of ours for the sockets of the real agent.
     pub directory: PathBuf,
     /// The real `gpg-agent`.
@@ -55,22 +60,47 @@ pub struct Setup {
     pub home: Option<PathBuf>,
 }
 
+/// Sockets that a service manager has opened for us although we cannot serve
+/// `GnuPG`. Programs are told so. Otherwise they would wait for ever, since the
+/// service manager goes on listening.
+#[derive(Debug, Default)]
+pub struct Broken {
+    /// The one that `gpg` looks for, and the one for other computers.
+    pub passed: [Option<Passed>; 2],
+    /// Why we cannot serve them.
+    pub problem: String,
+}
+
+/// The sockets of the real agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Door {
+    Main,
+    /// For other computers.
+    Extra,
+    /// For SSH programs.
+    Ssh,
+}
+
 /// The real agent. It is started when it is needed.
-struct Real {
+pub(crate) struct Real {
     setup: Setup,
     process: tokio::sync::Mutex<Option<Child>>,
 }
 
 impl Real {
-    fn socket(&self, extra: bool) -> PathBuf {
-        let name = if extra { "S.extra" } else { "S.gpg-agent" };
+    fn socket(&self, door: Door) -> PathBuf {
+        let name = match door {
+            Door::Main => "S.gpg-agent",
+            Door::Extra => "S.extra",
+            Door::Ssh => "S.ssh",
+        };
         self.setup.directory.join(name)
     }
 
     fn start(&self) -> io::Result<Child> {
         km_platform::fs::create_private_dir(&self.setup.directory)?;
-        let listen = |extra| -> io::Result<Stdio> {
-            let socket = self.socket(extra);
+        let listen = |door| -> io::Result<Stdio> {
+            let socket = self.socket(door);
             match std::fs::remove_file(&socket) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                 _ => {}
@@ -85,18 +115,18 @@ impl Real {
         command
             .args(["-c", START])
             .arg(&self.setup.program)
-            .stdin(listen(false)?)
-            .stdout(listen(true)?)
-            .stderr(Stdio::null())
+            .stdin(listen(Door::Main)?)
+            .stdout(listen(Door::Extra)?)
+            .stderr(listen(Door::Ssh)?)
             .spawn()
     }
 
-    /// Connects, and returns the greeting too.
-    async fn connect(&self, extra: bool) -> io::Result<(Vec<u8>, Upstream)> {
+    /// Connects, and starts the agent if necessary.
+    async fn open(&self, door: Door) -> io::Result<UnixStream> {
         let mut process = self.process.lock().await;
         // One from an earlier run of ours may still be there.
-        let stream = match UnixStream::connect(self.socket(extra)).await {
-            Ok(stream) => stream,
+        match UnixStream::connect(self.socket(door)).await {
+            Ok(stream) => Ok(stream),
             Err(_) => {
                 if let Some(mut old) = process.take() {
                     // It has ended or does not listen any more.
@@ -104,10 +134,20 @@ impl Real {
                     let _ = old.wait();
                 }
                 *process = Some(self.start()?);
-                UnixStream::connect(self.socket(extra)).await?
+                UnixStream::connect(self.socket(door)).await
             }
-        };
-        drop(process);
+        }
+    }
+
+    /// Connects an SSH program.
+    pub(crate) async fn ssh(&self) -> io::Result<UnixStream> {
+        self.open(Door::Ssh).await
+    }
+
+    /// Connects, and returns the greeting too.
+    async fn connect(&self, extra: bool) -> io::Result<(Vec<u8>, Upstream)> {
+        let door = if extra { Door::Extra } else { Door::Main };
+        let stream = self.open(door).await?;
         let (input, output) = stream.into_split();
         let mut input = BufReader::new(input);
         let greeting = tokio::time::timeout(PATIENCE, read_line(&mut input)).await??;
@@ -120,7 +160,7 @@ impl Real {
         let Some(mut process) = self.process.lock().await.take() else {
             return;
         };
-        if let Ok(mut stream) = UnixStream::connect(self.socket(false)).await {
+        if let Ok(mut stream) = UnixStream::connect(self.socket(Door::Main)).await {
             // Asked, it ends its own helpers as well.
             let _ = stream.write_all(b"KILLAGENT\n").await;
             for _ in 0..20 {
@@ -584,37 +624,90 @@ impl Client {
 
 /// The sockets, and the real agent behind them.
 pub(crate) struct Service {
-    /// With whether other computers may be at the other end.
-    listeners: Vec<(Socket, bool)>,
-    real: Arc<Real>,
+    main: Option<Socket>,
+    extra: Option<Socket>,
+    /// Sockets where programs learn only that this does not work, and why.
+    refusing: [Option<(UnixListener, String)>; 2],
+    /// `None` if we serve nothing.
+    real: Option<Arc<Real>>,
+}
+
+/// Opens a socket. If that fails, programs that wait at the one that the service
+/// manager `passed` are told so.
+async fn open(
+    path: &Path,
+    passed: Option<Passed>,
+) -> Result<Socket, (String, Option<(UnixListener, String)>)> {
+    let spare = passed.as_ref().and_then(|passed| passed.try_clone().ok());
+    Socket::open(path, passed).await.map_err(|error| {
+        let problem = match error {
+            ServeError::AlreadyRunning => "the agent of GnuPG is running".to_owned(),
+            error => error.to_string(),
+        };
+        (problem.clone(), refuse(spare, &problem))
+    })
+}
+
+fn refuse(passed: Option<Passed>, problem: &str) -> Option<(UnixListener, String)> {
+    let passed = passed?;
+    passed.set_nonblocking(true).ok()?;
+    let listener = UnixListener::from_std(passed).ok()?;
+    // The end of a line would end the answer.
+    let problem = problem.replace(['\r', '\n'], " ");
+    Some((listener, problem))
 }
 
 impl Service {
-    /// Opens the sockets.
-    ///
-    /// # Errors
-    /// Fails when the real agent has them.
-    pub async fn open(mut setup: Setup) -> Result<Self, ServeError> {
-        let mut listeners = Vec::new();
-        let [passed, passed_extra] = std::mem::take(&mut setup.passed);
-        for (path, passed, extra) in [
-            (Some(&setup.socket), passed, false),
-            (setup.extra.as_ref(), passed_extra, true),
-        ] {
-            let Some(path) = path else { continue };
-            match Socket::open(path, passed).await {
-                Ok(socket) => listeners.push((socket, extra)),
-                Err(error) => {
-                    remove(&listeners);
-                    return Err(error);
+    /// Opens the sockets, and tells what does not work. Without the main one,
+    /// nothing is served. The one for other computers can be missing.
+    pub async fn open(setup: Result<Setup, Broken>) -> (Self, GnupgStatus) {
+        let mut service = Self {
+            main: None,
+            extra: None,
+            refusing: [None, None],
+            real: None,
+        };
+        let mut status = GnupgStatus::default();
+        let mut setup = match setup {
+            Ok(setup) => setup,
+            Err(Broken { passed, problem }) => {
+                let address = passed[0].as_ref().and_then(|main| main.local_addr().ok());
+                let path = address.as_ref().and_then(|address| address.as_pathname());
+                status.socket = path.unwrap_or(Path::new("")).to_owned();
+                service.refusing = passed.map(|passed| refuse(passed, &problem));
+                status.problem = Some(problem);
+                return (service, status);
+            }
+        };
+        let [main, extra] = std::mem::take(&mut setup.passed);
+        status.socket.clone_from(&setup.socket);
+        match open(&setup.socket, main).await {
+            Ok(socket) => service.main = Some(socket),
+            Err((problem, refusing)) => {
+                service.refusing = [refusing, refuse(extra, &problem)];
+                status.problem = Some(problem);
+                return (service, status);
+            }
+        }
+        if let Some(path) = &setup.extra {
+            match open(path, extra).await {
+                Ok(socket) => service.extra = Some(socket),
+                Err((problem, refusing)) => {
+                    service.refusing[1] = refusing;
+                    status.extra_problem = Some(problem);
                 }
             }
         }
+        status.ssh.clone_from(&setup.ssh);
         let process = tokio::sync::Mutex::default();
-        Ok(Self {
-            listeners,
-            real: Arc::new(Real { setup, process }),
-        })
+        service.real = Some(Arc::new(Real { setup, process }));
+        (service, status)
+    }
+
+    /// The real agent, and the name under which SSH programs know it.
+    pub fn for_ssh(&self) -> Option<(PathBuf, Arc<Real>)> {
+        let real = self.real.as_ref()?;
+        Some((real.setup.ssh.clone()?, Arc::clone(real)))
     }
 
     async fn accept(socket: &Socket, extra: bool, shared: &Arc<Shared>, real: &Arc<Real>) {
@@ -651,28 +744,48 @@ impl Service {
         }
     }
 
-    /// Serves programs. Never ends.
-    pub async fn serve(&self, shared: &Arc<Shared>) {
-        let listeners = self.listeners.iter();
-        let mut waiting =
-            listeners.map(|(socket, extra)| Self::accept(socket, *extra, shared, &self.real));
-        match (waiting.next(), waiting.next()) {
-            (Some(first), Some(second)) => {
-                tokio::join!(first, second);
+    /// Tells each program the reason why it cannot be served.
+    async fn turn_away((listener, problem): &(UnixListener, String)) {
+        loop {
+            match listener.accept().await {
+                Ok((mut stream, _)) => {
+                    let line = format!("{} {problem}\n", Refusal::NoAgent.line());
+                    let _ = stream.write_all(line.as_bytes()).await;
+                }
+                Err(_) => tokio::time::sleep(BREAK).await,
             }
-            (Some(only), None) => only.await,
-            _ => std::future::pending().await,
         }
     }
 
+    /// Serves programs. Never ends.
+    pub async fn serve(&self, shared: &Arc<Shared>) {
+        let main = self.main.as_ref().zip(self.real.as_ref());
+        let main_work = main.map(|(socket, real)| Self::accept(socket, false, shared, real));
+        let extra = self.extra.as_ref().zip(self.real.as_ref());
+        let extra_work = extra.map(|(socket, real)| Self::accept(socket, true, shared, real));
+        let [main, extra] = &self.refusing;
+        tokio::join!(
+            forever(main_work),
+            forever(extra_work),
+            forever(main.as_ref().map(Self::turn_away)),
+            forever(extra.as_ref().map(Self::turn_away)),
+        );
+    }
+
     pub async fn close(&self) {
-        remove(&self.listeners);
-        self.real.stop().await;
+        for socket in [&self.main, &self.extra].into_iter().flatten() {
+            socket.remove();
+        }
+        if let Some(real) = &self.real {
+            real.stop().await;
+        }
     }
 }
 
-fn remove(listeners: &[(Socket, bool)]) {
-    for (socket, _) in listeners {
-        socket.remove();
+/// Never ends, even if there is no work.
+async fn forever(work: Option<impl Future<Output = ()>>) {
+    match work {
+        Some(work) => work.await,
+        None => std::future::pending().await,
     }
 }

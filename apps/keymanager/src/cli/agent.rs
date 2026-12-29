@@ -247,6 +247,7 @@ struct StatusRow<'a> {
 struct GnupgRow<'a> {
     socket: &'a Path,
     problem: Option<&'a str>,
+    extra_problem: Option<&'a str>,
 }
 
 fn status(socket: &Path, cx: &Context) -> Result<()> {
@@ -305,6 +306,7 @@ fn status(socket: &Path, cx: &Context) -> Result<()> {
         gnupg: status.gnupg.as_ref().map(|gnupg| GnupgRow {
             socket: &gnupg.socket,
             problem: gnupg.problem.as_deref(),
+            extra_problem: gnupg.extra_problem.as_deref(),
         }),
     };
     cx.out.print(row, &text)
@@ -400,6 +402,14 @@ fn tell_agent(
     }
 }
 
+/// Whether our agent has taken the place of the one that would listen there. It
+/// still reaches that one.
+fn stands_in_at(socket: &Path, cx: &Context) -> bool {
+    let status = Client::connect(&cx.paths.agent_socket()).and_then(|mut client| client.status());
+    let gnupg = status.ok().and_then(|status| status.gnupg);
+    gnupg.is_some_and(|gnupg| gnupg.ssh.as_deref() == Some(socket))
+}
+
 fn join(socket: Option<&Path>, cx: &Context) -> Result<()> {
     let socket = match socket {
         Some(socket) => std::path::absolute(socket)?,
@@ -409,9 +419,9 @@ fn join(socket: Option<&Path>, cx: &Context) -> Result<()> {
     if socket == cx.paths.agent_socket() {
         bail!("this is the agent of Key Manager itself; name the socket of the other agent");
     }
-    Client::connect(&socket)
-        .ok()
-        .with_context(|| format!("no agent answers at {}", socket.display()))?;
+    if Client::connect(&socket).is_err() && !stands_in_at(&socket, cx) {
+        bail!("no agent answers at {}", socket.display());
+    }
     let mut settings = Settings::load(&cx.paths)?;
     if settings.agent.add(&socket) {
         settings.save(&cx.paths)?;
@@ -535,10 +545,10 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             let gnupg = (settings.gnupg || passed.gnupg.iter().any(Option::is_some))
                 .then(|| gnupg_setup::for_agent(&cx.paths, passed.gnupg));
             #[cfg(unix)]
-            let gnupg = gnupg.transpose().unwrap_or_else(|error| {
-                cx.message(&format!("error: cannot serve GnuPG: {error:#}"));
-                None
-            });
+            if let Some(Err(broken)) = &gnupg {
+                let problem = &broken.problem;
+                cx.message(&format!("error: cannot serve GnuPG: {problem}"));
+            }
             let mut others = settings.join;
             others.extend(join.iter().cloned());
             let paths = cx.paths.clone();

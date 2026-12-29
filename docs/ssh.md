@@ -145,7 +145,8 @@ example those of OpenSSH, GnuPG or GNOME:
 - `ssh-add` works as usual. [Security keys and PKCS#11 tokens](hardware.md#use-them-through-the-agent)
   work too, on Windows only with another agent that accepts them. `ssh-add -D` empties all.
 - To log in with keys of GnuPG, put `enable-ssh-support` into `gpg-agent.conf`. GnuPG does not
-  remove keys on request: delete them from its file `sshcontrol`.
+  remove keys on request: delete them from its file `sshcontrol`. This also works when Key
+  Manager [takes the place of that agent](openpgp.md#use-your-keys-in-programs-that-need-gpg).
 - Agents that you start with `eval "$(ssh-agent)"` get a new socket each time, so join them
   again, or start them with a fixed one: `ssh-agent -a SOCKET`.
 

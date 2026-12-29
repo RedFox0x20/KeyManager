@@ -75,11 +75,16 @@ off and start that of Key Manager again; the program shows the commands for your
   [When it forgets keys](git-signing.md#when-it-forgets-keys).
 - Keys that GnuPG has itself keep working. The agent of Key Manager starts that of GnuPG
   behind it and passes on what concerns those keys and new ones.
+- Do you log in with SSH keys from GnuPG? Then run `keymanager agent join` with the socket that
+  `gpgconf --list-dirs agent-ssh-socket` shows, and [let SSH programs use the agent of Key
+  Manager](ssh.md). It gets these keys from the agent of GnuPG behind it.
 - Keys on an [OpenPGP card](hardware.md#use-them-through-the-agent) that Key Manager knows work
   as well, after you typed the PIN.
 - With systemd, `keymanager-agent-gnupg.socket` starts the agent when `gpg` needs it, see
   [Start it when you log in](git-signing.md#start-it-when-you-log-in).
 - Run the setup again after you created a key, so that GnuPG learns its public half.
+- If the restricted socket below cannot be used, only programs on other computers notice, and
+  `keymanager agent status` says why. If nothing works, `gpg` gets an error at once.
 - While no agent runs, `gpg` starts its own, which then has the place. Key Manager never
   pushes it aside: end it with `gpgconf --kill gpg-agent`, and start the agent again.
 

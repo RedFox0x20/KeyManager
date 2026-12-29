@@ -2,7 +2,7 @@
 
 use anyhow::{Context as _, Result};
 use km_agent::client::{Client, GnupgStatus};
-use km_agent::gnupg::Setup;
+use km_agent::gnupg::{Broken, Setup};
 use km_core::settings::Settings;
 use km_pgp::gnupg::{AgentPlace, Gnupg};
 use km_pgp::raw::parts;
@@ -10,7 +10,7 @@ use km_pgp::store::{KeyEntry, KeyStore};
 use km_platform::paths::Paths;
 use std::fmt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What has to change.
 pub struct Plan {
@@ -113,13 +113,20 @@ pub fn set(paths: &Paths, on: bool) -> Result<()> {
 
 /// What the agent needs to know when it starts. `passed` are the sockets that a
 /// service manager opened.
-pub fn for_agent(paths: &Paths, passed: [Option<UnixListener>; 2]) -> Result<Setup> {
-    let place = gnupg(paths).agent()?;
+pub fn for_agent(paths: &Paths, passed: [Option<UnixListener>; 2]) -> Result<Setup, Broken> {
+    let place = match gnupg(paths).agent() {
+        Ok(place) => place,
+        Err(error) => {
+            let problem = error.to_string();
+            return Err(Broken { passed, problem });
+        }
+    };
     let address = passed[0].as_ref().and_then(|s| s.local_addr().ok());
     let passed_at = address.as_ref().and_then(|a| a.as_pathname());
     Ok(Setup {
         socket: passed_at.map_or(place.socket, Path::to_owned),
         extra: Some(place.extra),
+        ssh: place.ssh,
         passed,
         directory: paths.agent_socket().with_file_name("gnupg"),
         program: place.program,
@@ -139,7 +146,17 @@ pub const RESTART: &str = "keymanager agent stop && keymanager agent start";
 impl Plan {
     /// What the user has to do afterwards.
     pub fn next_steps(&self) -> String {
-        match self.state {
+        let used = std::env::var_os("SSH_AUTH_SOCK").map(PathBuf::from);
+        let ssh = match &self.place.ssh {
+            Some(ssh) if self.state != State::Ours && used.as_ref() == Some(ssh) => format!(
+                "\n\nYour SSH programs use the agent of GnuPG. So that they still find its keys, run \
+                 this afterwards, and let them use the agent of Key Manager:\n\nkeymanager agent \
+                 join {}\nkeymanager agent env",
+                ssh.display()
+            ),
+            _ => String::new(),
+        };
+        let steps = match self.state {
             State::Ours => "`gpg` uses the agent of Key Manager.".to_owned(),
             State::Theirs => format!(
                 "GnuPG still has an agent of its own. Turn it off, and then start that of Key \
@@ -147,7 +164,8 @@ impl Plan {
                  `services.gpg-agent.enable = false` instead of the first command."
             ),
             State::Nobody => format!("Start the agent of Key Manager again:\n\n{RESTART}"),
-        }
+        };
+        steps + &ssh
     }
 }
 
@@ -171,8 +189,14 @@ impl fmt::Display for Plan {
 
 /// Describes whether `gpg` uses our agent.
 pub fn describe(status: &GnupgStatus) -> String {
-    match &status.problem {
-        None => format!("`gpg` uses this agent, at {}", status.socket.display()),
-        Some(problem) => format!("`gpg` does not use this agent: {problem}"),
+    match (&status.problem, &status.extra_problem) {
+        (Some(problem), _) => format!("`gpg` does not use this agent: {problem}"),
+        (None, extra) => {
+            let mut text = format!("`gpg` uses this agent, at {}", status.socket.display());
+            if let Some(problem) = extra {
+                text += &format!("\n`gpg` on other computers cannot use it: {problem}");
+            }
+            text
+        }
     }
 }

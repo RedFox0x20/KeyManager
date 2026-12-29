@@ -9,6 +9,8 @@ use crate::protocol::OtherAgent;
 use crate::wire::{self, Identity, REQUEST_IDENTITIES, SUCCESS};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -38,16 +40,30 @@ async fn exchange(stream: &mut Stream, message: &[u8]) -> io::Result<Vec<u8>> {
         .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
 }
 
-#[derive(Debug)]
+/// Opens a connection to an agent.
+pub type Reach =
+    Box<dyn Fn() -> Pin<Box<dyn Future<Output = io::Result<Stream>> + Send>> + Send + Sync>;
+
+/// An agent that runs behind ours, because ours has taken its place.
+pub struct Behind {
+    /// The socket at which it would listen otherwise. Nobody listens there now.
+    pub name: PathBuf,
+    pub open: Reach,
+}
+
 struct Other {
     socket: PathBuf,
+    behind: Option<Arc<Behind>>,
     /// Kept, since agents remember for whom a connection was opened.
     stream: Option<Stream>,
 }
 
 impl Other {
     async fn open(&self, bindings: &[Vec<u8>]) -> io::Result<Stream> {
-        let mut stream = open(&self.socket).await?;
+        let mut stream = match &self.behind {
+            Some(behind) => (behind.open)().await?,
+            None => open(&self.socket).await?,
+        };
         for binding in bindings {
             // Agents that do not know this message refuse it. OpenSSH then
             // refuses keys that need it.
@@ -84,7 +100,7 @@ impl Other {
 }
 
 /// Connections to the other agents, on behalf of one connection to ours.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Others {
     agents: Vec<Other>,
     /// Messages that tell for whom the connection was opened.
@@ -96,7 +112,7 @@ pub struct Others {
 
 impl Others {
     /// Takes over a changed list.
-    pub fn choose(&mut self, sockets: &[PathBuf]) {
+    pub fn choose(&mut self, sockets: &[PathBuf], behind: Option<&Arc<Behind>>) {
         if self.closed {
             self.agents.clear();
         } else if !self.agents.iter().map(|a| &a.socket).eq(sockets) {
@@ -104,6 +120,7 @@ impl Others {
                 .iter()
                 .map(|socket| Other {
                     socket: socket.clone(),
+                    behind: behind.filter(|behind| behind.name == *socket).cloned(),
                     stream: None,
                 })
                 .collect();

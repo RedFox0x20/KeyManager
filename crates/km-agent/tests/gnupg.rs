@@ -10,10 +10,11 @@ use km_agent::server::{self, Offer, Preferences, Setup};
 use km_core::algorithm::PgpProfile;
 use km_pgp::edit;
 use km_pgp::store::KeyStore;
+use km_platform::fs::create_private_dir;
 use km_testkit::{Sandbox, find_tool, have_tools};
 use secrecy::SecretString;
-use std::io::{BufRead as _, BufReader, Write as _};
-use std::os::unix::net::UnixStream;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,6 +80,14 @@ impl Agent {
     }
 
     fn with_cards(prepare: impl FnOnce(&Sandbox) -> Option<ReadCards>) -> Self {
+        Self::launch(prepare, Ok)
+    }
+
+    /// `change` can spoil the setup.
+    fn launch(
+        prepare: impl FnOnce(&Sandbox) -> Option<ReadCards>,
+        change: impl FnOnce(gnupg::Setup) -> Result<gnupg::Setup, gnupg::Broken>,
+    ) -> Self {
         let sandbox = Sandbox::new();
         let cards = prepare(&sandbox);
         let (socket, extra) = (
@@ -92,19 +101,20 @@ impl Agent {
             socket: sandbox.path().join("run/agent.sock"),
             passed: None,
             openpgp: keys.clone(),
-            others: Vec::new(),
+            others: vec![place(&sandbox, "agent-ssh-socket")],
             offers: Box::new(move || offers(&keys)),
             devices: None,
             cards,
-            gnupg: Some(gnupg::Setup {
+            gnupg: Some(change(gnupg::Setup {
                 socket: socket.clone(),
                 extra: Some(extra.clone()),
+                ssh: Some(place(&sandbox, "agent-ssh-socket")),
                 passed: [None, None],
                 directory: sandbox.path().join("run/gnupg"),
                 // It is told by its environment where the sandbox is.
                 program: wrap(&sandbox),
                 home: None,
-            }),
+            })),
             approver: Arc::clone(&user) as Arc<dyn Approver>,
             preferences: Box::new(Preferences::default),
         };
@@ -424,14 +434,15 @@ fn agent_of_gnupg_is_not_pushed_aside() {
         offers: Box::new(Vec::new),
         devices: None,
         cards: None,
-        gnupg: Some(gnupg::Setup {
+        gnupg: Some(Ok(gnupg::Setup {
             socket: first.socket.clone(),
             extra: None,
+            ssh: None,
             passed: [None, None],
             directory: first.sandbox.path().join("run/second"),
             program: PathBuf::from("/nonexistent"),
             home: None,
-        }),
+        })),
         approver: Arc::new(User::default()),
         preferences: Box::new(Preferences::default),
     };
@@ -447,6 +458,90 @@ fn agent_of_gnupg_is_not_pushed_aside() {
     second.stop().unwrap();
     thread.join().unwrap();
     first.signs(&id);
+}
+
+#[test]
+fn gpg_works_although_the_socket_for_others_is_taken() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let mut other = None;
+    let agent = Agent::launch(
+        |_| None,
+        |setup| {
+            let extra = setup.extra.as_ref().unwrap();
+            create_private_dir(extra.parent().unwrap()).unwrap();
+            other = Some(UnixListener::bind(extra).unwrap());
+            Ok(setup)
+        },
+    );
+    agent.signs(&agent.generate());
+    let status = agent.client().status().unwrap().gnupg.unwrap();
+    assert_eq!(status.problem, None);
+    assert!(status.extra_problem.is_some(), "{status:?}");
+}
+
+#[test]
+fn programs_learn_that_the_agent_cannot_help() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::launch(
+        |_| None,
+        |setup| {
+            let extra = setup.extra.unwrap();
+            create_private_dir(extra.parent().unwrap()).unwrap();
+            let passed = [&setup.socket, &extra].map(|path| UnixListener::bind(path).ok());
+            let problem = "no\nGnuPG".to_owned();
+            Err(gnupg::Broken { passed, problem })
+        },
+    );
+    let status = agent.client().status().unwrap().gnupg.unwrap();
+    assert_eq!(status.problem.as_deref(), Some("no\nGnuPG"));
+    assert_eq!(status.socket, agent.socket);
+    for socket in [&agent.socket, &agent.extra] {
+        let stream = UnixStream::connect(socket).unwrap();
+        let patience = Some(Duration::from_secs(10));
+        stream.set_read_timeout(patience).unwrap();
+        let mut answer = String::new();
+        BufReader::new(stream).read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("ERR ") && answer.ends_with("no GnuPG\n"));
+    }
+}
+
+#[test]
+fn ssh_keys_of_gnupg_are_reached_through_us() {
+    if !have_tools(&TOOLS) || !have_tools(&["ssh-add", "ssh-keygen"]) {
+        return;
+    }
+    let agent = Agent::start();
+    let id = "--passphrase EMPTY --quick-generate-key Theirs ed25519 auth never";
+    agent.gpg(id, b"");
+    let grip = agent.gpg("--with-colons --with-keygrip -K Theirs", b"");
+    let grip = String::from_utf8(grip).unwrap();
+    let grip = grip.lines().find_map(|line| line.strip_prefix("grp:"));
+    let grip = grip.unwrap().trim_matches(':').to_owned();
+    agent.sandbox.write("sshcontrol", format!("{grip} 0\n"));
+    let ssh = |tool: &str, arguments: &str| {
+        let mut command = agent.sandbox.command(tool);
+        command
+            .env("SSH_AUTH_SOCK", agent.sandbox.path().join("run/agent.sock"))
+            .args(arguments.split(' '))
+            .stdin(std::process::Stdio::null());
+        command.output().unwrap()
+    };
+    let listed = ssh("ssh-add", "-L");
+    assert!(listed.status.success(), "{listed:?}");
+    agent.sandbox.write("theirs.pub", &listed.stdout);
+    agent.sandbox.write("message", "hello");
+    let signed = ssh("ssh-keygen", "-Y sign -n git -f theirs.pub message");
+    assert!(signed.status.success(), "{signed:?}");
+    let status = agent.client().status().unwrap();
+    assert_eq!(status.others[0].keys, Some(1));
+    assert_eq!(
+        Some(&status.others[0].socket),
+        status.gnupg.unwrap().ssh.as_ref()
+    );
 }
 
 #[test]

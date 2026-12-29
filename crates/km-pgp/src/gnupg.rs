@@ -40,6 +40,8 @@ pub struct AgentPlace {
     pub socket: PathBuf,
     /// The socket for other computers.
     pub extra: PathBuf,
+    /// Where SSH programs look for it.
+    pub ssh: Option<PathBuf>,
     /// The program itself.
     pub program: PathBuf,
 }
@@ -132,6 +134,7 @@ impl Gnupg {
             Some(AgentPlace {
                 socket: find(&directories, "agent-socket", 1)?,
                 extra: find(&directories, "agent-extra-socket", 1)?,
+                ssh: find(&directories, "agent-ssh-socket", 1),
                 program: find(&components, "gpg-agent", 2)?,
             })
         };

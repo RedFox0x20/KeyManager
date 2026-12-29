@@ -9,9 +9,11 @@ use crate::gnupg;
 use crate::keys::{
     Held, LoadError, Secret, Source, id_of, key_pair, load, needs_device, on_card, sign_ssh,
 };
-use crate::others::Others;
+#[cfg(unix)]
+use crate::others::Reach;
+use crate::others::{Behind, Others};
 use crate::policy::{Approval, Approver, Policy, Purpose};
-use crate::protocol::{self, Command, GnupgStatus, Reply, Status, pack, unpack};
+use crate::protocol::{self, Command, Reply, Status, pack, unpack};
 #[cfg(unix)]
 use crate::socket::Socket;
 use crate::wire::{self, Identity};
@@ -36,7 +38,7 @@ use ssh_key::{Certificate, PrivateKey, PublicKey, Signature};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 #[cfg(unix)]
 use tokio::net::UnixListener as Listener;
@@ -118,7 +120,7 @@ pub struct Setup {
     pub offers: ReadOffers,
     /// Where to stand in for the agent of `GnuPG`, if at all.
     #[cfg(unix)]
-    pub gnupg: Option<crate::gnupg::Setup>,
+    pub gnupg: Option<Result<crate::gnupg::Setup, crate::gnupg::Broken>>,
     /// How to use security keys and PKCS#11 tokens. Without this, only another
     /// agent can use them.
     pub devices: Option<devices::Setup>,
@@ -689,7 +691,8 @@ impl Connection {
         if self.peer.stranger || self.shared.state().locked.is_some() {
             return None;
         }
-        self.others.choose(&self.shared.others());
+        let behind = self.shared.behind.get();
+        self.others.choose(&self.shared.others(), behind);
         Some(&mut self.others)
     }
 
@@ -997,16 +1000,21 @@ async fn interrupted() {
 /// Opens the sockets of `GnuPG`. A failure is no reason to do without the rest,
 /// so it is only remembered.
 #[cfg(unix)]
-async fn open_gnupg(setup: Option<gnupg::Setup>, shared: &Shared) -> Option<gnupg::Service> {
-    let setup = setup?;
-    let socket = setup.socket.clone();
-    let opened = gnupg::Service::open(setup).await;
-    let problem = opened.as_ref().err().map(|error| match error {
-        ServeError::AlreadyRunning => "the agent of GnuPG is running".to_owned(),
-        error => error.to_string(),
-    });
-    *shared.gnupg() = Some(GnupgStatus { socket, problem });
-    opened.ok()
+async fn open_gnupg(
+    setup: Option<Result<gnupg::Setup, gnupg::Broken>>,
+    shared: &Shared,
+) -> Option<gnupg::Service> {
+    let (service, status) = gnupg::Service::open(setup?).await;
+    *shared.gnupg() = Some(status);
+    if let Some((name, real)) = service.for_ssh() {
+        let open: Reach = Box::new(move || {
+            let real = Arc::clone(&real);
+            Box::pin(async move { real.ssh().await })
+        });
+        // Nobody has set it before.
+        let _ = shared.behind.set(Arc::new(Behind { name, open }));
+    }
+    Some(service)
 }
 
 /// Never ends.
@@ -1068,6 +1076,7 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
             offers,
             offered: Mutex::default(),
             gnupg: Mutex::default(),
+            behind: OnceLock::new(),
             misses_lock: AtomicBool::new(false),
             asking: tokio::sync::Mutex::default(),
             stop: Notify::new(),
@@ -1157,6 +1166,7 @@ mod tests {
             offers: Box::new(Vec::new),
             offered: Mutex::default(),
             gnupg: Mutex::default(),
+            behind: OnceLock::new(),
             misses_lock: AtomicBool::new(false),
             asking: tokio::sync::Mutex::default(),
             stop: Notify::new(),

@@ -5,13 +5,14 @@ use crate::cards::Cards;
 use crate::destination::Bindings;
 use crate::devices::Devices;
 use crate::keys::{self, Approved, Deadline, Held, LoadError, Secret, Source, State};
+use crate::others::Behind;
 use crate::policy::{Approval, Approver, Policy, Purpose, Request};
 use crate::protocol::GnupgStatus;
 use crate::server::{ReadOffers, ReadPreferences};
 use km_pgp::store::KeyStore;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
@@ -40,6 +41,8 @@ pub struct Shared {
     pub offered: Mutex<Option<Instant>>,
     /// Whether we stand in for the agent of `GnuPG`, and with what success.
     pub gnupg: Mutex<Option<GnupgStatus>>,
+    /// The agent of `GnuPG` for SSH programs, if ours has taken its place.
+    pub behind: OnceLock<Arc<Behind>>,
     /// Whether the last attempt to find out about the screen lock failed.
     pub misses_lock: AtomicBool,
     /// Held while the user is asked, so that questions come one by one.
