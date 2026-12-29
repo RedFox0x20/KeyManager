@@ -436,10 +436,9 @@ fn join(socket: Option<&Path>, cx: &Context) -> Result<()> {
     if Client::connect(&socket).is_err() && !stands_in_at(&socket, cx) {
         bail!("no agent answers at {}", socket.display());
     }
-    let mut settings = Settings::load(&cx.paths)?;
-    if settings.agent.add(&socket) {
-        settings.save(&cx.paths)?;
-    }
+    Settings::update(&cx.paths, |settings| {
+        settings.agent.add(&socket);
+    })?;
     tell_agent(cx, |client| client.join(&socket))?;
     let socket = socket.display().to_string();
     record(&cx.paths, "Joined another SSH agent", &socket);
@@ -448,13 +447,14 @@ fn join(socket: Option<&Path>, cx: &Context) -> Result<()> {
 }
 
 fn leave(socket: &Path, cx: &Context) -> Result<()> {
-    let mut settings = Settings::load(&cx.paths)?;
-    let before = settings.agent.join.len();
-    settings.agent.join.retain(|known| known != socket);
-    if settings.agent.join.len() == before {
+    let mut is_known = false;
+    Settings::update(&cx.paths, |settings| {
+        is_known = settings.agent.join.iter().any(|known| known == socket);
+        settings.agent.join.retain(|known| known != socket);
+    })?;
+    if !is_known {
         bail!("the settings do not name {}", socket.display());
     }
-    settings.save(&cx.paths)?;
     tell_agent(cx, |client| client.leave(socket))?;
     let socket = socket.display().to_string();
     record(&cx.paths, "Left another SSH agent", &socket);

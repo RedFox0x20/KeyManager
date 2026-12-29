@@ -116,11 +116,7 @@ pub fn copy_keys(paths: &Paths, plan: &Plan) -> Result<()> {
 
 /// Changes the setting.
 pub fn set(paths: &Paths, on: bool) -> Result<()> {
-    let mut settings = Settings::load(paths)?;
-    if settings.agent.gnupg != on {
-        settings.agent.gnupg = on;
-        settings.save(paths)?;
-    }
+    Settings::update(paths, |settings| settings.agent.gnupg = on)?;
     Ok(())
 }
 

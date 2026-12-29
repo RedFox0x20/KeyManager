@@ -32,9 +32,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::below(dir.path());
         record(&paths, "Created a key", "one");
-        let mut settings = Settings::default();
-        settings.activity.enabled = false;
-        settings.save(&paths).unwrap();
+        Settings::update(&paths, |settings| settings.activity.enabled = false).unwrap();
         record(&paths, "Created a key", "two");
         let entries = Log::new(paths.activity_log()).entries().unwrap();
         assert_eq!(entries.len(), 1);

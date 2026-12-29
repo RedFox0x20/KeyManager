@@ -51,7 +51,8 @@ them, and a frame shows where you are. Controls have names for screen readers.
 
 ## The settings file
 
-`keymanager settings --path` prints where it is. You can edit it while the program is closed:
+`keymanager settings --path` prints where it is. An open window takes over what you change there,
+or on the command line, when you come back to it:
 
 ```toml
 terminal = "kitty"
@@ -78,7 +79,8 @@ help = ""                # no shortcut
 `keymanager settings` prints all settings in use. If the file has a mistake, the program says
 so and does not overwrite it.
 
-The program writes only settings that differ from the defaults.
+When you change a setting in the program, it writes only that one, and removes it from the file
+if it is the default again. Comments in the file get lost then.
 
 ### Defaults for others
 
