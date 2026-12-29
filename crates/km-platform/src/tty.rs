@@ -276,8 +276,8 @@ impl Tty {
     }
 
     /// Shows a text and waits for a line. Returns `None` when no answer comes in
-    /// time, or soon after `withdrawn` is set. What was typed before the question does not count, and an answer that
-    /// was not finished is thrown away.
+    /// time, or soon after `withdrawn` is set. What was typed before the question
+    /// does not count, and an answer that was not finished is thrown away.
     ///
     /// # Errors
     /// Fails when the terminal is gone, or with [`io::ErrorKind::ResourceBusy`]
