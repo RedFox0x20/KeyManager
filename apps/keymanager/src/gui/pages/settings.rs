@@ -27,6 +27,8 @@ pub struct SettingsPage {
     refused: bool,
     /// Whether to scroll to the shortcuts.
     find_shortcuts: bool,
+    /// Whether the user is typing a value that is not complete yet.
+    is_typing: bool,
     search: String,
     theme_name: String,
     theme_file: FileField,
@@ -35,6 +37,11 @@ pub struct SettingsPage {
 }
 
 impl SettingsPage {
+    /// Whether to wait with saving, because the user is typing a value.
+    pub const fn is_typing(&self) -> bool {
+        self.is_typing
+    }
+
     /// Whether the next key press is for a new shortcut.
     pub const fn is_recording(&self) -> bool {
         self.recording.is_some()
@@ -70,7 +77,9 @@ impl SettingsPage {
         ui.add_space(4.0);
         card(ui, "Agent", |ui| agent(ui, &mut settings.agent));
         ui.add_space(4.0);
-        card(ui, "Terminal", |ui| terminal(ui, &mut settings.terminal));
+        card(ui, "Terminal", |ui| {
+            self.is_typing = terminal(ui, &mut settings.terminal);
+        });
         ui.add_space(4.0);
         card(ui, "Activity log", |ui| {
             let text = "Remember what this program did, on this computer only";
@@ -403,13 +412,16 @@ fn agent(ui: &mut Ui, agent: &mut Agent) {
     ui.checkbox(&mut agent.offer_keys, text);
 }
 
-fn terminal(ui: &mut Ui, terminal: &mut Option<String>) {
+/// Returns whether the user is typing the command.
+fn terminal(ui: &mut Ui, terminal: &mut Option<String>) -> bool {
     let mut text = terminal.clone().unwrap_or_default();
     let label = "Command that opens a terminal and runs the program after it";
-    if text_field(ui, label, &mut text, "Found automatically").changed() {
+    let field = text_field(ui, label, &mut text, "Found automatically");
+    if field.changed() {
         *terminal = (!text.trim().is_empty()).then_some(text);
     }
     ui.label(egui::RichText::new("For example: kitty, foot, or alacritty -e").weak());
+    field.has_focus()
 }
 
 fn appearance(ui: &mut Ui, appearance: &mut Appearance, usual: &Appearance) {
