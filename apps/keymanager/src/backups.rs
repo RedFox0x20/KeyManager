@@ -135,16 +135,25 @@ fn with_records(backup: &Backup, items: &[String]) -> Vec<String> {
     all
 }
 
-/// Describes a share in one line, and gives its text in the next one.
-pub fn describe_share(share: &Share, count: Option<usize>) -> Zeroizing<String> {
-    let of = count.map_or_else(String::new, |count| format!(" of {count}"));
-    Zeroizing::new(format!(
-        "Share {}{of}, set {}. Any {} shares are enough.\n{}\n",
-        share.number(),
-        share.set(),
-        share.threshold(),
-        share.to_text().expose_secret()
-    ))
+/// Describes each of these shares in one line, and gives its text in the next
+/// one.
+pub fn share_text(shares: &[Share]) -> Zeroizing<String> {
+    let count = shares.len();
+    let texts: Vec<_> = shares
+        .iter()
+        .map(|share| {
+            let head = format!(
+                "Share {} of {count}, set {}. Any {} shares are enough.\n",
+                share.number(),
+                share.set(),
+                share.threshold()
+            );
+            Zeroizing::new([&head, share.to_text().expose_secret(), "\n"].concat())
+        })
+        .collect();
+    // Putting everything together at once leaves no copies in memory.
+    let texts: Vec<_> = texts.iter().map(|text| text.as_str()).collect();
+    Zeroizing::new(texts.join("\n"))
 }
 
 /// Gets a passphrase back from texts with shares.
@@ -207,8 +216,46 @@ pub enum PaperKey {
     File(PathBuf),
 }
 
+/// Refuses to replace the file that is being read.
+pub fn refuse_same(input: &Path, output: &Path) -> Result<()> {
+    if is_same_file(input, output) {
+        bail!(
+            "{} would be replaced by its own copy; choose another name for the output",
+            output.display()
+        );
+    }
+    Ok(())
+}
+
+/// Writes a page with one secret key into a file for printing. Returns what to
+/// be careful about.
+pub fn print_key(
+    paths: &Paths,
+    key: &PaperKey,
+    output: &Path,
+    replace: bool,
+) -> Result<Option<String>> {
+    match key {
+        PaperKey::Ssh(name) => {
+            let key = km_ssh::store::KeyStore::new(paths.ssh()).get(name)?;
+            refuse_same(&key.path, output)?;
+        }
+        PaperKey::File(file) => refuse_same(file, output)?,
+        // The key has several files, so none in their folder may be replaced.
+        PaperKey::Pgp(_) => {
+            for file in std::fs::read_dir(paths.openpgp())? {
+                refuse_same(&file?.path(), output)?;
+            }
+        }
+    }
+    let page = key_page(paths, key)?;
+    let warning = page.warning.clone();
+    write_paper(paths, &[page], output, replace)?;
+    Ok(warning)
+}
+
 /// Makes a page with one secret key.
-pub fn key_page(paths: &Paths, key: &PaperKey) -> Result<Page> {
+fn key_page(paths: &Paths, key: &PaperKey) -> Result<Page> {
     let (title, text, protected) = match key {
         PaperKey::Ssh(name) => {
             let entry = km_ssh::store::KeyStore::new(paths.ssh()).get(name)?;
@@ -231,9 +278,11 @@ pub fn key_page(paths: &Paths, key: &PaperKey) -> Result<Page> {
             (format!("Secret key {}", printable(&name)), text, protected)
         }
     };
-    let clean: Vec<_> = text.lines().map(str::trim_end).collect();
-    let mut secret = Zeroizing::new(clean.join("\n"));
-    secret.push('\n');
+    let clean: Vec<_> = text
+        .lines()
+        .flat_map(|line| [line.trim_end(), "\n"])
+        .collect();
+    let secret = Zeroizing::new(clean.concat());
     if paper::read_listing(&paper::listing(&secret)).ok().as_ref() != Some(&secret) {
         bail!("this file contains text that cannot be typed from paper");
     }
@@ -287,19 +336,22 @@ pub fn write_paper(paths: &Paths, pages: &[Page], file: &Path, replace: bool) ->
 /// that nobody confirmed, among those that ssh uses.
 pub fn type_in(paths: &Paths, typed: &str, file: &Path, replace: bool) -> Result<bool> {
     let text = paper::read_listing(typed)?;
-    let own = own::own_ssh(paths)?;
-    write_private(file, text.as_bytes(), existing(replace))?;
-    let keys = km_ssh::store::KeyStore::new(paths.ssh()).list()?;
-    let new = keys.iter().find(|key| {
-        key.private != PrivatePart::Missing && is_same_file(&paths.ssh().join(&key.name), file)
-    });
-    let doubtful = new.filter(|key| !own.contains(&key.fingerprint));
-    if let Some(key) = doubtful {
-        own::doubt_ssh(paths, key)?;
-    }
+    let store = km_ssh::store::KeyStore::new(paths.ssh());
+    let key_here = || -> Result<_> {
+        let mut keys = store.list()?.into_iter();
+        Ok(keys.find(|key| is_same_file(&key.path, file)))
+    };
+    let mut fingerprints = Vec::new();
+    fingerprints.extend(km_ssh::key::fingerprint(text.as_bytes()).ok());
+    // Older formats are listed with the public key next to them.
+    fingerprints.extend(key_here()?.map(|key| key.fingerprint));
+    own::with_doubt(paths, &fingerprints, || {
+        Ok(write_private(file, text.as_bytes(), existing(replace))?)
+    })?;
     let subject = file.display().to_string();
     activity::record(paths, "Typed in a key from paper", &subject);
-    Ok(doubtful.is_some())
+    let key = key_here()?.filter(|key| key.private != PrivatePart::Missing);
+    Ok(key.is_some_and(|key| !own::is_own_ssh(paths, &key.fingerprint)))
 }
 
 /// What to do with the file for printing.

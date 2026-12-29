@@ -4,16 +4,21 @@
 //! Only a request of the user may lead to a call of these functions, apart from
 //! those that look at the stored keys.
 
+use crate::activity;
 use crate::messages::printable;
-use anyhow::Result;
-use km_hardware::card::{CardError, CardInfo, CardSource, OpenCard, Pin, Readers, Slot};
+use crate::own::{self, PGP_HINT};
+use anyhow::{Context as _, Result, bail};
+use km_hardware::card::{
+    self, CardError, CardInfo, CardSource, NewCardKey, OpenCard, Pin, Readers, Slot,
+};
 use km_hardware::card_key::{self, TouchNow};
-use km_hardware::fido::{Prompts, SecurityKeys, is_security_key};
+use km_hardware::fido::{Loaded, NewFidoKey, Prompts, SecurityKeys, is_security_key};
 use km_pgp::info::now;
 use km_pgp::message::{Opener, Sealed, Signer, signing_parts};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
+use km_platform::paths::Paths;
 use km_ssh::signature as ssh_signature;
-use km_ssh::store::SecurityKey;
+use km_ssh::store::{KeyEntry as SshKeyEntry, KeyStore as SshKeyStore, SecurityKey};
 use secrecy::SecretString;
 use std::io::Read;
 
@@ -181,6 +186,76 @@ pub fn sign_ssh(
     Ok(ssh_signature::sign(key, namespace, data)?)
 }
 
+/// Creates an SSH key on a security key.
+pub fn create_fido(
+    paths: &Paths,
+    program: &SecurityKeys,
+    new: &NewFidoKey,
+    passphrase: Option<&SecretString>,
+) -> Result<SshKeyEntry> {
+    let key = program.create(&SshKeyStore::new(paths.ssh()), new, passphrase)?;
+    activity::record(paths, "Created an SSH key on a security key", &key.name);
+    Ok(key)
+}
+
+/// Copies the keys that are stored on a security key into `~/.ssh`.
+pub fn load_fido(
+    paths: &Paths,
+    program: &SecurityKeys,
+    passphrase: Option<&SecretString>,
+) -> Result<Vec<Loaded>> {
+    let loaded = program.load(&SshKeyStore::new(paths.ssh()), passphrase)?;
+    for key in loaded.iter().filter(|key| key.new) {
+        let action = "Loaded an SSH key from a security key";
+        activity::record(paths, action, &key.key.name);
+    }
+    // The device is here, and its PIN was right.
+    for key in &loaded {
+        own::claim_ssh(paths, &key.key.fingerprint)?;
+    }
+    Ok(loaded)
+}
+
+/// Uses a card for the stored public keys that belong to it. Returns what to
+/// tell the user about each of them.
+pub fn link(paths: &Paths, card: &CardInfo) -> Result<Vec<String>> {
+    let linked = card::link(card, &KeyStore::new(paths.openpgp()))?;
+    if linked.is_empty() {
+        bail!(
+            "no stored key belongs to this card; import its public key first, on the page OpenPGP \
+             keys or with `keymanager pgp import`"
+        );
+    }
+    let tell = |key: &KeyEntry| {
+        let name = key.info.name();
+        activity::record(paths, "Linked a key to a card", name);
+        let mut text = format!("Linked the key of {}.", printable(name));
+        if !key.own {
+            text.push_str(
+                " The card holds only an encryption subkey of it, which proves nothing. ",
+            );
+            text.push_str(PGP_HINT);
+        }
+        text
+    };
+    Ok(linked.iter().map(tell).collect())
+}
+
+/// Creates a key on a card and stores its public half.
+pub fn generate(
+    paths: &Paths,
+    card: &mut OpenCard,
+    admin: &Pin,
+    user: &Pin,
+    new: &NewCardKey,
+    touch_now: &TouchNow,
+) -> Result<KeyEntry> {
+    let key = card.generate(admin, user, new, &**touch_now)?;
+    let key = card::store_generated(&card.info()?, &key, &KeyStore::new(paths.openpgp()))?;
+    activity::record(paths, "Created a key on a card", key.info.name());
+    Ok(key)
+}
+
 /// A part of a key that can go to a card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Movable {
@@ -263,26 +338,49 @@ pub struct Move<'a> {
 /// Copies parts of a key to a card, and deletes each one here once the card
 /// has it, unless it has to stay. `info` describes the card before the move.
 pub fn move_to_card(
-    keys: &KeyStore,
+    paths: &Paths,
     card: &mut OpenCard,
     info: &CardInfo,
     admin: &Pin,
     request: &Move<'_>,
 ) -> Result<KeyEntry> {
+    let keys = KeyStore::new(paths.openpgp());
     let id = &request.key.info.fingerprint;
     let mut entry = request.key.clone();
-    for movable in request.parts {
+    let mut done = Vec::new();
+    let mut move_part = |movable: &Movable| -> Result<KeyEntry> {
         let Movable { slot, part, .. } = movable;
         let secret = keys.secret_part(id, part)?;
         card.upload(admin, *slot, secret, request.passphrase, request.replace)?;
-        entry = if request.keep || stays_here(info, movable) {
+        done.push(slot.to_string());
+        Ok(if request.keep || stays_here(info, movable) {
             // Whoever unlocks a key and has the card owns both.
             keys.claim(id)?
         } else {
             keys.move_to_card(id, &info.id, std::slice::from_ref(part))?
-        };
+        })
+    };
+    let mut result = Ok(());
+    for movable in request.parts {
+        match move_part(movable) {
+            Ok(changed) => entry = changed,
+            Err(error) => {
+                result = Err(error);
+                break;
+            }
+        }
     }
-    Ok(entry)
+    // Also after an error: some parts may be only on the card now.
+    if !done.is_empty() {
+        activity::record(paths, "Moved a key to a card", request.key.info.name());
+        result = result.with_context(|| {
+            format!(
+                "only the part for {} is on the card now",
+                done.join(" and ")
+            )
+        });
+    }
+    result.map(|()| entry)
 }
 
 /// Describes how an SSH key works together with a security key.

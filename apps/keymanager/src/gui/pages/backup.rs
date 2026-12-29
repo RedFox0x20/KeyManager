@@ -3,8 +3,8 @@
 use super::parts::{FileField, collect, output_box};
 use super::{Page, Shared};
 use crate::backups::{
-    self, PAPER_HINT, PaperKey, Target, combine_text, describe_share, key_page, passphrase_page,
-    share_pages, write_paper,
+    self, PAPER_HINT, PaperKey, Target, combine_text, passphrase_page, print_key, share_pages,
+    share_text, write_paper,
 };
 use crate::dates;
 use crate::gui::commands::Intent;
@@ -164,16 +164,11 @@ fn make(paths: &Paths, file: PathBuf, secrets: &Secrets, replace: bool) -> Resul
             Err(error) => format!("There are no pages to print: {error:#}."),
         });
     }
-    let mut text = Zeroizing::new(String::new());
-    if secrets.show_passphrase {
-        text.push_str(secrets.passphrase.expose_secret());
-    }
-    for share in &shares {
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(&describe_share(share, Some(shares.len())));
-    }
+    let text = if secrets.show_passphrase {
+        Zeroizing::new(secrets.passphrase.expose_secret().to_owned())
+    } else {
+        share_text(&shares)
+    };
     Ok(Made {
         file,
         files: created.files,
@@ -330,6 +325,7 @@ impl Backup {
         if let Some(file) = request.file {
             // A backup that is open already belongs to another file.
             self.opened = None;
+            self.opening = None;
             self.source.path = file.display().to_string();
         }
         let title = match request.intent {
@@ -650,8 +646,7 @@ impl Backup {
             let (paths, replace) = (shared.paths.clone(), self.replace_paper);
             let file = PathBuf::from(self.paper_file.trim());
             self.printing = Some(Task::spawn(ui.ctx(), move || {
-                let page = key_page(&paths, &key)?;
-                write_paper(&paths, &[page], &file, replace)
+                print_key(&paths, &key, &file, replace)
                     .with_context(|| format!("cannot make {}", file.display()))?;
                 Ok(format!("Wrote {}. {PAPER_HINT}", file.display()))
             }));

@@ -9,8 +9,8 @@ use crate::{activity, dates};
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use km_hardware::card::{
-    CardAlgorithm, CardError, CardInfo, NewCardKey, OpenCard, Pin, PinKind, Slot, Touch, link,
-    list, store_generated, tries,
+    CardAlgorithm, CardError, CardInfo, NewCardKey, OpenCard, Pin, PinKind, Slot, Touch, list,
+    tries,
 };
 use km_hardware::card_key::TouchNow;
 use km_hardware::fido::{FidoAlgorithm, NewFidoKey, Prompts};
@@ -445,7 +445,6 @@ impl Protection {
 }
 
 fn fido(command: &Fido, cx: &Context) -> Result<()> {
-    let store = SshKeyStore::new(cx.paths.ssh());
     let program = cards::security_keys(Prompts::Terminal)?;
     match command {
         Fido::Create {
@@ -460,7 +459,7 @@ fn fido(command: &Fido, cx: &Context) -> Result<()> {
             protection,
         } => {
             // Before the user types or touches anything.
-            store.check_new(name)?;
+            SshKeyStore::new(cx.paths.ssh()).check_new(name)?;
             let new = NewFidoKey {
                 name: name.clone(),
                 comment: comment.clone(),
@@ -484,26 +483,17 @@ fn fido(command: &Fido, cx: &Context) -> Result<()> {
             }
             let passphrase = protection.passphrase(cx)?;
             cx.message("Touch the security key when it blinks.");
-            let key = program.create(&store, &new, passphrase.as_ref())?;
-            activity::record(&cx.paths, "Created an SSH key on a security key", name);
+            let key = cards::create_fido(&cx.paths, &program, &new, passphrase.as_ref())?;
             super::ssh::print_key(&key, &cx.out)
         }
         Fido::Load { protection } => {
             let passphrase = protection.passphrase(cx)?;
             cx.message("Enter the PIN of the security key, and touch it when it blinks.");
-            let loaded = program.load(&store, passphrase.as_ref())?;
+            let loaded = cards::load_fido(&cx.paths, &program, passphrase.as_ref())?;
             for key in loaded.iter().filter(|key| !key.new) {
                 cx.message(&format!("{} is there already.", printable(&key.key.name)));
             }
-            for key in loaded.iter().filter(|key| key.new) {
-                let action = "Loaded an SSH key from a security key";
-                activity::record(&cx.paths, action, &key.key.name);
-            }
             let keys: Vec<_> = loaded.into_iter().map(|loaded| loaded.key).collect();
-            // The device is here, and its PIN was right.
-            for key in &keys {
-                crate::own::claim_ssh(&cx.paths, &key.fingerprint)?;
-            }
             super::ssh::print_keys(&keys, &cx.out)
         }
     }
@@ -565,23 +555,8 @@ fn pgp(command: &Pgp, cx: &Context) -> Result<()> {
 
 fn link_card(card: &CardChoice, cx: &Context) -> Result<()> {
     let (_, info) = open(card)?;
-    let linked = link(&info, &KeyStore::new(cx.paths.openpgp()))?;
-    if linked.is_empty() {
-        bail!(
-            "no stored key belongs to this card; import its public key first with `keymanager pgp \
-             import`"
-        );
-    }
-    for key in &linked {
-        let name = key.info.name();
-        activity::record(&cx.paths, "Linked a key to a card", name);
-        cx.message(&format!("Linked the key of {}.", printable(name)));
-        if !key.own {
-            cx.message(&format!(
-                "The card holds only an encryption subkey of it, which proves nothing. {}",
-                crate::own::PGP_HINT
-            ));
-        }
+    for message in cards::link(&cx.paths, &info)? {
+        cx.message(&message);
     }
     show(&info, cx)
 }
@@ -642,10 +617,7 @@ fn generate(command: &Pgp, cx: &Context) -> Result<()> {
         replace: *replace,
     };
     cx.message("The card makes the keys, which can take a few minutes with RSA.");
-    let key = card.generate(&admin, &user, &new, &*touch_now())?;
-    let info = card.info()?;
-    let key = store_generated(&info, &key, &KeyStore::new(cx.paths.openpgp()))?;
-    activity::record(&cx.paths, "Created a key on a card", key.info.name());
+    let key = cards::generate(&cx.paths, &mut card, &admin, &user, &new, &touch_now())?;
     cx.message(
         "This key exists only on the card: nobody can make a copy, and it is lost with the card.",
     );
@@ -730,8 +702,7 @@ fn move_key(command: &Pgp, cx: &Context) -> Result<()> {
         keep: *keep || stays,
         replace: *replace,
     };
-    let key = cards::move_to_card(&keys, &mut card, &info, &admin, &request)?;
-    activity::record(&cx.paths, "Moved a key to a card", key.info.name());
+    let key = cards::move_to_card(&cx.paths, &mut card, &info, &admin, &request)?;
     for slot in slots {
         cx.message(&format!("The card has the {slot} key."));
     }

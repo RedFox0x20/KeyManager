@@ -249,13 +249,17 @@ impl Manifest {
         progress: &Progress,
     ) -> Result<Vec<Checked>, Error> {
         let mut results = BTreeMap::new();
-        let mut listed = Vec::new();
+        let (mut listed, mut odd) = (Vec::new(), Vec::new());
         for item in walk(base)? {
             if item.metadata.is_dir() {
                 continue;
             }
-            let path = portable(&item.path);
-            let name = path.unwrap_or_else(|| item.path.to_string_lossy().into_owned());
+            let Some(name) = portable(&item.path) else {
+                // The list cannot name it. As text, it may look like a file that
+                // is listed, whose result must stay.
+                odd.push(item.path.to_string_lossy().into_owned());
+                continue;
+            };
             if belongs_to_manifest(&name, manifest) {
                 continue;
             }
@@ -280,8 +284,10 @@ impl Manifest {
         for name in self.files.keys() {
             results.entry(name.clone()).or_insert(State::Missing);
         }
+        let odd = odd.into_iter().map(|path| (path, State::Additional));
         Ok(results
             .into_iter()
+            .chain(odd)
             .map(|(path, state)| Checked { path, state })
             .collect())
     }
@@ -411,5 +417,25 @@ mod tests {
             states(&manifest, base)[0],
             ("app".to_owned(), State::Changed)
         );
+    }
+
+    /// Shown as text, both names look the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_with_an_odd_name_does_not_hide_a_changed_one() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        fs::write(base.join("a\u{fffd}"), "app").unwrap();
+        let manifest = create(base, &[base.to_owned()]).unwrap();
+        fs::write(base.join("a\u{fffd}"), "changed").unwrap();
+        let odd = base.join(std::ffi::OsStr::from_bytes(b"a\xff"));
+        if fs::write(odd, "app").is_err() {
+            // This disk stores only names that are text.
+            return;
+        }
+        let found = states(&manifest, base);
+        assert!(found.contains(&("a\u{fffd}".to_owned(), State::Changed)));
+        assert!(found.iter().any(|(_, state)| *state == State::Additional));
     }
 }

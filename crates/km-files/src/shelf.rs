@@ -126,12 +126,21 @@ impl Shelf {
         self.read(name, "key")
     }
 
+    /// Fails when the name is unusable, or a file of a key has it.
+    pub fn check_free(&self, name: &str) -> Result<(), Error> {
+        for extension in ["pub", "key"] {
+            // Also sees links that lead nowhere.
+            if self.file(name, extension)?.symlink_metadata().is_ok() {
+                return Err(Error::Exists(name.to_owned()));
+            }
+        }
+        Ok(())
+    }
+
     /// Stores a new key.
     pub fn save(&self, name: &str, public: &str, private: Option<&str>) -> Result<(), Error> {
+        self.check_free(name)?;
         let (public_file, private_file) = (self.file(name, "pub")?, self.file(name, "key")?);
-        if public_file.exists() || private_file.exists() {
-            return Err(Error::Exists(name.to_owned()));
-        }
         create_private_dir(&self.dir).map_err(at(&self.dir))?;
         if let Some(private) = private {
             write_private(&private_file, private.as_bytes(), Existing::Keep)?;
@@ -187,6 +196,17 @@ mod tests {
         let damaged: Vec<_> = listing.damaged.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(damaged, ["bad", "orphan"]);
         assert!(matches!(listing.damaged[1].reason, Error::NoPublicKey(_)));
+    }
+
+    #[test]
+    fn name_of_a_private_key_alone_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("orphan.key"), "private").unwrap();
+        let ages = crate::identities::Identities::new(dir.path());
+        assert!(matches!(ages.check_free("orphan"), Err(Error::Exists(_))));
+        let keys = crate::minisign::Keys::new(dir.path());
+        assert!(matches!(keys.check_free("orphan"), Err(Error::Exists(_))));
+        assert!(keys.check_free("other").is_ok());
     }
 
     #[test]

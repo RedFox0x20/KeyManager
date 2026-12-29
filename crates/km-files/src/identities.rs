@@ -2,7 +2,7 @@
 
 use crate::age::{Algorithm, Audience, Identity, Opener, Recipient, Sealed, encrypt, is_encrypted};
 use crate::error::Error;
-use crate::shelf::{Listing, PrivatePart, Shelf, check_name};
+use crate::shelf::{Listing, PrivatePart, Shelf};
 use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretString};
 use std::path::PathBuf;
@@ -64,12 +64,13 @@ fn unlock(text: &str, passphrase: Option<&SecretString>) -> Result<Identity, Err
 }
 
 fn describe(identity: &Identity) -> Zeroizing<String> {
-    Zeroizing::new(format!(
-        "# created: {}\n# public key: {}\n{}\n",
+    let head = format!(
+        "# created: {}\n# public key: {}\n",
         Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ"),
         identity.recipient(),
-        identity.to_text().expose_secret()
-    ))
+    );
+    // Text that grows would leave a copy of the key in memory.
+    Zeroizing::new([&head, identity.to_text().expose_secret(), "\n"].concat())
 }
 
 impl Identities {
@@ -153,12 +154,7 @@ impl Identities {
     /// # Errors
     /// Fails when the name is unusable or taken.
     pub fn check_free(&self, name: &str) -> Result<(), Error> {
-        check_name(name)?;
-        match self.0.public(name) {
-            Ok(_) => Err(Error::Exists(name.to_owned())),
-            Err(Error::NotFound(_)) => Ok(()),
-            Err(error) => Err(error),
-        }
+        self.0.check_free(name)
     }
 
     /// Creates a key.

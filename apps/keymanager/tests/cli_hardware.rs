@@ -201,6 +201,28 @@ fn an_imported_public_key_is_linked_to_its_card() {
     home.ok(&["verify", "note.asc"]);
 }
 
+/// Anyone can add the encryption subkey of somebody else to a key.
+#[test]
+fn a_card_with_only_the_encryption_subkey_does_not_prove_whose_key_it_is() {
+    let home = Home::new();
+    let pw = ["--passphrase-file", "pw"];
+    let generate = ["pgp", "generate", NAME, "--algorithm", "gnupg-compatible"];
+    home.ok(&[&generate[..], &pw].concat());
+    let public = home.ok(&["pgp", "export", "Alice"]);
+    let move_it = ["--yes", "hardware", "pgp", "move", "Alice"];
+    let decryption = ["--slot", "decryption", "--admin-pin-file", "admin"];
+    home.ok(&[&move_it[..], &decryption, &pw].concat());
+    // Another computer knows nothing about the key.
+    let other = Home::new();
+    other.write("card.json", home.read("card.json"));
+    other.write("alice.asc", public);
+    other.ok(&["pgp", "import", "alice.asc"]);
+    let output = other.run(&["hardware", "pgp", "link"]);
+    assert!(output.status.success(), "{output:?}");
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("proves nothing"), "{message}");
+}
+
 #[test]
 fn pins_name_and_touch_can_be_changed() {
     let home = Home::with_card_key();
@@ -327,6 +349,9 @@ fn the_page_creates_a_key_on_the_card_after_a_click() {
         "click:Create key",
     ]);
     assert!(home.card()["keys"][2]["stored_key"].is_string());
+    // The record says which key it was, as that of the command does.
+    let log = String::from_utf8(home.ok(&["log", "show"])).unwrap();
+    assert!(log.contains("Carol"), "{log}");
 }
 
 #[test]

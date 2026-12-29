@@ -4,8 +4,8 @@ use super::output::lines;
 use super::passphrase::Source;
 use super::{Context, Exit};
 use crate::backups::{
-    self, PAPER_HINT, PaperKey, Parts, Target, combine_text, describe_share, key_page,
-    passphrase_page, share_pages, write_paper,
+    self, PAPER_HINT, PaperKey, Parts, Target, combine_text, passphrase_page, print_key,
+    refuse_same, share_pages, share_text, write_paper,
 };
 use crate::dates;
 use crate::messages::printable;
@@ -15,9 +15,8 @@ use clap::{ArgGroup, Args, Subcommand};
 use km_backup::archive::{Backup, Entry, Places, Skipped, State, default_name};
 use km_backup::shares::{Share, ShareError, combine, split};
 use km_backup::{RECOVERY_TEXT, paper, passphrase};
-use km_platform::fs::is_same_file;
 use secrecy::{ExposeSecret, SecretString};
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use std::fmt::Write as _;
 use std::io::{BufRead, Read, Write as _};
 use std::path::{Path, PathBuf};
@@ -162,7 +161,12 @@ struct ShareRow {
     number: u8,
     threshold: u8,
     set: String,
-    text: String,
+    #[serde(serialize_with = "expose")]
+    text: SecretString,
+}
+
+fn expose<S: Serializer>(text: &SecretString, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(text.expose_secret())
 }
 
 #[derive(Serialize)]
@@ -211,23 +215,17 @@ fn rows(shares: &[Share]) -> Vec<ShareRow> {
         number: share.number(),
         threshold: share.threshold(),
         set: share.set().to_string(),
-        text: share.to_text().expose_secret().to_owned(),
+        text: share.to_text(),
     };
     shares.iter().map(row).collect()
 }
 
-fn share_text(shares: &[Share]) -> Zeroizing<String> {
-    let texts = shares.iter().map(|s| describe_share(s, Some(shares.len())));
-    let mut all = Zeroizing::new(String::new());
-    for text in texts {
-        all.push_str(&text);
-        all.push('\n');
-    }
-    all
-}
+/// Room for what people type. Text that grows leaves copies of a secret in
+/// memory.
+const TYPED: usize = 64 * 1024;
 
 fn read(file: &Path) -> Result<Zeroizing<String>> {
-    let mut text = Zeroizing::new(String::new());
+    let mut text = Zeroizing::new(String::with_capacity(TYPED));
     if file == Path::new("-") {
         std::io::stdin().read_to_string(&mut text)
     } else {
@@ -271,12 +269,9 @@ fn type_shares(cx: &Context) -> Result<SecretString> {
 }
 
 fn read_shares(files: &[PathBuf]) -> Result<SecretString> {
-    let mut text = Zeroizing::new(String::new());
-    for file in files {
-        text.push_str(&read(file)?);
-        text.push_str("\n\n");
-    }
-    combine_text(&text)
+    let texts: Vec<_> = files.iter().map(|file| read(file)).collect::<Result<_>>()?;
+    let texts: Vec<_> = texts.iter().map(|text| text.as_str()).collect();
+    combine_text(&Zeroizing::new(texts.join("\n\n")))
 }
 
 impl Unlock {
@@ -461,7 +456,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Passphrase => {
             let passphrase = passphrase::generate();
             let text = passphrase.expose_secret();
-            cx.out.print(text, &format!("{text}\n"))?;
+            cx.out.print(text, &Zeroizing::new([text, "\n"].concat()))?;
         }
         Command::Split {
             parts,
@@ -486,7 +481,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 read_shares(files)?
             };
             let text = passphrase.expose_secret();
-            cx.out.print(text, &format!("{text}\n"))?;
+            cx.out.print(text, &Zeroizing::new([text, "\n"].concat()))?;
         }
         Command::Paper(args) => {
             let key = match (&args.ssh, &args.pgp, &args.file) {
@@ -495,14 +490,9 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 (_, _, Some(file)) => PaperKey::File(file.clone()),
                 _ => bail!("choose a key"),
             };
-            if let PaperKey::File(file) = &key {
-                refuse_same(file, &args.output)?;
+            if let Some(warning) = print_key(&cx.paths, &key, &args.output, args.force)? {
+                cx.message(&warning);
             }
-            let page = key_page(&cx.paths, &key)?;
-            if let Some(warning) = &page.warning {
-                cx.message(warning);
-            }
-            write_paper(&cx.paths, &[page], &args.output, args.force)?;
             cx.out.path(&args.output)?;
             cx.message(PAPER_HINT);
         }
@@ -526,15 +516,4 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Explain => cx.out.print(RECOVERY_TEXT, RECOVERY_TEXT)?,
     }
     Ok(Exit::Success)
-}
-
-/// Refuses to replace the file that is being read.
-fn refuse_same(input: &Path, output: &Path) -> Result<()> {
-    if is_same_file(input, output) {
-        bail!(
-            "{} would be replaced by its own copy; choose another name for the output",
-            output.display()
-        );
-    }
-    Ok(())
 }
