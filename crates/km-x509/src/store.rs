@@ -220,6 +220,16 @@ impl Store {
             self.save_key(name, key, passphrase)?;
         }
         self.save_chain(name, chain)
+            .inspect_err(|_| self.discard_key(name))
+    }
+
+    /// Removes a new key after the rest could not be stored. Otherwise the name
+    /// would be taken by something that is of no use.
+    pub(crate) fn discard_key(&self, name: &str) {
+        if let Ok(directory) = self.directory(name) {
+            // The first error is the one to report.
+            let _ = std::fs::remove_file(directory.join(KEY));
+        }
     }
 
     /// Stores a new private key in PKCS#8 form.
@@ -433,6 +443,22 @@ mod tests {
         assert!(store.replace("web", &new, None, "chain").is_err());
         let text = store.read("web", KEY).unwrap().unwrap();
         assert_eq!(*decrypt_key(&text, None).unwrap(), old);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_without_its_certificate_does_not_stay_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        std::fs::create_dir(dir.path().join("web")).unwrap();
+        // Leads nowhere, so that the certificate cannot be written.
+        let link = dir.path().join("web/certificate.pem");
+        std::os::unix::fs::symlink("missing/file", link).unwrap();
+        let key = generate_key(CertAlgorithm::EcdsaP256)
+            .unwrap()
+            .serialize_der();
+        assert!(store.add("web", "chain", Some(&key), None).is_err());
+        assert!(store.check_free("web").is_ok());
     }
 
     #[test]

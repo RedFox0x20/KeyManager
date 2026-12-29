@@ -263,7 +263,9 @@ pub fn create_request(
     let _lock = store.lock()?;
     store.check_free(key.name)?;
     store.save_key(key.name, pair.serialized_der(), key.passphrase)?;
-    store.write(key.name, REQUEST, &request)?;
+    store
+        .write(key.name, REQUEST, &request)
+        .inspect_err(|_| store.discard_key(key.name))?;
     Ok(request)
 }
 
