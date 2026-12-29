@@ -212,6 +212,34 @@ fn unconfirmed_and_unknown_recipients_are_refused() {
 }
 
 #[test]
+fn similar_address_never_stands_in_for_the_right_one() {
+    if !have_tools(&["gpg"]) {
+        return;
+    }
+    let home = Home::empty();
+    home.generate("joann@example.org");
+    // The real one is asked, and does not have the key either.
+    for arguments in ["-ea -r ann@example.org", "-ba -u ann@example.org"] {
+        let refused = home.gpg(arguments, "x");
+        assert!(!refused.status.success(), "{refused:?}");
+        assert!(refused.stdout.is_empty(), "{refused:?}");
+        let message = text(&refused.stderr);
+        assert!(message.starts_with("gpg: "), "{message}");
+    }
+    let list = home.gpg_ok("--list-keys --with-colons ann@example.org", "");
+    assert!(list.contains(":joann@example.org:"), "{list}");
+
+    let make = "--batch --passphrase= --quick-generate-key ann@example.org default default";
+    let created = home.start("gpg", make, None);
+    assert!(created.status.success(), "{created:?}");
+    let sealed = home.gpg_ok("--batch -ea -r ann@example.org", "secret\n");
+    let opened = home.start("gpg", "--batch -d", Some(sealed.as_bytes()));
+    assert_eq!(text(&opened.stdout), "secret\n", "{opened:?}");
+    let list = home.gpg_ok("--list-keys --with-colons ann@example.org", "");
+    assert!(list.contains(":ann@example.org:"), "{list}");
+}
+
+#[test]
 fn real_programs_read_messages_for_a_classical_key() {
     if !have_tools(&["gpg", "sq"]) {
         return;

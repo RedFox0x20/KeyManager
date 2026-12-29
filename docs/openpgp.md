@@ -116,6 +116,10 @@ package that it uses, for example with `pass.override`.
 keys with `--with-colons`. An option that it does not know, and a key that is not in Key
 Manager, lead to the real `gpg`. So a message is encrypted here only if all recipients are.
 
+- It finds a key by its fingerprint or key ID, a whole mail address, whole words of the name,
+  or a complete user ID. So `ann@example.org` never finds `joann@example.org`, and the real
+  `gpg` is asked instead. Other commands of Key Manager also accept a part of a name.
+- If several keys match, it stops. Name the fingerprint then.
 - It encrypts only for your own keys and those that you
   [confirmed](contacts.md), unless the program says `--always-trust`.
 - With `--batch`, it does not ask for a passphrase. The agent asks if it knows the key: add the

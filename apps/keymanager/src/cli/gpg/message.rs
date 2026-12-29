@@ -113,7 +113,7 @@ impl Call<'_> {
         let Some(query) = self.options.key.as_deref() else {
             return Ok(None);
         };
-        match KeyStore::new(self.paths.openpgp()).find(query) {
+        match KeyStore::new(self.paths.openpgp()).find_exact(query) {
             Ok(key) => Ok(self.can_use(&key).then_some(key)),
             Err(StoreError::NotFound(_)) => Ok(None),
             Err(error) => Err(error.into()),
@@ -209,7 +209,7 @@ impl Call<'_> {
         let contacts = open_book(self.paths)?;
         let mut recipients = Vec::new();
         for query in &options.recipients {
-            let key = match store.find(query) {
+            let key = match store.find_exact(query) {
                 Ok(key) => key,
                 // The real one may know all of them.
                 Err(error @ StoreError::NotFound(_)) => return self.leave(error.into()),

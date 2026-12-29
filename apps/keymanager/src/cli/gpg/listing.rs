@@ -202,15 +202,21 @@ pub(super) fn list(
     }
     let store = KeyStore::new(paths.openpgp());
     let mut keys: Vec<KeyEntry> = Vec::new();
+    // What only the real one may know, because we have nothing or only something
+    // similar. Like `gpg`, a list also has the keys with a similar name.
     let mut found: Vec<&PathBuf> = Vec::new();
+    let mut has_all = true;
     if options.files.is_empty() {
         keys = store.list()?.keys;
         keys.retain(|key| !secret || key.has_secret());
     }
     for query in &options.files {
-        let mut matches = store.find_all(&query.to_string_lossy())?;
+        let query_text = query.to_string_lossy();
+        let mut matches = store.find_all(&query_text)?;
         matches.retain(|key| !secret || key.has_secret());
-        if !matches.is_empty() {
+        has_all &= !matches.is_empty();
+        let exact = store.find_all_exact(&query_text)?;
+        if exact.iter().any(|key| matches.contains(key)) {
             found.push(query);
         }
         for key in matches {
@@ -232,8 +238,11 @@ pub(super) fn list(
             .stderr(Stdio::inherit())
             .output()?;
         text += &without(&String::from_utf8_lossy(&output.stdout), &keys);
-        code = super::exit_code(output.status);
-    } else if !is_complete && !options.files.is_empty() {
+        // The real one fails if it has none of the keys that are listed here.
+        if options.files.is_empty() || !has_all {
+            code = super::exit_code(output.status);
+        }
+    } else if !has_all {
         eprintln!("km-gpg: no such key");
         code = ExitCode::from(FAILURE);
     }

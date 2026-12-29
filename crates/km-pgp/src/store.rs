@@ -1,6 +1,7 @@
 //! The application's own OpenPGP keys, one file for each key.
 
 use crate::card::{self, CardId, CardPart};
+use crate::certificate::address;
 use crate::edit::{self, Reason, SecretHalf, SecretPacket};
 use crate::gnupg::{Gnupg, GnupgError};
 use crate::info::{KeyInfo, Seconds, inspect};
@@ -383,24 +384,46 @@ impl KeyStore {
     /// # Errors
     /// Fails when the folder cannot be read.
     pub fn find_all(&self, query: &str) -> Result<Vec<KeyEntry>, StoreError> {
-        let mut keys = self.list()?.keys;
-        let digits: String = query.split_whitespace().collect();
-        let digits = digits.trim_start_matches("0x").to_uppercase();
-        let is_hex = digits.len() >= 16 && digits.bytes().all(|b| b.is_ascii_hexdigit());
         let text = query.trim().to_lowercase();
+        self.search(query, |name| {
+            !text.is_empty() && name.to_lowercase().contains(&text)
+        })
+    }
+
+    /// Finds all keys that a program can mean with a query. Nobody looks at the
+    /// result, so a part of a name or address is not enough: `ann@example.org`
+    /// must not find `joann@example.org`.
+    ///
+    /// These find a key: a fingerprint or key ID, a whole mail address, also as
+    /// `<address>`, whole words of the name, a complete user ID, and `=` before
+    /// a user ID that must be the same in every letter. Other notations of `GnuPG`
+    /// find nothing.
+    ///
+    /// # Errors
+    /// Fails when the folder cannot be read.
+    pub fn find_all_exact(&self, query: &str) -> Result<Vec<KeyEntry>, StoreError> {
+        self.search(query, |name| is_named(name, query.trim()))
+    }
+
+    /// Finds keys by fingerprint or key ID if the query is one, and otherwise by
+    /// the names that are in use.
+    fn search(
+        &self,
+        query: &str,
+        fits: impl Fn(&str) -> bool,
+    ) -> Result<Vec<KeyEntry>, StoreError> {
+        let mut keys = self.list()?.keys;
+        let digits = key_digits(query);
         keys.retain(|key| {
             let info = &key.info;
-            if is_hex {
+            if let Some(digits) = &digits {
                 let ids = info.subkeys.iter().map(|subkey| &subkey.fingerprint);
                 return ids
                     .chain([&info.fingerprint])
-                    .any(|id| is_key_id(id, &digits));
+                    .any(|id| is_key_id(id, digits));
             }
-            !text.is_empty()
-                && info
-                    .user_ids
-                    .iter()
-                    .any(|user| !user.revoked && user.name.to_lowercase().contains(&text))
+            let mut names = info.user_ids.iter().filter(|user| !user.revoked);
+            names.any(|user| fits(&user.name))
         });
         Ok(keys)
     }
@@ -410,7 +433,18 @@ impl KeyStore {
     /// # Errors
     /// Fails when no key or more than one key matches.
     pub fn find(&self, query: &str) -> Result<KeyEntry, StoreError> {
-        let mut matches = self.find_all(query)?;
+        Self::only_one(query, self.find_all(query)?)
+    }
+
+    /// Finds the one key that a program means, see [`Self::find_all_exact`].
+    ///
+    /// # Errors
+    /// Fails when no key or more than one key matches.
+    pub fn find_exact(&self, query: &str) -> Result<KeyEntry, StoreError> {
+        Self::only_one(query, self.find_all_exact(query)?)
+    }
+
+    fn only_one(query: &str, mut matches: Vec<KeyEntry>) -> Result<KeyEntry, StoreError> {
         match matches.pop() {
             None => Err(StoreError::NotFound(query.to_owned())),
             Some(key) if matches.is_empty() => Ok(key),
@@ -766,6 +800,57 @@ impl KeyStore {
             Err(StoreError::NotFound(fingerprint.to_owned()))
         }
     }
+}
+
+/// The digits of a fingerprint or key ID, if the query is one.
+fn key_digits(query: &str) -> Option<String> {
+    let digits: String = query.split_whitespace().collect();
+    let digits = digits.trim_start_matches("0x").to_uppercase();
+    let is_id = digits.len() >= 16 && digits.bytes().all(|b| b.is_ascii_hexdigit());
+    is_id.then_some(digits)
+}
+
+/// Whether `GnuPG` reads a query as something other than a name. Anyone can put
+/// such a text into the name of a key.
+fn is_notation(query: &str) -> bool {
+    // An ID with `!` stands for exactly this subkey, and short IDs are easy to
+    // forge. Neither is supported.
+    let id = query.strip_suffix('!').unwrap_or(query);
+    let digits = id.strip_prefix("0x").unwrap_or(id);
+    let is_short_id = digits.len() >= 8 && digits.bytes().all(|b| b.is_ascii_hexdigit());
+    is_short_id
+        || key_digits(id).is_some()
+        || query.starts_with(['.', '@', '*', '+', '#', '&', '/', ':', '^'])
+}
+
+/// Whether a query names this user ID, and not only a part of a word in it.
+fn is_named(user_id: &str, query: &str) -> bool {
+    if let Some(exact) = query.strip_prefix('=') {
+        return user_id == exact;
+    }
+    if query.is_empty() || is_notation(query) {
+        return false;
+    }
+    // Only ASCII, because other letters can look like those of an address.
+    if user_id.eq_ignore_ascii_case(query) {
+        return true;
+    }
+    let own_address = address(user_id);
+    if query.contains('@') {
+        let inner = query.strip_prefix('<').and_then(|q| q.strip_suffix('>'));
+        let wanted = inner.unwrap_or(query);
+        return own_address.is_some_and(|own| own.eq_ignore_ascii_case(wanted));
+    }
+    let name = match own_address {
+        Some(_) => user_id.rsplit_once('<').map_or("", |(name, _)| name),
+        None => user_id,
+    };
+    let words = |text: &str| -> Vec<String> {
+        let text = text.to_lowercase();
+        text.split_whitespace().map(str::to_owned).collect()
+    };
+    let (name, wanted) = (words(name), words(query));
+    name.windows(wanted.len()).any(|part| part == wanted)
 }
 
 /// Whether `digits` is a fingerprint, or the key ID that is part of it: the end
@@ -1225,6 +1310,88 @@ mod tests {
         let error = store.find("me").unwrap_err();
         assert!(matches!(error, StoreError::Ambiguous { .. }), "{error}");
         assert!(matches!(store.find(""), Err(StoreError::NotFound(_))));
+    }
+
+    #[test]
+    fn programs_find_keys_by_whole_names_only() {
+        const ANN: &str = "Ann Smith (work) <ann@example.org>";
+        for query in [
+            "ann@example.org",
+            "ANN@Example.org",
+            "<ann@example.org>",
+            "Ann",
+            " ann  smith ",
+            "Smith",
+            "Ann Smith (work) <ann@example.org>",
+            "ann smith (work) <ann@example.org>",
+            "=Ann Smith (work) <ann@example.org>",
+        ] {
+            assert!(is_named(ANN, query), "{query}");
+        }
+        for query in [
+            "",
+            "=",
+            "nn@example.org",
+            "ann@example.or",
+            "<ann@example.org",
+            "example.org",
+            "@example.org",
+            "An",
+            "Ann Smithson",
+            "Smith Ann",
+            "Smith <ann@example.org>",
+            "=ann smith (work) <ann@example.org>",
+            "=Ann Smith",
+            "*Ann",
+            "+Ann",
+        ] {
+            assert!(!is_named(ANN, query), "{query}");
+        }
+        assert!(!is_named("Joann <joann@example.org>", "ann@example.org"));
+        assert!(!is_named("Joann <joann@example.org>", "Ann"));
+        // The address counts, not what looks like one in the name.
+        let forged = "ann@example.org <eve@example.org>";
+        assert!(!is_named(forged, "ann@example.org"));
+        // The first letter of the domain is the sign for kelvin.
+        assert!(!is_named("ann@\u{212a}.org", "ann@k.org"));
+        assert!(is_named("ann@example.org", "ann@example.org"));
+        assert!(!is_named("ann@example.org", "ann"));
+    }
+
+    #[test]
+    fn notations_for_keys_are_never_names() {
+        let id = "0123456789ABCDEF";
+        for query in ["DEADBEEF", "0xDEADBEEF", &format!("{id}!"), "&ABCD"] {
+            assert!(!is_named(query, query), "{query}");
+        }
+    }
+
+    #[test]
+    fn find_exact_uses_ids_and_names_in_use() {
+        let (_dir, store) = store();
+        let key = store.generate(FAST, ME, None, None).unwrap();
+        let fingerprint = id(&key).to_owned();
+        for query in [&fingerprint, &fingerprint[24..], "Me", "me@example.org"] {
+            assert_eq!(store.find_exact(query).unwrap(), key, "{query}");
+        }
+        let not_found = |query: &str| {
+            let result = store.find_exact(query);
+            assert!(matches!(result, Err(StoreError::NotFound(_))), "{query}");
+        };
+        not_found(&format!("{fingerprint}!"));
+        not_found("e@example.org");
+
+        let add = |key: &mut _, password: &_| edit::add_user_id(key, password, "I <i@x.org>");
+        store.edit(&fingerprint, None, add).unwrap();
+        let revoke = |key: &mut _, password: &_| edit::revoke_user_id(key, password, ME);
+        store.edit(&fingerprint, None, revoke).unwrap();
+        assert!(store.find_exact("i@x.org").is_ok());
+        not_found("me@example.org");
+        not_found(ME);
+
+        store.generate(FAST, "I <i@x.org>", None, None).unwrap();
+        let error = store.find_exact("i@x.org").unwrap_err();
+        assert!(matches!(error, StoreError::Ambiguous { .. }), "{error}");
     }
 
     #[test]
