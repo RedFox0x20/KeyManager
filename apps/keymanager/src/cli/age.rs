@@ -9,6 +9,7 @@ use crate::contacts::{Advice, open_book};
 use crate::files::{
     age_keys, decrypted_name, encrypt_path, encrypted_name, is_folder_name, private_state, unpack,
 };
+use crate::messages::read_secret_text;
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
 use km_files::PrivatePart;
@@ -21,7 +22,6 @@ use serde::Serialize;
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use zeroize::Zeroizing;
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -221,9 +221,7 @@ fn show(key: &Entry, cx: &Context) -> Result<()> {
 
 fn import(args: &Import, keys: &Identities, cx: &Context) -> Result<Entry> {
     keys.check_free(&args.name)?;
-    let mut text = Zeroizing::new(String::new());
-    open(&args.file)?
-        .read_to_string(&mut text)
+    let text = read_secret_text(open(&args.file)?)
         .with_context(|| format!("cannot read {}", args.file.display()))?;
     let secret = if is_protected(&text) {
         Some(args.source.existing("Passphrase of the key: ", cx.batch)?)

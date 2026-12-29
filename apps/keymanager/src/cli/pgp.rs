@@ -1,11 +1,12 @@
 //! `keymanager pgp`: OpenPGP keys and their exchange with GnuPG.
 
+use super::message::open;
 use super::output::{Output, lines};
 use super::passphrase::{self, Source};
 use super::{Context, Exit};
 use crate::activity::record;
 use crate::dates;
-use crate::messages::printable;
+use crate::messages::{printable, read_secret};
 use crate::pgp_import::{copies_note, old_passphrase_note, replaced_note, settle, unclaimed_note};
 use anyhow::{Context as _, Result};
 use clap::{Args, Subcommand, ValueEnum};
@@ -18,7 +19,6 @@ use km_pgp::store::{Import, Imported, KeyEntry, KeyStore, SecretPart};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use std::fmt::Write as _;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -394,13 +394,7 @@ fn details(key: &KeyEntry) -> String {
 
 /// Reads a file that may hold a secret key.
 fn read(file: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    if file == Path::new("-") {
-        let mut data = Zeroizing::new(Vec::new());
-        std::io::stdin().read_to_end(&mut data)?;
-        return Ok(data);
-    }
-    let data = std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
-    Ok(Zeroizing::new(data))
+    read_secret(open(file)?).with_context(|| format!("cannot read {}", file.display()))
 }
 
 pub fn current_passphrase(

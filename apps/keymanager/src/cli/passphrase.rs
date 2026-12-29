@@ -1,9 +1,10 @@
 //! Obtains passphrases without exposing them to other processes.
 
+use crate::messages::read_secret_text;
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use secrecy::{ExposeSecret, SecretString};
-use std::io::{IsTerminal, Read};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 /// A passphrase is needed and cannot be asked for.
@@ -41,9 +42,8 @@ pub struct Source {
 
 /// First line of a file or pipe.
 pub fn read_file(path: &Path) -> Result<SecretString> {
-    let mut text = zeroize::Zeroizing::new(String::new());
-    std::fs::File::open(path)
-        .and_then(|mut file| file.read_to_string(&mut text))
+    let text = std::fs::File::open(path)
+        .and_then(read_secret_text)
         .with_context(|| format!("cannot read the passphrase from {}", path.display()))?;
     Ok(SecretString::from(text.lines().next().unwrap_or_default()))
 }

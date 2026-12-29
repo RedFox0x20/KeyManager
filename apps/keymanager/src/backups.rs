@@ -3,7 +3,7 @@
 
 use crate::activity;
 use crate::dates;
-use crate::messages::printable;
+use crate::messages::{printable, read_secret_text};
 use crate::own;
 use anyhow::{Context as _, Result, bail};
 use km_backup::archive::{Backup, Created, Places, Restored};
@@ -310,7 +310,7 @@ fn key_page(paths: &Paths, key: &PaperKey) -> Result<Page> {
 
 /// Reads a secret key, and tells whether it is certainly protected.
 fn read_key(path: &Path) -> Result<(Zeroizing<String>, bool)> {
-    let text = std::fs::read_to_string(path).map(Zeroizing::new);
+    let text = std::fs::File::open(path).and_then(read_secret_text);
     let text = text.with_context(|| format!("cannot read {}", path.display()))?;
     if text.trim().is_empty() {
         bail!("{} is empty", path.display());
