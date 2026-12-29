@@ -72,6 +72,11 @@ async fn bind(path: &Path) -> Result<Socket, ServeError> {
     let directory = path.parent().unwrap_or(Path::new("/"));
     create_private_dir(directory).map_err(&error)?;
     check_directory(directory)?;
+    // Two agents that start together would both find the socket of a dead one,
+    // and the second would remove what the first has just opened. The lock ends
+    // with this function.
+    let lock = std::fs::File::open(directory).map_err(&error)?;
+    lock.lock().map_err(&error)?;
     if let Ok(metadata) = path.symlink_metadata() {
         if !metadata.file_type().is_socket() {
             return Err(error(io::ErrorKind::AlreadyExists.into()));

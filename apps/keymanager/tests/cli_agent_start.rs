@@ -97,6 +97,16 @@ impl Home {
             .collect()
     }
 
+    /// One that came too late may still be ending when `agent start` returns.
+    fn wait_for_one_agent(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.agents().len() > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.agent();
+        assert!(self.run("agent status").status.success());
+    }
+
     fn agent(&self) -> u32 {
         let agents = self.agents();
         assert_eq!(agents.len(), 1, "{agents:?}");
@@ -161,7 +171,25 @@ fn several_starts_at_once_leave_one_agent() {
         let output = start.wait_with_output().unwrap();
         assert!(output.status.success(), "{output:?}");
     }
-    home.agent();
+    home.wait_for_one_agent();
+}
+
+#[test]
+fn several_starts_after_a_killed_agent_leave_one() {
+    let home = Home::new();
+    let directory = home.0.path().join("run");
+    std::fs::create_dir(&directory).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(&directory, mode).unwrap();
+    // Nobody listens there any more.
+    drop(std::os::unix::net::UnixListener::bind(home.socket()).unwrap());
+    let starts: Vec<_> = (0..4)
+        .map(|_| home.command("agent start").spawn().unwrap())
+        .collect();
+    for mut start in starts {
+        assert!(start.wait().unwrap().success());
+    }
+    home.wait_for_one_agent();
 }
 
 #[test]
