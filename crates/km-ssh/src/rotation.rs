@@ -29,21 +29,29 @@ const AGENT_START: Duration = Duration::from_secs(5);
 
 /// Exit code of the script below when the new key is not in the file.
 const NEW_KEY_MISSING: i32 = 3;
+const OLD_KEY_IS_AUTHORITY: i32 = 6;
 /// Removes the key on the first line of standard input from the account's
 /// authorized keys, if the one on the second line is there.
 ///
 /// In other languages than C, `grep` leaves out lines with letters that are not
 /// UTF-8. The number of lines is compared too, so that no other key gets lost.
 ///
+/// A line with `cert-authority` lets the holders of certificates log in, not the
+/// key itself. For the new key it does not count, and with one for the old key
+/// nothing is changed, because others may need it.
+///
 /// Contains no single quotes, because the remote shell gets it as `sh -c '…'`.
 const REMOVE_KEY: &str = "umask 077; LC_ALL=C; export LC_ALL; f=~/.ssh/authorized_keys; \
     if [ -L \"$f\" ]; then f=$(readlink -f \"$f\"); fi; \
     read -r old && read -r new && [ -n \"$old\" ] && [ -n \"$new\" ] || exit 4; \
-    grep -qF -- \"$new\" \"$f\" || exit 3; \
+    find() { grep -F -- \"$1\" \"$2\" | grep -v \"^[[:space:]]*#\"; }; \
+    works() { find \"$new\" \"$1\" | grep -qvi cert-authority; }; \
+    works \"$f\" || exit 3; \
+    if find \"$old\" \"$f\" | grep -qi cert-authority; then echo keymanager-authority; exit 6; fi; \
     t=$(mktemp \"$f.XXXXXX\") || exit 5; \
     cp -p \"$f\" \"$t\" && { grep -vF -- \"$old\" \"$f\" > \"$t\"; [ $? -le 1 ]; } && \
     [ \"$(grep -cvF -- \"$old\" \"$f\")\" -eq \"$(wc -l < \"$t\")\" ] && \
-    grep -qF -- \"$new\" \"$t\" && mv -f \"$t\" \"$f\" || { rm -f \"$t\"; exit 5; }; echo keymanager-end";
+    works \"$t\" && mv -f \"$t\" \"$f\" || { rm -f \"$t\"; exit 5; }; echo keymanager-end";
 
 /// A step of a rotation failed.
 #[derive(Debug, thiserror::Error)]
@@ -63,6 +71,12 @@ pub enum RotationError {
     /// The server does not list the new key, so the old one stays.
     #[error("the new key is not in the authorized keys on the server, so the old one stays there")]
     NewKeyMissing,
+    /// Others log in with certificates that the old key signed.
+    #[error(
+        "the old key is also an authority for certificates (`cert-authority`) in the authorized \
+         keys on the server, so nothing was removed there"
+    )]
+    OldKeyIsAuthority,
     /// The server ran something else than what we sent.
     #[error(
         "the server did not run the command that was sent, perhaps because the key may run only \
@@ -604,6 +618,9 @@ fn check_removal(code: Option<i32>, output: &str, messages: &str) -> Result<(), 
     match code {
         Some(0) if is_complete(output) => Ok(()),
         Some(NEW_KEY_MISSING) => Err(RotationError::NewKeyMissing),
+        Some(OLD_KEY_IS_AUTHORITY) if output.contains("keymanager-authority") => {
+            Err(RotationError::OldKeyIsAuthority)
+        }
         Some(4 | 5 | 255) => Err(RotationError::Remove(if messages.is_empty() {
             "the connection or the change on the server failed".to_owned()
         } else {
@@ -848,6 +865,26 @@ mod tests {
         } else {
             assert_eq!(left, all);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_script_treats_authorities_with_care() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(".ssh/authorized_keys");
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        for (all, code) in [
+            ("a OLD\na NEW\ncert-authority a OLD\n", 6),
+            ("a OLD\ncert-authority a NEW\n", 3),
+            ("a OLD\n# a NEW\n", 3),
+        ] {
+            std::fs::write(&file, all).unwrap();
+            assert_eq!(remove(home.path(), "OLD\nNEW\n"), Some(code), "{all}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), all);
+        }
+        std::fs::write(&file, "a OLD\n# cert-authority a OLD\na NEW\n").unwrap();
+        assert_eq!(remove(home.path(), "OLD\nNEW\n"), Some(0));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a NEW\n");
     }
 
     #[cfg(unix)]

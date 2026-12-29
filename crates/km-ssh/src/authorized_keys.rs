@@ -42,7 +42,7 @@ pub(crate) fn blob(public_key: &str) -> &str {
 
 /// Where the options at the start of a line end. Follows
 /// `sshkey_advance_past_options` of OpenSSH.
-fn end_of_options(line: &str) -> Option<usize> {
+pub(crate) fn end_of_options(line: &str) -> Option<usize> {
     let mut quoted = false;
     let mut letters = line.char_indices().peekable();
     while let Some((position, letter)) = letters.next() {
@@ -79,11 +79,14 @@ fn options<'a>(line: &'a str, public_key: &str) -> Option<&'a str> {
         return Some("");
     }
     let (options, key) = line.split_at(end_of_options(line)?);
-    // With this one, the key signs certificates instead of logging in.
-    let is_authority = names(options).any(|name| name == "cert-authority");
     // Letters that are not UTF-8 got lost on the way.
     let is_complete = !options.contains(char::REPLACEMENT_CHARACTER);
-    (is_key(key) && !is_authority && is_complete).then_some(options)
+    (is_key(key) && !is_authority(options) && is_complete).then_some(options)
+}
+
+/// Whether the options let the key sign certificates instead of logging in.
+pub(crate) fn is_authority(options: &str) -> bool {
+    names(options).any(|name| name == "cert-authority")
 }
 
 /// The names of options, in small letters.
