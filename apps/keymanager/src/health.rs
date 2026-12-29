@@ -3,7 +3,7 @@
 use crate::activity::BACKED_UP;
 use crate::dates;
 use crate::files::{age_keys, minisign_keys};
-use crate::messages::printable;
+use crate::messages::{printable, shell_quote};
 use anyhow::Result;
 use km_core::activity::Log;
 use km_core::algorithm::Strength;
@@ -241,7 +241,7 @@ fn word(text: &str) -> String {
     if !text.is_empty() && text.chars().all(is_plain) {
         text.to_owned()
     } else {
-        format!("'{}'", text.replace('\'', "'\\''"))
+        shell_quote(text)
     }
 }
 

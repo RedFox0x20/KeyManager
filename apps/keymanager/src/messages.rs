@@ -41,6 +41,11 @@ pub fn clean_lines(text: &str) -> impl Iterator<Item = char> {
         .map(move |(_, c)| if is_kept(c) { c } else { '\u{fffd}' })
 }
 
+/// One word for a shell, whatever it contains.
+pub fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
 /// What a signature means for the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -492,6 +497,11 @@ mod tests {
         let lines = "one\r\n\ttwo\rthree\u{1b}]0;\u{7}\u{9b}\n";
         let expected = "one\n\ttwo\u{fffd}three\u{fffd}]0;\u{fffd}\u{fffd}\n";
         assert_eq!(printable_lines(lines), expected);
+    }
+
+    #[test]
+    fn quoted_text_is_one_word_for_the_shell() {
+        assert_eq!(shell_quote("/a b/it's"), r"'/a b/it'\''s'");
     }
 
     fn report(outcome: Outcome) -> Report {
