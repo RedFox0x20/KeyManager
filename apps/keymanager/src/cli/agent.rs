@@ -253,6 +253,7 @@ fn add(args: &Add, client: &mut Client, cx: &Context) -> Result<()> {
             None => Settings::load(&cx.paths)?.agent.lifetime(),
         },
         only: args.only.clone(),
+        ..Policy::default()
     };
     let name = match (&args.pgp, &args.name) {
         (Some(query), _) => {

@@ -10,7 +10,7 @@ use ssh_agent_lib::proto::Extension;
 use std::path::PathBuf;
 use std::time::Duration;
 
-const NAME: &str = "request@keymanager";
+pub const NAME: &str = "request@keymanager";
 
 /// Not `Debug`, because it can contain secrets.
 #[derive(Serialize, Deserialize)]

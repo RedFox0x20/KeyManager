@@ -11,6 +11,7 @@ use km_platform::fs::lock;
 use km_platform::paths::Paths;
 use km_platform::tools::find_program;
 use km_ssh::store::KeyStore as SshKeyStore;
+use std::collections::BTreeSet;
 
 /// The command for git to make signatures with one of our programs.
 fn signing_program(name: &str) -> Result<String> {
@@ -133,6 +134,11 @@ pub fn describe_policy(policy: &Policy) -> String {
     };
     if !policy.only.is_empty() {
         text += &format!(", only for {}", printable(&policy.only.join(", ")));
+    }
+    if !policy.destinations.is_empty() {
+        let hosts: BTreeSet<_> = policy.destinations.iter().map(|d| &*d.to.host).collect();
+        let hosts: Vec<_> = hosts.into_iter().collect();
+        text += &format!(", only to log in to {}", printable(&hosts.join(", ")));
     }
     if let Some(left) = policy.lifetime {
         text += &format!(", {} left", crate::dates::span(left));

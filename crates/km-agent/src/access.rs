@@ -1,6 +1,7 @@
 //! Who may use which key, and the question to the user about it.
 
 use crate::away::Watch;
+use crate::destination::Bindings;
 use crate::keys::{Approved, Deadline, Secret, State};
 use crate::policy::{Approval, Approver, Purpose, Request};
 use crate::server::ReadPreferences;
@@ -63,7 +64,7 @@ impl Shared {
 
     /// The key, unless the agent is locked or the key has another purpose.
     /// Also tells whether the user has to be asked.
-    pub fn lookup(&self, id: &[u8], purpose: &Purpose, from: &Origin) -> Result<Found, String> {
+    pub fn lookup(&self, id: &[u8], purpose: &Purpose, from: &Origin<'_>) -> Result<Found, String> {
         let mut state = self.state();
         if state.locked.is_some() {
             return Err("the agent is locked".to_owned());
@@ -73,8 +74,15 @@ impl Shared {
             let only = key.policy.only.join(", ");
             return Err(format!("the key may be used only for: {only}"));
         }
+        let limits = &key.policy.destinations;
+        let host = if limits.is_empty() {
+            None
+        } else {
+            Some(from.bindings.check(limits, from.data)?.to_owned())
+        };
         let remembered = key.approved.iter().any(|approved| {
             approved.purpose == *purpose
+                && approved.host == host
                 && approved.program == from.program
                 && !approved.until.is_over()
         });
@@ -82,10 +90,11 @@ impl Shared {
             name: key.name.clone(),
             fingerprint: key.fingerprint.clone(),
             secret: key.secret.clone(),
+            host,
             ask: match key.policy.approval {
                 Approval::Always => None,
                 // Nobody can tell which program on the other computer asks.
-                Approval::Remember(_) if from.forwarded => Some(None),
+                Approval::Remember(_) if from.bindings.is_forwarded() => Some(None),
                 Approval::Remember(_) if remembered => None,
                 Approval::Ask => Some(None),
                 Approval::Remember(time) => Some(Some(time)),
@@ -98,7 +107,7 @@ impl Shared {
         &self,
         id: &[u8],
         purpose: Purpose,
-        from: Origin,
+        from: Origin<'_>,
     ) -> Result<Secret, String> {
         let found = self.lookup(id, &purpose, &from)?;
         if found.ask.is_none() {
@@ -114,8 +123,9 @@ impl Shared {
             key: found.name,
             fingerprint: found.fingerprint,
             purpose: purpose.clone(),
+            host: found.host,
             program: from.program.clone(),
-            forwarded: from.forwarded,
+            forwarded: from.bindings.is_forwarded(),
             remember,
         };
         let approver = Arc::clone(&self.approver);
@@ -131,6 +141,7 @@ impl Shared {
             key.approved.retain(|approved| !approved.until.is_over());
             key.approved.push(Approved {
                 purpose,
+                host: found.host,
                 program: from.program,
                 until,
             });
@@ -140,15 +151,19 @@ impl Shared {
 }
 
 /// Where a request comes from.
-pub struct Origin {
+pub struct Origin<'a> {
     pub program: Option<String>,
-    pub forwarded: bool,
+    pub bindings: &'a Bindings,
+    /// What is to be signed or opened.
+    pub data: &'a [u8],
 }
 
 pub struct Found {
     pub name: String,
     pub fingerprint: String,
     pub secret: Secret,
+    /// Name of the host to log in to, if the key is limited to some hosts.
+    pub host: Option<String>,
     /// Whether to ask, and how long the answer holds.
     pub ask: Option<Option<Duration>>,
 }

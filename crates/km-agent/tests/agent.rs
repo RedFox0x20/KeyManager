@@ -771,18 +771,96 @@ fn other_agent_learns_for_whom_a_connection_is() {
     let wrong = generate(SshAlgorithm::Ed25519, "", None).unwrap();
     let wrong = wrong.public_key().to_openssh().unwrap();
     sandbox.write("wrong", format!("example.org {wrong}\n"));
-    // Our agent cannot keep this limit, so the key goes to that of OpenSSH.
-    let limited = agent.run("ssh-add", "-H wrong -h example.org id", b"");
-    assert!(limited.status.success(), "{limited:?}");
+    let add = |arguments: &str| {
+        let mut command = sandbox.command("ssh-add");
+        let command = command.env("SSH_AUTH_SOCK", &other.socket);
+        let output = command.args(arguments.split(' ')).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    add("-H wrong -h example.org id");
     assert!(agent.client().status().unwrap().keys.is_empty());
     assert!(!server.log_in(&agent, "").status.success());
     assert!(agent.run("ssh-add", "-D", b"").status.success());
     let place = format!("[127.0.0.1]:{}", server.port);
-    let limited = agent.run("ssh-add", &format!("-H known -h {place} id"), b"");
-    assert!(limited.status.success(), "{limited:?}");
+    add(&format!("-H known -h {place} id"));
     let output = server.log_in(&agent, "");
     assert_eq!(output.stdout, b"welcome\n", "{output:?}");
-    drop(other);
+}
+
+/// Writes the key `id` and starts a server that accepts it.
+fn server_for_id(agent: &Agent, command: &str) -> Server {
+    let key = generate(SshAlgorithm::default(), "", None).unwrap();
+    let sandbox = &agent.sandbox;
+    sandbox.write("id", key.to_openssh(LineEnding::LF).unwrap().as_bytes());
+    sandbox.write("id.pub", key.public_key().to_openssh().unwrap());
+    let accepts = format!("AuthorizedKeysFile {}/id.pub", sandbox.path().display());
+    Server::start(agent, &accepts, command)
+}
+
+#[test]
+fn key_with_a_destination_logs_in_only_there() {
+    if !have_tools(&AGENT_TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let server = server_for_id(&agent, "echo welcome");
+    let sandbox = &agent.sandbox;
+    let wrong = generate(SshAlgorithm::Ed25519, "", None).unwrap();
+    let wrong = wrong.public_key().to_openssh().unwrap();
+    sandbox.write("wrong", format!("example.org {wrong}\n"));
+    let add = |arguments: &str| {
+        let added = agent.run("ssh-add", arguments, b"");
+        assert!(added.status.success(), "{added:?}");
+        assert_eq!(agent.client().status().unwrap().keys.len(), 1);
+    };
+    add("-H wrong -h example.org id");
+    assert!(!server.log_in(&agent, "").status.success());
+    assert!(!agent.signs("git"), "that is not a login");
+    let place = format!("[127.0.0.1]:{}", server.port);
+    agent.user.agrees.store(true, Ordering::SeqCst);
+    add(&format!("-c -H known -h {place} id"));
+    let output = server.log_in(&agent, "");
+    assert_eq!(output.stdout, b"welcome\n", "{output:?}");
+    let asked = agent.user.asked.lock().unwrap().clone();
+    assert_eq!(asked[0].host.as_deref(), Some(&*place), "{asked:?}");
+    // Added again without the limit, as `AddKeysToAgent` does.
+    add("id");
+    assert!(!agent.signs("git"));
+    add(&format!("-H known -h nobody@{place} id"));
+    assert!(!server.log_in(&agent, "").status.success());
+}
+
+#[test]
+fn key_with_a_destination_goes_no_further() {
+    if !have_tools(&AGENT_TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let list = km_testkit::find_tool("ssh-add").unwrap();
+    let server = server_for_id(&agent, &format!("{} -L || true", list.display()));
+    let place = format!("[127.0.0.1]:{}", server.port);
+    let seen_there = || {
+        let output = server.log_in(&agent, "-A");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).contains("ssh-")
+    };
+    assert!(agent.run("ssh-add", "id", b"").status.success());
+    assert!(seen_there());
+    agent.run("ssh-add", "-D", b"");
+    let added = agent.run("ssh-add", &format!("-H known -h {place} id"), b"");
+    assert!(added.status.success(), "{added:?}");
+    assert!(!seen_there());
+}
+
+#[test]
+fn agent_tells_its_extensions() {
+    if !have_tools(&["ssh-add"]) {
+        return;
+    }
+    let output = Agent::start().run("ssh-add", "-Q", b"");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(text.contains("session-bind@openssh.com"), "{output:?}");
 }
 
 #[test]

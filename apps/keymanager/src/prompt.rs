@@ -5,7 +5,7 @@
 use crate::gui::can_open_window;
 use crate::messages::printable;
 use anyhow::{Context as _, Result, bail};
-use km_agent::policy::{Approver, Request};
+use km_agent::policy::{Approver, Purpose, Request};
 use km_platform::paths::Paths;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -94,10 +94,14 @@ pub fn question(request: &Request) -> String {
     } else {
         ""
     };
+    let purpose = match (&request.purpose, &request.host) {
+        (Purpose::Login(user), Some(host)) => format!("log in to {host} as {user}"),
+        (purpose, _) => purpose.to_string(),
+    };
     format!(
         "{}{place} wants to {}.",
         printable(program),
-        printable(&request.purpose.to_string())
+        printable(&purpose)
     )
 }
 

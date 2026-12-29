@@ -142,8 +142,8 @@ example those of OpenSSH, GnuPG or GNOME:
 - While Key Manager's agent is locked, it does not offer the other keys either. They can
   still be used through the other agent.
 - When the screen is locked, Key Manager forgets only the keys in its own agent.
-- `ssh-add` works as usual. Security keys, PKCS#11 tokens and keys limited to a destination
-  (`ssh-add -h`) go to the first other agent that accepts them. `ssh-add -D` empties all.
+- `ssh-add` works as usual. Security keys and PKCS#11 tokens go to the first other agent
+  that accepts them. `ssh-add -D` empties all.
 - For the keys of GnuPG, put `enable-ssh-support` into `gpg-agent.conf`. GnuPG does not
   remove keys on request: delete them from its file `sshcontrol`.
 - Agents that you start with `eval "$(ssh-agent)"` get a new socket each time, so join them
@@ -158,6 +158,17 @@ in `~/.ssh/config` tells `ssh`, and what uses it, where the agent is:
     IdentityAgent ${XDG_RUNTIME_DIR}/keymanager/agent.sock
 
 It also takes precedence over an agent that was forwarded to this computer.
+
+### Keys for certain hosts only
+
+`ssh-add -h` limits a key to the hosts that you name, also through a connection with agent
+forwarding:
+
+    ssh-add -h server id_work                       # only from here to server
+    ssh-add -h jump -h "jump>me@server" id_work     # also from jump to server, as me
+
+The hosts have to be in your `known_hosts`. Such a key only logs in; it makes no other
+signatures. The limit stays when a program adds the key again without one.
 
 ## Replacing a key
 

@@ -1,10 +1,11 @@
 //! The agent itself. It speaks the protocol of the OpenSSH agent.
 
 use crate::access::{Origin, Shared};
+use crate::destination::{Bindings, read_limits};
 use crate::keys::{Held, Secret, can_sign, id_of, key_pair, sign_ssh};
 use crate::others::Others;
 use crate::policy::{Approval, Approver, Policy, Purpose};
-use crate::protocol::{Command, Reply, Status, pack, unpack};
+use crate::protocol::{self, Command, Reply, Status, pack, unpack};
 use crate::wire::{self, Identity};
 use km_pgp::message::{self, Signer};
 use km_pgp::store::KeyStore;
@@ -15,7 +16,9 @@ use secrecy::{ExposeSecret, SecretString};
 use ssh_agent_lib::agent::NamedPipeListener as Listener;
 use ssh_agent_lib::agent::{ListeningSocket, Session};
 use ssh_agent_lib::error::AgentError;
-use ssh_agent_lib::proto::extension::{MessageExtension, SessionBind};
+use ssh_agent_lib::proto::extension::{
+    MessageExtension, QueryResponse, RestrictDestination, SessionBind,
+};
 use ssh_agent_lib::proto::{
     AddIdentity, AddIdentityConstrained, Extension, KeyConstraint, PrivateCredential,
     RemoveIdentity, Request as Message, Response, SignRequest,
@@ -83,7 +86,7 @@ struct Peer {
 struct Connection {
     shared: Arc<Shared>,
     peer: Peer,
-    forwarded: bool,
+    bindings: Bindings,
     others: Others,
 }
 
@@ -137,7 +140,7 @@ async fn listen(mut listener: Listener, shared: Arc<Shared>) -> io::Result<()> {
         let mut connection = Connection {
             shared: Arc::clone(&shared),
             peer: peer(&stream),
-            forwarded: false,
+            bindings: Bindings::default(),
             others: Others::default(),
         };
         tokio::spawn(async move {
@@ -167,20 +170,21 @@ const fn program_name(_process: i32) -> Option<String> {
 impl Connection {
     /// Finds a key and asks the user if necessary.
     /// Finds a key and asks the user if necessary.
-    async fn authorize(&self, id: &[u8], purpose: Purpose) -> Result<Secret, String> {
+    async fn authorize(&self, id: &[u8], purpose: Purpose, data: &[u8]) -> Result<Secret, String> {
         if self.peer.stranger {
             return Err("this is the agent of another user".to_owned());
         }
         let from = Origin {
             program: self.peer.program.clone(),
-            forwarded: self.forwarded,
+            bindings: &self.bindings,
+            data,
         };
         self.shared.authorize(id, purpose, from).await
     }
 
     /// Only the user's own programs on this computer may change the agent.
     fn check_control(&self) -> Result<(), String> {
-        if self.peer.stranger || self.forwarded {
+        if self.peer.stranger || self.bindings.is_forwarded() {
             Err("only programs on the computer of the agent may do this".to_owned())
         } else if self.shared.state().locked.is_some() {
             Err("the agent is locked".to_owned())
@@ -253,7 +257,7 @@ impl Connection {
 
     async fn sign_pgp(&self, fingerprint: &str, data: Vec<u8>) -> Result<String, String> {
         let Secret::Pgp(signer) = self
-            .authorize(fingerprint.as_bytes(), Purpose::OpenPgp)
+            .authorize(fingerprint.as_bytes(), Purpose::OpenPgp, &data)
             .await?
         else {
             return Err("this is not an OpenPGP key".to_owned());
@@ -268,14 +272,17 @@ impl Connection {
         if let Command::SignPgp { fingerprint, data } = command {
             // Unlike with SSH, no format shows what the data is for, and
             // forwarding is meant for logging in.
-            if self.forwarded {
+            if self.bindings.is_forwarded() {
                 let text = "OpenPGP keys sign only for programs on the computer of the agent";
                 return Err(text.to_owned());
             }
             let signature = self.sign_pgp(&fingerprint, data).await?;
             return Ok(Reply::Signature(signature));
         }
-        if matches!(command, Command::Status) && !self.peer.stranger && !self.forwarded {
+        if matches!(command, Command::Status)
+            && !self.peer.stranger
+            && !self.bindings.is_forwarded()
+        {
             let mut status = {
                 let state = self.shared.state();
                 let locked = state.locked.is_some();
@@ -293,7 +300,7 @@ impl Connection {
             }
             return Ok(Reply::Status(status));
         }
-        if !matches!(command, Command::Stop) || self.peer.stranger || self.forwarded {
+        if !matches!(command, Command::Stop) || self.peer.stranger || self.bindings.is_forwarded() {
             self.check_control()?;
         }
         match command {
@@ -404,6 +411,7 @@ impl Connection {
             let keys = state.keys.iter().filter(|_| state.locked.is_none());
             identities.extend(
                 keys.filter(|key| matches!(key.secret, Secret::Ssh(_)))
+                    .filter(|key| self.bindings.may_see(&key.policy.destinations))
                     .map(|key| Identity {
                         blob: key.id.clone(),
                         comment: key.name.clone().into_bytes(),
@@ -468,8 +476,7 @@ impl Connection {
                     None => None,
                 }
             }
-            // What we cannot hold, such as security keys, PKCS#11 tokens and
-            // keys limited to a destination.
+            // What we cannot hold, such as security keys and PKCS#11 tokens.
             wire::ADD_IDENTITY
             | wire::ADD_ID_CONSTRAINED
             | wire::ADD_SMARTCARD_KEY
@@ -511,7 +518,7 @@ impl Session for Connection {
     async fn sign(&mut self, request: SignRequest) -> Result<Signature, AgentError> {
         let id = id_of(&request.credential)?;
         let purpose = Purpose::of(&request.data);
-        let secret = self.authorize(&id, purpose).await;
+        let secret = self.authorize(&id, purpose, &request.data).await;
         let Ok(Secret::Ssh(key)) = secret else {
             return Err(AgentError::Failure);
         };
@@ -535,8 +542,13 @@ impl Session for Connection {
                     policy.lifetime = Some(Duration::from_secs(seconds.into()));
                 }
                 KeyConstraint::Confirm => policy.approval = Approval::Ask,
-                // Accepting the key would promise a limit that is not kept.
-                KeyConstraint::Extension(_) => return Err(AgentError::Failure),
+                // Without limits that are understood, accepting the key would
+                // promise what is not kept.
+                KeyConstraint::Extension(extension) => {
+                    let limits = extension.parse_key_constraint::<RestrictDestination>();
+                    let limits = limits.ok().flatten().and_then(read_limits);
+                    policy.destinations = limits.ok_or(AgentError::Failure)?;
+                }
             }
         }
         self.add_credential(identity.identity, policy)
@@ -566,7 +578,7 @@ impl Session for Connection {
 
     async fn unlock(&mut self, password: String) -> Result<(), AgentError> {
         let password = SecretString::from(password);
-        if self.peer.stranger || self.forwarded {
+        if self.peer.stranger || self.bindings.is_forwarded() {
             return Err(AgentError::Failure);
         }
         let unlocked = {
@@ -591,13 +603,20 @@ impl Session for Connection {
     async fn extension(&mut self, extension: Extension) -> Result<Option<Extension>, AgentError> {
         // OpenSSH announces with this for whom it opens the connection.
         if extension.name == SessionBind::NAME {
-            let bind = extension.parse_message::<SessionBind>();
-            // Never goes back, since everything after it comes from there too.
-            // What cannot be read is treated with the same caution.
-            self.forwarded |= !matches!(&bind, Ok(Some(bind)) if !bind.is_forwarding);
-            let bind = bind?.ok_or(AgentError::Failure)?;
-            bind.verify_signature().map_err(|_| AgentError::Failure)?;
-            return Ok(None);
+            let added = self.bindings.add(extension.details.as_ref());
+            return added.then_some(None).ok_or(AgentError::Failure);
+        }
+        if extension.name == QueryResponse::NAME {
+            // One name after the other. The library would put their length in
+            // front, which OpenSSH does not understand.
+            let mut names = Vec::new();
+            for name in [QueryResponse::NAME, SessionBind::NAME, protocol::NAME] {
+                name.encode(&mut names).map_err(AgentError::other)?;
+            }
+            return Ok(Some(Extension {
+                name: QueryResponse::NAME.to_owned(),
+                details: names.into(),
+            }));
         }
         let command = unpack(&extension).ok_or(AgentError::Failure)?;
         let reply = self.command(command).await.unwrap_or_else(Reply::Failed);
@@ -787,13 +806,18 @@ mod tests {
     }
 
     fn connect(shared: &Arc<Shared>, program: &str, forwarded: bool) -> Connection {
+        let mut bindings = Bindings::default();
+        if forwarded {
+            // One that cannot be read counts as forwarded.
+            bindings.add(b"");
+        }
         Connection {
             shared: Arc::clone(shared),
             peer: Peer {
                 program: Some(program.to_owned()),
                 stranger: false,
             },
-            forwarded,
+            bindings,
             others: Others::default(),
         }
     }
@@ -817,7 +841,7 @@ mod tests {
             ("ssh-keygen", git(), 3),
         ] {
             let connection = connect(&shared, program, false);
-            assert!(run(connection.authorize(ID, purpose)).is_ok());
+            assert!(run(connection.authorize(ID, purpose, b"")).is_ok());
             assert_eq!(user.0.lock().unwrap().len(), questions, "{program}");
         }
     }
@@ -828,7 +852,7 @@ mod tests {
         let sign = |forwarded| {
             let connection = connect(&shared, "ssh", forwarded);
             let purpose = Purpose::Login("me".to_owned());
-            assert!(run(connection.authorize(ID, purpose)).is_ok());
+            assert!(run(connection.authorize(ID, purpose, b"")).is_ok());
         };
         for forwarded in [false, true, true] {
             sign(forwarded);

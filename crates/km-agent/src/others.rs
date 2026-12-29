@@ -4,6 +4,7 @@
 //! OpenSSH, GnuPG or the desktop. Those agents keep their keys and decide about
 //! their use; our limits apply only to our own keys.
 
+use crate::destination::MOST_BINDINGS;
 use crate::protocol::OtherAgent;
 use crate::wire::{self, Identity, REQUEST_IDENTITIES, SUCCESS};
 use std::io;
@@ -18,9 +19,6 @@ type Stream = tokio::net::UnixStream;
 /// Time for an answer that needs nobody's approval. An agent that hangs must
 /// not keep the keys of the others from being used.
 const PATIENCE: Duration = Duration::from_secs(5);
-
-/// More than a chain of connections ever needs; OpenSSH has the same limit.
-const MOST_BINDINGS: usize = 16;
 
 #[cfg_attr(
     windows,

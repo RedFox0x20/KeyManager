@@ -5,6 +5,7 @@
 mod access;
 mod away;
 pub mod client;
+mod destination;
 pub mod git;
 mod keys;
 mod others;

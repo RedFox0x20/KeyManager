@@ -273,6 +273,7 @@ mod tests {
             key: key.to_owned(),
             fingerprint: format!("SHA256:{}", "W".repeat(43)),
             purpose: Purpose::Login("somebody".to_owned()),
+            host: None,
             program: Some("ssh".to_owned()),
             forwarded: true,
             remember: Some(Duration::from_secs(3600)),

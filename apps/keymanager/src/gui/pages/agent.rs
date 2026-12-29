@@ -376,6 +376,7 @@ impl Agent {
             } else {
                 Vec::new()
             },
+            ..Policy::default()
         };
         let passphrase = form.key.take_passphrase();
         let paths = shared.paths.clone();

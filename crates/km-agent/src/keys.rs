@@ -51,6 +51,7 @@ pub enum Secret {
 /// A yes of the user that still holds. It covers only what the question named.
 pub struct Approved {
     pub purpose: Purpose,
+    pub host: Option<String>,
     pub program: Option<String>,
     pub until: Deadline,
 }
@@ -126,6 +127,10 @@ impl Held {
         self.policy.approval = self.policy.approval.stricter(old.policy.approval);
         if self.policy.only.is_empty() {
             self.policy.only.clone_from(&old.policy.only);
+        }
+        if self.policy.destinations.is_empty() {
+            let limits = &old.policy.destinations;
+            self.policy.destinations.clone_from(limits);
         }
         // Other programs may give their own keys more time, like in OpenSSH.
         if old.own {

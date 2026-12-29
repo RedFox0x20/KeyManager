@@ -41,6 +41,39 @@ pub struct Policy {
     /// The only purposes allowed: `login`, or the namespace of an SSH
     /// signature such as `git`. Empty means any purpose.
     pub only: Vec<String>,
+    /// The only ways on which the key may log in, as with `ssh-add -h`. Empty
+    /// means any use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub destinations: Vec<Destination>,
+}
+
+/// A step from one host to another that a key may take.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Destination {
+    /// Where the step starts, or `None` for the computer of the agent.
+    pub from: Option<Stop>,
+    /// The host to log in to.
+    pub to: Stop,
+}
+
+/// A host on the way of a key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stop {
+    /// Pattern for the user names allowed there. Empty means all.
+    pub user: String,
+    /// Name of the host.
+    pub host: String,
+    /// Keys by which the host is recognized.
+    pub keys: Vec<HostKey>,
+}
+
+/// A key by which a host is recognized.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostKey {
+    /// The public key in the format of the SSH protocol.
+    pub blob: Vec<u8>,
+    /// Whether it signs certificates of hosts, and is not that of a host.
+    pub authority: bool,
 }
 
 /// Word in [`Policy::only`] that stands for logging in to a host.
@@ -80,26 +113,41 @@ fn signature_namespace(data: &[u8]) -> Option<String> {
     data.is_empty().then_some(namespace)
 }
 
-/// Reads data that proves to a host who logs in, as in RFC 4252, section 7.
-fn login_user(mut data: &[u8]) -> Option<String> {
-    const USERAUTH_REQUEST: u8 = 50;
-    let data = &mut data;
-    let _session = string(data)?;
-    if byte(data)? != USERAUTH_REQUEST {
-        return None;
+/// Data that proves to a host who logs in.
+#[derive(Debug)]
+pub(crate) struct Login<'a> {
+    pub session: &'a [u8],
+    pub user: String,
+    /// The key of the host, if the program included it.
+    pub host_key: Option<&'a [u8]>,
+}
+
+impl<'a> Login<'a> {
+    /// Reads the format of RFC 4252, section 7.
+    pub fn read(mut data: &'a [u8]) -> Option<Self> {
+        const USERAUTH_REQUEST: u8 = 50;
+        let data = &mut data;
+        let session = string(data)?;
+        if byte(data)? != USERAUTH_REQUEST {
+            return None;
+        }
+        let user = text(data)?;
+        let service = string(data)?;
+        let method = string(data)?;
+        let signed = byte(data)?;
+        let _algorithm = string(data)?;
+        let _key = string(data)?;
+        let host_key = match method {
+            b"publickey" => None,
+            b"publickey-hostbound-v00@openssh.com" => Some(string(data)?),
+            _ => return None,
+        };
+        (service == b"ssh-connection" && signed == 1 && data.is_empty()).then_some(Self {
+            session,
+            user,
+            host_key,
+        })
     }
-    let user = text(data)?;
-    let service = string(data)?;
-    let method = string(data)?;
-    let signed = byte(data)?;
-    let _algorithm = string(data)?;
-    let _key = string(data)?;
-    if method == b"publickey-hostbound-v00@openssh.com" {
-        let _host_key = string(data)?;
-    } else if method != b"publickey" {
-        return None;
-    }
-    (service == b"ssh-connection" && signed == 1 && data.is_empty()).then_some(user)
 }
 
 impl Purpose {
@@ -110,7 +158,7 @@ impl Purpose {
     pub fn of(data: &[u8]) -> Self {
         signature_namespace(data)
             .map(Self::Signature)
-            .or_else(|| login_user(data).map(Self::Login))
+            .or_else(|| Login::read(data).map(|login| Self::Login(login.user)))
             .unwrap_or(Self::Unknown)
     }
 }
@@ -148,6 +196,9 @@ pub struct Request {
     pub fingerprint: String,
     /// What the signature is for.
     pub purpose: Purpose,
+    /// Name of the host to log in to, if the key is limited to some hosts.
+    #[serde(default)]
+    pub host: Option<String>,
     /// Name of the program that asks, as far as the system tells. A program
     /// can choose its name, so this proves nothing.
     pub program: Option<String>,
