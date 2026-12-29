@@ -8,6 +8,7 @@
 - [Certificates](certificates.md): own authority, S/MIME, server check
 - [Files and releases](files.md): age, minisign, signed downloads
 - [Hardware keys](hardware.md): security keys and smart cards
+- [Test with real devices](hardware-test.md): what to try with a security key, card or token
 - [Key care](key-care.md): health check, replacing keys, activity
 - [Backup and recovery](backup.md)
 - [Security](security.md): how secrets are kept, and what the program cannot do

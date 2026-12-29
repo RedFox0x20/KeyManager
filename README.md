@@ -101,8 +101,8 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
   otherwise. At the next use, it asks for the passphrase again. Without a terminal or
   display to ask in, keys that need an answer are refused.
 - Git finds OpenPGP keys through the program `km-gpg`, which is installed next to
-  `keymanager`. It leaves everything but signing and checking, and keys that are not in
-  Key Manager, to the real `gpg`. After you typed the passphrase once, the agent keeps the
+  `keymanager`. It leaves options that it does not know, and keys that are not in Key Manager,
+  to the real `gpg`. After you typed the passphrase once, the agent keeps the
   key; `km-gpg` starts the agent if it is not running.
 - `gpg` and the programs that build on it, such as `pass`, can use the agent too, after
   `keymanager agent gnupg setup`. The keys that GnuPG has itself keep working. See
@@ -142,7 +142,7 @@ Linux. The tests compare the results with other programs where one exists.
 Not tested yet:
 
 - macOS and Windows, and the packages for them.
-- Real security keys and smart cards.
+- Real security keys and smart cards. [This list](docs/hardware-test.md) says what to try.
 - Logging in from a server to this computer after `--both-ways`. Only the exchange of the keys
   was tested, with OpenSSH.
 - Real public servers: Let's Encrypt, key servers, time servers, GitHub and GitLab.
