@@ -9,7 +9,11 @@ use ssh_agent_lib::blocking;
 use ssh_agent_lib::error::AgentError;
 use ssh_key::{LineEnding, PrivateKey};
 use std::io;
+#[cfg(unix)]
+use std::io::Read as _;
 use std::path::Path;
+#[cfg(unix)]
+use std::time::Duration;
 
 #[cfg(unix)]
 type Stream = std::os::unix::net::UnixStream;
@@ -106,14 +110,23 @@ pub fn ask_in_terminal(
         }
     });
     if ended == Ended::Interrupted {
-        client.use_terminal(None)?;
+        client.leave_terminal(terminal)?;
     }
     Ok(ended)
 }
 
 /// A connection to our own agent.
 #[derive(Debug)]
-pub struct Client(blocking::Client<Stream>);
+pub struct Client {
+    session: blocking::Client<Stream>,
+    /// The same connection, to notice its end.
+    #[cfg(unix)]
+    stream: Stream,
+}
+
+/// How long to wait for the end of an agent that has agreed to stop.
+#[cfg(unix)]
+const ENDING: Duration = Duration::from_secs(5);
 
 impl Client {
     /// Connects to the agent.
@@ -122,7 +135,13 @@ impl Client {
     /// Fails when it is not running.
     pub fn connect(socket: &Path) -> Result<Self, ClientError> {
         match open(socket) {
-            Ok(stream) => Ok(Self(blocking::Client::new(stream))),
+            Ok(stream) => Ok(Self {
+                #[cfg(unix)]
+                stream: stream
+                    .try_clone()
+                    .map_err(|error| ClientError::Connection(error.to_string()))?,
+                session: blocking::Client::new(stream),
+            }),
             Err(error)
                 if matches!(
                     error.kind(),
@@ -137,7 +156,10 @@ impl Client {
 
     fn request(&mut self, command: &Command) -> Result<Reply, ClientError> {
         let message = pack(command).map_err(|_| ClientError::Unexpected)?;
-        let answer = self.0.extension(message)?.ok_or(ClientError::Unexpected)?;
+        let answer = self
+            .session
+            .extension(message)?
+            .ok_or(ClientError::Unexpected)?;
         match unpack(&answer).ok_or(ClientError::Unexpected)? {
             Reply::Failed(reason) => Err(ClientError::Refused(reason)),
             reply => Ok(reply),
@@ -316,6 +338,20 @@ impl Client {
         self.order(&Command::Terminal(terminal.map(Path::to_owned)))
     }
 
+    /// Ends the questions in this terminal, unless the user has chosen another one
+    /// in the meantime. Unlike [`Self::use_terminal`], this also works while the
+    /// agent is locked.
+    ///
+    /// # Errors
+    /// Fails when the agent does not answer.
+    pub fn leave_terminal(&mut self, terminal: &Path) -> Result<(), ClientError> {
+        match self.order(&Command::LeaveTerminal(terminal.to_owned())) {
+            // An older agent knows only this.
+            Err(ClientError::Unexpected) => self.use_terminal(None),
+            result => result,
+        }
+    }
+
     /// Makes the agent forget a key. The key file is not affected.
     ///
     /// # Errors
@@ -325,12 +361,21 @@ impl Client {
         self.order(&Command::Remove { fingerprint })
     }
 
-    /// Ends the agent, which forgets all keys.
+    /// Ends the agent, which forgets all keys. Returns once another one can
+    /// start.
     ///
     /// # Errors
     /// Fails when the agent does not answer.
     pub fn stop(&mut self) -> Result<(), ClientError> {
-        self.order(&Command::Stop)
+        self.order(&Command::Stop)?;
+        #[cfg(unix)]
+        {
+            // The connection closes after the sockets are gone. The agent has
+            // agreed, so if this takes too long, that is no failure.
+            let _ = self.stream.set_read_timeout(Some(ENDING));
+            let _ = self.stream.read(&mut [0]);
+        }
+        Ok(())
     }
 
     /// Keeps all keys from being used until [`Self::unlock`].
@@ -339,7 +384,7 @@ impl Client {
     /// Fails when the agent is locked already.
     pub fn lock(&mut self, password: &SecretString) -> Result<(), ClientError> {
         let password = password.expose_secret().to_owned();
-        self.0.lock(password).map_err(|_| ClientError::Lock)
+        self.session.lock(password).map_err(|_| ClientError::Lock)
     }
 
     /// Allows the use of the keys again.
@@ -348,6 +393,6 @@ impl Client {
     /// Fails when the password is wrong.
     pub fn unlock(&mut self, password: &SecretString) -> Result<(), ClientError> {
         let password = password.expose_secret().to_owned();
-        self.0.unlock(password).map_err(|_| ClientError::Lock)
+        self.session.unlock(password).map_err(|_| ClientError::Lock)
     }
 }

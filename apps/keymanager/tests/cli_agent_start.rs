@@ -280,6 +280,20 @@ fn stop_ends_the_agent_in_the_background() {
     assert!(!home.socket().exists());
 }
 
+#[test]
+fn agent_can_start_as_soon_as_another_one_has_stopped() {
+    let home = Home::new();
+    home.run("agent start");
+    for _ in 0..3 {
+        assert!(home.run("agent stop").status.success());
+        let started = home.run("agent start");
+        assert!(started.status.success(), "{started:?}");
+        let messages = String::from_utf8_lossy(&started.stderr);
+        assert!(!messages.contains("already running"), "{messages}");
+        assert!(home.run("agent status").status.success());
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn signing_starts_the_agent_so_that_the_user_is_asked_once() {
@@ -290,6 +304,18 @@ fn signing_starts_the_agent_so_that_the_user_is_asked_once() {
     home.agent();
     let second = home.sign(None);
     assert!(second.status.success(), "{second:?}");
+}
+
+#[test]
+fn agent_is_not_locked_with_an_empty_password() {
+    let home = Home::new();
+    home.run("agent start");
+    home.0.write("empty", "\n");
+    let output = home.run("agent lock --passphrase-file empty");
+    assert!(!output.status.success(), "{output:?}");
+    let status = home.run("agent status");
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(status.contains("holds no keys"), "{status}");
 }
 
 #[test]

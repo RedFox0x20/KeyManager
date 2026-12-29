@@ -1,9 +1,10 @@
 //! `keymanager agent`: the agent that signs for other programs.
 
-use super::passphrase::{self, Source};
+use super::passphrase::Source;
 use super::pgp::current_passphrase;
 use super::{Context, Exit};
 use crate::activity::record;
+use crate::agent_keys;
 use crate::agent_process::{self, Started};
 #[cfg(unix)]
 use crate::gnupg_setup;
@@ -23,7 +24,6 @@ use km_pgp::store::{KeyStore, SecretPart};
 #[cfg(unix)]
 use km_platform::tty::Tty;
 use km_ssh::agent_client;
-use km_ssh::authority::certificate_for;
 use km_ssh::store::{KeyStore as SshKeyStore, PrivatePart};
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -339,11 +339,11 @@ fn add(args: &Add, client: &mut Client, cx: &Context) -> Result<()> {
     };
     let name = match (&args.pgp, &args.name) {
         (Some(query), _) => {
-            let key = KeyStore::new(cx.paths.openpgp()).find(query)?;
+            let store = KeyStore::new(cx.paths.openpgp());
+            let key = store.find(query)?;
             if !key.has_secret() {
                 bail!("only the public part of this key is here");
             }
-            let store = KeyStore::new(cx.paths.openpgp());
             let is_here = key.secret != SecretPart::Missing
                 && works_here(&store.secret_key(&key.info.fingerprint)?);
             let passphrase = if is_here {
@@ -357,8 +357,7 @@ fn add(args: &Add, client: &mut Client, cx: &Context) -> Result<()> {
             key.info.name().to_owned()
         }
         (None, Some(name)) => {
-            let keys = SshKeyStore::new(cx.paths.ssh());
-            let entry = keys.get(name)?;
+            let entry = SshKeyStore::new(cx.paths.ssh()).get(name)?;
             let passphrase = match entry.private {
                 PrivatePart::Encrypted => {
                     let text = format!("Passphrase of {name}: ");
@@ -366,10 +365,7 @@ fn add(args: &Add, client: &mut Client, cx: &Context) -> Result<()> {
                 }
                 _ => None,
             };
-            let key = keys.load(name, passphrase.as_ref())?;
-            let certificate = certificate_for(&entry, km_pgp::info::now());
-            let certificate = certificate.as_ref().map(|c| c.text.as_str());
-            client.add_ssh(name, &key, certificate, policy, Some(&entry.path))?;
+            agent_keys::add_ssh(client, &cx.paths, name, passphrase.as_ref(), policy)?;
             name.clone()
         }
         (None, None) => bail!("name a key"),
@@ -537,6 +533,8 @@ fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Resul
     let user = User {
         #[cfg(unix)]
         chosen: std::sync::Mutex::default(),
+        #[cfg(unix)]
+        asking: std::sync::Mutex::default(),
         terminal: !cx.batch && std::io::stdin().is_terminal(),
         paths: cx.paths.clone(),
     };
@@ -626,11 +624,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Remove { key } => remove(key, &mut Client::connect(&socket)?, cx)?,
         Command::Lock { source } => {
             let mut client = Client::connect(&socket)?;
-            let password = match source.given()? {
-                Some(password) => password,
-                None => passphrase::ask_new(cx.batch)?,
-            };
-            client.lock(&password)?;
+            client.lock(&source.new_one(cx.batch)?)?;
             cx.message("The agent is locked.");
         }
         Command::Unlock { source } => {
