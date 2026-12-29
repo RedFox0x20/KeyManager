@@ -47,8 +47,9 @@ again. Another computer that you reach with agent forwarding needs your approval
 with `--approval first` or `15`. It gets no OpenPGP signatures.
 
 With `ssh-add`, you choose by its own options, as with the agent of OpenSSH: a key is used without
-asking, or asks each time with `ssh-add -c`. This also applies to `keymanager ssh agent add`,
-which works with any agent.
+asking, or asks each time with `ssh-add -c`. `keymanager ssh agent add` and *Add to agent* on the
+page SSH keys give the key to the agent that SSH uses now. Key Manager's agent then asks at the
+first use; other agents follow their own rules.
 
 The limits stay when another program adds the same key again, as `ssh` does with
 `AddKeysToAgent`. To change them, add the key again with `keymanager agent add`.

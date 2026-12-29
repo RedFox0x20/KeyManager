@@ -2,6 +2,7 @@
 
 use super::{Page, Shared, finish_work};
 use crate::activity::record;
+use crate::agent_keys::add_ssh_in_use;
 use crate::cards::describe_security_key;
 use crate::cli::ssh::delete_key;
 use crate::gui::commands::Intent;
@@ -16,7 +17,6 @@ use egui::{ComboBox, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::SshAlgorithm;
 use km_platform::paths::Paths;
-use km_ssh::agent_client;
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart, check_name};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -520,22 +520,21 @@ fn add_to_agent(
                 .suffix(" min"),
         )
         .labelled_by(caption.id);
-        ui.label(RichText::new("0 keeps it until the agent stops").weak());
+        ui.label(RichText::new("0 leaves that to the agent").weak());
     });
     match buttons(ui, "Add to agent", !(encrypted && passphrase.is_empty())) {
         (true, _) => Action::Close,
         (_, true) => {
             let name = key.name.clone();
-            let (store, paths) = (KeyStore::new(paths.ssh()), paths.clone());
+            let paths = paths.clone();
             let passphrase = encrypted.then(|| passphrase.take());
             let lifetime = (*minutes > 0).then(|| Duration::from_secs(*minutes * 60));
             Action::Run(Task::spawn(ui.ctx(), move || {
-                let key = store
-                    .load(&name, passphrase.as_ref())
-                    .map_err(|e| e.to_string())?;
-                agent_client::add(&key, lifetime).map_err(|e| e.to_string())?;
+                let warning = add_ssh_in_use(&paths, &name, passphrase.as_ref(), lifetime)
+                    .map_err(|error| format!("{error:#}"))?;
                 record(&paths, "Added a key to the SSH agent", &name);
-                Ok(format!("Added {name} to the agent."))
+                let done = format!("Added {name} to the agent.");
+                Ok(warning.map_or(done.clone(), |warning| format!("{done} {warning}")))
             }))
         }
         _ => Action::None,

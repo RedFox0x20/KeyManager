@@ -386,9 +386,10 @@ fn add(args: &Add, client: &mut Client, cx: &Context) -> Result<()> {
     };
     record(&cx.paths, "Added a key to the agent", &name);
     cx.message(&format!("The agent now holds {}.", printable(&name)));
-    // The key is there, even if this cannot be found out.
-    if args.approval != Approval::Always && client.status().is_ok_and(|status| status.cannot_ask) {
-        cx.message(&format!("warning: {CANNOT_ASK}"));
+    if args.approval != Approval::Always
+        && let Some(warning) = agent_keys::warning(client)
+    {
+        cx.message(&format!("warning: {warning}"));
     }
     Ok(())
 }

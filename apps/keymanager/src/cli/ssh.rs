@@ -4,6 +4,7 @@ use super::output::{Output, lines};
 use super::passphrase::{self, Source};
 use super::{Context, Exit, tailscale};
 use crate::activity::{INSTALLED_SSH_KEY, LET_HOST_IN, record};
+use crate::agent_keys;
 use crate::messages::printable;
 use crate::own;
 use crate::rotation::user_files;
@@ -95,7 +96,10 @@ pub struct Generate {
 pub enum Agent {
     /// List the keys in the agent
     List,
-    /// Add a key
+    /// Add a key to the agent that SSH uses now
+    ///
+    /// The agent of Key Manager asks you when a program uses the key for the first
+    /// time. `keymanager agent add` has more choices for it.
     Add {
         name: String,
         /// Remove the key again after this many minutes
@@ -433,11 +437,13 @@ fn agent(command: &Agent, keys: &KeyStore, cx: &Context) -> Result<()> {
                 PrivatePart::Encrypted => Some(source.existing("Passphrase: ", cx.batch)?),
                 _ => None,
             };
-            let key = keys.load(name, secret.as_ref())?;
             let lifetime = lifetime.map(|minutes| Duration::from_secs(minutes * 60));
-            agent_client::add(&key, lifetime)?;
+            let warning = agent_keys::add_ssh_in_use(&cx.paths, name, secret.as_ref(), lifetime)?;
             record(&cx.paths, "Added a key to the SSH agent", name);
             cx.message(&format!("Added {name} to the agent."));
+            if let Some(warning) = warning {
+                cx.message(&format!("warning: {warning}"));
+            }
             Ok(())
         }
         Agent::Remove { name } => {

@@ -661,6 +661,30 @@ fn key_that_needs_an_answer_is_refused_without_anybody_to_ask() {
 }
 
 #[test]
+fn key_added_for_ssh_asks_at_its_first_use_too() {
+    if !have_tools(&["dbus-daemon", "ssh-add"]) {
+        return;
+    }
+    let home = Home::start("");
+    home.ok("ssh generate id --passphrase-file pw");
+    // The way that other programs know can be a link.
+    let link = home.sandbox.path().join("link");
+    std::os::unix::fs::symlink(home.sandbox.path().join("run/agent.sock"), &link).unwrap();
+    let add = "ssh agent add id --lifetime 5 --passphrase-file pw";
+    let output = home.command(add).env("SSH_AUTH_SOCK", &link).output();
+    let output = output.unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("--approval always"), "{error}");
+    let key = &home.status()["keys"][0];
+    assert_eq!(key["approval"], "first");
+    assert!(
+        key["seconds_left"].as_u64().is_some_and(|left| left <= 300),
+        "{key}"
+    );
+}
+
+#[test]
 fn passphrase_for_git_is_typed_once() {
     if !have_tools(&["dbus-daemon", "script"]) {
         return;

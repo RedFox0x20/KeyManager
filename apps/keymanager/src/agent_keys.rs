@@ -2,20 +2,25 @@
 //! type the passphrase again.
 
 use crate::cards::OnCard;
+use crate::signing_setup::CANNOT_ASK;
 use anyhow::{Result, anyhow};
 use km_agent::client::{Client, HeldKey};
-use km_agent::policy::{Policy, Purpose};
+use km_agent::policy::{Approval, Policy, Purpose};
+use km_core::settings::Settings;
 use km_hardware::card::Pin;
 use km_pgp::message::{self, Opener, Sealed, Signer};
 use km_pgp::remote;
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::paths::Paths;
+use km_ssh::agent_client;
 use km_ssh::authority::certificate_for;
 use km_ssh::store::KeyStore as SshKeyStore;
 use secrecy::SecretString;
 #[cfg(feature = "gui")]
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 /// The agent, if it runs, is not locked, and knows this key.
 fn find(paths: &Paths, key: &KeyEntry) -> Option<(Client, HeldKey)> {
@@ -157,6 +162,47 @@ pub fn add_ssh(
     let key = keys.load(name, passphrase)?;
     client.add_ssh(name, &key, certificate, policy, Some(&entry.path))?;
     Ok(())
+}
+
+/// What the user should know after adding a key that needs an answer.
+pub fn warning(client: &mut Client) -> Option<&'static str> {
+    // The key is there, even if this cannot be found out.
+    let cannot_ask = client.status().is_ok_and(|status| status.cannot_ask);
+    cannot_ask.then_some(CANNOT_ASK)
+}
+
+/// Gives an SSH key to the agent that SSH programs use now. Ours asks at the first
+/// use, as for each key that is added here. Others get it without limits that they
+/// may not know. Returns what the user should know.
+pub fn add_ssh_in_use(
+    paths: &Paths,
+    name: &str,
+    passphrase: Option<&SecretString>,
+    lifetime: Option<Duration>,
+) -> Result<Option<&'static str>> {
+    let own = paths.agent_socket();
+    if !agent_client::socket().is_some_and(|socket| is_same(&socket, &own)) {
+        let key = SshKeyStore::new(paths.ssh()).load(name, passphrase)?;
+        agent_client::add(&key, lifetime)?;
+        return Ok(None);
+    }
+    let policy = Policy {
+        approval: Approval::FIRST,
+        lifetime: match lifetime {
+            Some(time) => Some(time),
+            None => Settings::load(paths)?.agent.lifetime(),
+        },
+        ..Policy::default()
+    };
+    let mut client = Client::connect(&own)?;
+    add_ssh(&mut client, paths, name, passphrase, policy)?;
+    Ok(warning(&mut client))
+}
+
+/// Whether two paths lead to the same socket, perhaps through a link.
+fn is_same(one: &Path, other: &Path) -> bool {
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    one == other || real(one).is_some_and(|one| real(other) == Some(one))
 }
 
 /// Gives a key back to the agent that waits for its passphrase. The user has
