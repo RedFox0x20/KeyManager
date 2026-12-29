@@ -75,6 +75,8 @@ off and start that of Key Manager again; the program shows the commands for your
   [When it forgets keys](git-signing.md#when-it-forgets-keys).
 - Keys that GnuPG has itself keep working. The agent of Key Manager starts that of GnuPG
   behind it and passes on what concerns those keys, smart cards and new keys.
+- With systemd, `keymanager-agent-gnupg.socket` starts the agent when `gpg` needs it, see
+  [Start it when you log in](git-signing.md#start-it-when-you-log-in).
 - Run the setup again after you created a key, so that GnuPG learns its public half.
 - While no agent runs, `gpg` starts its own, which then has the place. Key Manager never
   pushes it aside: end it with `gpgconf --kill gpg-agent`, and start the agent again.

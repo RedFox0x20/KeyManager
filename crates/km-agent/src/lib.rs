@@ -18,4 +18,6 @@ mod protocol;
 pub mod server;
 #[cfg(unix)]
 mod sexp;
+#[cfg(unix)]
+mod socket;
 mod wire;

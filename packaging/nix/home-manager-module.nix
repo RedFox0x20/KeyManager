@@ -17,6 +17,18 @@ let
       "${config.home.homeDirectory}/Library/Application Support"
     else
       config.xdg.configHome;
+  # The agent tells the sockets apart by their names.
+  socket = name: path: {
+    Unit.Description = "Socket of the agent of Key Manager (${name})";
+    Socket = {
+      ListenStream = "%t/${path}";
+      FileDescriptorName = name;
+      Service = "keymanager-agent.service";
+      SocketMode = "0600";
+      DirectoryMode = "0700";
+    };
+    Install.WantedBy = [ "sockets.target" ];
+  };
 in
 {
   options.programs.keymanager = {
@@ -61,6 +73,24 @@ in
         type = lib.types.bool;
         default = false;
         description = "Whether SSH programs use this agent instead of another one.";
+      };
+
+      socketActivation = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Whether the first program that needs the agent starts it, instead of the
+          desktop.
+        '';
+      };
+
+      gnupg = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Whether `gpg` uses this agent instead of its own. Run `keymanager agent
+          gnupg setup` for the public halves of your keys.
+        '';
       };
 
       join = lib.mkOption {
@@ -118,6 +148,22 @@ in
       (lib.mkIf cfg.agent.enable {
         assertions = [
           (lib.hm.assertions.assertPlatform "programs.keymanager.agent" pkgs lib.platforms.linux)
+          {
+            assertion = !(cfg.agent.gnupg && config.services.gpg-agent.enable);
+            message = ''
+              programs.keymanager.agent.gnupg and services.gpg-agent.enable both
+              choose the agent of GnuPG. Turn one of them off.
+            '';
+          }
+        ];
+        systemd.user.sockets = lib.mkMerge [
+          (lib.mkIf cfg.agent.socketActivation {
+            keymanager-agent = socket "ssh" "keymanager/agent.sock";
+          })
+          (lib.mkIf cfg.agent.gnupg {
+            keymanager-agent-gnupg = socket "gnupg" "gnupg/S.gpg-agent";
+            keymanager-agent-gnupg-extra = socket "gnupg-extra" "gnupg/S.gpg-agent.extra";
+          })
         ];
         systemd.user.services.keymanager-agent = {
           Unit = {
@@ -129,7 +175,7 @@ in
             ExecStart = "${lib.getExe cfg.package} agent run${lib.concatMapStrings (socket: " --join \"${socket}\"") cfg.agent.join}";
             Restart = "on-failure";
           };
-          Install.WantedBy = [ "graphical-session.target" ];
+          Install.WantedBy = lib.optional (!cfg.agent.socketActivation) "graphical-session.target";
         };
       })
       (lib.mkIf (cfg.agent.enable && cfg.agent.sshAuthSock) {

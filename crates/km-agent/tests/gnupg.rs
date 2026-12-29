@@ -78,12 +78,14 @@ impl Agent {
         let keys = sandbox.path().join("openpgp");
         let setup = Setup {
             socket: sandbox.path().join("run/agent.sock"),
+            passed: None,
             openpgp: keys.clone(),
             others: Vec::new(),
             offers: Box::new(move || offers(&keys)),
             gnupg: Some(gnupg::Setup {
                 socket: socket.clone(),
                 extra: Some(extra.clone()),
+                passed: [None, None],
                 directory: sandbox.path().join("run/gnupg"),
                 // It is told by its environment where the sandbox is.
                 program: wrap(&sandbox),
@@ -348,12 +350,14 @@ fn agent_of_gnupg_is_not_pushed_aside() {
     let id = first.generate();
     let setup = Setup {
         socket: first.sandbox.path().join("run/second.sock"),
+        passed: None,
         openpgp: PathBuf::new(),
         others: Vec::new(),
         offers: Box::new(Vec::new),
         gnupg: Some(gnupg::Setup {
             socket: first.socket.clone(),
             extra: None,
+            passed: [None, None],
             directory: first.sandbox.path().join("run/second"),
             program: PathBuf::from("/nonexistent"),
             home: None,

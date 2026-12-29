@@ -1,0 +1,11 @@
+[Unit]
+Description=Socket of the agent of Key Manager, for SSH and git
+
+[Socket]
+ListenStream=%t/keymanager/agent.sock
+FileDescriptorName=ssh
+SocketMode=0600
+DirectoryMode=0700
+
+[Install]
+WantedBy=sockets.target

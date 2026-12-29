@@ -8,21 +8,22 @@ use crate::assuan::{MOST_DATA, Refusal, data_lines, decode, read_line, split};
 use crate::destination::Bindings;
 use crate::keys::Secret;
 use crate::policy::Purpose;
-use crate::server::{Peer, ServeError, bind, peer};
+use crate::server::{Peer, ServeError, peer};
 use crate::sexp::{Sexp, list};
+use crate::socket::Socket;
 use km_pgp::raw::{Encrypted, Numbers, Part};
 use km_pgp::remote::RawSignature;
 use km_platform::tools::background_command;
 use std::collections::HashSet;
 use std::io;
 use std::os::fd::OwnedFd;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{UnixListener, UnixStream};
 
 /// Time for the real agent to start and to greet.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -38,12 +39,14 @@ exec "$0" --supervised
 "#;
 
 /// Where to stand in for the agent of `GnuPG`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Setup {
     /// Where `gpg` looks for its agent.
     pub socket: PathBuf,
     /// The socket for other computers, which can only sign and decrypt.
     pub extra: Option<PathBuf>,
+    /// These two sockets, if a service manager has opened them already.
+    pub passed: [Option<std::os::unix::net::UnixListener>; 2],
     /// A directory of ours for the sockets of the real agent.
     pub directory: PathBuf,
     /// The real `gpg-agent`.
@@ -573,7 +576,8 @@ impl Client {
 
 /// The sockets, and the real agent behind them.
 pub(crate) struct Service {
-    listeners: Vec<(UnixListener, PathBuf, bool)>,
+    /// With whether other computers may be at the other end.
+    listeners: Vec<(Socket, bool)>,
     real: Arc<Real>,
 }
 
@@ -582,12 +586,16 @@ impl Service {
     ///
     /// # Errors
     /// Fails when the real agent has them.
-    pub async fn open(setup: Setup) -> Result<Self, ServeError> {
+    pub async fn open(mut setup: Setup) -> Result<Self, ServeError> {
         let mut listeners = Vec::new();
-        for (socket, extra) in [(Some(&setup.socket), false), (setup.extra.as_ref(), true)] {
-            let Some(socket) = socket else { continue };
-            match bind(socket).await {
-                Ok(listener) => listeners.push((listener, socket.clone(), extra)),
+        let [passed, passed_extra] = std::mem::take(&mut setup.passed);
+        for (path, passed, extra) in [
+            (Some(&setup.socket), passed, false),
+            (setup.extra.as_ref(), passed_extra, true),
+        ] {
+            let Some(path) = path else { continue };
+            match Socket::open(path, passed).await {
+                Ok(socket) => listeners.push((socket, extra)),
                 Err(error) => {
                     remove(&listeners);
                     return Err(error);
@@ -601,15 +609,9 @@ impl Service {
         })
     }
 
-    async fn accept(
-        listener: &UnixListener,
-        socket: &Path,
-        extra: bool,
-        shared: &Arc<Shared>,
-        real: &Arc<Real>,
-    ) {
+    async fn accept(socket: &Socket, extra: bool, shared: &Arc<Shared>, real: &Arc<Real>) {
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
+            let Ok((stream, _)) = socket.listener.accept().await else {
                 tokio::time::sleep(BREAK).await;
                 continue;
             };
@@ -622,7 +624,7 @@ impl Service {
                 shared: Arc::clone(shared),
                 program,
                 extra,
-                socket: socket.to_owned(),
+                socket: socket.path.clone(),
                 input: BufReader::new(input),
                 output,
                 upstream: None,
@@ -643,9 +645,9 @@ impl Service {
 
     /// Serves programs. Never ends.
     pub async fn serve(&self, shared: &Arc<Shared>) {
-        let mut waiting = self.listeners.iter().map(|(listener, socket, extra)| {
-            Self::accept(listener, socket, *extra, shared, &self.real)
-        });
+        let listeners = self.listeners.iter();
+        let mut waiting =
+            listeners.map(|(socket, extra)| Self::accept(socket, *extra, shared, &self.real));
         match (waiting.next(), waiting.next()) {
             (Some(first), Some(second)) => {
                 tokio::join!(first, second);
@@ -661,8 +663,8 @@ impl Service {
     }
 }
 
-fn remove(listeners: &[(UnixListener, PathBuf, bool)]) {
-    for (_, socket, _) in listeners {
-        let _ = std::fs::remove_file(socket);
+fn remove(listeners: &[(Socket, bool)]) {
+    for (socket, _) in listeners {
+        socket.remove();
     }
 }

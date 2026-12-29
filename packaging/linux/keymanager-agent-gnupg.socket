@@ -1,0 +1,15 @@
+# Use it after `keymanager agent gnupg setup --save`, and only with GnuPG's files
+# in their usual place.
+[Unit]
+Description=Socket of the agent of Key Manager, for GnuPG
+Conflicts=gpg-agent.socket
+
+[Socket]
+ListenStream=%t/gnupg/S.gpg-agent
+FileDescriptorName=gnupg
+Service=keymanager-agent.service
+SocketMode=0600
+DirectoryMode=0700
+
+[Install]
+WantedBy=sockets.target

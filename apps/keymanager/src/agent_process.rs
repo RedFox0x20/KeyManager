@@ -11,12 +11,52 @@ use km_ssh::authority::certificate_for;
 use km_ssh::store::PrivatePart;
 use std::fs::File;
 use std::io::{Read as _, Seek as _};
+#[cfg(unix)]
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
 /// Time the agent gets to start.
 const START_TIME: Duration = Duration::from_secs(10);
+
+/// Sockets that a service manager opened, so that the first connection starts the
+/// agent.
+#[cfg(unix)]
+#[derive(Debug, Default)]
+pub struct Passed {
+    pub ssh: Option<UnixListener>,
+    /// The one that `gpg` looks for, and the one for other computers.
+    pub gnupg: [Option<UnixListener>; 2],
+}
+
+#[cfg(unix)]
+impl Passed {
+    /// Takes them over. Call this once, before there are other threads.
+    pub fn take() -> Result<Self> {
+        let names = std::env::var("LISTEN_FDNAMES").unwrap_or_default();
+        let names: Vec<_> = names.split(':').collect();
+        let mut sockets = listenfd::ListenFd::from_env();
+        let mut passed = Self::default();
+        for index in 0..sockets.len() {
+            let socket = sockets
+                .take_unix_listener(index)
+                .context("the service manager passed something else than a socket")?;
+            match names.get(index).copied() {
+                Some("gnupg") => passed.gnupg[0] = socket,
+                Some("gnupg-extra") => passed.gnupg[1] = socket,
+                // Alone, it needs no name.
+                Some("ssh") => passed.ssh = socket,
+                _ if sockets.len() == 1 => passed.ssh = socket,
+                name => bail!(
+                    "the socket has an unknown name: {}",
+                    name.unwrap_or_default()
+                ),
+            }
+        }
+        Ok(passed)
+    }
+}
 
 /// Result of starting the agent.
 #[derive(Debug, PartialEq, Eq)]

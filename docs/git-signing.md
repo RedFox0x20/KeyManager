@@ -114,7 +114,8 @@ If you already use another agent, see
 It is off by default. Git with OpenPGP keys does not need it, see above.
 
 - **Linux:** a user service, see below
-- **NixOS and home-manager:** the option `programs.keymanager.agent.enable`
+- **NixOS and home-manager:** the option `programs.keymanager.agent.enable`, with
+  `socketActivation` and `gnupg` for the sockets
 - **macOS:** the file `io.keymanager.agent.plist` inside of the application explains how
 - **Windows:** put a shortcut to `start-agent.vbs` into the startup folder
 
@@ -129,6 +130,14 @@ start `graphical-session.target`, use this instead:
 
     systemctl --user add-wants default.target keymanager-agent.service
     systemctl --user start keymanager-agent.service
+
+Or let the first program that needs the agent start it:
+
+    systemctl --user enable --now keymanager-agent.socket
+
+It then learns about the desktop only if that has already started. For `gpg`, enable
+`keymanager-agent-gnupg.socket` and `keymanager-agent-gnupg-extra.socket` too, see
+[Use your keys in programs that need gpg](openpgp.md#use-your-keys-in-programs-that-need-gpg).
 
 For other service managers, copy a file from `/usr/share/keymanager/services`. These services
 run as your own user, so your system has to be set up for user services first.

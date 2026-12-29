@@ -9,7 +9,8 @@ use km_pgp::raw::parts;
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::paths::Paths;
 use std::fmt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 
 /// What has to change.
 pub struct Plan {
@@ -110,12 +111,16 @@ pub fn set(paths: &Paths, on: bool) -> Result<()> {
     Ok(())
 }
 
-/// What the agent needs to know when it starts.
-pub fn for_agent(paths: &Paths) -> Result<Setup> {
+/// What the agent needs to know when it starts. `passed` are the sockets that a
+/// service manager opened.
+pub fn for_agent(paths: &Paths, passed: [Option<UnixListener>; 2]) -> Result<Setup> {
     let place = gnupg(paths).agent()?;
+    let address = passed[0].as_ref().and_then(|s| s.local_addr().ok());
+    let passed_at = address.as_ref().and_then(|a| a.as_pathname());
     Ok(Setup {
-        socket: place.socket,
+        socket: passed_at.map_or(place.socket, Path::to_owned),
         extra: Some(place.extra),
+        passed,
         directory: paths.agent_socket().with_file_name("gnupg"),
         program: place.program,
         home: paths.gnupg(),

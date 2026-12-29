@@ -298,6 +298,70 @@ fn agent_knows_all_keys_from_the_start_if_the_user_wants_that() {
 }
 
 #[test]
+fn first_connection_starts_the_agent() {
+    if !have_tools(&["systemd-socket-activate", "gpg", "gpg-agent", "gpgconf"]) {
+        return;
+    }
+    let home = Home::new();
+    home.make_protected_key_for_gnupg();
+    let run = home.socket().parent().unwrap().to_owned();
+    std::fs::create_dir(&run).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    std::fs::set_permissions(&run, mode).unwrap();
+    std::fs::create_dir_all(home.0.path().join("gnupg")).unwrap();
+    let place = home.0.path().join("gnupg").display().to_string();
+    let find = home.0.run(
+        "gpgconf",
+        &["--homedir", &place, "--list-dirs", "agent-socket"],
+        b"",
+    );
+    let gnupg = PathBuf::from(String::from_utf8(find.stdout).unwrap().trim());
+    let _ = home
+        .0
+        .run("gpgconf", &["--homedir", &place, "--create-socketdir"], b"");
+    let mut service = Command::new("systemd-socket-activate");
+    home.isolate(&mut service);
+    service
+        .env("KEYMANAGER_TEST_ANSWER", "secret")
+        .arg(format!("--listen={}", home.socket().display()))
+        .arg(format!("--listen={}", gnupg.display()))
+        .arg("--fdname=ssh:gnupg")
+        .args(["-E", "KEYMANAGER_HOME", "-E", "KEYMANAGER_TEST_ANSWER"])
+        .args(["-E", "HOME", "-E", "PATH"])
+        .args(["-E", "DBUS_SYSTEM_BUS_ADDRESS"])
+        .arg(&home.1)
+        .args(["agent", "run"])
+        .stderr(Stdio::null());
+    let mut service = service.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(home.socket().exists() && gnupg.exists()) {
+        assert!(Instant::now() < deadline, "nobody listens");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let added = home.run("agent add --pgp Me --passphrase-file pw");
+    let status = home.run("agent status");
+    // Asks through the other socket.
+    let ask = [
+        "--homedir",
+        &place,
+        "--no-autostart",
+        "HAVEKEY --list=9",
+        "/bye",
+    ];
+    let info = home.0.run("gpg-connect-agent", &ask, b"");
+    let stopped = home.run("agent stop");
+    let ended = service.wait();
+    assert!(added.status.success(), "{added:?}");
+    let status = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert!(status.contains("`gpg` uses this agent"), "{status}");
+    let info = String::from_utf8_lossy(&info.stdout).into_owned();
+    assert!(info.starts_with("D ") && info.contains("OK"), "{info}");
+    assert!(stopped.status.success() && ended.unwrap().success());
+    // The service manager still listens there.
+    assert!(home.socket().exists());
+}
+
+#[test]
 fn agent_asks_for_programs_that_must_not_ask() {
     let home = Home::new();
     home.make_protected_key();

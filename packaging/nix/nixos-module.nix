@@ -10,6 +10,18 @@ self:
 let
   cfg = config.programs.keymanager;
   toml = pkgs.formats.toml { };
+  # The agent tells the sockets apart by their names.
+  socket = name: path: {
+    description = "Socket of the agent of Key Manager (${name})";
+    wantedBy = [ "sockets.target" ];
+    socketConfig = {
+      ListenStream = "%t/${path}";
+      FileDescriptorName = name;
+      Service = "keymanager-agent.service";
+      SocketMode = "0600";
+      DirectoryMode = "0700";
+    };
+  };
 in
 {
   options.programs.keymanager = {
@@ -56,6 +68,24 @@ in
         description = "Whether SSH programs use this agent instead of another one.";
       };
 
+      socketActivation = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Whether the first program that needs the agent starts it, instead of the
+          session.
+        '';
+      };
+
+      gnupg = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Whether `gpg` uses this agent instead of its own. Run `keymanager agent
+          gnupg setup` for the public halves of your keys.
+        '';
+      };
+
       join = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
@@ -80,12 +110,30 @@ in
           toml.generate "keymanager-defaults.toml" cfg.defaultSettings;
       })
       (lib.mkIf cfg.agent.enable {
+        assertions = [
+          {
+            assertion = !(cfg.agent.gnupg && config.programs.gnupg.agent.enable);
+            message = ''
+              programs.keymanager.agent.gnupg and programs.gnupg.agent.enable both choose
+              the agent of GnuPG. Turn one of them off.
+            '';
+          }
+        ];
+        systemd.user.sockets = lib.mkMerge [
+          (lib.mkIf cfg.agent.socketActivation {
+            keymanager-agent = socket "ssh" "keymanager/agent.sock";
+          })
+          (lib.mkIf cfg.agent.gnupg {
+            keymanager-agent-gnupg = socket "gnupg" "gnupg/S.gpg-agent";
+            keymanager-agent-gnupg-extra = socket "gnupg-extra" "gnupg/S.gpg-agent.extra";
+          })
+        ];
         # Complete, because an addition to the unit of the package could not
         # take away that it stops together with the graphical session.
         systemd.user.services.keymanager-agent = {
           description = "Agent of Key Manager, which signs for git and SSH";
           partOf = [ cfg.agent.target ];
-          wantedBy = [ cfg.agent.target ];
+          wantedBy = lib.optional (!cfg.agent.socketActivation) cfg.agent.target;
           after = lib.optional (cfg.agent.target == "graphical-session.target") cfg.agent.target;
           # Keep the PATH of the user, as with the unit of the package.
           enableDefaultPath = false;

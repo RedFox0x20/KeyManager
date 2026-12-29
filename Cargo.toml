@@ -20,6 +20,7 @@ km-platform = { path = "crates/km-platform" }
 km-ssh = { path = "crates/km-ssh" }
 km-testkit = { path = "crates/km-testkit" }
 km-x509 = { path = "crates/km-x509" }
+listenfd = "1.0.2"
 
 anyhow = "1"
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }

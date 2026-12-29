@@ -481,6 +481,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             print_env(&socket, cx)?;
         }
         Command::Run { join, detached } => {
+            #[cfg(unix)]
+            let passed = agent_process::Passed::take()?;
             if *detached {
                 km_platform::process::leave_terminal().context("cannot leave the terminal")?;
             }
@@ -509,7 +511,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             let paths = cx.paths.clone();
             let offers = Box::new(move || agent_process::offers(&paths));
             #[cfg(unix)]
-            let gnupg = settings.gnupg.then(|| gnupg_setup::for_agent(&cx.paths));
+            let gnupg = (settings.gnupg || passed.gnupg.iter().any(Option::is_some))
+                .then(|| gnupg_setup::for_agent(&cx.paths, passed.gnupg));
             #[cfg(unix)]
             let gnupg = gnupg.transpose().unwrap_or_else(|error| {
                 cx.message(&format!("error: cannot serve GnuPG: {error:#}"));
@@ -528,6 +531,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             let openpgp = cx.paths.openpgp();
             let setup = Setup {
                 socket: socket.clone(),
+                #[cfg(unix)]
+                passed: passed.ssh,
                 openpgp,
                 others,
                 offers,

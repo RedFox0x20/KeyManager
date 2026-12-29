@@ -51,6 +51,9 @@ assert_cmd.workspace = true
 egui_kittest.workspace = true
 km-testkit.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+listenfd.workspace = true
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 zbus.workspace = true
 

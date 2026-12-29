@@ -8,12 +8,12 @@ use crate::keys::{Held, PgpKey, Secret, Source, can_sign, id_of, key_pair, sign_
 use crate::others::Others;
 use crate::policy::{Approval, Approver, Policy, Purpose};
 use crate::protocol::{self, Command, GnupgStatus, Reply, Status, pack, unpack};
+#[cfg(unix)]
+use crate::socket::Socket;
 use crate::wire::{self, Identity};
 use km_pgp::message;
 use km_pgp::raw::parts;
 use km_pgp::store::KeyStore;
-#[cfg(unix)]
-use km_platform::fs::create_private_dir;
 use secrecy::{ExposeSecret, SecretString};
 #[cfg(windows)]
 use ssh_agent_lib::agent::NamedPipeListener as Listener;
@@ -104,6 +104,9 @@ pub enum Offer {
 pub struct Setup {
     /// Where programs find it.
     pub socket: PathBuf,
+    /// The same socket, if a service manager has opened it already.
+    #[cfg(unix)]
+    pub passed: Option<std::os::unix::net::UnixListener>,
     /// The directory with the application's OpenPGP keys.
     pub openpgp: PathBuf,
     /// Sockets of other SSH agents whose keys are offered as well.
@@ -171,10 +174,10 @@ fn peer(_: &tokio::net::windows::named_pipe::NamedPipeServer) -> Peer {
 }
 
 /// Serves programs until the socket fails.
-async fn listen(mut listener: Listener, shared: Arc<Shared>) -> io::Result<()> {
+async fn listen(listener: &mut Listener, shared: Arc<Shared>) -> io::Result<()> {
     let mut failing = false;
     loop {
-        let mut stream = match ListeningSocket::accept(&mut listener).await {
+        let mut stream = match ListeningSocket::accept(listener).await {
             Ok(stream) => stream,
             // The socket itself is unusable.
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => return Err(error),
@@ -765,36 +768,8 @@ impl Session for Connection {
     }
 }
 
-/// Opens the socket, in a directory that only the user can enter.
-#[cfg(unix)]
-pub(crate) async fn bind(socket: &Path) -> Result<Listener, ServeError> {
-    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
-    let io_error = |source| ServeError::Io {
-        path: socket.to_owned(),
-        source,
-    };
-    let directory = socket.parent().unwrap_or(Path::new("/"));
-    create_private_dir(directory).map_err(io_error)?;
-    let permissions = directory.metadata().map_err(io_error)?.permissions();
-    if permissions.mode() & 0o077 != 0 {
-        return Err(ServeError::Exposed(directory.to_owned()));
-    }
-    if let Ok(metadata) = socket.symlink_metadata() {
-        if !metadata.file_type().is_socket() {
-            return Err(io_error(io::ErrorKind::AlreadyExists.into()));
-        }
-        if tokio::net::UnixStream::connect(socket).await.is_ok() {
-            return Err(ServeError::AlreadyRunning);
-        }
-        // Left behind by an agent that was killed.
-        std::fs::remove_file(socket).map_err(io_error)?;
-    }
-    Listener::bind(socket).map_err(io_error)
-}
-
 #[cfg(windows)]
-#[expect(clippy::unused_async, reason = "other systems have to wait here")]
-async fn bind(socket: &Path) -> Result<Listener, ServeError> {
+fn bind(socket: &Path) -> Result<Listener, ServeError> {
     Listener::bind(socket).map_err(|source| ServeError::Io {
         path: socket.to_owned(),
         source,
@@ -863,6 +838,8 @@ async fn serve_gnupg(service: Option<&gnupg::Service>, shared: &Arc<Shared>) {
 pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
     let Setup {
         socket,
+        #[cfg(unix)]
+        passed,
         openpgp,
         others,
         offers,
@@ -871,9 +848,8 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
         #[cfg(unix)]
         gnupg,
     } = setup;
-    let socket = &*socket;
     let io_error = |source| ServeError::Io {
-        path: socket.to_owned(),
+        path: socket.clone(),
         source,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -882,7 +858,12 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
         .build()
         .map_err(io_error)?;
     let result = runtime.block_on(async {
-        let listener = bind(socket).await?;
+        #[cfg(unix)]
+        let mut opened = Socket::open(&socket, passed).await?;
+        #[cfg(unix)]
+        let (socket, listener) = (&*opened.path, &mut opened.listener);
+        #[cfg(windows)]
+        let (socket, listener) = (&*socket, &mut bind(&socket)?);
         let user = owner(socket).map_err(io_error)?;
         let shared = Arc::new(Shared {
             state: Mutex::default(),
@@ -921,7 +902,7 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
         };
         #[cfg(unix)]
         {
-            let _ = std::fs::remove_file(socket);
+            opened.remove();
             if let Some(gnupg) = gnupg {
                 gnupg.close().await;
             }

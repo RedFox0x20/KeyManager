@@ -48,6 +48,7 @@ if [ "$(uname -s)" = Linux ]; then
   mkdir -p "$units"
   sed "s|/usr/bin/|$prefix/bin/|" "$source_dir/linux/keymanager-agent.service" \
     > "$units/keymanager-agent.service"
+  install -m644 "$source_dir"/linux/keymanager-agent*.socket "$units/"
   # For the user to copy: these systems have no common place for user services.
   for service in openrc/keymanager-agent runit/keymanager-agent/run dinit/keymanager-agent; do
     file=$share/keymanager/services/$service

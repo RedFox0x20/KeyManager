@@ -89,6 +89,7 @@ impl Agent {
             let ready = || sender.send(()).unwrap();
             let setup = Setup {
                 socket,
+                passed: None,
                 openpgp: keys,
                 others,
                 offers: Box::new(move || offers.clone()),
@@ -218,6 +219,7 @@ fn short(time: u64) -> Policy {
 fn setup_at(socket: PathBuf) -> Setup {
     Setup {
         socket,
+        passed: None,
         openpgp: PathBuf::new(),
         others: Vec::new(),
         offers: Box::new(Vec::new),

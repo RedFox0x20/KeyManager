@@ -1,0 +1,14 @@
+# The one to forward to other computers. It can only sign and decrypt.
+[Unit]
+Description=Restricted socket of the agent of Key Manager, for GnuPG
+Conflicts=gpg-agent-extra.socket
+
+[Socket]
+ListenStream=%t/gnupg/S.gpg-agent.extra
+FileDescriptorName=gnupg-extra
+Service=keymanager-agent.service
+SocketMode=0600
+DirectoryMode=0700
+
+[Install]
+WantedBy=sockets.target
