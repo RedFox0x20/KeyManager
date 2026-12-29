@@ -93,11 +93,13 @@ pub fn needs_include(paths: &Paths) -> bool {
         .is_ok_and(|main| main.is_managed() && !includes_hosts(&main))
 }
 
+/// Whether the main file includes the separate one, and not only for the named
+/// host in whose section the line is.
 fn includes_hosts(main: &ConfigFile) -> bool {
     let includes = Document::parse(main.text()).includes();
-    includes
-        .iter()
-        .any(|(_, files)| files.iter().any(|f| f.ends_with("keymanager.conf")))
+    includes.iter().any(|(scope, files)| {
+        scope.is_general() && files.iter().any(|f| f.ends_with("keymanager.conf"))
+    })
 }
 
 /// Adds a section to the main file, or to the separate one for hosts if another
@@ -225,7 +227,11 @@ mod tests {
     #[test]
     fn managed_file_is_left_alone() {
         use std::os::unix::fs::PermissionsExt;
-        for (config, needs_include) in [("", true), ("Include ~/.ssh/keymanager.conf\n", false)] {
+        for (config, needs_include) in [
+            ("", true),
+            ("Include ~/.ssh/keymanager.conf\n", false),
+            ("Host other\n  Include ~/.ssh/keymanager.conf\n", true),
+        ] {
             let (_dir, paths) = home(config);
             let read_only = std::fs::Permissions::from_mode(0o400);
             std::fs::set_permissions(paths.ssh_config(), read_only).unwrap();
