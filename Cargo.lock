@@ -3418,14 +3418,17 @@ dependencies = [
 name = "km-pgp"
 version = "0.1.0"
 dependencies = [
+ "elliptic-curve",
  "km-core",
  "km-platform",
  "km-testkit",
  "pgp",
  "rand",
  "secrecy",
+ "sha1",
  "tempfile",
  "thiserror 2.0.24",
+ "x25519-dalek",
  "zeroize",
 ]
 

@@ -13,9 +13,12 @@ workspace = true
 km-core.workspace = true
 km-platform.workspace = true
 pgp.workspace = true
+elliptic-curve.workspace = true
 rand.workspace = true
 secrecy.workspace = true
+sha1.workspace = true
 thiserror.workspace = true
+x25519-dalek.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
