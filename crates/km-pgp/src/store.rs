@@ -1140,6 +1140,27 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn forged_file_does_not_replace_the_secret_parts() {
+        let (_dir, mine) = store();
+        let (_other_dir, theirs) = store();
+        let (old, new) = (secret("old"), secret("new"));
+        let key = mine.generate(FAST, ME, None, Some(&old)).unwrap();
+        // Its secret parts could as well be random bytes: nobody can tell.
+        copy(&mine, &theirs, id(&key)).unwrap();
+        theirs
+            .change_passphrase(id(&key), Some(&old), Some(&new))
+            .unwrap();
+        let other = theirs.generate(FAST, "Other", None, Some(&new)).unwrap();
+        let other = theirs.secret_key(id(&other)).unwrap();
+        let mut forged = theirs.secret_key(id(&key)).unwrap();
+        forged.secret_subkeys.extend(other.secret_subkeys);
+        let forged = forged.to_armored_string(ArmorOptions::default()).unwrap();
+        let imported = mine.import(forged.as_bytes()).unwrap();
+        assert!(!imported.keys[0].new_passphrase);
+        rotate(&mine, id(&key), &old);
+    }
+
     /// The secret key as text, with a passphrase for only the primary key or
     /// only the subkeys.
     fn partly_protected(store: &KeyStore, id: &str, primary: bool) -> String {

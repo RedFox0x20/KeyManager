@@ -1,7 +1,7 @@
 //! Reading key files and combining what two files say about the same key.
 
 use crate::edit::{SecretHalf, has_locked, has_open};
-use crate::info::hex;
+use crate::info::{BoundKey as _, hex};
 use crate::key::KeyError;
 use crate::numbers::normalise;
 use pgp::armor::Dearmor;
@@ -170,6 +170,21 @@ fn secrets(key: &SignedSecretKey) -> BTreeSet<String> {
         .collect()
 }
 
+/// Drops secret subkeys that the primary key did not sign and that we do not
+/// have as such. Anyone can put them into a file, where they would make it look
+/// like the more complete one, whose secret parts replace ours.
+fn drop_unproven(new: &mut SignedSecretKey, old: &SignedSecretKey) {
+    let known: BTreeSet<_> = old.secret_subkeys.iter().map(|s| hex(&s.key)).collect();
+    let primary = new.primary_key.public_key();
+    new.secret_subkeys.retain(|subkey| {
+        known.contains(&hex(&subkey.key))
+            || subkey.signatures.iter().any(|signature| {
+                signature.typ() == Some(SignatureType::SubkeyBinding)
+                    && subkey.key.public_key().is_bound(signature, primary)
+            })
+    });
+}
+
 /// A combined key.
 pub struct Merged {
     pub key: PublicOrSecret,
@@ -186,6 +201,7 @@ pub fn merge(old: PublicOrSecret, new: PublicOrSecret) -> Result<Merged, KeyErro
     let mut new_protection = false;
     let key = match (old, new) {
         (PublicOrSecret::Secret(mut old), PublicOrSecret::Secret(mut new)) => {
+            drop_unproven(&mut new, &old);
             let (ours, theirs) = (secrets(&old), secrets(&new));
             if theirs.is_subset(&ours) || (!has_locked(&old) && !has_locked(&new)) {
                 merge_into_secret(&mut old, PublicOrSecret::Secret(new));
