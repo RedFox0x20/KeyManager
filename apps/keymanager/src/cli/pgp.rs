@@ -6,7 +6,7 @@ use super::{Context, Exit};
 use crate::activity::record;
 use crate::dates;
 use crate::messages::printable;
-use crate::pgp_import::{copies_note, replaced_note, settle, unclaimed_note};
+use crate::pgp_import::{copies_note, old_passphrase_note, replaced_note, settle, unclaimed_note};
 use anyhow::{Context as _, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use km_core::algorithm::PgpProfile;
@@ -479,6 +479,9 @@ fn change_passphrase(
     keys.change_passphrase(&key.info.fingerprint, old.as_ref(), new.as_ref())?;
     record(&cx.paths, "Changed a passphrase", key.info.name());
     cx.message("Passphrase changed.");
+    if let Some(note) = old_passphrase_note(keys, &key.info.fingerprint) {
+        cx.message(&note);
+    }
     Ok(())
 }
 

@@ -5,14 +5,17 @@ use egui_kittest::Harness;
 use km_core::settings::Settings;
 use km_platform::paths::Paths;
 
-/// Shows one page with these files.
+/// Shows one page with these files, and the notices.
 pub fn open(page: Page, paths: Paths) -> Harness<'static, Pages> {
     Harness::builder()
         .with_size([1100.0, 2000.0])
         .with_max_steps(200)
         .with_context_setup(crate::gui::theme::install_fonts)
         .build_ui_state(
-            move |ui, pages: &mut Pages| pages.show(ui, page),
+            move |ui, pages: &mut Pages| {
+                pages.show(ui, page);
+                pages.shared.notices.show(ui);
+            },
             Pages::new(paths, Settings::default()),
         )
 }

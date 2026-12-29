@@ -52,11 +52,27 @@ pub fn unclaimed_note(imported: &Imported) -> Option<String> {
 /// Tells after a key went to a card that earlier copies of its secret are still
 /// on this computer.
 pub fn leftover_note(store: &KeyStore, fingerprint: &str) -> Option<String> {
+    let copies = leftovers(store, fingerprint)?;
+    Some(format!(
+        "{copies} Delete those files if the secret should be only on the card."
+    ))
+}
+
+/// Tells after the passphrase of a key changed that earlier copies of its
+/// secret still have an old one.
+pub fn old_passphrase_note(store: &KeyStore, fingerprint: &str) -> Option<String> {
+    let copies = leftovers(store, fingerprint)?;
+    Some(format!(
+        "{copies} Those files still open with the passphrase that they had, if any. Delete them if \
+         you do not need them any more."
+    ))
+}
+
+fn leftovers(store: &KeyStore, fingerprint: &str) -> Option<String> {
     let copies = store.replaced_copies(fingerprint).ok()?;
     let folder = copies.first()?.parent()?;
     Some(format!(
-        "This computer still has secret keys that an import replaced ({}), in {}. Delete those \
-         files if the secret should be only on the card.",
+        "This computer still has secret keys that an import replaced ({}), in {}.",
         copies.len(),
         folder.display()
     ))
