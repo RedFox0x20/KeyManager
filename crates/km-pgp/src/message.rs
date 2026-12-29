@@ -535,6 +535,19 @@ fn candidate<'a>(key: &'a SignedPublicKey, issuers: &[String]) -> Option<Candida
     Some(Candidate::Subkey(&subkey.key))
 }
 
+/// Whether the key and its part name each other. Anyone can add the subkeys of
+/// others to a key.
+fn is_proven(key: &SignedPublicKey, candidate: &Candidate<'_>) -> bool {
+    let Candidate::Subkey(subkey) = candidate else {
+        return true;
+    };
+    let fingerprint = hex(*subkey);
+    inspect(key).is_some_and(|info| {
+        let mut subkeys = info.subkeys.iter();
+        subkeys.any(|subkey| subkey.signs && subkey.fingerprint == fingerprint)
+    })
+}
+
 /// Judges a signature. `matches` tells whether it fits the data and the key.
 fn judge(
     signature: &Signature,
@@ -547,12 +560,15 @@ fn judge(
         signer: None,
         details: Details::of(signature),
     };
-    let found = keys
+    let mut found: Vec<_> = keys
         .iter()
-        .find_map(|key| Some((key, candidate(key, &issuers)?)));
-    let Some((key, candidate)) = found else {
+        .filter_map(|key| Some((key, candidate(key, &issuers)?)))
+        .collect();
+    if found.is_empty() {
         return Ok(checked);
-    };
+    }
+    let proven = found.iter().position(|(key, part)| is_proven(key, part));
+    let (key, candidate) = found.swap_remove(proven.unwrap_or(0));
     let Some(info) = inspect(key) else {
         return Ok(checked);
     };
