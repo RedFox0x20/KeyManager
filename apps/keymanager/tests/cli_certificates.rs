@@ -562,6 +562,9 @@ fn names_in_certificates_cannot_control_the_terminal() {
 
 #[test]
 fn refusals_of_a_time_server_cannot_control_the_terminal() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
     let home = Home::new();
     let reason = b"no\x1b[2J\nVALID";
     let length = u8::try_from(reason.len()).unwrap();
