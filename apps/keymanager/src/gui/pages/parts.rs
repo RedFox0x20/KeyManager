@@ -14,6 +14,7 @@ use km_platform::paths::Paths;
 use km_ssh::store::{KeyEntry as SshKeyEntry, KeyStore as SshKeyStore, PrivatePart};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 /// Field for the name of a file, with a button to look for it.
@@ -160,7 +161,7 @@ impl Input {
 }
 
 /// The keys one can choose from.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct Keys {
     pub pgp: Vec<KeyEntry>,
     pub ssh: Vec<SshKeyEntry>,
@@ -192,7 +193,7 @@ fn load_keys(paths: &Paths) -> anyhow::Result<Keys> {
 
 /// The keys, read in the background.
 #[derive(Default)]
-pub struct KeyList(Option<Task<Result<Keys, String>>>);
+pub struct KeyList(Option<Task<Result<Arc<Keys>, String>>>);
 
 impl KeyList {
     /// Reads the keys again when they are needed next.
@@ -201,11 +202,13 @@ impl KeyList {
     }
 
     /// Returns the keys once they are there, and shows progress or errors.
-    pub fn show(&mut self, ui: &mut Ui, paths: &Paths) -> Option<Keys> {
+    pub fn show(&mut self, ui: &mut Ui, paths: &Paths) -> Option<Arc<Keys>> {
         let task = self.0.get_or_insert_with(|| {
             let paths = paths.clone();
             Task::spawn(ui.ctx(), move || {
-                load_keys(&paths).map_err(|error| format!("{error:#}"))
+                load_keys(&paths)
+                    .map(Arc::new)
+                    .map_err(|error| format!("{error:#}"))
             })
         });
         loaded(ui, task, "The keys could not be read.").cloned()

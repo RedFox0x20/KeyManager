@@ -3,7 +3,6 @@
 use super::keys::{Keys, Kind};
 use super::minisign::KeyChoice;
 use super::{FolderButton, Slow, next_card};
-use crate::agent_keys::InAgent;
 use crate::cards;
 use crate::files::{
     MinisignKeys, ReleaseOutcome, ReleaseReport, ReleaseSigner, Tolerance, sign_release,
@@ -18,7 +17,6 @@ use crate::messages::{KnownKeys, printable};
 use egui::{RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_files::release::{Checked, State};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// So many problems are shown; more would not help.
@@ -168,26 +166,16 @@ impl Releases {
             "Choose one or several keys, so that people can check with the program they have.",
         );
         let mut complete = true;
-        let (pgp, ssh) = (
-            MessageKeys {
-                pgp: keys.pgp,
-                signing_cards: keys.signing_cards,
-                in_agent: keys.in_agent,
-                ssh: Vec::new(),
-            },
-            MessageKeys {
-                pgp: Vec::new(),
-                signing_cards: HashMap::new(),
-                in_agent: InAgent::default(),
-                ssh: keys.ssh,
-            },
-        );
-        for (field, label, keys) in [
-            (&mut self.pgp, "OpenPGP key", &pgp),
-            (&mut self.ssh, "SSH key", &ssh),
+        let ssh = MessageKeys {
+            ssh: keys.ssh.clone(),
+            ..MessageKeys::default()
+        };
+        for (field, label, keys, with_ssh) in [
+            (&mut self.pgp, "OpenPGP key", &*keys, false),
+            (&mut self.ssh, "SSH key", &ssh, true),
         ] {
             ui.push_id(label, |ui| {
-                complete &= field.show_as(ui, (label, label), keys, Some("Not used"), true);
+                complete &= field.show_as(ui, (label, label), keys, Some("Not used"), with_ssh);
             });
         }
         let label = "minisign key";
