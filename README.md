@@ -104,6 +104,9 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
   `keymanager`. It leaves everything but signing and checking, and keys that are not in
   Key Manager, to the real `gpg`. After you typed the passphrase once, the agent keeps the
   key; `km-gpg` starts the agent if it is not running.
+- `gpg` and the programs that build on it, such as `pass`, can use the agent too, after
+  `keymanager agent gnupg setup`. The keys that GnuPG has itself keep working. See
+  [Use your keys in programs that need gpg](docs/openpgp.md#use-your-keys-in-programs-that-need-gpg).
 - For SSH keys, git and `ssh` use the agent once your shell runs
   `eval "$(keymanager agent start)"`, which also starts the agent unless it is running. It
   does not replace your SSH agent by itself.

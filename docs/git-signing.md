@@ -73,11 +73,12 @@ forget_after_minutes = 240  # 0 keeps keys while the agent runs
 forget_on_lock = true
 keep_openpgp = true         # after you typed the passphrase for git
 offer_keys = false          # offer all your keys from the start
+gnupg = false               # let gpg use this agent
 ```
 
 Changes apply to an agent that is running. A new time counts for keys that are added later,
-and `offer_keys` when the agent starts the next time. With it, you do not add keys at all: the
-agent offers those of Key Manager, and asks for the passphrase at the first use. Servers
+and `gnupg` when the agent starts the next time. With `offer_keys`, you do not add keys at
+all: the agent offers those of Key Manager, and asks for the passphrase at the first use. Servers
 accept only a few attempts, so with many keys, name the right one with `IdentityFile`.
 
 `keymanager sign` and `keymanager decrypt` use an OpenPGP key in the agent too. A key that the

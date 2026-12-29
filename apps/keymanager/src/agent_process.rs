@@ -3,6 +3,7 @@
 use anyhow::{Context as _, Result, bail};
 use km_agent::client::{Client, ClientError};
 use km_agent::server::Offer;
+use km_core::settings::Settings;
 use km_pgp::store::SecretPart;
 use km_platform::paths::Paths;
 use km_platform::tools::background_command;
@@ -92,28 +93,40 @@ pub fn start(paths: &Paths) -> Result<Started> {
     bail!("the agent does not answer")
 }
 
-/// The keys that the agent offers from the start if the settings say so. Those
-/// that cannot be read are left out.
+/// The keys that the agent offers without being given them, as the settings say.
+/// Those that cannot be read are left out.
 pub fn offers(paths: &Paths) -> Vec<Offer> {
+    let settings = Settings::load(paths).unwrap_or_default().agent;
+    let mut offers = Vec::new();
+    if settings.offer_keys {
+        offers.extend(ssh_offers(paths));
+    }
+    if settings.offer_keys || settings.gnupg {
+        offers.extend(openpgp_offers(paths));
+    }
+    offers
+}
+
+fn ssh_offers(paths: &Paths) -> impl Iterator<Item = Offer> {
     let now = km_pgp::info::now();
-    let ssh = km_ssh::store::KeyStore::new(paths.ssh());
-    let ssh = ssh.list().unwrap_or_default().into_iter();
-    let ssh = ssh
-        .filter(|key| key.private != PrivatePart::Missing && key.security_key.is_none())
-        .map(|key| Offer::Ssh {
+    let keys = km_ssh::store::KeyStore::new(paths.ssh());
+    let keys = keys.list().unwrap_or_default().into_iter();
+    keys.filter(|key| key.private != PrivatePart::Missing && key.security_key.is_none())
+        .map(move |key| Offer::Ssh {
             certificate: certificate_for(&key, now).map(|certificate| certificate.text),
             name: key.name,
             file: key.path,
             public_key: key.public_key,
-        });
-    let openpgp = km_pgp::store::KeyStore::new(paths.openpgp());
-    let openpgp = openpgp.list().unwrap_or_default().keys.into_iter();
-    let openpgp = openpgp
-        // An expired key still opens old messages.
-        .filter(|key| key.secret != SecretPart::Missing)
+        })
+}
+
+fn openpgp_offers(paths: &Paths) -> impl Iterator<Item = Offer> {
+    let keys = km_pgp::store::KeyStore::new(paths.openpgp());
+    let keys = keys.list().unwrap_or_default().keys.into_iter();
+    // An expired key still opens old messages.
+    keys.filter(|key| key.secret != SecretPart::Missing)
         .map(|key| Offer::OpenPgp {
             name: key.info.name().to_owned(),
             fingerprint: key.info.fingerprint,
-        });
-    ssh.chain(openpgp).collect()
+        })
 }

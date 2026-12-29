@@ -5,6 +5,8 @@ use super::pgp::current_passphrase;
 use super::{Context, Exit};
 use crate::activity::record;
 use crate::agent_process::{self, Started};
+#[cfg(unix)]
+use crate::gnupg_setup;
 use crate::messages::printable;
 use crate::prompt::{self, User};
 use crate::signing_setup::{MISSES_LOCK, describe_key, describe_other};
@@ -91,6 +93,10 @@ pub enum Command {
         #[arg(long)]
         off: bool,
     },
+    /// Let `gpg` use this agent instead of its own
+    #[cfg(unix)]
+    #[command(subcommand)]
+    Gnupg(GnupgCommand),
     /// Print the shell command that makes SSH programs use this agent
     Env,
     /// Ask the user in a window, for the agent itself
@@ -101,6 +107,22 @@ pub enum Command {
         #[command(flatten)]
         offscreen: crate::gui::offscreen::Options,
     },
+}
+
+#[cfg(unix)]
+#[derive(Debug, Subcommand)]
+pub enum GnupgCommand {
+    /// Prepare GnuPG and the settings; only shows the change without --save
+    ///
+    /// GnuPG gets the public halves of your keys. Its own keys stay where they
+    /// are and keep working.
+    Setup {
+        /// Write the change
+        #[arg(long)]
+        save: bool,
+    },
+    /// Leave GnuPG to its own agent again
+    Undo,
 }
 
 #[derive(Debug, Args)]
@@ -210,6 +232,13 @@ struct StatusRow<'a> {
     keys: Vec<KeyRow<'a>>,
     others: Vec<OtherRow<'a>>,
     misses_lock: bool,
+    gnupg: Option<GnupgRow<'a>>,
+}
+
+#[derive(Serialize)]
+struct GnupgRow<'a> {
+    socket: &'a Path,
+    problem: Option<&'a str>,
 }
 
 fn status(socket: &Path, cx: &Context) -> Result<()> {
@@ -236,6 +265,10 @@ fn status(socket: &Path, cx: &Context) -> Result<()> {
     for other in &status.others {
         text += &format!("Also offered: {}\n", describe_other(other));
     }
+    #[cfg(unix)]
+    if let Some(gnupg) = &status.gnupg {
+        text += &format!("{}\n", gnupg_setup::describe(gnupg));
+    }
     if status.misses_lock {
         text += MISSES_LOCK;
         text.push('\n');
@@ -253,6 +286,10 @@ fn status(socket: &Path, cx: &Context) -> Result<()> {
             })
             .collect(),
         misses_lock: status.misses_lock,
+        gnupg: status.gnupg.as_ref().map(|gnupg| GnupgRow {
+            socket: &gnupg.socket,
+            problem: gnupg.problem.as_deref(),
+        }),
     };
     cx.out.print(row, &text)
 }
@@ -381,6 +418,45 @@ fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
+#[cfg(unix)]
+#[derive(Serialize)]
+struct GnupgPlanRow<'a> {
+    socket: &'a Path,
+    public_keys: Vec<&'a str>,
+    unusable: Vec<&'a str>,
+    in_use: bool,
+    saved: bool,
+}
+
+#[cfg(unix)]
+fn fingerprints(keys: &[km_pgp::store::KeyEntry]) -> Vec<&str> {
+    keys.iter().map(|key| &*key.info.fingerprint).collect()
+}
+
+#[cfg(unix)]
+fn set_up_gnupg(save: bool, cx: &Context) -> Result<()> {
+    let plan = gnupg_setup::plan(&cx.paths)?;
+    if save {
+        gnupg_setup::apply(&cx.paths, &plan)?;
+        record(&cx.paths, "Set up GnuPG to use the agent", "");
+    }
+    let row = GnupgPlanRow {
+        socket: &plan.place.socket,
+        public_keys: fingerprints(&plan.keys),
+        unusable: fingerprints(&plan.unusable),
+        in_use: plan.state == gnupg_setup::State::Ours,
+        saved: save,
+    };
+    cx.out.print(row, &plan.to_string())?;
+    let is_done = plan.is_set && plan.keys.is_empty();
+    cx.message(&if save || is_done {
+        plan.next_steps()
+    } else {
+        "Nothing was changed. Add --save to write this.".to_owned()
+    });
+    Ok(())
+}
+
 /// Prints how SSH programs find the agent.
 fn print_env(socket: &Path, cx: &Context) -> Result<()> {
     // Understood by fish as well as by POSIX shells.
@@ -424,11 +500,15 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 .inspect_err(|error| cx.message(&format!("error: {error}")))
                 .unwrap_or_default()
                 .agent;
-            let offers = if settings.offer_keys {
-                agent_process::offers(&cx.paths)
-            } else {
-                Vec::new()
-            };
+            let paths = cx.paths.clone();
+            let offers = Box::new(move || agent_process::offers(&paths));
+            #[cfg(unix)]
+            let gnupg = settings.gnupg.then(|| gnupg_setup::for_agent(&cx.paths));
+            #[cfg(unix)]
+            let gnupg = gnupg.transpose().unwrap_or_else(|error| {
+                cx.message(&format!("error: cannot serve GnuPG: {error:#}"));
+                None
+            });
             let mut others = settings.join;
             others.extend(join.iter().cloned());
             let paths = cx.paths.clone();
@@ -445,6 +525,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 openpgp,
                 others,
                 offers,
+                #[cfg(unix)]
+                gnupg,
                 approver: Arc::new(user),
                 preferences,
             };
@@ -486,6 +568,18 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 client.use_terminal(Some(&terminal))?;
                 cx.message("The agent asks in this terminal from now on.");
             }
+        }
+        #[cfg(unix)]
+        Command::Gnupg(GnupgCommand::Setup { save }) => set_up_gnupg(*save, cx)?,
+        #[cfg(unix)]
+        Command::Gnupg(GnupgCommand::Undo) => {
+            gnupg_setup::set(&cx.paths, false)?;
+            record(&cx.paths, "Left GnuPG to its own agent", "");
+            cx.message(&format!(
+                "Saved. It takes effect when the agent starts the next time:\n\n{}\n\nTurn the \
+                 agent of GnuPG on again if you turned it off. The public keys stay in GnuPG.",
+                gnupg_setup::RESTART
+            ));
         }
         Command::Env => print_env(&socket, cx)?,
         #[cfg(feature = "gui")]

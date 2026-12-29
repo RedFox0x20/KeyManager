@@ -3,13 +3,19 @@
 #![deny(missing_docs)]
 
 mod access;
+#[cfg(unix)]
+mod assuan;
 mod away;
 pub mod client;
 mod destination;
 pub mod git;
+#[cfg(unix)]
+pub mod gnupg;
 mod keys;
 mod others;
 pub mod policy;
 mod protocol;
 pub mod server;
+#[cfg(unix)]
+mod sexp;
 mod wire;

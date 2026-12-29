@@ -91,7 +91,8 @@ impl Agent {
                 socket,
                 openpgp: keys,
                 others,
-                offers,
+                offers: Box::new(move || offers.clone()),
+                gnupg: None,
                 approver,
                 preferences: read,
             };
@@ -219,7 +220,8 @@ fn setup_at(socket: PathBuf) -> Setup {
         socket,
         openpgp: PathBuf::new(),
         others: Vec::new(),
-        offers: Vec::new(),
+        offers: Box::new(Vec::new),
+        gnupg: None,
         approver: Arc::new(User::default()),
         preferences: Box::new(Preferences::default),
     }

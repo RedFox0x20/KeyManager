@@ -2,12 +2,15 @@
 
 use crate::access::{Origin, Shared};
 use crate::destination::{Bindings, read_limits};
-use crate::keys::{Held, PgpKey, Secret, Source, State, can_sign, id_of, key_pair, sign_ssh};
+#[cfg(unix)]
+use crate::gnupg;
+use crate::keys::{Held, PgpKey, Secret, Source, can_sign, id_of, key_pair, sign_ssh};
 use crate::others::Others;
 use crate::policy::{Approval, Approver, Policy, Purpose};
-use crate::protocol::{self, Command, Reply, Status, pack, unpack};
+use crate::protocol::{self, Command, GnupgStatus, Reply, Status, pack, unpack};
 use crate::wire::{self, Identity};
 use km_pgp::message;
+use km_pgp::raw::parts;
 use km_pgp::store::KeyStore;
 #[cfg(unix)]
 use km_platform::fs::create_private_dir;
@@ -105,8 +108,12 @@ pub struct Setup {
     pub openpgp: PathBuf,
     /// Sockets of other SSH agents whose keys are offered as well.
     pub others: Vec<PathBuf>,
-    /// Keys that are offered although they are still locked.
-    pub offers: Vec<Offer>,
+    /// Finds the keys that are offered although they are still locked. Called
+    /// again when a program looks for keys.
+    pub offers: ReadOffers,
+    /// Where to stand in for the agent of `GnuPG`, if at all.
+    #[cfg(unix)]
+    pub gnupg: Option<crate::gnupg::Setup>,
     /// Asks the user.
     pub approver: Arc<dyn Approver>,
     /// Reads what the user wants for keys in general. The lifetime is only for
@@ -119,12 +126,15 @@ pub struct Setup {
 /// apply to an agent that is running.
 pub type ReadPreferences = Box<dyn Fn() -> Preferences + Send + Sync>;
 
+/// Finds the keys to offer.
+pub type ReadOffers = Box<dyn Fn() -> Vec<Offer> + Send + Sync>;
+
 /// What is known about the other end of a connection.
 #[derive(Debug, Clone, Default)]
-struct Peer {
-    program: Option<String>,
+pub(crate) struct Peer {
+    pub program: Option<String>,
     /// Whether another user is at the other end.
-    stranger: bool,
+    pub stranger: bool,
 }
 
 struct Connection {
@@ -135,7 +145,7 @@ struct Connection {
 }
 
 #[cfg(unix)]
-fn peer(socket: &tokio::net::UnixStream) -> Peer {
+pub(crate) fn peer(socket: &tokio::net::UnixStream) -> Peer {
     use std::os::unix::fs::MetadataExt;
     let owner = socket
         .local_addr()
@@ -221,6 +231,7 @@ impl Connection {
             program: self.peer.program.clone(),
             bindings: &self.bindings,
             data,
+            remote: false,
         };
         self.shared.authorize(id, purpose, from).await
     }
@@ -252,7 +263,7 @@ impl Connection {
         held.source = file.map(Source::File);
         let certified = certificate.map(|c| held.certified(c)).transpose()?;
         let mut state = self.shared.state();
-        state.remove(&held.fingerprint);
+        state.keys.retain(|key| key.fingerprint != held.fingerprint);
         state.add(held);
         if let Some(certified) = certified {
             state.add(certified);
@@ -293,9 +304,10 @@ impl Connection {
         let entry = store.find(fingerprint).map_err(|e| e.to_string())?;
         let id = &entry.info.fingerprint;
         let key = store.secret_key(id).map_err(|e| e.to_string())?;
+        let parts = parts(&key.to_public_key());
         let key = PgpKey::unlock(key, passphrase.as_ref())?;
         let name = entry.info.name().to_owned();
-        let held = Held::pgp(name, id.clone(), key, policy);
+        let held = Held::pgp(name, id.clone(), key, parts, policy);
         self.shared.state().add(held);
         Ok(())
     }
@@ -394,6 +406,7 @@ impl Connection {
             && !self.peer.stranger
             && !self.bindings.is_forwarded()
         {
+            self.shared.refresh().await;
             let mut status = {
                 let state = self.shared.state();
                 let locked = state.locked.is_some();
@@ -404,6 +417,7 @@ impl Connection {
                     others: Vec::new(),
                     misses_lock: (self.shared.preferences)().forget_on_lock
                         && self.shared.misses_lock.load(Ordering::Relaxed),
+                    gnupg: self.shared.gnupg().clone(),
                 }
             };
             if let Some(others) = self.others() {
@@ -450,7 +464,11 @@ impl Connection {
                 policy,
             } => self.add_pgp(&fingerprint, passphrase, policy)?,
             Command::Remove { fingerprint } => {
-                if !self.shared.state().remove(&fingerprint) {
+                if !self
+                    .shared
+                    .state()
+                    .remove(|key| key.fingerprint == fingerprint)
+                {
                     return Err("the agent does not hold this key".to_owned());
                 }
             }
@@ -521,6 +539,7 @@ impl Connection {
     }
 
     async fn identities(&mut self) -> Vec<u8> {
+        self.shared.refresh().await;
         let mut identities = Vec::new();
         let can_ask = self.shared.approver.can_ask();
         if !self.peer.stranger {
@@ -677,15 +696,13 @@ impl Session for Connection {
         self.control()?;
         let id = id_of(&identity.credential)?;
         let mut state = self.shared.state();
-        let before = state.keys.len();
-        state.keys.retain(|key| key.id != id);
-        let removed = state.keys.len() != before;
+        let removed = state.remove(|key| key.id == id);
         removed.then_some(()).ok_or(AgentError::Failure)
     }
 
     async fn remove_all_identities(&mut self) -> Result<(), AgentError> {
         self.control()?;
-        self.shared.state().keys.clear();
+        self.shared.state().remove(|_| true);
         Ok(())
     }
 
@@ -745,8 +762,8 @@ impl Session for Connection {
 
 /// Opens the socket, in a directory that only the user can enter.
 #[cfg(unix)]
-async fn bind(socket: &Path) -> Result<Listener, ServeError> {
-    use std::os::unix::fs::PermissionsExt;
+pub(crate) async fn bind(socket: &Path) -> Result<Listener, ServeError> {
+    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
     let io_error = |source| ServeError::Io {
         path: socket.to_owned(),
         source,
@@ -757,7 +774,10 @@ async fn bind(socket: &Path) -> Result<Listener, ServeError> {
     if permissions.mode() & 0o077 != 0 {
         return Err(ServeError::Exposed(directory.to_owned()));
     }
-    if socket.symlink_metadata().is_ok() {
+    if let Ok(metadata) = socket.symlink_metadata() {
+        if !metadata.file_type().is_socket() {
+            return Err(io_error(io::ErrorKind::AlreadyExists.into()));
+        }
         if tokio::net::UnixStream::connect(socket).await.is_ok() {
             return Err(ServeError::AlreadyRunning);
         }
@@ -805,6 +825,30 @@ async fn interrupted() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+/// Opens the sockets of `GnuPG`. A failure is no reason to do without the rest,
+/// so it is only remembered.
+#[cfg(unix)]
+async fn open_gnupg(setup: Option<gnupg::Setup>, shared: &Shared) -> Option<gnupg::Service> {
+    let setup = setup?;
+    let socket = setup.socket.clone();
+    let opened = gnupg::Service::open(setup).await;
+    let problem = opened.as_ref().err().map(|error| match error {
+        ServeError::AlreadyRunning => "the agent of GnuPG is running".to_owned(),
+        error => error.to_string(),
+    });
+    *shared.gnupg() = Some(GnupgStatus { socket, problem });
+    opened.ok()
+}
+
+/// Never ends.
+#[cfg(unix)]
+async fn serve_gnupg(service: Option<&gnupg::Service>, shared: &Arc<Shared>) {
+    match service {
+        Some(service) => service.serve(shared).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Runs the agent until it is stopped. All unlocked keys are only in its memory.
 ///
 /// `ready` is called once programs can connect.
@@ -819,23 +863,14 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
         offers,
         approver,
         preferences,
+        #[cfg(unix)]
+        gnupg,
     } = setup;
     let socket = &*socket;
     let io_error = |source| ServeError::Io {
         path: socket.to_owned(),
         source,
     };
-    let mut state = State::default();
-    let policy = Policy {
-        lifetime: preferences().lifetime,
-        ..Policy::default()
-    };
-    for offer in offers {
-        // One damaged key must not keep the others from being used.
-        for key in Held::offered(offer, policy.clone()).unwrap_or_default() {
-            state.add(key);
-        }
-    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -844,18 +879,23 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
     let result = runtime.block_on(async {
         let listener = bind(socket).await?;
         let user = owner(socket).map_err(io_error)?;
-        ready();
         let shared = Arc::new(Shared {
-            state: Mutex::new(state),
+            state: Mutex::default(),
             openpgp,
             socket: socket.to_owned(),
             others: Mutex::new(others_except(others, socket)),
             approver,
             preferences,
+            offers,
+            offered: Mutex::default(),
+            gnupg: Mutex::default(),
             misses_lock: AtomicBool::new(false),
             asking: tokio::sync::Mutex::default(),
             stop: Notify::new(),
         });
+        #[cfg(unix)]
+        let gnupg = open_gnupg(gnupg, &shared).await;
+        ready();
         let clean = async {
             loop {
                 tokio::time::sleep(CLEANING).await;
@@ -867,6 +907,7 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
             () = interrupted() => Ok(()),
             () = clean => Ok(()),
             () = shared.forget_on_lock(user) => Ok(()),
+            () = serve_gnupg(gnupg.as_ref(), &shared) => Ok(()),
             () = shared.stop.notified() => {
                 // Time for the answer to the program that asked for this.
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -874,7 +915,12 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
             }
         };
         #[cfg(unix)]
-        let _ = std::fs::remove_file(socket);
+        {
+            let _ = std::fs::remove_file(socket);
+            if let Some(gnupg) = gnupg {
+                gnupg.close().await;
+            }
+        }
         result
     });
     // A question that is still open must not keep the program running.
@@ -885,6 +931,7 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::State;
     use crate::policy::Request;
 
     /// Agrees to everything and counts the questions.
@@ -925,6 +972,9 @@ mod tests {
             others: Mutex::default(),
             approver: Arc::clone(&user) as Arc<dyn Approver>,
             preferences: Box::new(Preferences::default),
+            offers: Box::new(Vec::new),
+            offered: Mutex::default(),
+            gnupg: Mutex::default(),
             misses_lock: AtomicBool::new(false),
             asking: tokio::sync::Mutex::default(),
             stop: Notify::new(),

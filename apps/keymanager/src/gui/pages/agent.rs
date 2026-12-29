@@ -5,6 +5,8 @@ use super::{Shared, finish_work};
 use crate::activity::record;
 use crate::agent_process;
 use crate::dates;
+#[cfg(unix)]
+use crate::gnupg_setup;
 use crate::gui::widgets::{SecretInput, card, page_header, primary_button, sentence};
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
@@ -267,6 +269,11 @@ impl Agent {
             ui.separator();
             self.others(ui, shared, status);
             ui.separator();
+            #[cfg(unix)]
+            {
+                self.gnupg(ui, shared, status);
+                ui.separator();
+            }
             ui.label("Lock the agent while you are away. The password is only for this.");
             self.password.show(ui, "New password for the lock");
             let button = egui::Button::new(format!("{}  Lock", icon::LOCK));
@@ -333,6 +340,52 @@ impl Agent {
         } else if status.others.is_empty() {
             ui.label(RichText::new("No other agent is in use.").weak());
         }
+    }
+
+    /// Whether ours stands in for the agent of GnuPG.
+    #[cfg(unix)]
+    fn gnupg(&mut self, ui: &mut Ui, shared: &mut Shared, status: &Status) {
+        ui.label(RichText::new("GnuPG").strong());
+        ui.label(
+            "Programs that use `gpg`, such as pass and some mail programs, can use your OpenPGP \
+             keys through this agent. The keys that GnuPG has itself keep working.",
+        );
+        if let Some(gnupg) = &status.gnupg {
+            ui.label(gnupg_setup::describe(gnupg));
+        }
+        let idle = self.work.is_none();
+        let is_set = shared.settings.agent.gnupg;
+        let works = status.gnupg.as_ref().is_some_and(|g| g.problem.is_none());
+        if is_set && !works {
+            ui.label("Turn the agent of GnuPG off, and then start this one again:");
+            let text = format!("{}\n{}", gnupg_setup::TURN_OFF, gnupg_setup::RESTART);
+            output_box(ui, "Commands for systemd", &text, shared);
+        }
+        ui.horizontal(|ui| {
+            let text = if is_set {
+                "Copy new public keys to GnuPG"
+            } else {
+                "Let GnuPG use this agent"
+            };
+            let button = egui::Button::new(format!("{}  {text}", icon::PLUGS_CONNECTED));
+            if ui.add_enabled(idle, button).clicked() {
+                shared.settings.agent.gnupg = true;
+                let paths = shared.paths.clone();
+                self.work = Some(Task::spawn(ui.ctx(), move || {
+                    gnupg_setup::plan(&paths)
+                        .and_then(|plan| gnupg_setup::copy_keys(&paths, &plan))
+                        .map(|()| "GnuPG has your public keys.".to_owned())
+                        .map_err(|error| format!("{error:#}"))
+                }));
+            }
+            let button = egui::Button::new("Leave GnuPG to its own agent");
+            if is_set && ui.add_enabled(idle, button).clicked() {
+                shared.settings.agent.gnupg = false;
+                shared
+                    .notices
+                    .success("This takes effect when the agent starts the next time.");
+            }
+        });
     }
 
     fn add_form(&mut self, ui: &mut Ui, shared: &Shared) {

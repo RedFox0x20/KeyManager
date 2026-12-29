@@ -163,6 +163,9 @@ pub struct Agent {
     /// Whether it offers all keys of the user from the start, and asks for the
     /// passphrase at the first use.
     pub offer_keys: bool,
+    /// Whether it stands in for the agent of `GnuPG`. It then offers all OpenPGP
+    /// keys, since `gpg` cannot add them.
+    pub gnupg: bool,
     /// Sockets of other SSH agents whose keys it offers as well.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub join: Vec<PathBuf>,
@@ -175,6 +178,7 @@ impl Default for Agent {
             forget_on_lock: true,
             keep_openpgp: true,
             offer_keys: false,
+            gnupg: false,
             join: Vec::new(),
         }
     }

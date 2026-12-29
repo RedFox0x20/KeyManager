@@ -77,6 +77,13 @@ impl Home {
         assert!(output.status.success(), "{output:?}");
     }
 
+    fn make_protected_key_for_gnupg(&self) {
+        self.0.write("pw", "secret\n");
+        let arguments = "pgp generate Me --algorithm gnupg-compatible --passphrase-file pw";
+        let output = self.run(arguments);
+        assert!(output.status.success(), "{output:?}");
+    }
+
     /// The agents that run for this directory.
     fn agents(&self) -> Vec<u32> {
         let own = format!("{}\0agent\0run\0--detached\0", self.1.display());
@@ -288,4 +295,50 @@ fn agent_knows_all_keys_from_the_start_if_the_user_wants_that() {
     let keys = status["data"]["keys"].as_array().unwrap();
     assert_eq!(keys.len(), 1, "{status}");
     assert_eq!(keys[0]["waiting"], true);
+}
+
+#[test]
+fn gpg_uses_the_agent_after_the_setup() {
+    if !have_tools(&["gpg", "gpg-agent", "gpgconf"]) {
+        return;
+    }
+    let home = Home::new();
+    home.make_protected_key_for_gnupg();
+    let gpg = |arguments: &str, input: &[u8]| {
+        let common = "--batch --no-tty --homedir gnupg ";
+        let arguments = format!("{common}{arguments}");
+        let arguments: Vec<_> = arguments.split_whitespace().collect();
+        home.0.run("gpg", &arguments, input)
+    };
+    // Without a decision of the user, nothing changes.
+    assert!(home.run("agent gnupg setup").status.success());
+    assert!(!home.0.path().join("config/settings.toml").exists());
+    let saved = home.run("agent gnupg setup --save");
+    assert!(saved.status.success(), "{saved:?}");
+
+    let mut start = home.command("agent start");
+    start
+        .env("KEYMANAGER_PROMPT", "window")
+        .env("KEYMANAGER_TEST_ANSWER", "secret");
+    assert!(start.output().unwrap().status.success());
+    let status = home.run("--json agent status");
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["data"]["gnupg"]["problem"], serde_json::Value::Null);
+    assert!(status["data"]["gnupg"]["socket"].is_string(), "{status}");
+
+    // Trusted as the user's own, so that nothing has to be forced.
+    let sealed = gpg("-r Me -e", b"text");
+    assert!(sealed.status.success(), "{sealed:?}");
+    let opened = gpg("-d", &sealed.stdout);
+    assert_eq!(opened.stdout, b"text", "{opened:?}");
+    let signed = gpg("-u Me --clearsign", b"text");
+    assert!(signed.status.success(), "{signed:?}");
+    assert!(gpg("--verify", &signed.stdout).status.success());
+
+    assert!(home.run("agent gnupg undo").status.success());
+    let _ = home.0.run(
+        "gpgconf",
+        &["--homedir", "gnupg", "--remove-socketdir"],
+        b"",
+    );
 }

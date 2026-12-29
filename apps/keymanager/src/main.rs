@@ -10,6 +10,8 @@ mod cli;
 mod contacts;
 mod dates;
 mod files;
+#[cfg(unix)]
+mod gnupg_setup;
 #[cfg(feature = "gui")]
 mod gui;
 mod health;

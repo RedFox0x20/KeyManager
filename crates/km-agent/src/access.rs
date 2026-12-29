@@ -2,18 +2,22 @@
 
 use crate::away::Watch;
 use crate::destination::Bindings;
-use crate::keys::{self, Approved, Deadline, LoadError, Secret, Source, State};
-use crate::policy::{Approval, Approver, Purpose, Request};
-use crate::server::ReadPreferences;
+use crate::keys::{self, Approved, Deadline, Held, LoadError, Secret, Source, State};
+use crate::policy::{Approval, Approver, Policy, Purpose, Request};
+use crate::protocol::GnupgStatus;
+use crate::server::{ReadOffers, ReadPreferences};
 use km_pgp::store::KeyStore;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 /// Wait before another attempt to find out when the screen is locked.
 const RETRY: Duration = Duration::from_secs(5);
+
+/// How long the list of keys on the disk is trusted.
+const FRESH: Duration = Duration::from_secs(2);
 
 pub struct Shared {
     pub state: Mutex<State>,
@@ -24,6 +28,12 @@ pub struct Shared {
     pub others: Mutex<Vec<PathBuf>>,
     pub approver: Arc<dyn Approver>,
     pub preferences: ReadPreferences,
+    /// Finds the keys that are offered although they are still locked.
+    pub offers: ReadOffers,
+    /// When that was done the last time.
+    pub offered: Mutex<Option<Instant>>,
+    /// Whether we stand in for the agent of `GnuPG`, and with what success.
+    pub gnupg: Mutex<Option<GnupgStatus>>,
     /// Whether the last attempt to find out about the screen lock failed.
     pub misses_lock: AtomicBool,
     /// Held while the user is asked, so that questions come one by one.
@@ -38,6 +48,37 @@ impl Shared {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.clean();
         state
+    }
+
+    pub fn gnupg(&self) -> MutexGuard<'_, Option<GnupgStatus>> {
+        self.gnupg.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Learns about keys that were created or deleted since the last time.
+    pub async fn refresh(self: &Arc<Self>) {
+        let shared = Arc::clone(self);
+        // Reading the files must not hold up other programs. A failure means
+        // that the keys stay as they are.
+        let _ = tokio::task::spawn_blocking(move || shared.refresh_now()).await;
+    }
+
+    fn refresh_now(&self) {
+        let mut last = self.offered.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|last| last.elapsed() < FRESH) {
+            return;
+        }
+        let policy = Policy {
+            lifetime: (self.preferences)().lifetime,
+            ..Policy::default()
+        };
+        let store = KeyStore::new(self.openpgp.clone());
+        let offers = (self.offers)().into_iter();
+        // One damaged key must not keep the others from being used.
+        let keys =
+            offers.flat_map(|o| Held::offered(o, &store, policy.clone()).unwrap_or_default());
+        let keys = keys.collect();
+        self.state().offer(keys);
+        *last = Some(Instant::now());
     }
 
     pub fn others(&self) -> MutexGuard<'_, Vec<PathBuf>> {
@@ -94,9 +135,11 @@ impl Shared {
             source: key.source.clone(),
             host,
             ask: match key.policy.approval {
+                // Nothing else limits what the other computer asks for.
+                Approval::Always if from.remote => Some(None),
                 Approval::Always => None,
                 // Nobody can tell which program on the other computer asks.
-                Approval::Remember(_) if from.bindings.is_forwarded() => Some(None),
+                Approval::Remember(_) if from.is_forwarded() => Some(None),
                 Approval::Remember(_) if remembered => None,
                 Approval::Ask => Some(None),
                 Approval::Remember(time) => Some(Some(time)),
@@ -124,7 +167,7 @@ impl Shared {
             purpose: purpose.clone(),
             host: found.host.clone(),
             program: from.program.clone(),
-            forwarded: from.bindings.is_forwarded(),
+            forwarded: from.is_forwarded(),
             remember: found.ask.flatten(),
         };
         if found.secret.is_none() {
@@ -191,6 +234,14 @@ pub struct Origin<'a> {
     pub bindings: &'a Bindings,
     /// What is to be signed or opened.
     pub data: &'a [u8],
+    /// Whether it came through a socket for other computers.
+    pub remote: bool,
+}
+
+impl Origin<'_> {
+    fn is_forwarded(&self) -> bool {
+        self.remote || self.bindings.is_forwarded()
+    }
 }
 
 pub struct Found {

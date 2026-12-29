@@ -2,7 +2,7 @@
 
 use crate::policy::Policy;
 use crate::protocol::{Command, Reply, pack, unpack};
-pub use crate::protocol::{HeldKey, OtherAgent, Status};
+pub use crate::protocol::{GnupgStatus, HeldKey, OtherAgent, Status};
 use km_pgp::remote::{RawSignature, SessionKey};
 use secrecy::{ExposeSecret, SecretString};
 use ssh_agent_lib::blocking;

@@ -6,6 +6,7 @@ use crate::server::Offer;
 use km_pgp::SecretKey;
 use km_pgp::key::KeyError as PgpKeyError;
 use km_pgp::message::{MessageError, Opener, Signer};
+use km_pgp::raw::{Part, RawKey, parts};
 use km_pgp::store::{KeyStore, SecretPart};
 use km_ssh::key::KeyError;
 use secrecy::SecretString;
@@ -15,6 +16,7 @@ use ssh_agent_lib::proto::{PrivateKeyData, PublicCredential, SignRequest};
 use ssh_key::private::{EcdsaKeypair, KeypairData, RsaKeypair};
 use ssh_key::public::{EcdsaPublicKey, KeyData};
 use ssh_key::{Certificate, HashAlg, PrivateKey, PublicKey, Signature};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -59,17 +61,21 @@ pub enum Secret {
 pub struct PgpKey {
     pub signer: Option<Signer>,
     pub opener: Option<Opener>,
+    /// For the programs of `GnuPG`, which use the parts one by one.
+    pub raw: RawKey,
 }
 
 impl PgpKey {
     pub fn unlock(key: SecretKey, passphrase: Option<&SecretString>) -> Result<Self, String> {
         let signer = Signer::new(key.clone(), passphrase);
-        let opener = Opener::new(key, passphrase);
+        let opener = Opener::new(key.clone(), passphrase);
+        let raw = RawKey::new(key, passphrase).map_err(|e| e.to_string())?;
         match (signer, opener) {
             (Err(error), Err(_)) => Err(error.to_string()),
             (signer, opener) => Ok(Self {
                 signer: signer.ok(),
                 opener: opener.ok(),
+                raw,
             }),
         }
     }
@@ -158,6 +164,10 @@ pub struct Held {
     pub certificate: Option<String>,
     algorithm: String,
     pub openpgp: bool,
+    /// The parts of an OpenPGP key that `GnuPG` can use.
+    pub parts: Vec<Part>,
+    /// Whether it is here only because the settings say so, and was not used.
+    pub offered: bool,
     /// `None` while the agent waits for the passphrase.
     pub secret: Option<Secret>,
     /// Without one, the whole key is forgotten when its time is over.
@@ -170,11 +180,18 @@ pub struct Held {
 }
 
 impl Held {
-    pub fn pgp(name: String, fingerprint: String, key: PgpKey, policy: Policy) -> Self {
+    pub fn pgp(
+        name: String,
+        fingerprint: String,
+        key: PgpKey,
+        parts: Vec<Part>,
+        policy: Policy,
+    ) -> Self {
         let id = fingerprint.clone().into_bytes();
         let secret = Some(Secret::Pgp(Arc::new(key)));
         let mut held = Self::new(id, name, fingerprint, "openpgp", secret, policy);
         held.openpgp = true;
+        held.parts = parts;
         held.source = Some(Source::Store);
         held
     }
@@ -189,14 +206,32 @@ impl Held {
 
     /// A key that the agent only knows. It asks for the passphrase at the first
     /// use.
-    pub fn offered(offer: Offer, policy: Policy) -> Result<Vec<Self>, ssh_key::Error> {
+    pub fn offered(
+        offer: Offer,
+        store: &KeyStore,
+        policy: Policy,
+    ) -> Result<Vec<Self>, ssh_key::Error> {
+        let mut keys = Self::waiting(offer, store, policy)?;
+        for key in &mut keys {
+            key.offered = true;
+            key.expires = None;
+        }
+        Ok(keys)
+    }
+
+    fn waiting(
+        offer: Offer,
+        store: &KeyStore,
+        policy: Policy,
+    ) -> Result<Vec<Self>, ssh_key::Error> {
         match offer {
             Offer::OpenPgp { name, fingerprint } => {
                 let id = fingerprint.clone().into_bytes();
+                let public = store.public_key(&fingerprint);
                 let mut held = Self::new(id, name, fingerprint, "openpgp", None, policy);
                 held.openpgp = true;
+                held.parts = public.map(|key| parts(&key)).unwrap_or_default();
                 held.source = Some(Source::Store);
-                held.expires = None;
                 Ok(vec![held])
             }
             Offer::Ssh {
@@ -211,7 +246,6 @@ impl Held {
                 let id = key.to_bytes()?;
                 let mut held = Self::new(id, name, fingerprint, algorithm.as_str(), None, policy);
                 held.source = Some(Source::File(file));
-                held.expires = None;
                 let certified = certificate
                     .map(|text| held.certified(&Certificate::from_openssh(&text)?))
                     .transpose()?;
@@ -229,6 +263,8 @@ impl Held {
             certificate: Some(certificate.key_id().to_owned()),
             algorithm: self.algorithm.clone(),
             openpgp: self.openpgp,
+            parts: self.parts.clone(),
+            offered: self.offered,
             secret: self.secret.clone(),
             source: self.source.clone(),
             policy: self.policy.clone(),
@@ -253,6 +289,8 @@ impl Held {
             certificate: None,
             algorithm: algorithm.to_owned(),
             openpgp: false,
+            parts: Vec::new(),
+            offered: false,
             secret,
             source: None,
             expires: policy.lifetime.and_then(Deadline::after),
@@ -313,6 +351,8 @@ impl Held {
 pub struct State {
     pub keys: Vec<Held>,
     pub locked: Option<SecretString>,
+    /// Fingerprints of keys that the user removed, so they are not offered.
+    removed: HashSet<String>,
 }
 
 impl State {
@@ -339,6 +379,7 @@ impl State {
         for key in &mut self.keys {
             if key.fingerprint == fingerprint && key.secret.is_none() {
                 key.secret = Some(secret.clone());
+                key.offered = false;
                 key.expires = key.policy.lifetime.and_then(Deadline::after);
             }
         }
@@ -349,12 +390,25 @@ impl State {
         self.keys.push(key);
     }
 
-    /// Forgets the key together with its certificates. Returns whether it was
-    /// there.
-    pub fn remove(&mut self, fingerprint: &str) -> bool {
-        let before = self.keys.len();
-        self.keys.retain(|key| key.fingerprint != fingerprint);
-        self.keys.len() != before
+    /// Forgets keys. Returns whether there were any.
+    pub fn remove(&mut self, which: impl Fn(&Held) -> bool) -> bool {
+        let gone: Vec<_> = self.keys.extract_if(.., |key| which(key)).collect();
+        let found = !gone.is_empty();
+        self.removed
+            .extend(gone.into_iter().map(|key| key.fingerprint));
+        found
+    }
+
+    /// Brings the keys that wait for their first use up to date.
+    pub fn offer(&mut self, offers: Vec<Held>) {
+        let is_known = |key: &Held| offers.iter().any(|offer| offer.id == key.id);
+        self.keys.retain(|key| !key.offered || is_known(key));
+        for offer in offers {
+            let is_here = self.keys.iter().any(|key| key.id == offer.id);
+            if !is_here && !self.removed.contains(&offer.fingerprint) {
+                self.keys.push(offer);
+            }
+        }
     }
 
     /// Adds a key from another program, which cannot lift limits.

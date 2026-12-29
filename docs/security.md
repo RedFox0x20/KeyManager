@@ -48,7 +48,9 @@ The badge next to an algorithm says where you stand:
 - **Swap and hibernation** can write memory to the disk. Encrypt the disk.
 - **Agent forwarding** lets the administrator of the other computer use your keys while you
   are connected, within the limits you set. A key that needs approval asks each time then,
-  and OpenPGP keys cannot be used from there.
+  and OpenPGP keys cannot be used from there. The only exception is the socket for other
+  computers that [stands in for GnuPG](openpgp.md#use-your-keys-in-programs-that-need-gpg): if
+  you forward it, each use needs your approval.
 - **Deleting a file** does not erase it from backups, snapshots or flash storage.
 - **The program has not been reviewed** by an independent party. Its results are tested
   against OpenSSH, GnuPG, Sequoia and OpenSSL, which finds mistakes in formats but not every

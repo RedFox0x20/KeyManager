@@ -1,0 +1,425 @@
+//! Runs `gpg` with our agent in the place of its own.
+#![cfg(unix)]
+#![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
+
+use km_agent::client::Client;
+use km_agent::gnupg;
+use km_agent::policy::{Approver, Policy, Purpose, Request};
+use km_agent::server::{self, Offer, Preferences, Setup};
+use km_core::algorithm::PgpProfile;
+use km_pgp::store::KeyStore;
+use km_testkit::{Sandbox, find_tool, have_tools};
+use secrecy::SecretString;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// Knows the passphrase, and remembers the questions.
+#[derive(Default)]
+struct User {
+    refuses: AtomicBool,
+    unlocked: Mutex<Vec<Request>>,
+    approved: Mutex<Vec<Request>>,
+}
+
+impl Approver for User {
+    fn approve(&self, request: &Request) -> bool {
+        self.approved.lock().unwrap().push(request.clone());
+        !self.refuses.load(Ordering::SeqCst)
+    }
+
+    fn passphrase(&self, request: &Request, _: bool) -> Option<SecretString> {
+        self.unlocked.lock().unwrap().push(request.clone());
+        (!self.refuses.load(Ordering::SeqCst)).then(|| "secret".into())
+    }
+
+    fn can_ask(&self) -> bool {
+        true
+    }
+}
+
+struct Agent {
+    sandbox: Sandbox,
+    user: Arc<User>,
+    socket: PathBuf,
+    extra: PathBuf,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Where `gpg` looks for something in the sandbox.
+fn place(sandbox: &Sandbox, name: &str) -> PathBuf {
+    let place = sandbox.run_ok("gpgconf", &["--list-dirs", name], b"");
+    String::from_utf8(place).unwrap().trim().into()
+}
+
+fn offers(directory: &Path) -> Vec<Offer> {
+    let keys = KeyStore::new(directory.to_owned()).list().unwrap().keys;
+    let offer = |key: km_pgp::store::KeyEntry| Offer::OpenPgp {
+        name: key.info.name().to_owned(),
+        fingerprint: key.info.fingerprint,
+    };
+    keys.into_iter().map(offer).collect()
+}
+
+impl Agent {
+    fn start() -> Self {
+        let sandbox = Sandbox::new();
+        let (socket, extra) = (
+            place(&sandbox, "agent-socket"),
+            place(&sandbox, "agent-extra-socket"),
+        );
+        let user = Arc::new(User::default());
+        let (sender, ready) = mpsc::channel();
+        let keys = sandbox.path().join("openpgp");
+        let setup = Setup {
+            socket: sandbox.path().join("run/agent.sock"),
+            openpgp: keys.clone(),
+            others: Vec::new(),
+            offers: Box::new(move || offers(&keys)),
+            gnupg: Some(gnupg::Setup {
+                socket: socket.clone(),
+                extra: Some(extra.clone()),
+                directory: sandbox.path().join("run/gnupg"),
+                // It is told by its environment where the sandbox is.
+                program: wrap(&sandbox),
+                home: None,
+            }),
+            approver: Arc::clone(&user) as Arc<dyn Approver>,
+            preferences: Box::new(Preferences::default),
+        };
+        let thread = std::thread::spawn(move || {
+            server::run(setup, || sender.send(()).unwrap()).unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        Self {
+            sandbox,
+            user,
+            socket,
+            extra,
+            thread: Some(thread),
+        }
+    }
+
+    fn client(&self) -> Client {
+        Client::connect(&self.sandbox.path().join("run/agent.sock")).unwrap()
+    }
+
+    /// Creates a key in our store. `GnuPG` gets only the public half.
+    fn generate(&self) -> String {
+        let store = KeyStore::new(self.sandbox.path().join("openpgp"));
+        let passphrase = SecretString::from("secret");
+        let entry = store
+            .generate(PgpProfile::GnupgCompatible, "Me", None, Some(&passphrase))
+            .unwrap();
+        let id = entry.info.fingerprint;
+        let public = store.export_public(&id).unwrap();
+        self.gpg("--import", public.as_ref());
+        id
+    }
+
+    fn run(&self, arguments: &str, input: &[u8]) -> Output {
+        let common = "--batch --yes --trust-model always";
+        let arguments: Vec<_> = common
+            .split(' ')
+            .chain(arguments.split(' '))
+            .map(|argument| if argument == "EMPTY" { "" } else { argument })
+            .collect();
+        self.sandbox.run("gpg", &arguments, input)
+    }
+
+    fn gpg(&self, arguments: &str, input: &[u8]) -> Vec<u8> {
+        let output = self.run(arguments, input);
+        assert!(output.status.success(), "{arguments}: {output:?}");
+        output.stdout
+    }
+
+    fn signs(&self, key: &str) {
+        let signature = self.gpg(&format!("-u {key} -bs"), b"hello");
+        self.sandbox.write("signature", signature);
+        self.sandbox.write("message", "hello");
+        self.gpg("--verify signature message", b"");
+    }
+
+    fn decrypts(&self, key: &str) {
+        let sealed = self.gpg(&format!("-r {key} -e"), b"secret text");
+        assert_eq!(self.gpg("-d", &sealed), b"secret text");
+    }
+
+    fn unlocked(&self) -> usize {
+        self.user.unlocked.lock().unwrap().len()
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let _ = self.client().stop();
+        let _ = self.thread.take().map(JoinHandle::join);
+        let mut remove = self.sandbox.command("gpgconf");
+        let _ = remove.arg("--remove-socketdir").output();
+    }
+}
+
+/// The real agent of `GnuPG`, which works only in the sandbox.
+fn wrap(sandbox: &Sandbox) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let program = find_tool("gpg-agent").unwrap();
+    let home = sandbox.path().display();
+    let text = format!(
+        "#!/bin/sh\nexport GNUPGHOME={home} HOME={home}\nunset DISPLAY WAYLAND_DISPLAY\n\
+         exec {} \"$@\"\n",
+        program.display()
+    );
+    let file = sandbox.write("gpg-agent", text);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+    file
+}
+
+/// Talks to an agent without `gpg`.
+struct Talk(BufReader<UnixStream>);
+
+impl Talk {
+    fn start(socket: &Path) -> Self {
+        let stream = UnixStream::connect(socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut talk = Self(BufReader::new(stream));
+        assert!(talk.line().starts_with("OK"));
+        talk
+    }
+
+    /// Empty at the end.
+    fn line(&mut self) -> String {
+        let mut line = Vec::new();
+        // A connection can also end with an error.
+        let _ = self.0.read_until(b'\n', &mut line);
+        String::from_utf8_lossy(&line).trim_end().to_owned()
+    }
+
+    fn send(&mut self, line: &[u8]) {
+        let _ = self.0.get_mut().write_all(&[line, b"\n"].concat());
+    }
+
+    /// The last line of the answer.
+    fn ask(&mut self, line: &str) -> String {
+        self.send(line.as_bytes());
+        loop {
+            let line = self.line();
+            if line.is_empty() || line.starts_with("OK") || line.starts_with("ERR") {
+                return line;
+            }
+        }
+    }
+}
+
+const TOOLS: [&str; 3] = ["gpg", "gpg-agent", "gpgconf"];
+const DIGEST: &str = "SETHASH 8 0000000000000000000000000000000000000000000000000000000000000000";
+
+fn keygrips(id: &str, agent: &Agent) -> [String; 2] {
+    let store = KeyStore::new(agent.sandbox.path().join("openpgp"));
+    let parts = km_pgp::raw::parts(&store.public_key(id).unwrap());
+    let find = |wanted: fn(&km_pgp::raw::Part) -> bool| {
+        let part = parts.iter().rev().find(|part| wanted(part)).unwrap();
+        part.keygrip.clone()
+    };
+    [find(|part| part.signs), find(|part| part.decrypts)]
+}
+
+#[test]
+fn gpg_uses_our_key_after_one_question() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let id = agent.generate();
+    let listed = String::from_utf8(agent.gpg("--with-colons -K", b"")).unwrap();
+    assert!(listed.contains(&id), "{listed}");
+    assert_eq!(agent.unlocked(), 0);
+    agent.decrypts(&id);
+    agent.signs(&id);
+    agent.signs(&id);
+    let questions = agent.user.unlocked.lock().unwrap();
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].purpose, Purpose::OpenPgpDecrypt);
+    assert_eq!(questions[0].program.as_deref(), Some("gpg"));
+}
+
+#[test]
+fn users_no_reaches_gpg() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let id = agent.generate();
+    agent.user.refuses.store(true, Ordering::SeqCst);
+    let output = agent.run(&format!("-u {id} -bs"), b"hello");
+    assert!(!output.status.success());
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("cancelled"), "{message}");
+}
+
+#[test]
+fn keys_of_gnupg_still_work_behind_us() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let ours = agent.generate();
+    let create = "--passphrase EMPTY --quick-gen-key other default default never";
+    agent.gpg(create, b"");
+    agent.signs("other");
+    agent.decrypts("other");
+    // Ends only the real agent, which comes back.
+    let mut kill = agent.sandbox.command("gpgconf");
+    assert!(
+        kill.args(["--kill", "gpg-agent"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    agent.decrypts("other");
+    agent.signs(&ours);
+    let listed = agent.gpg("--with-colons -K", b"");
+    let listed = String::from_utf8(listed).unwrap();
+    assert_eq!(listed.matches("\nsec:").count() + 1, 2, "{listed}");
+}
+
+#[test]
+fn removed_key_is_not_offered_again() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let id = agent.generate();
+    agent.signs(&id);
+    agent.client().remove(&id).unwrap();
+    std::thread::sleep(Duration::from_millis(2100));
+    assert!(
+        !agent
+            .run(&format!("-u {id} -bs"), b"hello")
+            .status
+            .success()
+    );
+    assert!(agent.client().status().unwrap().keys.is_empty());
+    // Until the user adds it.
+    let passphrase = SecretString::from("secret");
+    let mut client = agent.client();
+    client
+        .add_pgp(&id, Some(&passphrase), Policy::default())
+        .unwrap();
+    agent.signs(&id);
+}
+
+#[test]
+fn other_computers_need_an_approval_each_time() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let [sign, _] = keygrips(&agent.generate(), &agent);
+    let mut talk = Talk::start(&agent.extra);
+    let mut signs = || {
+        assert_eq!(talk.ask(&format!("SIGKEY {sign}")), "OK");
+        assert_eq!(talk.ask(DIGEST), "OK");
+        talk.ask("PKSIGN") == "OK"
+    };
+    assert!(signs() && signs());
+    agent.user.refuses.store(true, Ordering::SeqCst);
+    assert!(!signs());
+    let asked = agent.user.approved.lock().unwrap();
+    assert_eq!(asked.len(), 3);
+    assert!(asked.iter().all(|request| request.forwarded));
+    drop(asked);
+    // The real agent refuses what is not for them.
+    assert!(talk.ask("GENKEY").starts_with("ERR"));
+}
+
+#[test]
+fn agent_of_gnupg_is_not_pushed_aside() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let first = Agent::start();
+    let id = first.generate();
+    let setup = Setup {
+        socket: first.sandbox.path().join("run/second.sock"),
+        openpgp: PathBuf::new(),
+        others: Vec::new(),
+        offers: Box::new(Vec::new),
+        gnupg: Some(gnupg::Setup {
+            socket: first.socket.clone(),
+            extra: None,
+            directory: first.sandbox.path().join("run/second"),
+            program: PathBuf::from("/nonexistent"),
+            home: None,
+        }),
+        approver: Arc::new(User::default()),
+        preferences: Box::new(Preferences::default),
+    };
+    let socket = setup.socket.clone();
+    let (sender, ready) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        server::run(setup, || sender.send(()).unwrap()).unwrap();
+    });
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    let mut second = Client::connect(&socket).unwrap();
+    let status = second.status().unwrap().gnupg.unwrap();
+    assert!(status.problem.is_some(), "{status:?}");
+    second.stop().unwrap();
+    thread.join().unwrap();
+    first.signs(&id);
+}
+
+#[test]
+fn nonsense_does_no_harm() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let id = agent.generate();
+    let [sign, decrypt] = keygrips(&id, &agent);
+    let mut talk = Talk::start(&agent.socket);
+    for line in [
+        "PKSIGN",
+        "SIGKEY",
+        "SIGKEY zz",
+        "HAVEKEY",
+        "NOSUCHCOMMAND",
+        "SETHASH",
+    ] {
+        assert!(talk.ask(line).starts_with("ERR"), "{line}");
+    }
+    assert_eq!(talk.ask(&format!("SIGKEY {sign}")), "OK");
+    assert!(talk.ask("PKSIGN").starts_with("ERR"), "without a digest");
+    for digest in ["8 00", "8 zz", "2 00", "--inquire", "--hash=md5 00", "8"] {
+        let answer = talk.ask(&format!("SETHASH {digest}"));
+        let answer = if answer == "OK" {
+            talk.ask("PKSIGN")
+        } else {
+            answer
+        };
+        assert!(answer.starts_with("ERR"), "{digest}");
+    }
+    for data in [
+        &b"D ("[..],
+        b"D (7:enc-val)",
+        b"D %",
+        b"X",
+        b"D (7:enc-val(4:ecdh(1:e1:%00)))",
+    ] {
+        assert_eq!(talk.ask(&format!("SETKEY {decrypt}")), "OK");
+        talk.send(b"PKDECRYPT");
+        while !talk.line().starts_with("INQUIRE") {}
+        talk.send(data);
+        assert!(talk.ask("END").starts_with("ERR"));
+    }
+    // Too long, so that the connection ends.
+    talk.send(&[b'A'; 100_000]);
+    assert_eq!(talk.ask("NOP"), "");
+    agent.signs(&id);
+}

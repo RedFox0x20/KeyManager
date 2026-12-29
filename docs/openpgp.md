@@ -53,6 +53,34 @@ file never leaves a half-written result.
 GnuPG 2.4 can neither read post-quantum messages nor use post-quantum keys. For people who
 use it, create a second key with the GnuPG-compatible profile.
 
+### Use your keys in programs that need gpg
+
+Programs such as `pass`, git and some mail programs run `gpg`, which asks its agent for
+everything secret. The agent of Key Manager can take that place (not on Windows), so that
+they use your keys without a copy of them in GnuPG:
+
+    keymanager agent gnupg setup           # shows what would change
+    keymanager agent gnupg setup --save
+
+GnuPG gets the public halves of your keys and marks them as your own. Then turn its agent
+off and start that of Key Manager again; the program shows the commands for your situation.
+`keymanager agent status` says whether it worked, and `keymanager agent gnupg undo` ends it.
+
+- The agent asks for the passphrase at the first use, and forgets keys as described in
+  [When it forgets keys](git-signing.md#when-it-forgets-keys).
+- Keys that GnuPG has itself keep working. The agent of Key Manager starts that of GnuPG
+  behind it and passes on what concerns those keys, smart cards and new keys.
+- Run the setup again after you created a key, so that GnuPG learns its public half.
+- While no agent runs, `gpg` starts its own, which then has the place. Key Manager never
+  pushes it aside: end it with `gpgconf --kill gpg-agent`, and start the agent again.
+
+To use your keys on another computer, forward the restricted socket. In `~/.ssh/config`:
+
+    RemoteForward /run/user/1000/gnupg/S.gpg-agent /run/user/1000/gnupg/S.gpg-agent.extra
+
+`gpgconf --list-dirs` shows the right paths on both computers. Through this socket, a program
+can only sign and decrypt, and you approve each use.
+
 ## Keys of other people
 
 See [Contacts](contacts.md).

@@ -109,6 +109,18 @@ pub struct Status {
     /// Whether keys should be forgotten when the screen is locked, but the
     /// agent cannot notice that on this system.
     pub misses_lock: bool,
+    /// Whether it stands in for the agent of `GnuPG`.
+    pub gnupg: Option<GnupgStatus>,
+}
+
+/// How the agent stands in for that of `GnuPG`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GnupgStatus {
+    /// Where `gpg` looks for its agent.
+    pub socket: PathBuf,
+    /// Why it does not work.
+    pub problem: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
