@@ -10,6 +10,7 @@ use crate::gui::widgets::{
 };
 use crate::gui::worker::{Task, Work};
 use crate::own;
+use crate::rotation::free_name;
 use egui::{ComboBox, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::SshAlgorithm;
@@ -46,16 +47,6 @@ impl CreateForm {
             Ok(()) => self.passphrase.problem().map(str::to_owned),
         }
     }
-}
-
-/// A file name in the style of `ssh-keygen` that is not taken yet.
-fn free_name(algorithm: SshAlgorithm, existing: &[KeyEntry]) -> String {
-    let base = format!("id_{}", algorithm.id().replace('-', "_"));
-    let taken = |name: &str| existing.iter().any(|key| key.name == name);
-    std::iter::once(base.clone())
-        .chain((2..=u32::MAX).map(|number| format!("{base}_{number}")))
-        .find(|name| !taken(name))
-        .unwrap_or(base)
 }
 
 enum Dialog {

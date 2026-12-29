@@ -7,7 +7,7 @@ use km_core::algorithm::SshAlgorithm;
 use km_platform::paths::Paths;
 use km_ssh::config_file::ConfigFile;
 use km_ssh::config_tree::{Root, Tree, TreeFile, Usage};
-use km_ssh::rotation::{Rotation, Rotations, Step};
+use km_ssh::rotation::{Rotation, RotationError, Rotations, Step};
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart};
 use secrecy::SecretString;
 use std::path::PathBuf;
@@ -54,10 +54,10 @@ pub fn mentions(paths: &Paths, key: &KeyEntry) -> Vec<String> {
     config_tree(paths).mentions(key)
 }
 
-/// A free name for the successor of a key.
-pub fn successor_name(old: &str, algorithm: SshAlgorithm, existing: &[KeyEntry]) -> String {
+/// A free name for a new key, in the style of `ssh-keygen`.
+pub fn free_name(algorithm: SshAlgorithm, existing: &[KeyEntry]) -> String {
     let base = format!("id_{}", algorithm.id().replace('-', "_"));
-    let taken = |name: &str| name == old || existing.iter().any(|key| key.name == name);
+    let taken = |name: &str| existing.iter().any(|key| key.name == name);
     std::iter::once(base.clone())
         .chain((2..=u32::MAX).map(|number| format!("{base}_{number}")))
         .find(|name| !taken(name))
@@ -79,8 +79,11 @@ pub fn start(paths: &Paths, old: &str, successor: &Successor) -> Result<Rotation
     let store = KeyStore::new(paths.ssh());
     let rotations = Rotations::new(paths.ssh_rotations());
     let old = store.get(old)?;
-    if rotations.get(&old.name).is_ok() {
-        bail!("{} is being replaced already", old.name);
+    // Before a new key is made, which would be left over.
+    match rotations.get(&old.name) {
+        Err(RotationError::NotFound(_)) => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => bail!("{} is being replaced already", old.name),
     }
     let new = match successor {
         Successor::Existing(name) => store.get(name)?,
@@ -215,14 +218,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn successor_gets_a_free_name() {
+    fn new_key_gets_a_free_name() {
         let dir = tempfile::tempdir().unwrap();
         let store = KeyStore::new(dir.path());
         let algorithm = SshAlgorithm::Ed25519;
-        let name = |old| successor_name(old, algorithm, &store.list().unwrap());
-        assert_eq!(name("work"), "id_ed25519");
-        assert_eq!(name("id_ed25519"), "id_ed25519_2");
+        let name = || free_name(algorithm, &store.list().unwrap());
+        assert_eq!(name(), "id_ed25519");
         store.generate("id_ed25519", algorithm, "", None).unwrap();
-        assert_eq!(name("work"), "id_ed25519_2");
+        assert_eq!(name(), "id_ed25519_2");
+    }
+
+    #[test]
+    fn damaged_progress_leaves_no_new_key_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let store = KeyStore::new(paths.ssh());
+        let algorithm = SshAlgorithm::Ed25519;
+        store.generate("id", algorithm, "", None).unwrap();
+        std::fs::create_dir_all(paths.ssh_rotations()).unwrap();
+        std::fs::write(paths.ssh_rotations().join("id.json"), "{").unwrap();
+        let successor = Successor::New {
+            name: "next".to_owned(),
+            algorithm,
+            passphrase: None,
+        };
+        assert!(start(&paths, "id", &successor).is_err());
+        assert!(store.get("next").is_err());
     }
 }

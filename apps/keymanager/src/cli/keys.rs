@@ -8,8 +8,8 @@ use crate::activity::{INSTALLED_SSH_KEY, record};
 use crate::health::{self, Finding, Severity};
 use crate::messages::{printable, printable_lines};
 use crate::rotation::{
-    self as shared, ConfigChange, Successor, describe_step, mentions, plan_additions,
-    plan_replacement, successor_name, usage,
+    self as shared, ConfigChange, Successor, describe_step, free_name, mentions, plan_additions,
+    plan_replacement, usage,
 };
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
@@ -241,7 +241,7 @@ fn begin(args: &Rotate, cx: &Context) -> Result<(Rotation, Option<SecretString>)
     let existing = keys.list()?;
     let name = match &args.to {
         Some(name) => name.clone(),
-        None => successor_name(&args.name, algorithm, &existing),
+        None => free_name(algorithm, &existing),
     };
     check_name(&name)?;
     let successor = if existing.iter().any(|key| key.name == name) {
