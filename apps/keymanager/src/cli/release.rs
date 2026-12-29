@@ -5,7 +5,7 @@ use super::message::describe;
 use super::minisign::signing_key;
 use super::passphrase::{Source, ask_pin};
 use super::{Context, Exit};
-use crate::agent_keys;
+use crate::agent_keys::{self, Asking};
 use crate::cards;
 use crate::files::{
     MinisignKeys, ReleaseOutcome, ReleaseReport, ReleaseSigner, Tolerance, minisign_keys,
@@ -126,7 +126,7 @@ fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
             })?;
             cards::signer(&keys, &key, &place, &pin, touch_now())?
         } else if !args.source.is_named()
-            && let Some(signer) = agent_keys::signer(&cx.paths, &keys, &key)?
+            && let Some(signer) = agent_keys::signer(&cx.paths, &keys, &key, Asking::Here)?
         {
             signer
         } else {

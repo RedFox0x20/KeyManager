@@ -23,6 +23,12 @@ pub struct KeyInfo {
     pub version: u8,
     /// Algorithm of the primary key.
     pub algorithm: String,
+    /// Number of that algorithm in the OpenPGP standard.
+    pub algorithm_number: u8,
+    /// Size of the primary key as programs state it, if there is a usual one.
+    pub bits: Option<u32>,
+    /// Whether the primary key makes signatures, and not only certifies.
+    pub signs: bool,
     /// Weakest algorithm in use, or `None` when one is unknown.
     pub strength: Option<Strength>,
     /// Creation time.
@@ -53,6 +59,10 @@ pub struct SubkeyInfo {
     pub fingerprint: String,
     /// Algorithm name.
     pub algorithm: String,
+    /// Number of the algorithm in the OpenPGP standard.
+    pub algorithm_number: u8,
+    /// Size of the key as programs state it, if there is a usual one.
+    pub bits: Option<u32>,
     /// Resistance to quantum computers, or `None` for an unknown algorithm.
     pub strength: Option<Strength>,
     /// Creation time.
@@ -105,6 +115,27 @@ pub(crate) fn hex(key: &impl KeyDetails) -> String {
     format!("{:X}", key.fingerprint())
 }
 
+/// Key ID of a fingerprint: its end for version 4, its start for version 6.
+pub fn key_id(fingerprint: &str) -> &str {
+    let part = match fingerprint.len() {
+        40 => fingerprint.get(24..),
+        64 => fingerprint.get(..16),
+        _ => None,
+    };
+    part.unwrap_or(fingerprint)
+}
+
+fn rsa_size(params: &PublicParams) -> Option<u32> {
+    match params {
+        // The modulus comes first, and starts with its length in bits.
+        PublicParams::RSA(rsa) => match rsa.to_bytes().ok()?[..] {
+            [high, low, ..] => Some(u32::from(u16::from_be_bytes([high, low]))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Size of the smallest RSA key among the primary key and the subkeys.
 pub fn rsa_bits(key: &SignedPublicKey) -> Option<u32> {
     let subkeys = key
@@ -113,15 +144,24 @@ pub fn rsa_bits(key: &SignedPublicKey) -> Option<u32> {
         .map(|subkey| subkey.key.public_params());
     subkeys
         .chain([key.primary_key.public_params()])
-        .filter_map(|params| match params {
-            // The modulus comes first, and starts with its length in bits.
-            PublicParams::RSA(rsa) => match rsa.to_bytes().ok()?[..] {
-                [high, low, ..] => Some(u32::from(u16::from_be_bytes([high, low]))),
-                _ => None,
-            },
-            _ => None,
-        })
+        .filter_map(rsa_size)
         .min()
+}
+
+fn bits(key: &impl KeyDetails) -> Option<u32> {
+    use PublicKeyAlgorithm as A;
+    let curve = match key.public_params() {
+        PublicParams::ECDH(params) => params.curve_params.curve(),
+        PublicParams::ECDSA(params) => params.curve(),
+        params => {
+            return match key.algorithm() {
+                A::EdDSALegacy | A::Ed25519 | A::X25519 => Some(255),
+                A::Ed448 | A::X448 => Some(448),
+                _ => rsa_size(params),
+            };
+        }
+    };
+    Some(curve.nbits().into())
 }
 
 const fn strength(algorithm: PublicKeyAlgorithm) -> Option<Strength> {
@@ -316,6 +356,8 @@ fn describe_subkey(primary: &PublicKey, subkey: &SignedPublicSubKey) -> Option<S
     Some(SubkeyInfo {
         fingerprint: hex(&subkey.key),
         algorithm: algorithm_name(&subkey.key),
+        algorithm_number: subkey.key.algorithm().into(),
+        bits: bits(&subkey.key),
         strength: strength(subkey.key.algorithm()),
         created: subkey.key.created_at().as_secs().into(),
         expires: expiry(subkey.key.created_at(), binding),
@@ -362,6 +404,9 @@ pub fn inspect(key: &SignedPublicKey) -> Option<KeyInfo> {
         fingerprint: hex(primary),
         version: primary.version().into(),
         algorithm: algorithm_name(primary),
+        algorithm_number: primary.algorithm().into(),
+        bits: bits(primary),
+        signs: primary_signs(key),
         strength,
         created: primary.created_at().as_secs().into(),
         expires: validity.and_then(|s| expiry(primary.created_at(), s)),

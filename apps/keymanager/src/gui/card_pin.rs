@@ -4,7 +4,7 @@
 
 use super::widgets::SecretInput;
 use super::worker::Task;
-use crate::agent_keys;
+use crate::agent_keys::{self, Asking};
 use crate::cards::{self, OnCard};
 use anyhow::{Result, bail};
 use egui::{Context, Ui};
@@ -169,7 +169,7 @@ impl Unlock {
             return cards::signer(&keys, &key, &card.place, &card.pin, card.touch_now);
         }
         if self.passphrase.is_none()
-            && let Some(signer) = agent_keys::signer(paths, &keys, &key)?
+            && let Some(signer) = agent_keys::signer(paths, &keys, &key, Asking::Here)?
         {
             return Ok(signer);
         }
@@ -186,7 +186,7 @@ impl Unlock {
             return cards::opener(&keys, &key, &card.place, &card.pin, card.touch_now);
         }
         if self.passphrase.is_none()
-            && let Some(opener) = agent_keys::opener(paths, &keys, &key, sealed)?
+            && let Some(opener) = agent_keys::opener(paths, &keys, &key, sealed, Asking::Here)?
         {
             return Ok(opener);
         }

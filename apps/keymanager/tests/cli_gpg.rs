@@ -1,0 +1,273 @@
+//! Uses `km-gpg` like programs that expect `gpg`.
+#![cfg(unix)]
+#![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
+
+use km_testkit::{Sandbox, have_tools};
+use serde_json::Value;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+struct Home(Sandbox);
+
+/// The options that `pass` adds to each command.
+const PASS: &str = "--quiet --yes --compress-algo=none --no-encrypt-to --batch --use-agent";
+
+impl Home {
+    fn empty() -> Self {
+        let home = Self(Sandbox::new());
+        std::fs::create_dir(home.path().join("gnupg")).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(home.path().join("gnupg"), mode).unwrap();
+        home
+    }
+
+    /// Has a post-quantum key without a passphrase, called `Me`.
+    fn new() -> Self {
+        let home = Self::empty();
+        home.generate("Me");
+        home
+    }
+
+    fn generate(&self, name: &str) {
+        self.ok(&format!(
+            "pgp generate {name} --no-passphrase --algorithm mldsa65-mlkem768"
+        ));
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+
+    fn isolate(&self, command: &mut Command) {
+        command
+            .current_dir(self.path())
+            .env("HOME", self.path())
+            .env("KEYMANAGER_HOME", self.path())
+            .env("KEYMANAGER_PROMPT", "window")
+            .env("GNUPGHOME", self.path().join("gnupg"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for name in ["DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"] {
+            command.env_remove(name);
+        }
+    }
+
+    fn start(&self, program: impl Into<PathBuf>, arguments: &str, input: Option<&[u8]>) -> Output {
+        let mut command = Command::new(program.into());
+        self.isolate(&mut command);
+        command.args(arguments.split_whitespace());
+        if input.is_some() {
+            command.stdin(Stdio::piped());
+        }
+        let mut child = command.spawn().unwrap();
+        if let Some(input) = input {
+            // The program may stop before it has read everything.
+            let _ = child.stdin.take().unwrap().write_all(input);
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    fn ok(&self, arguments: &str) -> String {
+        let output = self.start(env!("CARGO_BIN_EXE_keymanager"), arguments, None);
+        assert!(output.status.success(), "{arguments}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn gpg(&self, arguments: &str, input: &str) -> Output {
+        let program = env!("CARGO_BIN_EXE_km-gpg");
+        self.start(program, arguments, Some(input.as_bytes()))
+    }
+
+    fn gpg_ok(&self, arguments: &str, input: &str) -> String {
+        let output = self.gpg(arguments, input);
+        assert!(output.status.success(), "{arguments}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn fingerprint(&self, name: &str) -> String {
+        let keys = self.ok(&format!("--json pgp show {name}"));
+        let keys: Value = serde_json::from_str(&keys).unwrap();
+        keys["data"]["fingerprint"].as_str().unwrap().to_owned()
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let mut command = Command::new("gpgconf");
+        self.isolate(&mut command);
+        // Ends an agent that the real gpg started, if there is one.
+        let _ = command.args(["--kill", "all"]).status();
+        let mut command = Command::new("gpgconf");
+        self.isolate(&mut command);
+        let _ = command.arg("--remove-socketdir").status();
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[test]
+fn commands_of_pass_work_with_a_post_quantum_key() {
+    let home = Home::new();
+    let list = home.gpg_ok(&format!("{PASS} --list-keys --with-colons Me"), "");
+    // The way in which pass finds the subkeys that encrypt.
+    let encrypting: Vec<_> = list
+        .lines()
+        .map(|line| line.split(':').collect::<Vec<_>>())
+        .filter(|fields| fields[0] == "sub" && fields[11].contains('e'))
+        .map(|fields| fields[4].to_owned())
+        .collect();
+    assert_eq!(encrypting.len(), 1, "{list}");
+    home.gpg_ok(&format!("-e -r Me -o entry.gpg {PASS}"), "hunter2\n");
+    assert_eq!(
+        home.gpg_ok(&format!("-d {PASS} entry.gpg"), ""),
+        "hunter2\n"
+    );
+    let look = "-v --no-secmem-warning --no-permission-warning --decrypt --list-only \
+                --keyid-format long entry.gpg";
+    let shown = home.gpg(look, "");
+    let expected = format!("gpg: public key is {}\n", encrypting[0]);
+    assert_eq!(text(&shown.stderr), expected);
+    // It writes over the entry when that changes.
+    home.gpg_ok(&format!("-e -r Me -o entry.gpg {PASS}"), "new\n");
+    assert_eq!(home.gpg_ok("-d entry.gpg", ""), "new\n");
+}
+
+#[test]
+fn signed_and_encrypted_message_reports_its_signature() {
+    let home = Home::new();
+    let sealed = home.gpg_ok("-sea -u Me -r Me", "hello\n");
+    assert!(sealed.starts_with("-----BEGIN PGP MESSAGE-----"));
+    let opened = home.gpg("--status-fd 2 --decrypt", &sealed);
+    assert!(opened.status.success(), "{opened:?}");
+    assert_eq!(text(&opened.stdout), "hello\n");
+    let status = text(&opened.stderr);
+    for line in ["ENC_TO ", "GOODSIG ", "VALIDSIG ", "DECRYPTION_OKAY"] {
+        assert!(status.contains(&format!("[GNUPG:] {line}")), "{status}");
+    }
+}
+
+#[test]
+fn every_kind_of_signature_is_made_and_accepted() {
+    let home = Home::new();
+    home.0.write("letter", "Dear reader\n");
+    let created = home.gpg("--status-fd 2 --clearsign -u Me letter", "");
+    assert!(
+        text(&created.stderr).contains("SIG_CREATED C "),
+        "{created:?}"
+    );
+    home.gpg_ok("--sign -u Me letter", "");
+    home.gpg_ok("--detach-sign -u Me letter", "");
+    for file in ["letter.asc", "letter.gpg", "letter.sig letter"] {
+        let checked = home.gpg(&format!("--status-fd 1 --verify {file}"), "");
+        assert!(checked.status.success(), "{file}: {checked:?}");
+        assert!(text(&checked.stdout).contains("GOODSIG"), "{checked:?}");
+    }
+    assert_eq!(home.gpg_ok("-d letter.asc", ""), "Dear reader\n");
+    assert_eq!(home.gpg_ok("-d letter.gpg", ""), "Dear reader\n");
+    let signature = std::fs::read(home.path().join("letter.sig")).unwrap();
+    assert!(signature[0] & 0x80 != 0, "the signature is not binary");
+}
+
+#[test]
+fn changed_text_is_withheld() {
+    let home = Home::new();
+    let signed = home.gpg_ok("--clearsign -u Me", "pay 1\n");
+    let changed = home.gpg("--status-fd 2 -d", &signed.replace("pay 1", "pay 9"));
+    assert_eq!(changed.status.code(), Some(1), "{changed:?}");
+    assert!(changed.stdout.is_empty(), "{changed:?}");
+    assert!(text(&changed.stderr).contains("BADSIG"), "{changed:?}");
+}
+
+#[test]
+fn existing_file_is_replaced_only_when_asked() {
+    let home = Home::new();
+    home.0.write("out", "old");
+    let refused = home.gpg("-e -r Me -o out", "new");
+    assert!(!refused.status.success(), "{refused:?}");
+    assert_eq!(std::fs::read(home.path().join("out")).unwrap(), b"old");
+}
+
+#[test]
+fn unconfirmed_and_unknown_recipients_are_refused() {
+    let home = Home::new();
+    let other = Home::new();
+    other.generate("Friend");
+    let key = other.ok("pgp export Friend");
+    home.0.write("friend.asc", &key);
+    home.ok("pgp import friend.asc");
+    let refused = home.gpg("--status-fd 2 -e -r Friend", "x");
+    assert!(!refused.status.success() && refused.stdout.is_empty());
+    let id = other.fingerprint("Friend");
+    let expected = format!("INV_RECP 10 {id}");
+    assert!(text(&refused.stderr).contains(&expected), "{refused:?}");
+    let sealed = home.gpg("--always-trust -e -r Friend", "x");
+    assert!(sealed.status.success(), "{sealed:?}");
+    // The real one is asked, and has neither.
+    let unknown = home.gpg("-e -r Me -r Nobody", "x");
+    assert!(!unknown.status.success() && unknown.stdout.is_empty());
+}
+
+#[test]
+fn real_programs_read_messages_for_a_classical_key() {
+    if !have_tools(&["gpg", "sq"]) {
+        return;
+    }
+    let home = Home::empty();
+    let make = "--batch --passphrase= --quick-generate-key Old default default";
+    let made = home.start("gpg", make, None);
+    assert!(made.status.success(), "{made:?}");
+    let secret = home.start("gpg", "--batch --armor --export-secret-keys Old", None);
+    home.0.write("old.asc", text(&secret.stdout));
+    home.ok("pgp import old.asc");
+    home.ok("pgp claim Old --yes");
+
+    let sealed = home.gpg_ok("-sea -u Old -r Old", "hello\n");
+    let opened = home.start("gpg", "--status-fd 2 -d", Some(sealed.as_bytes()));
+    assert_eq!(text(&opened.stdout), "hello\n", "{opened:?}");
+    assert!(text(&opened.stderr).contains("GOODSIG"), "{opened:?}");
+    home.0.write("sealed.asc", &sealed);
+    let opened = home.start("sq", "decrypt --recipient-file old.asc sealed.asc", None);
+    assert_eq!(text(&opened.stdout), "hello\n", "{opened:?}");
+
+    // Both know the key, and the list has it once, with the same facts.
+    let ours = home.gpg_ok("--list-keys --with-colons", "");
+    assert_eq!(
+        ours.matches("\npub:").count() + usize::from(ours.starts_with("pub:")),
+        1
+    );
+    let theirs = home.start("gpg", "--list-keys --with-colons", None);
+    let facts = |list: &str| -> Vec<Vec<String>> {
+        let lines = list.lines().map(|line| line.split(':').collect::<Vec<_>>());
+        lines
+            .filter(|fields| ["pub", "sub", "fpr"].contains(&fields[0]))
+            .map(|fields| {
+                [0, 2, 3, 4, 5, 6, 9, 11]
+                    .iter()
+                    .filter_map(|&index| fields.get(index).map(|field| (*field).to_owned()))
+                    .collect()
+            })
+            .collect()
+    };
+    assert_eq!(facts(&ours), facts(&text(&theirs.stdout)));
+}
+
+#[test]
+fn messages_for_other_keys_go_to_the_real_gpg() {
+    if !have_tools(&["gpg"]) {
+        return;
+    }
+    let home = Home::new();
+    let make = "--batch --passphrase= --quick-generate-key Theirs default default";
+    assert!(home.start("gpg", make, None).status.success());
+    let sealed = home.gpg_ok("--batch -ea -r Theirs", "secret\n");
+    assert_eq!(home.gpg_ok("--batch -d", &sealed), "secret\n");
+    let list = home.gpg_ok("--list-secret-keys --with-colons", "");
+    assert!(
+        list.contains("::Me:") && list.contains("::Theirs:"),
+        "{list}"
+    );
+}

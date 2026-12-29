@@ -81,6 +81,29 @@ To use your keys on another computer, forward the restricted socket. In `~/.ssh/
 `gpgconf --list-dirs` shows the right paths on both computers. Through this socket, a program
 can only sign and decrypt, and you approve each use.
 
+### Use post-quantum keys in programs that need gpg
+
+The program `gpg` itself does not know such keys, so the agent cannot help there. Let the
+program call `km-gpg` instead, which is installed next to `keymanager`. For `pass`, put it
+first in the search path under the name `gpg2`:
+
+    mkdir -p ~/.local/lib/km-gpg
+    ln -s "$(command -v km-gpg)" ~/.local/lib/km-gpg/gpg2
+    alias pass='PATH=~/.local/lib/km-gpg:$PATH pass'
+
+Some packages of `pass`, such as that of Nix, choose the program themselves. There, replace the
+package that it uses, for example with `pass.override`.
+
+`km-gpg` signs (`--detach-sign`, `--sign`, `--clearsign`), checks, encrypts, decrypts, and lists
+keys with `--with-colons`. An option that it does not know, and a key that is not in Key
+Manager, lead to the real `gpg`. So a message is encrypted here only if all recipients are.
+
+- It encrypts only for your own keys and those that you
+  [confirmed](contacts.md), unless the program says `--always-trust`.
+- With `--batch`, it does not ask for a passphrase. The agent asks if it knows the key: add the
+  key with `keymanager agent add --pgp KEY`, or set `offer_keys`.
+- It withholds the contents of a message whose signature is wrong. `gpg` only warns.
+
 ## Keys of other people
 
 See [Contacts](contacts.md).

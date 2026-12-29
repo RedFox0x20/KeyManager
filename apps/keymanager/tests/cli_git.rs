@@ -442,7 +442,7 @@ fn programs_that_expect_gpg_get_all_of_it() {
     });
     // Without the real one, the reason is ours.
     let mut alone = with_gnupg(&home, env!("CARGO_BIN_EXE_km-gpg"));
-    let alone = alone.env("PATH", home.path()).arg("--clearsign");
+    let alone = alone.env("PATH", home.path()).arg("--symmetric");
     let alone = alone.output().unwrap();
     end_gnupg(&home);
     assert!(String::from_utf8_lossy(&outputs[0]).contains("other@example.org"));

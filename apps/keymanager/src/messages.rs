@@ -270,8 +270,8 @@ impl KnownKeys {
             summary,
             key: info
                 .map(|info| info.fingerprint.clone())
-                .or_else(|| checked.issuer.clone()),
-            created: checked.created,
+                .or_else(|| checked.details.issuer.clone()),
+            created: checked.details.created,
             intact: matches!(
                 checked.verdict,
                 Verdict::Valid | Verdict::Revoked | Verdict::Expired

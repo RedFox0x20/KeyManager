@@ -3,11 +3,11 @@
 //! Only what git uses is done here, and everything else is left to the real
 //! `gpgsm`. Unlike that, this never fetches or trusts anything by itself.
 
-use super::gpg::{BAD_SIGNATURE, FAILURE, Options, leave_to, read_input, report};
+use super::gpg::{Action, BAD_SIGNATURE, FAILURE, Options, leave_to, read_input, report};
 use crate::messages::printable;
 use crate::smime::{find_signing, now, signer, trusted};
 use crate::{activity, prompt};
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, bail};
 use km_platform::paths::Paths;
 use km_x509::cms::{Placement, Signature, Verdict, mail, sign as sign_message, to_armor, verify};
 use km_x509::store::PrivatePart;
@@ -167,20 +167,19 @@ pub fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
     let run = || -> Result<ExitCode> {
         let arguments: Vec<_> = arguments.collect();
         let paths = Paths::for_user()?;
-        let options = match Options::parse(&arguments) {
-            Ok(options) => options,
+        let understood =
+            Options::parse(&arguments).and_then(|options| Ok((options.basic_action()?, options)));
+        let (action, options) = match understood {
+            Ok(understood) => understood,
             Err(error) => return leave_to("gpgsm", &arguments, &paths, error),
         };
-        if options.version {
-            println!("km-gpgsm {}", env!("CARGO_PKG_VERSION"));
-            Ok(ExitCode::SUCCESS)
-        } else if options.verify {
-            check(&options, &paths)
-        } else if options.detach {
-            sign(&options, &paths)
-        } else {
-            let reason = anyhow!("only --detach-sign and --verify are supported");
-            leave_to("gpgsm", &arguments, &paths, reason)
+        match action {
+            Action::Version => {
+                println!("km-gpgsm {}", env!("CARGO_PKG_VERSION"));
+                Ok(ExitCode::SUCCESS)
+            }
+            Action::Verify => check(&options, &paths),
+            _ => sign(&options, &paths),
         }
     };
     run().unwrap_or_else(|error| {

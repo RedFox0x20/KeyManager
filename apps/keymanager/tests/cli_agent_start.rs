@@ -298,6 +298,39 @@ fn agent_knows_all_keys_from_the_start_if_the_user_wants_that() {
 }
 
 #[test]
+fn agent_asks_for_programs_that_must_not_ask() {
+    let home = Home::new();
+    home.make_protected_key();
+    let gpg = |arguments: &str, input: &str| {
+        home.0.write("input", input);
+        let mut command = home.command(&format!("gpg-program {arguments}"));
+        let input = std::fs::File::open(home.0.path().join("input")).unwrap();
+        // An answer that this program must not use.
+        command.env("KEYMANAGER_TEST_ANSWER", "wrong").stdin(input);
+        command.output().unwrap()
+    };
+    let sealed = gpg("--batch -ea -r Me", "hello");
+    assert!(sealed.status.success(), "{sealed:?}");
+    let sealed = String::from_utf8(sealed.stdout).unwrap();
+    let refused = gpg("--batch -d", &sealed);
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && error.contains("agent add"),
+        "{error}"
+    );
+    std::fs::create_dir_all(home.0.path().join("config")).unwrap();
+    home.0
+        .write("config/settings.toml", "[agent]\noffer_keys = true\n");
+    let mut start = home.command("agent start");
+    start.env("KEYMANAGER_TEST_ANSWER", "secret");
+    assert!(start.output().unwrap().status.success());
+    let opened = gpg("--batch -d", &sealed);
+    assert_eq!(opened.stdout, b"hello", "{opened:?}");
+    let signed = gpg("--batch --clearsign -u Me", "text\n");
+    assert!(signed.status.success(), "{signed:?}");
+}
+
+#[test]
 fn gpg_uses_the_agent_after_the_setup() {
     if !have_tools(&["gpg", "gpg-agent", "gpgconf"]) {
         return;

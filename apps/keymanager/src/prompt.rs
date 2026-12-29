@@ -18,7 +18,6 @@ use std::process::{Command, Stdio};
 #[cfg(unix)]
 use std::sync::{Mutex, PoisonError};
 #[cfg(unix)]
-#[cfg(unix)]
 use std::time::Duration;
 use zeroize::Zeroizing;
 

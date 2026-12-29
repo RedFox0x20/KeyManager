@@ -3,7 +3,7 @@
 
 use anyhow::{Result, anyhow};
 use km_agent::client::{Client, HeldKey};
-use km_pgp::message::{Opener, Sealed, Signer};
+use km_pgp::message::{self, Opener, Sealed, Signer};
 use km_pgp::remote;
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::paths::Paths;
@@ -54,15 +54,35 @@ impl InAgent {
     }
 }
 
+/// Who asks for the passphrase of a key that the agent waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asking {
+    /// This program, where the user is.
+    Here,
+    /// The agent, because this program must not ask.
+    Agent,
+}
+
 /// Prepares signing by the agent. `None` means that the passphrase is needed.
-pub fn signer(paths: &Paths, keys: &KeyStore, key: &KeyEntry) -> Result<Option<Signer>> {
+pub fn signer(
+    paths: &Paths,
+    keys: &KeyStore,
+    key: &KeyEntry,
+    asking: Asking,
+) -> Result<Option<Signer>> {
     let Some((client, held)) = find(paths, key) else {
         return Ok(None);
     };
-    let Some(part) = held.signs_with else {
+    let public = keys.public_key(&key.info.fingerprint)?;
+    let part = match held.signs_with {
+        None if held.waiting && asking == Asking::Agent => {
+            message::signing_parts(&public)?.into_iter().next()
+        }
+        part => part,
+    };
+    let Some(part) = part else {
         return Ok(None);
     };
-    let public = keys.public_key(&key.info.fingerprint)?;
     let (id, part_id) = (held.fingerprint, part.clone());
     let client = Mutex::new(client);
     let sign = move |hash: u8, digest: &[u8]| {
@@ -80,6 +100,7 @@ pub fn opener(
     keys: &KeyStore,
     key: &KeyEntry,
     sealed: &Sealed<'_>,
+    asking: Asking,
 ) -> Result<Option<Opener>> {
     let packets = sealed.packets_for(&keys.public_key(&key.info.fingerprint)?);
     if packets.is_empty() {
@@ -87,7 +108,8 @@ pub fn opener(
         // nothing.
         return Ok(None);
     }
-    let Some((mut client, held)) = find(paths, key).filter(|(_, held)| held.opens) else {
+    let opens = |held: &HeldKey| held.opens || (held.waiting && asking == Asking::Agent);
+    let Some((mut client, held)) = find(paths, key).filter(|(_, held)| opens(held)) else {
         return Ok(None);
     };
     let mut failure = None;

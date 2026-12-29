@@ -4,8 +4,9 @@
     keymanager git setup --ssh-key id_work --save
     keymanager git test                               # signs a commit that is not kept
 
-Programs that need more of `gpg` than signing and checking get it too: `km-gpg` and
-`km-gpgsm` leave everything else, and all keys that are not in Key Manager, to the real
+Programs that need more of `gpg` than signing and checking get it too: `km-gpg` also
+[encrypts and decrypts](openpgp.md#use-post-quantum-keys-in-programs-that-need-gpg). `km-gpg`
+and `km-gpgsm` leave everything else, and all keys that are not in Key Manager, to the real
 `gpg` and `gpgsm`.
 
 Git has to know your address first: `git config --global user.email me@example.org`.

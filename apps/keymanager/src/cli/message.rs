@@ -5,7 +5,7 @@ use super::passphrase::{self, PassphraseError, Source};
 use super::pgp::current_passphrase;
 use super::{Context, Exit};
 use crate::activity::record;
-use crate::agent_keys;
+use crate::agent_keys::{self, Asking};
 use crate::cards;
 use crate::contacts::refuse_rejected;
 use crate::messages::{
@@ -243,7 +243,7 @@ fn signer(keys: &KeyStore, key: &KeyEntry, source: &Source, cx: &Context) -> Res
         return cards::signer(keys, key, &place, &pin, touch_now());
     }
     if !source.is_named()
-        && let Some(signer) = agent_keys::signer(&cx.paths, keys, key)?
+        && let Some(signer) = agent_keys::signer(&cx.paths, keys, key, Asking::Here)?
     {
         return Ok(signer);
     }
@@ -514,7 +514,7 @@ fn find_opener(
             return Err(MessageError::CannotOpen.into());
         }
         if !args.source.is_named()
-            && let Some(opener) = agent_keys::opener(&cx.paths, keys, entry, sealed)?
+            && let Some(opener) = agent_keys::opener(&cx.paths, keys, entry, sealed, Asking::Here)?
         {
             return Ok((vec![opener], Vec::new()));
         }

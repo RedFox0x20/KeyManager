@@ -22,6 +22,7 @@ use pgp::packet::{
     Packet, PacketParser, PacketTrait, PublicKey, PublicKeyEncryptedSessionKey, PublicSubkey,
     SecretKey, Signature,
 };
+
 use pgp::types::{
     DecryptionKey, EskType, KeyDetails, KeyId, KeyVersion, Password, PkeskVersion, Seipdv1ReadMode,
     SigningKey, StringToKey, VerifyingKey,
@@ -32,6 +33,8 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 
 /// Clocks of two computers may differ by this many seconds.
 const CLOCK_TOLERANCE: Seconds = 300;
+/// For signatures over data, separate or in a message.
+const MESSAGE_HASH: HashAlgorithm = HashAlgorithm::Sha512;
 /// Messages wrapped more often than this are not from ordinary software.
 const MAX_LAYERS: usize = 8;
 
@@ -267,6 +270,19 @@ impl Signer {
         Ok(signature.into())
     }
 
+    /// Describes the signature that this key would put into a message now.
+    /// Inside an encrypted one, it cannot be read afterwards.
+    pub fn details(&self) -> Details {
+        Details {
+            issuer: Some(self.part()),
+            key_algorithm: self.signing_key().algorithm().into(),
+            hash_algorithm: MESSAGE_HASH.into(),
+            version: self.signing_key().version().into(),
+            created: Some(now()),
+            expires: None,
+        }
+    }
+
     fn password(&self) -> Password {
         match &self.0 {
             SignerKind::Here {
@@ -356,11 +372,7 @@ fn finish<'a, R: Read, E: Encryption>(
     modern: bool,
 ) -> Result<(), MessageError> {
     if let Some(signer) = &options.signer {
-        builder.sign(
-            signer.signing_key(),
-            signer.password(),
-            HashAlgorithm::Sha512,
-        );
+        builder.sign(signer.signing_key(), signer.password(), MESSAGE_HASH);
     }
     let mut rng = rand::rng();
     if options.armor {
@@ -369,6 +381,24 @@ fn finish<'a, R: Read, E: Encryption>(
         builder.to_writer(&mut rng, &mut output)?;
     }
     Ok(output.flush()?)
+}
+
+/// Signs data and puts the signature around it, without encryption. Of
+/// `options`, only the signer and the armor count.
+///
+/// # Errors
+/// Fails without a signer, or when reading or writing fails.
+pub fn sign_message(
+    options: &Options,
+    input: impl Read,
+    output: impl Write,
+) -> Result<(), MessageError> {
+    let signer = options
+        .signer
+        .as_ref()
+        .ok_or(MessageError::Unrecognized("signing key"))?;
+    let builder = MessageBuilder::from_reader("", input);
+    finish(builder, options, output, signer.is_modern())
 }
 
 /// Signs data and returns the signature as separate text.
@@ -380,10 +410,22 @@ pub fn sign(signer: &Signer, data: impl Read) -> Result<String, MessageError> {
         &mut rand::rng(),
         &Box::new(signer.signing_key()),
         &signer.password(),
-        HashAlgorithm::Sha512,
+        MESSAGE_HASH,
         data,
     )?;
     Ok(signature.to_armored_string(armor(signer.is_modern()))?)
+}
+
+/// The shorter form of separate signatures, which is not text.
+///
+/// # Errors
+/// Fails when the input holds anything else.
+pub fn without_armor(signature: &str) -> Result<Vec<u8>, MessageError> {
+    let mut bytes = Vec::new();
+    for signature in read_signatures(signature.as_bytes())? {
+        signature.to_writer_with_header(&mut bytes)?;
+    }
+    Ok(bytes)
 }
 
 /// Signs text so that it stays readable, with the signature below it.
@@ -428,10 +470,8 @@ pub struct Checked {
     pub verdict: Verdict,
     /// Description of the key, if it is known.
     pub signer: Option<KeyInfo>,
-    /// Fingerprint or key ID that the signature names. Not proven by itself.
-    pub issuer: Option<String>,
-    /// When the signature was made, according to the signer.
-    pub created: Option<Seconds>,
+    /// What the signature says about itself, which proves nothing.
+    pub details: Details,
 }
 
 /// The part of a key that made a signature.
@@ -500,8 +540,7 @@ fn judge(
     let mut checked = Checked {
         verdict: Verdict::UnknownKey,
         signer: None,
-        issuer: issuers.first().cloned(),
-        created: signature.created().map(|time| time.as_secs().into()),
+        details: Details::of(signature),
     };
     let found = keys
         .iter()
@@ -513,7 +552,7 @@ fn judge(
         return Ok(checked);
     };
     let verdict = if matches(&candidate)? {
-        verdict(signature, key, &info, &candidate, checked.created)
+        verdict(signature, key, &info, &candidate, checked.details.created)
     } else {
         Verdict::Invalid
     };
@@ -604,9 +643,29 @@ pub struct Details {
     /// Version of the signature format.
     pub version: u8,
     /// When the signature was made, according to the signer.
-    pub created: Seconds,
+    pub created: Option<Seconds>,
     /// When the signature expires.
     pub expires: Option<Seconds>,
+}
+
+impl Details {
+    fn of(signature: &Signature) -> Self {
+        let created = signature.created().map(|time| time.as_secs().into());
+        let lifetime = signature
+            .signature_expiration_time()
+            .and_then(|time| time.as_secs());
+        let config = signature.config();
+        Self {
+            issuer: issuers(signature).into_iter().next(),
+            key_algorithm: config.map_or(0, |config| config.pub_alg.into()),
+            hash_algorithm: config.map_or(0, |config| config.hash_alg.into()),
+            version: signature.version().into(),
+            created,
+            expires: created
+                .zip(lifetime)
+                .map(|(created, lifetime): (Seconds, _)| created + Seconds::from(lifetime)),
+        }
+    }
 }
 
 /// Reads the details of separate signatures, in the order of [`verify`].
@@ -615,22 +674,7 @@ pub struct Details {
 /// Fails when the input holds anything else.
 pub fn details(signature: &[u8]) -> Result<Vec<Details>, MessageError> {
     let signatures = read_signatures(signature)?;
-    let details = signatures.iter().map(|signature| {
-        let created = signature.created().map_or(0, |time| time.as_secs().into());
-        let lifetime = signature.signature_expiration_time();
-        let config = signature.config();
-        Details {
-            issuer: issuers(signature).into_iter().next(),
-            key_algorithm: config.map_or(0, |config| config.pub_alg.into()),
-            hash_algorithm: config.map_or(0, |config| config.hash_alg.into()),
-            version: signature.version().into(),
-            created,
-            expires: lifetime
-                .and_then(|time| time.as_secs())
-                .map(|lifetime| created + Seconds::from(lifetime)),
-        }
-    });
-    Ok(details.collect())
+    Ok(signatures.iter().map(Details::of).collect())
 }
 
 /// Checks separate signatures over data, which `open` starts to read from the
@@ -925,6 +969,23 @@ impl<'a> Sealed<'a> {
                 let mut packet = Vec::new();
                 esk.to_writer_with_header(&mut packet).ok()?;
                 Some(packet)
+            })
+            .collect()
+    }
+
+    /// Key IDs that the message is for, with the numbers of their algorithms.
+    /// The ID consists of zeros if the message hides it.
+    pub fn addressees(&self) -> Vec<(String, u8)> {
+        self.sealed_keys()
+            .map(|esk| {
+                let id = match (esk.id(), esk.fingerprint()) {
+                    (Ok(id), _) => key_id(id),
+                    (_, Ok(Some(fingerprint))) => {
+                        info::key_id(&format!("{fingerprint:X}")).to_owned()
+                    }
+                    _ => "0".repeat(16),
+                };
+                (id, esk.algorithm().map_or(0, u8::from))
             })
             .collect()
     }

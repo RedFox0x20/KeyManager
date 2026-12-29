@@ -368,46 +368,52 @@ impl KeyStore {
         Ok(listing)
     }
 
+    /// Finds all keys with a fingerprint, key ID or a part of their name.
+    ///
+    /// # Errors
+    /// Fails when the folder cannot be read.
+    pub fn find_all(&self, query: &str) -> Result<Vec<KeyEntry>, StoreError> {
+        let mut keys = self.list()?.keys;
+        let digits: String = query.split_whitespace().collect();
+        let digits = digits.trim_start_matches("0x").to_uppercase();
+        let is_hex = digits.len() >= 16 && digits.bytes().all(|b| b.is_ascii_hexdigit());
+        let text = query.trim().to_lowercase();
+        keys.retain(|key| {
+            let info = &key.info;
+            if is_hex {
+                let ids = info.subkeys.iter().map(|subkey| &subkey.fingerprint);
+                return ids
+                    .chain([&info.fingerprint])
+                    .any(|id| is_key_id(id, &digits));
+            }
+            !text.is_empty()
+                && info
+                    .user_ids
+                    .iter()
+                    .any(|user| !user.revoked && user.name.to_lowercase().contains(&text))
+        });
+        Ok(keys)
+    }
+
     /// Finds one key by fingerprint, key ID or a part of its name.
     ///
     /// # Errors
     /// Fails when no key or more than one key matches.
     pub fn find(&self, query: &str) -> Result<KeyEntry, StoreError> {
-        let keys = self.list()?.keys;
-        let digits: String = query.split_whitespace().collect();
-        let digits = digits.trim_start_matches("0x").to_uppercase();
-        let is_hex = digits.len() >= 16 && digits.bytes().all(|b| b.is_ascii_hexdigit());
-        let text = query.trim().to_lowercase();
-        let matches: Vec<_> = keys
-            .into_iter()
-            .filter(|key| {
-                let info = &key.info;
-                if is_hex {
-                    let ids = info.subkeys.iter().map(|subkey| &subkey.fingerprint);
-                    return ids
-                        .chain([&info.fingerprint])
-                        .any(|id| is_key_id(id, &digits));
-                }
-                !text.is_empty()
-                    && info
-                        .user_ids
-                        .iter()
-                        .any(|user| !user.revoked && user.name.to_lowercase().contains(&text))
-            })
-            .collect();
-        match matches.len() {
-            0 => Err(StoreError::NotFound(query.to_owned())),
-            1 => matches
-                .into_iter()
-                .next()
-                .ok_or_else(|| StoreError::NotFound(query.to_owned())),
-            _ => Err(StoreError::Ambiguous {
-                query: query.to_owned(),
-                matches: matches
-                    .into_iter()
-                    .map(|key| key.info.fingerprint)
-                    .collect(),
-            }),
+        let mut matches = self.find_all(query)?;
+        match matches.pop() {
+            None => Err(StoreError::NotFound(query.to_owned())),
+            Some(key) if matches.is_empty() => Ok(key),
+            Some(key) => {
+                matches.push(key);
+                Err(StoreError::Ambiguous {
+                    query: query.to_owned(),
+                    matches: matches
+                        .into_iter()
+                        .map(|key| key.info.fingerprint)
+                        .collect(),
+                })
+            }
         }
     }
 
