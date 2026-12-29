@@ -4,7 +4,7 @@ use super::parts::{Input, Source, Subject, output_box};
 use super::{Page, Shared, finish_work};
 use crate::activity::record;
 use crate::cli::ssh_ca::{
-    Order, details, end, find_key, look_up, setup_steps, state, usual_id, validity,
+    Order, details, end, find_key, look_up, setup_steps, state, usual_id, validity, withdraw,
 };
 use crate::gui::commands::{Intent, Request as Started};
 use crate::gui::widgets::{
@@ -889,17 +889,19 @@ fn revoke(
             let (paths, authority) = (paths.clone(), authority.to_owned());
             let (certificate, whole_key) = (certificate.clone(), *whole_key);
             Action::Run(Task::spawn(ui.ctx(), move || {
-                let store = Authorities::new(paths.ssh_authorities());
-                let (list, what) = if whole_key {
-                    let list = store.revoke_key(&authority, &certificate.public_key);
-                    (list, "all for the key of certificate")
+                let what = if whole_key {
+                    format!("all for the key of certificate {serial}")
                 } else {
-                    let list = store.revoke_certificate(&authority, &certificate.text);
-                    (list, "certificate")
+                    format!("certificate {serial}")
                 };
-                let list = list.map_err(|e| e.to_string())?;
-                let subject = format!("{what} {serial} of {authority}");
-                record(&paths, "Revoked an SSH certificate", &subject);
+                let list = withdraw(&paths, &authority, &what, |store| {
+                    if whole_key {
+                        store.revoke_key(&authority, &certificate.public_key)
+                    } else {
+                        store.revoke_certificate(&authority, &certificate.text)
+                    }
+                });
+                let list = list.map_err(|error| sentence(&error.to_string()))?;
                 Ok(format!(
                     "Revoked. Now copy {} to those who check the certificate.",
                     list.display()

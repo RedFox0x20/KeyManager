@@ -661,6 +661,22 @@ fn certify_host(args: &Host, cx: &Context) -> Result<()> {
     issue(&args.common, request, cx)
 }
 
+/// Withdraws certificates, and returns where the new revocation list is. `what`
+/// is for the activity.
+pub fn withdraw(
+    paths: &Paths,
+    authority: &str,
+    what: &str,
+    run: impl FnOnce(&Authorities) -> Result<PathBuf, AuthorityError>,
+) -> Result<PathBuf, AuthorityError> {
+    let result = run(&Authorities::new(paths.ssh_authorities()));
+    if matches!(result, Ok(_) | Err(AuthorityError::RevokedWithoutList(_))) {
+        let subject = format!("{what} of {authority}");
+        record(paths, "Revoked an SSH certificate", &subject);
+    }
+    result
+}
+
 fn list_issued(authority: &str, authorities: &Authorities, cx: &Context) -> Result<()> {
     let list = authorities.issued(authority)?;
     let rows: Vec<_> = list
@@ -683,23 +699,16 @@ fn list_issued(authority: &str, authorities: &Authorities, cx: &Context) -> Resu
     cx.out.print(&rows, &text)
 }
 
-fn revoke(
-    authority: &str,
-    wish: &Withdrawal,
-    authorities: &Authorities,
-    cx: &Context,
-) -> Result<()> {
+fn revoke(authority: &str, wish: &Withdrawal, cx: &Context) -> Result<()> {
     let what = wish.describe();
     cx.confirm(&format!("Revoke {what} of {authority} permanently?"))?;
-    let list = match wish {
-        Withdrawal::Serial(serial) => authorities.revoke(authority, *serial)?,
+    let list = withdraw(&cx.paths, authority, &what, |authorities| match wish {
+        Withdrawal::Serial(serial) => authorities.revoke(authority, *serial),
         Withdrawal::Certificate(certificate) => {
-            authorities.revoke_certificate(authority, &certificate.text)?
+            authorities.revoke_certificate(authority, &certificate.text)
         }
-        Withdrawal::Key(key) => authorities.revoke_key(authority, key)?,
-    };
-    let subject = format!("{what} of {authority}");
-    record(&cx.paths, "Revoked an SSH certificate", &subject);
+        Withdrawal::Key(key) => authorities.revoke_key(authority, key),
+    })?;
     cx.out.path(&list)?;
     cx.message(
         "Copy this list to your servers, or for the certificate of a server to the people \
@@ -803,7 +812,7 @@ fn execute(command: &Command, cx: &Context) -> Result<Exit> {
             key,
         } => {
             let wish = Withdrawal::new(*serial, certificate.as_deref(), key.as_deref(), cx)?;
-            revoke(authority, &wish, &authorities, cx)?;
+            revoke(authority, &wish, cx)?;
         }
         Command::RevocationList { authority } => {
             out.path(&authorities.revocation_list(authority)?)?;

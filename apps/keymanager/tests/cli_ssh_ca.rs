@@ -206,6 +206,23 @@ fn passphrase_of_an_authority_can_be_changed() {
 }
 
 #[test]
+fn revocation_is_noted_even_if_the_list_cannot_be_made() {
+    let home = Home::new();
+    home.ok(ISSUE);
+    let output = home
+        .command("ssh-ca revoke work --certificate HOME/ssh/id-cert.pub --yes")
+        .env("PATH", "/nonexistent")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(messages.contains("it is revoked, but"), "{messages}");
+    assert!(home.ok("ssh-ca issued work").contains("revoked"));
+    let log = home.ok("log show");
+    assert!(log.contains("Revoked an SSH certificate"), "{log}");
+}
+
+#[test]
 fn certificate_is_deleted_with_its_key() {
     let home = Home::new();
     home.ok(ISSUE);
