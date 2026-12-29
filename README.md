@@ -20,7 +20,8 @@ Without Nix, use `cargo run --release`. On a server, build with
     keymanager ssh generate id_work                   # post-quantum hybrid key
     keymanager ssh generate id_old --algorithm ed25519
     keymanager ssh host test server                   # login and key exchange
-    keymanager ssh host deploy-key server --key id_work --both-ways   # each can log in to the other
+    keymanager ssh host deploy-key server --key id_work   # lets the key log in there
+    keymanager ssh host deploy-key server --key id_work --both-ways   # and the server log in here
     keymanager ssh tailscale list                     # devices in your Tailscale network
     keymanager ssh config set server User me          # only shows the change
     keymanager ssh config set server User me --save   # makes a backup, then saves
@@ -84,6 +85,10 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
   revoked since, the contents are written with a warning.
 - A key without its primary key, as made by `gpg --export-secret-subkeys`, can
   sign and decrypt. Other changes need the primary key.
+- With `--both-ways`, whoever controls your account on the server can log in to this computer
+  as you, so the program asks first. The server uses its own key, and its private part stays
+  there. If it has none, one is created without a passphrase. See
+  [Both ways](docs/ssh.md#both-ways).
 - The SSH configuration is saved only on request, and always after a copy is
   made in `~/.ssh/backups`. Backups are never deleted automatically.
 - A read-only configuration, for example from home-manager, is never replaced.
@@ -131,6 +136,8 @@ Not tested yet:
 
 - macOS and Windows, and the packages for them.
 - Real security keys and smart cards.
+- Logging in from a server to this computer after `--both-ways`. Only the exchange of the keys
+  was tested, with OpenSSH.
 - Real public servers: Let's Encrypt, key servers, time servers, GitHub and GitLab.
 - The packages for Debian, Fedora, Arch and the AppImage were not installed on such systems.
 
