@@ -1,7 +1,7 @@
 //! Devices in the Tailscale network, for which the configuration may have no
 //! entry yet.
 
-use super::{Hosts, connect, in_terminal};
+use super::{Hosts, connect, install_key};
 use crate::activity::record;
 use crate::gui::commands::Intent;
 use crate::gui::pages::Shared;
@@ -49,6 +49,8 @@ struct Setup {
     /// Name of the key to log in with. Empty leaves the choice to OpenSSH.
     key: String,
     install: bool,
+    /// Whether the device may log in here too.
+    both_ways: bool,
     /// What saving would do with the current input.
     plan: Result<Plan, String>,
 }
@@ -59,6 +61,7 @@ impl Setup {
             name: device.name.clone(),
             user: String::new(),
             install: !device.has_tailscale_ssh,
+            both_ways: false,
             device,
             key,
             plan: Err(String::new()),
@@ -287,8 +290,7 @@ impl Hosts {
             // Not by the new name: that would offer only the new key, which the
             // device does not accept yet.
             let login = entry.login();
-            let arguments = ["ssh", "host", "deploy-key", "--wait", "--key", key, &login];
-            in_terminal(shared, &arguments);
+            install_key(shared, key, &login, setup.both_ways);
         }
     }
 }
@@ -338,6 +340,11 @@ fn form(ui: &mut Ui, setup: &mut Setup, shared: &mut Shared, keys: &[String]) ->
     if !setup.key.is_empty() && !setup.device.has_tailscale_ssh {
         ui.checkbox(&mut setup.install, "Install the key there after saving")
             .on_hover_text("Opens a terminal, where you may have to enter a password once");
+        ui.add_enabled_ui(setup.install, |ui| {
+            let text = "Set up both ways: also let it log in to this computer";
+            ui.checkbox(&mut setup.both_ways, text)
+                .on_hover_text("The terminal asks you to confirm this");
+        });
     }
     if changed {
         setup.update(&shared.paths);

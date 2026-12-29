@@ -62,6 +62,7 @@ fn device_is_added_to_the_configuration() {
     press(&mut harness, &set_up);
     harness.run_steps(3);
     type_into(&mut harness, "User name there", "me");
+    assert!(shows(&harness, "also let it log in to this computer"));
     assert_eq!(unnamed_controls(&harness), Vec::<String>::new());
     assert!(!paths.ssh_config().exists());
     press(&mut harness, "Save");

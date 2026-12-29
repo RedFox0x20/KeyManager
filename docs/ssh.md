@@ -29,8 +29,8 @@ The test also tells whether the connection uses a post-quantum key exchange.
 
 ### Both ways
 
-With *Set up both ways*, or the option `--both-ways`, your account on the host can also log
-in to this computer:
+With *Set up both ways* in *Hosts*, or the option `--both-ways`, your account on the host can
+also log in to this computer. For a Tailscale device, choose it in the form of *Set up*.
 
     keymanager ssh host deploy-key server --key id_work --both-ways
 

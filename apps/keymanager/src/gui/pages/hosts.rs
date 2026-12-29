@@ -106,13 +106,14 @@ impl Hosts {
                 field.request_focus();
             }
             let ready = check_host_name(self.quick.trim()).is_ok();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if primary_button(ui, format!("{}  Connect", icon::TERMINAL_WINDOW), ready) {
                     connect(shared, self.quick.trim());
                 }
                 if ui.add_enabled(ready, egui::Button::new("Test")).clicked() {
                     self.start_test(ui, shared, self.quick.trim().to_owned());
                 }
+                self.key_buttons(ui, self.quick.trim(), ready, shared);
             });
             let host = self.quick.trim().to_owned();
             self.test_result(ui, &host);
@@ -195,42 +196,33 @@ impl Hosts {
             if ui.button(format!("{}  Test", icon::PULSE)).clicked() {
                 self.start_test(ui, shared, row.name.clone());
             }
-            let install = egui::Button::new(format!("{}  Install key", icon::KEY));
-            if ui
-                .add_enabled(self.key_exists, install)
-                .on_hover_text(format!("Allow {} to log in to this account", self.key))
-                .clicked()
-            {
-                let arguments = ["ssh", "host", "deploy-key", "--wait", "--key", &self.key];
-                let arguments: Vec<_> = arguments.into_iter().chain([row.name.as_str()]).collect();
-                in_terminal(shared, &arguments);
-            }
-            let both_ways =
-                egui::Button::new(format!("{}  Set up both ways", icon::ARROWS_LEFT_RIGHT));
-            if ui
-                .add_enabled(self.key_exists, both_ways)
-                .on_hover_text(format!(
-                    "Install {}, and let your account there log in to this computer",
-                    self.key
-                ))
-                .clicked()
-            {
-                let command = [
-                    "ssh",
-                    "host",
-                    "deploy-key",
-                    "--wait",
-                    "--both-ways",
-                    "--key",
-                ];
-                let arguments: Vec<_> = command
-                    .into_iter()
-                    .chain([self.key.as_str(), row.name.as_str()])
-                    .collect();
-                in_terminal(shared, &arguments);
-            }
+            self.key_buttons(ui, &row.name, true, shared);
         });
         self.test_result(ui, &row.name);
+    }
+
+    /// Buttons that install the chosen key on a host.
+    fn key_buttons(&self, ui: &mut Ui, host: &str, ready: bool, shared: &mut Shared) {
+        let ready = ready && self.key_exists;
+        let install = egui::Button::new(format!("{}  Install key", icon::KEY));
+        if ui
+            .add_enabled(ready, install)
+            .on_hover_text(format!("Allow {} to log in to this account", self.key))
+            .clicked()
+        {
+            install_key(shared, &self.key, host, false);
+        }
+        let both_ways = egui::Button::new(format!("{}  Set up both ways", icon::ARROWS_LEFT_RIGHT));
+        if ui
+            .add_enabled(ready, both_ways)
+            .on_hover_text(format!(
+                "Install {}, and let your account there log in to this computer",
+                self.key
+            ))
+            .clicked()
+        {
+            install_key(shared, &self.key, host, true);
+        }
     }
 
     fn start_test(&mut self, ui: &Ui, shared: &Shared, host: String) {
@@ -280,4 +272,14 @@ impl Hosts {
 
 fn connect(shared: &mut Shared, host: &str) {
     in_terminal(shared, &["ssh", "host", "connect", "--wait-on-error", host]);
+}
+
+/// Installs a key on a host, and if wanted, lets the host log in here too.
+fn install_key(shared: &mut Shared, key: &str, host: &str, both_ways: bool) {
+    let mut arguments = vec!["ssh", "host", "deploy-key", "--wait"];
+    if both_ways {
+        arguments.push("--both-ways");
+    }
+    arguments.extend(["--key", key, host]);
+    in_terminal(shared, &arguments);
 }
