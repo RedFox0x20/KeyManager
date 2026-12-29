@@ -11,7 +11,7 @@ use crate::gui::widgets::{
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
-use crate::own::PGP_HINT;
+use crate::pgp_import::{copies_note, replaced_note, settle, unclaimed_note};
 use egui::{ComboBox, Grid, RichText, ScrollArea, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::PgpProfile;
@@ -521,17 +521,6 @@ fn import_dialog(file: Option<PathBuf>) -> Dialog {
     }
 }
 
-/// Imports keys. A secret key counts as the user's own only if they say so.
-fn import_keys(store: &KeyStore, data: &[u8], mine: bool) -> Result<Import, StoreError> {
-    let mut import = store.import(data)?;
-    if mine {
-        for imported in import.keys.iter_mut().filter(|i| i.key.has_secret()) {
-            imported.key = store.claim(&imported.key.info.fingerprint)?;
-        }
-    }
-    Ok(import)
-}
-
 fn claim(ui: &mut Ui, key: &KeyEntry, places: &Places) -> Action {
     ui.heading("Is this your own key?");
     ui.label(name_of(key));
@@ -703,46 +692,37 @@ fn create(ui: &mut Ui, form: &mut CreateForm, places: &Places) -> Action {
     }
 }
 
-/// Imports keys in the background. The activity log names each of them.
+/// Imports keys in the background. Secret keys count as the user's own only if
+/// they are `mine`.
 fn run_import(
     ui: &Ui,
     places: &Places,
+    mine: bool,
     work: impl FnOnce() -> Result<Import, StoreError> + Send + 'static,
 ) -> Action {
-    let paths = places.paths.clone();
+    let (paths, store) = (places.paths.clone(), places.store.clone());
     Action::Run(Task::spawn(ui.ctx(), move || {
-        let import = work().map_err(|error| error.to_string())?;
-        for imported in &import.keys {
-            let name = imported.key.info.name();
-            record(&paths, "Imported an OpenPGP key", name);
-        }
+        let mut import = work().map_err(|error| error.to_string())?;
+        settle(&paths, &store, &mut import, |_| Ok(mine)).map_err(|e| format!("{e:#}"))?;
         Ok(describe_import(&import))
     }))
 }
 
 fn describe_import(import: &Import) -> String {
     let skipped = import.skipped.iter().map(|skipped| format!("{skipped}."));
-    let lines: Vec<_> = import
-        .keys
-        .iter()
-        .map(|item| {
-            let name = name_of(&item.key);
-            let mut text = if item.key.info.revoked.is_some() {
-                format!("{name} is revoked.")
-            } else if item.new {
-                format!("Imported {name}.")
-            } else {
-                format!("Updated {name}.")
-            };
-            if item.new_passphrase {
-                text += " It now has the passphrase of the imported file.";
-            }
-            text
-        })
-        .chain(import.keys.iter().filter_map(|item| {
-            let unclaimed = item.key.has_secret() && !item.key.own;
-            unclaimed.then(|| format!("{} is not verified. {PGP_HINT}", name_of(&item.key)))
-        }))
+    let lines = import.keys.iter().map(|item| {
+        let name = name_of(&item.key);
+        if item.key.info.revoked.is_some() {
+            format!("{name} is revoked.")
+        } else if item.new {
+            format!("Imported {name}.")
+        } else {
+            format!("Updated {name}.")
+        }
+    });
+    let lines: Vec<_> = lines
+        .chain(import.keys.iter().filter_map(replaced_note))
+        .chain(import.keys.iter().filter_map(unclaimed_note))
         .chain(skipped)
         .collect();
     lines.join("\n")
@@ -778,13 +758,13 @@ fn import(
             let (store, mine) = (places.store.clone(), *mine);
             let path = PathBuf::from(path.trim());
             let text = zeroize::Zeroizing::new(std::mem::take(text));
-            run_import(ui, places, move || {
+            run_import(ui, places, mine, move || {
                 if text.trim().is_empty() {
                     let data = std::fs::read(&path).map(zeroize::Zeroizing::new);
                     let data = data.map_err(|source| StoreError::Io { path, source })?;
-                    import_keys(&store, &data, mine)
+                    store.import(&data)
                 } else {
-                    import_keys(&store, text.as_bytes(), mine)
+                    store.import(text.as_bytes())
                 }
             })
         }
@@ -1115,10 +1095,10 @@ fn from_gnupg(
             let (own, id) = (places.clone(), key.fingerprint.clone());
             let passphrase = (*secret && key.secret).then(|| passphrase.take());
             let mine = *mine;
-            run_import(ui, places, move || match passphrase {
+            run_import(ui, places, mine, move || match passphrase {
                 Some(passphrase) => {
                     let key = own.gnupg.export_secret(&id, Some(&passphrase))?;
-                    import_keys(&own.store, key.expose_secret().as_bytes(), mine)
+                    own.store.import(key.expose_secret().as_bytes())
                 }
                 None => own.store.import(&own.gnupg.export_public(&id)?),
             })
@@ -1130,7 +1110,8 @@ fn from_gnupg(
 fn delete(ui: &mut Ui, key: &KeyEntry, typed: &mut String, places: &Places) -> Action {
     ui.heading(format!("Delete the key of {}?", name_of(key)));
     let id = &key.info.fingerprint;
-    let confirmed = if key.secret == SecretPart::Missing {
+    let copies = copies_note(&places.store, id);
+    let confirmed = if key.secret == SecretPart::Missing && copies.is_none() {
         ui.label("You can import the public key again later.");
         true
     } else {
@@ -1138,6 +1119,9 @@ fn delete(ui: &mut Ui, key: &KeyEntry, typed: &mut String, places: &Places) -> A
             "This deletes the secret key permanently. You will not be able to read messages that \
              were encrypted to it.",
         );
+        if let Some(copies) = copies {
+            ui.label(copies);
+        }
         let end = id.get(id.len().saturating_sub(4)..).unwrap_or(id);
         ui.label(format!("The fingerprint ends with {end}."));
         text_field(ui, "Type these four characters to confirm", typed, "");

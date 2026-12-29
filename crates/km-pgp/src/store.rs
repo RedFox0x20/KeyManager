@@ -21,6 +21,8 @@ const PUBLIC: &str = ".pub.asc";
 /// Folder with one file for each key that belongs to the user, named after its
 /// fingerprint.
 const OWN: &str = "own";
+/// Folder with the secret keys that an import replaced.
+const REPLACED: &str = "replaced";
 /// Taken from reading a key until the changed one is written.
 const LOCK: &str = ".lock";
 
@@ -186,8 +188,10 @@ pub struct Imported {
     pub key: KeyEntry,
     /// Whether the key was not here before.
     pub new: bool,
-    /// Whether the passphrase of the file replaced the previous one.
-    pub new_passphrase: bool,
+    /// The previous secret key, if the secret parts and the passphrase of the
+    /// file took its place. Nobody can tell without the passphrase whether
+    /// those parts are genuine, so the way back has to stay open.
+    pub replaced: Option<PathBuf>,
 }
 
 /// The keys in one directory.
@@ -518,7 +522,7 @@ impl KeyStore {
             let result = self.revoke_with(revocation).map(|key| Imported {
                 key,
                 new: false,
-                new_passphrase: false,
+                replaced: None,
             });
             (None, result)
         });
@@ -543,7 +547,7 @@ impl KeyStore {
         // The key may consist of a revocation only, so check it after combining
         // it with what is known.
         let mut known = false;
-        let (key, new, new_passphrase) = match self.load(fingerprint) {
+        let (key, new, new_protection) = match self.load(fingerprint) {
             Ok(old) => {
                 known = is_partly_open(&old);
                 let merged = merge(old, key)?;
@@ -557,11 +561,55 @@ impl KeyStore {
         if is_partly_open(&key) && !known {
             return Err(KeyError::PartlyProtected.into());
         }
+        let replaced = new_protection.then(|| self.keep_replaced(fingerprint));
+        let replaced = replaced.transpose()?;
         Ok(Imported {
             key: self.save(&key)?,
             new,
-            new_passphrase,
+            replaced,
         })
+    }
+
+    /// Copies the secret key as it is, before another one takes its place.
+    fn keep_replaced(&self, fingerprint: &str) -> Result<PathBuf, StoreError> {
+        let path = self.path(fingerprint, SECRET);
+        let data = std::fs::read(&path).map(zeroize::Zeroizing::new);
+        let data = data.map_err(StoreError::io(&path))?;
+        let dir = self.dir.join(REPLACED);
+        create_private_dir(&dir).map_err(StoreError::io(&dir))?;
+        let mut number = 1_u32;
+        loop {
+            let copy = dir.join(format!("{fingerprint}-{number}.asc"));
+            match write_private(&copy, &data, Existing::Keep) {
+                Ok(()) => return Ok(copy),
+                Err(WriteError::Exists(_)) => number += 1,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    /// The secret keys that imports replaced, see [`Imported::replaced`].
+    ///
+    /// # Errors
+    /// Fails when the folder exists but cannot be read.
+    pub fn replaced_copies(&self, fingerprint: &str) -> Result<Vec<PathBuf>, StoreError> {
+        let dir = self.dir.join(REPLACED);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(StoreError::io(&dir)(e)),
+        };
+        let mut copies = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(StoreError::io(&dir))?;
+            let name = entry.file_name();
+            let rest = name.to_str().and_then(|n| n.strip_prefix(fingerprint));
+            if rest.is_some_and(|rest| rest.starts_with('-')) {
+                copies.push(entry.path());
+            }
+        }
+        copies.sort();
+        Ok(copies)
     }
 
     fn revoke_with(&self, revocation: &pgp::packet::Signature) -> Result<KeyEntry, StoreError> {
@@ -777,14 +825,19 @@ impl KeyStore {
         Ok(())
     }
 
-    /// Deletes a key. The revocation stays, because it is still useful for
-    /// copies of the public key elsewhere.
+    /// Deletes a key, with all copies of its secret that [`Self::import`] kept.
+    /// The revocation stays, because it is still useful for copies of the
+    /// public key elsewhere.
     ///
     /// # Errors
     /// Fails when there is no such key or a file cannot be removed.
     pub fn delete(&self, fingerprint: &str) -> Result<(), StoreError> {
         let _lock = self.lock()?;
         let mut found = false;
+        // First, so that nobody takes a key for deleted whose secret is left.
+        for copy in self.replaced_copies(fingerprint)? {
+            std::fs::remove_file(&copy).map_err(StoreError::io(&copy))?;
+        }
         for suffix in [SECRET, PUBLIC] {
             let path = self.path(fingerprint, suffix);
             match std::fs::remove_file(&path) {
@@ -1098,7 +1151,7 @@ mod tests {
         let expected = Imported {
             key,
             new: false,
-            new_passphrase: false,
+            replaced: None,
         };
         assert_eq!(imported, [expected]);
     }
@@ -1125,9 +1178,11 @@ mod tests {
             .change_passphrase(id(&key), Some(&old), Some(&new))
             .unwrap();
         // Nothing new is in there, so the own passphrase stays.
-        assert!(!copy(&theirs, &mine, id(&key)).unwrap().keys[0].new_passphrase);
+        let same = copy(&theirs, &mine, id(&key)).unwrap();
+        assert_eq!(same.keys[0].replaced, None);
         rotate(&theirs, id(&key), &new);
-        assert!(copy(&theirs, &mine, id(&key)).unwrap().keys[0].new_passphrase);
+        let more = copy(&theirs, &mine, id(&key)).unwrap();
+        assert!(more.keys[0].replaced.is_some());
         rotate(&mine, id(&key), &new);
         // Now both sides have a subkey that the other one lacks.
         rotate(&theirs, id(&key), &new);
@@ -1157,8 +1212,78 @@ mod tests {
         forged.secret_subkeys.extend(other.secret_subkeys);
         let forged = forged.to_armored_string(ArmorOptions::default()).unwrap();
         let imported = mine.import(forged.as_bytes()).unwrap();
-        assert!(!imported.keys[0].new_passphrase);
+        assert_eq!(imported.keys[0].replaced, None);
         rotate(&mine, id(&key), &old);
+    }
+
+    /// A store with an offline primary key, and a file that claims to have it.
+    /// Its secret parts have another passphrase, and could be random bytes.
+    fn offline_and_forged(
+        passphrase: Option<&SecretString>,
+    ) -> (tempfile::TempDir, KeyStore, String) {
+        let (dir, mine) = store();
+        let (_other_dir, theirs) = store();
+        let key = theirs.generate(FAST, ME, None, passphrase).unwrap();
+        let mut offline = theirs.secret_key(id(&key)).unwrap();
+        let empty = card::without_secrets(offline.to_public_key()).unwrap();
+        offline.primary_key = empty.primary_key;
+        let offline = offline.to_armored_string(ArmorOptions::default()).unwrap();
+        let entry = &mine.import(offline.as_bytes()).unwrap().keys[0].key;
+        assert!(entry.offline_primary);
+        theirs
+            .change_passphrase(id(&key), passphrase, Some(&secret("forged")))
+            .unwrap();
+        let forged = theirs.export_secret(id(&key)).unwrap();
+        let forged = secrecy::ExposeSecret::expose_secret(&forged).to_owned();
+        (dir, mine, forged)
+    }
+
+    #[test]
+    fn replaced_secret_key_can_be_restored() {
+        for passphrase in [Some(secret("old")), None] {
+            let (_dir, mine, forged) = offline_and_forged(passphrase.as_ref());
+            let id = mine.list().unwrap().keys.remove(0).info.fingerprint;
+            let before = std::fs::read(mine.path(&id, SECRET)).unwrap();
+            let imported = mine.import(forged.as_bytes()).unwrap().keys.remove(0);
+            let copy = imported.replaced.unwrap();
+            assert!(!km_platform::fs::is_exposed(&copy).unwrap());
+            assert!(!km_platform::fs::is_exposed(copy.parent().unwrap()).unwrap());
+            let kept = std::fs::read(&copy).unwrap();
+            assert_eq!(kept, before);
+            let listing = mine.list().unwrap();
+            assert_eq!((listing.keys.len(), listing.damaged.len()), (1, 0));
+
+            // The key goes with every copy of its secret.
+            assert_eq!(mine.replaced_copies(&id).unwrap(), [copy]);
+            mine.delete(&id).unwrap();
+            assert_eq!(mine.replaced_copies(&id).unwrap(), [] as [PathBuf; 0]);
+            mine.import(&kept).unwrap();
+            let key = mine.secret_key(&id).unwrap();
+            edit::unlock(&key, passphrase.as_ref()).unwrap();
+        }
+    }
+
+    #[test]
+    fn older_copy_of_a_secret_key_is_never_overwritten() {
+        let (_dir, mine, forged) = offline_and_forged(Some(&secret("old")));
+        let id = mine.list().unwrap().keys.remove(0).info.fingerprint;
+        let dir = mine.dir.join(REPLACED);
+        create_private_dir(&dir).unwrap();
+        let older = dir.join(format!("{id}-1.asc"));
+        std::fs::write(&older, "older").unwrap();
+        mine.import(forged.as_bytes()).unwrap();
+        assert_eq!(std::fs::read(&older).unwrap(), b"older");
+        assert_eq!(mine.replaced_copies(&id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn secret_key_stays_when_no_copy_can_be_written() {
+        let (_dir, mine, forged) = offline_and_forged(Some(&secret("old")));
+        let id = mine.list().unwrap().keys.remove(0).info.fingerprint;
+        let before = std::fs::read(mine.path(&id, SECRET)).unwrap();
+        std::fs::write(mine.dir.join(REPLACED), "in the way").unwrap();
+        assert!(mine.import(forged.as_bytes()).is_err());
+        assert_eq!(std::fs::read(mine.path(&id, SECRET)).unwrap(), before);
     }
 
     #[test]

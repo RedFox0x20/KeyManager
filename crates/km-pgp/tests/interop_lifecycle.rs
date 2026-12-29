@@ -292,7 +292,7 @@ fn key_with_an_offline_primary_key_from_gnupg_is_usable() {
         "{error}"
     );
     let key = store.import(&complete).unwrap().keys.remove(0);
-    assert!(key.new_passphrase && !key.key.offline_primary);
+    assert!(key.replaced.is_some() && !key.key.offline_primary);
     store.edit(&id, Some(&passphrase), add).unwrap();
     // The copy without the primary key must not take it away again.
     assert!(!store.import(&subkeys).unwrap().keys[0].key.offline_primary);

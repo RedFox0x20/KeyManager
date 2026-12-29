@@ -6,7 +6,7 @@ use super::{Context, Exit};
 use crate::activity::record;
 use crate::dates;
 use crate::messages::printable;
-use crate::own::PGP_HINT;
+use crate::pgp_import::{copies_note, replaced_note, settle, unclaimed_note};
 use anyhow::{Context as _, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use km_core::algorithm::PgpProfile;
@@ -586,16 +586,24 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         } => {
             show(&revoke(key, (*reason).into(), message, source, &keys, cx)?)?;
         }
-        Command::Delete { key } => {
-            let key = keys.find(key)?;
-            cx.confirm(&question("Delete", &key))?;
-            keys.delete(&key.info.fingerprint)?;
-            record(&cx.paths, "Deleted an OpenPGP key", key.info.name());
-            cx.message(&format!("Deleted {}.", key.info.fingerprint));
-        }
+        Command::Delete { key } => delete(key, &keys, cx)?,
         Command::Gnupg(command) => exchange(command, &keys, cx)?,
     }
     Ok(Exit::Success)
+}
+
+fn delete(key: &str, keys: &KeyStore, cx: &Context) -> Result<()> {
+    let key = keys.find(key)?;
+    let id = &key.info.fingerprint;
+    let mut text = question("Delete", &key);
+    if let Some(copies) = copies_note(keys, id) {
+        text = format!("{text} {copies}");
+    }
+    cx.confirm(&text)?;
+    keys.delete(id)?;
+    record(&cx.paths, "Deleted an OpenPGP key", key.info.name());
+    cx.message(&format!("Deleted {id}."));
+    Ok(())
 }
 
 /// Mentions what the user might not expect, and returns the stored keys.
@@ -610,27 +618,14 @@ fn report_import(
     for skipped in &import.skipped {
         cx.message(&format!("warning: {}", printable(&skipped.to_string())));
     }
-    for imported in import.keys.iter().filter(|key| key.new_passphrase) {
-        let name = printable(imported.key.info.name());
-        cx.message(&format!(
-            "The key of {name} now has the passphrase of the imported file."
-        ));
+    for note in import.keys.iter().filter_map(replaced_note) {
+        cx.message(&note);
     }
-    for imported in &import.keys {
-        let name = imported.key.info.name();
-        record(&cx.paths, "Imported an OpenPGP key", name);
-    }
-    for imported in &mut import.keys {
-        let key = &mut imported.key;
-        if !key.has_secret() || key.own {
-            continue;
-        }
-        let name = printable(key.info.name());
-        if mine || cx.is_mine(&name)? {
-            *key = keys.claim(&key.info.fingerprint)?;
-        } else {
-            cx.message(&format!("The key of {name} is not verified. {PGP_HINT}"));
-        }
+    settle(&cx.paths, keys, &mut import, |name| {
+        Ok(mine || cx.is_mine(name)?)
+    })?;
+    for note in import.keys.iter().filter_map(unclaimed_note) {
+        cx.message(&note);
     }
     Ok(import.keys)
 }
