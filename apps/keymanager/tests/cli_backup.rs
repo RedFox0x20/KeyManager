@@ -410,3 +410,31 @@ fn ssh_key_from_paper_is_not_saved_when_the_doubt_cannot_be_recorded() {
     let records = me.0.path().join("data/unconfirmed-ssh");
     assert_eq!(std::fs::read_dir(records).map_or(0, Iterator::count), 0);
 }
+
+/// Such a file does not tell which key it is, so no doubt can be recorded.
+#[test]
+fn older_ssh_key_from_paper_is_not_saved_among_those_of_ssh() {
+    let home = Home::empty();
+    let text = "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----\n";
+    home.write("old", text);
+    home.ok(&["backup", "paper", "--file", "old", "-o", "page.html"]);
+    let html = String::from_utf8(home.read("page.html")).unwrap();
+    let (_, typed) = html.split_once("<pre>").unwrap();
+    home.write("typed", typed.split_once("</pre>").unwrap().0);
+    std::fs::create_dir(home.0.path().join("ssh")).unwrap();
+    let output = home.run(&["backup", "from-paper", "typed", "-o", "ssh/old"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!home.exists("ssh/old"));
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("ssh-keygen -p"), "{message}");
+    // A link in the folder of ssh leads to the file.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../linked", home.0.path().join("ssh/link")).unwrap();
+        home.write("linked", "");
+        let onto = ["backup", "from-paper", "typed", "--force", "-o", "linked"];
+        assert_eq!(home.code(&onto), 1);
+    }
+    home.ok(&["backup", "from-paper", "typed", "-o", "elsewhere"]);
+    assert_eq!(home.read("elsewhere"), text.as_bytes());
+}
