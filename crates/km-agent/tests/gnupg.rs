@@ -591,7 +591,7 @@ fn nonsense_does_no_harm() {
         assert!(talk.ask("END").starts_with("ERR"));
     }
     // Too long, so that the connection ends.
-    talk.send(&[b'A'; 100_000]);
+    talk.send(&vec![b'A'; 100_000]);
     assert_eq!(talk.ask("NOP"), "");
     agent.signs(&id);
 }

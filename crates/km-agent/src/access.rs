@@ -193,13 +193,13 @@ impl Shared {
             host,
             ask: match key.policy.approval {
                 // Nothing else limits what the other computer asks for.
-                Approval::Always if from.remote => Some(None),
-                Approval::Always => None,
+                Approval::Always if from.remote => Question::Once,
+                Approval::Always => Question::None,
                 // Nobody can tell which program on the other computer asks.
-                Approval::Remember(_) if from.is_forwarded() => Some(None),
-                Approval::Remember(_) if remembered => None,
-                Approval::Ask => Some(None),
-                Approval::Remember(time) => Some(Some(time)),
+                Approval::Remember(_) if from.is_forwarded() => Question::Once,
+                Approval::Remember(_) if remembered => Question::None,
+                Approval::Ask => Question::Once,
+                Approval::Remember(time) => Question::For(time),
             },
         })
     }
@@ -212,7 +212,7 @@ impl Shared {
         from: Origin<'_>,
     ) -> Result<Secret, String> {
         let found = self.lookup(id, &purpose, &from)?;
-        if let (Some(secret), None) = (found.secret, found.ask) {
+        if let (Some(secret), Question::None) = (found.secret, found.ask) {
             return Ok(secret);
         }
         let _turn = self.asking.lock().await;
@@ -225,7 +225,7 @@ impl Shared {
             host: found.host.clone(),
             program: from.program.clone(),
             forwarded: from.is_forwarded(),
-            remember: found.ask.flatten(),
+            remember: found.ask.time(),
             card: None,
         };
         if found.secret.is_none() {
@@ -233,7 +233,8 @@ impl Shared {
             // Meanwhile, the agent may have been locked, or the key removed.
             found = self.lookup(id, &purpose, &from)?;
         }
-        if let Some(remember) = found.ask {
+        if found.ask != Question::None {
+            let remember = found.ask.time();
             let approver = Arc::clone(&self.approver);
             let answer = tokio::task::spawn_blocking(move || approver.approve(&request)).await;
             if !answer.unwrap_or(false) {
@@ -266,7 +267,7 @@ impl Shared {
         let store = KeyStore::new(self.openpgp.clone());
         let (cards, known) = (self.cards.clone(), source.clone());
         // Otherwise, the question follows anyway.
-        let must_agree = found.lapsed && found.ask.is_none();
+        let must_agree = found.lapsed && found.ask == Question::None;
         let work = move || {
             let id = request.fingerprint.clone();
             let load =
@@ -313,6 +314,26 @@ impl Origin<'_> {
     }
 }
 
+/// Whether to ask the user before a key is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Question {
+    None,
+    /// The answer holds only this time.
+    Once,
+    /// The answer holds for a while.
+    For(Duration),
+}
+
+impl Question {
+    /// How long the answer holds, if it does for longer than this time.
+    const fn time(self) -> Option<Duration> {
+        match self {
+            Self::For(time) => Some(time),
+            Self::None | Self::Once => None,
+        }
+    }
+}
+
 pub struct Found {
     pub name: String,
     pub fingerprint: String,
@@ -323,6 +344,5 @@ pub struct Found {
     pub lapsed: bool,
     /// Name of the host to log in to, if the key is limited to some hosts.
     pub host: Option<String>,
-    /// Whether to ask, and how long the answer holds.
-    pub ask: Option<Option<Duration>>,
+    pub ask: Question,
 }

@@ -270,6 +270,9 @@ pub struct Approved {
     pub until: Deadline,
 }
 
+// Each says something else about the key, and any mix of them can occur, so there
+// is no state that could be forgotten in a check.
+#[expect(clippy::struct_excessive_bools, reason = "independent facts")]
 pub struct Held {
     /// How the protocol names it: the public key or the certificate. For an
     /// OpenPGP key, its fingerprint.

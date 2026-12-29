@@ -90,6 +90,7 @@ pub struct Plan {
 
 impl Plan {
     /// Whether everything is set up already.
+    #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.changes.is_empty() && self.signer.is_none()
     }
@@ -139,6 +140,7 @@ fn quote(text: &str) -> String {
 }
 
 /// Expresses the changes as options for home-manager.
+#[must_use]
 pub fn to_home_manager(plan: &Plan) -> String {
     let mut out = String::from("programs.git.settings = {\n");
     for change in &plan.changes {
@@ -146,7 +148,7 @@ pub fn to_home_manager(plan: &Plan) -> String {
             "true" => "true".to_owned(),
             value => quote(value),
         };
-        out.push_str(&format!("  {} = {value};\n", change.name));
+        out.extend(["  ", change.name, " = ", &value, ";\n"]);
     }
     out.push_str("};\n");
     out
@@ -155,6 +157,7 @@ pub fn to_home_manager(plan: &Plan) -> String {
 impl Git {
     /// `config` replaces the configuration file of the user, which is `None`
     /// for the usual place.
+    #[must_use]
     pub const fn new(config: Option<PathBuf>) -> Self {
         Self { config }
     }
@@ -270,12 +273,11 @@ impl Git {
                 set("gpg.format", "ssh")?;
                 set("user.signingkey", &file.display().to_string())?;
                 let option = "gpg.ssh.allowedSignersFile";
-                let list = match self.get(scope, option)? {
-                    Some(list) => expand_home(&list),
-                    None => {
-                        set(option, &signers.display().to_string())?;
-                        signers.to_owned()
-                    }
+                let list = if let Some(list) = self.get(scope, option)? {
+                    expand_home(&list)
+                } else {
+                    set(option, &signers.display().to_string())?;
+                    signers.to_owned()
                 };
                 let address = self
                     .get(scope, "user.email")?
@@ -366,7 +368,7 @@ impl Git {
         let directory = tempfile::tempdir().map_err(GitError::Start)?;
         let scope = match scope {
             Scope::Global => &Scope::Repository(directory.path().join("repository")),
-            repository => repository,
+            Scope::Repository(_) => scope,
         };
         let run = |arguments: &[&str]| {
             let mut command = self.command(scope);

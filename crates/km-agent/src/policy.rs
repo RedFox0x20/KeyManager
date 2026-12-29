@@ -183,6 +183,7 @@ impl fmt::Display for Purpose {
 
 impl Policy {
     /// Whether the key may be used for this at all.
+    #[must_use]
     pub fn permits(&self, purpose: &Purpose) -> bool {
         self.only.is_empty()
             || self.only.iter().any(|only| match purpose {

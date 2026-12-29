@@ -125,18 +125,16 @@ impl Real {
     async fn open(&self, door: Door) -> io::Result<UnixStream> {
         let mut process = self.process.lock().await;
         // One from an earlier run of ours may still be there.
-        match UnixStream::connect(self.socket(door)).await {
-            Ok(stream) => Ok(stream),
-            Err(_) => {
-                if let Some(mut old) = process.take() {
-                    // It has ended or does not listen any more.
-                    let _ = old.kill();
-                    let _ = old.wait();
-                }
-                *process = Some(self.start()?);
-                UnixStream::connect(self.socket(door)).await
-            }
+        if let Ok(stream) = UnixStream::connect(self.socket(door)).await {
+            return Ok(stream);
         }
+        if let Some(mut old) = process.take() {
+            // It has ended or does not listen any more.
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+        *process = Some(self.start()?);
+        UnixStream::connect(self.socket(door)).await
     }
 
     /// Connects an SSH program.
@@ -673,7 +671,7 @@ impl Service {
             Err(Broken { passed, problem }) => {
                 let address = passed[0].as_ref().and_then(|main| main.local_addr().ok());
                 let path = address.as_ref().and_then(|address| address.as_pathname());
-                status.socket = path.unwrap_or(Path::new("")).to_owned();
+                status.socket = path.map(Path::to_owned).unwrap_or_default();
                 service.refusing = passed.map(|passed| refuse(passed, &problem));
                 status.problem = Some(problem);
                 return (service, status);

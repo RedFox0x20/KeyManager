@@ -359,7 +359,7 @@ impl Connection {
         &self,
         fingerprint: &str,
         passphrase: Option<String>,
-        policy: Policy,
+        policy: &Policy,
         card: Option<String>,
     ) -> Result<(), String> {
         if !policy.only.is_empty() {
@@ -370,7 +370,7 @@ impl Connection {
         let entry = store.find(fingerprint).map_err(|e| e.to_string())?;
         let id = &entry.info.fingerprint;
         let cards = self.shared.cards.as_ref();
-        let keys = Held::openpgp(&entry, &store, cards.is_some(), &policy)?;
+        let keys = Held::openpgp(&entry, &store, cards.is_some(), policy)?;
         if keys.is_empty() {
             return Err("there is no secret here that signs, opens messages or logs in".to_owned());
         }
@@ -402,7 +402,7 @@ impl Connection {
         // Other parts of the key stay as they are when this one only returns.
         let returns = state.keys.iter().any(|key| {
             let is_same = key.fingerprint == *id && key.source.as_ref() == Some(&source);
-            is_same && key.secret.is_none() && key.policy == policy
+            is_same && key.secret.is_none() && key.policy == *policy
         });
         if !returns {
             state.keys.retain(|key| key.fingerprint != *id);
@@ -562,7 +562,7 @@ impl Connection {
                 passphrase,
                 policy,
                 card,
-            } => self.add_pgp(&fingerprint, passphrase, policy, card)?,
+            } => self.add_pgp(&fingerprint, passphrase, &policy, card)?,
             Command::Remove { fingerprint } => {
                 if !self
                     .shared

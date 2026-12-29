@@ -12,7 +12,7 @@ mod linux {
     use std::collections::HashMap;
     use zbus::fdo::{DBusProxy, PropertiesProxy};
     use zbus::message::Type;
-    use zbus::names::{BusName, InterfaceName};
+    use zbus::names::{BusName, InterfaceName, MemberName};
     use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, Value};
     use zbus::{Connection, MatchRule, Message, MessageStream};
 
@@ -141,8 +141,8 @@ mod linux {
     /// `Lock`, others lock by themselves and then say so with `LockedHint`.
     fn is_lock(message: &Message) -> bool {
         let header = message.header();
-        let interface = header.interface().map(|name| name.as_str());
-        let member = header.member().map(|name| name.as_str());
+        let interface = header.interface().map(InterfaceName::as_str);
+        let member = header.member().map(MemberName::as_str);
         match (interface, member) {
             (Some(SESSION), Some("Lock")) => true,
             (Some(PROPERTIES), Some("PropertiesChanged")) => {

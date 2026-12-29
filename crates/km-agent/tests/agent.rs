@@ -1084,8 +1084,8 @@ fn security_key_is_left_to_an_agent_that_can_use_it() {
             .output()
             .unwrap()
     };
-    let make = ["-q", "-t", "ed25519-sk", "-N", "", "-f", "id_sk"];
-    let made = run("ssh-keygen", &make);
+    let generate = ["-q", "-t", "ed25519-sk", "-N", "", "-f", "id_sk"];
+    let made = run("ssh-keygen", &generate);
     assert!(made.status.success(), "{made:?}");
     let added = run("ssh-add", &["id_sk"]);
     assert!(added.status.success(), "{added:?}");
@@ -1116,9 +1116,12 @@ fn with_security_key() -> Option<Agent> {
         return None;
     }
     let agent = Agent::with_devices("");
-    let make = ["-q", "-t", "ed25519-sk", "-N", "", "-f", "id_sk"];
+    let generate = ["-q", "-t", "ed25519-sk", "-N", "", "-f", "id_sk"];
     let mut command = agent.sandbox.command("ssh-keygen");
-    let made = command.env("SSH_SK_PROVIDER", provider).args(make).output();
+    let made = command
+        .env("SSH_SK_PROVIDER", provider)
+        .args(generate)
+        .output();
     assert!(made.unwrap().status.success());
     Some(agent)
 }
