@@ -12,7 +12,7 @@ use km_hardware::card::{
     self, CardError, CardInfo, CardSource, NewCardKey, OpenCard, Pin, Readers, Slot,
 };
 use km_hardware::card_key::{self, TouchNow};
-use km_hardware::fido::{Loaded, NewFidoKey, Prompts, SecurityKeys, is_security_key};
+use km_hardware::fido::{Loaded, LoadedKeys, NewFidoKey, Prompts, SecurityKeys, is_security_key};
 use km_pgp::info::now;
 use km_pgp::message::{Opener, Sealed, Signer, signing_parts};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
@@ -204,7 +204,18 @@ pub fn load_fido(
     program: &SecurityKeys,
     passphrase: Option<&SecretString>,
 ) -> Result<Vec<Loaded>> {
-    let loaded = program.load(&SshKeyStore::new(paths.ssh()), passphrase)?;
+    settle_loaded(
+        paths,
+        program.load(&SshKeyStore::new(paths.ssh()), passphrase)?,
+    )
+}
+
+/// Records what was loaded, also if some keys are missing.
+fn settle_loaded(paths: &Paths, loaded: LoadedKeys) -> Result<Vec<Loaded>> {
+    let LoadedKeys {
+        keys: loaded,
+        error,
+    } = loaded;
     for key in loaded.iter().filter(|key| key.new) {
         let action = "Loaded an SSH key from a security key";
         activity::record(paths, action, &key.key.name);
@@ -213,7 +224,17 @@ pub fn load_fido(
     for key in &loaded {
         own::claim_ssh(paths, &key.key.fingerprint)?;
     }
-    Ok(loaded)
+    let Some(error) = error else {
+        return Ok(loaded);
+    };
+    if loaded.is_empty() {
+        return Err(error.into());
+    }
+    let names: Vec<_> = loaded.iter().map(|key| printable(&key.key.name)).collect();
+    Err(anyhow::Error::from(error).context(format!(
+        "only these keys of the device are here now: {}",
+        names.join(", ")
+    )))
 }
 
 /// Uses a card for the stored public keys that belong to it. Returns what to

@@ -163,13 +163,15 @@ fn stored_keys_are_loaded_once() {
     let store = store(&sandbox);
     let keys = security_keys(&sandbox, &provider, "1234");
     let loaded = keys.load(&store, None).unwrap();
+    assert!(loaded.error.is_none());
+    let loaded = loaded.keys;
     assert!(loaded[0].new);
     let key = &loaded[0].key;
     assert_eq!(key.name, "id_ed25519_sk_rk_test_me");
     assert_eq!(key.security_key.as_ref().unwrap().application, "ssh:test");
     let private = store.load(&key.name, None).unwrap();
     keys.sign(&private, FILE_NAMESPACE, &b"text"[..]).unwrap();
-    let again = keys.load(&store, None).unwrap();
+    let again = keys.load(&store, None).unwrap().keys;
     assert!(!again[0].new);
     assert_eq!(store.list().unwrap().len(), 1);
     let error = security_keys(&sandbox, &provider, "9999")
