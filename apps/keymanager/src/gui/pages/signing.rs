@@ -282,25 +282,12 @@ impl Signing {
 
 #[cfg(test)]
 mod tests {
-    use crate::gui::pages::{Page, Pages};
-    use egui_kittest::Harness;
+    use crate::gui::pages::Page;
+    use crate::gui::pages::testing::{open, wait};
     use egui_kittest::kittest::Queryable;
     use km_core::algorithm::PgpProfile;
-    use km_core::settings::Settings;
     use km_pgp::store::KeyStore;
     use km_platform::paths::Paths;
-
-    fn wait(harness: &mut Harness<'_, Pages>, done: impl Fn(&Harness<'_, Pages>) -> bool) {
-        for _ in 0..1000 {
-            harness.run_steps(1);
-            if done(harness) {
-                harness.run_steps(3);
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("this did not happen in time");
-    }
 
     #[test]
     fn signed_text_disappears_when_the_text_changes() {
@@ -309,14 +296,7 @@ mod tests {
         let store = KeyStore::new(paths.openpgp());
         let profile = PgpProfile::GnupgCompatible;
         store.generate(profile, "Me", None, None).unwrap();
-        let mut harness = Harness::builder()
-            .with_size([1100.0, 2000.0])
-            .with_max_steps(200)
-            .with_context_setup(crate::gui::theme::install_fonts)
-            .build_ui_state(
-                |ui, pages: &mut Pages| pages.show(ui, Page::Signing),
-                Pages::new(paths, Settings::default()),
-            );
+        let mut harness = open(Page::Signing, paths);
         harness.state_mut().signing.input.text.push_str("hello");
         let button = egui::Role::Button;
         wait(&mut harness, |h| h.state().signing.signer.chosen.is_some());

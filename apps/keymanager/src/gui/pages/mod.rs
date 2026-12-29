@@ -21,6 +21,8 @@ mod smime;
 mod ssh_ca;
 mod ssh_config;
 mod ssh_keys;
+#[cfg(test)]
+mod testing;
 mod tls;
 
 use super::commands::{Intent, Request};
