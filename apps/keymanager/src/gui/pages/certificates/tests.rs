@@ -466,6 +466,8 @@ fn imported_root_is_trusted_only_after_a_question() {
     window.press("Trust the root");
     window.press("Trust");
     window.wait_for_label("is trusted now.");
+    // The list is read again. The page moves when it is there.
+    window.wait_for_label("  root");
     window.press("Inspect");
     window.wait_for_label("Trusted.");
     assert!(!window.shows("Not trusted."));
