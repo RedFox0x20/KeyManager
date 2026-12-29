@@ -1,6 +1,6 @@
 //! Results for people and for scripts.
 
-use crate::messages::printable_lines;
+use crate::messages::clean_lines;
 use anyhow::Result;
 use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm, Strength};
 use km_core::settings::{Defaults, Settings};
@@ -9,6 +9,7 @@ use serde::Serialize;
 use std::fmt::{self, Write as _};
 use std::io::{self, Write};
 use std::path::Path;
+use zeroize::Zeroizing;
 
 /// Version of the JSON format. Adding fields does not change it; removing or
 /// renaming them does.
@@ -57,6 +58,44 @@ pub fn lines<T>(
     text
 }
 
+/// Counts bytes without keeping them.
+#[derive(Default)]
+struct Counter(usize);
+
+impl Write for Counter {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.0 += buffer.len();
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The data as JSON. It can hold secrets, so the size is found out first:
+/// growing the text would leave copies behind.
+fn to_json(data: &impl Serialize) -> serde_json::Result<Zeroizing<Vec<u8>>> {
+    let document = Document {
+        version: JSON_VERSION,
+        data,
+    };
+    let mut size = Counter::default();
+    serde_json::to_writer_pretty(&mut size, &document)?;
+    let mut json = Zeroizing::new(Vec::with_capacity(size.0 + 1));
+    serde_json::to_writer_pretty(&mut *json, &document)?;
+    json.push(b'\n');
+    Ok(json)
+}
+
+/// The text without control characters, also without other copies.
+fn to_text(text: &str) -> Zeroizing<String> {
+    let size = clean_lines(text).map(char::len_utf8).sum();
+    let mut clean = Zeroizing::new(String::with_capacity(size));
+    clean.extend(clean_lines(text));
+    clean
+}
+
 /// Prints results in the format the user asked for.
 pub struct Output {
     json: bool,
@@ -82,19 +121,14 @@ impl Output {
     }
 
     /// Prints the data as JSON, or else the text without control characters.
+    /// Both can be secret.
     pub fn print(&self, data: impl Serialize, text: &str) -> Result<()> {
         if self.json {
-            let document = Document {
-                version: JSON_VERSION,
-                data,
-            };
-            // `to_vec_pretty` first: writing directly would hide the kind of an
-            // I/O error inside a JSON error.
-            let mut json = serde_json::to_vec_pretty(&document)?;
-            json.push(b'\n');
-            self.raw(&json)
+            // Writing directly would hide the kind of an I/O error inside a JSON
+            // error.
+            self.raw(&to_json(&data)?)
         } else {
-            self.raw(printable_lines(text).as_bytes())
+            self.raw(to_text(text).as_bytes())
         }
     }
 
@@ -157,5 +191,25 @@ impl Output {
             writeln!(text, "{:<9} {version}{support}", row.name)
         });
         self.print(&rows, &text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn printed_secrets_leave_no_copies() {
+        // Every kind of character that takes another space when it is written.
+        let secret = "line\r\n\u{1b}[2J\ré \"\\ \u{85}".repeat(500);
+        let json = to_json(&secret).unwrap();
+        // A buffer that had to grow has more space than it needs.
+        assert_eq!(json.capacity(), json.len());
+        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(value["data"], secret);
+        let text = to_text(&secret);
+        assert_eq!(text.capacity(), text.len());
+        assert_eq!(*text, crate::messages::printable_lines(&secret));
+        assert!(text.starts_with("line\n\u{fffd}[2J\u{fffd}é"));
     }
 }
