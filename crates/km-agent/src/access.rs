@@ -6,7 +6,7 @@ use crate::destination::Bindings;
 use crate::devices::Devices;
 use crate::keys::{self, Approved, Deadline, Held, LoadError, Secret, Source, State};
 use crate::others::Behind;
-use crate::policy::{Approval, Approver, Policy, Purpose, Request};
+use crate::policy::{Approval, Approver, Policy, Purpose, Request, is_until_forgotten};
 use crate::protocol::GnupgStatus;
 use crate::server::{ReadOffers, ReadPreferences};
 use km_pgp::store::{KeyEntry, KeyStore};
@@ -169,6 +169,7 @@ impl Shared {
             return;
         }
         let policy = Policy {
+            approval: Approval::FIRST,
             lifetime: (self.preferences)().lifetime,
             ..Policy::default()
         };
@@ -360,30 +361,31 @@ impl Shared {
             remember: found.ask.time(),
             card: None,
         };
+        let mut has_typed = false;
         if found.secret.is_none() {
-            self.unlock(&found, &request).await?;
+            has_typed = self.unlock(&found, &request).await?;
             // Meanwhile, the agent may have been locked, or the key removed.
             found = self.lookup(id, &purpose, &from)?;
         }
         if found.ask != Question::None {
             let remember = found.ask.time();
-            let approver = Arc::clone(&self.approver);
-            let answer = tokio::task::spawn_blocking(move || approver.approve(&request)).await;
-            if !answer.unwrap_or(false) {
-                return Err("the use of the key was not approved".to_owned());
+            // That question named the program and the purpose too.
+            if !(has_typed && remember.is_some_and(is_until_forgotten)) {
+                let approver = Arc::clone(&self.approver);
+                let ask = move || approve(&*approver, &request);
+                let answer = tokio::task::spawn_blocking(ask).await;
+                answer.map_err(|_| "the question failed unexpectedly".to_owned())??;
+                // Meanwhile, the agent may have been locked, or the time be over.
+                found = self.lookup(id, &purpose, &from)?;
             }
-            // Meanwhile, the agent may have been locked, or the time be over.
-            found = self.lookup(id, &purpose, &from)?;
-            if let (Some(until), Some(key)) =
-                (remember.and_then(Deadline::after), self.state().find(id))
-            {
-                key.approved.retain(|approved| !approved.until.is_over());
-                key.approved.push(Approved {
+            if let Some(until) = remember.and_then(Deadline::after) {
+                let approved = Approved {
                     purpose,
                     host: found.host,
                     program: from.program,
                     until,
-                });
+                };
+                self.state().remember(id, approved);
             }
         }
         found
@@ -392,7 +394,8 @@ impl Shared {
     }
 
     /// Reads a forgotten key again, for which the user types the passphrase.
-    async fn unlock(&self, found: &Found, request: &Request) -> Result<(), String> {
+    /// Returns whether that was necessary.
+    async fn unlock(&self, found: &Found, request: &Request) -> Result<bool, String> {
         let source = found.source.clone();
         let source = source.ok_or("the agent does not hold this key")?;
         let (approver, mut request) = (Arc::clone(&self.approver), request.clone());
@@ -410,9 +413,10 @@ impl Shared {
             // Without a passphrase, there is nothing to ask.
             let mut loaded = load(None);
             // But a limit would mean nothing if the key returned by itself.
-            if loaded.is_ok() && must_agree && !approver.approve(&request) {
-                return Err("the use of the key was not approved".to_owned());
+            if loaded.is_ok() && must_agree {
+                approve(&*approver, &request)?;
             }
+            let has_typed = loaded.is_err();
             for wrong in [false, true, true] {
                 request.card = match &loaded {
                     Err(LoadError::Passphrase) => None,
@@ -420,25 +424,45 @@ impl Shared {
                     _ => break,
                 };
                 let Some(passphrase) = approver.passphrase(&request, wrong) else {
-                    return Err("the key was not unlocked".to_owned());
+                    return Err(refusal(&*approver, "the key was not unlocked"));
                 };
                 before = absences.load(Ordering::Relaxed);
                 loaded = load(Some(&passphrase));
                 approver.unlocked(&request, loaded.is_ok());
             }
             loaded
-                .map(|secret| (secret, before))
+                .map(|secret| (secret, before, has_typed))
                 .map_err(|error| error.to_string())
         };
         let secret = tokio::task::spawn_blocking(work).await;
-        let (secret, before) = secret.map_err(|_| "unlocking failed unexpectedly".to_owned())??;
+        let (secret, before, has_typed) =
+            secret.map_err(|_| "unlocking failed unexpectedly".to_owned())??;
         let mut state = self.state();
         if state.absences().load(Ordering::Relaxed) != before {
             return Err("the user left while the key was read".to_owned());
         }
         state.restore(&found.fingerprint, &known, &secret);
-        Ok(())
+        Ok(has_typed)
     }
+}
+
+/// Asks whether the key may be used.
+fn approve(approver: &dyn Approver, request: &Request) -> Result<(), String> {
+    if approver.approve(request) {
+        return Ok(());
+    }
+    Err(refusal(approver, "the use of the key was not approved"))
+}
+
+/// Why a key is not used. Without anybody to ask, `usual` would help nobody.
+fn refusal(approver: &dyn Approver, usual: &str) -> String {
+    let text = if approver.can_ask() {
+        usual
+    } else {
+        "the agent has no terminal or display to ask in; let it ask with `keymanager agent \
+         terminal`, or add the key with `keymanager agent add --approval always`"
+    };
+    text.to_owned()
 }
 
 /// Where a request comes from.

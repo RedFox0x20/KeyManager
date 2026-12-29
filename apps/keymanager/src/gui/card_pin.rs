@@ -9,6 +9,7 @@ use crate::cards::{self, OnCard};
 use anyhow::{Result, bail};
 use egui::{Context, Ui};
 use egui_phosphor::regular as icon;
+use km_agent::policy::Purpose;
 use km_hardware::card::{CardInfo, OpenCard, Pin, PinKind, tries};
 use km_hardware::card_key::TouchNow;
 use km_pgp::message::{Opener, Sealed, Signer};
@@ -167,7 +168,7 @@ impl Unlock {
         let key = keys.find(id)?;
         if let Some(card) = self.card {
             let signer = cards::signer(&keys, &key, &card.place, &card.pin, card.touch_now)?;
-            agent_keys::give_back_pin(paths, &key, &card.place, &card.pin);
+            agent_keys::give_back_pin(paths, &key, &card.place, &card.pin, Purpose::OpenPgp);
             return Ok(signer);
         }
         if self.passphrase.is_none()
@@ -177,7 +178,7 @@ impl Unlock {
         }
         self.check(&key)?;
         let signer = Signer::new(keys.secret_key(id)?, self.passphrase.as_ref())?;
-        agent_keys::give_back(paths, &key, self.passphrase.as_ref());
+        agent_keys::give_back(paths, &key, self.passphrase.as_ref(), Purpose::OpenPgp);
         Ok(signer)
     }
 
@@ -186,7 +187,7 @@ impl Unlock {
         let key = keys.find(id)?;
         if let Some(card) = self.card {
             let opener = cards::opener(&keys, &key, &card.place, &card.pin, card.touch_now)?;
-            agent_keys::give_back_pin(paths, &key, &card.place, &card.pin);
+            agent_keys::give_back_pin(paths, &key, &card.place, &card.pin, Purpose::OpenPgpDecrypt);
             return Ok(opener);
         }
         if self.passphrase.is_none()
@@ -196,7 +197,12 @@ impl Unlock {
         }
         self.check(&key)?;
         let opener = Opener::new(keys.secret_key(id)?, self.passphrase.as_ref())?;
-        agent_keys::give_back(paths, &key, self.passphrase.as_ref());
+        agent_keys::give_back(
+            paths,
+            &key,
+            self.passphrase.as_ref(),
+            Purpose::OpenPgpDecrypt,
+        );
         Ok(opener)
     }
 }

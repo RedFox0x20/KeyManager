@@ -28,20 +28,27 @@ The agent keeps unlocked keys in memory, so that git does not ask for the passph
 time. Signing with an OpenPGP key starts it when needed. For other keys, start it yourself:
 
     keymanager agent start                            # in the background, until `agent stop`
-    keymanager agent add id_work --only git --approval 15
+    keymanager agent add id_work --only git
 
-This allows the key only for git, and asks for your approval at most every 15 minutes.
-Possible limits:
+This allows the key only for git. The agent asks for your approval when a program uses the key
+for the first time. The window has the same choices. Possible limits:
 
 | Option | Effect |
 |---|---|
+| `--approval first` | asks at the first use; the approval holds until the agent forgets the key. This is the default |
+| `--approval 15` | the approval holds for 15 minutes |
 | `--approval ask` | asks for every signature |
-| `--approval 15` | one approval holds for 15 minutes, for the same program and purpose |
+| `--approval always` | allows every use without asking |
 | `--lifetime 60` | forgets the key after 60 minutes; `never` keeps it while the agent runs |
 | `--only git` | refuses other uses, such as logging in |
 
-Another computer that you reach with agent forwarding needs your approval each time, also
-with `--approval 15`. It gets no OpenPGP signatures.
+An approval covers only the program and the purpose that the question named. Another one asks
+again. Another computer that you reach with agent forwarding needs your approval each time, also
+with `--approval first` or `15`. It gets no OpenPGP signatures.
+
+With `ssh-add`, you choose by its own options, as with the agent of OpenSSH: a key is used without
+asking, or asks each time with `ssh-add -c`. This also applies to `keymanager ssh agent add`,
+which works with any agent.
 
 The limits stay when another program adds the same key again, as `ssh` does with
 `AddKeysToAgent`. To change them, add the key again with `keymanager agent add`.
@@ -61,16 +68,18 @@ You type a passphrase once, and the key is then ready until one of these happens
 - The agent stops.
 
 In the first two cases, the agent still knows which key it was and with which limits. It asks
-for the passphrase when a program needs the key again. Only keys from `ssh-add` have to be
-added again, because the agent does not know their file.
+for the passphrase when a program needs the key again. Your approvals are forgotten too. Only
+keys from `ssh-add` have to be added again, because the agent does not know their file.
 
-A key without a passphrase would return by itself, so the agent asks whether the program may use
-it. If nobody can be asked, it refuses.
+The question for a passphrase names the program and the purpose. So with `--approval first`,
+typing it counts as your approval for them. A key without a passphrase would return by itself, so
+the agent asks whether the program may use it. If nobody can be asked, it refuses.
 
-An OpenPGP key gets into the agent by itself: when git asks for its passphrase, the agent
-keeps the key. If no agent is running, for example after a restart of the computer, signing
-starts one. With `keep_openpgp = false`, neither happens. The PIN of an
-[OpenPGP card](hardware.md#use-them-through-the-agent) is treated like the passphrase.
+An OpenPGP key gets into the agent by itself: when git asks for its passphrase, the agent keeps
+the key. If no agent is running, for example after a restart of the computer, signing starts
+one. You have just typed the passphrase, so nothing more is asked while the agent keeps the
+key. With `keep_openpgp = false`, neither happens. The PIN of an [OpenPGP
+card](hardware.md#use-them-through-the-agent) is treated like the passphrase.
 
 All of this is in *Settings*, or in the [settings file](customising.md#the-settings-file):
 
@@ -83,10 +92,11 @@ offer_keys = false          # offer all your keys from the start
 gnupg = false               # let gpg use this agent
 ```
 
-Changes apply to an agent that is running. A new time counts for keys that are added later,
-and `gnupg` when the agent starts the next time. With `offer_keys`, you do not add keys at
-all: the agent offers those of Key Manager, and asks for the passphrase at the first use. Servers
-accept only a few attempts, so with many keys, name the right one with `IdentityFile`.
+Changes apply to an agent that is running. A new time counts for keys that are added later, and
+`gnupg` when the agent starts the next time. With `offer_keys`, you do not add keys at all: the
+agent offers those of Key Manager, and asks for the passphrase at the first use. It asks for
+your approval if there is no passphrase, or when another program uses the key. Servers accept
+only a few attempts, so with many keys, name the right one with `IdentityFile`.
 
 `keymanager sign` and `keymanager decrypt` use an OpenPGP key in the agent too. A key that the
 agent keeps for git can therefore also open messages until it is forgotten.
@@ -123,7 +133,9 @@ terminal of its own:
 A simple shell without line editing, such as `dash`, cannot be told apart from a program that
 waits for you. If you use one, choose its terminal only with `--wait`.
 
-Without a window or terminal to ask in, it refuses keys that need a passphrase or approval.
+Without a window or terminal to ask in, it refuses keys that need a passphrase or approval, and
+`agent add` and `agent status` say so. On a server or for scripts, add a key with
+`--approval always`.
 
 If you already use another agent, see
 [Together with other agents](ssh.md#together-with-other-agents).

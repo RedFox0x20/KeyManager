@@ -4,7 +4,7 @@
 use crate::cards::OnCard;
 use anyhow::{Result, anyhow};
 use km_agent::client::{Client, HeldKey};
-use km_agent::policy::Policy;
+use km_agent::policy::{Policy, Purpose};
 use km_hardware::card::Pin;
 use km_pgp::message::{self, Opener, Sealed, Signer};
 use km_pgp::remote;
@@ -160,19 +160,24 @@ pub fn add_ssh(
 }
 
 /// Gives a key back to the agent that waits for its passphrase. The user has
-/// just typed it, and it was right.
-pub fn give_back(paths: &Paths, key: &KeyEntry, passphrase: Option<&SecretString>) {
+/// just typed it for `purpose`, and it was right.
+pub fn give_back(
+    paths: &Paths,
+    key: &KeyEntry,
+    passphrase: Option<&SecretString>,
+    purpose: Purpose,
+) {
     if let Some((mut client, held)) = find(paths, key).filter(|(_, held)| held.waiting) {
         // If this fails, the user is only asked again.
-        let _ = client.add_pgp(&held.fingerprint, passphrase, held.limits());
+        let _ = client.give_back(&held, None, passphrase, purpose);
     }
 }
 
-/// Gives the PIN to the agent that waits for it. The card has just accepted it.
-pub fn give_back_pin(paths: &Paths, key: &KeyEntry, place: &OnCard, pin: &Pin) {
+/// Gives the PIN to the agent that waits for it. The user has just typed it for
+/// `purpose`, and the card has accepted it.
+pub fn give_back_pin(paths: &Paths, key: &KeyEntry, place: &OnCard, pin: &Pin, purpose: Purpose) {
     if let Some((mut client, held)) = find(paths, key).filter(|(_, held)| needs_pin(held)) {
         // If this fails, the user is only asked again.
-        let id = &held.fingerprint;
-        let _ = client.add_pgp_on_card(id, &place.card, &pin.text, held.limits());
+        let _ = client.give_back(&held, Some(&place.card), Some(&pin.text), purpose);
     }
 }

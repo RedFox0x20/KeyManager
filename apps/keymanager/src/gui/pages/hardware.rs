@@ -27,6 +27,8 @@ use km_platform::paths::Paths;
 use km_ssh::store::check_name;
 use std::fmt::Write as _;
 
+const ASK_FOR_PIN: &str = "Ask for the PIN at each use";
+
 struct FidoForm {
     name: String,
     comment: String,
@@ -446,7 +448,7 @@ fn create_fido(ui: &mut Ui, form: &mut FidoForm, paths: &Paths) -> Action {
             "ECDSA P-256, for older devices",
         );
     });
-    ui.checkbox(&mut form.verify_required, "Ask for the PIN at each use");
+    ui.checkbox(&mut form.verify_required, ASK_FOR_PIN);
     ui.checkbox(
         &mut form.resident,
         "Store it on the device too, to load it on other computers",
@@ -488,7 +490,9 @@ fn create_fido(ui: &mut Ui, form: &mut FidoForm, paths: &Paths) -> Action {
             let (paths, passphrase) = (paths.clone(), form.passphrase.take());
             run(ui, move || {
                 let program = cards::security_keys(cards::window_prompts()?)?;
-                let key = cards::create_fido(&paths, &program, &new, passphrase.as_ref())?;
+                let without = format!("remove the check mark at \"{ASK_FOR_PIN}\"");
+                let key = cards::create_fido(&paths, &program, &new, passphrase.as_ref())
+                    .map_err(|error| cards::explain_pin(error, &new, &without))?;
                 Ok(format!("Created {}.", key.name))
             })
         }

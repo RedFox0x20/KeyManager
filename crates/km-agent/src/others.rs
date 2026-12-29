@@ -5,8 +5,8 @@
 //! their use; our limits apply only to our own keys.
 
 use crate::destination::MOST_BINDINGS;
-use crate::protocol::{Command, NAME, OtherAgent};
-use crate::wire::{self, EXTENSION, Identity, REQUEST_IDENTITIES, SUCCESS};
+use crate::protocol::{Command, OtherAgent, request};
+use crate::wire::{self, Identity, Message, REQUEST_IDENTITIES, SUCCESS};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -35,10 +35,7 @@ pub fn new_id() -> u64 {
 
 /// The message that names the agents on the way.
 fn announce(way: &[u64]) -> io::Result<Vec<u8>> {
-    let mut message = vec![EXTENSION];
-    wire::put(&mut message, NAME.as_bytes())?;
-    message.extend(serde_json::to_vec(&Command::Through(way.to_vec()))?);
-    Ok(message)
+    Ok(request(&Command::Through(way.to_vec()))?.to_vec())
 }
 
 // The callers are the same on all systems and have to wait on the others.
@@ -53,7 +50,7 @@ async fn open(socket: &Path) -> io::Result<Stream> {
     return tokio::net::windows::named_pipe::ClientOptions::new().open(socket);
 }
 
-async fn exchange(stream: &mut Stream, message: &[u8]) -> io::Result<Vec<u8>> {
+async fn exchange(stream: &mut Stream, message: &[u8]) -> io::Result<Message> {
     wire::write(stream, message).await?;
     wire::read(stream)
         .await?
@@ -102,7 +99,7 @@ impl Other {
     }
 
     /// The answer, or `None` when the agent cannot be reached.
-    async fn ask(&mut self, message: &[u8], bindings: &[Vec<u8>]) -> Option<Vec<u8>> {
+    async fn ask(&mut self, message: &[u8], bindings: &[Vec<u8>]) -> Option<Message> {
         // Out of its place until the answer is there. If we stop waiting, a late
         // answer cannot be taken for that to the next question.
         if let Some(mut stream) = self.stream.take()
@@ -208,7 +205,7 @@ impl Others {
 
     /// Asks the agent that has this key. It may in turn ask the user, so there
     /// is no limit to the time.
-    pub async fn ask_holder(&mut self, blob: &[u8], message: &[u8]) -> Option<Vec<u8>> {
+    pub async fn ask_holder(&mut self, blob: &[u8], message: &[u8]) -> Option<Message> {
         for agent in &mut self.agents {
             let held = agent.identities(&self.bindings).await.unwrap_or_default();
             if held.iter().any(|identity| identity.blob == blob) {
@@ -219,7 +216,7 @@ impl Others {
     }
 
     /// Asks one after the other until one of them agrees.
-    pub async fn ask_any(&mut self, message: &[u8]) -> Option<Vec<u8>> {
+    pub async fn ask_any(&mut self, message: &[u8]) -> Option<Message> {
         for agent in &mut self.agents {
             let answer = agent.ask(message, &self.bindings).await;
             if answer.as_ref().is_some_and(|a| a.first() == Some(&SUCCESS)) {

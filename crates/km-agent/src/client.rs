@@ -1,12 +1,11 @@
 //! Talks to the running agent.
 
-use crate::policy::Policy;
-use crate::protocol::{Command, Reply, pack, unpack};
+use crate::policy::{Policy, Purpose};
+use crate::protocol::{Command, Reply, SecretText, read_reply, request};
 pub use crate::protocol::{GnupgStatus, HeldKey, OtherAgent, Status};
+use crate::wire;
 use km_pgp::remote::{RawSignature, SessionKey};
 use secrecy::{ExposeSecret, SecretString};
-use ssh_agent_lib::blocking;
-use ssh_agent_lib::error::AgentError;
 use ssh_key::{LineEnding, PrivateKey};
 use std::io;
 #[cfg(unix)]
@@ -14,6 +13,7 @@ use std::io::Read as _;
 use std::path::Path;
 #[cfg(unix)]
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 #[cfg(unix)]
 type Stream = std::os::unix::net::UnixStream;
@@ -43,12 +43,9 @@ pub enum ClientError {
     Key(#[from] ssh_key::Error),
 }
 
-impl From<AgentError> for ClientError {
-    fn from(error: AgentError) -> Self {
-        match error {
-            AgentError::Failure | AgentError::ExtensionFailure => Self::Unexpected,
-            error => Self::Connection(error.to_string()),
-        }
+impl From<io::Error> for ClientError {
+    fn from(error: io::Error) -> Self {
+        Self::Connection(error.to_string())
     }
 }
 
@@ -115,12 +112,13 @@ pub fn ask_in_terminal(
     Ok(ended)
 }
 
+fn secret_text(secret: &SecretString) -> SecretText {
+    secret.expose_secret().to_owned().into()
+}
+
 /// A connection to our own agent.
 #[derive(Debug)]
 pub struct Client {
-    session: blocking::Client<Stream>,
-    /// The same connection, to notice its end.
-    #[cfg(unix)]
     stream: Stream,
 }
 
@@ -135,13 +133,7 @@ impl Client {
     /// Fails when it is not running.
     pub fn connect(socket: &Path) -> Result<Self, ClientError> {
         match open(socket) {
-            Ok(stream) => Ok(Self {
-                #[cfg(unix)]
-                stream: stream
-                    .try_clone()
-                    .map_err(|error| ClientError::Connection(error.to_string()))?,
-                session: blocking::Client::new(stream),
-            }),
+            Ok(stream) => Ok(Self { stream }),
             Err(error)
                 if matches!(
                     error.kind(),
@@ -150,17 +142,13 @@ impl Client {
             {
                 Err(ClientError::NotRunning)
             }
-            Err(error) => Err(ClientError::Connection(error.to_string())),
+            Err(error) => Err(error.into()),
         }
     }
 
     fn request(&mut self, command: &Command) -> Result<Reply, ClientError> {
-        let message = pack(command).map_err(|_| ClientError::Unexpected)?;
-        let answer = self
-            .session
-            .extension(message)?
-            .ok_or(ClientError::Unexpected)?;
-        match unpack(&answer).ok_or(ClientError::Unexpected)? {
+        let answer = wire::exchange(&mut self.stream, &request(command)?)?;
+        match read_reply(&answer).ok_or(ClientError::Unexpected)? {
             Reply::Failed(reason) => Err(ClientError::Refused(reason)),
             reply => Ok(reply),
         }
@@ -201,7 +189,7 @@ impl Client {
     ) -> Result<(), ClientError> {
         self.order(&Command::AddSsh {
             name: name.to_owned(),
-            key: key.to_openssh(LineEnding::LF)?.to_string(),
+            key: SecretText(key.to_openssh(LineEnding::LF)?),
             certificate: certificate.map(str::to_owned),
             policy,
             file: file.map(Path::to_owned),
@@ -236,9 +224,32 @@ impl Client {
     ) -> Result<(), ClientError> {
         self.order(&Command::AddPgp {
             fingerprint: fingerprint.to_owned(),
-            passphrase: passphrase.map(|text| text.expose_secret().to_owned()),
+            passphrase: passphrase.map(secret_text),
             policy,
             card: None,
+            used_for: None,
+        })
+    }
+
+    /// Gives an OpenPGP key back to the agent that waits for its passphrase, or
+    /// for the PIN of this `card`. The user has just typed that secret here for
+    /// `purpose`, and it was right.
+    ///
+    /// # Errors
+    /// Fails when the agent cannot use the key with it.
+    pub fn give_back(
+        &mut self,
+        held: &HeldKey,
+        card: Option<&str>,
+        secret: Option<&SecretString>,
+        purpose: Purpose,
+    ) -> Result<(), ClientError> {
+        self.order(&Command::AddPgp {
+            fingerprint: held.fingerprint.clone(),
+            passphrase: secret.map(secret_text),
+            policy: held.limits(),
+            card: card.map(str::to_owned),
+            used_for: Some(purpose),
         })
     }
 
@@ -256,9 +267,10 @@ impl Client {
     ) -> Result<(), ClientError> {
         self.order(&Command::AddPgp {
             fingerprint: fingerprint.to_owned(),
-            passphrase: Some(pin.expose_secret().to_owned()),
+            passphrase: Some(secret_text(pin)),
             policy,
             card: Some(card.to_owned()),
+            used_for: None,
         })
     }
 
@@ -324,7 +336,7 @@ impl Client {
             } => Ok(SessionKey {
                 version,
                 cipher,
-                key: key.into(),
+                key: key.0,
             }),
             _ => Err(ClientError::Unexpected),
         }
@@ -383,8 +395,7 @@ impl Client {
     /// # Errors
     /// Fails when the agent is locked already.
     pub fn lock(&mut self, password: &SecretString) -> Result<(), ClientError> {
-        let password = password.expose_secret().to_owned();
-        self.session.lock(password).map_err(|_| ClientError::Lock)
+        self.send_password(wire::LOCK, password)
     }
 
     /// Allows the use of the keys again.
@@ -392,7 +403,18 @@ impl Client {
     /// # Errors
     /// Fails when the password is wrong.
     pub fn unlock(&mut self, password: &SecretString) -> Result<(), ClientError> {
-        let password = password.expose_secret().to_owned();
-        self.session.unlock(password).map_err(|_| ClientError::Lock)
+        self.send_password(wire::UNLOCK, password)
+    }
+
+    fn send_password(&mut self, kind: u8, password: &SecretString) -> Result<(), ClientError> {
+        let password = password.expose_secret().as_bytes();
+        // The number of the message, and the length of the password.
+        let mut message = Zeroizing::new(Vec::with_capacity(5 + password.len()));
+        message.push(kind);
+        wire::put(&mut message, password)?;
+        match wire::exchange(&mut self.stream, &message) {
+            Ok(answer) if answer.first() == Some(&wire::SUCCESS) => Ok(()),
+            _ => Err(ClientError::Lock),
+        }
     }
 }

@@ -11,7 +11,9 @@ use crate::gnupg_setup;
 use crate::gui::widgets::{SecretInput, card, page_header, primary_button, sentence};
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
-use crate::signing_setup::{CAN_BE_SWAPPED, MISSES_LOCK, describe_key, describe_other};
+use crate::signing_setup::{
+    CAN_BE_SWAPPED, CANNOT_ASK, MISSES_LOCK, describe_key, describe_other, refuses_keys,
+};
 use anyhow::Result;
 use egui::{ComboBox, RichText, Ui};
 use egui_phosphor::regular as icon;
@@ -28,7 +30,8 @@ const fn minutes(number: u64) -> Duration {
     Duration::from_secs(number * 60)
 }
 
-const APPROVALS: [(Approval, &str); 4] = [
+const APPROVALS: [(Approval, &str); 5] = [
+    (Approval::FIRST, "Ask at the first use"),
     (Approval::Ask, "Ask each time"),
     (
         Approval::Remember(minutes(15)),
@@ -68,7 +71,7 @@ impl Default for NewKey {
         Self {
             keys: KeyList::default(),
             key: SignerField::default(),
-            approval: Approval::Ask,
+            approval: Approval::FIRST,
             keep: Keep::Usual,
             only_git: false,
         }
@@ -200,7 +203,7 @@ impl Agent {
     }
 
     fn own(&mut self, ui: &mut Ui, shared: &mut Shared) {
-        let text = "Signs for git and SSH. It can ask you before each use of a key, and limit a \
+        let text = "Signs for git and SSH. It can ask you before a key is used, and limit a \
                     key to one purpose.";
         ui.label(text);
         ui.add_space(4.0);
@@ -245,6 +248,9 @@ impl Agent {
         let idle = self.work.is_none();
         if status.misses_lock {
             ui.label(format!("{}  {MISSES_LOCK}", icon::WARNING));
+        }
+        if refuses_keys(status) {
+            ui.label(format!("{}  {CANNOT_ASK}", icon::WARNING));
         }
         if status.can_be_swapped {
             ui.label(format!("{}  {CAN_BE_SWAPPED}", icon::WARNING));

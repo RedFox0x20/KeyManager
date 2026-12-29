@@ -15,6 +15,7 @@ use crate::files::{
 use crate::messages::{KnownKeys, printable};
 use anyhow::Result;
 use clap::{Args, Subcommand};
+use km_agent::policy::Purpose;
 use km_files::PrivatePart;
 use km_files::minisign::PublicKey;
 use km_files::progress::Progress;
@@ -129,7 +130,7 @@ fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
                 _ => ask_pin(text, cx.batch),
             })?;
             let signer = cards::signer(&keys, &key, &place, &pin, touch_now())?;
-            agent_keys::give_back_pin(&cx.paths, &key, &place, &pin);
+            agent_keys::give_back_pin(&cx.paths, &key, &place, &pin, Purpose::OpenPgp);
             signer
         } else {
             let secret = match key.secret {
@@ -138,7 +139,7 @@ fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
             };
             let secret_key = keys.secret_key(&key.info.fingerprint)?;
             let signer = Signer::new(secret_key, secret.as_ref())?;
-            agent_keys::give_back(&cx.paths, &key, secret.as_ref());
+            agent_keys::give_back(&cx.paths, &key, secret.as_ref(), Purpose::OpenPgp);
             signer
         };
         signers.push(ReleaseSigner::pgp(signer));

@@ -13,7 +13,7 @@ use crate::keys::{
 use crate::others::Reach;
 use crate::others::{Behind, Others, new_id};
 use crate::policy::{Approval, Approver, Policy, Purpose};
-use crate::protocol::{self, Command, Reply, Status, pack, unpack};
+use crate::protocol::{self, Command, Reply, SecretBytes, SecretText, Status, pack, unpack};
 #[cfg(unix)]
 use crate::socket::Socket;
 use crate::wire::{self, Identity};
@@ -43,6 +43,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use tokio::net::UnixListener as Listener;
 use tokio::sync::Notify;
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// How often keys whose time is over are erased.
 const CLEANING: Duration = Duration::from_secs(5);
@@ -451,18 +452,19 @@ impl Connection {
             let open = |opener: &message::Opener| opener.open_session_key(packet);
             key.open_with(packet, |opener| open(opener).map_err(|e| e.to_string()))
         };
-        let mut session = self
+        let session = self
             .use_pgp(fingerprint, Purpose::OpenPgpDecrypt, packet, work)
             .await?;
         Ok(Reply::SessionKey {
             version: session.version,
             cipher: session.cipher,
-            key: std::mem::take(&mut *session.key),
+            key: SecretBytes(session.key),
         })
     }
 
     async fn status(&mut self) -> Status {
         self.shared.refresh().await;
+        let cannot_ask = !self.shared.approver.can_ask();
         let mut status = {
             let state = self.shared.state();
             let locked = state.locked.is_some();
@@ -473,6 +475,7 @@ impl Connection {
                 misses_lock: (self.shared.preferences)().forget_on_lock
                     && self.shared.misses_lock.load(Ordering::Relaxed),
                 can_be_swapped: km_platform::process::can_be_swapped(),
+                cannot_ask,
                 gnupg: self.shared.gnupg().clone(),
             }
         };
@@ -518,7 +521,7 @@ impl Connection {
                 policy,
                 file,
             } => {
-                let key = PrivateKey::from_openssh(&key).map_err(|e| e.to_string())?;
+                let key = PrivateKey::from_openssh(&*key.0).map_err(|e| e.to_string())?;
                 if key.is_encrypted() {
                     return Err("the key is locked".to_owned());
                 }
@@ -540,9 +543,12 @@ impl Connection {
                 passphrase,
                 policy,
                 card,
+                used_for,
             } => {
                 let shared = Arc::clone(&self.shared);
-                let add = move || add_pgp(&shared, &fingerprint, passphrase, &policy, card);
+                let used_for = used_for.map(|purpose| (purpose, self.peer.program.clone()));
+                let add =
+                    move || add_pgp(&shared, &fingerprint, passphrase, &policy, card, used_for);
                 // Other programs must not wait for this.
                 tokio::task::spawn_blocking(add)
                     .await
@@ -712,7 +718,7 @@ impl Connection {
     }
 
     /// Answers with our own keys only.
-    async fn answer_alone(&mut self, message: &[u8]) -> Vec<u8> {
+    async fn answer_alone(&mut self, message: &[u8]) -> wire::Message {
         let request = Decoder::from_bytes(message)
             .ok()
             .and_then(|mut decoder| Message::decode(&mut decoder).ok());
@@ -721,10 +727,16 @@ impl Connection {
             None if self.attach_certificate(message).is_some() => Response::Success,
             None => Response::Failure,
         };
-        let mut answer = Vec::new();
-        match response.encode(&mut answer) {
+        let length = response.encoded_len().unwrap_or_default();
+        let mut answer = Zeroizing::new(Vec::with_capacity(length));
+        let encoded = response.encode(&mut *answer);
+        if let Response::ExtensionResponse(extension) = response {
+            // It may be the key of a message.
+            extension.details.into_bytes().zeroize();
+        }
+        match encoded {
             Ok(()) => answer,
-            Err(_) => vec![wire::FAILURE],
+            Err(_) => vec![wire::FAILURE].into(),
         }
     }
 
@@ -743,10 +755,10 @@ impl Connection {
     }
 
     /// Answers a message, with the help of the other agents if necessary.
-    async fn answer(&mut self, message: Vec<u8>) -> Vec<u8> {
+    async fn answer(&mut self, message: wire::Message) -> wire::Message {
         let kind = message.first().copied().unwrap_or_default();
         if kind == wire::REQUEST_IDENTITIES {
-            return self.identities().await;
+            return self.identities().await.into();
         }
         let answer = self.answer_alone(&message).await;
         let failed = answer.first() == Some(&wire::FAILURE);
@@ -756,7 +768,7 @@ impl Connection {
             // Told even while we are locked, or else they would take later
             // requests from another computer for ones from here.
             wire::EXTENSION if subject == SessionBind::NAME.as_bytes() => {
-                self.others.bind(message).await;
+                self.others.bind(message.to_vec()).await;
                 None
             }
             wire::SIGN_REQUEST | wire::REMOVE_IDENTITY if failed => {
@@ -805,18 +817,21 @@ impl Connection {
 }
 
 /// Adds an OpenPGP key from our own programs. Deriving a key from the passphrase
-/// takes a while.
+/// takes a while. `used_for` tells for what the user has typed the passphrase, and
+/// in which program.
 fn add_pgp(
     shared: &Shared,
     fingerprint: &str,
-    passphrase: Option<String>,
+    passphrase: Option<SecretText>,
     policy: &Policy,
     card: Option<String>,
+    used_for: Option<(Purpose, Option<String>)>,
 ) -> Result<(), String> {
     if !policy.only.is_empty() {
         return Err("the purpose of OpenPGP signatures cannot be checked".to_owned());
     }
-    let passphrase = passphrase.map(SecretString::from);
+    let passphrase = passphrase.map(|text| SecretString::from(text.0.as_str()));
+    let used_for = used_for.filter(|_| passphrase.is_some());
     let before = shared.state().absences().load(Ordering::Relaxed);
     let store = KeyStore::new(shared.openpgp.clone());
     let entry = store.find(fingerprint).map_err(|e| e.to_string())?;
@@ -867,6 +882,10 @@ fn add_pgp(
         state.forget(|key| key.fingerprint == *id);
     } else if let Some(secret) = secret {
         state.restore(id, &source, &secret);
+        // The question for the passphrase takes the place of the first one.
+        if let Some((purpose, program)) = used_for.filter(|_| returns) {
+            state.has_typed(id, &source, purpose, program);
+        }
     }
     Ok(())
 }
@@ -1022,7 +1041,7 @@ impl Session for Connection {
                 details: names.into(),
             }));
         }
-        let command = unpack(&extension).ok_or(AgentError::Failure)?;
+        let command = unpack(extension).ok_or(AgentError::Failure)?;
         if let Command::Through(way) = command {
             // Only takes possibilities away, so everybody may say it.
             self.others.come_through(way);
@@ -1334,13 +1353,15 @@ mod tests {
     #[test]
     fn key_is_not_kept_if_the_user_leaves_while_it_is_read() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("key");
-        let made = std::process::Command::new("mkfifo").arg(&file).status();
-        assert!(made.unwrap().success());
         let pair = ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]);
         let key = PrivateKey::from(pair);
         let text = key.to_openssh(ssh_key::LineEnding::LF).unwrap();
         for leaves in [false, true] {
+            // A new one each time. A program that another test starts can hold the
+            // reading end of the last one for a moment, and we would not wait then.
+            let file = dir.path().join(format!("key {leaves}"));
+            let made = std::process::Command::new("mkfifo").arg(&file).status();
+            assert!(made.unwrap().success());
             let (shared, _) = agent();
             {
                 let mut state = shared.state();

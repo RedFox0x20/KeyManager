@@ -350,6 +350,8 @@ fn an_ssh_key_on_a_security_key_is_created_listed_and_signs() {
         "fido",
         "create",
         "id_sk",
+        // Nobody is here to type it.
+        "--no-verify-required",
         "--passphrase-file",
         "pw",
     ]);
@@ -372,6 +374,29 @@ fn an_ssh_key_on_a_security_key_is_created_listed_and_signs() {
     home.write("note", "changed\n");
     let verify = ["verify", "note.sig", "note", "--allowed-signers", "signers"];
     assert_eq!(home.code(&verify), 3);
+}
+
+#[test]
+fn a_security_key_asks_for_its_pin_unless_the_user_says_otherwise() {
+    if !km_testkit::have_tools(&["ssh-keygen"]) {
+        return;
+    }
+    let home = Home::new();
+    // The library of the device is missing, so all of them fail.
+    let error = |options: &[&str]| {
+        let create = ["hardware", "fido", "create", "id_sk", "--no-passphrase"];
+        let output = home.run(&[&create[..], options].concat());
+        assert!(!output.status.success(), "{options:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let (with, without) = ("--verify-required", "--no-verify-required");
+    let hint = "use --no-verify-required";
+    for options in [&[][..], &[with], &[without, with]] {
+        assert!(error(options).contains(hint), "{options:?}");
+    }
+    for options in [&[without][..], &[with, without]] {
+        assert!(!error(options).contains(hint), "{options:?}");
+    }
 }
 
 impl Home {

@@ -10,13 +10,15 @@ use crate::agent_process::{self, Started};
 use crate::gnupg_setup;
 use crate::messages::{printable, shell_quote};
 use crate::prompt::{self, User};
-use crate::signing_setup::{CAN_BE_SWAPPED, MISSES_LOCK, describe_key, describe_other};
+use crate::signing_setup::{
+    CAN_BE_SWAPPED, CANNOT_ASK, MISSES_LOCK, describe_key, describe_other, refuses_keys,
+};
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
 #[cfg(unix)]
 use km_agent::client::{self, Ended};
 use km_agent::client::{Client, ClientError, HeldKey};
-use km_agent::policy::{Approval, Policy};
+use km_agent::policy::{Approval, Policy, is_until_forgotten};
 use km_agent::server::{Preferences, Setup};
 use km_core::settings::{Agent as AgentSettings, Settings};
 use km_pgp::message::works_here;
@@ -146,8 +148,9 @@ pub struct Add {
     /// OpenPGP key instead: fingerprint, key ID or a part of the name
     #[arg(long, value_name = "KEY", conflicts_with = "name")]
     pgp: Option<String>,
-    /// `always`, `ask`, or for how many minutes a yes holds
-    #[arg(long, value_name = "WHEN", default_value = "always", value_parser = parse_approval)]
+    /// When to ask you: `first` at the first use by each program, `ask` each time,
+    /// `always` allows without asking, or for how many minutes a yes holds
+    #[arg(long, value_name = "WHEN", default_value = "first", value_parser = parse_approval)]
     approval: Approval,
     /// Forget the key after this many minutes, or `never` while the agent runs;
     /// by default as the settings say
@@ -188,11 +191,12 @@ fn parse_lifetime(text: &str) -> Result<Lifetime, String> {
 
 fn parse_approval(text: &str) -> Result<Approval, String> {
     match text {
+        "first" => Ok(Approval::FIRST),
         "always" => Ok(Approval::Always),
         "ask" => Ok(Approval::Ask),
         minutes => parse_minutes(minutes)
             .map(Approval::Remember)
-            .ok_or_else(|| "use `always`, `ask`, or a number of minutes".to_owned()),
+            .ok_or_else(|| "use `first`, `ask`, `always`, or a number of minutes".to_owned()),
     }
 }
 
@@ -219,6 +223,7 @@ impl<'a> From<&'a HeldKey> for KeyRow<'a> {
         let (approval, remember) = match key.policy.approval {
             Approval::Always => ("always", None),
             Approval::Ask => ("ask", None),
+            Approval::Remember(time) if is_until_forgotten(time) => ("first", None),
             Approval::Remember(time) => ("remember", Some(time.as_secs())),
         };
         Self {
@@ -244,6 +249,8 @@ struct OtherRow<'a> {
     keys: Option<usize>,
 }
 
+// The same facts as in the answer of the agent, which are independent of each other.
+#[expect(clippy::struct_excessive_bools, reason = "independent facts")]
 #[derive(Serialize)]
 struct StatusRow<'a> {
     socket: &'a Path,
@@ -251,6 +258,8 @@ struct StatusRow<'a> {
     keys: Vec<KeyRow<'a>>,
     others: Vec<OtherRow<'a>>,
     misses_lock: bool,
+    /// Whether it has nowhere to ask the user.
+    cannot_ask: bool,
     can_be_swapped: bool,
     gnupg: Option<GnupgRow<'a>>,
 }
@@ -299,6 +308,10 @@ fn status(socket: &Path, cx: &Context) -> Result<()> {
         text += MISSES_LOCK;
         text.push('\n');
     }
+    if refuses_keys(&status) {
+        text += CANNOT_ASK;
+        text.push('\n');
+    }
     if status.can_be_swapped {
         text += CAN_BE_SWAPPED;
         text.push('\n');
@@ -316,6 +329,7 @@ fn status(socket: &Path, cx: &Context) -> Result<()> {
             })
             .collect(),
         misses_lock: status.misses_lock,
+        cannot_ask: status.cannot_ask,
         can_be_swapped: status.can_be_swapped,
         gnupg: status.gnupg.as_ref().map(|gnupg| GnupgRow {
             socket: &gnupg.socket,
@@ -372,6 +386,10 @@ fn add(args: &Add, client: &mut Client, cx: &Context) -> Result<()> {
     };
     record(&cx.paths, "Added a key to the agent", &name);
     cx.message(&format!("The agent now holds {}.", printable(&name)));
+    // The key is there, even if this cannot be found out.
+    if args.approval != Approval::Always && client.status().is_ok_and(|status| status.cannot_ask) {
+        cx.message(&format!("warning: {CANNOT_ASK}"));
+    }
     Ok(())
 }
 
@@ -693,6 +711,7 @@ mod tests {
     #[test]
     fn approval_is_a_word_or_a_time() {
         assert_eq!(parse_approval("ask"), Ok(Approval::Ask));
+        assert_eq!(parse_approval("first"), Ok(Approval::FIRST));
         let hour = Approval::Remember(Duration::from_secs(3600));
         assert_eq!(parse_approval("60"), Ok(hour));
         for wrong in ["", "0", "-1", "sometimes", "99999999999999999999"] {

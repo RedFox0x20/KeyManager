@@ -90,8 +90,9 @@ own. Then turn its agent off and start that of Key Manager again; the program sh
 commands for your situation. `keymanager agent status` says whether it worked, and
 `keymanager agent gnupg undo` ends it.
 
-- The agent asks for the passphrase at the first use, and forgets keys as described in
-  [When it forgets keys](git-signing.md#when-it-forgets-keys).
+- The agent asks for the passphrase at the first use. The first time that it opens a message
+  after a signature, or the other way round, it asks for your approval. It forgets keys as
+  described in [When it forgets keys](git-signing.md#when-it-forgets-keys).
 - Keys that GnuPG has itself keep working. The agent of Key Manager starts that of GnuPG
   behind it and passes on what concerns those keys and new ones.
 - Do you log in with SSH keys from GnuPG? Then run `keymanager agent join` with the socket that

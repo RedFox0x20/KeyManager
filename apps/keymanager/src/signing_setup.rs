@@ -3,9 +3,9 @@
 
 use crate::messages::{allowed_signers_file, printable};
 use anyhow::{Context as _, Result, bail};
-use km_agent::client::{HeldKey, OtherAgent};
+use km_agent::client::{HeldKey, OtherAgent, Status};
 use km_agent::git::{self, GPG_PROGRAM, GPGSM_PROGRAM, Git, Plan, Scope};
-use km_agent::policy::{Approval, Policy};
+use km_agent::policy::{Approval, Policy, is_until_forgotten};
 use km_pgp::store::KeyStore;
 use km_platform::fs::lock;
 use km_platform::paths::Paths;
@@ -132,6 +132,18 @@ pub const CAN_BE_SWAPPED: &str = "When memory is short, the system can write unl
                                   swap space, which is not encrypted. The service for systemd \
                                   prevents that.";
 
+/// Told when the agent holds keys that it has to refuse.
+pub const CANNOT_ASK: &str = "The agent has no terminal or display to ask in, so it refuses keys \
+                              that need your approval or a passphrase. Let it ask with \
+                              `keymanager agent terminal`, or add the key with `keymanager agent \
+                              add --approval always`.";
+
+/// Whether the agent has to refuse some of its keys, because it can ask nobody.
+pub fn refuses_keys(status: &Status) -> bool {
+    let needs_answer = |key: &HeldKey| key.waiting || key.policy.approval != Approval::Always;
+    status.cannot_ask && status.keys.iter().any(needs_answer)
+}
+
 /// Describes a key in the agent: its limits, and whether it is ready.
 pub fn describe_key(key: &HeldKey) -> String {
     let policy = describe_policy(&key.policy);
@@ -154,6 +166,9 @@ fn describe_policy(policy: &Policy) -> String {
     let mut text = match policy.approval {
         Approval::Always => "used without asking".to_owned(),
         Approval::Ask => "asks each time".to_owned(),
+        Approval::Remember(time) if is_until_forgotten(time) => {
+            "asks at the first use by each program".to_owned()
+        }
         Approval::Remember(time) => format!("asks, then holds for {}", crate::dates::span(time)),
     };
     // Writing to a string cannot fail, so the results below do not matter.

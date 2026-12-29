@@ -2,7 +2,7 @@
 
 use crate::cards::{CardKey, Cards};
 use crate::devices::{SecurityKey, TokenKey};
-use crate::policy::{CardPin, Policy, Purpose};
+use crate::policy::{Approval, CardPin, Policy, Purpose, is_until_forgotten};
 use crate::protocol::{HeldKey, whole_seconds};
 use crate::server::Offer;
 use crate::wire::Identity;
@@ -688,6 +688,43 @@ impl State {
         Arc::clone(&self.absences)
     }
 
+    /// Remembers a yes of the user. It goes with the secret, so it comes too late
+    /// if the agent has forgotten the key in the meantime.
+    pub fn remember(&mut self, id: &[u8], approved: Approved) {
+        if let Some(key) = self.find(id).filter(|key| key.secret.is_some()) {
+            key.approved.retain(|approved| !approved.until.is_over());
+            key.approved.push(approved);
+        }
+    }
+
+    /// The user has just typed the passphrase of this OpenPGP key for `purpose` in
+    /// `program`. A key that asks at its first use has its answer with that.
+    pub fn has_typed(
+        &mut self,
+        fingerprint: &str,
+        source: &Source,
+        purpose: Purpose,
+        program: Option<String>,
+    ) {
+        let mut keys = self.keys.iter();
+        let key = keys.find(|key| {
+            key.openpgp && key.fingerprint == fingerprint && key.source.as_ref() == Some(source)
+        });
+        if let Some(key) = key
+            && let Approval::Remember(time) = key.policy.approval
+            && is_until_forgotten(time)
+            && let Some(until) = Deadline::after(time)
+        {
+            let approved = Approved {
+                purpose,
+                host: None,
+                program,
+                until,
+            };
+            self.remember(&key.id.clone(), approved);
+        }
+    }
+
     /// Puts a secret that was read again into the key and its certificates.
     pub fn restore(&mut self, fingerprint: &str, source: &Source, secret: &Secret) {
         for key in &mut self.keys {
@@ -920,7 +957,6 @@ pub fn id_of(credential: &PublicCredential) -> Result<Vec<u8>, AgentError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::Approval;
 
     fn held(id: &str, approval: Approval) -> Held {
         let policy = Policy {
@@ -954,6 +990,30 @@ mod tests {
             assert_eq!(subkey.policy.approval, Approval::Ask);
             assert!(subkey.offered);
         }
+    }
+
+    #[test]
+    fn answer_that_comes_after_the_key_was_forgotten_does_not_hold() {
+        let mut state = State::default();
+        let mut key = held("key", Approval::FIRST);
+        key.source = Some(Source::Store);
+        let pair = ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]);
+        let secret = Secret::Ssh(Arc::new(PrivateKey::from(pair)));
+        key.secret = Some(secret.clone());
+        state.add(key);
+        let approved = || Approved {
+            purpose: Purpose::OpenPgp,
+            host: None,
+            program: None,
+            until: Deadline::after(Duration::from_secs(60)).unwrap(),
+        };
+        let count = |state: &mut State| state.find(b"key").unwrap().approved.len();
+        state.remember(b"key", approved());
+        assert_eq!(count(&mut state), 1);
+        state.leave();
+        state.remember(b"key", approved());
+        state.restore("AB", &Source::Store, &secret);
+        assert_eq!(count(&mut state), 0);
     }
 
     #[test]

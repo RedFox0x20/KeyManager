@@ -14,6 +14,7 @@ use crate::messages::{
 };
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
+use km_agent::policy::Purpose;
 use km_hardware::fido::Prompts;
 use km_pgp::key::KeyError;
 use km_pgp::message::{
@@ -246,13 +247,13 @@ fn signer(keys: &KeyStore, key: &KeyEntry, source: &Source, cx: &Context) -> Res
     if let Some(place) = cards::signing_card(keys, key)? {
         let pin = pin_for(&place, cx, |text| source.existing(text, cx.batch))?;
         let signer = cards::signer(keys, key, &place, &pin, touch_now())?;
-        agent_keys::give_back_pin(&cx.paths, key, &place, &pin);
+        agent_keys::give_back_pin(&cx.paths, key, &place, &pin, Purpose::OpenPgp);
         return Ok(signer);
     }
     let secret = keys.secret_key(&key.info.fingerprint)?;
     let passphrase = current_passphrase(key, source, cx)?;
     let signer = Signer::new(secret, passphrase.as_ref())?;
-    agent_keys::give_back(&cx.paths, key, passphrase.as_ref());
+    agent_keys::give_back(&cx.paths, key, passphrase.as_ref(), Purpose::OpenPgp);
     Ok(signer)
 }
 
@@ -526,13 +527,18 @@ fn find_opener(
             (Some(place), _) => {
                 let pin = pin_for(&place, cx, |text| args.source.existing(text, cx.batch))?;
                 let opener = cards::opener(keys, entry, &place, &pin, touch_now())?;
-                agent_keys::give_back_pin(&cx.paths, entry, &place, &pin);
+                agent_keys::give_back_pin(&cx.paths, entry, &place, &pin, Purpose::OpenPgpDecrypt);
                 opener
             }
             (None, Some(key)) => {
                 let passphrase = current_passphrase(entry, &args.source, cx)?;
                 let opener = Opener::new(key, passphrase.as_ref())?;
-                agent_keys::give_back(&cx.paths, entry, passphrase.as_ref());
+                agent_keys::give_back(
+                    &cx.paths,
+                    entry,
+                    passphrase.as_ref(),
+                    Purpose::OpenPgpDecrypt,
+                );
                 opener
             }
             (None, None) => return Err(MessageError::CannotOpen.into()),
