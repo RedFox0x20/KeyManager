@@ -7,6 +7,7 @@
 use crate::edit::{SecretHalf, unlock};
 use crate::info::{self, KeyInfo, Seconds, hex, inspect, now};
 use crate::key::KeyError;
+use crate::remote::{RawSignature, SessionKey};
 use km_core::algorithm::Strength;
 use pgp::armor::{BlockType, Dearmor};
 use pgp::composed::{
@@ -18,8 +19,8 @@ use pgp::crypto::aead::{AeadAlgorithm, ChunkSize};
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
 use pgp::packet::{
-    Packet, PacketParser, PublicKey, PublicKeyEncryptedSessionKey, PublicSubkey, SecretKey,
-    Signature,
+    Packet, PacketParser, PacketTrait, PublicKey, PublicKeyEncryptedSessionKey, PublicSubkey,
+    SecretKey, Signature,
 };
 use pgp::types::{
     DecryptionKey, EskType, KeyDetails, KeyId, KeyVersion, Password, PkeskVersion, Seipdv1ReadMode,
@@ -244,6 +245,26 @@ impl Signer {
             }
             SignerKind::Outside(key) => &**key,
         }
+    }
+
+    /// Fingerprint of the part that signs.
+    pub fn part(&self) -> String {
+        format!("{:X}", self.signing_key().fingerprint())
+    }
+
+    /// Signs a digest that another program computed. `hash` is the number of the
+    /// algorithm.
+    ///
+    /// # Errors
+    /// Fails when the digest does not have the length of the algorithm. Other
+    /// data could be a login to a server, for example.
+    pub fn sign_digest(&self, hash: u8, digest: &[u8]) -> Result<RawSignature, MessageError> {
+        let hash = HashAlgorithm::from(hash);
+        if hash.digest_size() != Some(digest.len()) {
+            return Err(MessageError::Unrecognized("digest"));
+        }
+        let signature = self.signing_key().sign(&self.password(), hash, digest)?;
+        Ok(signature.into())
     }
 
     fn password(&self) -> Password {
@@ -733,6 +754,8 @@ enum OpenerKind {
         password: Password,
     },
     Outside(OutsideDecryptionKey),
+    /// What another program got out of the message.
+    Session(PlainSessionKey),
 }
 
 /// A key that opens messages.
@@ -757,6 +780,37 @@ impl Opener {
     /// Uses a secret that is not in this process.
     pub fn outside(key: OutsideDecryptionKey) -> Self {
         Self(OpenerKind::Outside(key))
+    }
+
+    pub(crate) const fn session(key: PlainSessionKey) -> Self {
+        Self(OpenerKind::Session(key))
+    }
+
+    /// Opens the session key of a message for another program. `packet` comes
+    /// from [`Sealed::packets_for`].
+    ///
+    /// # Errors
+    /// Fails when the packet is damaged or not for this key.
+    pub fn open_session_key(&self, packet: &[u8]) -> Result<SessionKey, MessageError> {
+        let unrecognized = || MessageError::Unrecognized("session key");
+        let mut packets = PacketParser::new(packet);
+        let Some(Ok(Packet::PublicKeyEncryptedSessionKey(esk))) = packets.next() else {
+            return Err(unrecognized());
+        };
+        let kind = esk_type(&esk).ok_or_else(unrecognized)?;
+        match &self.0 {
+            OpenerKind::Here { key, password } => {
+                let values = esk.values()?;
+                matching_parts(&esk, key)
+                    .find_map(|part| part.decrypt(password, values, kind).ok()?.ok())
+                    .map(SessionKey::from)
+                    .ok_or(MessageError::CannotOpen)
+            }
+            OpenerKind::Outside(key) => open_outside(&esk, key)
+                .ok_or(MessageError::CannotOpen)?
+                .map(SessionKey::from),
+            OpenerKind::Session(_) => Err(MessageError::CannotOpen),
+        }
     }
 }
 
@@ -857,6 +911,24 @@ impl<'a> Sealed<'a> {
         parts
     }
 
+    /// The encrypted session keys that the message says are for this key, each
+    /// as a packet of its own.
+    pub fn packets_for(&self, key: &SignedPublicKey) -> Vec<Vec<u8>> {
+        self.sealed_keys()
+            .filter(|esk| {
+                let mut subkeys = key.public_subkeys.iter();
+                !hides_recipient(esk)
+                    && (esk.match_identity(&key.primary_key)
+                        || subkeys.any(|subkey| esk.match_identity(&subkey.key)))
+            })
+            .filter_map(|esk| {
+                let mut packet = Vec::new();
+                esk.to_writer_with_header(&mut packet).ok()?;
+                Some(packet)
+            })
+            .collect()
+    }
+
     /// Whether the message does not say for whom it is.
     pub fn hides_recipient(&self) -> bool {
         self.sealed_keys().any(hides_recipient)
@@ -866,6 +938,7 @@ impl<'a> Sealed<'a> {
     pub fn opens_with(&self, opener: &Opener) -> bool {
         self.sealed_keys().any(|esk| match &opener.0 {
             OpenerKind::Outside(key) => matches!(open_outside(esk, key), Some(Ok(_))),
+            OpenerKind::Session(_) => true,
             OpenerKind::Here { key, password } => esk_type(esk).is_some_and(|kind| {
                 esk.values().is_ok_and(|values| {
                     matching_parts(esk, key)
@@ -882,8 +955,10 @@ impl<'a> Sealed<'a> {
     ) -> Result<Vec<PlainSessionKey>, MessageError> {
         let mut failure = None;
         for opener in openers {
-            let OpenerKind::Outside(key) = &opener.0 else {
-                continue;
+            let key = match &opener.0 {
+                OpenerKind::Outside(key) => key,
+                OpenerKind::Session(key) => return Ok(vec![key.clone()]),
+                OpenerKind::Here { .. } => continue,
             };
             for esk in self.sealed_keys() {
                 match open_outside(esk, key) {
@@ -913,7 +988,7 @@ impl<'a> Sealed<'a> {
         let here = || {
             openers.iter().filter_map(|opener| match &opener.0 {
                 OpenerKind::Here { key, password } => Some((&**key, password)),
-                OpenerKind::Outside(_) => None,
+                OpenerKind::Outside(_) | OpenerKind::Session(_) => None,
             })
         };
         let mut message = self.0;

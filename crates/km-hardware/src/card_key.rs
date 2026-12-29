@@ -3,6 +3,7 @@
 use crate::card::{CardError, CardSource, OpenCard, Pin, Slot};
 use km_pgp::PublicKey as Certificate;
 use km_pgp::message::{MessageError, Opener, Signer};
+use km_pgp::remote::find_part;
 use openpgp_card::Card;
 use openpgp_card::state::{Open, Transaction};
 use openpgp_card_rpgp::CardSlot;
@@ -33,25 +34,6 @@ impl fmt::Debug for CardKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "CardKey({:X})", self.public.fingerprint())
     }
-}
-
-/// The part of a key with this fingerprint, in the form that cards work with.
-fn find_part(key: &Certificate, part: &str) -> Option<PublicKey> {
-    if format!("{:X}", key.primary_key.fingerprint()) == part {
-        return Some(key.primary_key.clone());
-    }
-    let subkey = key
-        .public_subkeys
-        .iter()
-        .find(|subkey| format!("{:X}", subkey.key.fingerprint()) == part)?;
-    let inner = pgp::packet::PubKeyInner::new(
-        subkey.key.version(),
-        subkey.key.algorithm(),
-        subkey.key.created_at(),
-        None,
-        subkey.key.public_params().clone(),
-    );
-    PublicKey::from_inner(inner.ok()?).ok()
 }
 
 impl CardKey {

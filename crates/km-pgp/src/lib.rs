@@ -8,6 +8,7 @@ pub mod gnupg;
 pub mod info;
 pub mod key;
 pub mod message;
+pub mod remote;
 pub mod store;
 mod transfer;
 
