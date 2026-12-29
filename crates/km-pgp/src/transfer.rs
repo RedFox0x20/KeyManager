@@ -3,12 +3,13 @@
 use crate::edit::{SecretHalf, has_locked, has_open};
 use crate::info::hex;
 use crate::key::KeyError;
+use crate::numbers::normalise;
 use pgp::armor::Dearmor;
 use pgp::composed::{PublicOrSecret, SignedKeyDetails, SignedPublicKey, SignedSecretKey};
 use pgp::packet::{Packet, PacketParser, Signature, SignatureType};
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::{BufReader, Read};
+use zeroize::Zeroizing;
 
 /// Contents of a key file.
 #[derive(Debug, Default)]
@@ -45,23 +46,27 @@ fn blocks(data: &[u8]) -> Vec<&[u8]> {
 pub fn read(data: &[u8]) -> Contents {
     let mut contents = Contents::default();
     for block in blocks(data) {
+        // Large enough from the start, so that no copy of a secret is left behind.
+        let mut binary = Zeroizing::new(Vec::new());
         let bytes = if block.starts_with(ARMOR) {
-            let mut bytes = Vec::new();
-            if let Err(error) = Dearmor::new(BufReader::new(block)).read_to_end(&mut bytes) {
+            binary.reserve(block.len());
+            if let Err(error) = Dearmor::new(BufReader::new(block)).read_to_end(&mut binary) {
                 contents.problems.push(error.into());
                 continue;
             }
-            Cow::Owned(bytes)
+            &binary[..]
         } else {
-            Cow::Borrowed(block)
+            block
         };
-        if let Some(Ok(Packet::Signature(signature))) = PacketParser::new(&bytes[..]).next() {
+        let normal = normalise(bytes);
+        let bytes = normal.as_ref().map_or(bytes, |normal| &normal[..]);
+        if let Some(Ok(Packet::Signature(signature))) = PacketParser::new(bytes).next() {
             if signature.typ() == Some(SignatureType::KeyRevocation) {
                 contents.revocations.push(signature);
             }
             continue;
         }
-        match PublicOrSecret::from_bytes_many(&bytes[..]) {
+        match PublicOrSecret::from_bytes_many(bytes) {
             Ok(keys) => {
                 for key in keys {
                     match key {

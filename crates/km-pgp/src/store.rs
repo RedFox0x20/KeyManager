@@ -288,7 +288,7 @@ impl KeyStore {
 
     fn load_file(path: &Path) -> Result<Option<PublicOrSecret>, StoreError> {
         let data = match std::fs::read(path) {
-            Ok(data) => data,
+            Ok(data) => zeroize::Zeroizing::new(data),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(StoreError::io(path)(e)),
         };

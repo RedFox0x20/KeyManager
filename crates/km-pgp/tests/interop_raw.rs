@@ -4,8 +4,9 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use km_pgp::raw::{Encrypted, Numbers, Part, RawKey, parts};
+use km_pgp::store::KeyStore;
 use km_testkit::{Sandbox, have_tools};
-use pgp::composed::{Deserializable, SignedSecretKey};
+use pgp::composed::SignedSecretKey;
 
 const CURVES: [&str; 6] = [
     "ed25519/cv25519",
@@ -38,17 +39,9 @@ fn generate(sandbox: &Sandbox, algorithm: &str) -> SignedSecretKey {
     let add = format!("--passphrase EMPTY --quick-add-key {id} {encrypt} encr never");
     gpg(sandbox, &add, b"");
     let secret = gpg(sandbox, &format!("--export-secret-keys {id}"), b"");
-    match SignedSecretKey::from_bytes(&secret[..]) {
-        Ok(key) => key,
-        // The library cannot read a key of `GnuPG` without a passphrase if the
-        // secret number begins with a zero. That is one in 256 keys on a curve.
-        Err(error) if error.to_string().contains("Invalid checksum") => {
-            let delete = format!("--delete-secret-and-public-key {id}");
-            gpg(sandbox, &delete, b"");
-            generate(sandbox, algorithm)
-        }
-        Err(error) => panic!("{algorithm}: {error}"),
-    }
+    let store = KeyStore::new(sandbox.path().join("store"));
+    store.import(&secret).unwrap();
+    store.secret_key(id).unwrap()
 }
 
 /// The keygrips that `GnuPG` shows.
