@@ -35,7 +35,8 @@ fails. At the end, run `keymanager agent stop`.
    second time, it asks for nothing.
 5. Type a wrong PIN once: the window opens again and names the tries that are left.
 6. `keymanager encrypt FILE -r test@example.org` and `keymanager decrypt` work without the PIN.
-7. `ssh-add -L` lists the authentication key. Log in to a server with it.
+   The agent asks once whether to allow it, since this is another use.
+7. `ssh-add -L` lists the authentication key. Log in to a server with it, after the same question.
 8. With a touch policy on the card, a window says when to touch it, and closes afterwards.
 9. `gpg --card-status` works right after a signature, so the agent let go of the card.
 10. Pull the card out and sign: the message says that the card is missing. Plug it in again:
