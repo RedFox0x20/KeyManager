@@ -11,12 +11,11 @@ directory=$(cd "${1:?usage: checksums.sh DIRECTORY}" && pwd)
 if command -v cargo-cyclonedx > /dev/null; then
   cargo cyclonedx --manifest-path "$root/apps/keymanager/Cargo.toml" --format json --all \
     --override-filename keymanager.cdx
-  # It writes one file for every member of the workspace.
   # Where the source code was on this computer is nobody's business.
   sed "s|$root|/source|g" "$root/apps/keymanager/keymanager.cdx.json" \
     > "$directory/keymanager.cdx.json"
-  rm "$root/apps/keymanager/keymanager.cdx.json"
-  rm -f "$root"/crates/*/keymanager.cdx.json
+  # It writes one file for every member of the workspace.
+  rm "$root"/{apps,crates}/*/keymanager.cdx.json
 fi
 
 cd "$directory"
