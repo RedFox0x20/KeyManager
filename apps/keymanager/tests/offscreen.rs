@@ -42,6 +42,23 @@ fn window_is_drawn_without_a_display() {
 }
 
 #[test]
+fn step_scrolls_to_what_is_out_of_sight() {
+    let home = tempfile::tempdir().unwrap();
+    // The section is far down in the sidebar, and the label only on its page.
+    let steps = ["click:Settings", "click:Restore default appearance"];
+    render(home.path(), &steps).assert().success();
+}
+
+#[test]
+fn click_on_something_covered_is_an_error() {
+    let home = tempfile::tempdir().unwrap();
+    let steps = ["key:Ctrl+K", "click:Settings"];
+    let output = render(home.path(), &steps).assert().failure();
+    let errors = String::from_utf8_lossy(&output.get_output().stderr).into_owned();
+    assert!(errors.contains("covers it"), "{errors}");
+}
+
+#[test]
 fn unknown_label_is_an_error() {
     let home = tempfile::tempdir().unwrap();
     render(home.path(), &["click:Nothing"]).assert().failure();
