@@ -52,6 +52,8 @@ impl Pebble {
                 .env("PEBBLE_VA_NOSLEEP", "1")
                 // Every order has to prove its names again.
                 .env("PEBBLE_AUTHZREUSE", "0")
+                // By default it refuses some requests at random.
+                .env("PEBBLE_WFE_NONCEREJECT", "0")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
