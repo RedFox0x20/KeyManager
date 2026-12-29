@@ -467,6 +467,7 @@ mod tests {
     mod walk;
     mod wiring;
 
+    use super::super::commands::Shortcut;
     use super::*;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
@@ -1125,7 +1126,9 @@ mod tests {
         let state = harness.state();
         assert!(state.palette.is_none(), "the old shortcut reacted");
         let chosen = &state.content.shared.settings.shortcuts;
-        assert_eq!(chosen.get("encrypt").map(String::as_str), Some("Ctrl+K"));
+        // The text names the command key on macOS, so compare its meaning.
+        let recorded = chosen.get("encrypt").and_then(|text| Shortcut::parse(text));
+        assert_eq!(recorded, Shortcut::parse("Ctrl+K"));
         assert!(
             harness
                 .query_by_label_contains("also used for: Encrypt")
