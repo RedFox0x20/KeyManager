@@ -41,8 +41,8 @@ fn check(authority: &Authority, trusted: &Trusted, chain: &[&str]) -> Signature 
     let chain = String::from_utf8(chain).unwrap();
     let signer = Signer::new(&chain, &authority.key("alice")).unwrap();
     let message = sign(&signer, MESSAGE, Placement::Attached, now()).unwrap();
-    let mut signed = verify(&message, None, trusted, now()).unwrap();
-    signed.signatures.remove(0)
+    let mut verified = verify(&message, None, trusted, now()).unwrap();
+    verified.signatures.remove(0)
 }
 
 #[test]

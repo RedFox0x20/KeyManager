@@ -585,7 +585,8 @@ mod tests {
     fn different_key_for_a_known_person_is_reported() {
         let (_dir, mut book) = book();
         let old = ContactKey::open_pgp(&"A".repeat(40), "file");
-        assert!(book.add_key("anna", old.clone()).unwrap().others.is_empty());
+        let added = book.add_key("anna", old.clone()).unwrap();
+        assert_eq!(added.others, Vec::<ContactKey>::new());
         book.set_trust("anna", &old.id, Trust::Verified).unwrap();
         let again = book.add_key("anna", old.clone()).unwrap();
         assert_eq!((again.new, again.key.trust), (false, Trust::Verified));

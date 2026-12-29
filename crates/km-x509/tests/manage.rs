@@ -464,13 +464,14 @@ fn request_gets_a_certificate_only_for_what_the_issuer_allows() {
     assert!(inspect::request(&request).unwrap().signature_valid);
     let allowed = template(&["www.example.org"], Usage::Client);
     let issuer = ours.open("issuer");
-    let issued = manage::sign_request(&ours.store, "theirs", &issuer, &allowed, &request).unwrap();
+    let certificate =
+        manage::sign_request(&ours.store, "theirs", &issuer, &allowed, &request).unwrap();
     let info = find(&ours.store, "theirs").unwrap();
     assert_eq!(info.entry.private, PrivatePart::Missing);
     let usages = info.certificate.unwrap().usages;
     assert!(usages.contains(&"client".to_owned()) && !usages.contains(&"server".to_owned()));
 
-    let certificates = inspect::read_certificates(issued.chain.as_bytes()).unwrap();
+    let certificates = inspect::read_certificates(certificate.chain.as_bytes()).unwrap();
     manage::complete_request(&theirs.store, "web", certificates.clone()).unwrap();
     assert_eq!(find(&theirs.store, "web").unwrap().kind, Kind::Certificate);
     let again = manage::complete_request(&theirs.store, "web", certificates);

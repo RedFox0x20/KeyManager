@@ -146,8 +146,8 @@ fn openssl_reads_all_kinds_of_names_and_uses() {
     for (usage, name, purpose, option) in cases {
         for &algorithm in CertAlgorithm::SIGNING {
             let key = generate_key(algorithm).unwrap();
-            let issued = issuer.issue(&template(&[name], usage), &key).unwrap();
-            sandbox.write("cert.pem", issued.chain);
+            let certificate = issuer.issue(&template(&[name], usage), &key).unwrap();
+            sandbox.write("cert.pem", certificate.chain);
             let command = |purpose| {
                 format!("verify -x509_strict -purpose {purpose} -CAfile root.pem {option} cert.pem")
             };
@@ -177,8 +177,8 @@ fn openssl_honours_our_revocation_list() {
                 passphrase: None,
             };
             let template = template(&["a.example.org"], Usage::Server);
-            let issued = manage::create_certificate(&store, &key, Some(&issuer), &template);
-            sandbox.write(&format!("{name}.pem"), issued.unwrap().chain);
+            let certificate = manage::create_certificate(&store, &key, Some(&issuer), &template);
+            sandbox.write(&format!("{name}.pem"), certificate.unwrap().chain);
         }
         let bad = inspect::read_certificates(store.get("bad").unwrap().chain.as_bytes()).unwrap();
         let list = manage::revoke(&store, &issuer, &bad[0], Reason::KeyCompromise, 30).unwrap();
@@ -247,9 +247,9 @@ fn openssl_accepts_our_requests_and_we_accept_theirs() {
         assert!(info.signature_valid, "{kind} {digest}");
         assert_eq!(info.names, ["b.example.org"]);
         let allowed = template(&["b.example.org"], Usage::Server);
-        let issued = issuer.issue_for_request(&allowed, &request);
-        let issued = issued.unwrap_or_else(|error| panic!("{kind}: {error}"));
-        sandbox.write("theirs.pem", issued.chain);
+        let certificate = issuer.issue_for_request(&allowed, &request);
+        let certificate = certificate.unwrap_or_else(|error| panic!("{kind}: {error}"));
+        sandbox.write("theirs.pem", certificate.chain);
         let verify = "verify -x509_strict -purpose sslserver -CAfile root.pem theirs.pem";
         assert!(accepts(&sandbox, verify), "{kind}");
         let from_key = openssl(&sandbox, "pkey -in their.key -pubout");

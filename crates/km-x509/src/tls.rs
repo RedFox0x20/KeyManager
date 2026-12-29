@@ -347,7 +347,7 @@ fn start_tls(stream: &mut (impl Read + Write), start: Start) -> io::Result<()> {
     }
 }
 
-fn explain(address: String, error: io::Error) -> CheckError {
+fn explain(address: String, error: &io::Error) -> CheckError {
     let cause = error
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<TlsError>());
@@ -491,17 +491,14 @@ fn judge(
     }
     let is_trusted = trust == Ok(Trust::Trusted);
     match trust {
-        Ok(Trust::Trusted) => {}
         Ok(Trust::Unknown) => problems.push(explain_unknown(chain, end)),
         Ok(Trust::Expired) if is_current && end.is_valid_at(now) => {
             problems.push("The certificate of an authority above it has expired.".to_owned());
         }
-        Ok(Trust::Expired) => {}
-        Ok(Trust::Revoked(reason)) => {
-            problems.push(format!("The certificate must not be used: {reason}."));
-        }
+        // The dates were compared above.
         Ok(Trust::Refused(_)) if now < end.not_before => {}
-        Ok(Trust::Refused(reason)) => {
+        Ok(Trust::Trusted | Trust::Expired) => {}
+        Ok(Trust::Revoked(reason) | Trust::Refused(reason)) => {
             problems.push(format!("The certificate must not be used: {reason}."));
         }
         Err(reason) => problems.push(reason),
@@ -514,15 +511,14 @@ fn judge(
     (is_trusted && is_named && end.is_valid_at(now), problems)
 }
 
-/// Connects to a server and describes what it finds.
-///
-/// # Errors
-/// Fails when there is no encrypted connection at all. Everything that is
-/// wrong with the certificate is in the report instead.
-pub fn check(target: &Target, options: &Options<'_>) -> Result<Report, CheckError> {
+/// Connects to a server. Returns the connection, which is closed already, and
+/// the certificates that the server sent.
+fn shake_hands(
+    target: &Target,
+    name: &ServerName<'static>,
+    provider: &Arc<CryptoProvider>,
+) -> Result<(ClientConnection, Vec<Certificate>), CheckError> {
     let address = target.to_string();
-    let name = ServerName::try_from(target.host.clone())
-        .map_err(|_| CheckError::Address(target.host.clone()))?;
     let mut stream = connect(target).map_err(|reason| CheckError::Connect {
         address: address.clone(),
         reason,
@@ -531,7 +527,6 @@ pub fn check(target: &Target, options: &Options<'_>) -> Result<Report, CheckErro
         address: address.clone(),
         reason: error.to_string(),
     })?;
-    let provider = new_provider();
     let recorder = Arc::new(Recorder {
         provider: provider.clone(),
         chain: Mutex::default(),
@@ -550,7 +545,7 @@ pub fn check(target: &Target, options: &Options<'_>) -> Result<Report, CheckErro
     while connection.is_handshaking() {
         connection
             .complete_io(&mut stream)
-            .map_err(|error| explain(address.clone(), error))?;
+            .map_err(|error| explain(address.clone(), &error))?;
     }
     connection.send_close_notify();
     // The answer is complete, so it does not matter whether this arrives.
@@ -565,23 +560,52 @@ pub fn check(target: &Target, options: &Options<'_>) -> Result<Report, CheckErro
         address: address.clone(),
         reason: error.to_string(),
     })?;
+    Ok((connection, chain))
+}
+
+/// Asks whoever the user wants to rely on about the certificates.
+fn ask_trust(
+    chain: &[Certificate],
+    end: &Certificate,
+    name: &ServerName<'_>,
+    provider: &Arc<CryptoProvider>,
+    options: &Options<'_>,
+) -> (Result<Trust, String>, Revocation) {
+    let trusted = options.trusted;
+    if !options.system {
+        let (trust, revocation) = check_trust(end, chain, trusted, Purpose::Server, options.now);
+        return (Ok(trust), revocation);
+    }
+    let revocation = trusted.revocation(end, chain, options.now);
+    // Being revoked counts even if the system could not be asked.
+    let trust = match (
+        &revocation,
+        system_trust(chain, name, provider, options.now),
+    ) {
+        (Revocation::Revoked(reason), Err(_)) => Ok(Trust::Revoked(reason.clone())),
+        (revocation, trust) => trust.map(|trust| apply(revocation, trust)),
+    };
+    (trust, revocation)
+}
+
+/// Connects to a server and describes what it finds.
+///
+/// # Errors
+/// Fails when there is no encrypted connection at all. Everything that is
+/// wrong with the certificate is in the report instead.
+pub fn check(target: &Target, options: &Options<'_>) -> Result<Report, CheckError> {
+    let address = target.to_string();
+    let name = ServerName::try_from(target.host.clone())
+        .map_err(|_| CheckError::Address(target.host.clone()))?;
+    let provider = new_provider();
+    let (connection, chain) = shake_hands(target, &name, &provider)?;
     let Some(end) = chain.first() else {
-        return Err(failed(TlsError::NoCertificatesPresented));
+        return Err(CheckError::Handshake {
+            address,
+            reason: TlsError::NoCertificatesPresented.to_string(),
+        });
     };
-    let (trust, revocation) = if options.system {
-        let revocation = options.trusted.revocation(end, &chain, options.now);
-        let trust = system_trust(&chain, &name, &provider, options.now);
-        // Being revoked counts even if the system could not be asked.
-        let trust = match (&revocation, trust) {
-            (Revocation::Revoked(reason), Err(_)) => Ok(Trust::Revoked(reason.clone())),
-            (revocation, trust) => trust.map(|trust| apply(revocation, trust)),
-        };
-        (trust, revocation)
-    } else {
-        let trusted = options.trusted;
-        let (trust, revocation) = check_trust(end, &chain, trusted, Purpose::Server, options.now);
-        (Ok(trust), revocation)
-    };
+    let (trust, revocation) = ask_trust(&chain, end, &name, &provider, options);
     let (is_trusted, problems) = judge(&chain, end, &name, trust, options);
 
     let version = connection.protocol_version();

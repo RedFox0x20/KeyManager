@@ -300,7 +300,7 @@ mod tests {
         for host in ["web", "WEB.example.ts.net.", "100.64.0.1", "fd7a::1"] {
             assert_eq!(network.find(host).len(), 1, "{host}");
         }
-        assert!(network.find("web.example.org").is_empty());
+        assert_eq!(network.find("web.example.org"), Vec::<&Device>::new());
     }
 
     #[test]
@@ -327,7 +327,7 @@ mod tests {
     fn entries_without_a_login_are_left_out() {
         let vpn = peer("vpn", "").replace("example.ts.net", "mullvad.ts.net");
         let guest = peer("guest", r#", "ShareeNode": true"#);
-        assert!(network(true, &[vpn, guest]).devices.is_empty());
+        assert_eq!(network(true, &[vpn, guest]).devices, Vec::<Device>::new());
     }
 
     #[test]

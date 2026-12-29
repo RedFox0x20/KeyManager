@@ -3,7 +3,7 @@
 //! The document keeps every line exactly as written. An edit changes only the
 //! lines it has to, so comments, order and unknown options survive.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::ops::Range;
 
 /// Options that may appear several times, each adding a value.
@@ -593,6 +593,7 @@ pub fn to_home_manager(document: &Document) -> String {
         Some((global, rest)) => (global.settings.as_slice(), rest),
         None => (&[][..], &[][..]),
     };
+    // Writing to a string cannot fail, so the results below do not matter.
     let mut out = String::from("programs.ssh = {\n  enable = true;\n");
 
     let is_include = |s: &&Setting| s.option.eq_ignore_ascii_case("include");
@@ -603,7 +604,7 @@ pub fn to_home_manager(document: &Document) -> String {
         .map(|path| nix_string(&path))
         .collect();
     if !includes.is_empty() {
-        out += &format!("  includes = [ {} ];\n", includes.join(" "));
+        let _ = writeln!(out, "  includes = [ {} ];", includes.join(" "));
     }
     let overrides: Vec<_> = global.iter().filter(|s| !is_include(s)).cloned().collect();
     if !overrides.is_empty() {
@@ -635,13 +636,13 @@ pub fn to_home_manager(document: &Document) -> String {
             .filter(|(_, earlier)| section.scope.overlaps(earlier))
             .map(|(name, _)| nix_string(name))
             .collect();
-        out += &format!("    {} = ", nix_string(&name));
+        let _ = write!(out, "    {} = ", nix_string(&name));
         if !earlier.is_empty() {
-            out += &format!("lib.hm.dag.entryAfter [ {} ] ", earlier.join(" "));
+            let _ = write!(out, "lib.hm.dag.entryAfter [ {} ] ", earlier.join(" "));
         }
         out += "{\n";
         if duplicate {
-            out += &format!("      header = {};\n", nix_string(&header));
+            let _ = writeln!(out, "      header = {};", nix_string(&header));
         }
         push_settings(&mut out, &section.settings, "      ");
         out += "    };\n";
@@ -669,7 +670,8 @@ fn push_settings(out: &mut String, settings: &[Setting], indent: &str) {
         } else {
             values[0].clone()
         };
-        *out += &format!("{indent}{} = {value};\n", setting.option);
+        // Writing to a string cannot fail.
+        let _ = writeln!(out, "{indent}{} = {value};", setting.option);
         done.push(key);
     }
 }

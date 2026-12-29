@@ -609,7 +609,7 @@ fn algorithm_name(algorithm: &AlgorithmAttributes) -> String {
             Curve::NistP521r1 => "NIST P-521".to_owned(),
             other => format!("{other:?}"),
         },
-        _ => "unknown algorithm".to_owned(),
+        AlgorithmAttributes::Unknown(_) => "unknown algorithm".to_owned(),
     }
 }
 

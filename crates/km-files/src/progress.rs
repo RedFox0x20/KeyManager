@@ -24,9 +24,15 @@ impl Progress {
     /// The finished part between 0 and 1, or `None` if the size is unknown.
     #[must_use]
     pub fn fraction(&self) -> Option<f32> {
+        // A power of two that an `f32` holds exactly, and finer than any screen.
+        const PARTS: u16 = 1 << 15;
+
         let total = self.0.total.load(Ordering::Relaxed);
         let done = self.0.done.load(Ordering::Relaxed);
-        (total > 0).then(|| (done as f64 / total as f64).min(1.0) as f32)
+        // More can be done than was announced, if a file grew in the meantime.
+        let parts = (u128::from(done) * u128::from(PARTS)).checked_div(total.into())?;
+        let parts = u16::try_from(parts).map_or(PARTS, |parts| parts.min(PARTS));
+        Some(f32::from(parts) / f32::from(PARTS))
     }
 
     /// Makes the work fail at its next step.
@@ -110,5 +116,16 @@ mod tests {
         assert_eq!(progress.fraction(), Some(0.5));
         progress.cancel();
         assert!(reader.read_exact(&mut [0; 2]).is_err());
+    }
+
+    #[test]
+    fn progress_never_exceeds_the_whole() {
+        let progress = Progress::default();
+        progress.expect(1);
+        progress
+            .reader(&[0; 9][..])
+            .read_exact(&mut [0; 9])
+            .unwrap();
+        assert_eq!(progress.fraction(), Some(1.0));
     }
 }

@@ -238,8 +238,8 @@ pub fn create_certificate(
     if let Some(issuer) = issuer.filter(|_| !key.algorithm.can_sign()) {
         store.check_free(key.name)?;
         let pair = kem::KeyPair::generate(key.algorithm)?;
-        let issued = issuer.issue_for_encryption(template, &pair)?;
-        return key.save(store, &pair.to_pkcs8()?, issued);
+        let certificate = issuer.issue_for_encryption(template, &pair)?;
+        return key.save(store, &pair.to_pkcs8()?, certificate);
     }
     key.create(store, |pair| match issuer {
         Some(issuer) => issuer.issue(template, pair),
@@ -288,9 +288,9 @@ pub fn sign_request(
     request: &[u8],
 ) -> Result<Issued, CertError> {
     store.check_free(name)?;
-    let issued = issuer.issue_for_request(template, request)?;
-    store.add(name, &issued.chain, None, None)?;
-    Ok(issued)
+    let certificate = issuer.issue_for_request(template, request)?;
+    store.add(name, &certificate.chain, None, None)?;
+    Ok(certificate)
 }
 
 /// The names of a request that a certificate can have, for a template.

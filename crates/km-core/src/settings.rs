@@ -150,6 +150,9 @@ impl Default for ActivityLog {
 /// Our own agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+// Every combination of these choices is valid, so an enum could rule out no
+// mistake. It would only change the format of the user's settings file.
+#[expect(clippy::struct_excessive_bools, reason = "independent settings")]
 pub struct Agent {
     /// Minutes after which it forgets a key that was added without a time of
     /// its own. Zero means that it keeps the key until it stops.

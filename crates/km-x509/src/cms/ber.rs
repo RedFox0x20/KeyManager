@@ -38,6 +38,12 @@ impl<'a> Node<'a> {
     }
 }
 
+enum Length {
+    Known(usize),
+    /// The contents go on until a mark.
+    Marked,
+}
+
 struct Reader<'a> {
     input: &'a [u8],
 }
@@ -65,20 +71,19 @@ impl<'a> Reader<'a> {
         self.take(length)
     }
 
-    /// The length, or `None` inside if the end is marked instead.
-    fn length(&mut self) -> Option<Option<usize>> {
+    fn length(&mut self) -> Option<Length> {
         let first = self.byte()?;
         if first < INDEFINITE {
-            return Some(Some(first.into()));
+            return Some(Length::Known(first.into()));
         }
         if first == INDEFINITE {
-            return Some(None);
+            return Some(Length::Marked);
         }
         let bytes = self.take((first & 0x7f).into())?;
         let length = bytes.iter().try_fold(0_usize, |length, &byte| {
             length.checked_mul(256)?.checked_add(byte.into())
         })?;
-        Some(Some(length))
+        Some(Length::Known(length))
     }
 
     fn node(&mut self, depth: usize) -> Option<Node<'a>> {
@@ -88,7 +93,7 @@ impl<'a> Reader<'a> {
         let tag = self.tag()?;
         let is_constructed = tag.first()? & CONSTRUCTED != 0;
         let nodes = match self.length()? {
-            Some(length) => {
+            Length::Known(length) => {
                 let value = self.take(length)?;
                 if !is_constructed {
                     let body = Body::Value(value);
@@ -101,7 +106,7 @@ impl<'a> Reader<'a> {
                 }
                 nodes
             }
-            None if is_constructed => {
+            Length::Marked if is_constructed => {
                 let mut nodes = Vec::new();
                 while self.input.get(..2)? != [0, 0] {
                     nodes.push(self.node(depth + 1)?);
@@ -109,7 +114,7 @@ impl<'a> Reader<'a> {
                 self.take(2)?;
                 nodes
             }
-            None => return None,
+            Length::Marked => return None,
         };
         Some(join_strings(tag, nodes))
     }
@@ -161,7 +166,9 @@ fn write_length(length: usize, output: &mut Vec<u8>) {
             let bytes = length.to_be_bytes();
             let start = bytes.iter().position(|&b| b != 0).unwrap_or(0);
             let bytes = &bytes[start..];
-            output.push(INDEFINITE | bytes.len() as u8);
+            // The first byte counts the others. A `usize` has 8 at most, so the
+            // count never reaches the highest bit.
+            output.push(bytes.iter().fold(INDEFINITE, |first, _| first + 1));
             output.extend_from_slice(bytes);
         }
     }
@@ -221,6 +228,19 @@ mod tests {
             0x24, 0x80, 0x24, 0x80, 0x04, 1, 1, 0, 0, 0x04, 1, 2, 0, 0, b'\n',
         ];
         assert_eq!(to_der(&nested).unwrap(), [4, 2, 1, 2]);
+    }
+
+    #[test]
+    fn long_values_count_the_bytes_of_their_length() {
+        for (size, head) in [
+            (127, &[4, 127][..]),
+            (128, &[4, 0x81, 128]),
+            (256, &[4, 0x82, 1, 0]),
+            (65_536, &[4, 0x83, 1, 0, 0]),
+        ] {
+            let expected = [head, &vec![7; size]].concat();
+            assert_eq!(to_der(&expected).unwrap(), expected);
+        }
     }
 
     #[test]

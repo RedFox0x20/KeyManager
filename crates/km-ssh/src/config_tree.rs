@@ -406,13 +406,13 @@ impl Tree {
         } else {
             let unknown = names.iter().filter(|(_, uses)| !**uses);
             let unknown: Vec<_> = unknown.map(|(name, _)| name.clone()).collect();
-            let named = hosts_with_key(client, &unknown, &key.path)?;
-            for name in named.found {
+            let checked = hosts_with_key(client, &unknown, &key.path)?;
+            for name in checked.found {
                 names.insert(name, true);
             }
             let others = hosts_with_key(client, &[OTHER_HOST.to_owned()], &key.path)?;
             unresolved.extend(describe_failures(
-                named.failed.into_iter().chain(others.failed),
+                checked.failed.into_iter().chain(others.failed),
             ));
             if !others.found.is_empty() && !names_open_key {
                 let text = "OpenSSH tries this key for every host without a key of its own";

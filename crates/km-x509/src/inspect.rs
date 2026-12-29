@@ -307,7 +307,7 @@ fn shown_name(name: &GeneralName) -> String {
     }
 }
 
-fn key_usages(usage: &KeyUsage) -> Vec<String> {
+fn key_usages(usage: KeyUsage) -> Vec<String> {
     let all = [
         (usage.digital_signature(), "digital signature"),
         (usage.non_repudiation(), "non-repudiation"),
@@ -357,7 +357,7 @@ impl Extensions {
                         .names
                         .extend(names.general_names.iter().map(shown_name));
                 }
-                ParsedExtension::KeyUsage(usage) => found.usages.extend(key_usages(usage)),
+                ParsedExtension::KeyUsage(usage) => found.usages.extend(key_usages(*usage)),
                 ParsedExtension::ExtendedKeyUsage(usage) => found.usages.extend(purposes(usage)),
                 ParsedExtension::BasicConstraints(constraints) => {
                     found.authority = constraints.ca;

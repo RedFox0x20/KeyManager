@@ -73,7 +73,7 @@ fn age_reads_our_files_and_we_read_its_files() {
         );
 
         for size in SIZES {
-            let data: Vec<u8> = (0..size).map(|n| (n % 251) as u8).collect();
+            let data: Vec<u8> = (0..251).cycle().take(size).collect();
             let armor = size % 2 == 0;
             let audience = Audience::Recipients(recipients.to_vec());
             let mut file = Vec::new();

@@ -215,6 +215,9 @@ pub fn contents(part: &[u8]) -> Option<Vec<u8>> {
 
 /// Writes a mail whose contents are inside of the message, so that they can be
 /// read only with software for S/MIME.
+///
+/// # Errors
+/// Fails when this is no message in DER format, or a damaged one.
 pub fn write(message: &[u8]) -> Result<String, CmsError> {
     let smime_type = match kind(message).ok_or(CmsError::Unreadable)? {
         Kind::Signed => "signed-data",

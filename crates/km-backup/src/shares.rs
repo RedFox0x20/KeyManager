@@ -91,8 +91,8 @@ pub struct SetId([u8; 4]);
 
 impl fmt::Display for SetId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [a, b, c, d] = self.0;
-        write!(f, "{a:02X}{b:02X}-{c:02X}{d:02X}")
+        let [first, second, third, fourth] = self.0;
+        write!(f, "{first:02X}{second:02X}-{third:02X}{fourth:02X}")
     }
 }
 
@@ -321,6 +321,7 @@ pub fn combine(shares: &[Share]) -> Result<SecretString, ShareError> {
 mod tests {
     use super::*;
     use crate::passphrase::generate;
+    use std::fmt::Write as _;
 
     /// All ways to choose some of the shares.
     fn subsets(shares: &[Share]) -> impl Iterator<Item = Vec<Share>> + '_ {
@@ -432,10 +433,12 @@ mod tests {
         for share in &shares {
             let code = share.to_text().expose_secret().to_lowercase();
             let (start, end) = code.split_at(20);
-            text += &format!(
-                "Share {}\n{start}\n  {end}\n\nKeep it safe.\n",
+            writeln!(
+                text,
+                "Share {}\n{start}\n  {end}\n\nKeep it safe.",
                 share.number()
-            );
+            )
+            .unwrap();
         }
         let found: Result<Vec<_>, _> = read_all(&text).into_iter().collect();
         assert_eq!(found.unwrap(), shares);

@@ -77,13 +77,20 @@ fn used_a_key(log: &str) -> bool {
     partial || last.is_none_or(|line| line.contains("using \"publickey\""))
 }
 
+/// Whether `ssh` still runs.
+enum Status {
+    Running,
+    /// The exit code, which is missing if a signal ended it.
+    GaveUp(Option<i32>),
+}
+
 /// What became of an attempt to log in.
 struct Attempt {
     child: Child,
     lines: Receiver<String>,
     log: String,
-    /// The exit code, if `ssh` gave up, and `None` while the login lasts.
-    code: Option<Option<i32>>,
+    /// Running means that the server has let us in.
+    status: Status,
 }
 
 /// Starts `ssh -v -N`, and waits until the server has let us in or `ssh` gives
@@ -101,7 +108,7 @@ fn attempt(command: &mut Command, visible: bool) -> io::Result<Attempt> {
         child,
         lines: follow(stderr),
         log: String::new(),
-        code: None,
+        status: Status::Running,
     };
     while let Ok(line) = attempt.lines.recv() {
         attempt.log.push_str(&line);
@@ -115,7 +122,7 @@ fn attempt(command: &mut Command, visible: bool) -> io::Result<Attempt> {
             let _ = io::stderr().write_all(line.as_bytes());
         }
     }
-    attempt.code = Some(attempt.child.wait()?.code());
+    attempt.status = Status::GaveUp(attempt.child.wait()?.code());
     Ok(attempt)
 }
 
@@ -123,7 +130,7 @@ fn attempt(command: &mut Command, visible: bool) -> io::Result<Attempt> {
 /// if `ssh` gave up, and all messages.
 pub(crate) fn try_login(command: &mut Command) -> io::Result<(Option<i32>, String)> {
     let mut attempt = attempt(command, false)?;
-    if let Some(code) = attempt.code {
+    if let Status::GaveUp(code) = attempt.status {
         return Ok((code, attempt.log));
     }
     // This connection would stay open for ever.
@@ -219,7 +226,7 @@ impl Login {
         let mut command = Command::new("ssh");
         command.args(["-v", "-N"]).args(first);
         let attempt = attempt(&mut command, visible)?;
-        if let Some(code) = attempt.code {
+        if let Status::GaveUp(code) = attempt.status {
             let messages = TestReport::parse(code, &attempt.log).messages;
             return Err(SessionError::Login(messages));
         }

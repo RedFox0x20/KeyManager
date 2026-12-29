@@ -7,6 +7,7 @@ use km_files::Error;
 use km_files::age::{Identity, Opener, Sealed};
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use std::path::Path;
 
 /// The library accepts these on purpose, because old versions of rage wrote such
@@ -47,7 +48,10 @@ fn check(name: &str, vector: &[u8]) {
         "success" => {
             let output = result.unwrap_or_else(|error| panic!("{name}: {error}"));
             let hash = Sha256::digest(&output);
-            let hash: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+            let hash = hash.iter().fold(String::new(), |mut text, byte| {
+                write!(text, "{byte:02x}").unwrap();
+                text
+            });
             assert_eq!(hash, payload, "{name}");
         }
         "no match" => assert!(

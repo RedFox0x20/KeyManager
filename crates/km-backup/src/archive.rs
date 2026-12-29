@@ -11,6 +11,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
@@ -88,6 +89,9 @@ fn io_error(path: &Path) -> impl FnOnce(io::Error) -> BackupError {
     move |source| BackupError::Io { path, source }
 }
 
+// Taking the error itself lets this function be handed to `map_err` directly.
+// It only turns the error into text, so the ownership has no other effect.
+#[expect(clippy::needless_pass_by_value, reason = "used with `map_err`")]
 fn damaged(error: impl ToString) -> BackupError {
     BackupError::Damaged(error.to_string())
 }
@@ -226,7 +230,11 @@ fn mode(metadata: &std::fs::Metadata) -> u32 {
 
 fn hash(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    digest.iter().fold(String::new(), |mut text, byte| {
+        // Writing to a string cannot fail.
+        let _ = write!(text, "{byte:02x}");
+        text
+    })
 }
 
 /// Whether this is the path of the provided settings in a backup.
@@ -271,15 +279,17 @@ fn read_file(path: &Path, size: u64) -> io::Result<Zeroizing<Vec<u8>>> {
 /// Whether a file only makes processes wait for each other.
 fn is_lock(folder: &str, name: &str, path: &Path) -> bool {
     folder.split('/').next() == Some("data")
-        && name.ends_with(".lock")
+        // Exactly this spelling, because all our locks have it and any other
+        // file belongs in the backup.
+        && name.rsplit_once('.').is_some_and(|(_, ending)| ending == "lock")
         && path.metadata().is_ok_and(|m| m.is_file() && m.len() == 0)
 }
 
 impl Collection {
-    fn skip(&mut self, path: &Path, reason: impl ToString) {
+    fn skip(&mut self, path: &Path, reason: impl Into<String>) {
         self.skipped.push(Skipped {
             path: path.to_owned(),
-            reason: reason.to_string(),
+            reason: reason.into(),
         });
     }
 
@@ -325,7 +335,7 @@ impl Collection {
             // Deleted in the meantime.
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
-                self.skip(path, error);
+                self.skip(path, error.to_string());
                 return Ok(());
             }
         };
@@ -336,7 +346,7 @@ impl Collection {
             }
             return match self.folder(name, path) {
                 Err(BackupError::Io { path, source }) => {
-                    self.skip(&path, source);
+                    self.skip(&path, source.to_string());
                     Ok(())
                 }
                 result => result,
@@ -353,7 +363,7 @@ impl Collection {
         let contents = match read_file(path, metadata.len()) {
             Ok(contents) => contents,
             Err(error) => {
-                self.skip(path, error);
+                self.skip(path, error.to_string());
                 return Ok(());
             }
         };

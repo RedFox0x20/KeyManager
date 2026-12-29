@@ -123,13 +123,19 @@ impl CardSource for SimulatedCards {
     }
 }
 
-/// Which PINs were given since the card was plugged in.
+/// What happened since the card was plugged in.
 #[derive(Debug, Clone, Copy, Default)]
 struct Session {
+    verified: Verified,
+    terminated: bool,
+}
+
+/// Which PINs were given. The first one is for a single signature.
+#[derive(Debug, Clone, Copy, Default)]
+struct Verified {
     signing: bool,
     user: bool,
     admin: bool,
-    terminated: bool,
 }
 
 struct SimulatedCard {
@@ -293,7 +299,10 @@ impl Applet<'_> {
             (0x2A, 0x80, 0x86) => self.decrypt(data),
             (0x88, 0, 0) => self.log_in(data),
             (0xE6, 0, 0) => self.terminate(),
-            (0x44, 0, 0) => self.activate(),
+            (0x44, 0, 0) => {
+                self.activate();
+                Ok(Vec::new())
+            }
             _ => Err(UNKNOWN_COMMAND),
         }
     }
@@ -372,16 +381,16 @@ impl Applet<'_> {
 
     fn verify(&mut self, pin: u8, data: &[u8]) -> Reply {
         let flag = match pin {
-            0x81 => &mut self.session.signing,
-            0x82 => &mut self.session.user,
-            _ => &mut self.session.admin,
+            0x81 => &mut self.session.verified.signing,
+            0x82 => &mut self.session.verified.user,
+            _ => &mut self.session.verified.admin,
         };
         *flag = false;
         self.check_pin(usize::from(pin == 0x83), |pin| pin.as_bytes() == data)?;
         match pin {
-            0x81 => self.session.signing = true,
-            0x82 => self.session.user = true,
-            _ => self.session.admin = true,
+            0x81 => self.session.verified.signing = true,
+            0x82 => self.session.verified.user = true,
+            _ => self.session.verified.admin = true,
         }
         Ok(Vec::new())
     }
@@ -404,7 +413,11 @@ impl Applet<'_> {
     }
 
     fn need_admin(&self) -> Result<(), u16> {
-        self.session.admin.then_some(()).ok_or(NOT_SATISFIED)
+        self.session
+            .verified
+            .admin
+            .then_some(())
+            .ok_or(NOT_SATISFIED)
     }
 
     fn unblock(&mut self, new: &[u8]) -> Reply {
@@ -475,7 +488,7 @@ impl Applet<'_> {
 
     fn sign(&mut self, data: &[u8]) -> Reply {
         // Each signature needs the PIN again.
-        if !std::mem::take(&mut self.session.signing) {
+        if !std::mem::take(&mut self.session.verified.signing) {
             return Err(NOT_SATISFIED);
         }
         let secret = self.card.keys[0].secret.ok_or(NOT_FOUND)?;
@@ -484,7 +497,7 @@ impl Applet<'_> {
     }
 
     fn log_in(&self, data: &[u8]) -> Reply {
-        if !self.session.user {
+        if !self.session.verified.user {
             return Err(NOT_SATISFIED);
         }
         let secret = self.card.keys[2].secret.ok_or(NOT_FOUND)?;
@@ -492,7 +505,7 @@ impl Applet<'_> {
     }
 
     fn decrypt(&self, data: &[u8]) -> Reply {
-        if !self.session.user {
+        if !self.session.verified.user {
             return Err(NOT_SATISFIED);
         }
         let secret = self.card.keys[1].secret.ok_or(NOT_FOUND)?;
@@ -506,18 +519,17 @@ impl Applet<'_> {
     }
 
     fn terminate(&mut self) -> Reply {
-        if !self.session.admin && self.card.tries != [0, 0] {
+        if !self.session.verified.admin && self.card.tries != [0, 0] {
             return Err(NOT_SATISFIED);
         }
         self.session.terminated = true;
         Ok(Vec::new())
     }
 
-    fn activate(&mut self) -> Reply {
+    fn activate(&mut self) {
         if self.session.terminated {
             *self.card = Contents::new(self.card.serial);
             *self.session = Session::default();
         }
-        Ok(Vec::new())
     }
 }

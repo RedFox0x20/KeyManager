@@ -147,6 +147,7 @@ mod tests {
         let text = "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n";
         std::fs::write(dir.path().join("old"), text).unwrap();
         assert_eq!(unlisted_keys(dir.path()).unwrap(), ["old"]);
-        assert!(unlisted_keys(&dir.path().join("none")).unwrap().is_empty());
+        let unlisted = unlisted_keys(&dir.path().join("none")).unwrap();
+        assert_eq!(unlisted, Vec::<String>::new());
     }
 }

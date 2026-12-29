@@ -83,6 +83,9 @@ impl Default for Sandbox {
 
 impl Sandbox {
     /// Creates an empty home directory only the current user can open.
+    ///
+    /// # Panics
+    /// Panics when the directory cannot be created.
     #[must_use]
     pub fn new() -> Self {
         // Kept short: gpg-agent puts sockets here, and their paths are limited
@@ -98,6 +101,9 @@ impl Sandbox {
     }
 
     /// Writes a file that only the owner can read and returns its path.
+    ///
+    /// # Panics
+    /// Panics when the file cannot be written.
     pub fn write(&self, name: &str, contents: impl AsRef<[u8]>) -> PathBuf {
         let path = self.path().join(name);
         std::fs::write(&path, contents).unwrap();
@@ -110,6 +116,9 @@ impl Sandbox {
     }
 
     /// Prepares a command that sees only this home directory.
+    ///
+    /// # Panics
+    /// Panics when the tool is not on `PATH`.
     #[must_use]
     pub fn command(&self, tool: &str) -> Command {
         let program = find_tool(tool).unwrap_or_else(|| panic!("{tool} not found"));
@@ -128,6 +137,9 @@ impl Sandbox {
     }
 
     /// Runs a tool with the given standard input.
+    ///
+    /// # Panics
+    /// Panics when the tool is missing or cannot be started.
     pub fn run<S: AsRef<OsStr>>(&self, tool: &str, args: &[S], stdin: &[u8]) -> Output {
         let mut child = self
             .command(tool)

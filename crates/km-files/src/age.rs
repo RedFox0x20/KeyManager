@@ -629,7 +629,7 @@ mod tests {
 
     #[test]
     fn change_anywhere_is_noticed() {
-        let data: Vec<u8> = (0..200_000_u32).map(|n| n as u8).collect();
+        let data: Vec<u8> = (0..=u8::MAX).cycle().take(200_000).collect();
         for &algorithm in Algorithm::ALL {
             let key = Identity::generate(algorithm);
             let audience = Audience::Recipients(vec![key.recipient()]);

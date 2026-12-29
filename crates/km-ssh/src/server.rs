@@ -87,10 +87,9 @@ fn expand(pattern: &str, home: &str, user: &str) -> String {
         match letters.next() {
             Some('h') => path.push_str(home),
             Some('u') => path.push_str(user),
-            Some('%') => path.push('%'),
+            Some('%') | None => path.push('%'),
             // Such as the numeric ID of the user, which we do not know.
             Some(other) => path.extend(['%', other]),
-            None => path.push('%'),
         }
     }
     if path.starts_with('/') {
@@ -332,6 +331,13 @@ mod tests {
     }
 
     #[test]
+    fn placeholders_are_replaced_and_unknown_ones_kept() {
+        let path = expand("/keys/%u%%h/%U%", "/home/me", "me");
+        assert_eq!(path, "/keys/me%h/%U%");
+        assert_eq!(expand("%h/keys", "/home/me", "me"), "/home/me/keys");
+    }
+
+    #[test]
     fn instructions_name_the_place() {
         let settings = "AuthorizedKeysFile /etc/ssh/keys/%u";
         let text = account(settings).instructions("web", KEY);
@@ -352,7 +358,7 @@ mod tests {
             .output()
             .unwrap();
         let found = parse(&String::from_utf8(output.stdout).unwrap()).unwrap();
-        assert!(!found.user.is_empty());
+        assert_ne!(found.user, "");
         assert_eq!(found.is_nixos, Path::new("/etc/NIXOS").exists());
         assert_eq!(parse("Welcome\n"), None);
     }

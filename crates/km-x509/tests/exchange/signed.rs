@@ -222,13 +222,14 @@ fn signed_mail_is_exchanged_with_openssl() {
                  {options}"
             ));
             let found = mail::read(&mail).unwrap();
-            let signed = verify(&found.message, found.content.as_deref(), &trusted, now()).unwrap();
+            let verified =
+                verify(&found.message, found.content.as_deref(), &trusted, now()).unwrap();
             assert_eq!(
-                signed.signatures[0].verdict,
+                verified.signatures[0].verdict,
                 Verdict::Trusted,
                 "{name} {options}"
             );
-            let text = mail::contents(&signed.content.or(found.content).unwrap()).unwrap();
+            let text = mail::contents(&verified.content.or(found.content).unwrap()).unwrap();
             assert_eq!(
                 String::from_utf8(text)
                     .unwrap()
@@ -302,9 +303,9 @@ fn trusting_a_certificate_does_not_extend_its_purpose() {
         authorities: vec![authority.certificate("server")],
         ..Trusted::default()
     };
-    let signed = verify(&message, None, &trusted, now()).unwrap();
-    let Verdict::Invalid(reason) = &signed.signatures[0].verdict else {
-        panic!("{signed:?}");
+    let verified = verify(&message, None, &trusted, now()).unwrap();
+    let Verdict::Invalid(reason) = &verified.signatures[0].verdict else {
+        panic!("{verified:?}");
     };
     assert!(reason.contains("meant for another purpose"), "{reason}");
 }

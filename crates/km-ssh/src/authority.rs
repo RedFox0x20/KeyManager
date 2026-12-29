@@ -784,7 +784,11 @@ impl Authorities {
         let records = Revoked::read(&directory)?.for_openssh();
         let describe = |list: &[u8]| {
             let hash = Sha256::digest(list);
-            let hash: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+            let hash = hash.iter().fold(String::new(), |mut text, byte| {
+                // Writing to a string cannot fail.
+                let _ = write!(text, "{byte:02x}");
+                text
+            });
             format!("list {hash}\n{}\n{records}", authority.key.public_key)
         };
         if let (Ok(list), Ok(old)) = (std::fs::read(&path), std::fs::read_to_string(&source))

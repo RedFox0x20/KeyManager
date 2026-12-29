@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use km_core::algorithm::Strength;
 use minisign::{ErrorKind, KeyAlgorithm, KeyPair, PError, SecretKeyBox, SignatureBox};
 use secrecy::{ExposeSecret, SecretString};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::io::{Read, Seek};
 use std::path::PathBuf;
 use zeroize::Zeroizing;
@@ -19,11 +19,11 @@ const SIGNATURE_COMMENT: &str = "signature from minisign secret key";
 
 fn id(number: &[u8]) -> String {
     // Shown with the last byte first, as minisign does.
-    number
-        .iter()
-        .rev()
-        .map(|byte| format!("{byte:02X}"))
-        .collect()
+    number.iter().rev().fold(String::new(), |mut text, byte| {
+        // Writing to a string cannot fail.
+        let _ = write!(text, "{byte:02X}");
+        text
+    })
 }
 
 /// Kinds of minisign keys.

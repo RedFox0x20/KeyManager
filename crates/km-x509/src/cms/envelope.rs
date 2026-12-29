@@ -59,7 +59,8 @@ const ECDH_SHA384: ObjectIdentifier = oid("1.3.132.1.11.2");
 const ECDH_SHA512: ObjectIdentifier = oid("1.3.132.1.11.3");
 
 /// Length of the authentication code of AES-GCM.
-const TAG: usize = 16;
+const TAG: u8 = 16;
+/// Length of the key for the contents.
 const KEY: usize = 32;
 
 type Secret = Zeroizing<Vec<u8>>;
@@ -173,8 +174,9 @@ impl Recipient {
         let own = PrivateKey::generate(algorithm).map_err(failed)?;
         let public = own.compute_public_key().map_err(failed)?;
         let wrap = plain(AES256_WRAP);
-        let info = shared_info(&wrap, None, KEY)?;
-        let kek = shared_key(&own, &self.public, &SHA256, &info, KEY)?;
+        let length = wrap_length(&wrap)?;
+        let info = shared_info(&wrap, None, length)?;
+        let kek = shared_key(&own, &self.public, &SHA256, &info, length)?;
         let originator = OriginatorPublicKey {
             algorithm: AlgorithmIdentifierOwned {
                 oid: EC,
@@ -239,14 +241,15 @@ impl Recipient {
             .encapsulate()
             .map_err(|_| CmsError::Failed("encrypt with the ML-KEM key"))?;
         let wrap = plain(AES256_WRAP);
-        let kek = kem_key(secret.as_ref(), &wrap, KEY, None)?;
+        let length = wrap_length(&wrap)?;
+        let kek = kem_key(secret.as_ref(), &wrap, length, None)?;
         let info = KemRecipientInfo {
             version: CmsVersion::V0,
             rid: RecipientIdentifier::IssuerAndSerialNumber(self.id.clone()),
             kem: plain(oid),
             kem_ct: OctetString::new(ciphertext.as_ref())?,
             kdf: plain(HKDF_WITH_SHA256),
-            kek_length: KEY as u16,
+            kek_length: length,
             ukm: None,
             wrap,
             encrypted_key: OctetString::new(wrap_key(&kek, key)?)?,
@@ -316,12 +319,12 @@ fn agreement_algorithm(curve: ObjectIdentifier) -> Result<&'static agreement::Al
 fn shared_info(
     wrap: &AlgorithmIdentifierOwned,
     extra: Option<OctetString>,
-    length: usize,
+    length: u16,
 ) -> Result<Vec<u8>, CmsError> {
     let info = SharedInfo {
         key_info: wrap.clone(),
         entity: extra,
-        bits: OctetString::new((length as u32 * 8).to_be_bytes())?,
+        bits: OctetString::new((u32::from(length) * 8).to_be_bytes())?,
     };
     Ok(info.to_der()?)
 }
@@ -332,8 +335,9 @@ fn shared_key(
     other: &[u8],
     hash: &'static digest::Algorithm,
     info: &[u8],
-    length: usize,
+    length: u16,
 ) -> Result<Secret, CmsError> {
+    let length = usize::from(length);
     let other = UnparsedPublicKey::new(own.algorithm(), other);
     agree(own, other, CmsError::CannotOpen, |secret| {
         let mut key = Zeroizing::new(Vec::with_capacity(length + hash.output_len()));
@@ -379,7 +383,8 @@ fn unwrap_key(wrapping: &[u8], key: &[u8]) -> Result<Secret, CmsError> {
     Ok(output)
 }
 
-fn wrap_length(wrap: &AlgorithmIdentifierOwned) -> Result<usize, CmsError> {
+/// Length in bytes of the key that wraps another one.
+fn wrap_length(wrap: &AlgorithmIdentifierOwned) -> Result<u16, CmsError> {
     match wrap.oid {
         AES128_WRAP => Ok(16),
         AES256_WRAP => Ok(32),
@@ -399,15 +404,16 @@ impl KeyType for Length {
 fn kem_key(
     secret: &[u8],
     wrap: &AlgorithmIdentifierOwned,
-    length: usize,
+    length: u16,
     ukm: Option<OctetString>,
 ) -> Result<Secret, CmsError> {
     let info = CmsOriForKemOtherInfo {
         wrap: wrap.clone(),
-        kek_length: length as u16,
+        kek_length: length,
         ukm,
     }
     .to_der()?;
+    let length = usize::from(length);
     let mut key = Zeroizing::new(vec![0; length]);
     Salt::new(HKDF_SHA256, &[])
         .extract(secret)
@@ -507,7 +513,7 @@ pub fn encrypt(
         CmsVersion::V0
     };
     let recip_infos = RecipientInfos::try_from(infos)?;
-    let mut data = Zeroizing::new(Vec::with_capacity(content.len() + TAG));
+    let mut data = Zeroizing::new(Vec::with_capacity(content.len() + usize::from(TAG)));
     data.extend_from_slice(content);
     let failed = |_| CmsError::Failed("encrypt");
     match cipher {
@@ -522,7 +528,7 @@ pub fn encrypt(
                 .map_err(failed)?;
             let parameters = GcmParameters {
                 nonce: OctetString::new(&nonce[..])?,
-                tag_length: TAG as u8,
+                tag_length: TAG,
             };
             let message = AuthEnvelopedData {
                 version: CmsVersion::V0,
@@ -544,10 +550,10 @@ pub fn encrypt(
         }
         Cipher::Older => {
             let iv = random::<16>();
-            let context = EncryptionContext::Iv128(FixedLength::from(&*iv));
+            let start = EncryptionContext::Iv128(FixedLength::from(&*iv));
             UnboundCipherKey::new(&AES_256, &key[..])
                 .and_then(PaddedBlockEncryptingKey::cbc_pkcs7)
-                .and_then(|key| key.less_safe_encrypt(&mut *data, context))
+                .and_then(|key| key.less_safe_encrypt(&mut *data, start))
                 .map_err(failed)?;
             let message = EnvelopedData {
                 version,
@@ -728,7 +734,7 @@ fn unwrap_ml_kem(info: &KemRecipientInfo, key: &[u8]) -> Result<Secret, CmsError
         )));
     }
     let length = wrap_length(&info.wrap)?;
-    if usize::from(info.kek_length) != length {
+    if info.kek_length != length {
         return Err(CmsError::Unreadable);
     }
     let expanded = expanded_key(oid, private.private_key.as_bytes())
@@ -841,7 +847,7 @@ impl Envelope {
                 let parameters: GcmParameters =
                     parameters.decode_as().map_err(|_| CmsError::Unreadable)?;
                 // A shorter code would make it easier to guess one.
-                if tag.len() != TAG || usize::from(parameters.tag_length) != TAG {
+                if tag.len() != usize::from(TAG) || parameters.tag_length != TAG {
                     return Err(CmsError::Unsupported(
                         "a shortened authentication code".to_owned(),
                     ));

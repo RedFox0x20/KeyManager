@@ -212,7 +212,7 @@ mod tests {
         let without = |number: usize| -> String {
             let lines = typed.lines().enumerate();
             let lines = lines.filter(|(index, _)| index + 1 != number);
-            lines.map(|(_, line)| format!("{line}\n")).collect()
+            lines.flat_map(|(_, line)| [line, "\n"]).collect()
         };
         assert_eq!(
             read_listing(&without(5)).unwrap_err(),

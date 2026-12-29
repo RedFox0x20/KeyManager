@@ -2,7 +2,7 @@
 
 use crate::{DiscoveryError, MAX_ANSWER};
 use km_platform::http::{self, HttpError, Transport};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::str::FromStr;
 
 /// A server that is reached through HTTPS.
@@ -107,7 +107,8 @@ pub(crate) fn encode(text: &str) -> String {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
             encoded.push(byte.into());
         } else {
-            encoded += &format!("%{byte:02X}");
+            // Writing to a string cannot fail.
+            let _ = write!(encoded, "%{byte:02X}");
         }
     }
     encoded

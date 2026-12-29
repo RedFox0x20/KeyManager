@@ -155,12 +155,13 @@ fn key_with_signing_subkey(name: &str) -> (pgp::composed::SignedSecretKey, Strin
 /// Mallory can put Anna's subkey on her own key, but not make it agree.
 #[test]
 fn subkey_is_accepted_only_with_its_own_consent() {
+    use pgp::composed::ArmorOptions;
     use pgp::packet::{KeyFlags, SignatureConfig, SignatureType, Subpacket, SubpacketData};
     use pgp::types::{KeyDetails, Password, Timestamp};
     let (anna, id) = key_with_signing_subkey(ANNA);
     let query: Query = id.parse().unwrap();
     let text = |key: &pgp::composed::SignedPublicKey| {
-        let text = key.to_armored_string(Default::default()).unwrap();
+        let text = key.to_armored_string(ArmorOptions::default()).unwrap();
         text.into_bytes()
     };
     let honest = anna.to_public_key();
@@ -204,12 +205,13 @@ fn subkey_is_accepted_only_with_its_own_consent() {
 #[test]
 fn key_without_a_name_is_explained() {
     use km_pgp::PublicKey;
+    use pgp::composed::ArmorOptions;
     let (id, text) = key(&[ANNA]);
     let mut bare = <PublicKey as pgp::composed::Deserializable>::from_string(&text)
         .unwrap()
         .0;
     bare.details.users.clear();
-    let text = bare.to_armored_string(Default::default()).unwrap();
+    let text = bare.to_armored_string(ArmorOptions::default()).unwrap();
     for query in [&*id, "anna@example.org"] {
         let (server, _requests) = serve("200 OK", text.clone().into_bytes());
         let error = keyserver::find(&server, &query.parse().unwrap()).unwrap_err();

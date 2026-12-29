@@ -621,9 +621,10 @@ pub fn retire(key: &KeyEntry) -> Result<PathBuf, RotationError> {
     };
     let first = folder.join(&key.name);
     let target = std::iter::once(first.clone())
-        .chain((2..).map(|number| with(&first, &format!(".{number}"))))
+        .chain((2..=u32::MAX).map(|number| with(&first, &format!(".{number}"))))
         .find(is_free)
-        .unwrap_or(first);
+        // Never a name that is taken: moving a key there would destroy another.
+        .ok_or_else(|| io_error(&first)(io::ErrorKind::AlreadyExists.into()))?;
     for ending in endings {
         let (from, to) = (with(&key.path, ending), with(&target, ending));
         if from.symlink_metadata().is_ok() {
