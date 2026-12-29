@@ -23,6 +23,7 @@ use km_pgp::store::{Import, KeyEntry, KeyStore, Listing, SecretPart, StoreError}
 use km_platform::paths::Paths;
 use secrecy::{ExposeSecret, SecretString};
 use std::path::PathBuf;
+use zeroize::Zeroizing;
 
 const REASONS: [(Reason, &str); 4] = [
     (Reason::Unspecified, "No reason"),
@@ -83,7 +84,7 @@ enum Dialog {
     Create(CreateForm),
     Import {
         path: String,
-        text: String,
+        text: Zeroizing<String>,
         mine: bool,
     },
     Claim(KeyEntry),
@@ -516,7 +517,7 @@ fn create_dialog(shared: &Shared) -> Dialog {
 fn import_dialog(file: Option<PathBuf>) -> Dialog {
     Dialog::Import {
         path: file.unwrap_or_default().display().to_string(),
-        text: String::new(),
+        text: Zeroizing::default(),
         mine: false,
     }
 }
@@ -731,7 +732,7 @@ fn describe_import(import: &Import) -> String {
 fn import(
     ui: &mut Ui,
     path: &mut String,
-    text: &mut String,
+    text: &mut Zeroizing<String>,
     mine: &mut bool,
     places: &Places,
 ) -> Action {
@@ -742,7 +743,7 @@ fn import(
     text_field(ui, "File", path, "/path/to/key.asc");
     let caption = ui.label("Or paste the key here");
     ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
-        let field = egui::TextEdit::multiline(text)
+        let field = egui::TextEdit::multiline(&mut **text)
             .code_editor()
             .desired_rows(6)
             .desired_width(f32::INFINITY);
@@ -756,10 +757,10 @@ fn import(
         (_, true) => {
             let (store, mine) = (places.store.clone(), *mine);
             let path = PathBuf::from(path.trim());
-            let text = zeroize::Zeroizing::new(std::mem::take(text));
+            let text = std::mem::take(text);
             run_import(ui, places, mine, move || {
                 if text.trim().is_empty() {
-                    let data = std::fs::read(&path).map(zeroize::Zeroizing::new);
+                    let data = std::fs::read(&path).map(Zeroizing::new);
                     let data = data.map_err(|source| StoreError::Io { path, source })?;
                     store.import(&data)
                 } else {
