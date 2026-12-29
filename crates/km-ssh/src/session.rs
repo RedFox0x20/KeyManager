@@ -59,6 +59,7 @@ fn explanation(messages: &str) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct Client {
     config: Option<PathBuf>,
+    port: Option<u16>,
 }
 
 impl Client {
@@ -74,7 +75,15 @@ impl Client {
     pub fn with_config(path: impl Into<PathBuf>) -> Self {
         Self {
             config: Some(path.into()),
+            port: None,
         }
+    }
+
+    /// Connects to this port instead of the one in the configuration.
+    #[must_use]
+    pub const fn with_port(mut self, port: Option<u16>) -> Self {
+        self.port = port;
+        self
     }
 
     pub(crate) fn arguments(&self, host: &str) -> Result<Vec<OsString>, SessionError> {
@@ -82,6 +91,9 @@ impl Client {
         let mut arguments = Vec::new();
         if let Some(config) = &self.config {
             arguments.extend(["-F".into(), config.into()]);
+        }
+        if let Some(port) = self.port {
+            arguments.extend(["-p".into(), port.to_string().into()]);
         }
         arguments.extend(["--".into(), host.into()]);
         Ok(arguments)

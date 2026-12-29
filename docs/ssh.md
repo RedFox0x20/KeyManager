@@ -21,6 +21,15 @@ on both sides. For older servers, create an Ed25519 key as well.
 *Hosts* lists the servers in your SSH configuration. You can open a session in your
 terminal, test the login, and install a key.
 
+*Add host* sets up a server for the first time. Enter its address, choose a key, and decide
+whether to install the key there, to set up [both ways](#both-ways), and to add the server to
+your SSH configuration. None of these needs an entry in the configuration beforehand. On the
+command line, use the address, and `--port` if it is not the usual one:
+
+    keymanager ssh host deploy-key me@server.example.org --port 2222 --key id_work --both-ways
+
+A server that is not added to the configuration does not appear in the list later.
+
     keymanager ssh host list
     keymanager ssh host deploy-key server --key id_work
     keymanager ssh host test server
@@ -30,7 +39,8 @@ The test also tells whether the connection uses a post-quantum key exchange.
 ### Both ways
 
 With *Set up both ways* in *Hosts*, or the option `--both-ways`, your account on the host can
-also log in to this computer. For a Tailscale device, choose it in the form of *Set up*.
+also log in to this computer. For a new host, choose it in the form of *Add host*, or of
+*Set up* for a Tailscale device.
 
     keymanager ssh host deploy-key server --key id_work --both-ways
 

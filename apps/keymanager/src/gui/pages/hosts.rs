@@ -1,10 +1,12 @@
 //! Hosts from the configuration: connect, test and install keys.
 
+mod setup;
 mod tailnet;
 
 use super::ssh_keys::SshKeys;
 use super::{Page, Shared};
 use crate::cli::ssh::{client, explain};
+use crate::gui::commands::Intent;
 use crate::gui::widgets::{card, page_header, primary_button, text_field};
 use crate::gui::worker::Task;
 use crate::rotation::user_files;
@@ -32,6 +34,8 @@ pub struct Hosts {
     key_exists: bool,
     tests: BTreeMap<String, Task<Result<TestReport, String>>>,
     tailnet: tailnet::Tailnet,
+    /// The form for a host that is set up for the first time.
+    setup: Option<setup::Setup>,
 }
 
 fn load(shared: &Shared) -> Result<Vec<HostRow>, String> {
@@ -94,7 +98,14 @@ impl Hosts {
             "Hosts",
             "Sessions open in your terminal and use OpenSSH.",
         );
-        let is_requested = shared.take_request(Page::Hosts).is_some();
+        let request = shared.take_request(Page::Hosts);
+        let is_requested = request.is_some_and(|request| {
+            if request.intent == Intent::AddHost {
+                self.setup = Some(setup::Setup::new(None, &shared.paths));
+                return false;
+            }
+            true
+        });
         card(ui, "Connect", |ui| {
             let field = text_field(
                 ui,
@@ -122,6 +133,13 @@ impl Hosts {
 
         let mut names = Vec::new();
         ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(format!("{}  Add host", icon::PLUS))
+                .on_hover_text("Set up a server for the first time")
+                .clicked()
+            {
+                self.setup = Some(setup::Setup::new(None, &shared.paths));
+            }
             if ui
                 .button(format!("{}  Refresh", icon::ARROWS_CLOCKWISE))
                 .clicked()
@@ -171,7 +189,7 @@ impl Hosts {
             }
             Ok(rows) if rows.is_empty() => {
                 card(ui, "No hosts yet", |ui| {
-                    ui.label("Add the servers that you use on the page SSH config.");
+                    ui.label("Choose Add host to set up a server. It does not have to be in your SSH configuration.");
                 });
             }
             Ok(rows) => {
@@ -181,7 +199,8 @@ impl Hosts {
             }
         }
         self.rows = Some(rows);
-        self.tailnet(ui, shared, &names);
+        self.tailnet(ui, shared);
+        self.setup(ui, shared, &names);
     }
 
     fn host(&mut self, ui: &mut Ui, row: &HostRow, shared: &mut Shared) {
@@ -210,7 +229,7 @@ impl Hosts {
             .on_hover_text(format!("Allow {} to log in to this account", self.key))
             .clicked()
         {
-            install_key(shared, &self.key, host, false);
+            install_key(shared, &self.key, host, None, false);
         }
         let both_ways = egui::Button::new(format!("{}  Set up both ways", icon::ARROWS_LEFT_RIGHT));
         if ui
@@ -221,7 +240,7 @@ impl Hosts {
             ))
             .clicked()
         {
-            install_key(shared, &self.key, host, true);
+            install_key(shared, &self.key, host, None, true);
         }
     }
 
@@ -275,10 +294,14 @@ fn connect(shared: &mut Shared, host: &str) {
 }
 
 /// Installs a key on a host, and if wanted, lets the host log in here too.
-fn install_key(shared: &mut Shared, key: &str, host: &str, both_ways: bool) {
+fn install_key(shared: &mut Shared, key: &str, host: &str, port: Option<u16>, both_ways: bool) {
+    let port = port.map(|port| port.to_string());
     let mut arguments = vec!["ssh", "host", "deploy-key", "--wait"];
     if both_ways {
         arguments.push("--both-ways");
+    }
+    if let Some(port) = &port {
+        arguments.extend(["--port", port]);
     }
     arguments.extend(["--key", key, host]);
     in_terminal(shared, &arguments);

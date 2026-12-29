@@ -1,5 +1,5 @@
 //! What the command line and the graphical interface have in common when they
-//! set up devices of a Tailscale network.
+//! set up hosts, such as the devices of a Tailscale network.
 
 use crate::rotation::user_files;
 use anyhow::{Result, bail};
@@ -35,13 +35,14 @@ pub fn configured_as(files: &[TreeFile], device: &Device) -> Option<String> {
         })
 }
 
-/// A section to write for a device.
+/// A section to write for a host.
 pub struct Entry<'a> {
     /// Name in the configuration.
     pub name: &'a str,
     pub address: &'a str,
-    /// Account on the device, if not the one with the user's own name.
+    /// Account on the host, if not the one with the user's own name.
     pub user: Option<&'a str>,
+    pub port: Option<u16>,
     /// Name of the key to log in with.
     pub key: Option<&'a str>,
 }
@@ -66,9 +67,43 @@ pub struct Plan {
     pub needs_include: bool,
 }
 
+/// Checks what goes to `ssh` without the configuration.
+pub fn check_login(entry: &Entry) -> Result<()> {
+    check_host_name(entry.address)?;
+    // OpenSSH would take these for a user, a port or a placeholder.
+    if entry.address.contains(['@', '[', ']', '%']) {
+        bail!(
+            "`{}` is not an address; the user name and the port have fields of their own",
+            entry.address
+        );
+    }
+    if let Some(user) = entry.user
+        && (check_host_name(user).is_err() || user.contains(['@', ':', '[', ']', '%']))
+    {
+        bail!("`{user}` cannot be a user name");
+    }
+    Ok(())
+}
+
+/// Whether OpenSSH would not read a new section, because another program manages
+/// the main file, and it does not include the separate one for hosts.
+#[cfg(feature = "gui")]
+pub fn needs_include(paths: &Paths) -> bool {
+    ConfigFile::open(paths.ssh_config())
+        .is_ok_and(|main| main.is_managed() && !includes_hosts(&main))
+}
+
+fn includes_hosts(main: &ConfigFile) -> bool {
+    let includes = Document::parse(main.text()).includes();
+    includes
+        .iter()
+        .any(|(_, files)| files.iter().any(|f| f.ends_with("keymanager.conf")))
+}
+
 /// Adds a section to the main file, or to the separate one for hosts if another
 /// program manages the main file. Writes nothing.
 pub fn plan(paths: &Paths, entry: &Entry) -> Result<Plan> {
+    check_login(entry)?;
     check_host_name(entry.name)?;
     // OpenSSH would take these for a user, a port or a pattern.
     if entry.name.contains(['@', ':', '[', ']', '%']) {
@@ -86,11 +121,7 @@ pub fn plan(paths: &Paths, entry: &Entry) -> Result<Plan> {
     }
     let main = ConfigFile::open(paths.ssh_config())?;
     let (file, needs_include) = if main.is_managed() {
-        let includes = Document::parse(main.text()).includes();
-        let is_included = includes
-            .iter()
-            .any(|(_, files)| files.iter().any(|f| f.ends_with("keymanager.conf")));
-        (ConfigFile::open(paths.ssh_hosts())?, !is_included)
+        (ConfigFile::open(paths.ssh_hosts())?, !includes_hosts(&main))
     } else {
         (main, false)
     };
@@ -99,6 +130,9 @@ pub fn plan(paths: &Paths, entry: &Entry) -> Result<Plan> {
     document.set(entry.name, "HostName", entry.address)?;
     if let Some(user) = entry.user {
         document.set(entry.name, "User", user)?;
+    }
+    if let Some(port) = entry.port {
+        document.set(entry.name, "Port", &port.to_string())?;
     }
     if let Some(key) = entry.key {
         let key = KeyStore::new(paths.ssh()).get(key)?;
@@ -119,6 +153,7 @@ mod tests {
         name: "web",
         address: "web.example.ts.net",
         user: Some("me"),
+        port: None,
         key: None,
     };
 
@@ -137,6 +172,35 @@ mod tests {
         let section = "Host web\n  HostName web.example.ts.net\n  User me\n";
         assert!(plan.text.starts_with(section), "{}", plan.text);
         assert!(!plan.needs_include);
+    }
+
+    #[test]
+    fn port_is_written_if_it_is_known() {
+        let (_dir, paths) = home("");
+        let port = Some(2222);
+        let plan = plan(&paths, &Entry { port, ..ENTRY }).unwrap();
+        assert!(plan.text.contains("  Port 2222\n"), "{}", plan.text);
+    }
+
+    #[test]
+    fn address_must_be_nothing_else() {
+        for address in ["", "-oX", "me@web", "[::1]", "a b", "%h"] {
+            assert!(
+                check_login(&Entry { address, ..ENTRY }).is_err(),
+                "{address}"
+            );
+        }
+        for user in ["-x", "a@b", "a b"] {
+            let user = Some(user);
+            assert!(check_login(&Entry { user, ..ENTRY }).is_err(), "{user:?}");
+        }
+        assert!(
+            check_login(&Entry {
+                address: "::1",
+                ..ENTRY
+            })
+            .is_ok()
+        );
     }
 
     #[test]

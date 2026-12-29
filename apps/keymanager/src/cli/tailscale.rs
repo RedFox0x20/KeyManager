@@ -128,6 +128,7 @@ fn add(arguments: &Add, cx: &Context) -> Result<()> {
         name: arguments.name.as_deref().unwrap_or(&device.name),
         address: &device.address,
         user: arguments.user.as_deref(),
+        port: None,
         key: arguments.key.as_deref(),
     };
     let mut plan = tailnet::plan(&cx.paths, &entry)?;

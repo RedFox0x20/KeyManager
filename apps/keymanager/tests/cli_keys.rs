@@ -574,3 +574,29 @@ fn list_that_cannot_be_changed_leads_to_instructions() {
     let theirs = home.read("remote/.ssh/id_mldsa44_ed25519.pub");
     assert!(messages.contains(theirs.trim()), "{messages}");
 }
+
+#[test]
+fn host_needs_no_entry_in_the_configuration() {
+    if !have_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let (home, server) = world("", &["id"]);
+    home.ok("ssh generate next --no-passphrase");
+    // Only what is not about this host. A real user has it in the usual places.
+    let dir = home.0.path().display().to_string();
+    home.write(
+        "ssh/config",
+        &format!(
+            "IdentityFile {dir}/ssh/id\nIdentityAgent none\nHostKeyAlias test\n\
+             UserKnownHostsFile {dir}/known\nGlobalKnownHostsFile /dev/null\n"
+        ),
+    );
+    assert_eq!(home.ok("ssh host list"), "");
+    let port = server.port;
+    home.ok(&format!(
+        "ssh host deploy-key 127.0.0.1 --port {port} --key next --both-ways --yes"
+    ));
+    assert!(home.read(LIST).ends_with(&home.ok("ssh public next")));
+    let theirs = home.read("remote/.ssh/id_mldsa44_ed25519.pub");
+    assert_eq!(home.read("ssh/authorized_keys"), theirs);
+}

@@ -12,6 +12,7 @@ use std::path::PathBuf;
 pub enum Intent {
     NewSshKey,
     ImportSshKey,
+    AddHost,
     TestHost,
     IssueSshCertificate,
     InspectSshCertificate,
@@ -56,6 +57,7 @@ impl Intent {
     pub const ALL: &[Self] = &[
         Self::NewSshKey,
         Self::ImportSshKey,
+        Self::AddHost,
         Self::TestHost,
         Self::IssueSshCertificate,
         Self::InspectSshCertificate,
@@ -101,6 +103,7 @@ impl Intent {
         match self {
             Self::NewSshKey => "new-ssh-key",
             Self::ImportSshKey => "import-ssh-key",
+            Self::AddHost => "add-host",
             Self::TestHost => "test-host",
             Self::IssueSshCertificate => "issue-ssh-certificate",
             Self::InspectSshCertificate => "inspect-ssh-certificate",
@@ -146,6 +149,7 @@ impl Intent {
         match self {
             Self::NewSshKey => "New SSH key",
             Self::ImportSshKey => "Import an SSH key",
+            Self::AddHost => "Add a host",
             Self::TestHost => "Test the connection to a host",
             Self::IssueSshCertificate => "Issue an SSH certificate",
             Self::InspectSshCertificate => "Inspect an SSH certificate",
@@ -191,6 +195,7 @@ impl Intent {
     pub const fn keywords(self) -> &'static str {
         match self {
             Self::NewSshKey | Self::NewPgpKey | Self::NewCertificate => "create generate",
+            Self::AddHost => "new server setup install key both ways",
             Self::TestHost => "server login",
             Self::ImportPgpKey => "gpg",
             Self::OpenPkcs12 => "pfx p12",
@@ -222,7 +227,7 @@ impl Intent {
     pub const fn page(self) -> Page {
         match self {
             Self::NewSshKey | Self::ImportSshKey => Page::SshKeys,
-            Self::TestHost => Page::Hosts,
+            Self::AddHost | Self::TestHost => Page::Hosts,
             Self::NewSshAuthority | Self::IssueSshCertificate | Self::InspectSshCertificate => {
                 Page::SshCa
             }

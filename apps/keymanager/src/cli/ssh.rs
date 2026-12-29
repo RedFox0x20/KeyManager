@@ -131,6 +131,9 @@ pub enum Host {
         /// new key has no passphrase.
         #[arg(long)]
         both_ways: bool,
+        /// Port of the server, if not the one in the configuration
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
         /// Wait for a key press before closing
         #[arg(long, hide = true)]
         wait: bool,
@@ -549,8 +552,10 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
             host,
             key,
             both_ways,
+            port,
             wait,
         } => {
+            let client = client.with_port(*port);
             let key = keys.get(key)?;
             let result = deploy(&client, host, &key, *both_ways, cx);
             if let Err(error) = &result

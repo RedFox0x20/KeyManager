@@ -7,6 +7,7 @@ use super::*;
 const FORMS: &[(Intent, &str)] = &[
     (Intent::NewSshKey, "Create key"),
     (Intent::ImportSshKey, "Private key file"),
+    (Intent::AddHost, "Address"),
     (Intent::TestHost, "Host or user@host"),
     (Intent::IssueSshCertificate, "Inspect a certificate"),
     (Intent::InspectSshCertificate, "Inspect a certificate"),

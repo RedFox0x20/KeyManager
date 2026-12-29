@@ -1,4 +1,4 @@
-//! Devices of a Tailscale network on the page for hosts.
+//! Devices of a Tailscale network, and other new hosts, on the page for hosts.
 
 use super::*;
 use km_ssh::tailscale::Tailscale;
@@ -75,4 +75,53 @@ fn device_is_added_to_the_configuration() {
 
     open(&mut harness, Page::SshConfig);
     assert_eq!(output(&harness, "File contents"), Some(config));
+}
+
+/// The form for a new host, in a home with a key.
+fn add_host(dir: &tempfile::TempDir) -> Harness<'static, App> {
+    let paths = Paths::below(dir.path());
+    km_ssh::store::KeyStore::new(paths.ssh())
+        .generate("id", SshAlgorithm::Ed25519, "", None)
+        .unwrap();
+    let mut harness = harness(dir);
+    open(&mut harness, Page::Hosts);
+    wait_for(&mut harness, |h| shows(h, "Key to install"));
+    press(&mut harness, &format!("{}  Add host", icon::PLUS));
+    harness.run_steps(3);
+    harness
+}
+
+#[test]
+fn unknown_host_is_added_to_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = add_host(&dir);
+    assert_eq!(unnamed_controls(&harness), Vec::<String>::new());
+    type_into(&mut harness, "Address", "new.example.org");
+    type_into(&mut harness, "Port", "2222");
+    press(&mut harness, "Save");
+    wait_for(&mut harness, |h| shows(h, "new.example.org:2222"));
+    let config = std::fs::read_to_string(Paths::below(dir.path()).ssh_config()).unwrap();
+    let start = "Host new.example.org\n  HostName new.example.org\n  Port 2222\n  IdentityFile ";
+    assert!(config.starts_with(start), "{config}");
+}
+
+#[test]
+fn host_can_be_set_up_without_the_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = add_host(&dir);
+    type_into(&mut harness, "Address", "new.example.org");
+    harness
+        .get_by_role_and_label(egui::Role::CheckBox, "Add it to your SSH configuration")
+        .click();
+    harness.run_steps(3);
+    assert!(shows(
+        &harness,
+        "Nothing is written to your SSH configuration"
+    ));
+    press(&mut harness, "Set up");
+    // Reaching this point means that the terminal would have opened.
+    wait_for(&mut harness, |h| {
+        shows(h, "Opening a terminal is turned off")
+    });
+    assert!(!Paths::below(dir.path()).ssh_config().exists());
 }
