@@ -223,6 +223,18 @@ fn revocation_is_noted_even_if_the_list_cannot_be_made() {
 }
 
 #[test]
+fn damaged_certificate_is_named_and_the_others_are_listed() {
+    let home = Home::new();
+    home.ok(ISSUE);
+    std::fs::write(home.file("data/ssh-ca/work/issued/00000007.pub"), "x").unwrap();
+    let output = home.run("ssh-ca issued work");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8(output.stdout).unwrap().contains("alice"));
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(messages.contains("00000007.pub"), "{messages}");
+}
+
+#[test]
 fn certificate_is_deleted_with_its_key() {
     let home = Home::new();
     home.ok(ISSUE);

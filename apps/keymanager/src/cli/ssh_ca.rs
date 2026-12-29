@@ -677,8 +677,18 @@ pub fn withdraw(
     result
 }
 
+/// Names the files of certificates that cannot be read.
+pub fn describe_damaged(files: &[PathBuf]) -> Option<String> {
+    let names: Vec<_> = files
+        .iter()
+        .map(|file| file.display().to_string())
+        .collect();
+    (!names.is_empty()).then(|| format!("no certificate can be read from {}", names.join(", ")))
+}
+
 fn list_issued(authority: &str, authorities: &Authorities, cx: &Context) -> Result<()> {
-    let list = authorities.issued(authority)?;
+    let issued = authorities.issued(authority)?;
+    let list = issued.certificates;
     let rows: Vec<_> = list
         .iter()
         .map(|issued| row(&issued.certificate, Some(authority), issued.revoked, None))
@@ -696,7 +706,11 @@ fn list_issued(authority: &str, authorities: &Authorities, cx: &Context) -> Resu
             printable(&certificate.key_id)
         )
     });
-    cx.out.print(&rows, &text)
+    cx.out.print(&rows, &text)?;
+    match describe_damaged(&issued.damaged) {
+        Some(problem) => bail!(problem),
+        None => Ok(()),
+    }
 }
 
 fn revoke(authority: &str, wish: &Withdrawal, cx: &Context) -> Result<()> {

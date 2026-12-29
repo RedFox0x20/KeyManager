@@ -4,7 +4,8 @@ use super::parts::{Input, Source, Subject, output_box};
 use super::{Page, Shared, finish_work};
 use crate::activity::record;
 use crate::cli::ssh_ca::{
-    Order, details, end, find_key, look_up, setup_steps, state, usual_id, validity, withdraw,
+    Order, describe_damaged, details, end, find_key, look_up, setup_steps, state, usual_id,
+    validity, withdraw,
 };
 use crate::gui::commands::{Intent, Request as Started};
 use crate::gui::widgets::{
@@ -18,8 +19,8 @@ use egui_phosphor::regular as icon;
 use km_core::algorithm::SshAlgorithm;
 use km_platform::paths::Paths;
 use km_ssh::authority::{
-    Authorities, Authority, Certificate, EXTENSIONS, HOST_LIFETIME, Issued, Kind, Request,
-    USER_LIFETIME, parse_lifetime,
+    Authorities, Authority, Certificate, EXTENSIONS, HOST_LIFETIME, Issued, IssuedList, Kind,
+    Request, USER_LIFETIME, parse_lifetime,
 };
 use km_ssh::store::{KeyStore, PrivatePart, check_name};
 use secrecy::SecretString;
@@ -31,7 +32,7 @@ use std::path::{Path, PathBuf};
 struct Loaded {
     authority: Authority,
     /// Or why they cannot be read, which does not affect the other authorities.
-    issued: Result<Vec<Issued>, String>,
+    issued: Result<IssuedList, String>,
 }
 
 #[derive(Clone)]
@@ -446,10 +447,17 @@ impl SshCa {
         ui.add_space(4.0);
         ui.label(RichText::new("Issued certificates").strong());
         match &loaded.issued {
-            Ok(issued) if issued.is_empty() => {
-                ui.label("None yet.");
+            Ok(issued) => {
+                if let Some(problem) = describe_damaged(&issued.damaged) {
+                    let text = printable(&sentence(&problem));
+                    ui.colored_label(ui.visuals().warn_fg_color, text);
+                } else if issued.certificates.is_empty() {
+                    ui.label("None yet.");
+                }
+                if !issued.certificates.is_empty() {
+                    self.issued(ui, &authority.name, &issued.certificates, shared);
+                }
             }
-            Ok(issued) => self.issued(ui, &authority.name, issued, shared),
             Err(error) => {
                 ui.colored_label(ui.visuals().error_fg_color, printable(error));
             }
@@ -943,7 +951,7 @@ mod tests {
         form.public_key = "ssh-ed25519 AAAA somebody@else".to_owned();
         form.wish().unwrap().issue(&paths, "work", None).unwrap();
         let ids = || -> BTreeSet<String> {
-            let issued = store.issued("work").unwrap().into_iter();
+            let issued = store.issued("work").unwrap().certificates.into_iter();
             issued.map(|issued| issued.certificate.key_id).collect()
         };
         assert_eq!(ids(), ["alice@laptop".to_owned()].into());
@@ -960,7 +968,7 @@ mod tests {
     #[test]
     fn damaged_authority_does_not_hide_the_others() {
         let (_dir, paths) = world();
-        let record = paths.ssh_authorities().join("home/issued/00000001.pub");
+        let record = paths.ssh_authorities().join("home/revoked/key-1.pub");
         std::fs::create_dir_all(record.parent().unwrap()).unwrap();
         std::fs::write(&record, "damaged").unwrap();
         let state = load(&paths).unwrap();

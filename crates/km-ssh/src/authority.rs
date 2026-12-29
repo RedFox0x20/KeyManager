@@ -407,6 +407,15 @@ pub struct Issued {
     pub revoked: bool,
 }
 
+/// What an authority issued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssuedList {
+    /// The certificates, newest first.
+    pub certificates: Vec<Issued>,
+    /// Files in which a certificate should be, but cannot be read.
+    pub damaged: Vec<PathBuf>,
+}
+
 /// An authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Authority {
@@ -646,20 +655,24 @@ impl Authorities {
     }
 
     /// All certificates that this computer knows of an authority, newest first.
+    /// Those that cannot be read are listed apart.
     ///
     /// # Errors
-    /// Fails when there is no such authority or a file cannot be read.
-    pub fn issued(&self, name: &str) -> Result<Vec<Issued>, AuthorityError> {
+    /// Fails when there is no such authority, or it is not known what it revoked.
+    pub fn issued(&self, name: &str) -> Result<IssuedList, AuthorityError> {
         self.get(name)?;
         let directory = self.directory(name)?;
         let revoked = Revoked::read(&directory)?;
-        let mut list = Vec::new();
+        let (mut list, mut damaged) = (Vec::new(), Vec::new());
         for serial in serials(&directory.join(ISSUED))? {
             let path = directory
                 .join(ISSUED)
                 .join(format!("{}.pub", file_name(serial)));
-            let text = std::fs::read_to_string(&path).map_err(io_error(&path))?;
-            let certificate = Certificate::parse(&text)?;
+            let text = std::fs::read_to_string(&path).ok();
+            let Some(certificate) = text.and_then(|text| Certificate::parse(&text).ok()) else {
+                damaged.push(path);
+                continue;
+            };
             list.push(Issued {
                 revoked: revoked.contains(&certificate),
                 certificate,
@@ -669,7 +682,10 @@ impl Authorities {
             let certificate = &issued.certificate;
             std::cmp::Reverse((certificate.valid_after, certificate.serial))
         });
-        Ok(list)
+        Ok(IssuedList {
+            certificates: list,
+            damaged,
+        })
     }
 
     /// Whether a certificate of this authority was withdrawn, no matter which
@@ -959,7 +975,7 @@ mod tests {
                 });
             }
         });
-        let issued = authorities.issued("work").unwrap();
+        let issued = authorities.issued("work").unwrap().certificates;
         let serials: BTreeSet<_> = issued.iter().map(|i| i.certificate.serial).collect();
         assert_eq!(serials.len(), 24);
         let revoked: Vec<_> = issued.iter().filter(|i| i.revoked).collect();
@@ -1008,6 +1024,23 @@ mod tests {
         assert!(matches!(result, Err(AuthorityError::NotFromHere(_))));
         let result = authorities.revoke_key("work", "nonsense");
         assert!(matches!(result, Err(AuthorityError::NotAPublicKey)));
+    }
+
+    #[test]
+    fn damaged_certificate_does_not_hide_the_others() {
+        let (_dir, authorities) = authority(SshAlgorithm::Ed25519);
+        let good = authorities
+            .issue("work", None, &public_key(), &request(&["me"]))
+            .unwrap();
+        let damaged = authorities
+            .dir
+            .join("work")
+            .join(ISSUED)
+            .join("00000007.pub");
+        std::fs::write(&damaged, b"\xff").unwrap();
+        let list = authorities.issued("work").unwrap();
+        assert_eq!(list.certificates[0].certificate, good);
+        assert_eq!((list.certificates.len(), list.damaged), (1, vec![damaged]));
     }
 
     #[test]
