@@ -147,7 +147,7 @@ fn expired_certificates_are_told_apart() {
     let home = Home::new();
     home.issue(
         "old",
-        "ML-DSA-65",
+        "EC -pkeyopt ec_paramgen_curve:P-256",
         SIGNING,
         "-not_before 20200101000000Z -not_after 20210101000000Z",
     );
@@ -160,6 +160,20 @@ fn expired_certificates_are_told_apart() {
     assert_eq!(result.status.code(), Some(3), "{result:?}");
     let result: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(result["data"]["outcome"], "expired");
+    let summary = |result: &Value| result["data"]["signatures"][0]["summary"].to_string();
+    assert!(
+        summary(&result).contains("after it had expired"),
+        "{result}"
+    );
+    // Nobody knows when it was made without the time in it.
+    home.openssl(
+        "cms -sign -binary -noattr -in letter -signer old.pem -inkey old.key -md sha512 \
+         -outform DER -out letter.p7s",
+    );
+    let result = home.run("--json smime verify letter.p7s --ca old.pem");
+    assert_eq!(result.status.code(), Some(3), "{result:?}");
+    let result: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(summary(&result).contains("nothing says"), "{result}");
 }
 
 #[test]

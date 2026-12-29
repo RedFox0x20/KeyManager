@@ -7,7 +7,7 @@ use crate::activity;
 use crate::messages::{printable, with_extension};
 use crate::smime::{
     self as shared, NO_PROTECTION, Outcome, Report, Sealed, Stored, authorities, extension, forged,
-    now, overall, read_file, trusted, validity, without_extension,
+    overall, read_file, trusted, validity, without_extension,
 };
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
@@ -275,9 +275,7 @@ fn unlock(own: &Stored, source: &Source, cx: &Context) -> Result<Option<SecretSt
 
 fn signer(query: Option<&str>, source: &Source, cx: &Context) -> Result<(Stored, Signer)> {
     let own = shared::signing_certificate(&cx.paths, query)?;
-    if !own.certificate.is_valid_at(now()) {
-        bail!("the certificate `{}` is not valid now", own.name);
-    }
+    shared::check_signer(&cx.paths, &own.name)?;
     let passphrase = unlock(&own, source, cx)?;
     let signer = shared::signer(&cx.paths, &own.name, passphrase.as_ref())?;
     Ok((own, signer))

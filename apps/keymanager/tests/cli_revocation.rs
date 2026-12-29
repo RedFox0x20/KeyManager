@@ -502,3 +502,43 @@ fn an_unusable_time_until_the_next_list_is_refused() {
     }
     home.ok("cert crl middle --list-days 3650");
 }
+
+#[test]
+fn a_revoked_certificate_is_refused_before_a_passphrase_is_needed() {
+    let home = Home::new();
+    home.0.write("pw", "secret\n");
+    home.ok(&format!(
+        "cert issue alice --issuer middle --passphrase-file pw {ALICE}"
+    ));
+    home.fails(5, "--batch smime sign letter --certificate alice");
+    home.revoke("alice");
+    let refused = home.fails(1, "--batch smime sign letter --certificate alice");
+    assert!(refused.contains("was revoked"), "{refused}");
+}
+
+#[test]
+fn git_learns_the_start_and_the_end_of_a_signature() {
+    let home = Home::new();
+    home.issue("alice", ALICE);
+    let output = home
+        .command(
+            env!("CARGO_BIN_EXE_km-gpgsm"),
+            "--status-fd=2 -bsau alice@example.org",
+        )
+        .stdin(std::fs::File::open(home.path("letter")).unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        output
+            .stdout
+            .starts_with(b"-----BEGIN SIGNED MESSAGE-----\n")
+    );
+    // Older versions of git look for the second line only after another one.
+    let lines = String::from_utf8(output.stderr).unwrap();
+    let mut lines = lines.lines();
+    let first = lines.next().unwrap();
+    assert!(first.starts_with("[GNUPG:] BEGIN_SIGNING H"), "{first}");
+    let second = lines.next().unwrap();
+    assert!(second.starts_with("[GNUPG:] SIG_CREATED D "), "{second}");
+}

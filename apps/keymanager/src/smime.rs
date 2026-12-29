@@ -11,33 +11,14 @@ use km_x509::cms::{
     mail::Format,
 };
 use km_x509::inspect::read_revocation_lists;
+pub use km_x509::issue::now;
 use km_x509::store::{Entry, PrivatePart, Store};
 use km_x509::timestamp::Timestamp;
 use km_x509::trust::{Revocation, Trusted};
 use secrecy::SecretString;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
-
-/// The current time in seconds since 1970.
-pub fn now() -> u64 {
-    let time = SystemTime::now().duration_since(UNIX_EPOCH);
-    time.map_or(0, |time| time.as_secs())
-}
-
-/// Shows a time to the second, in the user's time zone.
-pub fn exact_time(seconds: u64) -> String {
-    let time = i64::try_from(seconds).ok();
-    time.and_then(|time| jiff::Timestamp::from_second(time).ok())
-        .map_or_else(
-            || "unknown".to_owned(),
-            |time| {
-                let time = time.to_zoned_datetime(jiff::tz::TimeZone::system());
-                time.strftime("%Y-%m-%d %H:%M:%S %Z").to_string()
-            },
-        )
-}
 
 /// What a signature or timestamp means for the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -115,7 +96,7 @@ impl Report {
             lines.push(format!("Certified addresses: {list}"));
         }
         if let Some(time) = self.time {
-            lines.push(format!("Time: {}", exact_time(time)));
+            lines.push(format!("Time: {}", dates::format_exact(time)));
         }
         if let Some(issuer) = &self.issuer {
             lines.push(format!("Issued by: {issuer}"));
@@ -217,7 +198,18 @@ fn describe(signature: &cms::Signature) -> Report {
         ),
         Verdict::Expired { when_signed: false } => (
             Outcome::Expired,
-            format!("Made with the certificate of {name} after it had expired."),
+            if signature
+                .time
+                .zip(certificate)
+                .is_some_and(|(time, own)| time > own.not_after)
+            {
+                format!("Made with the certificate of {name} after it had expired.")
+            } else {
+                format!(
+                    "Intact, but the certificate of {name} has expired, and nothing says that it \
+                     was valid when this was signed."
+                )
+            },
         ),
         Verdict::Revoked(reason) | Verdict::Invalid(reason) => (
             Outcome::Invalid,
@@ -237,7 +229,7 @@ fn describe(signature: &cms::Signature) -> Report {
 pub fn describe_timestamp(timestamp: &Timestamp) -> Report {
     let certificate = timestamp.certificate.as_ref();
     let name = name_of(certificate);
-    let time = exact_time(timestamp.time);
+    let time = dates::format_exact(timestamp.time);
     let (outcome, summary) = match &timestamp.verdict {
         Verdict::Trusted => (
             Outcome::Trusted,
@@ -458,14 +450,26 @@ pub fn check_revoked(paths: &Paths, chain: &[Certificate]) -> Result<()> {
     Ok(())
 }
 
-/// Loads a stored key for signing. Revoked certificates are refused.
-pub fn signer(paths: &Paths, name: &str, passphrase: Option<&SecretString>) -> Result<Signer> {
-    let store = store(paths);
+/// Fails if nobody would accept signatures by a stored certificate now, because
+/// it is for something else, not valid or revoked. Needs no passphrase, so it
+/// can come before the question for one.
+pub fn check_signer(paths: &Paths, name: &str) -> Result<()> {
     let chain = find(paths, name)?;
-    if let Some(Err(reason)) = chain.first().map(|own| own.check_use(Purpose::Message)) {
-        bail!("cannot sign with the certificate `{name}`: {reason}");
+    if let Some(own) = chain.first() {
+        if let Err(reason) = own.check_use(Purpose::Message) {
+            bail!("cannot sign with the certificate `{name}`: {reason}");
+        }
+        if !own.is_valid_at(now()) {
+            bail!("the certificate `{name}` is not valid now");
+        }
     }
-    check_revoked(paths, &chain)?;
+    check_revoked(paths, &chain)
+}
+
+/// Loads a stored key for signing, if [`check_signer`] allows it.
+pub fn signer(paths: &Paths, name: &str, passphrase: Option<&SecretString>) -> Result<Signer> {
+    check_signer(paths, name)?;
+    let store = store(paths);
     let key = store.load_key(name, passphrase)?;
     Ok(Signer::new(&store.get(name)?.chain, &key)?)
 }
@@ -738,5 +742,47 @@ pub fn validity(certificate: &Certificate) -> String {
         format!("expired on {end}")
     } else {
         format!("not valid before {}", dates::format(certificate.not_before))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use km_core::algorithm::CertAlgorithm;
+    use km_x509::issue::{Template, Usage};
+    use km_x509::manage::{NewKey, create_certificate};
+
+    fn paths() -> (tempfile::TempDir, Paths) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        (dir, paths)
+    }
+
+    fn create(paths: &Paths, name: &str, not_after: u64) {
+        let key = NewKey {
+            name,
+            algorithm: CertAlgorithm::EcdsaP256,
+            passphrase: None,
+        };
+        let template = Template {
+            names: vec!["alice@example.org".parse().unwrap()],
+            usages: vec![Usage::Email],
+            not_after,
+            ..Template::default()
+        };
+        create_certificate(&store(paths), &key, None, &template).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_signed_after_the_certificate_expired() {
+        let (_dir, paths) = paths();
+        let end = now() + 2;
+        create(&paths, "alice", end);
+        signer(&paths, "alice", None).unwrap();
+        while now() <= end {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let error = signer(&paths, "alice", None).err().unwrap();
+        assert!(error.to_string().contains("not valid now"), "{error}");
     }
 }

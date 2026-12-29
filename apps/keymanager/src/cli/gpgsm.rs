@@ -5,7 +5,7 @@
 
 use super::gpg::{Action, BAD_SIGNATURE, FAILURE, Options, leave_to, read_input, report};
 use crate::messages::printable;
-use crate::smime::{find_signing, now, signer, trusted};
+use crate::smime::{check_signer, find_signing, now, signer, trusted};
 use crate::{activity, prompt};
 use anyhow::{Context as _, Result, bail};
 use km_platform::paths::Paths;
@@ -32,12 +32,7 @@ fn sign(options: &Options, paths: &Paths) -> Result<ExitCode> {
         .as_deref()
         .context("name the certificate with --local-user; git takes it from user.signingkey")?;
     let own = find_signing(paths, query)?;
-    let certificate = &own.certificate;
-    let time = now();
-    if !certificate.is_valid_at(time) {
-        // Nobody would accept it.
-        bail!("the certificate `{}` is not valid now", own.name);
-    }
+    check_signer(paths, &own.name)?;
     let data = read_input()?;
     let passphrase = match own.private {
         PrivatePart::Encrypted if options.batch => bail!("the key needs a passphrase"),
@@ -45,16 +40,18 @@ fn sign(options: &Options, paths: &Paths) -> Result<ExitCode> {
         PrivatePart::Missing | PrivatePart::Unencrypted => None,
     };
     let signer = signer(paths, &own.name, passphrase.as_ref())?;
+    let time = now();
     let signature = to_armor(&sign_message(&signer, &data, Placement::Detached, time)?);
     io::stdout().write_all(signature.as_bytes())?;
     io::stdout().flush()?;
-    let line = format!(
-        "SIG_CREATED D {} {} 00 {time} {}",
-        key_number(&certificate.algorithm),
-        signer.gpg_hash(),
-        certificate.fingerprint()
+    let hash = signer.gpg_hash();
+    // Older versions of git find the second line only after another one.
+    let lines = format!(
+        "BEGIN_SIGNING H{hash}\nSIG_CREATED D {} {hash} 00 {time} {}",
+        key_number(&own.certificate.algorithm),
+        own.certificate.fingerprint()
     );
-    report(options.status, &line)?;
+    report(options.status, &lines)?;
     activity::record(paths, "Signed for git with a certificate", &own.name);
     Ok(ExitCode::SUCCESS)
 }

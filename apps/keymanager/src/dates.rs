@@ -60,23 +60,8 @@ pub fn span(time: std::time::Duration) -> String {
     }
 }
 
-/// Shows a time as a date in the user's time zone.
-pub fn format(seconds: u64) -> String {
-    i64::try_from(seconds)
-        .ok()
-        .and_then(|seconds| Timestamp::from_second(seconds).ok())
-        .map_or_else(
-            || "unknown".to_owned(),
-            |time| {
-                time.to_zoned_datetime(TimeZone::system())
-                    .date()
-                    .to_string()
-            },
-        )
-}
-
-/// Shows a time to the minute in the user's time zone.
-pub fn format_time(seconds: u64) -> String {
+/// Shows a time in the user's time zone, in the format of `strftime`.
+fn show(seconds: u64, format: &str) -> String {
     i64::try_from(seconds)
         .ok()
         .and_then(|seconds| Timestamp::from_second(seconds).ok())
@@ -84,9 +69,24 @@ pub fn format_time(seconds: u64) -> String {
             || "unknown".to_owned(),
             |time| {
                 let time = time.to_zoned_datetime(TimeZone::system());
-                time.strftime("%Y-%m-%d %H:%M").to_string()
+                time.strftime(format).to_string()
             },
         )
+}
+
+/// Shows a time as a date in the user's time zone.
+pub fn format(seconds: u64) -> String {
+    show(seconds, "%Y-%m-%d")
+}
+
+/// Shows a time to the minute in the user's time zone.
+pub fn format_time(seconds: u64) -> String {
+    show(seconds, "%Y-%m-%d %H:%M")
+}
+
+/// Shows a time to the second, and names the user's time zone.
+pub fn format_exact(seconds: u64) -> String {
+    show(seconds, "%Y-%m-%d %H:%M:%S %Z")
 }
 
 /// Shows the last day on which something can be used.
