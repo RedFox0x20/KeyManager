@@ -6,6 +6,8 @@ use crate::gui::can_open_window;
 use crate::messages::printable;
 #[cfg(not(feature = "gui"))]
 use anyhow::bail;
+#[cfg(unix)]
+use anyhow::ensure;
 use anyhow::{Context as _, Result};
 use km_agent::policy::{Approver, CardPin, Purpose, Request};
 use km_hardware::fido::ASKPASS_MARKER;
@@ -74,6 +76,8 @@ fn ask_for_openssh(question: String, only_informs: bool) -> Result<Option<Zeroiz
     #[cfg(unix)]
     if let Some(terminal) = std::env::var_os(ASKPASS_TERMINAL) {
         let mut terminal = Tty::open(terminal.as_ref())?;
+        // Another program may have begun to read there since the agent chose it.
+        ensure!(!terminal.is_busy(), "the terminal is in use");
         if only_informs {
             terminal.show(&format!("\n{question}\n"))?;
             return Ok(Some(Zeroizing::default()));
@@ -215,10 +219,13 @@ impl User {
             let mut chosen = self.chosen.lock().unwrap_or_else(PoisonError::into_inner);
             // The user said so, perhaps because the desktop is out of sight.
             match chosen.as_ref().map(Chosen::open) {
-                Some(Ok(terminal)) => return Some(Place::Chosen(terminal)),
+                Some(Ok(terminal)) if !terminal.is_busy() => {
+                    return Some(Place::Chosen(terminal));
+                }
                 // It was closed. Its name may go to another one.
                 Some(Err(_)) => *chosen = None,
-                None => {}
+                // A busy one may be free again at the next question.
+                Some(Ok(_)) | None => {}
             }
         }
         has_window().then_some(Place::Window)

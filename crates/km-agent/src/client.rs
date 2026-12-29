@@ -58,6 +58,59 @@ fn open(socket: &Path) -> io::Result<Stream> {
         .open(socket);
 }
 
+/// Why the agent no longer asks in a terminal that was kept for it.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// The user pressed Ctrl+C, or the system ended this program.
+    Interrupted,
+    /// The agent stopped.
+    AgentStopped,
+}
+
+/// Lets the agent ask the user in this terminal until Ctrl+C is pressed or the
+/// agent stops. Calls `ready` once it does.
+///
+/// # Errors
+/// Fails when the agent is not running or cannot use the terminal.
+#[cfg(unix)]
+pub fn ask_in_terminal(
+    socket: &Path,
+    terminal: &Path,
+    ready: impl FnOnce(),
+) -> Result<Ended, ClientError> {
+    use tokio::io::AsyncReadExt as _;
+    use tokio::signal::unix::{SignalKind, signal};
+    let failed = |error: io::Error| ClientError::Connection(error.to_string());
+    let mut client = Client::connect(socket)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(failed)?;
+    let entered = runtime.enter();
+    // Before the agent knows the terminal, so that it always learns of the end.
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(failed)?;
+    let mut terminate = signal(SignalKind::terminate()).map_err(failed)?;
+    // Nothing is sent here. The connection closes when the agent stops.
+    let connection = open(socket).map_err(failed)?;
+    connection.set_nonblocking(true).map_err(failed)?;
+    let mut connection = tokio::net::UnixStream::from_std(connection).map_err(failed)?;
+    drop(entered);
+    client.use_terminal(Some(terminal))?;
+    ready();
+    let ended = runtime.block_on(async {
+        tokio::select! {
+            _ = interrupt.recv() => Ended::Interrupted,
+            _ = terminate.recv() => Ended::Interrupted,
+            _ = connection.read_u8() => Ended::AgentStopped,
+        }
+    });
+    if ended == Ended::Interrupted {
+        client.use_terminal(None)?;
+    }
+    Ok(ended)
+}
+
 /// A connection to our own agent.
 #[derive(Debug)]
 pub struct Client(blocking::Client<Stream>);

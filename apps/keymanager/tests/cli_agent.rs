@@ -303,11 +303,9 @@ fn agent_keeps_keys_at_the_lock_if_the_user_wants_that() {
 }
 
 /// Runs a line of shell in a terminal of its own, where `$PROGRAM` is ours.
-/// Types the passphrase when `question` appears. Returns whether it did, and
-/// what the terminal showed.
-fn run_in_terminal(home: &Home, line: &str, question: &str) -> (bool, String) {
-    let mut terminal = home.sandbox.command("script");
-    let mut terminal = terminal
+fn open_terminal(home: &Home, line: &str) -> Child {
+    home.sandbox
+        .command("script")
         .args(["-qec", line, "/dev/null"])
         .env("SHELL", "/bin/sh")
         .env("PROGRAM", env!("CARGO_BIN_EXE_keymanager"))
@@ -318,7 +316,14 @@ fn run_in_terminal(home: &Home, line: &str, question: &str) -> (bool, String) {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap()
+}
+
+/// Runs a line like [`open_terminal`] and waits for its end. Types the
+/// passphrase when `question` appears. Returns whether it did, and what the
+/// terminal showed.
+fn run_in_terminal(home: &Home, line: &str, question: &str) -> (bool, String) {
+    let mut terminal = open_terminal(home, line);
     let mut output = terminal.stdout.take().unwrap();
     let mut shown = Vec::new();
     let mut part = [0; 256];
@@ -354,13 +359,7 @@ fn agent_asks_in_the_terminal_that_the_user_chose() {
     if !have_tools(&["dbus-daemon", "script", "ssh-keygen"]) {
         return;
     }
-    let home = Home::start("");
-    home.delays.recv_timeout(PATIENCE).unwrap();
-    home.ok("ssh generate id --passphrase-file pw");
-    home.add_key();
-    home.lock_and_wait();
-    let public = home.ok("ssh public id");
-    home.sandbox.write("id.pub", public);
+    let home = home_with_forgotten_key();
     let sign = "ssh-keygen -Y sign -n git -f id.pub < pw > signature";
     // Nobody can be asked, and no terminal is taken without being told.
     let (asked, _) = run_in_terminal(&home, &format!("! {sign}"), "Passphrase:");
@@ -374,6 +373,129 @@ fn agent_asks_in_the_terminal_that_the_user_chose() {
     home.lock_and_wait();
     let (asked, _) = run_in_terminal(&home, &format!("! {sign}"), "Passphrase:");
     assert!(!asked);
+}
+
+/// An agent that forgot its only key, whose public half is in `id.pub`.
+fn home_with_forgotten_key() -> Home {
+    let home = Home::start("");
+    home.delays.recv_timeout(PATIENCE).unwrap();
+    home.ok("ssh generate id --passphrase-file pw");
+    home.add_key();
+    home.lock_and_wait();
+    let public = home.ok("ssh public id");
+    home.sandbox.write("id.pub", public);
+    home
+}
+
+#[test]
+fn agent_does_not_ask_where_a_line_editor_reads() {
+    if !have_tools(&["dbus-daemon", "script", "ssh-keygen", "stty", "tty"]) {
+        return;
+    }
+    let home = home_with_forgotten_key();
+    let sign = "ssh-keygen -Y sign -n git -f id.pub < pw > signature";
+    // The second program is what OpenSSH starts to ask for a PIN.
+    let line = format!(
+        "$PROGRAM agent terminal && stty -icanon && ! {sign} && \
+         ! KEYMANAGER_ASKPASS=1 KEYMANAGER_ASKPASS_TERMINAL=$(tty) $PROGRAM 'PIN of the key:' && \
+         echo free && stty icanon && {sign}"
+    );
+    let (asked, shown) = run_in_terminal(&home, &line, "Passphrase:");
+    // The terminal is still the chosen one when the line editor has ended.
+    assert!(asked, "{shown}");
+    let (busy, _) = shown.split_once("free").unwrap();
+    assert!(!busy.contains("Passphrase:"), "{shown}");
+    assert!(!busy.contains("PIN of the key:"), "{shown}");
+}
+
+/// A terminal in which the agent may ask until its program ends.
+struct Waiting {
+    terminal: Running,
+    shown: Receiver<String>,
+}
+
+impl Waiting {
+    fn start(home: &Home) -> Self {
+        let mut terminal = open_terminal(home, "exec $PROGRAM agent terminal --wait");
+        let mut output = terminal.stdout.take().unwrap();
+        let (sender, shown) = channel();
+        std::thread::spawn(move || {
+            let mut part = [0; 256];
+            while let Ok(length @ 1..) = output.read(&mut part) {
+                let text = String::from_utf8_lossy(&part[..length]).into_owned();
+                if sender.send(text).is_err() {
+                    break;
+                }
+            }
+        });
+        let terminal = Running(terminal);
+        let waiting = Self { terminal, shown };
+        waiting.sees("until you press Ctrl+C");
+        waiting
+    }
+
+    /// Waits until this appears. Returns everything new up to then.
+    fn sees(&self, text: &str) -> String {
+        let mut shown = String::new();
+        while !shown.contains(text) {
+            match self.shown.recv_timeout(PATIENCE) {
+                Ok(part) => shown.push_str(&part),
+                Err(error) => panic!("no {text:?} in {shown:?}: {error}"),
+            }
+        }
+        shown
+    }
+
+    fn types(&self, text: &str) {
+        let mut input = self.terminal.0.stdin.as_ref().unwrap();
+        input.write_all(text.as_bytes()).unwrap();
+    }
+}
+
+#[test]
+fn agent_asks_for_programs_elsewhere_in_a_terminal_that_waits() {
+    if !have_tools(&["dbus-daemon", "script", "ssh-keygen"]) {
+        return;
+    }
+    let home = home_with_forgotten_key();
+    let sign = || {
+        let mut command = home.sandbox.command("ssh-keygen");
+        command
+            .args(["-Y", "sign", "-n", "git", "-f", "id.pub"])
+            .env("SSH_AUTH_SOCK", home.sandbox.path().join("run/agent.sock"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        Running(command.spawn().unwrap())
+    };
+    let signs = |mut program: Running| {
+        let mut status = None;
+        home.wait_until("the program ends", || {
+            status = program.0.try_wait().unwrap();
+            status.is_some()
+        });
+        status.unwrap().success()
+    };
+
+    let waiting = Waiting::start(&home);
+    let program = sign();
+    waiting.sees("Passphrase:");
+    waiting.types("secret\n");
+    assert!(signs(program));
+
+    // Ctrl+C also ends a question that is still open.
+    home.lock_and_wait();
+    let program = sign();
+    waiting.sees("Passphrase:");
+    waiting.types("\x03");
+    let shown = waiting.sees("no longer asks");
+    assert!(!shown.contains("secret"), "{shown}");
+    assert!(!signs(program));
+    assert!(!signs(sign()), "asked in a terminal that was given back");
+
+    let waiting = Waiting::start(&home);
+    home.ok("agent stop");
+    waiting.sees("The agent has stopped");
 }
 
 #[test]

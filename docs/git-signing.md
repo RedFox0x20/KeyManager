@@ -111,6 +111,16 @@ terminal instead:
 
     keymanager agent terminal          # until you close the terminal, or `--off`
 
+This is enough for programs that you start in the same terminal, such as `ssh` and `git`. At
+the prompt of a shell, the agent does not ask, since the shell would read the passphrase. For
+questions from programs elsewhere, such as an editor or a second login, give the agent a
+terminal of its own:
+
+    keymanager agent terminal --wait   # until Ctrl+C, or until the agent stops
+
+A simple shell without line editing, such as `dash`, cannot be told apart from a program that
+waits for you. If you use one, choose its terminal only with `--wait`.
+
 Without a window or terminal to ask in, it refuses keys that need a passphrase or approval.
 
 If you already use another agent, see

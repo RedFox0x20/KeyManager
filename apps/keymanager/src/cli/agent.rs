@@ -12,12 +12,16 @@ use crate::prompt::{self, User};
 use crate::signing_setup::{CAN_BE_SWAPPED, MISSES_LOCK, describe_key, describe_other};
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
+#[cfg(unix)]
+use km_agent::client::{self, Ended};
 use km_agent::client::{Client, ClientError, HeldKey};
 use km_agent::policy::{Approval, Policy};
 use km_agent::server::{Preferences, Setup};
 use km_core::settings::{Agent as AgentSettings, Settings};
 use km_pgp::message::works_here;
 use km_pgp::store::{KeyStore, SecretPart};
+#[cfg(unix)]
+use km_platform::tty::Tty;
 use km_ssh::agent_client;
 use km_ssh::authority::certificate_for;
 use km_ssh::store::{KeyStore as SshKeyStore, PrivatePart};
@@ -87,12 +91,17 @@ pub enum Command {
     /// Ask questions in this terminal instead of a window
     ///
     /// For a text console, or a login from another computer. Ends when the
-    /// terminal is closed.
+    /// terminal is closed. Programs that you start in this terminal, such as ssh
+    /// and git, can ask here. For programs elsewhere, use --wait: at the prompt of
+    /// a shell, the agent does not ask, since the shell would read the answer.
     #[cfg(unix)]
     Terminal {
         /// Use a window again, if there is a desktop
         #[arg(long)]
         off: bool,
+        /// Stay here until Ctrl+C, for questions from programs elsewhere
+        #[arg(long, conflicts_with = "off")]
+        wait: bool,
     },
     /// Let `gpg` use this agent instead of its own
     #[cfg(unix)]
@@ -602,15 +611,22 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Join { socket } => join(socket.as_deref(), cx)?,
         Command::Leave { socket } => leave(socket, cx)?,
         #[cfg(unix)]
-        Command::Terminal { off } => {
-            let mut client = Client::connect(&socket)?;
+        Command::Terminal { off, wait } => {
             if *off {
-                client.use_terminal(None)?;
+                Client::connect(&socket)?.use_terminal(None)?;
                 cx.message("The agent no longer asks in a terminal.");
             } else {
                 let terminal = km_platform::tty::current().context("this is not a terminal")?;
-                client.use_terminal(Some(&terminal))?;
-                cx.message("The agent asks in this terminal from now on.");
+                if *wait {
+                    wait_for_questions(&socket, &terminal, cx)?;
+                } else {
+                    Client::connect(&socket)?.use_terminal(Some(&terminal))?;
+                    cx.message(
+                        "The agent asks in this terminal from now on, for programs that you start \
+                         here, such as ssh and git. For questions from programs elsewhere, use \
+                         `keymanager agent terminal --wait`.",
+                    );
+                }
             }
         }
         #[cfg(unix)]
@@ -643,6 +659,23 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         }
     }
     Ok(Exit::Success)
+}
+
+/// Keeps the terminal, so that no shell reads the answers along with the agent.
+#[cfg(unix)]
+fn wait_for_questions(socket: &Path, terminal: &Path, cx: &Context) -> Result<()> {
+    let kept = Tty::open(terminal).and_then(Tty::keep);
+    let kept = kept.context("cannot use this terminal")?;
+    let ended = client::ask_in_terminal(socket, terminal, || {
+        cx.message("The agent asks in this terminal until you press Ctrl+C.");
+    });
+    // Before the shell comes back, and also after an error.
+    drop(kept);
+    cx.message(match ended? {
+        Ended::Interrupted => "\nThe agent no longer asks in a terminal.",
+        Ended::AgentStopped => "The agent has stopped.",
+    });
+    Ok(())
 }
 
 #[cfg(test)]

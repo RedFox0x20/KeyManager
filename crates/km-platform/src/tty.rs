@@ -5,16 +5,22 @@
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::OFlags;
-use rustix::termios::{LocalModes, OptionalActions, QueueSelector, tcflush, tcgetattr, tcsetattr};
+use rustix::termios::{
+    InputModes, LocalModes, OptionalActions, QueueSelector, Termios, tcflush, tcgetattr, tcsetattr,
+};
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal as _, Read as _, Write as _};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// Longest answer, which is also the most that a terminal passes on at once.
 const LONGEST: usize = 4096;
+
+/// How often to look whether another program has taken the terminal over while a
+/// question waits for its answer.
+const LOOK: Duration = Duration::from_millis(250);
 
 /// A terminal of the user.
 #[derive(Debug)]
@@ -61,13 +67,118 @@ impl Chosen {
     }
 }
 
-/// Shows what is typed again when it goes out of use.
-struct Hidden<'a>(&'a File, rustix::termios::Termios);
+/// Whether the terminal passes on whole lines. Line editors, such as those of
+/// shells, and full-screen programs turn this off while they read.
+fn passes_lines(modes: &Termios) -> bool {
+    modes.local_modes.contains(LocalModes::ICANON)
+}
 
-impl Drop for Hidden<'_> {
+fn in_use() -> io::Error {
+    let text = "another program is reading from the terminal";
+    io::Error::new(io::ErrorKind::ResourceBusy, text)
+}
+
+/// A question in a terminal. Leaves the terminal as it was when it goes out of
+/// use.
+struct Question<'a> {
+    terminal: &'a File,
+    old: Termios,
+    /// The local modes that matter while the question is open.
+    local: LocalModes,
+    /// Whether a whole line was read.
+    answered: bool,
+}
+
+impl<'a> Question<'a> {
+    const WATCHED: LocalModes = LocalModes::ICANON
+        .union(LocalModes::ECHO)
+        .union(LocalModes::ECHONL);
+
+    /// Prepares the terminal, unless another program is reading there.
+    fn open(terminal: &'a File, hidden: bool) -> io::Result<Self> {
+        let old = tcgetattr(terminal)?;
+        if !passes_lines(&old) {
+            return Err(in_use());
+        }
+        let mut modes = old.clone();
+        modes.local_modes |= LocalModes::ISIG;
+        modes.local_modes.set(LocalModes::ECHO, !hidden);
+        // Without effect when everything is shown. It is set even so, since hardly
+        // anything else does that, which tells our modes from those of others.
+        modes.local_modes |= LocalModes::ECHONL;
+        // The Enter key sends CR, and only LF ends a line.
+        modes.input_modes |= InputModes::ICRNL;
+        modes.input_modes -= InputModes::INLCR | InputModes::IGNCR;
+        let question = Self {
+            terminal,
+            old,
+            local: modes.local_modes & Self::WATCHED,
+            answered: false,
+        };
+        tcsetattr(terminal, OptionalActions::Now, &modes)?;
+        tcflush(terminal, QueueSelector::IFlush)?;
+        Ok(question)
+    }
+
+    /// Whether no other program has changed the modes since. A shell does that
+    /// when Ctrl+C ended the program for which we ask.
+    fn is_ours(&self) -> bool {
+        tcgetattr(self.terminal).is_ok_and(|modes| modes.local_modes & Self::WATCHED == self.local)
+    }
+
+    /// Waits until something can be read. Returns whether that came in time.
+    fn wait(&self, patience: Duration) -> io::Result<bool> {
+        let start = Instant::now();
+        loop {
+            let left = patience.saturating_sub(start.elapsed());
+            let time = Timespec::try_from(left.min(LOOK)).map_err(io::Error::other)?;
+            let ready = poll(
+                &mut [PollFd::new(self.terminal, PollFlags::IN)],
+                Some(&time),
+            )?;
+            // Then the text is meant for the other program.
+            if !self.is_ours() {
+                return Err(in_use());
+            }
+            if ready > 0 || left.is_zero() {
+                return Ok(ready > 0);
+            }
+        }
+    }
+}
+
+impl Drop for Question<'_> {
+    fn drop(&mut self) {
+        // Errors do not matter: the terminal may be gone, and then nothing has to
+        // be restored.
+        if !self.answered {
+            // Otherwise the next program, often a shell, would get a part of a
+            // passphrase, show it, and write it to its history. This cannot be done
+            // together with the modes, since that would wait for a stopped terminal.
+            let _ = tcflush(self.terminal, QueueSelector::IFlush);
+        }
+        if self.is_ours() {
+            let _ = tcsetattr(self.terminal, OptionalActions::Now, &self.old);
+        }
+    }
+}
+
+/// A terminal that a program keeps in the foreground, so that nothing else reads
+/// what is typed there.
+///
+/// Going out of use, it throws away what nobody read, and restores the modes.
+/// This ends a question that is still open there.
+#[derive(Debug)]
+pub struct Kept {
+    terminal: Tty,
+    old: Termios,
+}
+
+impl Drop for Kept {
     fn drop(&mut self) {
         // The terminal may be gone, and then nothing has to be restored.
-        let _ = tcsetattr(self.0, OptionalActions::Now, &self.1);
+        let _ = tcflush(&self.terminal.0, QueueSelector::IFlush);
+        let _ = tcsetattr(&self.terminal.0, OptionalActions::Now, &self.old);
     }
 }
 
@@ -127,41 +238,54 @@ impl Tty {
         (&self.0).write_all(text.as_bytes())
     }
 
-    /// Shows a text and waits for a line. Returns `None` when no answer comes in
-    /// time. What was typed before the question does not count.
+    /// Whether a line editor or a full-screen program is reading there, or the
+    /// terminal is gone. It would get the answer to a question, or a part of it.
+    ///
+    /// A program that reads whole lines cannot be noticed.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        !tcgetattr(&self.0).is_ok_and(|modes| passes_lines(&modes))
+    }
+
+    /// Remembers the modes, for a program that stays in the foreground.
     ///
     /// # Errors
     /// Fails when the terminal is gone.
+    pub fn keep(self) -> io::Result<Kept> {
+        let old = tcgetattr(&self.0)?;
+        Ok(Kept {
+            terminal: self,
+            old,
+        })
+    }
+
+    /// Shows a text and waits for a line. Returns `None` when no answer comes in
+    /// time. What was typed before the question does not count, and an answer that
+    /// was not finished is thrown away.
+    ///
+    /// # Errors
+    /// Fails when the terminal is gone, or with [`io::ErrorKind::ResourceBusy`]
+    /// when another program is reading there or begins to.
     pub fn ask(
         &mut self,
         text: &str,
         hidden: bool,
         patience: Duration,
     ) -> io::Result<Option<Zeroizing<String>>> {
-        let old = tcgetattr(&self.0)?;
-        let mut modes = old.clone();
-        modes.local_modes |= LocalModes::ICANON | LocalModes::ISIG;
-        modes.local_modes.set(LocalModes::ECHO, !hidden);
-        modes.local_modes.set(LocalModes::ECHONL, hidden);
-        let restore = Hidden(&self.0, old);
-        tcsetattr(&self.0, OptionalActions::Now, &modes)?;
-        tcflush(&self.0, QueueSelector::IFlush)?;
+        let mut question = Question::open(&self.0, hidden)?;
         (&self.0).write_all(text.as_bytes())?;
-        let mut line = Zeroizing::new(vec![0; LONGEST]);
-        let ready = {
-            let time = Timespec::try_from(patience).map_err(io::Error::other)?;
-            poll(&mut [PollFd::new(&self.0, PollFlags::IN)], Some(&time))?
-        };
-        if ready == 0 {
+        if !question.wait(patience)? {
             (&self.0).write_all(b"\nNo answer came in time.\n")?;
             return Ok(None);
         }
+        let mut line = Zeroizing::new(vec![0; LONGEST]);
         let length = (&self.0).read(&mut line)?;
-        drop(restore);
-        let line = std::str::from_utf8(&line[..length]).map_err(io::Error::other)?;
-        Ok(line
-            .strip_suffix('\n')
-            .map(|line| Zeroizing::new(line.to_owned())))
+        let Some(line) = line[..length].strip_suffix(b"\n") else {
+            return Ok(None);
+        };
+        question.answered = true;
+        let line = std::str::from_utf8(line).map_err(io::Error::other)?;
+        Ok(Some(Zeroizing::new(line.to_owned())))
     }
 }
 
@@ -178,6 +302,169 @@ mod tests {
             Path::new("/dev/missing"),
         ] {
             assert!(Tty::open(path).is_err(), "{}", path.display());
+        }
+    }
+
+    /// Terminals of our own, so that the one of the developer is left alone.
+    #[cfg(target_os = "linux")]
+    mod in_a_terminal {
+        use super::*;
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        use std::sync::mpsc::channel;
+        use std::thread;
+
+        /// More than any step takes, so that a mistake ends the test.
+        const LIMIT: Duration = Duration::from_secs(20);
+
+        /// The side of a terminal where a person sits.
+        struct Person {
+            keyboard: File,
+            path: PathBuf,
+        }
+
+        impl Person {
+            fn new() -> Self {
+                let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+                let keyboard = openpt(flags).unwrap();
+                grantpt(&keyboard).unwrap();
+                unlockpt(&keyboard).unwrap();
+                let name = ptsname(&keyboard, Vec::new()).unwrap();
+                Self {
+                    keyboard: keyboard.into(),
+                    path: name.into_string().unwrap().into(),
+                }
+            }
+
+            fn terminal(&self) -> Tty {
+                Tty::open(&self.path).unwrap()
+            }
+
+            fn types(&self, text: &str) {
+                (&self.keyboard).write_all(text.as_bytes()).unwrap();
+            }
+
+            /// Waits until the terminal shows this.
+            fn sees(&self, text: &str) {
+                let start = Instant::now();
+                let mut shown = Vec::new();
+                while !String::from_utf8_lossy(&shown).contains(text) {
+                    let mut ready = [PollFd::new(&self.keyboard, PollFlags::IN)];
+                    let second = Timespec::try_from(Duration::from_secs(1)).unwrap();
+                    if poll(&mut ready, Some(&second)).unwrap() > 0 {
+                        let mut part = [0; 256];
+                        let length = (&self.keyboard).read(&mut part).unwrap();
+                        shown.extend_from_slice(&part[..length]);
+                    }
+                    let shown = String::from_utf8_lossy(&shown);
+                    assert!(start.elapsed() < LIMIT, "no {text:?} in {shown:?}");
+                }
+            }
+        }
+
+        fn change(terminal: &Tty, change: impl FnOnce(&mut Termios)) {
+            let mut modes = tcgetattr(&terminal.0).unwrap();
+            change(&mut modes);
+            tcsetattr(&terminal.0, OptionalActions::Now, &modes).unwrap();
+        }
+
+        fn modes(terminal: &Tty) -> (InputModes, LocalModes) {
+            let modes = tcgetattr(&terminal.0).unwrap();
+            (modes.input_modes, modes.local_modes)
+        }
+
+        /// What the next program gets that reads from the terminal.
+        fn left_over(terminal: &Tty) -> String {
+            // Then unfinished lines can be read too, as in a shell.
+            change(terminal, Termios::make_raw);
+            let mut rest = [0; 256];
+            match (&terminal.0).read(&mut rest) {
+                Ok(length) => String::from_utf8_lossy(&rest[..length]).into_owned(),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => String::new(),
+                Err(error) => panic!("{error}"),
+            }
+        }
+
+        type Answer = io::Result<Option<Zeroizing<String>>>;
+
+        /// Asks for a passphrase, and does something once the question is there.
+        fn ask(person: &Person, patience: Duration, then: impl FnOnce()) -> Answer {
+            let mut terminal = person.terminal();
+            let (sender, answer) = channel();
+            thread::spawn(move || sender.send(terminal.ask("Passphrase: ", true, patience)));
+            person.sees("Passphrase: ");
+            then();
+            answer.recv_timeout(LIMIT).unwrap()
+        }
+
+        #[test]
+        fn unfinished_answer_is_not_left_for_the_next_program() {
+            let person = Person::new();
+            let terminal = person.terminal();
+            let before = modes(&terminal);
+            let answer = ask(&person, Duration::from_secs(1), || person.types("secr"));
+            assert!(answer.unwrap().is_none());
+            assert_eq!(modes(&terminal), before);
+            assert_eq!(left_over(&terminal), "");
+        }
+
+        #[test]
+        fn enter_ends_the_answer_whatever_the_terminal_makes_of_it() {
+            let input = InputModes::ICRNL | InputModes::INLCR | InputModes::IGNCR;
+            for odd in [InputModes::empty(), InputModes::INLCR, InputModes::IGNCR] {
+                let person = Person::new();
+                let terminal = person.terminal();
+                change(&terminal, |modes| {
+                    modes.input_modes = (modes.input_modes - input) | odd;
+                });
+                let before = modes(&terminal);
+                let answer = ask(&person, Duration::from_secs(5), || {
+                    person.types("secret\r");
+                });
+                let answer = answer.unwrap();
+                assert_eq!(answer.as_ref().map(|text| text.as_str()), Some("secret"));
+                assert_eq!(modes(&terminal), before);
+            }
+        }
+
+        #[test]
+        fn terminal_of_a_line_editor_is_not_asked_in() {
+            let person = Person::new();
+            let mut terminal = person.terminal();
+            assert!(!terminal.is_busy());
+            change(&terminal, Termios::make_raw);
+            assert!(terminal.is_busy());
+            let before = modes(&terminal);
+            person.types("ls");
+            let answer = terminal.ask("Passphrase: ", true, Duration::from_secs(1));
+            assert_eq!(answer.unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+            assert_eq!(modes(&terminal), before);
+            assert_eq!(left_over(&terminal), "ls");
+        }
+
+        #[test]
+        fn question_ends_when_a_line_editor_takes_the_terminal_over() {
+            let person = Person::new();
+            let terminal = person.terminal();
+            let answer = ask(&person, LIMIT * 2, || {
+                change(&terminal, Termios::make_raw);
+            });
+            assert_eq!(answer.unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+            assert!(terminal.is_busy(), "the modes were changed");
+        }
+
+        #[test]
+        fn question_ends_when_the_terminal_is_no_longer_kept() {
+            let person = Person::new();
+            let terminal = person.terminal();
+            let before = modes(&terminal);
+            let kept = person.terminal().keep().unwrap();
+            let answer = ask(&person, LIMIT * 2, || {
+                person.types("secr");
+                drop(kept);
+            });
+            assert_eq!(answer.unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+            assert_eq!(modes(&terminal), before);
+            assert_eq!(left_over(&terminal), "");
         }
     }
 }
