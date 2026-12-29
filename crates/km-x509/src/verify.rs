@@ -396,7 +396,7 @@ fn allows(certificate: &X509Certificate, usage: Usage, is_owner: bool) -> bool {
     purpose && key
 }
 
-fn own_names(certificate: &X509Certificate) -> Vec<Name> {
+pub(crate) fn own_names(certificate: &X509Certificate) -> Vec<Name> {
     let extensions = certificate.extensions().iter();
     comparable_names(extensions.map(x509_parser::extensions::X509Extension::parsed_extension))
 }

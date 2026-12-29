@@ -3,7 +3,7 @@
 use crate::inspect::{address, hex, key_algorithm, parse, seconds};
 use crate::name::Name;
 use crate::trust::{Revocation, Trusted};
-use crate::verify::{Problem, check_authority, check_constraints};
+use crate::verify::{Problem, check_authority, check_constraints, own_names};
 use aws_lc_rs::digest::{SHA256, digest};
 use km_core::algorithm::Strength;
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
@@ -14,10 +14,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use webpki::{EndEntityCert, ExtendedKeyUsageValidator, KeyPurposeIdIter, VerifiedPath};
 use x509_parser::asn1_rs::{Oid, oid};
+use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::{ExtendedKeyUsage, GeneralName};
 
 /// Backups leave out files with such names.
 const LOCK: &str = ".keymanager-authorities";
+/// More issuers than this are not searched for an explanation.
+const MOST_ISSUERS: usize = 100;
 const LABEL: &str = "CERTIFICATE";
 const EMAIL: &[usize] = &[1, 3, 6, 1, 5, 5, 7, 3, 4];
 const CODE: &[usize] = &[1, 3, 6, 1, 5, 5, 7, 3, 3];
@@ -355,6 +358,51 @@ fn build_path(
     .map(|_| ())
 }
 
+fn subject_emails(certificate: &X509Certificate<'_>) -> Vec<Name> {
+    certificate
+        .subject()
+        .iter_email()
+        .filter_map(|email| email.as_str().ok())
+        .map(|email| Name::Email(email.to_owned()))
+        .collect()
+}
+
+/// Explains a refusal because of the names that an issuer may vouch for. The
+/// library refuses also limits that it cannot check, such as those for mail
+/// addresses.
+fn explain_names(certificate: &Certificate, known: &[&Certificate]) -> String {
+    let names = parse(&certificate.der).map_or_else(
+        |_| Vec::new(),
+        |parsed| [own_names(&parsed), subject_emails(&parsed)].concat(),
+    );
+    // Everyone who could be above it. A message can bring any number of them.
+    let mut above = vec![certificate];
+    let mut index = 0;
+    while let Some(current) = above.get(index).copied() {
+        for issuer in known.iter().take(MOST_ISSUERS) {
+            if issuer.subject == current.issuer && !above.contains(issuer) {
+                above.push(issuer);
+            }
+        }
+        index += 1;
+    }
+    let forbids = |issuer: &&Certificate| {
+        let mut problems = Vec::new();
+        if let Ok(issuer) = parse(&issuer.der) {
+            check_constraints(&issuer, &names, &mut problems);
+        }
+        problems
+            .iter()
+            .any(|problem| matches!(problem, Problem::ForbiddenName(_)))
+    };
+    if above.iter().skip(1).any(forbids) {
+        "its issuer may not vouch for this name".to_owned()
+    } else {
+        "its issuer may vouch only for some names, and this kind of limit cannot be checked here"
+            .to_owned()
+    }
+}
+
 /// Checks what every issuer in a path may do, including the trusted one at the
 /// top. The library ignores the use of their keys, mail addresses in the subject
 /// of the certificate, and most limits of the top.
@@ -365,12 +413,7 @@ fn check_issuers(
     purpose: Purpose,
 ) -> Result<(), webpki::Error> {
     let end = parse(&certificate.der).map_err(|_| webpki::Error::BadDer)?;
-    let emails: Vec<_> = end
-        .subject()
-        .iter_email()
-        .filter_map(|email| email.as_str().ok())
-        .map(|email| Name::Email(email.to_owned()))
-        .collect();
+    let emails = subject_emails(&end);
     let may_issue = |der: &[u8], below| {
         let parsed = parse(der).map_err(|_| webpki::Error::BadDer)?;
         match check_authority(&parsed, below) {
@@ -423,7 +466,6 @@ fn explain(error: &webpki::Error) -> String {
         Error::UnsupportedCriticalExtension => {
             "it has a restriction that this program does not know".to_owned()
         }
-        Error::NameConstraintViolation => "its issuer may not vouch for this name".to_owned(),
         Error::EndEntityUsedAsCa | Error::PathLenConstraintViolated => {
             "its issuer may not issue certificates".to_owned()
         }
@@ -516,6 +558,11 @@ pub(crate) fn check_path(
             } else {
                 Trust::Unknown
             }
+        }
+        Err(webpki::Error::NameConstraintViolation) => {
+            // The trusted ones first, since a message cannot add to them.
+            let known: Vec<_> = authorities.iter().chain(others).collect();
+            Trust::Refused(explain_names(certificate, &known))
         }
         Err(error) => Trust::Refused(explain(&error)),
     }
