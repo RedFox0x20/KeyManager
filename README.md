@@ -20,6 +20,7 @@ Without Nix, use `cargo run --release`. On a server, build with
     keymanager ssh generate id_work                   # post-quantum hybrid key
     keymanager ssh generate id_old --algorithm ed25519
     keymanager ssh host test server                   # login and key exchange
+    keymanager ssh host deploy-key server --key id_work --both-ways   # each can log in to the other
     keymanager ssh tailscale list                     # devices in your Tailscale network
     keymanager ssh config set server User me          # only shows the change
     keymanager ssh config set server User me --save   # makes a backup, then saves

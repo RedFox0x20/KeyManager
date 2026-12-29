@@ -3,11 +3,11 @@
 use super::output::Output;
 use super::passphrase::{self, Source};
 use super::{Context, Exit, tailscale};
-use crate::activity::{INSTALLED_SSH_KEY, record};
+use crate::activity::{INSTALLED_SSH_KEY, LET_HOST_IN, record};
 use crate::messages::printable;
 use crate::own;
 use crate::rotation::user_files;
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use km_core::algorithm::SshAlgorithm;
 use km_core::settings::Settings;
@@ -16,7 +16,7 @@ use km_ssh::config_file::{self, ConfigFile};
 use km_ssh::login::Login;
 use km_ssh::session::{Client, Outcome};
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart};
-use km_ssh::{agent_client, store};
+use km_ssh::{agent_client, store, way_back};
 use serde::Serialize;
 use std::fmt::Write as _;
 use std::io::{IsTerminal, Write as _};
@@ -125,6 +125,12 @@ pub enum Host {
         /// Name of the key
         #[arg(long)]
         key: String,
+        /// Also let your account on the host log in to this computer
+        ///
+        /// The host uses its own key, which is created there if it has none. A
+        /// new key has no passphrase.
+        #[arg(long)]
+        both_ways: bool,
         /// Wait for a key press before closing
         #[arg(long, hide = true)]
         wait: bool,
@@ -539,16 +545,18 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
                 return Ok(Exit::Failure);
             }
         }
-        Host::DeployKey { host, key, wait } => {
-            let public_key = keys.get(key)?.public_key;
-            let result = deploy(&client, host, &public_key, cx);
-            match &result {
-                Ok(()) => {
-                    record(&cx.paths, INSTALLED_SSH_KEY, &format!("{key} on {host}"));
-                    cx.message(&format!("{key} can now log in to {host}."));
-                }
-                Err(error) if *wait => cx.message(&format!("error: {error}")),
-                Err(_) => {}
+        Host::DeployKey {
+            host,
+            key,
+            both_ways,
+            wait,
+        } => {
+            let key = keys.get(key)?;
+            let result = deploy(&client, host, &key, *both_ways, cx);
+            if let Err(error) = &result
+                && *wait
+            {
+                cx.message(&format!("error: {error:#}"));
             }
             if *wait {
                 wait_for_enter();
@@ -559,13 +567,66 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
     Ok(Exit::Success)
 }
 
-/// Adds a key to the account on a host.
-fn deploy(client: &Client, host: &str, public_key: &str, cx: &Context) -> Result<()> {
+/// Adds a key to the account on a host, and the key of that account here if the
+/// user wants it `both_ways`.
+fn deploy(
+    client: &Client,
+    host: &str,
+    key: &KeyEntry,
+    both_ways: bool,
+    cx: &Context,
+) -> Result<()> {
+    if both_ways {
+        // Asked first, so that nothing has changed anywhere if the answer is no.
+        cx.confirm(&format!(
+            "Whoever controls your account on {host} will be able to log in to this computer as \
+             you. Go on?"
+        ))?;
+    }
     let login = Login::open(client, host)?;
     if !super::keys::may_run_commands(&login, host, cx)? {
         bail!("nothing was sent to {host}; add the key there in another way");
     }
-    Ok(login.install_key(public_key)?)
+    login.install_key(&key.public_key)?;
+    let name = &key.name;
+    record(&cx.paths, INSTALLED_SSH_KEY, &format!("{name} on {host}"));
+    cx.message(&format!("{name} can now log in to {host}."));
+    if both_ways {
+        let_in(&login, host, cx)?;
+    }
+    Ok(())
+}
+
+/// Allows the account on a host to log in to this computer.
+fn let_in(login: &Login, host: &str, cx: &Context) -> Result<()> {
+    let algorithm = Settings::load(&cx.paths)?.defaults.ssh;
+    let key = login.offered_key(algorithm)?;
+    if key.is_new {
+        cx.message(&format!("Created a key without a passphrase on {host}."));
+    }
+    let list = cx.paths.ssh_authorized_keys();
+    let place = list.display();
+    // Another program may manage the list, so the user can add the line there.
+    let is_added = way_back::authorize(&list, &key.public_key)
+        .with_context(|| format!("add this line to {place} yourself: {}", key.public_key))?;
+    if is_added {
+        record(
+            &cx.paths,
+            LET_HOST_IN,
+            &format!("{host} ({})", key.fingerprint),
+        );
+        cx.message(&format!(
+            "Added the key of {host} ({}) to {place}. It can log in here if this computer runs an \
+             SSH server that accepts this type of key. This was not tested.",
+            key.fingerprint
+        ));
+    } else {
+        cx.message(&format!(
+            "The key of {host} ({}) is in {place} already.",
+            key.fingerprint
+        ));
+    }
+    Ok(())
 }
 
 /// One sentence about the outcome of a connection test.

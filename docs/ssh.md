@@ -27,6 +27,25 @@ terminal, test the login, and install a key.
 
 The test also tells whether the connection uses a post-quantum key exchange.
 
+### Both ways
+
+With *Set up both ways*, or the option `--both-ways`, your account on the host can also log
+in to this computer:
+
+    keymanager ssh host deploy-key server --key id_work --both-ways
+
+- The host uses its own key in `~/.ssh`. If it has none, one is created there, with your
+  default algorithm if the host knows it, and otherwise with Ed25519. The private key never
+  leaves the host.
+- A key created this way has no passphrase. To set one, run `ssh-keygen -p` on the host.
+- The public key goes into `~/.ssh/authorized_keys` here. If another program manages that
+  file, you get the line to add yourself.
+- Whoever controls your account on the host can then log in here as you, so the program asks
+  before it does anything. To undo it, remove the line from that file.
+- This computer needs a running SSH server that accepts the type of key. The program does not
+  check that, and does not test the way back. On Windows, the server reads another file for
+  administrators, so add the line there.
+
 ### Devices in your Tailscale network
 
 If [Tailscale](https://tailscale.com) is installed, *Hosts* also lists the devices that it

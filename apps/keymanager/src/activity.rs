@@ -8,6 +8,8 @@ use km_platform::paths::Paths;
 pub const BACKED_UP: &str = "Created a backup";
 /// The action that stands for a key that a server now accepts.
 pub const INSTALLED_SSH_KEY: &str = "Installed an SSH key";
+/// The action that stands for a host that may log in to this computer.
+pub const LET_HOST_IN: &str = "Let a host log in here";
 
 /// Notes an action, such as `Created an SSH key`, and what it was done to.
 ///

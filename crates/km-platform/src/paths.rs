@@ -76,6 +76,11 @@ impl Paths {
         self.ssh.join("config")
     }
 
+    /// The keys that may log in to this account.
+    pub fn ssh_authorized_keys(&self) -> PathBuf {
+        self.ssh.join("authorized_keys")
+    }
+
     /// Hosts kept apart from the main configuration, for systems where that
     /// file is read-only.
     pub fn ssh_hosts(&self) -> PathBuf {

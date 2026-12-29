@@ -205,6 +205,30 @@ impl Hosts {
                 let arguments: Vec<_> = arguments.into_iter().chain([row.name.as_str()]).collect();
                 in_terminal(shared, &arguments);
             }
+            let both_ways =
+                egui::Button::new(format!("{}  Set up both ways", icon::ARROWS_LEFT_RIGHT));
+            if ui
+                .add_enabled(self.key_exists, both_ways)
+                .on_hover_text(format!(
+                    "Install {}, and let your account there log in to this computer",
+                    self.key
+                ))
+                .clicked()
+            {
+                let command = [
+                    "ssh",
+                    "host",
+                    "deploy-key",
+                    "--wait",
+                    "--both-ways",
+                    "--key",
+                ];
+                let arguments: Vec<_> = command
+                    .into_iter()
+                    .chain([self.key.as_str(), row.name.as_str()])
+                    .collect();
+                in_terminal(shared, &arguments);
+            }
         });
         self.test_result(ui, &row.name);
     }

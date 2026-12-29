@@ -535,3 +535,42 @@ fn log_can_be_searched_cleared_and_turned_off() {
     home.ok("ssh generate second --no-passphrase");
     assert_eq!(home.ok("log show"), "");
 }
+
+#[test]
+fn keys_are_set_up_both_ways() {
+    if !have_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let (home, _server) = world("", &["id"]);
+    home.ok("ssh generate next --no-passphrase");
+    let own = home.ok("ssh public next");
+    let deploy = "ssh host deploy-key test --key next --both-ways";
+    let before = home.read(LIST);
+
+    // Letting somebody in needs an agreement, before anything is done.
+    let (_, messages) = home.fail(deploy);
+    assert!(messages.contains("--yes"), "{messages}");
+    assert_eq!(home.read(LIST), before);
+    assert!(!home.file("remote/.ssh/id_mldsa44_ed25519").exists());
+
+    for _ in 0..2 {
+        home.ok(&format!("{deploy} --yes"));
+        assert_eq!(home.read(LIST), format!("{before}{own}"));
+        let theirs = home.read("remote/.ssh/id_mldsa44_ed25519.pub");
+        assert_eq!(home.read("ssh/authorized_keys"), theirs);
+    }
+}
+
+#[test]
+fn list_that_cannot_be_changed_leads_to_instructions() {
+    if !have_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let (home, _server) = world("", &["id"]);
+    // As when another program provides the list, but its target is missing.
+    std::os::unix::fs::symlink("/no/such/list", home.file("ssh/authorized_keys")).unwrap();
+    let (code, messages) = home.fail("ssh host deploy-key test --key id --both-ways --yes");
+    assert_eq!(code, 1);
+    let theirs = home.read("remote/.ssh/id_mldsa44_ed25519.pub");
+    assert!(messages.contains(theirs.trim()), "{messages}");
+}

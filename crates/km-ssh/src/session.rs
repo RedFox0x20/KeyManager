@@ -42,6 +42,9 @@ pub enum SessionError {
     /// The remote command failed.
     #[error("installing the key failed{}", explanation(.0))]
     Install(String),
+    /// The host has no key of its own that could be used here.
+    #[error("getting a key from the server failed{}", explanation(.0))]
+    HostKey(String),
 }
 
 fn explanation(messages: &str) -> String {

@@ -73,6 +73,7 @@ fn is_safe(label: &str) -> bool {
         "Make page",
         "Save key",
         "Install key",
+        "Set up both ways",
         "Check again",
     ]
     .iter()
