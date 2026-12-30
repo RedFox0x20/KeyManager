@@ -167,6 +167,10 @@ pub struct HeldKey {
     /// nothing else.
     #[serde(default)]
     pub sha1: bool,
+    /// Whether it made an OpenPGP signature with SHA-1, which `gpg` chooses for the
+    /// oldest DSA keys. An older agent never does that.
+    #[serde(default)]
+    pub sha1_openpgp: bool,
 }
 
 impl HeldKey {

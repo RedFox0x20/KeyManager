@@ -145,9 +145,11 @@ pub fn refuses_keys(status: &Status) -> bool {
     status.cannot_ask && status.keys.iter().any(needs_answer)
 }
 
-/// What the user should replace, as far as the agent has noticed it.
+/// What the user should replace, as far as the agent has noticed it. If the key is
+/// too old itself, a new one also helps with old servers, so only that is told.
 pub fn outdated(key: &HeldKey) -> Option<Outdated> {
-    key.sha1.then(Outdated::sha1_login)
+    let login = || key.sha1.then(Outdated::sha1_login);
+    key.sha1_openpgp.then(Outdated::sha1_dsa).or_else(login)
 }
 
 /// Describes a key in the agent: its limits, and whether it is ready.

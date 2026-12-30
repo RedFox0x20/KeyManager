@@ -249,8 +249,9 @@ pub struct Request {
     /// The file of an SSH key, if it is known.
     #[serde(default)]
     pub file: Option<String>,
-    /// Whether the signature will use SHA-1, because an old server accepts
-    /// nothing else.
+    /// Whether the signature will use SHA-1. For a login, an old server accepts
+    /// nothing else. For an OpenPGP signature, `gpg` chooses it for the oldest DSA
+    /// keys.
     #[serde(default)]
     pub sha1: bool,
 }
@@ -308,7 +309,8 @@ pub trait Approver: Send + Sync {
     /// Learns whether the answer to [`Self::passphrase`] was right.
     fn unlocked(&self, _request: &Request, _success: bool) {}
 
-    /// Learns that a key made a signature with SHA-1 for an old server.
+    /// Learns that a key made a signature with SHA-1, for an old server or since
+    /// it is an old DSA key.
     fn signed_with_sha1(&self, _key: &str, _purpose: &Purpose) {}
 
     /// Ends the open question without an answer, because nobody waits for it any

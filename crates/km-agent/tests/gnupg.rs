@@ -7,7 +7,7 @@
 use km_agent::cards::ReadCards;
 use km_agent::client::Client;
 use km_agent::gnupg;
-use km_agent::policy::{Approver, Policy, Purpose, Request};
+use km_agent::policy::{Approval, Approver, Policy, Purpose, Request};
 use km_agent::server::{self, Offer, Preferences, Setup};
 use km_core::algorithm::PgpProfile;
 use km_pgp::edit;
@@ -19,7 +19,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -31,6 +31,8 @@ struct User {
     absent: AtomicBool,
     unlocked: Mutex<Vec<Request>>,
     approved: Mutex<Vec<Request>>,
+    /// How many signatures used SHA-1.
+    outdated: AtomicUsize,
 }
 
 impl Approver for User {
@@ -47,6 +49,11 @@ impl Approver for User {
             "secret"
         };
         (!self.refuses.load(Ordering::SeqCst)).then(|| answer.into())
+    }
+
+    fn signed_with_sha1(&self, _: &str, purpose: &Purpose) {
+        assert_eq!(*purpose, Purpose::OpenPgp);
+        self.outdated.fetch_add(1, Ordering::SeqCst);
     }
 
     fn can_ask(&self) -> bool {
@@ -182,6 +189,49 @@ impl Agent {
         id
     }
 
+    /// Takes over a key from elsewhere. `GnuPG` gets only the public half.
+    fn import(&self, secret: &[u8], public: &[u8]) {
+        let store = KeyStore::new(self.sandbox.path().join("openpgp"));
+        store.import(secret).unwrap();
+        self.gpg("--import", public);
+        // The agent looks at the files again after two seconds.
+        std::thread::sleep(Duration::from_millis(2100));
+    }
+
+    /// Starts it with a key of the oldest kind, for which `gpg` chooses SHA-1.
+    fn with_old_dsa_key() -> (Self, String) {
+        let origin = Sandbox::new();
+        let gpg = |arguments: &str| {
+            let common = "--batch --yes --pinentry-mode loopback --passphrase secret";
+            let arguments: Vec<_> = common.split(' ').chain(arguments.split(' ')).collect();
+            origin.run_ok("gpg", &arguments, b"")
+        };
+        gpg("--quick-gen-key Me dsa1024 sign never");
+        let listed = String::from_utf8(gpg("--with-colons -k")).unwrap();
+        let id = listed.lines().find(|line| line.starts_with("fpr")).unwrap();
+        let id = id.split(':').nth(9).unwrap().to_owned();
+        let agent = Self::start();
+        agent.import(&gpg("--export-secret-keys"), &gpg("--export"));
+        (agent, id)
+    }
+
+    /// The keygrip of the primary key.
+    fn keygrip(&self, id: &str) -> String {
+        let store = KeyStore::new(self.sandbox.path().join("openpgp"));
+        km_pgp::raw::parts(&store.public_key(id).unwrap())
+            .remove(0)
+            .keygrip
+    }
+
+    fn is_told_of_sha1(&self) -> bool {
+        self.client().status().unwrap().keys[0].sha1_openpgp
+    }
+
+    /// How many signatures used SHA-1.
+    fn outdated(&self) -> usize {
+        self.user.outdated.load(Ordering::SeqCst)
+    }
+
     fn run(&self, arguments: &str, input: &[u8]) -> Output {
         let common = "--batch --yes --trust-model always";
         let arguments: Vec<_> = common
@@ -309,6 +359,7 @@ impl Talk {
 }
 
 const TOOLS: [&str; 3] = ["gpg", "gpg-agent", "gpgconf"];
+const SHA1_DIGEST: &str = "SETHASH 2 0000000000000000000000000000000000000000";
 const DIGEST: &str = "SETHASH 8 0000000000000000000000000000000000000000000000000000000000000000";
 
 fn keygrips(id: &str, agent: &Agent) -> [String; 2] {
@@ -359,14 +410,120 @@ fn gpg_uses_old_kinds_of_keys_through_us() {
     gpg(&format!("--quick-add-key {id} elg2048 encr never"));
 
     let agent = Agent::start();
-    let store = KeyStore::new(agent.sandbox.path().join("openpgp"));
-    store.import(&gpg("--export-secret-keys")).unwrap();
-    agent.gpg("--import", &gpg("--export"));
-    // The agent looks at the files again after two seconds.
-    std::thread::sleep(Duration::from_millis(2100));
+    agent.import(&gpg("--export-secret-keys"), &gpg("--export"));
     agent.signs(id);
     agent.decrypts(id);
     assert_eq!(agent.unlocked(), 1);
+}
+
+#[test]
+fn oldest_dsa_key_signs_with_sha1_after_a_warning() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let (agent, id) = Agent::with_old_dsa_key();
+    let mut client = agent.client();
+    let policy = Policy {
+        approval: Approval::Remember(Duration::from_secs(600)),
+        ..Policy::default()
+    };
+    client.add_pgp(&id, Some(&"secret".into()), policy).unwrap();
+    // A better signature does not count as outdated, and needs its own answer.
+    agent.gpg(&format!("-u {id} --digest-algo SHA256 -bs"), b"hello");
+    assert!(!agent.is_told_of_sha1());
+    for _ in 0..2 {
+        agent.signs(&id);
+    }
+    let shown = agent.gpg("--list-packets signature", b"");
+    let shown = String::from_utf8(shown).unwrap();
+    assert!(shown.contains("digest algo 2"), "{shown}");
+    assert!(agent.is_told_of_sha1());
+    assert_eq!(agent.outdated(), 2);
+    let asked = agent.user.approved.lock().unwrap();
+    let warned: Vec<_> = asked.iter().map(|request| request.sha1).collect();
+    assert_eq!(warned, [false, true]);
+}
+
+#[test]
+fn question_for_the_passphrase_of_an_old_dsa_key_warns() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let (agent, id) = Agent::with_old_dsa_key();
+    agent.user.refuses.store(true, Ordering::SeqCst);
+    let refused = agent.run(&format!("-u {id} -bs"), b"hello");
+    assert!(!refused.status.success(), "{refused:?}");
+    assert_eq!(agent.outdated(), 0);
+    let asked = agent.user.unlocked.lock().unwrap();
+    assert!(asked.iter().all(|request| request.sha1) && !asked.is_empty());
+}
+
+#[test]
+fn passphrase_of_a_script_allows_sha1_only_once() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let (agent, id) = Agent::with_old_dsa_key();
+    agent.sandbox.write("message", "hello");
+    let sign = format!("-u {id} -o signature -b message");
+    for _ in 0..2 {
+        agent.with_passphrase("secret", &sign).unwrap();
+    }
+    agent.gpg("--verify signature message", b"");
+    assert_eq!((agent.questions(), agent.outdated()), (0, 2));
+    // Nobody has seen a warning until now.
+    agent.signs(&id);
+    let asked = agent.user.approved.lock().unwrap();
+    assert!(asked.len() == 1 && asked[0].sha1, "{asked:?}");
+}
+
+#[test]
+fn weak_digests_are_refused_without_a_question() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let (agent, id) = Agent::with_old_dsa_key();
+    let old = agent.keygrip(&id);
+    let [other, _] = keygrips(&agent.generate(), &agent);
+    let refusal = |socket: &Path, keygrip: &str, digest: &str| {
+        let mut talk = Talk::start(socket);
+        assert_eq!(talk.ask(&format!("SIGKEY {keygrip}")), "OK");
+        assert_eq!(talk.ask(digest), "OK");
+        talk.ask("PKSIGN")
+    };
+    let md5 = "SETHASH 1 00000000000000000000000000000000";
+    let ripemd = SHA1_DIGEST.replace("SETHASH 2", "SETHASH 3");
+    for (keygrip, digest) in [
+        (&old, md5),
+        (&old, &ripemd),
+        (&other, md5),
+        (&other, &ripemd),
+        (&other, SHA1_DIGEST),
+    ] {
+        let answer = refusal(&agent.socket, keygrip, digest);
+        assert!(answer.contains("Not supported"), "{digest}: {answer}");
+    }
+    // Our own programs never want a weak digest, so they get no exception.
+    let part = agent.client().sign_pgp_digest(&id, &id, 2, &[0; 20]);
+    assert!(part.unwrap_err().to_string().contains("not secure"));
+    // Another computer must not get such a signature either.
+    let answer = refusal(&agent.extra, &old, SHA1_DIGEST);
+    assert!(answer.contains("Forbidden"), "{answer}");
+    assert_eq!((agent.questions(), agent.outdated()), (0, 0));
+    assert_eq!(refusal(&agent.socket, &old, SHA1_DIGEST), "OK");
+    assert_eq!(agent.outdated(), 1);
+}
+
+#[test]
+fn new_key_does_not_sign_with_sha1_for_gpg() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let id = agent.generate();
+    let refused = agent.run(&format!("-u {id} --digest-algo SHA1 -bs"), b"hello");
+    assert!(!refused.status.success(), "{refused:?}");
+    assert_eq!((agent.questions(), agent.outdated()), (0, 0));
 }
 
 #[test]

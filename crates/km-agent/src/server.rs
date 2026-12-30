@@ -442,6 +442,10 @@ impl Connection {
         hash: u8,
         digest: Vec<u8>,
     ) -> Result<Reply, String> {
+        // Our own programs never want that.
+        if message::broken_hash(hash).is_some() {
+            return Err("signatures with this hash algorithm are not secure".to_owned());
+        }
         let work = move |key: &Secret, digest: &[u8]| {
             key.sign_with(|signer| {
                 if signer.part() != part {
@@ -838,21 +842,6 @@ impl Connection {
         flags == 0 && matches!(purpose, Purpose::Login(_)) && !is_on_card
     }
 
-    /// Remembers that a key signed with SHA-1, so that the user learns of it even
-    /// if there was no question.
-    async fn note_sha1(&self, id: &[u8], purpose: Purpose) {
-        let name = {
-            let mut state = self.shared.state();
-            let Some(key) = state.find(id) else { return };
-            key.used_sha1 = true;
-            key.name.clone()
-        };
-        let approver = Arc::clone(&self.shared.approver);
-        let work = move || approver.signed_with_sha1(&name, &purpose);
-        // A failure only means that the log lacks it.
-        let _ = tokio::task::spawn_blocking(work).await;
-    }
-
     /// Signs with a key that may be used.
     async fn sign_with(
         &self,
@@ -986,7 +975,7 @@ impl Session for Connection {
         let secret = secret.await.map_err(|_| AgentError::Failure)?;
         let signature = self.sign_with(secret, id.clone(), request).await?;
         if sha1 {
-            self.note_sha1(&id, purpose).await;
+            self.shared.note_sha1(&id, purpose).await;
         }
         Ok(signature)
     }

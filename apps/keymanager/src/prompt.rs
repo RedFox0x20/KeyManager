@@ -351,7 +351,11 @@ impl Wording {
     }
 
     fn warning(request: &Request) -> Option<String> {
-        request.sha1.then(|| Outdated::sha1_login().to_string())
+        let outdated = match &request.purpose {
+            Purpose::OpenPgp => Outdated::sha1_dsa(),
+            _ => Outdated::sha1_login(),
+        };
+        request.sha1.then(|| outdated.to_string())
     }
 
     /// Asks whether a key may be used.
@@ -683,7 +687,7 @@ const REFUSED: &str = "Refused the use of a key";
 /// The same when there was nowhere to ask.
 const UNASKED: &str = "Refused the use of a key, since nobody could be asked";
 
-/// What the log says when a server accepts no better signature.
+/// What the log says when a server accepts, or `gpg` wants, no better signature.
 const SIGNED_WITH_SHA1: &str = "Used an outdated SHA-1 signature";
 
 impl Approver for User {
@@ -975,6 +979,26 @@ mod wording_tests {
         ] {
             let text = words.in_terminal();
             assert!(text.contains("WARNING: outdated and insecure"), "{text}");
+            assert!(text.contains("SSH server accepts"), "{text}");
+        }
+    }
+
+    #[test]
+    fn question_for_an_old_dsa_key_warns_of_the_key() {
+        let request = Request {
+            sha1: true,
+            kind: Some(KeyKind::OpenPgp),
+            file: None,
+            ..request(Purpose::OpenPgp)
+        };
+        for words in [
+            Wording::approval(&request),
+            Wording::unlocking(&request, false),
+        ] {
+            let warning = words.warning.unwrap();
+            assert!(warning.contains("DSA key"), "{warning}");
+            assert!(warning.contains("`keymanager pgp generate`"), "{warning}");
+            assert!(!warning.contains("server"), "{warning}");
         }
     }
 }

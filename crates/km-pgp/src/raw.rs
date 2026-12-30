@@ -6,7 +6,7 @@
 
 use crate::edit::{SecretHalf as _, unlock};
 use crate::elgamal::{self, Public};
-use crate::message::MessageError;
+use crate::message::{MessageError, broken_hash};
 use crate::remote::RawSignature;
 use crate::{PublicKey, SecretKey};
 use elliptic_curve::sec1::{FromSec1Point, ModulusSize, ToSec1Point};
@@ -181,6 +181,20 @@ pub struct Part {
     pub signs: bool,
     /// Whether its algorithm decrypts.
     pub decrypts: bool,
+}
+
+impl Part {
+    /// Whether this is a key for which `gpg` chooses SHA-1 by itself.
+    #[must_use]
+    pub fn prefers_sha1(&self) -> bool {
+        prefers_sha1(&self.numbers)
+    }
+}
+
+/// The size of the group sets the length of the digest in DSA. For the oldest
+/// keys that is the one of SHA-1, which `gpg` then takes.
+fn prefers_sha1(numbers: &Numbers) -> bool {
+    matches!(numbers, Numbers::Dsa { q, .. } if q.len() == 20 && q.first() >= Some(&0x80))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -381,18 +395,24 @@ impl RawKey {
     }
 
     /// Signs a digest. `part` is a fingerprint, and `hash` the number of the
-    /// algorithm.
+    /// algorithm. SHA-1 works only for keys for which `gpg` chooses it, and the
+    /// caller has to warn the user of it.
     ///
     /// # Errors
-    /// Fails when the part is not here or cannot sign, or the digest does not
-    /// have the length of the algorithm.
+    /// Fails when the part is not here or cannot sign, the algorithm is weak, or
+    /// the digest does not have its length.
     pub fn sign(&self, part: &str, hash: u8, digest: &[u8]) -> Result<RawSignature, MessageError> {
+        let is_weak = broken_hash(hash).is_some();
         let hash = HashAlgorithm::from(hash);
-        let weak = matches!(hash, HashAlgorithm::Md5 | HashAlgorithm::Sha1);
-        if weak || hash.digest_size() != Some(digest.len()) {
+        if hash.digest_size() != Some(digest.len()) {
             return Err(MessageError::Unrecognized("digest"));
         }
         let sign = |key: &dyn SigningKey| -> Result<SignatureBytes, MessageError> {
+            let may_use_sha1 =
+                || numbers(key.public_params()).is_some_and(|numbers| prefers_sha1(&numbers));
+            if is_weak && !(hash == HashAlgorithm::Sha1 && may_use_sha1()) {
+                return Err(MessageError::Unrecognized("digest"));
+            }
             Ok(key.sign(&self.password, hash, digest)?)
         };
         let primary = &self.key.primary_key;
@@ -446,5 +466,57 @@ impl RawKey {
             subkey.unlock(&self.password, work)??
         };
         opened.ok_or(MessageError::CannotOpen)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgp::composed::{DsaKeySize, KeyType, SecretKeyParamsBuilder};
+
+    const MD5: (u8, &[u8]) = (1, &[7; 16]);
+    const SHA1: (u8, &[u8]) = (2, &[7; 20]);
+    const RIPEMD160: (u8, &[u8]) = (3, &[7; 20]);
+    const SHA256: (u8, &[u8]) = (8, &[7; 32]);
+
+    /// A key without a passphrase, and its only part.
+    fn generate(kind: KeyType) -> (RawKey, Part) {
+        let mut params = SecretKeyParamsBuilder::default();
+        params
+            .key_type(kind)
+            .can_sign(true)
+            .primary_user_id("Me".into());
+        let key = params.build().unwrap().generate(&mut rand::rng()).unwrap();
+        let part = parts(&key.to_public_key()).remove(0);
+        (RawKey::new(key, None).unwrap(), part)
+    }
+
+    fn signs(key: &(RawKey, Part), (hash, digest): (u8, &[u8])) -> bool {
+        key.0.sign(&key.1.fingerprint, hash, digest).is_ok()
+    }
+
+    #[test]
+    fn oldest_dsa_key_signs_with_sha1_but_nothing_weaker() {
+        let key = generate(KeyType::Dsa(DsaKeySize::B1024));
+        assert!(key.1.prefers_sha1());
+        assert!(signs(&key, SHA1) && signs(&key, SHA256));
+        assert!(!signs(&key, MD5) && !signs(&key, RIPEMD160));
+        assert!(!signs(&key, (2, &[7; 32])));
+    }
+
+    #[test]
+    fn other_keys_never_sign_with_weak_algorithms() {
+        for kind in [
+            KeyType::Dsa(DsaKeySize::B2048),
+            KeyType::Rsa(2048),
+            KeyType::Ed25519Legacy,
+        ] {
+            let key = generate(kind.clone());
+            assert!(!key.1.prefers_sha1(), "{kind:?}");
+            assert!(signs(&key, SHA256), "{kind:?}");
+            for digest in [MD5, SHA1, RIPEMD160] {
+                assert!(!signs(&key, digest), "{kind:?} {digest:?}");
+            }
+        }
     }
 }

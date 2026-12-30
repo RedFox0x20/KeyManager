@@ -67,9 +67,16 @@ fn check(sandbox: &Sandbox, algorithm: &str) {
     assert!(sign.signs && decrypt.decrypts, "{algorithm}");
     let raw = RawKey::new(key, None).unwrap();
     raw.sign(&sign.fingerprint, 10, &[7; 64]).unwrap();
-    for (hash, digest) in [(8, &[7; 31][..]), (2, &[7; 20])] {
+    for (hash, digest) in [(8, &[7; 31][..]), (1, &[7; 16]), (3, &[7; 20])] {
         assert!(raw.sign(&sign.fingerprint, hash, digest).is_err());
     }
+    // `gpg` itself uses SHA-1 for the oldest DSA keys.
+    let sha1 = raw.sign(&sign.fingerprint, 2, &[7; 20]);
+    assert_eq!(
+        sha1.is_ok(),
+        algorithm.starts_with("dsa1024"),
+        "{algorithm}"
+    );
     refuses_nonsense(&raw, decrypt);
 }
 

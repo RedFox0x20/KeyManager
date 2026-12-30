@@ -15,6 +15,7 @@ use crate::protocol::GnupgStatus;
 use crate::server::{Peer, ServeError, peer};
 use crate::sexp::{Sexp, list};
 use crate::socket::Socket;
+use km_pgp::message::{SHA1, broken_hash};
 use km_pgp::raw::{Encrypted, Numbers, Part, with_sign};
 use km_pgp::remote::RawSignature;
 use km_platform::tools::background_command;
@@ -211,6 +212,15 @@ struct Chosen {
     /// Name of the key in the agent.
     id: Vec<u8>,
     part: Part,
+}
+
+/// What a program wants to do with the key.
+#[derive(Clone)]
+struct Wish<'a> {
+    purpose: Purpose,
+    data: &'a [u8],
+    /// Whether the signature will use SHA-1.
+    sha1: bool,
 }
 
 /// How a program wants the user to be asked, as with `gpg --pinentry-mode`.
@@ -529,15 +539,11 @@ impl Client {
     }
 
     /// Asks the user if necessary, like for SSH, or the program if it wants that.
-    async fn authorize(
-        &mut self,
-        purpose: Purpose,
-        data: &[u8],
-    ) -> io::Result<Result<(Secret, Part), Refusal>> {
+    async fn authorize(&mut self, wish: Wish<'_>) -> io::Result<Result<(Secret, Part), Refusal>> {
         if self.pinentry == Pinentry::Ask {
-            return Ok(self.ask_user(purpose, data).await);
+            return Ok(self.ask_user(wish).await);
         }
-        let denied = match self.try_alone(purpose.clone(), data, None).await {
+        let denied = match self.try_alone(wish.clone(), None).await {
             Ok(found) => return Ok(Ok(found)),
             Err(denied) => denied,
         };
@@ -547,7 +553,7 @@ impl Client {
                     Ok(passphrase) => passphrase,
                     Err(refusal) => return Ok(Err(refusal)),
                 };
-                match self.try_alone(purpose, data, Some(passphrase)).await {
+                match self.try_alone(wish, Some(passphrase)).await {
                     Ok(found) => return Ok(Ok(found)),
                     Err(Denied::Passphrase) => Refusal::BadPassphrase,
                     Err(Denied::Refused) => Refusal::NoPinentry,
@@ -561,16 +567,15 @@ impl Client {
     /// Uses the key without a question to the user.
     async fn try_alone(
         &self,
-        purpose: Purpose,
-        data: &[u8],
+        wish: Wish<'_>,
         passphrase: Option<SecretString>,
     ) -> Result<(Secret, Part), Denied> {
         let chosen = self.chosen.as_ref().ok_or(Denied::Refused)?;
         let (caller, bindings) = (Arc::default(), Bindings::default());
-        let from = self.origin(&caller, &bindings, data);
+        let from = self.origin(&caller, &bindings, &wish);
         let work = self
             .shared
-            .authorize_alone(&chosen.id, purpose, from, passphrase);
+            .authorize_alone(&chosen.id, wish.purpose, from, passphrase);
         Ok((work.await?, chosen.part.clone()))
     }
 
@@ -578,22 +583,22 @@ impl Client {
         &self,
         caller: &'a Arc<Caller>,
         bindings: &'a Bindings,
-        data: &'a [u8],
+        wish: &Wish<'a>,
     ) -> Origin<'a> {
         Origin {
             program: self.program.clone(),
             caller,
             bindings,
-            data,
+            data: wish.data,
             remote: self.extra,
-            sha1: false,
+            sha1: wish.sha1,
         }
     }
 
-    async fn ask_user(&mut self, purpose: Purpose, data: &[u8]) -> Result<(Secret, Part), Refusal> {
+    async fn ask_user(&mut self, wish: Wish<'_>) -> Result<(Secret, Part), Refusal> {
         let chosen = self.chosen.as_ref().ok_or(Refusal::NoSecretKey)?;
         let (caller, bindings) = (Arc::default(), Bindings::default());
-        let from = self.origin(&caller, &bindings, data);
+        let from = self.origin(&caller, &bindings, &wish);
         let input = &mut self.input;
         let gone = async {
             if input.fill_buf().await.is_ok_and(|more| !more.is_empty()) {
@@ -601,17 +606,47 @@ impl Client {
                 std::future::pending::<()>().await;
             }
         };
-        let work = self.shared.authorize(&chosen.id, purpose, from);
+        let work = self.shared.authorize(&chosen.id, wish.purpose, from);
         let secret = self.shared.ask_for(&caller, work, gone).await;
         let secret = secret.map_err(|_| Refusal::Canceled)?;
         Ok((secret, chosen.part.clone()))
+    }
+
+    /// Whether a signature with this algorithm is acceptable, before the user is
+    /// asked for it.
+    fn check_hash(&self, hash: u8) -> Result<(), Refusal> {
+        if broken_hash(hash).is_none() {
+            return Ok(());
+        }
+        let prefers_sha1 = |chosen: &Chosen| chosen.part.prefers_sha1();
+        if hash != SHA1 || !self.chosen.as_ref().is_some_and(prefers_sha1) {
+            return Err(Refusal::NotSupported);
+        }
+        // Others can move such a signature to another text, so another computer
+        // must not get one.
+        if self.extra {
+            return Err(Refusal::Forbidden);
+        }
+        Ok(())
     }
 
     async fn sign(&mut self) -> io::Result<()> {
         let Some((hash, digest)) = self.digest.clone() else {
             return self.refuse(Refusal::NoData).await;
         };
-        let (secret, part) = match self.authorize(Purpose::OpenPgp, &digest).await? {
+        if let Err(refusal) = self.check_hash(hash) {
+            return self.refuse(refusal).await;
+        }
+        let Some(id) = self.chosen.as_ref().map(|chosen| chosen.id.clone()) else {
+            return self.refuse(Refusal::NoSecretKey).await;
+        };
+        let sha1 = hash == SHA1;
+        let wish = Wish {
+            purpose: Purpose::OpenPgp,
+            data: &digest,
+            sha1,
+        };
+        let (secret, part) = match self.authorize(wish).await? {
             Ok(found) => found,
             Err(refusal) => return self.refuse(refusal).await,
         };
@@ -624,7 +659,12 @@ impl Client {
             write_signature(&part, &signature)
         };
         match tokio::task::spawn_blocking(work).await {
-            Ok(Some(signature)) => self.give(&signature.write()).await,
+            Ok(Some(signature)) => {
+                if sha1 {
+                    self.shared.note_sha1(&id, Purpose::OpenPgp).await;
+                }
+                self.give(&signature.write()).await
+            }
             _ => self.refuse(Refusal::NotSupported).await,
         }
     }
@@ -697,8 +737,12 @@ impl Client {
         let Some(encrypted) = read_encrypted(&data) else {
             return self.refuse(Refusal::BadData).await;
         };
-        let secret = self.authorize(Purpose::OpenPgpDecrypt, &data).await?;
-        let (secret, part) = match secret {
+        let wish = Wish {
+            purpose: Purpose::OpenPgpDecrypt,
+            data: &data,
+            sha1: false,
+        };
+        let (secret, part) = match self.authorize(wish).await? {
             Ok(found) => found,
             Err(refusal) => return self.refuse(refusal).await,
         };

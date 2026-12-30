@@ -583,3 +583,55 @@ fn gpg_uses_the_agent_after_the_setup() {
         b"",
     );
 }
+
+#[test]
+fn sha1_signature_of_an_old_dsa_key_leaves_a_warning() {
+    if !have_tools(&["gpg", "gpg-agent", "gpgconf"]) {
+        return;
+    }
+    let home = Home::new();
+    home.0.write("pw", "secret\n");
+    let gpg = |arguments: &str, input: &[u8]| {
+        let common = "--batch --no-tty --trust-model always";
+        let arguments = format!("{common} {arguments}");
+        let arguments: Vec<_> = arguments.split_whitespace().collect();
+        let output = home.0.run("gpg", &arguments, input);
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        output.stdout
+    };
+    // Made elsewhere, so that the agent of GnuPG has no secret later.
+    let loopback = "--pinentry-mode loopback --passphrase-file pw";
+    gpg(
+        &format!("{loopback} --quick-gen-key Me dsa1024 sign never"),
+        b"",
+    );
+    let secret = gpg(&format!("{loopback} --export-secret-keys"), b"");
+    home.0.write("key", secret);
+    let _ = home.0.run("gpgconf", &["--kill", "all"], b"");
+    let imported = home.run("pgp import key --mine");
+    assert!(imported.status.success(), "{imported:?}");
+    assert!(home.run("agent gnupg setup --save").status.success());
+    let mut start = home.command("agent start");
+    start
+        .env("KEYMANAGER_PROMPT", "window")
+        .env("KEYMANAGER_TEST_ANSWER", "secret");
+    assert!(start.output().unwrap().status.success());
+
+    let status = || String::from_utf8(home.run("agent status").stdout).unwrap();
+    assert!(!status().contains("WARNING: outdated"), "{}", status());
+    let signed = gpg("--homedir gnupg -u Me --clearsign", b"text");
+    assert!(String::from_utf8_lossy(&signed).contains("Hash: SHA1"));
+    gpg("--homedir gnupg --verify", &signed);
+    let warning = status();
+    assert!(warning.contains("DSA key"), "{warning}");
+    assert!(warning.contains("`keymanager pgp generate`"), "{warning}");
+    let log = home.0.path().join("data/activity.jsonl");
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(log.contains("SHA-1"), "{log}");
+
+    let _ = home.0.run(
+        "gpgconf",
+        &["--homedir", "gnupg", "--remove-socketdir"],
+        b"",
+    );
+}

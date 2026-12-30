@@ -379,6 +379,21 @@ impl Shared {
             .ok_or_else(|| "the agent has just forgotten the key".to_owned())
     }
 
+    /// Remembers that a key signed with SHA-1, so that the user learns of it even
+    /// if there was no question.
+    pub async fn note_sha1(&self, id: &[u8], purpose: Purpose) {
+        let name = {
+            let mut state = self.state();
+            let Some(key) = state.find(id) else { return };
+            key.used_sha1 = true;
+            key.name.clone()
+        };
+        let approver = Arc::clone(&self.approver);
+        let work = move || approver.signed_with_sha1(&name, &purpose);
+        // A failure only means that the log lacks it.
+        let _ = tokio::task::spawn_blocking(work).await;
+    }
+
     /// Keeps a yes of the user for this long, if it holds for longer than once.
     fn remember(
         &self,
@@ -467,6 +482,12 @@ impl Shared {
             return Err(Denied::Refused);
         }
         let time = found.ask.time();
+        // The user agreed without seeing a warning. That is enough for this
+        // signature, but not for others with SHA-1 later.
+        let from = Origin {
+            sha1: false,
+            ..from
+        };
         self.remember(id, purpose, found.host, &from, time);
         found.secret.ok_or(Denied::Refused)
     }

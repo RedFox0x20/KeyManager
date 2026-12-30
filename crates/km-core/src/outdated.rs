@@ -144,6 +144,19 @@ impl Outdated {
         )
     }
 
+    /// A signature with SHA-1 that `gpg` asked for, since the key is one of the
+    /// oldest DSA keys.
+    #[must_use]
+    pub fn sha1_dsa() -> Self {
+        Self::new(
+            Urgency::Insecure,
+            "By default, `gpg` signs with this old DSA key only with SHA-1. Others can forge such \
+             signatures.",
+            "Replace the key.",
+        )
+        .with_command("keymanager pgp generate")
+    }
+
     /// The old file of a key that was imported. Our own copy is well protected.
     #[must_use]
     pub fn imported_key_file(file: &str) -> Self {

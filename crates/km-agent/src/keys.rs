@@ -654,7 +654,9 @@ impl Held {
             opens: pgp.is_some_and(|key| key.opener.is_some()) || !self.opens.is_empty(),
             logs_in_with: Vec::new(),
             device: self.device(),
-            sha1: self.used_sha1,
+            // The subkeys of an OpenPGP key that log in have entries of their own.
+            sha1: self.used_sha1 && !self.openpgp,
+            sha1_openpgp: self.used_sha1 && self.openpgp,
         }
     }
 }
@@ -774,6 +776,7 @@ impl State {
                     whole.signs_with = part.signs_with.or(whole.signs_with.take());
                     whole.opens |= part.opens;
                     whole.waiting |= part.waiting;
+                    whole.sha1_openpgp |= part.sha1_openpgp;
                     whole.device = whole.device.take().or(part.device);
                 }
                 // One that only logs in follows its key.

@@ -3,7 +3,7 @@
 use crate::card::{CardError, CardSource, OpenCard, Pin, PinKind, Slot};
 use km_pgp::PublicKey as Certificate;
 use km_pgp::login::login_keys;
-use km_pgp::message::{MessageError, Opener, Signer};
+use km_pgp::message::{MessageError, Opener, Signer, broken_hash};
 use km_pgp::raw::{Encrypted, Numbers, parts};
 use km_pgp::remote::{RawSignature, find_part};
 use openpgp_card::Card;
@@ -234,8 +234,8 @@ impl Place<'_> {
         hash: u8,
         digest: &[u8],
     ) -> Result<RawSignature, CardError> {
+        let weak = broken_hash(hash).is_some();
         let hash = HashAlgorithm::from(hash);
-        let weak = matches!(hash, HashAlgorithm::Md5 | HashAlgorithm::Sha1);
         if weak || hash.digest_size() != Some(digest.len()) {
             return Err(CardError::Unsupported("this digest".to_owned()));
         }
