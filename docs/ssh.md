@@ -52,9 +52,9 @@ also log in to this computer. For a new host, choose it in the form of *Add host
 
     keymanager ssh host deploy-key server --key id_work --both-ways
 
-- The host uses its own key in `~/.ssh`. If it has none, one is created there, with your
-  default algorithm if the host knows it, and otherwise with Ed25519. The private key never
-  leaves the host.
+- Each direction has its own key. The host uses its key in `~/.ssh`. If it has none, or only a
+  copy of a key from this computer, one is created there, with your default algorithm if the
+  host knows it, and otherwise with Ed25519. The private key never leaves the host.
 - A key created this way has no passphrase. To set one, run `ssh-keygen -p` on the host.
 - The public key goes into `~/.ssh/authorized_keys` here, if the SSH server reads that file.
   Otherwise, see [below](#keys-managed-by-nixos-or-an-administrator).

@@ -595,6 +595,24 @@ fn keys_are_set_up_both_ways() {
 }
 
 #[test]
+fn both_ways_never_use_the_same_key() {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let (home, _server) = world("", &["id"]);
+    home.ok("ssh generate next --no-passphrase");
+    // Somebody copied the key to the host, as was usual once.
+    for end in ["", ".pub"] {
+        let copy = home.read(&format!("ssh/next{end}"));
+        home.write(&format!("remote/.ssh/id_mldsa44_ed25519{end}"), &copy);
+    }
+    home.ok("ssh host deploy-key test --key next --both-ways --yes");
+    let list = home.read("ssh/authorized_keys");
+    assert_eq!(list, home.read("remote/.ssh/id_ed25519.pub"));
+    assert_ne!(list, home.ok("ssh public next"));
+}
+
+#[test]
 fn list_that_cannot_be_changed_leads_to_instructions() {
     if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
         return;

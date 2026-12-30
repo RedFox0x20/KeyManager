@@ -6,7 +6,7 @@
 use crate::authorized_keys::{end_of_options, is_authority};
 use crate::login::Login;
 use crate::session::{SessionError, is_complete};
-use crate::store::strength;
+use crate::store::{KeyEntry, strength};
 use km_core::algorithm::SshAlgorithm;
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
 use ssh_key::{HashAlg, PublicKey};
@@ -16,18 +16,24 @@ use std::path::Path;
 /// Prints the public key of the account, and creates a key if there is none.
 ///
 /// The first line of standard input is the file name for a new key, and the
-/// second one has the options for `ssh-keygen`. Only names that OpenSSH tries by
+/// second one has the options for `ssh-keygen`. The third one has the keys of this
+/// computer, in Base64 and with spaces between them. A copy of one of them on the
+/// host does not count, so that each direction has a key of its own. Only names that OpenSSH tries by
 /// itself count, so that the host needs no configuration.
 ///
 /// Contains no single quotes, because the remote shell gets it as `sh -c '…'`.
-const OFFER_KEY: &str = "umask 077; read -r name && read -r options || exit 4; \
+const OFFER_KEY: &str = "umask 077; read -r name && read -r options && read -r ours || exit 4; \
     d=~/.ssh; mkdir -p \"$d\" || exit 5; \
+    is_own() { for o in $ours; do \
+    if grep -qF -- \"$o\" \"$1\"; then return 1; fi; done; return 0; }; \
     search() { for k in \"$name\" id_mldsa44_ed25519 id_ed25519 id_ecdsa id_rsa; do \
-    if [ -f \"$d/$k\" ] && [ -f \"$d/$k.pub\" ]; then f=\"$d/$k.pub\"; return 0; fi; \
+    if [ -f \"$d/$k\" ] && [ -f \"$d/$k.pub\" ] && \
+    is_own \"$d/$k.pub\"; then f=\"$d/$k.pub\"; return 0; fi; \
     done; return 1; }; \
     make() { ssh-keygen -q -N \"\" -f \"$d/$1\" $2 < /dev/null >&2; }; \
     state=found; if ! search; then state=created; \
-    make \"$name\" \"$options\" || make id_ed25519 \"-t ed25519\" || exit 5; \
+    make \"$name\" \"$options\" || make id_ed25519 \"-t ed25519\" || \
+    make id_ecdsa \"-t ecdsa\" || exit 5; \
     search || exit 5; fi; \
     echo keymanager-$state; cat \"$f\" || exit 5; echo; echo keymanager-end";
 
@@ -40,6 +46,14 @@ const fn recipe(algorithm: SshAlgorithm) -> (&'static str, &'static str) {
         SshAlgorithm::EcdsaP384 => ("id_ecdsa", "-t ecdsa -b 384"),
         SshAlgorithm::Rsa4096 => ("id_rsa", "-t rsa -b 4096"),
     }
+}
+
+/// What [`OFFER_KEY`] reads.
+fn request(name: &str, options: &str, our_keys: &[KeyEntry]) -> String {
+    // The comment can be another one on the host.
+    let data = |key: &KeyEntry| key.public_key.split(' ').nth(1).map(str::to_owned);
+    let ours: Vec<_> = our_keys.iter().filter_map(data).collect();
+    format!("{name}\n{options}\n{}\n", ours.join(" "))
 }
 
 /// The key with which the account on a host logs in elsewhere.
@@ -78,14 +92,19 @@ fn parse(output: &str) -> Option<HostKey> {
 
 impl Login {
     /// Finds the key of the account on the host. If it has none, one is created
-    /// there, with Ed25519 if the host does not know the algorithm.
+    /// there, with Ed25519 if the host does not know the algorithm. A copy of one
+    /// of `our_keys`, those of this computer, is not a key of the host.
     ///
     /// # Errors
     /// Fails when the host has no key and cannot create one, or sends something
     /// else than a public key.
-    pub fn offered_key(&self, algorithm: SshAlgorithm) -> Result<HostKey, SessionError> {
+    pub fn offered_key(
+        &self,
+        algorithm: SshAlgorithm,
+        our_keys: &[KeyEntry],
+    ) -> Result<HostKey, SessionError> {
         let (name, options) = recipe(algorithm);
-        let result = self.run(OFFER_KEY, &format!("{name}\n{options}\n"))?;
+        let result = self.run(OFFER_KEY, &request(name, options, our_keys))?;
         if result.code != Some(0) {
             return Err(SessionError::HostKey(result.messages));
         }
@@ -281,15 +300,43 @@ mod tests {
         for algorithm in SshAlgorithm::ALL {
             let home = tempfile::tempdir().unwrap();
             let (name, options) = recipe(*algorithm);
-            let input = format!("{name}\n{options}\n");
+            let input = request(name, options, &[]);
             let first = run(home.path(), &input).unwrap();
             assert!(first.is_new);
             assert!(home.path().join(".ssh").join(name).exists());
             // Another choice does not lead to a second key.
-            let again = run(home.path(), "id_new\n-t ed25519\n").unwrap();
+            let again = run(home.path(), "id_new\n-t ed25519\n\n").unwrap();
             assert!(!again.is_new);
             assert_eq!(again.public_key, first.public_key);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_of_our_key_is_not_a_key_of_the_host() {
+        if !km_testkit::have_tools(&["ssh-keygen"]) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let store = crate::store::KeyStore::new(home.path().join(".ssh"));
+        let create = |name: &str| {
+            let created = store.generate(name, SshAlgorithm::Ed25519, "", None);
+            created.unwrap();
+            store.get(name).unwrap()
+        };
+        let ours = [create("id_ed25519"), create("another")];
+        let input = request("id_ed25519", "-t ed25519", &ours);
+        let first = run(home.path(), &input).unwrap();
+        assert!(first.is_new);
+        assert!(ours.iter().all(|key| key.fingerprint != first.fingerprint));
+        // The copy is still there, and the new key is found the next time.
+        assert_eq!(
+            store.get("id_ed25519").unwrap().fingerprint,
+            ours[0].fingerprint
+        );
+        let again = run(home.path(), &input).unwrap();
+        assert!(!again.is_new);
+        assert_eq!(again.fingerprint, first.fingerprint);
     }
 
     #[cfg(unix)]
@@ -299,7 +346,7 @@ mod tests {
             return;
         }
         let home = tempfile::tempdir().unwrap();
-        let key = run(home.path(), "id_future\n-t future\n").unwrap();
+        let key = run(home.path(), "id_future\n-t future\n\n").unwrap();
         assert!(key.public_key.starts_with("ssh-ed25519 "));
     }
 }

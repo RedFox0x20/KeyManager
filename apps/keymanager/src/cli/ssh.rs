@@ -784,7 +784,8 @@ fn user_name(cx: &Context) -> String {
 /// user has to do it instead.
 fn let_in(login: &Login, host: &str, cx: &Context) -> Result<bool> {
     let algorithm = new_keys::ssh(&Settings::load(&cx.paths)?.defaults).algorithm;
-    let key = login.offered_key(algorithm)?;
+    let ours = KeyStore::new(cx.paths.ssh()).list()?;
+    let key = login.offered_key(algorithm, &ours)?;
     if key.is_new {
         cx.message(&format!("Created a key without a passphrase on {host}."));
     }
