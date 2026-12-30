@@ -359,6 +359,11 @@ mod tests {
 
     #[test]
     fn a_message_disappears_when_the_recipients_change() {
+        // What the checks tell moves the button, so a click before that could miss.
+        let is_checked = |h: &egui_kittest::Harness<'_, crate::gui::pages::Pages>| {
+            let mut checks = h.state().smime.create.checks.values();
+            checks.all(|check| matches!(check, Task::Done(_)))
+        };
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::below(dir.path());
         certify(&paths, "alice");
@@ -376,6 +381,7 @@ mod tests {
             .push_str("hello");
         harness.get_by_label_contains("alice (").click();
         harness.run_steps(3);
+        wait(&mut harness, is_checked);
         harness.get_by_label("Encrypt").click();
         wait(&mut harness, |h| h.state().smime.create.text.is_some());
 
@@ -384,6 +390,7 @@ mod tests {
         assert!(harness.state().smime.create.text.is_none());
 
         // Everyone is in one entry, as on the command line.
+        wait(&mut harness, is_checked);
         harness.get_by_label("Encrypt").click();
         wait(&mut harness, |h| h.state().smime.create.text.is_some());
         let entries = Log::new(paths.activity_log()).entries().unwrap();

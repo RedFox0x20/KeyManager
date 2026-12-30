@@ -23,7 +23,7 @@ pub fn open(page: Page, paths: Paths) -> Harness<'static, Pages> {
 /// Draws the page until something is there, such as the result of work in the
 /// background.
 pub fn wait(harness: &mut Harness<'_, Pages>, done: impl Fn(&Harness<'_, Pages>) -> bool) {
-    // Creating keys without optimisation can take more than ten seconds.
+    // Creating keys without optimisation can take several seconds.
     for _ in 0..3000 {
         harness.run_steps(1);
         if done(harness) {
