@@ -1,9 +1,9 @@
 //! Certificates with their private keys, one directory for each.
 
+use km_legacy::{Description, LegacyError};
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
-use pkcs8::der::Document;
 use pkcs8::der::pem::LineEnding;
-use pkcs8::{EncryptedPrivateKeyInfoRef, PrivateKeyInfoRef, SecretDocument};
+use pkcs8::{PrivateKeyInfoRef, SecretDocument};
 use secrecy::{ExposeSecret, SecretString};
 use std::fs::File;
 use std::io;
@@ -168,7 +168,9 @@ impl Store {
         }
         let private = match key {
             None => PrivatePart::Missing,
-            Some(key) if key.contains(ENCRYPTED) => PrivatePart::Encrypted,
+            Some(key) if describe_key(&key).is_some_and(|key| key.encrypted) => {
+                PrivatePart::Encrypted
+            }
             Some(_) => PrivatePart::Unencrypted,
         };
         Ok(Entry {
@@ -386,7 +388,15 @@ pub fn encrypt_key(
     .map_err(|error| StoreError::Key(error.to_string()))
 }
 
-/// Reads a private key from PEM text in PKCS#8 form.
+/// Finds out how a private key in PEM text is protected, without its
+/// passphrase. `None` means that there is no such key.
+#[must_use]
+pub fn describe_key(pem: &str) -> Option<Description> {
+    km_legacy::describe(pem)
+}
+
+/// Reads a private key from PEM text and returns it in PKCS#8 form. The text can
+/// also have one of the older formats of OpenSSL.
 ///
 /// # Errors
 /// Fails when it is something else, or the passphrase is missing or wrong.
@@ -394,19 +404,18 @@ pub fn decrypt_key(
     pem: &str,
     passphrase: Option<&SecretString>,
 ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
-    let unreadable = |error: pkcs8::der::Error| StoreError::Key(error.to_string());
-    if !pem.contains(ENCRYPTED) {
-        let (_, key) = SecretDocument::from_pem(pem).map_err(unreadable)?;
-        return Ok(Zeroizing::new(key.as_bytes().to_vec()));
+    match km_legacy::read_private_key(pem, passphrase) {
+        Ok(key) => Ok(key.pkcs8),
+        Err(LegacyError::PassphraseNeeded) => Err(StoreError::PassphraseNeeded),
+        Err(LegacyError::WrongPassphrase) => Err(StoreError::WrongPassphrase),
+        Err(LegacyError::NotFound) => {
+            Err(StoreError::Key("there is none in PEM format".to_owned()))
+        }
+        Err(LegacyError::Dsa) => Err(StoreError::Key(
+            "DSA is insecure and not supported; ask for a certificate with a new key".to_owned(),
+        )),
+        Err(error) => Err(StoreError::Key(error.to_string())),
     }
-    let passphrase = passphrase.ok_or(StoreError::PassphraseNeeded)?;
-    let (_, document) = Document::from_pem(pem).map_err(unreadable)?;
-    let info = EncryptedPrivateKeyInfoRef::try_from(document.as_bytes())
-        .map_err(|error| StoreError::Key(error.to_string()))?;
-    let key = info
-        .decrypt(passphrase.expose_secret())
-        .map_err(|_| StoreError::WrongPassphrase)?;
-    Ok(Zeroizing::new(key.as_bytes().to_vec()))
 }
 
 #[cfg(test)]

@@ -395,7 +395,8 @@ pub fn complete_request(
     Ok(store.save_chain(name, &chain)?)
 }
 
-/// Reads a private key from the text of a PEM file.
+/// Reads a private key from the text of a PEM file, which can also have one of
+/// the older formats of OpenSSL.
 ///
 /// # Errors
 /// Fails when the passphrase is missing or wrong, or the format is another one.
@@ -403,10 +404,6 @@ pub fn read_key(
     pem: &str,
     passphrase: Option<&SecretString>,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>, CertError> {
-    if pem.contains("BEGIN EC PRIVATE KEY") || pem.contains("BEGIN RSA PRIVATE KEY") {
-        let help = "it is in an older format; convert it with `openssl pkcs8 -topk8`";
-        return Err(crate::store::StoreError::Key(help.to_owned()).into());
-    }
     Ok(decrypt_key(pem, passphrase)?)
 }
 

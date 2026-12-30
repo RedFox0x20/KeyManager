@@ -447,3 +447,80 @@ fn we_read_revocation_lists_from_openssl() {
         "{report:?}"
     );
 }
+
+#[test]
+fn we_import_keys_in_the_older_formats_of_openssl() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let passphrase = SecretString::from("secret");
+    let wrong = SecretString::from("guess");
+    for kind in [
+        "RSA -pkeyopt rsa_keygen_bits:2048",
+        "EC -pkeyopt ec_paramgen_curve:P-256",
+        "EC -pkeyopt ec_paramgen_curve:P-384",
+    ] {
+        for form in [
+            "pkey -traditional",
+            "pkey -traditional -aes256 -passout pass:secret",
+            "pkey -traditional -des3 -passout pass:secret",
+            "pkcs8 -topk8 -v1 PBE-SHA1-3DES -passout pass:secret",
+            "pkcs8 -topk8 -v2 des3 -passout pass:secret",
+        ] {
+            let sandbox = Sandbox::new();
+            openssl(&sandbox, &format!("genpkey -algorithm {kind} -out new.key"));
+            openssl(&sandbox, &format!("{form} -in new.key -out old.key"));
+            openssl(
+                &sandbox,
+                "req -x509 -new -key old.key -passin pass:secret -subj /CN=Root \
+                 -addext keyUsage=critical,keyCertSign -days 9 -out ca.pem",
+            );
+            let text = |name: &str| std::fs::read_to_string(sandbox.path().join(name)).unwrap();
+            let old = text("old.key");
+            if form.contains("secret") {
+                assert!(manage::read_key(&old, None).is_err(), "{form}");
+                assert!(manage::read_key(&old, Some(&wrong)).is_err(), "{form}");
+            }
+            let key = manage::read_key(&old, Some(&passphrase)).unwrap();
+            let store = Store::new(sandbox.path().join("store"));
+            let certificates = inspect::read_certificates(text("ca.pem").as_bytes()).unwrap();
+            manage::import(&store, "ca", certificates, Some(&key), Some(&passphrase)).unwrap();
+            let issuer = manage::open_authority(&store, "ca", Some(&passphrase)).unwrap();
+            let own = generate_key(CertAlgorithm::EcdsaP256).unwrap();
+            let wanted = template(&["a.example.org"], Usage::Server);
+            sandbox.write("cert.pem", issuer.issue(&wanted, &own).unwrap().chain);
+            assert!(
+                accepts(&sandbox, "verify -CAfile ca.pem cert.pem"),
+                "{kind} {form}"
+            );
+            // Nothing is ever stored in the old form.
+            let is_weak = km_x509::store::describe_key(&text("store/ca/key.pem")).unwrap();
+            assert!(is_weak.encrypted && !is_weak.weak, "{kind} {form}");
+        }
+    }
+}
+
+#[test]
+fn a_key_that_another_program_stored_in_an_old_format_still_works() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let store = Store::new(sandbox.path().join("store"));
+    authority(&store, CertAlgorithm::EcdsaP256);
+    openssl(
+        &sandbox,
+        "pkey -in store/root/key.pem -traditional -des3 -passout pass:secret -out old.key",
+    );
+    std::fs::rename(
+        sandbox.path().join("old.key"),
+        sandbox.path().join("store/root/key.pem"),
+    )
+    .unwrap();
+    assert_eq!(
+        store.get("root").unwrap().private,
+        km_x509::store::PrivatePart::Encrypted
+    );
+    let passphrase = SecretString::from("secret");
+    manage::open_authority(&store, "root", Some(&passphrase)).unwrap();
+}

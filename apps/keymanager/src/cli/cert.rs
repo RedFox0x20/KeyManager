@@ -5,7 +5,8 @@ use super::output::lines;
 use super::passphrase::{self, Source};
 use super::{Context, Exit};
 use crate::certificates::{
-    BELOW_ROOT_LIFETIME, LIFETIME, ROOT_LIFETIME, deletion, is_due, last_second, state,
+    BELOW_ROOT_LIFETIME, LIFETIME, ROOT_LIFETIME, deletion, is_due, last_second, outdated_key_file,
+    state,
 };
 use crate::messages::{printable, read_secret_text};
 use crate::{activity, dates, smime};
@@ -22,7 +23,7 @@ use km_x509::kem;
 use km_x509::manage::{self, Kind, NewKey, Stored};
 use km_x509::name::Name;
 use km_x509::revocation::{self, DEFAULT_LIST_DAYS, MAX_LIST_DAYS, Revoked};
-use km_x509::store::{KEY, PrivatePart, Store, StoreError};
+use km_x509::store::{KEY, PrivatePart, Store, StoreError, describe_key};
 use km_x509::verify::{Outcome, Report, Revocation};
 use secrecy::SecretString;
 use serde::Serialize;
@@ -143,7 +144,7 @@ pub enum Command {
         name: String,
         /// The certificate, if possible with those of its issuers
         file: PathBuf,
-        /// Its private key, in PKCS#8 form
+        /// Its private key in PEM format, as OpenSSL writes it
         #[arg(long, value_name = "FILE")]
         key: Option<PathBuf>,
         #[command(flatten)]
@@ -1140,7 +1141,7 @@ impl Session<'_> {
         };
         self.store.check_free(name)?;
         let text = read_text(key)?;
-        let encrypted = text.contains("ENCRYPTED PRIVATE KEY");
+        let encrypted = describe_key(&text).is_some_and(|key| key.encrypted);
         let old = encrypted
             .then(|| source.existing("Passphrase of the key file: ", self.cx.batch))
             .transpose()?;
@@ -1152,6 +1153,9 @@ impl Session<'_> {
         };
         manage::import(&self.store, name, certificates, Some(&der), new.as_ref())?;
         self.record("Imported a certificate and its key", name);
+        if let Some(outdated) = outdated_key_file(&text, key) {
+            self.cx.message(&outdated.to_string());
+        }
         self.show(name)
     }
 

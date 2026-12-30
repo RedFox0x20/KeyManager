@@ -23,6 +23,7 @@ x509-tsp.workspace = true
 x509-cert.workspace = true
 cms.workspace = true
 km-core.workspace = true
+km-legacy.workspace = true
 km-platform.workspace = true
 instant-acme.workspace = true
 jiff.workspace = true
