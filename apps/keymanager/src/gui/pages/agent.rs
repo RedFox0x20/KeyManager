@@ -373,6 +373,16 @@ impl Agent {
                 }
                 let indent = ui.cursor().left() - start;
                 item_title(ui, &name);
+                let (tone, kind, why) = if key.openpgp {
+                    (
+                        Tone::Info,
+                        "OpenPGP key",
+                        "For GnuPG and programs that use it",
+                    )
+                } else {
+                    (Tone::Good, "SSH key", "For ssh and programs that use it")
+                };
+                badge(ui, tone, kind).on_hover_text(why);
                 if key.certificate.is_some() {
                     badge(ui, Tone::Neutral, "With certificate");
                 }
@@ -382,6 +392,7 @@ impl Agent {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(indent.inner);
                 ui.vertical(|ui| {
+                    ui.label(uses(key));
                     description(ui, sentence(&describe_key(key)));
                     if is_expanded {
                         details(ui, key);
@@ -439,6 +450,29 @@ impl Agent {
             self.password = SecretInput::default();
             self.new_key.forget_passphrase();
         }
+    }
+}
+
+/// What a key is for, so that two of the same person are not confused.
+fn uses(key: &HeldKey) -> String {
+    if !key.openpgp {
+        // The name in the protocol is all that the agent tells.
+        let algorithm = printable(&key.algorithm);
+        return format!("For SSH logins and signatures ({algorithm})");
+    }
+    let known = [
+        (key.signs_with.is_some(), "signs"),
+        (key.opens, "decrypts"),
+        (!key.logs_in_with.is_empty(), "logs in to servers"),
+    ];
+    let known = known.into_iter().filter(|(is, _)| *is);
+    let uses: Vec<_> = known.map(|(_, text)| text).collect();
+    match &uses[..] {
+        // Without its secret, the agent may not know the parts of the key.
+        _ if key.waiting => "For OpenPGP signatures and messages".to_owned(),
+        [] => "For OpenPGP".to_owned(),
+        [one] => sentence(one),
+        [most @ .., last] => sentence(&format!("{} and {last}", most.join(", "))),
     }
 }
 

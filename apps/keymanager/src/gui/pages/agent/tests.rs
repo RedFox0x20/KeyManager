@@ -122,6 +122,33 @@ fn keys_show_their_limits_and_their_details_on_request() {
 }
 
 #[test]
+fn keys_of_the_same_person_show_what_kind_they_are() {
+    let pgp = HeldKey {
+        algorithm: "openpgp".to_owned(),
+        openpgp: true,
+        signs_with: Some("AAAA".to_owned()),
+        opens: true,
+        ..held("me")
+    };
+    let status = Status {
+        keys: vec![pgp.clone(), held("me")],
+        ..Status::default()
+    };
+    let (_dir, harness) = page(Ok(Some(status)), InUse::Ours);
+    assert_eq!(harness.query_all_by_label("OpenPGP key").count(), 1);
+    assert_eq!(harness.query_all_by_label("SSH key").count(), 1);
+    assert!(shows(&harness, "Signs and decrypts"));
+    assert!(shows(&harness, "For SSH logins and signatures"));
+    let waiting = HeldKey {
+        waiting: true,
+        signs_with: None,
+        opens: false,
+        ..pgp
+    };
+    assert_eq!(uses(&waiting), "For OpenPGP signatures and messages");
+}
+
+#[test]
 fn locked_agent_can_only_be_unlocked_or_stopped() {
     let status = Status {
         locked: true,
