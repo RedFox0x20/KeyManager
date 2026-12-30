@@ -90,10 +90,14 @@ fn serve(home: &Home) -> Server {
     );
     // Sessions run as the developer's own account, so nothing may run in the
     // real home, or depend on the settings of the real server. A command in the list of keys is only noted.
+    // The server gives them a search path of its own, where an older ssh-keygen
+    // may come first.
+    let keygen = find_tool("ssh-keygen").unwrap();
+    let tools = keygen.parent().unwrap().display();
     home.write(
         "session",
         &format!(
-            "export HOME={dir}/remote\nread -r _ _ key < \"$SSH_USER_AUTH\"\n\
+            "export HOME={dir}/remote PATH=\"{tools}:$PATH\"\nread -r _ _ key < \"$SSH_USER_AUTH\"\n\
              case $(grep -F -- \"$key\" \"$HOME/.ssh/authorized_keys\") in\n\
              *command=*) touch \"$HOME/ran\";;\n\
              *) exec sh -c \"$(printf %s \"$SSH_ORIGINAL_COMMAND\" | \
@@ -158,7 +162,7 @@ fn world(options: &str, keys: &[&str]) -> (Home, Server) {
     (home, server)
 }
 
-const TOOLS: [&str; 4] = ["ssh", "sshd", "ssh-agent", "ssh-add"];
+const TOOLS: [&str; 5] = ["ssh", "sshd", "ssh-agent", "ssh-add", "ssh-keygen"];
 const LIST: &str = "remote/.ssh/authorized_keys";
 
 #[test]
