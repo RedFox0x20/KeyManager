@@ -18,7 +18,7 @@ use km_core::settings::ListView;
 /// From this width on, the details are beside the list and not below it.
 const WIDE: f32 = 700.0;
 /// Least width of a card in the grid.
-const CARD: f32 = 300.0;
+const CARD: f32 = 420.0;
 /// Width of the dialog with the details of a card, if the window has the space.
 const DIALOG: f32 = 640.0;
 
@@ -58,32 +58,6 @@ pub enum Place {
     Card,
     /// Beside the list, or in the dialog that a card opens.
     Details,
-}
-
-impl Place {
-    /// Button for what is not needed often. A card shows only its symbol.
-    pub fn button(self, ui: &mut Ui, enabled: bool, symbol: &str, name: &str) -> Response {
-        match self {
-            Self::Card => icon_button(ui, symbol, name, enabled),
-            Self::Details => {
-                ui.add_enabled(enabled, egui::Button::new(format!("{symbol}  {name}")))
-            }
-        }
-    }
-
-    /// Button for what cannot be undone. A card shows only its symbol.
-    pub fn danger(self, ui: &mut Ui, symbol: &str, name: &str) -> Response {
-        let color = ui.visuals().error_fg_color;
-        match self {
-            Self::Card => {
-                let response = ui.button(RichText::new(symbol).color(color));
-                let enabled = ui.is_enabled();
-                response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, name));
-                response.on_hover_text(name)
-            }
-            Self::Details => ui.button(RichText::new(format!("{symbol}  {name}")).color(color)),
-        }
-    }
 }
 
 /// Button on an entry of the list that works without selecting it first.
@@ -634,7 +608,7 @@ mod tests {
 
     #[test]
     fn cards_open_and_close_their_details() {
-        let mut harness = harness(ListView::Grid, 1000.0);
+        let mut harness = harness(ListView::Grid, 1400.0);
         assert!(details(&harness).is_none());
         harness.get_by_label("b First").click();
         harness.run_steps(3);
@@ -646,14 +620,14 @@ mod tests {
 
     #[test]
     fn cards_keep_their_place_when_details_open() {
-        let mut harness = harness(ListView::Grid, 1000.0);
+        let mut harness = harness(ListView::Grid, 1400.0);
         let places = |harness: &Harness<'_, State>| {
             let titles = ["a First", "b First", "c First", "a Second"];
             titles.map(|title| harness.get_by_role_and_label(Role::Button, title).rect())
         };
         let before = places(&harness);
         // Three beside each other use the whole width.
-        assert!(before[2].right() > 950.0);
+        assert!(before[2].right() > 1350.0);
         harness.get_by_label("b First").click();
         harness.run_steps(3);
         assert!(details(&harness).is_some());
@@ -665,7 +639,7 @@ mod tests {
 
     #[test]
     fn cards_beside_each_other_have_the_same_height() {
-        let harness = harness(ListView::Grid, 1000.0);
+        let harness = harness(ListView::Grid, 1400.0);
         let height = |title| {
             let card = harness.get_by_role_and_label(Role::Button, title);
             card.rect().height()
@@ -676,7 +650,7 @@ mod tests {
 
     #[test]
     fn button_on_a_card_works_without_opening_the_details() {
-        let mut harness = harness(ListView::Grid, 1000.0);
+        let mut harness = harness(ListView::Grid, 1400.0);
         harness.get_by_label("Act on c Second").click();
         harness.run_steps(3);
         assert_eq!(harness.state().acted, ["c Second"]);
@@ -685,7 +659,7 @@ mod tests {
 
     #[test]
     fn click_on_a_text_of_a_card_opens_the_details() {
-        let mut harness = harness(ListView::Grid, 1000.0);
+        let mut harness = harness(ListView::Grid, 1400.0);
         let texts = harness.get_all_by_label_contains("More");
         texts.into_iter().next().unwrap().click();
         harness.run_steps(3);

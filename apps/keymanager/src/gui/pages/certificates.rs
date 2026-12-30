@@ -5,7 +5,7 @@ mod forms;
 mod list;
 mod order;
 
-use super::parts::danger_zone;
+use super::parts::{danger_button, danger_zone};
 use super::smime::{TrustQuestion, WeakChoice, stop_trusting, warning};
 use super::{Page, Shared, finish_work, parts};
 use crate::activity;
@@ -16,6 +16,7 @@ use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     Action, callout, card, description, description_text, dialog as dialog_window, follow_focus,
     item_title, loaded, page_header, primary_button, search_field, section_gap, strength_badge,
+    symbol_button,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable, printable_lines};
@@ -348,7 +349,7 @@ impl Certificates {
         }
         ui.horizontal_wrapped(|ui| {
             self.actions(ui, stored, places, Place::Card);
-            self.removal(ui, stored, all, shared, places, Place::Card);
+            self.removal(ui, stored, all, shared, places);
         });
     }
 
@@ -390,7 +391,7 @@ impl Certificates {
         show_order(ui, stored);
         self.show_trust(ui, stored, places);
         danger_zone(ui, |ui| {
-            self.removal(ui, stored, all, shared, places, Place::Details);
+            self.removal(ui, stored, all, shared, places);
         });
     }
 
@@ -475,15 +476,13 @@ impl Certificates {
             if button(icon::STAMP, "Sign request") {
                 next = Some(Dialog::read_request(&stored.entry.name));
             }
-            let list = place.button(ui, true, icon::LIST_CHECKS, "New revocation list");
+            let list = symbol_button(ui, true, icon::LIST_CHECKS, "New revocation list");
             if list.clicked() {
                 next = Some(Dialog::revocation_list(stored));
             }
         }
         if stored.kind != Kind::Unreadable
-            && place
-                .button(ui, true, icon::FLOPPY_DISK, "Export")
-                .clicked()
+            && symbol_button(ui, true, icon::FLOPPY_DISK, "Export").clicked()
         {
             next = Some(Dialog::export(stored));
         }
@@ -500,15 +499,16 @@ impl Certificates {
         all: &[Stored],
         shared: &mut Shared,
         places: &Places,
-        place: Place,
     ) {
-        if is_revocable(stored, all) && place.danger(ui, icon::PROHIBIT, "Revoke").clicked() {
+        if is_revocable(stored, all)
+            && danger_button(ui, format!("{}  Revoke", icon::PROHIBIT)).clicked()
+        {
             match revoke(stored, all, &places.store) {
                 Ok(dialog) => self.dialog = Some(dialog),
                 Err(error) => shared.notices.error(format!("{error:#}")),
             }
         }
-        if place.danger(ui, icon::TRASH, "Delete").clicked() {
+        if danger_button(ui, format!("{}  Delete", icon::TRASH)).clicked() {
             self.dialog = Some(Dialog::delete(stored));
         }
     }

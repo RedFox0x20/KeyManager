@@ -323,6 +323,11 @@ pub fn text_field(ui: &mut Ui, label: &str, text: &mut String, hint: &'static st
     labelled(ui, label, |ui| ui.add(field))
 }
 
+/// Button with a symbol before its text.
+pub fn symbol_button(ui: &mut Ui, enabled: bool, symbol: &str, text: &str) -> Response {
+    ui.add_enabled(enabled, egui::Button::new(format!("{symbol}  {text}")))
+}
+
 /// Button that shows only a symbol. The name appears when the pointer rests on
 /// it, and is what screen readers say.
 pub fn icon_button(ui: &mut Ui, symbol: &str, name: &str, enabled: bool) -> Response {

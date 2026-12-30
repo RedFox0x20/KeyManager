@@ -236,7 +236,7 @@ fn every_control_of_a_filled_home_has_a_name() {
     }
 }
 
-/// The actions are on the cards there, some of them only as symbols.
+/// The actions are on the cards there.
 #[test]
 fn every_control_on_a_card_has_a_name() {
     let dir = tempfile::tempdir().unwrap();
@@ -252,7 +252,10 @@ fn every_control_on_a_card_has_a_name() {
         let (problems, clicked) = walk(&dir, page, ListView::Grid, false);
         assert!(problems.is_empty(), "{}", problems.join("\n"));
         for &name in names {
-            assert!(clicked.contains(name), "{name} on {page:?}: {clicked:?}");
+            assert!(
+                clicked.iter().any(|label| label.ends_with(name)),
+                "{name} on {page:?}: {clicked:?}"
+            );
         }
     }
 }

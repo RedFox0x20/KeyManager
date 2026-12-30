@@ -1,6 +1,6 @@
 //! SSH certificates: authorities, issuing, revoking and inspecting.
 
-use super::parts::{Input, Source, Subject, output_box};
+use super::parts::{Input, Source, Subject, danger_button, output_box};
 use super::{Page, Shared, finish_work};
 use crate::activity::record;
 use crate::cli::ssh_ca::{
@@ -13,7 +13,7 @@ use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     Action, NewPassphrase, SecretInput, buttons, callout, card, columns, description,
     dialog as dialog_window, field_width, item_title, labelled, loaded, page_header,
-    primary_button, search_field, section_gap, strength_badge, text_field,
+    primary_button, search_field, section_gap, strength_badge, symbol_button, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::health::ends_soon;
@@ -415,7 +415,7 @@ impl SshCa {
                             if let Some(text) = count(loaded) {
                                 description(ui, text);
                             }
-                            self.actions(ui, &loaded.authority, &state.keys, place);
+                            self.actions(ui, &loaded.authority, &state.keys);
                         }
                         Place::Details => self.details(ui, loaded, &state.keys, shared),
                     }
@@ -427,7 +427,7 @@ impl SshCa {
                         Place::Card => {
                             ui.horizontal_wrapped(|ui| {
                                 copy_button(ui, &issued.certificate, shared);
-                                self.revoke_button(ui, name, issued, place);
+                                self.revoke_button(ui, name, issued);
                             });
                         }
                         Place::Details => self.issued(ui, name, issued, shared),
@@ -453,7 +453,7 @@ impl SshCa {
                         certificates.";
             callout(ui, Tone::Warning, text);
         }
-        self.actions(ui, authority, keys, Place::Details);
+        self.actions(ui, authority, keys);
         section_gap(ui);
         item_title(ui, "Issued certificates");
         match &loaded.issued {
@@ -475,7 +475,7 @@ impl SshCa {
             .show(ui, |ui| self.setup(ui, authority, shared));
     }
 
-    fn actions(&mut self, ui: &mut Ui, authority: &Authority, keys: &[String], place: Place) {
+    fn actions(&mut self, ui: &mut Ui, authority: &Authority, keys: &[String]) {
         ui.horizontal_wrapped(|ui| {
             let kinds = [
                 (Kind::User, icon::USER, "Certificate for a person"),
@@ -487,7 +487,7 @@ impl SshCa {
                     self.dialog = Some(Dialog::Issue(Box::new(form)));
                 }
             }
-            let button = place.button(ui, true, icon::PASSWORD, "Change passphrase");
+            let button = symbol_button(ui, true, icon::PASSWORD, "Change passphrase");
             if button.clicked() {
                 self.dialog = Some(Dialog::Passphrase {
                     authority: Box::new(authority.clone()),
@@ -498,9 +498,9 @@ impl SshCa {
         });
     }
 
-    fn revoke_button(&mut self, ui: &mut Ui, authority: &str, issued: &Issued, place: Place) {
+    fn revoke_button(&mut self, ui: &mut Ui, authority: &str, issued: &Issued) {
         if is_useful(&issued.certificate, issued.revoked)
-            && place.danger(ui, icon::PROHIBIT, "Revoke").clicked()
+            && danger_button(ui, format!("{}  Revoke", icon::PROHIBIT)).clicked()
         {
             self.dialog = Some(revocation(authority, &issued.certificate));
         }
@@ -524,7 +524,7 @@ impl SshCa {
         if is_useful(certificate, issued.revoked) {
             section_gap(ui);
             ui.separator();
-            self.revoke_button(ui, authority, issued, Place::Details);
+            self.revoke_button(ui, authority, issued);
         }
     }
 
@@ -1188,12 +1188,16 @@ mod tests {
                 .is_some()
         );
         assert!(harness.query_by_label("Serial number").is_some());
-        assert!(harness.query_by_label_contains(revoke).is_none());
+        // Only on the card of the other one, which is still valid.
+        let count = |h: &egui_kittest::Harness<'_, crate::gui::pages::Pages>| {
+            h.query_all_by_label_contains(revoke).count()
+        };
+        assert_eq!(count(&harness), 1);
         harness.get_by_label("Close details").click();
         harness.run_steps(3);
         harness.get_by_role_and_label(Role::Button, "alice").click();
         harness.run_steps(3);
-        assert!(harness.query_by_label_contains(revoke).is_some());
+        assert_eq!(count(&harness), 2);
     }
 
     #[test]

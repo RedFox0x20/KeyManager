@@ -336,16 +336,13 @@ impl Hosts {
         let is_known = self.wants_host || names.len() == 1;
         let mut chosen = None;
         let install = format!("{}  Install key", icon::KEY);
-        let both_ways = icon::ARROWS_LEFT_RIGHT.to_owned();
-        for (label, name, both_ways) in [
-            (install, "Install key", false),
-            (both_ways, "Set up both ways", true),
-        ] {
+        let both_ways = format!("{}  Set up both ways", icon::ARROWS_LEFT_RIGHT);
+        for (label, both_ways) in [(install, false), (both_ways, true)] {
             let mut key = None;
-            let response = if is_known {
+            if is_known {
                 let response = ui.button(label);
                 key = response.clicked().then(|| self.key.clone());
-                response.on_hover_text(install_hint(&self.key, both_ways))
+                response.on_hover_text(install_hint(&self.key, both_ways));
             } else {
                 let menu = ui.menu_button(label, |ui| {
                     description(ui, "Key to install");
@@ -356,9 +353,8 @@ impl Hosts {
                     }
                 });
                 let hint = install_hint("a key", both_ways);
-                menu.response.on_hover_text(hint)
-            };
-            name_for_screen_readers(&response, name);
+                menu.response.on_hover_text(hint);
+            }
             chosen = chosen.or(key.map(|key| (key, both_ways)));
         }
         if let Some((key, both_ways)) = chosen {
@@ -470,7 +466,9 @@ impl Hosts {
 /// What a button does that installs a key.
 fn install_hint(key: &str, both_ways: bool) -> String {
     if both_ways {
-        format!("Install {key}, and let your account there log in to this computer")
+        format!(
+            "Install {key}, and let your account there log in to this computer with its own key"
+        )
     } else {
         format!("Allow {key} to log in to this account")
     }

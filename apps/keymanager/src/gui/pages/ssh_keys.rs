@@ -2,7 +2,7 @@
 
 pub mod new_key;
 
-use super::parts::warnings;
+use super::parts::{danger_button, warnings};
 use super::{Page, Shared, finish_work};
 use crate::activity::record;
 use crate::agent_keys::add_ssh_in_use;
@@ -13,7 +13,7 @@ use crate::gui::commands::Intent;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     Action, SecretInput, buttons, callout, card, description, dialog as dialog_window, loaded,
-    page_header, primary_button, search_field, strength_badge, text_field,
+    page_header, primary_button, search_field, strength_badge, symbol_button, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::own;
@@ -207,7 +207,7 @@ impl SshKeys {
                 let old = list.warnings.get(name).map_or(&[][..], Vec::as_slice);
                 if place == Place::Card {
                     line(ui, RichText::new(&key.fingerprint).monospace());
-                    self.actions(ui, key, shared, place);
+                    self.actions(ui, key, shared);
                 } else {
                     self.details(ui, key, old, shared);
                 }
@@ -264,10 +264,10 @@ impl SshKeys {
             }
             PrivatePart::Missing | PrivatePart::Encrypted | PrivatePart::OldFormat { .. } => {}
         }
-        self.actions(ui, key, shared, Place::Details);
+        self.actions(ui, key, shared);
     }
 
-    fn actions(&mut self, ui: &mut Ui, key: &KeyEntry, shared: &mut Shared, place: Place) {
+    fn actions(&mut self, ui: &mut Ui, key: &KeyEntry, shared: &mut Shared) {
         let mut next = None;
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -295,11 +295,7 @@ impl SshKeys {
                 shared.key_for_host = Some(key.name.clone());
                 shared.requested = Some(Page::Hosts);
             }
-            if is_usable
-                && place
-                    .button(ui, true, icon::PASSWORD, "Change passphrase")
-                    .clicked()
-            {
+            if is_usable && symbol_button(ui, true, icon::PASSWORD, "Change passphrase").clicked() {
                 next = Some(Dialog::Passphrase {
                     key: key.clone(),
                     old: SecretInput::default(),
@@ -309,14 +305,13 @@ impl SshKeys {
             }
             if key.private != PrivatePart::Missing
                 && !own::is_own_ssh(&shared.paths, &key.fingerprint)
-                && place
-                    .button(ui, true, icon::USER_CHECK, "This is my key")
+                && symbol_button(ui, true, icon::USER_CHECK, "This is my key")
                     .on_hover_text("Signatures by your own keys count as trusted")
                     .clicked()
             {
                 next = Some(Dialog::Claim(key.clone()));
             }
-            if place.danger(ui, icon::TRASH, "Delete").clicked() {
+            if danger_button(ui, format!("{}  Delete", icon::TRASH)).clicked() {
                 next = Some(Dialog::Delete {
                     key: key.clone(),
                     target: key.link_target(),

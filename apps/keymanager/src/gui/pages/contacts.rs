@@ -1,6 +1,6 @@
 //! Other people, their keys, and whom to trust.
 
-use super::parts::{FileField, danger_zone, identifier};
+use super::parts::{FileField, danger_button, danger_zone, identifier};
 use super::{Page, Shared, finish_work};
 use crate::contacts::{
     Candidate, Notice, Search, add, allow_signing, compare, export, grouped, is_allowed_signer,
@@ -13,7 +13,7 @@ use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     badge, buttons, callout, card, description, description_text, dialog as dialog_window,
     field_width, item_text, item_title, labelled, loaded, page_header, primary_button,
-    search_field, section_gap, strength_badge, text_field,
+    search_field, section_gap, strength_badge, symbol_button, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
@@ -463,7 +463,7 @@ impl Contacts {
             section_gap(ui);
             ui.push_id(&row.key.id, |ui| self.key(ui, contact, row, shared));
         }
-        danger_zone(ui, |ui| self.removal(ui, contact, Place::Details));
+        danger_zone(ui, |ui| self.removal(ui, contact));
     }
 
     /// The first keys with their actions, and those for the person.
@@ -479,7 +479,7 @@ impl Contacts {
                     if person.keys.len() > 1 {
                         badge(ui, trust.tone, &trust.text).on_hover_text(trust.explanation);
                     }
-                    self.key_buttons(ui, contact, row, shared, Place::Card);
+                    self.key_buttons(ui, contact, row, shared);
                 });
             });
         }
@@ -489,7 +489,7 @@ impl Contacts {
         }
         ui.horizontal_wrapped(|ui| {
             self.buttons(ui, contact, shared);
-            self.removal(ui, contact, Place::Card);
+            self.removal(ui, contact);
         });
     }
 
@@ -509,11 +509,8 @@ impl Contacts {
         }
     }
 
-    fn removal(&mut self, ui: &mut Ui, contact: &Contact, place: Place) {
-        if place
-            .danger(ui, icon::USER_MINUS, "Remove person")
-            .clicked()
-        {
+    fn removal(&mut self, ui: &mut Ui, contact: &Contact) {
+        if danger_button(ui, format!("{}  Remove person", icon::USER_MINUS)).clicked() {
             self.dialog = Some(Dialog::Remove {
                 name: contact.name.clone(),
                 key: None,
@@ -554,17 +551,10 @@ impl Contacts {
             );
             callout(ui, Tone::Error, &text);
         }
-        ui.horizontal_wrapped(|ui| self.key_buttons(ui, contact, row, shared, Place::Details));
+        ui.horizontal_wrapped(|ui| self.key_buttons(ui, contact, row, shared));
     }
 
-    fn key_buttons(
-        &mut self,
-        ui: &mut Ui,
-        contact: &Contact,
-        row: &KeyRow,
-        shared: &Shared,
-        place: Place,
-    ) {
+    fn key_buttons(&mut self, ui: &mut Ui, contact: &Contact, row: &KeyRow, shared: &Shared) {
         let key = &row.key;
         let idle = self.work.is_none();
         let can_allow = key.kind == Kind::Ssh && !row.allowed;
@@ -592,7 +582,7 @@ impl Contacts {
                 Trust::Unknown,
             ),
         };
-        if place.button(ui, idle, symbol, label).clicked() {
+        if symbol_button(ui, idle, symbol, label).clicked() {
             let paths = shared.paths.clone();
             let (name, id) = (contact.name.clone(), key.id.clone());
             if let Step::Run(work) = run(ui, move || {
@@ -606,7 +596,7 @@ impl Contacts {
                 self.work = Some(work);
             }
         }
-        if place.danger(ui, icon::TRASH, "Remove key").clicked() {
+        if danger_button(ui, format!("{}  Remove key", icon::TRASH)).clicked() {
             self.dialog = Some(Dialog::Remove {
                 name: contact.name.clone(),
                 key: Some(key.clone()),
