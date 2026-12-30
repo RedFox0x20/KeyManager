@@ -5,7 +5,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 publish.workspace = true
+readme = "README.md"
+keywords = ["ssh", "openpgp", "x509", "keys", "post-quantum"]
+categories = ["authentication", "command-line-utilities", "cryptography"]
 default-run = "keymanager"
 
 [features]

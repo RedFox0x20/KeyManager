@@ -5,7 +5,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish.workspace = true
+repository.workspace = true
+publish = false
 
 # Only for Windows, where a program is made either for the console or not.
 [target.'cfg(windows)'.build-dependencies]

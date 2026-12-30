@@ -100,11 +100,7 @@ pub fn paint(painter: &Painter, area: Rect, colors: IconColors) {
 pub fn window_icon(colors: IconColors) -> egui::IconData {
     macro_rules! picture {
         ($name:literal) => {
-            include_bytes!(concat!(
-                "../../../../packaging/icons/colours/",
-                $name,
-                ".png"
-            ))
+            include_bytes!(concat!("../../assets/icons/", $name, ".png"))
         };
     }
     let picture: &[u8] = match colors {

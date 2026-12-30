@@ -7,21 +7,28 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
+repository = "https://github.com/RedFox0x20/KeyManager"
+# Everything is ready for crates.io. This keeps `cargo publish` from uploading it by
+# accident; remove it to publish.
 publish = false
 
 [workspace.dependencies]
-km-agent = { path = "crates/km-agent" }
-km-backup = { path = "crates/km-backup" }
-km-core = { path = "crates/km-core" }
-km-discovery = { path = "crates/km-discovery" }
-km-files = { path = "crates/km-files" }
-km-hardware = { path = "crates/km-hardware" }
-km-legacy = { path = "crates/km-legacy" }
-km-pgp = { path = "crates/km-pgp" }
-km-platform = { path = "crates/km-platform" }
-km-ssh = { path = "crates/km-ssh" }
+# These are made for each other, so each needs exactly the version above. Cargo
+# reports an error if one of them is forgotten when the version changes.
+km-agent = { version = "=0.1.0", path = "crates/km-agent" }
+km-backup = { version = "=0.1.0", path = "crates/km-backup" }
+km-core = { version = "=0.1.0", path = "crates/km-core" }
+km-discovery = { version = "=0.1.0", path = "crates/km-discovery" }
+km-files = { version = "=0.1.0", path = "crates/km-files" }
+km-hardware = { version = "=0.1.0", path = "crates/km-hardware" }
+km-legacy = { version = "=0.1.0", path = "crates/km-legacy" }
+km-pgp = { version = "=0.1.0", path = "crates/km-pgp" }
+km-platform = { version = "=0.1.0", path = "crates/km-platform" }
+km-ssh = { version = "=0.1.0", path = "crates/km-ssh" }
+# Without a version, because it is only for tests and not published. Cargo leaves it
+# out of the published crates.
 km-testkit = { path = "crates/km-testkit" }
-km-x509 = { path = "crates/km-x509" }
+km-x509 = { version = "=0.1.0", path = "crates/km-x509" }
 listenfd = "1.0.2"
 
 aes = "0.9"

@@ -11,11 +11,13 @@ icotool --create --output keymanager.ico 16.png 32.png 48.png 64.png --raw=256.p
 
 # Name, background, first key, second key. The same colours are in
 # apps/keymanager/src/gui/logo.rs, where a test compares them.
-mkdir -p colours
+# The program shows the pictures in its window, so they are in its own folder.
+pictures=../../apps/keymanager/assets/icons
+mkdir -p colours "$pictures"
 while read -r name tile first second; do
   sed -e "s/#22283c/#$tile/; s/#ffffff/#$first/; s/#5e81f4/#$second/" \
     keymanager.svg > "colours/keymanager-$name.svg"
-  rsvg-convert --width 128 --height 128 --output "colours/$name.png" \
+  rsvg-convert --width 128 --height 128 --output "$pictures/$name.png" \
     "colours/keymanager-$name.svg"
 done << 'COLOURS'
 blue 22283c ffffff 5e81f4
