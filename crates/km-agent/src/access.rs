@@ -10,6 +10,7 @@ use crate::policy::{Approval, Approver, KeyKind, Policy, Purpose, Request, is_un
 use crate::protocol::GnupgStatus;
 use crate::server::{ReadOffers, ReadPreferences};
 use km_pgp::store::{KeyEntry, KeyStore};
+#[cfg(unix)]
 use secrecy::SecretString;
 use std::collections::HashSet;
 use std::io;
@@ -419,6 +420,7 @@ impl Shared {
     /// passphrase itself. The right one shows that the user agrees, as typing it
     /// does. For a card, `passphrase` never counts, since wrong ones would block
     /// it.
+    #[cfg(unix)]
     pub async fn authorize_alone(
         &self,
         id: &[u8],
@@ -565,6 +567,7 @@ fn refusal(approver: &dyn Approver, usual: &str) -> String {
 }
 
 /// Why a program that forbids to ask the user gets no key.
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Denied {
     /// The passphrase is missing or wrong.
