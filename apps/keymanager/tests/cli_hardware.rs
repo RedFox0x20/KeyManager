@@ -398,9 +398,9 @@ fn a_security_key_asks_for_its_pin_only_if_the_user_wants_that() {
 }
 
 impl Home {
-    /// Performs steps in the window, which is drawn into a file.
+    /// Performs steps in the window, which nobody sees.
     fn window(&self, steps: &[&str]) {
-        let mut arguments = vec!["gui", "--render", "window.png", "--size", "1180x1400"];
+        let mut arguments = vec!["gui", "--only-steps"];
         for step in steps {
             arguments.extend(["--step", step]);
         }

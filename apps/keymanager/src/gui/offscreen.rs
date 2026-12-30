@@ -32,10 +32,13 @@ const MAIN_WINDOW: Vec2 = Vec2::new(1180.0, 760.0);
 #[derive(Debug, clap::Args)]
 pub struct Options {
     /// Draw the window into this PNG file instead of opening it
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", group = "offscreen")]
     render: Option<PathBuf>,
+    /// Do the steps without a window and without drawing a picture
+    #[arg(long, group = "offscreen")]
+    only_steps: bool,
     /// Action before drawing: `click:LABEL`, `type:TEXT`, `key:Ctrl+K` or `drop:FILE`
-    #[arg(long = "step", value_name = "ACTION", requires = "render")]
+    #[arg(long = "step", value_name = "ACTION", requires = "offscreen")]
     steps: Vec<Step>,
     /// Width and height of the window, if not the usual ones
     #[arg(long, value_name = "WxH", value_parser = parse_size)]
@@ -48,7 +51,7 @@ pub trait View {
 }
 
 impl Options {
-    /// Draws the picture if one was requested, and tells whether it did.
+    /// Works without a window if that was requested, and tells whether it did.
     pub fn run(&self, paths: &Paths) -> Result<bool> {
         self.draw(paths, |settings| {
             let mut app = App::new(paths.clone(), settings, None, None);
@@ -72,9 +75,9 @@ impl Options {
         paths: &Paths,
         view: impl FnOnce(Settings) -> (Box<dyn View>, Vec2),
     ) -> Result<bool> {
-        let Some(file) = &self.render else {
+        if self.render.is_none() && !self.only_steps {
             return Ok(false);
-        };
+        }
         check_isolation(paths)?;
         crate::cards::forbid_devices();
         let settings = Settings::load(paths)?;
@@ -85,7 +88,10 @@ impl Options {
                 .perform(step)
                 .with_context(|| format!("step {step:?}"))?;
         }
-        window.save(file)?;
+        // Slow in builds for developers, so tests leave it out.
+        if let Some(file) = &self.render {
+            window.save(file)?;
+        }
         Ok(true)
     }
 }
@@ -244,7 +250,8 @@ impl Window {
             if Instant::now() > deadline {
                 bail!("the window did not come to rest");
             }
-            quiet = if self.frame(Vec::new()) { 0 } else { quiet + 1 };
+            let is_busy = self.frame(Vec::new()) || super::worker::is_working(&self.ctx);
+            quiet = if is_busy { 0 } else { quiet + 1 };
             std::thread::sleep(Duration::from_millis(16));
         }
         Ok(())

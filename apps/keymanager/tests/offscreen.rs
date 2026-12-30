@@ -42,6 +42,19 @@ fn window_is_drawn_without_a_display() {
 }
 
 #[test]
+fn steps_are_done_without_a_picture() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |label: &str| {
+        let mut command = isolated(home.path());
+        command.args(["gui", "--only-steps", "--step", label]);
+        command.assert()
+    };
+    run("click:Settings").success();
+    run("click:Nothing").failure();
+    assert!(!home.path().join("window.png").exists());
+}
+
+#[test]
 fn step_scrolls_to_what_is_out_of_sight() {
     let home = tempfile::tempdir().unwrap();
     // The section is far down in the sidebar, and the label only on its page.
@@ -73,6 +86,9 @@ fn drawing_is_refused_when_a_desktop_could_be_reached() {
         ("SSH_AUTH_SOCK", "/no/such/agent"),
     ] {
         render(home.path(), &[]).env(name, value).assert().failure();
+        let mut command = isolated(home.path());
+        command.args(["gui", "--only-steps"]).env(name, value);
+        command.assert().failure();
         assert!(!home.path().join("window.png").exists(), "{name}");
     }
 }

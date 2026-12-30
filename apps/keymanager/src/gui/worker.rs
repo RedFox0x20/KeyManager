@@ -15,12 +15,12 @@ impl<T: Send + 'static> Task<T> {
     pub fn spawn(ctx: &egui::Context, work: impl FnOnce() -> T + Send + 'static) -> Self {
         let (sender, receiver) = channel();
         let ctx = ctx.clone();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "offscreen"))]
         let running = Running::new(&ctx);
         std::thread::spawn(move || {
-            // Dropped after the repaint is requested, so that a test never sees
+            // Dropped after the repaint is requested, so that nobody sees
             // that the work has ended without seeing the request.
-            #[cfg(test)]
+            #[cfg(any(test, feature = "offscreen"))]
             let _running = running;
             // Dropped last, also when `work` panics, so the window notices.
             let _repaint = RepaintOnDrop(ctx);
@@ -55,13 +55,13 @@ impl Drop for RepaintOnDrop {
 }
 
 /// Counts the work in the background of one window while it exists.
-#[cfg(test)]
+#[cfg(any(test, feature = "offscreen"))]
 struct Running(Counter);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "offscreen"))]
 type Counter = std::sync::Arc<std::sync::atomic::AtomicUsize>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "offscreen"))]
 impl Running {
     fn counter(ctx: &egui::Context) -> Counter {
         let id = egui::Id::unique("work in the background");
@@ -75,7 +75,7 @@ impl Running {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "offscreen"))]
 impl Drop for Running {
     fn drop(&mut self) {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -83,7 +83,7 @@ impl Drop for Running {
 }
 
 /// Tells whether work that this window started is still running.
-#[cfg(test)]
+#[cfg(any(test, feature = "offscreen"))]
 pub fn is_working(ctx: &egui::Context) -> bool {
     Running::counter(ctx).load(std::sync::atomic::Ordering::SeqCst) > 0
 }

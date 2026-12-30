@@ -42,10 +42,7 @@ impl Home {
     /// Opens a page and does the steps there.
     fn click(&self, page: &str, steps: &[&str]) {
         let mut command = self.command();
-        // High enough to show everything, since only that can be clicked.
-        command.args(["gui", "--size", "1100x2400", "--render"]);
-        command.arg(self.file("window.png"));
-        command.args(["--step", &format!("click:{page}")]);
+        command.args(["gui", "--only-steps", "--step", &format!("click:{page}")]);
         for step in steps {
             command.args(["--step", step]);
         }
