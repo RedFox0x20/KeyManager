@@ -20,6 +20,13 @@
       "skillPath": "skills/rust-best-practices/SKILL.md",
       "source": "apollographql/skills",
       "sourceType": "github"
+    },
+    "rust-testing": {
+      "commit": "74ace427be79d3c65126a0ac2c4eb03098d910cf",
+      "computedHash": "4a16853504a8d9ee1af3abb29e4db9b506ddc46f5ef6bafff45193a1a1a1e520",
+      "skillPath": "skills/rust-testing/SKILL.md",
+      "source": "affaan-m/ECC",
+      "sourceType": "github"
     }
   },
   "version": 2
