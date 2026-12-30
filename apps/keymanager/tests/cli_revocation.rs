@@ -4,7 +4,7 @@
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
-use km_testkit::{Sandbox, have_tools};
+use km_testkit::{Sandbox, have_recent_tools, have_tools};
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -288,7 +288,7 @@ fn start_server(home: &Home) -> Server {
 
 #[test]
 fn servers_with_a_revoked_certificate_are_reported() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let home = Home::new();
@@ -375,7 +375,7 @@ fn a_time_server_can_be_revoked_with_the_list_of_its_authority() {
 
 #[test]
 fn own_authorities_issue_post_quantum_certificates_for_encryption() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let home = Home::new();

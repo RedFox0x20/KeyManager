@@ -1,5 +1,5 @@
 use crate::authority::{Authority, ENCRYPTION, SIGNING, TIMESTAMP, now};
-use km_testkit::have_tools;
+use km_testkit::have_recent_tools;
 use km_x509::cms::{Placement, Verdict, mail, sign, verify};
 use km_x509::trust::Trusted;
 use km_x509::weak::Weak;
@@ -23,7 +23,7 @@ fn verdict(authority: &Authority, message: &[u8], content: Option<&[u8]>) -> Ver
 
 #[test]
 fn openssl_accepts_our_signatures() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -63,7 +63,7 @@ fn openssl_accepts_our_signatures() {
 
 #[test]
 fn signatures_of_openssl_are_accepted_and_changes_noticed() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -108,7 +108,7 @@ fn signatures_of_openssl_are_accepted_and_changes_noticed() {
 
 #[test]
 fn no_single_changed_byte_is_accepted() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -141,7 +141,7 @@ fn no_single_changed_byte_is_accepted() {
 
 #[test]
 fn certificates_must_be_trusted_current_and_meant_for_signing() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -177,7 +177,7 @@ fn certificates_must_be_trusted_current_and_meant_for_signing() {
 
 #[test]
 fn an_ordinary_certificate_cannot_vouch_for_others() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -195,7 +195,7 @@ fn an_ordinary_certificate_cannot_vouch_for_others() {
 
 #[test]
 fn signed_mail_is_exchanged_with_openssl() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -270,7 +270,7 @@ fn verdict_below(authority: &Authority, root: &str, middle: &str) -> Verdict {
 
 #[test]
 fn authorities_vouch_only_for_what_their_certificates_allow() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -302,7 +302,7 @@ fn authorities_vouch_only_for_what_their_certificates_allow() {
 
 #[test]
 fn trusting_a_certificate_does_not_extend_its_purpose() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -322,7 +322,7 @@ fn trusting_a_certificate_does_not_extend_its_purpose() {
 
 #[test]
 fn every_kind_of_key_is_named_like_in_other_places() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -351,7 +351,7 @@ fn every_kind_of_key_is_named_like_in_other_places() {
 
 #[test]
 fn an_address_in_the_subject_is_bound_by_the_limits_of_the_authority() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -381,7 +381,7 @@ fn an_address_in_the_subject_is_bound_by_the_limits_of_the_authority() {
 
 #[test]
 fn a_limit_that_cannot_be_checked_is_not_called_a_violation() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -444,7 +444,7 @@ fn needs(authority: &Authority, message: &[u8], expected: Weak, words: &[&str]) 
 
 #[test]
 fn weak_signatures_count_only_if_the_user_accepts_all_reasons() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -471,7 +471,7 @@ fn weak_signatures_count_only_if_the_user_accepts_all_reasons() {
 
 #[test]
 fn weak_issuers_count_only_if_the_user_accepts_all_reasons() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -511,7 +511,7 @@ fn weak_issuers_count_only_if_the_user_accepts_all_reasons() {
 
 #[test]
 fn nobody_can_accept_md5_or_rsa_keys_below_1024_bits() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();

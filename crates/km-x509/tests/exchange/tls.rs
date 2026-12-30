@@ -1,5 +1,5 @@
 use crate::authority::{Authority, now};
-use km_testkit::have_tools;
+use km_testkit::have_recent_tools;
 use km_x509::tls::{CheckError, Options, Report, Start, Target, check};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -77,7 +77,7 @@ fn authority() -> Authority {
 
 #[test]
 fn good_servers_have_no_problems_and_their_encryption_is_described() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = authority();
@@ -111,7 +111,7 @@ fn good_servers_have_no_problems_and_their_encryption_is_described() {
 
 #[test]
 fn servers_with_post_quantum_certificates_are_understood() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = authority();
@@ -124,7 +124,7 @@ fn servers_with_post_quantum_certificates_are_understood() {
 
 #[test]
 fn bad_certificates_are_shown_with_what_is_wrong() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = authority();
@@ -150,7 +150,7 @@ fn bad_certificates_are_shown_with_what_is_wrong() {
 
 #[test]
 fn mail_servers_are_asked_to_start_the_encryption() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = authority();
@@ -206,7 +206,7 @@ fn introduce(listener: &TcpListener, start: Start, port: u16) {
 
 #[test]
 fn servers_without_encryption_give_a_clear_answer() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = authority();

@@ -16,7 +16,7 @@ use km_hardware::card::{
 use km_hardware::simulation::SimulatedCards;
 use km_pgp::store::KeyStore;
 use km_ssh::key::generate;
-use km_testkit::{Sandbox, have_tools};
+use km_testkit::{Sandbox, have_recent_tools, have_tools, skip};
 use secrecy::SecretString;
 use ssh_key::{HashAlg, LineEnding, PrivateKey};
 use std::path::PathBuf;
@@ -307,7 +307,7 @@ fn only(purpose: &str) -> Policy {
 
 #[test]
 fn openssh_verifies_signatures_of_the_agent() {
-    if !have_tools(&["ssh-keygen", "ssh-add"]) {
+    if !have_recent_tools(&["ssh-keygen", "ssh-add"]) {
         return;
     }
     let agent = Agent::start();
@@ -330,7 +330,7 @@ fn openssh_verifies_signatures_of_the_agent() {
 
 #[test]
 fn ssh_add_manages_the_agent() {
-    if !have_tools(&["ssh-add"]) {
+    if !have_recent_tools(&["ssh-add"]) {
         return;
     }
     let agent = Agent::start();
@@ -362,7 +362,7 @@ fn ssh_add_manages_the_agent() {
 
 #[test]
 fn key_for_git_makes_no_other_signature() {
-    if !have_tools(&["ssh-keygen"]) {
+    if !have_recent_tools(&["ssh-keygen"]) {
         return;
     }
     let agent = Agent::start();
@@ -692,7 +692,7 @@ fn log_in(agent: &Agent, options: &str, command: &str) -> Output {
 
 #[test]
 fn key_logs_in_only_when_that_is_its_purpose() {
-    if !have_tools(&["ssh", "sshd"]) {
+    if !have_recent_tools(&["ssh", "sshd"]) {
         return;
     }
     let agent = Agent::start();
@@ -799,7 +799,7 @@ fn sha1_is_used_for_nothing_but_logins() {
 
 #[test]
 fn other_computer_may_sign_through_us_but_not_change_the_agent() {
-    if !have_tools(&["ssh", "sshd", "ssh-add", "ssh-keygen"]) {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-add", "ssh-keygen"]) {
         return;
     }
     let agent = Agent::start();
@@ -848,7 +848,7 @@ fn lines(output: &Output) -> usize {
 
 #[test]
 fn ssh_add_manages_certificates() {
-    if !have_tools(&["ssh-add", "ssh-keygen", "id"]) {
+    if !have_recent_tools(&["ssh-add", "ssh-keygen", "id"]) {
         return;
     }
     for &algorithm in SshAlgorithm::ALL {
@@ -901,7 +901,7 @@ fn certificate_arrives_without_its_plain_key() {
 
 #[test]
 fn certificate_in_the_agent_logs_in() {
-    if !have_tools(&["ssh", "sshd", "ssh-keygen", "id"]) {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen", "id"]) {
         return;
     }
     let agent = Agent::start();
@@ -1001,7 +1001,7 @@ const AGENT_TOOLS: [&str; 5] = ["ssh", "sshd", "ssh-agent", "ssh-add", "ssh-keyg
 
 #[test]
 fn keys_of_another_agent_are_offered_too() {
-    if !have_tools(&AGENT_TOOLS) {
+    if !have_recent_tools(&AGENT_TOOLS) {
         return;
     }
     let (other, agent) = joined();
@@ -1105,7 +1105,7 @@ fn server_for_id(agent: &Agent, command: &str) -> Server {
 
 #[test]
 fn key_with_a_destination_logs_in_only_there() {
-    if !have_tools(&AGENT_TOOLS) {
+    if !have_recent_tools(&AGENT_TOOLS) {
         return;
     }
     let agent = Agent::start();
@@ -1138,7 +1138,7 @@ fn key_with_a_destination_logs_in_only_there() {
 
 #[test]
 fn key_with_a_destination_goes_no_further() {
-    if !have_tools(&AGENT_TOOLS) {
+    if !have_recent_tools(&AGENT_TOOLS) {
         return;
     }
     let agent = Agent::start();
@@ -1160,7 +1160,7 @@ fn key_with_a_destination_goes_no_further() {
 
 #[test]
 fn agent_tells_its_extensions() {
-    if !have_tools(&["ssh-add"]) {
+    if !have_recent_tools(&["ssh-add"]) {
         return;
     }
     let output = Agent::start().run("ssh-add", "-Q", b"");
@@ -1171,10 +1171,9 @@ fn agent_tells_its_extensions() {
 
 #[test]
 fn security_key_is_left_to_an_agent_that_can_use_it() {
-    let provider = std::env::var_os("KM_SK_DUMMY");
-    let required = std::env::var_os("KM_REQUIRE_INTEROP").is_some_and(|value| value == "1");
-    assert!(provider.is_some() || !required, "KM_SK_DUMMY is not set");
-    let Some(provider) = provider else { return };
+    let Some(provider) = library("KM_SK_DUMMY") else {
+        return;
+    };
     if !have_tools(&AGENT_TOOLS) {
         return;
     }
@@ -1209,6 +1208,9 @@ fn library(variable: &str) -> Option<String> {
     let library = std::env::var(variable).ok();
     let required = std::env::var_os("KM_REQUIRE_INTEROP").is_some_and(|value| value == "1");
     assert!(library.is_some() || !required, "{variable} is not set");
+    if library.is_none() {
+        skip(&format!("{variable} is not set"));
+    }
     library
 }
 

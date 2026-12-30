@@ -15,6 +15,7 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::LazyLock;
 
 /// Finds a program on `PATH`.
 #[must_use]
@@ -27,27 +28,116 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
 
 /// Reports whether every tool is available for a cross-check.
 ///
-/// `KM_REQUIRE_INTEROP=0` skips all cross-checks. Systems may have tools that are
-/// too old for post-quantum keys, where finding them is not enough.
+/// `KM_REQUIRE_INTEROP=0` skips all cross-checks. Each skipped one is reported,
+/// see [`skip`].
 ///
 /// # Panics
 /// Panics when a tool is missing and `KM_REQUIRE_INTEROP=1` is set, as it is in
 /// the development shell, so a cross-check is never skipped unnoticed there.
 #[must_use]
 pub fn have_tools(names: &[&str]) -> bool {
+    have(names, |name| {
+        find_tool(name).is_some() && !is_libressl(name)
+    })
+}
+
+/// The same for tools that must know post-quantum algorithms, or options that
+/// came at about the same time. Many systems have older ones.
+///
+/// # Panics
+/// Panics like [`have_tools`], also when a tool is too old.
+#[must_use]
+pub fn have_recent_tools(names: &[&str]) -> bool {
+    have(names, |name| find_tool(name).is_some() && is_recent(name))
+}
+
+fn have(names: &[&str], is_usable: impl Fn(&str) -> bool) -> bool {
     let setting = std::env::var("KM_REQUIRE_INTEROP");
     if setting.as_deref() == Ok("0") {
-        eprintln!("SKIPPED: KM_REQUIRE_INTEROP=0 turns off checks with {names:?}");
+        skip(&format!(
+            "KM_REQUIRE_INTEROP=0 turns off checks with {names:?}"
+        ));
         return false;
     }
-    let missing: Vec<_> = names.iter().filter(|n| find_tool(n).is_none()).collect();
+    let missing: Vec<_> = names.iter().filter(|name| !is_usable(name)).collect();
     if missing.is_empty() {
         return true;
     }
     let required = setting.as_deref() == Ok("1");
-    assert!(!required, "missing reference tools: {missing:?}");
-    eprintln!("SKIPPED: missing reference tools: {missing:?}");
+    assert!(
+        !required,
+        "missing or outdated reference tools: {missing:?}"
+    );
+    skip(&format!("missing or outdated reference tools: {missing:?}"));
     false
+}
+
+/// Reports that the current test skips a check.
+///
+/// `cargo test` hides messages of tests that pass, so this also adds a line to
+/// the file that `KM_SKIPPED` names. `scripts/test.sh` shows it at the end.
+///
+/// # Panics
+/// Panics when the file cannot be written.
+pub fn skip(reason: &str) {
+    eprintln!("SKIPPED: {reason}");
+    if let Some(file) = std::env::var_os("KM_SKIPPED") {
+        let thread = std::thread::current();
+        let line = format!("{}: {reason}\n", thread.name().unwrap_or("a test"));
+        let mut options = std::fs::OpenOptions::new();
+        let mut file = options.create(true).append(true).open(file).unwrap();
+        // In one piece, because other tests write to the same file.
+        file.write_all(line.as_bytes()).unwrap();
+    }
+}
+
+/// What a tool prints, or nothing if it does not work.
+fn output_of(tool: &str, arguments: &[&str]) -> String {
+    let output = Command::new(tool)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .output();
+    output.map_or_else(
+        |_| String::new(),
+        |output| String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+/// The `openssl` of macOS is another program with other options.
+fn is_libressl(name: &str) -> bool {
+    static FOUND: LazyLock<bool> =
+        LazyLock::new(|| output_of("openssl", &["version"]).contains("LibreSSL"));
+    name == "openssl" && *FOUND
+}
+
+fn is_recent(name: &str) -> bool {
+    static OPENSSL: LazyLock<bool> = LazyLock::new(|| {
+        output_of("openssl", &["list", "-signature-algorithms"]).contains("ML-DSA-65")
+    });
+    static OPENSSH: LazyLock<bool> =
+        LazyLock::new(|| output_of("ssh", &["-Q", "key"]).contains("ssh-mldsa44-ed25519"));
+    static GNUPG: LazyLock<bool> =
+        LazyLock::new(|| is_recent_gnupg(&output_of("gpg", &["--version"])));
+    match name {
+        "openssl" => *OPENSSL,
+        // One package has them all, and only `ssh` tells what it knows.
+        "ssh" | "sshd" | "ssh-add" | "ssh-agent" | "ssh-keygen" => *OPENSSH,
+        "gpg" => *GNUPG,
+        _ => true,
+    }
+}
+
+/// Reads the answer to `gpg --version`. Version 2.4.5 is known to lack some
+/// combinations of algorithm and usage, and 2.4.9 to have them.
+fn is_recent_gnupg(answer: &str) -> bool {
+    let version = answer
+        .lines()
+        .next()
+        .and_then(|line| line.rsplit(' ').next());
+    let numbers = version.unwrap_or_default().split('.').map(str::parse);
+    numbers
+        .collect::<Result<Vec<u32>, _>>()
+        .is_ok_and(|numbers| numbers >= vec![2, 4, 9])
 }
 
 /// Creates a program that prints a text, whatever it is asked.
@@ -192,6 +282,20 @@ impl Drop for Sandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_of_gnupg_is_compared_by_its_numbers() {
+        for (answer, expected) in [
+            ("gpg (GnuPG) 2.4.9\nlibgcrypt 1.11.2\n", true),
+            ("gpg (GnuPG) 2.4.10\n", true),
+            ("gpg (GnuPG) 2.5.0\n", true),
+            ("gpg (GnuPG) 2.4.5\n", false),
+            ("gpg (GnuPG) 1.4.23\n", false),
+            ("", false),
+        ] {
+            assert_eq!(is_recent_gnupg(answer), expected, "{answer:?}");
+        }
+    }
 
     #[test]
     fn large_input_passes_through_a_tool() {

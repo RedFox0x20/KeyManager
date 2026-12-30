@@ -57,7 +57,8 @@ jobs:
           cmd-format: nix develop --command {0}
       - run: nix develop --command scripts/test.sh ${{ matrix.suite }}
 
-  # The checks that need reference tools belong to the job above.
+  # Uses the reference tools that each system has. What needs newer ones is
+  # skipped, and listed at the end; the job above runs all of it.
   platforms:
     strategy:
       fail-fast: false

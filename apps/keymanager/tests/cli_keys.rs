@@ -4,7 +4,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
-use km_testkit::{find_tool, have_tools};
+use km_testkit::{find_tool, have_recent_tools, have_tools};
 use std::fmt::Write as _;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -176,7 +176,7 @@ const LIST: &str = "remote/.ssh/authorized_keys";
 
 #[test]
 fn restrictions_of_the_old_key_are_carried_over() {
-    if !have_tools(&TOOLS) {
+    if !have_recent_tools(&TOOLS) {
         return;
     }
     let options = r#"restrict,from="127.0.0.1,!192.0.2.1",environment="A=\"b, c\\n\"" "#;
@@ -192,7 +192,7 @@ fn restrictions_of_the_old_key_are_carried_over() {
 
 #[test]
 fn restriction_that_shuts_us_out_keeps_the_old_key() {
-    if !have_tools(&TOOLS) {
+    if !have_recent_tools(&TOOLS) {
         return;
     }
     // The configured administrator can log in, but neither of the others.
@@ -207,7 +207,7 @@ fn restriction_that_shuts_us_out_keeps_the_old_key() {
 
 #[test]
 fn key_for_one_command_is_replaced_through_another_login() {
-    if !have_tools(&TOOLS) {
+    if !have_recent_tools(&TOOLS) {
         return;
     }
     let options = "command=\"backup --all\",no-pty ";
@@ -223,7 +223,7 @@ fn key_for_one_command_is_replaced_through_another_login() {
 
 #[test]
 fn unreadable_restrictions_stop_the_work_on_a_host() {
-    if !have_tools(&TOOLS) {
+    if !have_recent_tools(&TOOLS) {
         return;
     }
     let rotate = "keys rotate id --to next --no-passphrase --yes --finish";
@@ -294,7 +294,7 @@ fn key_without_known_hosts_is_retired_only_on_request() {
 
 #[test]
 fn commands_never_run_with_a_key_for_one_command() {
-    if !have_tools(&TOOLS) {
+    if !have_recent_tools(&TOOLS) {
         return;
     }
     let (home, _server) = world("command=\"backup\" ", &["id"]);
@@ -310,7 +310,7 @@ fn commands_never_run_with_a_key_for_one_command() {
 
 #[test]
 fn hosts_in_included_files_keep_their_key() {
-    if !have_tools(&TOOLS) {
+    if !have_recent_tools(&TOOLS) {
         return;
     }
     let (home, _server) = world("", &["id"]);
@@ -340,7 +340,7 @@ fn hosts_in_included_files_keep_their_key() {
 
 #[test]
 fn unresolved_parts_of_the_configuration_keep_the_key() {
-    if !have_tools(&TOOLS) {
+    if !have_recent_tools(&TOOLS) {
         return;
     }
     for (part, name) in [
@@ -411,7 +411,7 @@ fn hosts_that_openssh_cannot_check_keep_the_key() {
 
 #[test]
 fn a_key_is_replaced_in_two_steps() {
-    if !have_tools(&TOOLS) {
+    if !have_recent_tools(&TOOLS) {
         return;
     }
     let (home, _server) = world("", &["id"]);
@@ -571,7 +571,7 @@ fn log_can_be_searched_cleared_and_turned_off() {
 
 #[test]
 fn keys_are_set_up_both_ways() {
-    if !have_tools(&["ssh", "sshd", "ssh-keygen"]) {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
         return;
     }
     let (home, _server) = world("", &["id"]);
@@ -596,7 +596,7 @@ fn keys_are_set_up_both_ways() {
 
 #[test]
 fn list_that_cannot_be_changed_leads_to_instructions() {
-    if !have_tools(&["ssh", "sshd", "ssh-keygen"]) {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
         return;
     }
     let (home, _server) = world("", &["id"]);
@@ -610,7 +610,7 @@ fn list_that_cannot_be_changed_leads_to_instructions() {
 
 #[test]
 fn host_needs_no_entry_in_the_configuration() {
-    if !have_tools(&["ssh", "sshd", "ssh-keygen"]) {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
         return;
     }
     let (home, server) = world("", &["id"]);
@@ -636,7 +636,7 @@ fn host_needs_no_entry_in_the_configuration() {
 
 #[test]
 fn keys_managed_by_nixos_are_left_to_the_user() {
-    if !have_tools(&["ssh", "sshd", "ssh-keygen"]) {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
         return;
     }
     let (home, _server) = world("", &["id"]);
@@ -671,7 +671,7 @@ fn keys_managed_by_nixos_are_left_to_the_user() {
 
 #[test]
 fn key_with_a_space_in_its_name_is_replaced() {
-    if !have_tools(&TOOLS) {
+    if !have_recent_tools(&TOOLS) {
         return;
     }
     let (home, _server) = world("", &["id"]);

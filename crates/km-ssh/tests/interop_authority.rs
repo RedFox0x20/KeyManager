@@ -13,7 +13,7 @@ use km_ssh::rotation::{
 };
 use km_ssh::session::{Client, Outcome, TestReport};
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart};
-use km_testkit::{Sandbox, find_tool, have_tools};
+use km_testkit::{Sandbox, find_tool, have_recent_tools, have_tools};
 use secrecy::SecretString;
 use std::io::Write as _;
 use std::net::{TcpListener, TcpStream};
@@ -159,7 +159,7 @@ fn host_request(name: &str) -> Request {
 
 #[test]
 fn openssh_shows_what_we_put_into_a_certificate() {
-    if !have_tools(&TOOLS) {
+    if !have_recent_tools(&TOOLS) {
         return;
     }
     for &algorithm in SshAlgorithm::ALL {
@@ -195,7 +195,7 @@ fn openssh_shows_what_we_put_into_a_certificate() {
 
 #[test]
 fn we_read_certificates_made_by_openssh() {
-    if !have_tools(&TOOLS) {
+    if !have_recent_tools(&TOOLS) {
         return;
     }
     let world = World::new(SshAlgorithm::default());
@@ -218,7 +218,7 @@ fn we_read_certificates_made_by_openssh() {
 
 #[test]
 fn server_accepts_only_certificates_that_are_in_order() {
-    if !have_tools(&TOOLS) {
+    if !have_recent_tools(&TOOLS) {
         return;
     }
     for algorithm in [SshAlgorithm::default(), SshAlgorithm::Ed25519] {
@@ -320,7 +320,7 @@ fn issue_elsewhere(world: &World, serial: &str) -> String {
 
 #[test]
 fn server_refuses_unknown_certificates_after_revoking_them() {
-    if !have_tools(&TOOLS) {
+    if !have_recent_tools(&TOOLS) {
         return;
     }
     for algorithm in [SshAlgorithm::default(), SshAlgorithm::Ed25519] {
@@ -353,7 +353,7 @@ fn server_refuses_unknown_certificates_after_revoking_them() {
 
 #[test]
 fn client_trusts_a_server_by_its_certificate() {
-    if !have_tools(&TOOLS) {
+    if !have_recent_tools(&TOOLS) {
         return;
     }
     let world = World::new(SshAlgorithm::default());
@@ -396,7 +396,7 @@ fn command_in(home: &Path) -> String {
 
 #[test]
 fn a_key_is_replaced_without_losing_access() {
-    if !have_tools(&TOOLS) {
+    if !have_recent_tools(&TOOLS) {
         return;
     }
     let world = World::new(SshAlgorithm::Ed25519);

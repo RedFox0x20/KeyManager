@@ -1,5 +1,5 @@
 use crate::authority::{Authority, ENCRYPTION, SIGNING};
-use km_testkit::have_tools;
+use km_testkit::have_recent_tools;
 use km_x509::chain::Certificate;
 use km_x509::cms::{Cipher, CmsError, Envelope, Recipient, Signer, encrypt, mail};
 
@@ -27,7 +27,7 @@ fn recipient(authority: &Authority, name: &str) -> Recipient {
 
 #[test]
 fn openssl_opens_what_we_encrypt() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -60,7 +60,7 @@ fn openssl_opens_what_we_encrypt() {
 
 #[test]
 fn we_open_what_openssl_encrypts() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -112,7 +112,7 @@ const AES192_WRAP: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x1
 
 #[test]
 fn damaged_messages_with_aes_192_are_not_opened() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -145,7 +145,7 @@ fn find_after(data: &[u8], wanted: &[u8]) -> usize {
 
 #[test]
 fn short_rsa_keys_only_open_old_messages() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -191,7 +191,7 @@ fn short_rsa_keys_only_open_old_messages() {
 
 #[test]
 fn every_failure_with_a_short_rsa_key_looks_the_same() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -227,7 +227,7 @@ fn every_failure_with_a_short_rsa_key_looks_the_same() {
 
 #[test]
 fn what_is_wrong_with_the_contents_does_not_depend_on_the_key() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -254,7 +254,7 @@ fn what_is_wrong_with_the_contents_does_not_depend_on_the_key() {
 
 #[test]
 fn rsa_keys_below_1024_bits_open_nothing() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -271,7 +271,7 @@ fn rsa_keys_below_1024_bits_open_nothing() {
 
 #[test]
 fn messages_with_triple_des_are_opened_with_a_warning() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -328,7 +328,7 @@ fn messages_with_triple_des_are_opened_with_a_warning() {
 
 #[test]
 fn the_example_of_the_standard_for_ml_kem_can_be_opened() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -349,7 +349,7 @@ fn the_example_of_the_standard_for_ml_kem_can_be_opened() {
 
 #[test]
 fn every_kind_of_key_opens_a_message_and_a_wrong_key_does_not() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -386,7 +386,7 @@ fn every_kind_of_key_opens_a_message_and_a_wrong_key_does_not() {
 
 #[test]
 fn keys_that_only_sign_are_refused_as_recipients() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();

@@ -332,6 +332,9 @@ fn dummy() -> Option<std::ffi::OsString> {
     let provider = std::env::var_os("KM_SK_DUMMY");
     let required = std::env::var_os("KM_REQUIRE_INTEROP").is_some_and(|value| value == "1");
     assert!(provider.is_some() || !required, "KM_SK_DUMMY is not set");
+    if provider.is_none() {
+        km_testkit::skip("KM_SK_DUMMY is not set");
+    }
     provider
 }
 

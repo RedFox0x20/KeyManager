@@ -8,7 +8,7 @@ use km_ssh::config::Document;
 use km_ssh::key::{KeyError, generate};
 use km_ssh::signature::{FILE_NAMESPACE, sign, verify};
 use km_ssh::store::{KeyStore, PrivatePart, StoreError};
-use km_testkit::{Sandbox, have_tools};
+use km_testkit::{Sandbox, have_recent_tools, have_tools};
 use secrecy::SecretString;
 use ssh_key::{LineEnding, PrivateKey, PublicKey};
 
@@ -36,7 +36,7 @@ fn openssh_verifies(sandbox: &Sandbox, key: &PrivateKey, signature: &str, messag
 
 #[test]
 fn openssh_derives_the_same_public_key() {
-    if !have_tools(&["ssh-keygen"]) {
+    if !have_recent_tools(&["ssh-keygen"]) {
         return;
     }
     for &algorithm in SshAlgorithm::ALL {
@@ -55,7 +55,7 @@ fn openssh_derives_the_same_public_key() {
 
 #[test]
 fn openssh_reads_an_encrypted_key() {
-    if !have_tools(&["ssh-keygen"]) {
+    if !have_recent_tools(&["ssh-keygen"]) {
         return;
     }
     let sandbox = Sandbox::new();
@@ -87,7 +87,7 @@ fn openssh_reports_4096_bits_for_rsa() {
 
 #[test]
 fn openssh_accepts_our_signatures() {
-    if !have_tools(&["ssh-keygen"]) {
+    if !have_recent_tools(&["ssh-keygen"]) {
         return;
     }
     for &algorithm in SshAlgorithm::ALL {
@@ -117,7 +117,7 @@ fn openssh_rejects_our_signature_for_a_changed_message() {
 
 #[test]
 fn we_read_openssh_keys_and_verify_their_signatures() {
-    if !have_tools(&["ssh-keygen"]) {
+    if !have_recent_tools(&["ssh-keygen"]) {
         return;
     }
     for &algorithm in SshAlgorithm::ALL {
@@ -224,7 +224,7 @@ fn derive(sandbox: &Sandbox, name: &str, passphrase: &str) -> PublicKey {
 
 #[test]
 fn old_formats_are_converted_without_changing_the_key() {
-    if !have_tools(&["ssh-keygen", "openssl"]) {
+    if !have_recent_tools(&["ssh-keygen", "openssl"]) {
         return;
     }
     let sandbox = Sandbox::new();

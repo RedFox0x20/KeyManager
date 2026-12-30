@@ -1,5 +1,5 @@
 use crate::authority::{Authority, SIGNING};
-use km_testkit::have_tools;
+use km_testkit::have_recent_tools;
 use km_x509::manage;
 use km_x509::pkcs12::{Pkcs12Error, export, read};
 use km_x509::store::{PrivatePart, Store, StoreError};
@@ -11,7 +11,7 @@ fn secret(text: &str) -> SecretString {
 
 #[test]
 fn files_are_exchanged_with_openssl() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -56,7 +56,7 @@ fn files_are_exchanged_with_openssl() {
 
 #[test]
 fn unusable_files_are_refused_with_the_reason() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -81,7 +81,7 @@ fn unusable_files_are_refused_with_the_reason() {
 
 #[test]
 fn files_of_older_programs_can_be_read() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -96,7 +96,7 @@ fn files_of_older_programs_can_be_read() {
 
 #[test]
 fn a_key_file_replaces_nothing_that_is_stored() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -118,7 +118,7 @@ fn a_key_file_replaces_nothing_that_is_stored() {
 
 #[test]
 fn a_key_that_can_only_encrypt_is_compared_with_the_certificate() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -144,7 +144,7 @@ fn a_key_that_can_only_encrypt_is_compared_with_the_certificate() {
 
 #[test]
 fn short_rsa_keys_are_stored_and_tiny_ones_refused() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();

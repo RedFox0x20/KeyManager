@@ -275,7 +275,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn script_creates_a_key_only_if_there_is_none() {
-        if !km_testkit::have_tools(&["ssh-keygen"]) {
+        if !km_testkit::have_recent_tools(&["ssh-keygen"]) {
             return;
         }
         for algorithm in SshAlgorithm::ALL {

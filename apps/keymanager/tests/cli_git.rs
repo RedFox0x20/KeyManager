@@ -3,7 +3,7 @@
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
-use km_testkit::{Sandbox, have_tools};
+use km_testkit::{Sandbox, have_recent_tools, have_tools};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -354,7 +354,7 @@ fn import_certificate(home: &Home, algorithm: &str) {
 
 #[test]
 fn git_signs_and_accepts_commits_with_a_certificate() {
-    if !have_tools(&["git", "openssl"]) {
+    if !have_recent_tools(&["git", "openssl"]) {
         return;
     }
     for algorithm in ["ML-DSA-65", "EC -pkeyopt ec_paramgen_curve:P-256"] {

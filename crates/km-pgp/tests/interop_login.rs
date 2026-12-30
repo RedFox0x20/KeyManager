@@ -6,7 +6,7 @@
 use km_pgp::login::usable_login_keys;
 use km_pgp::raw::RawKey;
 use km_pgp::store::KeyStore;
-use km_testkit::{Sandbox, have_tools};
+use km_testkit::{Sandbox, have_recent_tools};
 use pgp::composed::SignedSecretKey;
 use pgp::types::KeyDetails as _;
 use signature::{Signer as _, Verifier as _};
@@ -28,7 +28,7 @@ fn import(sandbox: &Sandbox, key: &[u8]) -> SignedSecretKey {
 
 #[test]
 fn ssh_keys_are_those_that_gnupg_exports() {
-    if !have_tools(&["gpg"]) {
+    if !have_recent_tools(&["gpg"]) {
         return;
     }
     let sandbox = Sandbox::new();

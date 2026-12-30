@@ -9,7 +9,7 @@
 use km_hardware::fido::{FidoAlgorithm, FidoError, NewFidoKey, Prompts, SecurityKeys};
 use km_ssh::signature::{FILE_NAMESPACE, verify};
 use km_ssh::store::{KeyStore, PrivatePart};
-use km_testkit::{Sandbox, have_tools};
+use km_testkit::{Sandbox, have_tools, skip};
 use secrecy::SecretString;
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
@@ -22,6 +22,9 @@ fn provider() -> Option<OsString> {
     let provider = std::env::var_os("KM_SK_DUMMY");
     let required = std::env::var("KM_REQUIRE_INTEROP").is_ok_and(|v| v == "1");
     assert!(provider.is_some() || !required, "KM_SK_DUMMY is not set");
+    if provider.is_none() {
+        skip("KM_SK_DUMMY is not set");
+    }
     provider
 }
 

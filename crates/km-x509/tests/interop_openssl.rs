@@ -4,7 +4,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use km_core::algorithm::CertAlgorithm;
-use km_testkit::{Sandbox, have_tools};
+use km_testkit::{Sandbox, have_recent_tools, have_tools};
 use km_x509::ca::generate_key;
 use km_x509::inspect;
 use km_x509::issue::{self, Issuer, Subject, Template, Usage, now};
@@ -58,7 +58,7 @@ fn verify(sandbox: &Sandbox, name: &str) -> bool {
 
 #[test]
 fn openssl_accepts_our_certificate_chains() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     for &algorithm in CertAlgorithm::SIGNING {
@@ -84,7 +84,7 @@ fn openssl_rejects_a_chain_from_another_root() {
 
 #[test]
 fn openssl_finds_the_private_key_that_belongs_to_the_certificate() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     for &algorithm in CertAlgorithm::SIGNING {
@@ -143,7 +143,7 @@ fn accepts(sandbox: &Sandbox, arguments: &str) -> bool {
 
 #[test]
 fn openssl_reads_all_kinds_of_names_and_uses() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let sandbox = Sandbox::new();
@@ -186,7 +186,7 @@ fn openssl_reads_all_kinds_of_names_and_uses() {
 
 #[test]
 fn openssl_honours_our_revocation_list() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     for algorithm in [CertAlgorithm::MlDsa65, CertAlgorithm::EcdsaP256] {
@@ -223,7 +223,7 @@ fn openssl_honours_our_revocation_list() {
 
 #[test]
 fn openssl_accepts_our_requests_and_we_accept_theirs() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let sandbox = Sandbox::new();
@@ -324,7 +324,7 @@ fn openssl_chain(sandbox: &Sandbox, kind: &str) {
 
 #[test]
 fn we_judge_chains_from_openssl_as_openssl_does() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     for kind in [
@@ -363,7 +363,7 @@ fn we_judge_chains_from_openssl_as_openssl_does() {
 
 #[test]
 fn we_import_keys_from_openssl_and_it_reads_ours() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let passphrase = SecretString::from("secret");
@@ -407,7 +407,7 @@ fn we_import_keys_from_openssl_and_it_reads_ours() {
 
 #[test]
 fn we_read_revocation_lists_from_openssl() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let sandbox = Sandbox::new();

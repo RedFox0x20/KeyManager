@@ -1,5 +1,5 @@
 use crate::authority::{Authority, SIGNING, TIMESTAMP, now};
-use km_testkit::have_tools;
+use km_testkit::have_recent_tools;
 use km_x509::cms::Verdict;
 use km_x509::timestamp::{Hash, Request, TimestampError, fetch, verify};
 use km_x509::trust::Trusted;
@@ -80,7 +80,7 @@ fn ask(
 
 #[test]
 fn timestamps_from_a_server_prove_the_time_of_the_file() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = authority();
@@ -117,7 +117,7 @@ fn timestamps_from_a_server_prove_the_time_of_the_file() {
 
 #[test]
 fn timestamps_without_an_answer_around_them_are_read() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = authority();
@@ -133,7 +133,7 @@ fn timestamps_without_an_answer_around_them_are_read() {
 
 #[test]
 fn answers_to_other_requests_are_refused() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = authority();
@@ -155,7 +155,7 @@ fn answers_to_other_requests_are_refused() {
 
 #[test]
 fn certificates_for_other_uses_cannot_make_timestamps() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = authority();
@@ -185,7 +185,7 @@ fn certificates_for_other_uses_cannot_make_timestamps() {
 
 #[test]
 fn an_authority_above_a_time_server_needs_no_special_purpose() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = authority();
@@ -226,7 +226,7 @@ fn an_authority_above_a_time_server_needs_no_special_purpose() {
 
 #[test]
 fn a_time_before_the_certificate_of_the_server_proves_nothing() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = authority();
@@ -250,7 +250,7 @@ fn a_time_before_the_certificate_of_the_server_proves_nothing() {
 
 #[test]
 fn weak_timestamps_count_only_if_the_user_accepts_all_reasons() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = authority();

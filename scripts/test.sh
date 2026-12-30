@@ -15,9 +15,15 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # As in CI, there is no desktop, no agent and no terminal that could ask.
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SSH_AUTH_SOCK
 
+# Tests add a line for each check that they skip, usually because a reference
+# tool is missing or too old.
+KM_SKIPPED=$(mktemp)
+export KM_SKIPPED
+
 failed=()
 child=
 # The tests are in a session of their own, which Ctrl+C does not reach.
+trap 'rm -f "$KM_SKIPPED"' EXIT
 trap '[ -z "$child" ] || kill -- "-$child" 2>/dev/null; exit 130' INT TERM
 
 run() {
@@ -39,13 +45,10 @@ for suite in "$@"; do
     default) run --package keymanager ;;
     command-line) run --package keymanager --no-default-features ;;
     platform)
-      # Reference tools vary between systems, and many are too old for
-      # post-quantum keys, so the checks that need them are left out.
-      previous=${KM_REQUIRE_INTEROP-}
-      export KM_REQUIRE_INTEROP=0
+      # Most tools of Git for Windows expect other paths than our programs do.
+      [ "${OS-}" != Windows_NT ] || export KM_REQUIRE_INTEROP=0
       run --workspace --lib --bins
       run --package keymanager --test '*'
-      if [ -n "$previous" ]; then KM_REQUIRE_INTEROP=$previous; else unset KM_REQUIRE_INTEROP; fi
       ;;
     *)
       echo "error: unknown suite: $suite" >&2
@@ -54,6 +57,11 @@ for suite in "$@"; do
   esac
 done
 
+if [ -s "$KM_SKIPPED" ]; then
+  echo "warning: these tests passed without their checks:"
+  sort "$KM_SKIPPED" | uniq -c
+  echo "warning: $(wc -l <"$KM_SKIPPED") checks were skipped"
+fi
 if [ ${#failed[@]} -gt 0 ]; then
   echo "error: failed: ${failed[*]}" >&2
   exit 1

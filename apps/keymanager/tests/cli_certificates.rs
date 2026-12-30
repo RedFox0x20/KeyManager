@@ -4,7 +4,7 @@
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
-use km_testkit::{Sandbox, have_tools};
+use km_testkit::{Sandbox, have_recent_tools, have_tools};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -104,7 +104,7 @@ impl Home {
 
 #[test]
 fn signatures_are_made_and_judged_with_different_exit_codes() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let home = Home::new();
@@ -144,7 +144,7 @@ fn signatures_are_made_and_judged_with_different_exit_codes() {
 
 #[test]
 fn expired_certificates_are_told_apart() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let home = Home::new();
@@ -181,7 +181,7 @@ fn expired_certificates_are_told_apart() {
 
 #[test]
 fn problems_with_passphrases_have_their_own_exit_code() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let home = Home::new();
@@ -203,7 +203,7 @@ fn problems_with_passphrases_have_their_own_exit_code() {
 
 #[test]
 fn messages_are_encrypted_signed_and_opened_again() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let home = Home::new();
@@ -268,7 +268,7 @@ fn messages_with_triple_des_are_opened_with_a_warning() {
 
 #[test]
 fn contents_with_a_forged_signature_are_withheld() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let home = Home::new();
@@ -416,7 +416,7 @@ fn start_server(home: &Home) -> Server {
 
 #[test]
 fn servers_are_checked_against_the_system_or_a_given_authority() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let home = Home::new();
@@ -458,7 +458,7 @@ fn servers_are_checked_against_the_system_or_a_given_authority() {
 
 #[test]
 fn mail_from_somebody_else_than_the_signer_is_not_trusted() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let home = Home::new();
@@ -505,7 +505,7 @@ fn mail_from_somebody_else_than_the_signer_is_not_trusted() {
 
 #[test]
 fn certificates_for_other_purposes_do_not_sign() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let home = Home::new();
@@ -523,7 +523,7 @@ fn certificates_for_other_purposes_do_not_sign() {
 
 #[test]
 fn an_import_is_refused_before_it_asks_for_passwords() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let home = Home::new();
@@ -692,7 +692,7 @@ fn certificates_with_sha1_need_permission_for_each_check() {
 
 #[test]
 fn messages_signed_with_sha1_need_permission_and_md5_never_gets_it() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let home = Home::new();
@@ -939,7 +939,7 @@ impl Home {
 
 #[test]
 fn authorities_of_the_system_vouch_until_the_user_objects() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let home = Home::new();
@@ -1026,7 +1026,7 @@ fn authorities_of_the_system_vouch_until_the_user_objects() {
 
 #[test]
 fn unreadable_authorities_of_the_system_are_mentioned() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let home = Home::new();

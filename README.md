@@ -177,8 +177,8 @@ output of `tailscale status --json` at `bin/tailscale` in `KEYMANAGER_HOME`.
 
 The application is in `apps/`, its libraries are in `crates/`. Tests compare our results
 with the programs named above. In the development shell a missing reference tool is an
-error; elsewhere those tests are skipped with a message. Tools that are too old for
-post-quantum keys make them fail; set `KM_REQUIRE_INTEROP=0` there to skip them all. All
-tests use temporary directories instead of your own keys. One test of agent forwarding
-makes `sshd` create a socket in `~/.ssh/agent` for a moment, because its place cannot be
-changed.
+error; elsewhere the checks that need it are skipped, also when it is too old for
+post-quantum keys. `scripts/test.sh` lists what was skipped. `KM_REQUIRE_INTEROP=0` skips
+all of these checks. All tests use temporary directories instead of your own keys. One test
+of agent forwarding makes `sshd` create a socket in `~/.ssh/agent` for a moment, because
+its place cannot be changed.

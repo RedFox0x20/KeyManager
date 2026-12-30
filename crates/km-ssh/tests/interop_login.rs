@@ -7,7 +7,7 @@
 use km_core::algorithm::SshAlgorithm;
 use km_ssh::session::{Client, Outcome};
 use km_ssh::store::KeyStore;
-use km_testkit::{Sandbox, find_tool, have_tools};
+use km_testkit::{Sandbox, find_tool, have_recent_tools};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
@@ -83,7 +83,7 @@ impl Server {
 
 #[test]
 fn our_default_key_logs_in_over_a_post_quantum_connection() {
-    if !have_tools(&["ssh", "sshd", "ssh-keygen"]) {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
         return;
     }
     let source = Sandbox::new();
@@ -105,7 +105,7 @@ fn our_default_key_logs_in_over_a_post_quantum_connection() {
 
 #[test]
 fn a_key_the_server_does_not_know_is_rejected() {
-    if !have_tools(&["ssh", "sshd", "ssh-keygen"]) {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
         return;
     }
     let other = Sandbox::new();

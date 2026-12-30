@@ -1,7 +1,7 @@
 //! Revocation lists that OpenSSL made.
 
 use crate::authority::{Authority, SIGNING, now};
-use km_testkit::have_tools;
+use km_testkit::have_recent_tools;
 use km_x509::cms::{Placement, Signature, Signer, Verdict, sign, verify};
 use km_x509::inspect::read_revocation_lists;
 use km_x509::revocation::{Reason, Record, Revoked};
@@ -48,7 +48,7 @@ fn check(authority: &Authority, trusted: &Trusted, chain: &[&str]) -> Signature 
 
 #[test]
 fn a_list_of_another_authority_decides_about_its_certificates() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -89,7 +89,7 @@ fn a_list_of_another_authority_decides_about_its_certificates() {
 
 #[test]
 fn a_revoked_authority_cannot_hide_behind_another_certificate() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -142,7 +142,7 @@ fn a_revoked_authority_cannot_hide_behind_another_certificate() {
 
 #[test]
 fn an_authority_with_a_renewed_certificate_remembers_what_it_revoked() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
@@ -174,7 +174,7 @@ fn an_authority_with_a_renewed_certificate_remembers_what_it_revoked() {
 
 #[test]
 fn many_issuers_of_the_same_name_do_not_keep_the_check_busy() {
-    if !have_tools(&["openssl"]) {
+    if !have_recent_tools(&["openssl"]) {
         return;
     }
     let authority = Authority::new();
