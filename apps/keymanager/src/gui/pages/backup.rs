@@ -8,16 +8,16 @@ use crate::backups::{
 };
 use crate::dates;
 use crate::gui::commands::Intent;
+use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    SecretInput, card, item_title, page_header, primary_button, scroll_to_card, secret_text,
-    text_field,
+    SecretInput, callout, card, columns, description, field_width, item_title, labelled,
+    page_header, primary_button, scroll_to_card, secret_text, section_gap, text_field,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
 use crate::own::SSH_HINT;
 use anyhow::{Context as _, Result};
 use egui::{ComboBox, TextEdit, Ui};
-use egui_phosphor::regular as icon;
 use km_backup::archive::{Backup as Archive, Comparison, Places, State, default_name};
 use km_backup::shares::{MAX_SHARES, split};
 use km_backup::{RECOVERY_TEXT, passphrase};
@@ -89,8 +89,9 @@ impl Protection {
                 let range = self.threshold..=MAX_SHARES;
                 ui.add(egui::DragValue::new(&mut self.count).range(range))
                     .labelled_by(caption.id);
-                ui.label("shares give it back. Fewer reveal nothing.");
+                ui.label("shares give it back.");
             });
+            description(ui, "Fewer reveal nothing.");
         }
         if self.split || self.generate {
             ui.checkbox(&mut self.paper, "Make pages to print, with QR codes");
@@ -217,6 +218,14 @@ fn key_names(paths: &Paths) -> Result<KeyNames> {
     Ok(KeyNames(ssh.chain(pgp).collect()))
 }
 
+/// Field for a file that will be written.
+fn path_field(ui: &mut Ui, label: &str, path: &mut String, hint: &str) {
+    let field = TextEdit::singleline(path)
+        .hint_text(hint)
+        .desired_width(f32::INFINITY);
+    labelled(ui, label, |ui| ui.add(field));
+}
+
 pub struct Backup {
     file: String,
     protection: Protection,
@@ -306,18 +315,16 @@ impl Backup {
         if let Some(text) = collect(&mut self.printing, shared) {
             shared.notices.success(text);
         }
-        card(ui, CREATE, |ui| self.create_card(ui, shared));
-        ui.add_space(8.0);
-        card(ui, RESTORE, |ui| {
-            self.open_card(ui, shared);
+        // Never more than two beside each other: the cards about whole backups are
+        // above those about single keys.
+        let width = 380.0_f32.max(ui.available_width() / 2.5);
+        columns(ui, 4, width, |ui, part| match part {
+            0 => card(ui, CREATE, |ui| self.create_card(ui, shared)),
+            1 => card(ui, RESTORE, |ui| self.open_card(ui, shared)),
+            2 => card(ui, PRINT, |ui| self.paper_card(ui, shared)),
+            _ => card(ui, TYPE_IN, |ui| self.typing_card(ui, shared)),
         });
-        ui.add_space(8.0);
-        card(ui, PRINT, |ui| self.paper_card(ui, shared));
-        ui.add_space(8.0);
-        card(ui, TYPE_IN, |ui| {
-            self.typing_card(ui, shared);
-        });
-        ui.add_space(8.0);
+        section_gap(ui);
         card(ui, "Open a backup without this program", |ui| {
             ui.label(RECOVERY_TEXT);
         });
@@ -345,13 +352,8 @@ impl Backup {
 
     fn create_card(&mut self, ui: &mut Ui, shared: &mut Shared) {
         if let Some(made) = &self.made {
-            let text = format!(
-                "{}  Saved {} files in {}",
-                icon::CHECK_CIRCLE,
-                made.files,
-                made.file.display()
-            );
-            item_title(ui, text);
+            let text = format!("Saved {} files in {}", made.files, made.file.display());
+            callout(ui, Tone::Good, &text);
             for note in &made.notes {
                 ui.label(note);
             }
@@ -359,18 +361,20 @@ impl Backup {
                 let label = "Write this down now. It is not stored anywhere";
                 output_box(ui, label, &made.secrets, shared);
             }
-            ui.label("Copy the backup to another device, and keep the passphrase elsewhere.");
+            let text = "Copy the backup to another device, and keep the passphrase elsewhere.";
+            callout(ui, Tone::Warning, text);
             if ui.button("Done").clicked() {
                 self.made = None;
             }
             return;
         }
-        let caption = ui.label("Backup file");
-        ui.add(TextEdit::singleline(&mut self.file).desired_width(620.0))
-            .labelled_by(caption.id);
-        self.protection.show(ui);
-        ui.checkbox(&mut self.replace, "Replace existing files");
-        ui.add_space(4.0);
+        path_field(ui, "Backup file", &mut self.file, "");
+        ui.scope(|ui| {
+            // A choice is as high as a button already.
+            ui.spacing_mut().item_spacing.y /= 3.0;
+            self.protection.show(ui);
+            ui.checkbox(&mut self.replace, "Replace existing files");
+        });
         let problem = self.protection.problem();
         ui.horizontal(|ui| {
             let ready = problem.is_none() && self.making.is_none() && !self.file.trim().is_empty();
@@ -385,7 +389,7 @@ impl Backup {
             if self.making.is_some() {
                 ui.spinner();
             } else if let Some(problem) = problem {
-                ui.weak(problem);
+                description(ui, problem);
             }
         });
     }
@@ -395,6 +399,10 @@ impl Backup {
             self.restore_card(ui, shared);
             return;
         }
+        description(
+            ui,
+            "Decrypts it only in memory, checks it, and compares it with this computer.",
+        );
         self.source
             .show(ui, "Backup to open", "/path/to/backup.tar.pgp", shared);
         ui.horizontal(|ui| {
@@ -402,20 +410,18 @@ impl Backup {
             ui.selectable_value(&mut self.with_shares, true, "Shares");
         });
         let has_secret = if self.with_shares {
-            let caption = ui.label(SHARES);
             let field = TextEdit::multiline(&mut *self.shares)
                 .code_editor()
                 .hint_text("KMS-…")
                 .desired_width(f32::INFINITY)
                 .desired_rows(4);
-            secret_text(ui, field).labelled_by(caption.id);
+            labelled(ui, SHARES, |ui| secret_text(ui, field));
             !self.shares.trim().is_empty()
         } else {
             self.secret.show(ui, "Passphrase of the backup");
             !self.secret.is_empty()
         };
         ui.add_space(4.0);
-        let hint = "Decrypts everything in memory, checks it, and compares it with this computer";
         ui.horizontal(|ui| {
             let ready = has_secret && !self.source.is_empty() && self.opening.is_none();
             if primary_button(ui, "Test backup", ready) {
@@ -437,8 +443,6 @@ impl Backup {
             }
             if self.opening.is_some() {
                 ui.spinner();
-            } else {
-                ui.weak(hint);
             }
         });
     }
@@ -448,12 +452,11 @@ impl Backup {
         let files = &opened.comparison.files;
         let count = |state| files.iter().filter(|(_, own)| *own == state).count();
         let text = format!(
-            "{}  The backup from {} is intact. It holds {} files.",
-            icon::SEAL_CHECK,
+            "The backup from {} is intact. It holds {} files.",
             dates::format(opened.archive.created()),
             files.len()
         );
-        item_title(ui, text);
+        callout(ui, Tone::Good, &text);
         ui.label(format!(
             "{} files are the same here, {} differ, and {} are missing here.",
             count(State::Same),
@@ -468,12 +471,11 @@ impl Backup {
                 "Not in this backup: {}{more}. Make a new one.",
                 names.join(", ")
             );
-            ui.colored_label(ui.visuals().warn_fg_color, text);
+            callout(ui, Tone::Warning, &text);
         }
-        ui.add_space(4.0);
+        item_title(ui, "Files to restore");
         let chosen = &mut self.restoring.chosen;
         ui.horizontal(|ui| {
-            ui.label("Choose what to restore:");
             for (label, wanted) in [
                 ("All", None),
                 ("Missing", Some(State::Missing)),
@@ -488,40 +490,45 @@ impl Backup {
                 chosen.clear();
             }
         });
-        egui::ScrollArea::vertical()
-            .id_salt("backup-files")
-            .max_height(220.0)
-            .auto_shrink([false, true])
-            .show_rows(ui, ui.spacing().interact_size.y, files.len(), |ui, rows| {
-                for (path, state) in files.get(rows).unwrap_or_default() {
-                    ui.horizontal(|ui| {
-                        let mut is_chosen = chosen.contains(path);
-                        if ui.checkbox(&mut is_chosen, printable(path)).changed() {
-                            if is_chosen {
-                                chosen.insert(path.clone());
-                            } else {
-                                chosen.remove(path);
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            egui::ScrollArea::vertical()
+                .id_salt("backup-files")
+                .max_height(220.0)
+                .auto_shrink([false, true])
+                .show_rows(ui, ui.spacing().interact_size.y, files.len(), |ui, rows| {
+                    for (path, state) in files.get(rows).unwrap_or_default() {
+                        ui.horizontal(|ui| {
+                            let mut is_chosen = chosen.contains(path);
+                            if ui.checkbox(&mut is_chosen, printable(path)).changed() {
+                                if is_chosen {
+                                    chosen.insert(path.clone());
+                                } else {
+                                    chosen.remove(path);
+                                }
                             }
-                        }
-                        match state {
-                            State::Same => ui.weak("same"),
-                            State::Different => ui.label("different here"),
-                            State::Missing => ui.label("missing here"),
-                            State::PublicOnly => ui.weak("public half only, stays out"),
-                            State::Provided => ui.weak("provided settings, stay out"),
-                        };
-                    });
-                }
-            });
-        ui.add_space(4.0);
+                            match state {
+                                State::Same => ui.weak("same"),
+                                State::Different => ui.label("different here"),
+                                State::Missing => ui.label("missing here"),
+                                State::PublicOnly => ui.weak("public half only, stays out"),
+                                State::Provided => ui.weak("provided settings, stay out"),
+                            };
+                        });
+                    }
+                });
+        });
         self.target(ui, shared);
     }
 
     /// Where to restore the chosen files, and the button that does it.
     fn target(&mut self, ui: &mut Ui, shared: &Shared) {
         let form = &mut self.restoring;
-        ui.radio_value(&mut form.to_folder, false, "Put them where they belong");
-        ui.radio_value(&mut form.to_folder, true, "Put them into another folder");
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y /= 3.0;
+            ui.radio_value(&mut form.to_folder, false, "Put them where they belong");
+            ui.radio_value(&mut form.to_folder, true, "Put them into another folder");
+        });
         if form.to_folder {
             text_field(ui, "Folder", &mut form.folder, "/path/to/folder");
         }
@@ -584,7 +591,8 @@ impl Backup {
     }
 
     fn paper_card(&mut self, ui: &mut Ui, shared: &Shared) {
-        ui.label(
+        description(
+            ui,
             "A page with a QR code and text, for a single key. Post-quantum SSH and OpenPGP keys \
              are too long for paper; print the shares of a backup instead.",
         );
@@ -601,11 +609,11 @@ impl Backup {
                 return;
             }
             Task::Failed => {
-                ui.label("The keys could not be read.");
+                callout(ui, Tone::Error, "The keys could not be read.");
                 return;
             }
             Task::Done(Err(error)) => {
-                ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+                callout(ui, Tone::Error, error);
                 return;
             }
             Task::Done(Ok(keys)) => keys.0.clone(),
@@ -615,28 +623,27 @@ impl Backup {
         }
         let from_file = "A file, such as an identity for age";
         let current = self.paper_key.and_then(|index| keys.get(index));
-        let caption = ui.label("Key to print");
-        ComboBox::from_id_salt("paper-key")
-            .selected_text(current.map_or(from_file, |(_, label)| label))
-            .width(420.0)
-            .show_ui(ui, |ui| {
-                for (index, (_, label)) in keys.iter().enumerate() {
-                    ui.selectable_value(&mut self.paper_key, Some(index), label);
-                }
-                ui.selectable_value(&mut self.paper_key, None, from_file);
-            })
-            .response
-            .labelled_by(caption.id);
+        labelled(ui, "Key to print", |ui| {
+            ComboBox::from_id_salt("paper-key")
+                .selected_text(current.map_or(from_file, |(_, label)| label))
+                .width(field_width(ui))
+                .show_ui(ui, |ui| {
+                    for (index, (_, label)) in keys.iter().enumerate() {
+                        ui.selectable_value(&mut self.paper_key, Some(index), label);
+                    }
+                    ui.selectable_value(&mut self.paper_key, None, from_file);
+                })
+                .response
+        });
         if self.paper_key.is_none() {
             self.key_file
                 .show(ui, "Key file", "/path/to/key.txt", shared);
         }
-        let caption = ui.label("Page to write");
-        ui.add(TextEdit::singleline(&mut self.paper_file).desired_width(620.0))
-            .labelled_by(caption.id);
+        path_field(ui, "Page to write", &mut self.paper_file, "");
         ui.checkbox(&mut self.replace_paper, "Replace the page if there is one");
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
+        callout(
+            ui,
+            Tone::Warning,
             "Paper with a key that has no passphrase is itself a key: whoever sees it can use it.",
         );
         let key = match self.paper_key.and_then(|index| keys.get(index)) {
@@ -658,21 +665,17 @@ impl Backup {
     }
 
     fn typing_card(&mut self, ui: &mut Ui, shared: &mut Shared) {
-        let caption = ui.label(LINES);
         let field = TextEdit::multiline(&mut *self.typed)
             .code_editor()
             .desired_width(f32::INFINITY)
             .desired_rows(4);
-        secret_text(ui, field).labelled_by(caption.id);
-        let caption = ui.label("Save the key as");
-        ui.add(
-            TextEdit::singleline(&mut self.typed_file)
-                .hint_text("/path/to/key")
-                .desired_width(620.0),
-        )
-        .labelled_by(caption.id);
+        labelled(ui, LINES, |ui| secret_text(ui, field));
+        let hint = "/path/to/key";
+        path_field(ui, "Save the key as", &mut self.typed_file, hint);
         if let Some(passphrase) = &mut self.typed_passphrase {
-            ui.label(
+            callout(
+                ui,
+                Tone::Info,
                 "This SSH key has an old format, which is replaced by the current one. That needs \
                  the passphrase of the key.",
             );

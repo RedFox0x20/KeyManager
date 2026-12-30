@@ -4,7 +4,10 @@ use super::parts::{KeyList, SignerField, SigningKey, output_box};
 use super::smime::{CertificateField, CertificateList};
 use super::{Page, Shared, finish_work};
 use crate::activity::record;
-use crate::gui::widgets::{card, columns, page_header, primary_button};
+use crate::gui::theme::Tone;
+use crate::gui::widgets::{
+    callout, card, columns, description, item_title, page_header, primary_button,
+};
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
 use crate::signing_setup::{git, plan_certificate, plan_pgp, plan_ssh, program_warning};
@@ -95,11 +98,11 @@ impl GitSigning {
                 return;
             }
             Task::Failed => {
-                ui.label("Git could not be asked.");
+                callout(ui, Tone::Error, "Git could not be asked.");
                 return;
             }
             Task::Done(Err(error)) => {
-                ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+                callout(ui, Tone::Error, error);
                 return;
             }
             Task::Done(Ok(current)) => current,
@@ -115,13 +118,18 @@ impl GitSigning {
             ("Key", or_none(&current.key)),
             ("Your address", or_none(&current.address)),
         ];
-        Grid::new("git-current").num_columns(2).show(ui, |ui| {
-            for (name, value) in rows {
-                ui.label(RichText::new(name).weak());
-                ui.label(value);
-                ui.end_row();
-            }
-        });
+        // Leaves space for the names. Paths and fingerprints can be long.
+        let width = (ui.available_width() - 150.0).max(100.0);
+        let grid = Grid::new("git-current").num_columns(2).spacing([20.0, 8.0]);
+        grid.min_row_height(0.0)
+            .max_col_width(width)
+            .show(ui, |ui| {
+                for (name, value) in rows {
+                    description(ui, name);
+                    ui.add(egui::Label::new(value).wrap());
+                    ui.end_row();
+                }
+            });
         let idle = self.work.is_none();
         let ready = idle && current.key.is_some() && shared.may_open_windows;
         let button = egui::Button::new(format!("{}  Make a test signature", icon::SEAL_CHECK));
@@ -182,32 +190,29 @@ impl GitSigning {
                 return;
             }
             Task::Failed => {
-                ui.label("The changes could not be determined.");
+                callout(ui, Tone::Error, "The changes could not be determined.");
                 return;
             }
             Task::Done(Err(error)) => {
-                ui.colored_label(ui.visuals().error_fg_color, error.as_str());
+                callout(ui, Tone::Error, error);
                 return;
             }
             Task::Done(Ok(preview)) => preview,
         };
         let plan = &preview.plan;
         if plan.is_empty() {
-            ui.label(format!(
-                "{}  Git uses this key already.",
-                icon::CHECK_CIRCLE
-            ));
+            callout(ui, Tone::Good, "Git uses this key already.");
             return;
         }
         if let Some(warning) = program_warning(plan) {
-            ui.colored_label(ui.visuals().warn_fg_color, warning);
+            callout(ui, Tone::Warning, &warning);
         }
         if let Some(file) = &preview.read_only {
             let text = format!(
                 "{} is read-only. Add these options to your home-manager configuration.",
                 file.display()
             );
-            ui.label(text);
+            callout(ui, Tone::Info, &text);
             output_box(
                 ui,
                 "Options for home-manager",
@@ -220,8 +225,7 @@ impl GitSigning {
             }
             return;
         }
-        ui.add_space(4.0);
-        ui.label("These changes will be made:");
+        item_title(ui, "Changes to be made");
         let text = RichText::new(plan.to_string()).monospace();
         ui.add(egui::Label::new(text).wrap());
         ui.horizontal(|ui| {
@@ -245,6 +249,6 @@ impl GitSigning {
         } else {
             "With a passphrase on the key, git asks for it each time unless an agent holds the key."
         };
-        ui.label(RichText::new(note).weak());
+        description(ui, note);
     }
 }

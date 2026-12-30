@@ -3,10 +3,13 @@
 use super::{Page, Shared, finish_work};
 use crate::cli::log::matches;
 use crate::dates;
-use crate::gui::widgets::{buttons, card, dialog, loaded, page_header, search_field};
+use crate::gui::theme::Tone;
+use crate::gui::widgets::{
+    buttons, callout, card, description, dialog, loaded, page_header, search_field,
+};
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
-use egui::{Grid, RichText, Ui};
+use egui::{Grid, Ui};
 use egui_phosphor::regular as icon;
 use km_core::activity::{Entry, Log};
 
@@ -37,13 +40,11 @@ impl Activity {
             self.entries = None;
         }
         if !shared.settings.activity.enabled {
-            ui.horizontal(|ui| {
-                let text = "The log is turned off, so nothing is added.";
-                ui.colored_label(ui.visuals().warn_fg_color, text);
-                if ui.button("Open the settings").clicked() {
-                    shared.requested = Some(Page::Settings);
-                }
-            });
+            let text = "The log is turned off, so nothing is added.";
+            callout(ui, Tone::Warning, text);
+            if ui.button("Open the settings").clicked() {
+                shared.requested = Some(Page::Settings);
+            }
         }
         let log = Log::new(shared.paths.activity_log());
         let task = self.entries.get_or_insert_with(|| {
@@ -63,7 +64,6 @@ impl Activity {
             }
             search_field(ui, &mut self.filter);
         });
-        ui.add_space(4.0);
         list(ui, entries, &self.filter);
         if reload {
             self.entries = None;
@@ -95,7 +95,7 @@ impl Activity {
 fn list(ui: &mut Ui, entries: &[Entry], filter: &str) {
     if entries.is_empty() {
         card(ui, "Nothing yet", |ui| {
-            ui.label("Creating, changing and using keys will appear here.");
+            description(ui, "Creating, changing and using keys will appear here.");
         });
         return;
     }
@@ -105,7 +105,7 @@ fn list(ui: &mut Ui, entries: &[Entry], filter: &str) {
         .filter(|entry| matches(entry, filter))
         .collect();
     if found.is_empty() {
-        ui.label("No entry contains this text.");
+        description(ui, "No entry contains this text.");
         return;
     }
     card(ui, "Newest first", |ui| {
@@ -114,7 +114,7 @@ fn list(ui: &mut Ui, entries: &[Entry], filter: &str) {
             .spacing([20.0, 6.0])
             .show(ui, |ui| {
                 for entry in found.iter().take(SHOWN) {
-                    ui.label(RichText::new(dates::format_time(entry.time)).weak());
+                    description(ui, dates::format_time(entry.time));
                     ui.label(printable(&entry.action));
                     // Paths can be longer than the window.
                     let subject = printable(&entry.subject);
@@ -128,7 +128,7 @@ fn list(ui: &mut Ui, entries: &[Entry], filter: &str) {
                 "{} older entries are not shown. Use the search, or `keymanager log show`.",
                 found.len() - SHOWN
             );
-            ui.label(RichText::new(text).weak());
+            description(ui, text);
         }
     });
 }

@@ -212,6 +212,35 @@ fn message_opens_in_the_window_without_the_passphrase_that_the_agent_knows() {
     home.click("Encrypt & decrypt", &opens);
 }
 
+#[cfg(unix)]
+#[test]
+fn agent_takes_locks_and_forgets_a_key_in_the_window() {
+    let home = Home::new();
+    home.run("ssh generate id --no-passphrase");
+    home.run("agent start");
+    let _agent = Agent(&home);
+    let status = || home.run("agent status");
+    // The page and its dialog have buttons with the same name.
+    let add = ["click:Add key", "click:Only for signing in git"];
+    home.click("Agent", &[&add[..], &["click:Add key"]].concat());
+    let held = status();
+    assert!(
+        held.contains("id") && held.contains("only for git"),
+        "{held}"
+    );
+    let password = "click:New password for the lock";
+    let lock = ["click:Lock", password, "type:pw", "click:Lock"];
+    home.click("Agent", &lock);
+    assert!(status().contains("The agent is locked"), "{}", status());
+    let unlock = ["click:Password of the agent", "type:pw", "click:Unlock"];
+    home.click("Agent", &unlock);
+    assert!(status().contains("only for git"), "{}", status());
+    home.click("Agent", &["click:Show details of id", "click:Forget"]);
+    assert!(!status().contains("only for git"), "{}", status());
+    home.click("Agent", &["click:Stop the agent"]);
+    assert!(!home.file("run/agent.sock").exists());
+}
+
 /// Creates a key called `Ann` that only GnuPG has, and returns a message for it.
 #[cfg(unix)]
 fn make_key_for_gnupg(home: &Home) -> String {

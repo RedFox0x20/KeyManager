@@ -4,9 +4,10 @@ use super::hosts::in_terminal;
 use super::{Page, Shared, finish_work};
 use crate::activity::record;
 use crate::gui::commands::Intent;
+use crate::gui::theme::{Tone, tone_colors};
 use crate::gui::widgets::{
-    NewPassphrase, buttons, card, dialog, item_text, item_title, loaded, page_header,
-    primary_button, strength_badge, text_field,
+    NewPassphrase, buttons, callout, card, description, dialog, field_width, item_title, labelled,
+    loaded, page_header, primary_button, section_gap, strength_badge, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::health::{ALL_GOOD, Area, Finding, Severity, check};
@@ -86,11 +87,16 @@ const fn page_of(area: Area) -> Page {
     }
 }
 
-const GROUPS: [(Severity, &str, &str); 3] = [
-    (Severity::Serious, "Serious", icon::WARNING_OCTAGON),
-    (Severity::Warning, "Should be improved", icon::WARNING),
-    (Severity::Notice, "Good to know", icon::INFO),
+const GROUPS: [(Severity, &str); 3] = [
+    (Severity::Serious, "Serious"),
+    (Severity::Warning, "Should be improved"),
+    (Severity::Notice, "Good to know"),
 ];
+
+/// From this width on, the buttons are beside a finding and not below it.
+const BESIDE: f32 = 620.0;
+/// Space for these buttons.
+const ACTIONS: f32 = 215.0;
 
 impl Health {
     /// Reads everything again the next time the page is visible.
@@ -125,7 +131,6 @@ impl Health {
         if let Some(state) = loaded(ui, &mut task, "The keys could not be checked.") {
             let button = format!("{}  Check again", icon::ARROWS_CLOCKWISE);
             reload = ui.button(button).clicked();
-            ui.add_space(4.0);
             self.findings(ui, state, shared);
             card(ui, "Replace an SSH key", |ui| {
                 self.rotations(ui, state, shared);
@@ -140,17 +145,18 @@ impl Health {
     fn findings(&mut self, ui: &mut Ui, state: &State, shared: &mut Shared) {
         if state.findings.is_empty() {
             card(ui, "Nothing to improve", |ui| {
-                ui.label(format!("{}  {ALL_GOOD}", icon::CHECK_CIRCLE));
+                callout(ui, Tone::Good, ALL_GOOD);
             });
-            ui.add_space(4.0);
+            section_gap(ui);
         }
-        for (severity, title, symbol) in GROUPS {
+        for (severity, title) in GROUPS {
             let group = state.findings.iter().filter(|f| f.severity == severity);
             let group: Vec<_> = group.collect();
             if group.is_empty() {
                 continue;
             }
-            card(ui, &format!("{symbol}  {title}"), |ui| {
+            let title = format!("{title} ({})", group.len());
+            card(ui, &title, |ui| {
                 for (number, finding) in group.into_iter().enumerate() {
                     if number > 0 {
                         ui.separator();
@@ -158,56 +164,61 @@ impl Health {
                     self.finding(ui, finding, state, shared);
                 }
             });
-            ui.add_space(4.0);
+            section_gap(ui);
         }
     }
 
     fn finding(&mut self, ui: &mut Ui, finding: &Finding, state: &State, shared: &mut Shared) {
-        let color = match finding.severity {
-            Severity::Serious => ui.visuals().error_fg_color,
-            Severity::Warning => ui.visuals().warn_fg_color,
-            Severity::Notice => ui.visuals().strong_text_color(),
-        };
-        let title = format!("{} {}", finding.area.label(), printable(&finding.subject));
-        ui.label(item_text(title).color(color));
-        ui.label(&finding.problem);
-        ui.label(RichText::new(&finding.solution).weak());
-        // Our own commands are for those who are not here.
-        let command = finding.command.as_deref();
-        if let Some(command) = command.filter(|command| !command.starts_with("keymanager")) {
-            ui.label(RichText::new(command).monospace());
+        if ui.available_width() < BESIDE {
+            describe(ui, finding);
+            ui.horizontal_wrapped(|ui| self.actions(ui, finding, state, shared));
+            return;
         }
-        ui.horizontal_wrapped(|ui| {
-            if let Some(fix) = &finding.fix {
-                let button = egui::Button::new(format!("{}  {}", icon::WRENCH, fix.label()));
-                if ui.add_enabled(self.work.is_none(), button).clicked() {
-                    let (fix, paths) = (fix.clone(), shared.paths.clone());
-                    self.work = Some(Task::spawn(ui.ctx(), move || {
-                        fix.apply(&paths)
-                            .map(|()| "Done.".to_owned())
-                            .map_err(|error| format!("{error:#}"))
-                    }));
-                }
-            }
-            let is_replaceable = finding.area == Area::Ssh
-                && matches!(finding.check, "not-post-quantum" | "weak-algorithm")
-                && state.rotations.iter().all(|r| r.old != finding.subject);
-            if is_replaceable {
-                let button = format!("{}  Replace key", icon::ARROWS_LEFT_RIGHT);
-                if ui.button(button).clicked() {
-                    self.form = Some(Form::new(&finding.subject, state, shared));
-                }
-            }
-            let page = page_of(finding.area);
-            let button = format!("{}  Open {}", icon::ARROW_RIGHT, page.title());
-            if ui.button(button).clicked() {
-                shared.requested = Some(page);
-            }
+        ui.horizontal_top(|ui| {
+            let width = ui.available_width() - ACTIONS - ui.spacing().item_spacing.x;
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                describe(ui, finding);
+            });
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y /= 2.0;
+                self.actions(ui, finding, state, shared);
+            });
         });
     }
 
+    /// The buttons that help with a finding.
+    fn actions(&mut self, ui: &mut Ui, finding: &Finding, state: &State, shared: &mut Shared) {
+        if let Some(fix) = &finding.fix {
+            let button = egui::Button::new(format!("{}  {}", icon::WRENCH, fix.label()));
+            if ui.add_enabled(self.work.is_none(), button).clicked() {
+                let (fix, paths) = (fix.clone(), shared.paths.clone());
+                self.work = Some(Task::spawn(ui.ctx(), move || {
+                    fix.apply(&paths)
+                        .map(|()| "Done.".to_owned())
+                        .map_err(|error| format!("{error:#}"))
+                }));
+            }
+        }
+        let is_replaceable = finding.area == Area::Ssh
+            && matches!(finding.check, "not-post-quantum" | "weak-algorithm")
+            && state.rotations.iter().all(|r| r.old != finding.subject);
+        if is_replaceable {
+            let button = format!("{}  Replace key", icon::ARROWS_LEFT_RIGHT);
+            if ui.button(button).clicked() {
+                self.form = Some(Form::new(&finding.subject, state, shared));
+            }
+        }
+        let page = page_of(finding.area);
+        let button = format!("{}  Open {}", icon::ARROW_RIGHT, page.title());
+        if ui.button(button).clicked() {
+            shared.requested = Some(page);
+        }
+    }
+
     fn rotations(&mut self, ui: &mut Ui, state: &State, shared: &mut Shared) {
-        ui.label(
+        description(
+            ui,
             "Creates a new key, installs it on your servers and tests it. The old key is removed \
              only after that, and nothing happens without a question.",
         );
@@ -217,15 +228,17 @@ impl Health {
             let unresolved = unresolved.map_or(&[][..], Vec::as_slice);
             self.rotation(ui, rotation, unresolved, shared);
         }
-        ui.add_space(4.0);
         let free = |key: &&KeyEntry| {
             let mut rotations = state.rotations.iter();
             rotations.all(|r| r.old != key.name && r.new != key.name)
         };
         let first = state.keys.iter().find(free);
+        if !state.rotations.is_empty() {
+            ui.separator();
+        }
         let requested = std::mem::take(&mut self.replaces);
         if state.keys.is_empty() {
-            ui.label("You have no SSH key that could be replaced.");
+            description(ui, "You have no SSH key that could be replaced.");
         } else if let Some(first) = first {
             let button = format!("{}  Replace a key", icon::ARROWS_LEFT_RIGHT);
             let ready = self.work.is_none();
@@ -270,7 +283,7 @@ impl Health {
                  use it for other hosts:",
                 rotation.old
             );
-            ui.colored_label(ui.visuals().warn_fg_color, text);
+            callout(ui, Tone::Warning, &text);
             for part in unresolved {
                 ui.label(format!("{}  {}", icon::DOT_OUTLINE, printable(part)));
             }
@@ -340,7 +353,7 @@ impl Health {
             form.show(ui, state);
             let problem = form.problem();
             if let Some(problem) = &problem {
-                ui.label(RichText::new(problem).weak());
+                description(ui, problem);
             }
             buttons(ui, "Start", problem.is_none())
         });
@@ -362,6 +375,34 @@ impl Health {
             self.form = None;
         }
     }
+}
+
+/// Says what is wrong, and what to do about it.
+fn describe(ui: &mut Ui, finding: &Finding) {
+    let (tone, symbol) = match finding.severity {
+        Severity::Serious => (Tone::Error, icon::WARNING_OCTAGON),
+        Severity::Warning => (Tone::Warning, icon::WARNING),
+        Severity::Notice => (Tone::Info, icon::INFO),
+    };
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y /= 3.0;
+        // No line here has a button that would need the height.
+        ui.spacing_mut().interact_size.y = 0.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (color, _) = tone_colors(tone, ui.visuals());
+            ui.label(RichText::new(symbol).color(color));
+            let subject = printable(&finding.subject);
+            item_title(ui, format!("{} {subject}", finding.area.label()));
+        });
+        ui.label(&finding.problem);
+        description(ui, &finding.solution);
+        // Our own commands are for those who are not here.
+        let command = finding.command.as_deref();
+        if let Some(command) = command.filter(|command| !command.starts_with("keymanager")) {
+            ui.label(RichText::new(command).monospace());
+        }
+    });
 }
 
 /// Shows a checkbox for a key and remembers the choice.
@@ -422,56 +463,57 @@ impl Form {
     fn show(&mut self, ui: &mut Ui, state: &State) {
         ui.heading("Replace an SSH key");
         let replaced = |name: &str| state.rotations.iter().any(|r| r.old == name);
-        let caption = ui.label("Old key");
-        ComboBox::from_id_salt("rotate-old")
-            .selected_text(&self.old)
-            .width(300.0)
-            .show_ui(ui, |ui| {
-                for key in state.keys.iter().filter(|key| !replaced(&key.name)) {
-                    ui.selectable_value(&mut self.old, key.name.clone(), &key.name);
-                }
-            })
-            .response
-            .labelled_by(caption.id);
+        labelled(ui, "Old key", |ui| {
+            ComboBox::from_id_salt("rotate-old")
+                .selected_text(&self.old)
+                .width(field_width(ui))
+                .show_ui(ui, |ui| {
+                    for key in state.keys.iter().filter(|key| !replaced(&key.name)) {
+                        ui.selectable_value(&mut self.old, key.name.clone(), &key.name);
+                    }
+                })
+                .response
+        });
         if self.existing.as_ref() == Some(&self.old) {
             self.existing = None;
         }
-        let caption = ui.label("Replace it by");
-        ComboBox::from_id_salt("rotate-new")
-            .selected_text(self.existing.as_deref().unwrap_or("A new key"))
-            .width(300.0)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.existing, None, "A new key");
-                for key in state.keys.iter().filter(|key| key.name != self.old) {
-                    ui.selectable_value(&mut self.existing, Some(key.name.clone()), &key.name);
-                }
-            })
-            .response
-            .labelled_by(caption.id);
+        labelled(ui, "Replace it by", |ui| {
+            ComboBox::from_id_salt("rotate-new")
+                .selected_text(self.existing.as_deref().unwrap_or("A new key"))
+                .width(field_width(ui))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.existing, None, "A new key");
+                    for key in state.keys.iter().filter(|key| key.name != self.old) {
+                        ui.selectable_value(&mut self.existing, Some(key.name.clone()), &key.name);
+                    }
+                })
+                .response
+        });
         if self.existing.is_some() {
             return;
         }
         text_field(ui, "Name of the new key", &mut self.name, "");
-        let caption = ui.label("Algorithm");
         let before = self.algorithm;
-        ui.horizontal(|ui| {
-            ComboBox::from_id_salt("rotate-algorithm")
-                .selected_text(self.algorithm.label())
-                .width(220.0)
-                .show_ui(ui, |ui| {
-                    for algorithm in SshAlgorithm::ALL {
-                        ui.selectable_value(&mut self.algorithm, *algorithm, algorithm.label());
-                    }
-                })
-                .response
-                .labelled_by(caption.id);
-            strength_badge(ui, self.algorithm.strength());
+        labelled(ui, "Algorithm", |ui| {
+            ui.horizontal(|ui| {
+                let shown = ComboBox::from_id_salt("rotate-algorithm")
+                    .selected_text(self.algorithm.label())
+                    .width(220.0)
+                    .show_ui(ui, |ui| {
+                        for algorithm in SshAlgorithm::ALL {
+                            ui.selectable_value(&mut self.algorithm, *algorithm, algorithm.label());
+                        }
+                    });
+                strength_badge(ui, self.algorithm.strength());
+                shown.response
+            })
+            .inner
         });
         // The name follows, unless the user chose another one.
         if before != self.algorithm && self.name == free_name(before, &state.keys) {
             self.name = free_name(self.algorithm, &state.keys);
         }
-        ui.label(RichText::new(self.algorithm.note()).weak());
+        description(ui, self.algorithm.note());
         self.passphrase.show(ui);
     }
 }

@@ -1,0 +1,259 @@
+use super::*;
+use crate::gui::pages::testing::open;
+use crate::gui::pages::{Page, Pages};
+use egui::Role;
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use km_agent::client::OtherAgent;
+use km_agent::policy::{Approval, Policy};
+
+const SOCKET: &str = "/run/other/agent.sock";
+
+/// Shows the page with an agent that said this. No agent is asked.
+fn page(state: State, in_use: InUse) -> (tempfile::TempDir, Harness<'static, Pages>) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = open(Page::Agent, Paths::below(dir.path()));
+    let key = AgentKey {
+        algorithm: "ssh-ed25519".to_owned(),
+        fingerprint: "SHA256:theirs".to_owned(),
+        comment: "me@laptop".to_owned(),
+        public_key: "ssh-ed25519 AAAA".to_owned(),
+    };
+    harness.state_mut().agent = Agent {
+        status: Some(Task::Done(state)),
+        in_use: Some(in_use),
+        list: Some(Task::Done(Ok(vec![key]))),
+        ..Agent::default()
+    };
+    harness.run_steps(3);
+    (dir, harness)
+}
+
+fn held(name: &str) -> HeldKey {
+    HeldKey {
+        name: name.to_owned(),
+        algorithm: "ssh-ed25519".to_owned(),
+        fingerprint: format!("SHA256:{name}"),
+        openpgp: false,
+        certificate: (name == "work").then(|| "alice at work".to_owned()),
+        policy: Policy {
+            approval: Approval::Always,
+            ..Policy::default()
+        },
+        lifetime: None,
+        waiting: false,
+        signs_with: None,
+        opens: false,
+        logs_in_with: Vec::new(),
+        device: None,
+        sha1: false,
+        sha1_openpgp: false,
+    }
+}
+
+fn shows(harness: &Harness<'_, Pages>, text: &str) -> bool {
+    harness.query_all_by_label_contains(text).next().is_some()
+}
+
+fn is_enabled(harness: &Harness<'_, Pages>, button: &str) -> bool {
+    let button = harness.get_by_role_and_label(Role::Button, button);
+    !button.accesskit_node().is_disabled()
+}
+
+fn click(harness: &mut Harness<'_, Pages>, button: &str) {
+    harness
+        .get_by_role_and_label(Role::Button, button)
+        .click_accesskit();
+    harness.run_steps(3);
+}
+
+#[test]
+fn agent_that_does_not_run_can_be_started() {
+    let (_dir, harness) = page(Ok(None), InUse::Nothing);
+    assert!(is_enabled(&harness, "Start the agent"));
+    assert!(shows(&harness, "Not running") && shows(&harness, "Not set up"));
+    // Without an agent, none of this could do anything.
+    for text in ["Keys", "Lock", "Stop the agent", "GnuPG", "Other agents"] {
+        assert!(!shows(&harness, text), "{text}");
+    }
+}
+
+#[test]
+fn problem_with_the_agent_is_told() {
+    let (_dir, harness) = page(Err("it is too old".to_owned()), InUse::Ours);
+    assert!(shows(&harness, "It is too old"));
+}
+
+#[test]
+fn agent_without_keys_takes_some() {
+    let (_dir, mut harness) = page(Ok(Some(Status::default())), InUse::Ours);
+    assert!(shows(&harness, "The agent holds no keys."));
+    assert!(shows(&harness, "Uses this agent"));
+    assert!(!shows(&harness, "SSH agent in use"));
+    click(&mut harness, &format!("{}  Add key", icon::PLUS));
+    assert!(shows(&harness, "Add a key to the agent"));
+    // There is no key to choose from.
+    assert!(!is_enabled(&harness, "Add key"));
+    click(&mut harness, "Cancel");
+    assert!(!shows(&harness, "Add a key to the agent"));
+}
+
+#[test]
+fn keys_show_their_limits_and_their_details_on_request() {
+    let status = Status {
+        keys: vec![held("home"), held("work")],
+        ..Status::default()
+    };
+    let (_dir, mut harness) = page(Ok(Some(status)), InUse::Ours);
+    let limits = harness.query_all_by_label("Used without asking");
+    assert_eq!(limits.count(), 2);
+    let forget = harness.query_all_by_label_contains("Forget");
+    assert_eq!(forget.count(), 2);
+    assert!(!shows(&harness, "SHA256:"));
+    click(&mut harness, "Show details of work");
+    assert!(shows(&harness, "SHA256:work") && shows(&harness, "alice at work"));
+    assert!(!shows(&harness, "SHA256:home"));
+    click(&mut harness, "Hide details of work");
+    assert!(!shows(&harness, "SHA256:"));
+}
+
+#[test]
+fn locked_agent_can_only_be_unlocked_or_stopped() {
+    let status = Status {
+        locked: true,
+        ..Status::default()
+    };
+    let (_dir, mut harness) = page(Ok(Some(status)), InUse::Ours);
+    assert!(!is_enabled(&harness, "Unlock"));
+    assert!(is_enabled(
+        &harness,
+        &format!("{}  Stop the agent", icon::STOP)
+    ));
+    for text in ["Add key", "The agent holds no keys", "GnuPG"] {
+        assert!(!shows(&harness, text), "{text}");
+    }
+    harness
+        .get_by_role_and_label(Role::PasswordInput, "Password of the agent")
+        .focus();
+    harness.run_steps(2);
+    harness.event(egui::Event::Text("secret".to_owned()));
+    harness.run_steps(2);
+    assert!(is_enabled(&harness, "Unlock"));
+}
+
+#[test]
+fn password_for_the_lock_is_forgotten_with_the_dialog() {
+    let (_dir, mut harness) = page(Ok(Some(Status::default())), InUse::Ours);
+    click(&mut harness, &format!("{}  Lock", icon::LOCK));
+    assert!(!is_enabled(&harness, "Lock"));
+    harness
+        .get_by_role_and_label(Role::PasswordInput, "New password for the lock")
+        .focus();
+    harness.run_steps(2);
+    harness.event(egui::Event::Text("secret".to_owned()));
+    harness.run_steps(2);
+    assert!(is_enabled(&harness, "Lock"));
+    click(&mut harness, "Cancel");
+    assert!(harness.state().agent.password.is_empty());
+}
+
+#[test]
+fn keys_of_another_agent_in_use_are_shown_also_when_ours_does_not_run() {
+    for state in [Ok(None), Ok(Some(Status::default()))] {
+        let offers = matches!(state, Ok(Some(_)));
+        let (_dir, harness) = page(state, InUse::Other(SOCKET.into()));
+        for text in [
+            "SSH agent in use",
+            "Uses another agent",
+            SOCKET,
+            "me@laptop",
+            "SHA256:theirs",
+            "Remove from agent",
+        ] {
+            assert!(shows(&harness, text), "{text}");
+        }
+        assert_eq!(shows(&harness, "Add agent in use"), offers);
+    }
+}
+
+#[test]
+fn only_agents_from_the_settings_can_be_left_out() {
+    let other = |socket: &str| OtherAgent {
+        socket: socket.into(),
+        keys: Some(2),
+    };
+    let status = Status {
+        others: vec![other(SOCKET), other("/run/started/with")],
+        ..Status::default()
+    };
+    let (_dir, mut harness) = page(Ok(Some(status)), InUse::Other(SOCKET.into()));
+    assert!(shows(&harness, "2 added"));
+    // It is one of them already.
+    assert!(!shows(&harness, "Add agent in use"));
+    assert!(!shows(&harness, "Leave out"));
+    let settings = &mut harness.state_mut().shared.settings;
+    settings.agent.add(std::path::Path::new(SOCKET));
+    harness.run_steps(2);
+    assert_eq!(harness.query_all_by_label("Leave out").count(), 1);
+}
+
+#[test]
+fn warnings_are_shown_only_when_they_apply() {
+    let warnings = [MISSES_LOCK, CANNOT_ASK, CAN_BE_SWAPPED];
+    let mut key = held("home");
+    key.waiting = true;
+    let status = Status {
+        keys: vec![key],
+        misses_lock: true,
+        cannot_ask: true,
+        can_be_swapped: true,
+        ..Status::default()
+    };
+    let (_dir, harness) = page(Ok(Some(status)), InUse::Ours);
+    assert!(warnings.iter().all(|text| shows(&harness, text)));
+    let (_dir, harness) = page(Ok(Some(Status::default())), InUse::Ours);
+    assert!(!warnings.iter().any(|text| shows(&harness, text)));
+}
+
+#[test]
+fn command_for_the_shell_is_shown_on_request() {
+    let (_dir, mut harness) = page(Ok(None), InUse::Nothing);
+    let command = "Use this agent for SSH";
+    assert!(!shows(&harness, command));
+    click(&mut harness, "Show command");
+    assert!(shows(&harness, command));
+    click(&mut harness, "Hide command");
+    assert!(!shows(&harness, command));
+}
+
+#[test]
+fn commands_for_gnupg_are_there_until_it_uses_this_agent() {
+    let mut status = Status::default();
+    let (_dir, mut harness) = page(Ok(Some(status.clone())), InUse::Ours);
+    assert!(is_enabled(&harness, "Set up"));
+    assert!(!shows(&harness, "Commands for systemd"));
+    harness.state_mut().shared.settings.agent.gnupg = true;
+    harness.run_steps(2);
+    assert!(shows(&harness, "Not ready") && shows(&harness, "Commands for systemd"));
+    status.gnupg = Some(km_agent::client::GnupgStatus::default());
+    harness.state_mut().agent.status = Some(Task::Done(Ok(Some(status))));
+    harness.run_steps(2);
+    assert!(!shows(&harness, "Commands for systemd"));
+    assert!(shows(&harness, "Copy new keys") && shows(&harness, "Leave GnuPG to its own agent"));
+}
+
+#[test]
+fn gnupg_is_set_only_after_it_has_the_keys() {
+    let run = |result| {
+        let mut settings = Settings::default();
+        let mut page = Agent {
+            work: Some(Task::Done(result)),
+            sets_up_gnupg: true,
+            ..Agent::default()
+        };
+        page.finish_gnupg(&mut settings);
+        settings.agent.gnupg
+    };
+    assert!(run(Ok("done".to_owned())));
+    assert!(!run(Err("no gpg".to_owned())));
+}

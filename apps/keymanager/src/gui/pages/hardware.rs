@@ -6,16 +6,17 @@ use super::parts::{KeyList, Keys};
 use super::{Page, Shared, finish_work};
 use crate::cards::{self, Movable, NOT_QUANTUM_SAFE, PRIMARY_MOVES, describe_security_key};
 use crate::gui::card_pin::{PinField, TouchLight};
+use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, buttons, card, dialog, item_title, page_header,
-    primary_button, text_field,
+    Action, NewPassphrase, SecretInput, buttons, callout, card, columns, description, dialog,
+    field_width, item_title, labelled, page_header, primary_button, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
 use crate::pgp_import::leftover_note;
 use crate::{activity, dates};
 use anyhow::Result;
-use egui::{ComboBox, Grid, RichText, Ui};
+use egui::{ComboBox, Grid, Ui};
 use egui_phosphor::regular as icon;
 use km_hardware::card::{
     CardAlgorithm, CardInfo, NewCardKey, OpenCard, Pin, PinKind, Slot, Touch, tries,
@@ -173,14 +174,13 @@ impl Hardware {
                 self.look_for_cards(ui);
             }
         }
-        ui.colored_label(ui.visuals().warn_fg_color, NOT_QUANTUM_SAFE);
+        callout(ui, Tone::Warning, NOT_QUANTUM_SAFE);
         if self.work.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
                 self.light.show(ui);
             });
         }
-        ui.add_space(8.0);
         self.is_requested |= shared.take_request(Page::Hardware).is_some();
         let loaded = self.keys.show(ui, &shared.paths);
         if let Some(keys) = &loaded
@@ -190,12 +190,20 @@ impl Hardware {
             self.dialog = Some(Dialog::CreateFido(Box::new(FidoForm::new(keys))));
         }
         let keys = loaded.unwrap_or_default();
-        card(ui, "SSH keys on security keys (FIDO2)", |ui| {
-            self.fido_card(ui, &keys);
-        });
-        ui.add_space(8.0);
-        card(ui, "OpenPGP cards", |ui| {
-            self.cards_card(ui, &keys, shared);
+        // The details of a card need the whole width.
+        let has_card =
+            matches!(&self.cards, Some(Task::Done(Ok(found))) if !found.cards.is_empty());
+        let width = if has_card { f32::INFINITY } else { 380.0 };
+        columns(ui, 2, width, |ui, part| {
+            if part == 0 {
+                card(ui, "SSH keys on security keys (FIDO2)", |ui| {
+                    self.fido_card(ui, &keys);
+                });
+            } else {
+                card(ui, "OpenPGP cards", |ui| {
+                    self.cards_card(ui, &keys, shared);
+                });
+            }
         });
         self.dialog(ui, shared);
     }
@@ -207,13 +215,18 @@ impl Hardware {
                 continue;
             };
             any = true;
-            item_title(ui, printable(&key.name));
-            ui.label(RichText::new(describe_security_key(device)).weak());
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y /= 3.0;
+                item_title(ui, printable(&key.name));
+                description(ui, describe_security_key(device));
+            });
         }
         if !any {
-            ui.label("You have no SSH key that works with a security key yet.");
+            description(
+                ui,
+                "You have no SSH key that works with a security key yet.",
+            );
         }
-        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             let ready = self.work.is_none();
             if primary_button(ui, format!("{}  New SSH key", icon::PLUS), ready) {
@@ -228,12 +241,14 @@ impl Hardware {
 
     fn cards_card(&mut self, ui: &mut Ui, keys: &Keys, shared: &mut Shared) {
         let ready = self.work.is_none();
+        if self.cards.is_none() {
+            description(ui, "Plug in the card or security key first.");
+        }
         let label = format!("{}  Look for cards", icon::MAGNIFYING_GLASS);
         if ui.add_enabled(ready, egui::Button::new(label)).clicked() {
             self.look_for_cards(ui);
         }
         let Some(task) = &mut self.cards else {
-            ui.weak("Plug in the card or security key first.");
             return;
         };
         task.poll();
@@ -247,19 +262,18 @@ impl Hardware {
         };
         match found {
             Err(problem) => {
-                ui.colored_label(ui.visuals().warn_fg_color, problem);
+                callout(ui, Tone::Warning, &problem);
             }
             Ok(cards::Found { cards, problems }) => {
                 for problem in problems {
-                    ui.colored_label(ui.visuals().warn_fg_color, problem);
+                    callout(ui, Tone::Warning, &problem);
                 }
                 for info in &cards {
                     ui.separator();
                     let title = format!("{}  {}", printable(&info.manufacturer), info.name());
                     item_title(ui, title);
-                    ui.add_enabled_ui(ready, |ui| self.card_actions(ui, info, keys, shared));
-                    ui.add_space(4.0);
                     card_details(ui, info, keys);
+                    ui.add_enabled_ui(ready, |ui| self.card_actions(ui, info, keys, shared));
                 }
             }
         }
@@ -383,12 +397,17 @@ fn movable_keys(keys: &Keys, paths: &Paths) -> Result<Vec<(KeyEntry, Vec<Movable
 }
 
 fn card_details(ui: &mut Ui, info: &CardInfo, keys: &Keys) {
+    // Leaves space for the names. Fingerprints have no place to break.
+    let width = (ui.available_width() - 130.0).max(100.0);
     Grid::new(("card-details", info.id))
         .num_columns(2)
+        .spacing([20.0, 8.0])
+        .min_row_height(0.0)
+        .max_col_width(width)
         .show(ui, |ui| {
             let mut line = |title: &str, value: &str| {
-                ui.label(RichText::new(title).weak());
-                ui.label(value);
+                description(ui, title);
+                ui.add(egui::Label::new(value).wrap());
                 ui.end_row();
             };
             let holder = if info.holder.is_empty() {
@@ -441,6 +460,9 @@ fn create_fido(ui: &mut Ui, form: &mut FidoForm, paths: &Paths) -> Action {
         &mut form.comment,
         "For example your email address",
     );
+    // A choice is as high as a button already.
+    let gap = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = gap / 3.0;
     ui.horizontal(|ui| {
         ui.radio_value(&mut form.algorithm, FidoAlgorithm::Ed25519, "Ed25519");
         ui.radio_value(
@@ -455,16 +477,20 @@ fn create_fido(ui: &mut Ui, form: &mut FidoForm, paths: &Paths) -> Action {
         "Store it on the device too, to load it on other computers",
     );
     ui.checkbox(&mut form.without_touch, "Sign without a touch");
+    ui.spacing_mut().item_spacing.y = gap;
     if form.without_touch {
         let text = "Any program on this computer can then use the key while it is plugged in, and \
                     most servers refuse it.";
-        ui.colored_label(ui.visuals().warn_fg_color, text);
+        callout(ui, Tone::Warning, text);
     }
     egui::CollapsingHeader::new("More").show(ui, |ui| {
         text_field(ui, "Application", &mut form.application, "ssh:");
         text_field(ui, "User", &mut form.user, "Tells keys on one device apart");
     });
-    ui.weak("The file is useless without the device. A passphrase protects it further.");
+    description(
+        ui,
+        "The file is useless without the device. A passphrase protects it further.",
+    );
     form.passphrase.show(ui);
     let given = |text: &str| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
     let new = NewFidoKey {
@@ -483,7 +509,7 @@ fn create_fido(ui: &mut Ui, form: &mut FidoForm, paths: &Paths) -> Action {
         .err()
         .or_else(|| form.passphrase.problem().map(ToOwned::to_owned));
     if let Some(problem) = &problem {
-        ui.weak(problem);
+        description(ui, problem);
     }
     match buttons(ui, "Create key", problem.is_none()) {
         (true, _) => Action::Close,
@@ -503,14 +529,15 @@ fn create_fido(ui: &mut Ui, form: &mut FidoForm, paths: &Paths) -> Action {
 
 fn load_fido(ui: &mut Ui, passphrase: &mut NewPassphrase, paths: &Paths) -> Action {
     ui.heading("Load SSH keys from a security key");
-    ui.label(
+    description(
+        ui,
         "Copies the keys that were stored on the device into your .ssh folder. You need the PIN of \
          the device.",
     );
     passphrase.show(ui);
     let problem = passphrase.problem();
     if let Some(problem) = problem {
-        ui.weak(problem);
+        description(ui, problem);
     }
     match buttons(ui, "Load keys", problem.is_none()) {
         (true, _) => Action::Close,
@@ -619,7 +646,10 @@ fn set_touch(
     paths: &Paths,
 ) -> Action {
     ui.heading("Touch");
-    ui.label("With a touch, a program cannot use the key without you noticing.");
+    description(
+        ui,
+        "With a touch, a program cannot use the key without you noticing.",
+    );
     choose(
         ui,
         "Key",
@@ -630,7 +660,7 @@ fn set_touch(
     choose(ui, "Setting", touch, &settings);
     if touch.is_final() {
         let text = "This cannot be changed again without a new key or a factory reset.";
-        ui.colored_label(ui.visuals().warn_fg_color, text);
+        callout(ui, Tone::Warning, text);
     }
     let ready = pin.show(ui, info, PinKind::Admin);
     match buttons(ui, "Save", ready) {
@@ -648,23 +678,26 @@ fn set_touch(
 }
 
 fn choose<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, all: &[(T, String)]) {
-    let caption = ui.label(label);
     let current = all.iter().find(|(choice, _)| choice == value);
-    ComboBox::from_id_salt(label)
-        .selected_text(current.map_or("", |(_, name)| name))
-        .width(260.0)
-        .show_ui(ui, |ui| {
-            for (choice, name) in all {
-                ui.selectable_value(value, *choice, name);
-            }
-        })
-        .response
-        .labelled_by(caption.id);
+    let current = current.map_or("", |(_, name)| name);
+    labelled(ui, label, |ui| {
+        ComboBox::from_id_salt(label)
+            .selected_text(current)
+            .width(field_width(ui))
+            .show_ui(ui, |ui| {
+                for (choice, name) in all {
+                    ui.selectable_value(value, *choice, name);
+                }
+            })
+            .response
+    });
 }
 
 fn reset(ui: &mut Ui, info: &CardInfo, typed: &mut String, paths: &Paths) -> Action {
     ui.heading("Factory reset");
-    ui.label(
+    callout(
+        ui,
+        Tone::Error,
         "This deletes all keys on the card permanently and sets the default PINs. Messages for \
          these keys stay unreadable unless you have a backup.",
     );
@@ -704,7 +737,10 @@ fn change_pin(
     let ready = pin.show(ui, info, change.current());
     new.show(ui, "New PIN");
     repeat.show(ui, "Repeat the new PIN");
-    ui.weak("The PIN has at least 6 characters, the admin PIN at least 8.");
+    description(
+        ui,
+        "The PIN has at least 6 characters, the admin PIN at least 8.",
+    );
     let ready = ready && !new.is_empty() && new.matches(repeat);
     match buttons(ui, "Change", ready) {
         (true, _) => Action::Close,
@@ -753,7 +789,8 @@ fn generate(
     touch_now: TouchNow,
 ) -> Action {
     ui.heading("New OpenPGP key on the card");
-    ui.label("The key never leaves the card. Nobody can copy it, and it is lost with the card.");
+    let text = "The key never leaves the card. Nobody can copy it, and it is lost with the card.";
+    callout(ui, Tone::Warning, text);
     let hint = "Alice <alice@example.org>";
     text_field(ui, "Name and email address", name, hint);
     let algorithms = CardAlgorithm::ALL.map(|algorithm| (algorithm, algorithm.to_string()));
@@ -815,7 +852,7 @@ fn move_key(
     ui.checkbox(&mut form.keep, "Leave the secret key on this computer too");
     if !form.keep {
         if parts.iter().any(|part| part.is_primary) {
-            ui.colored_label(ui.visuals().warn_fg_color, PRIMARY_MOVES);
+            callout(ui, Tone::Warning, PRIMARY_MOVES);
         }
         ui.checkbox(
             &mut form.has_backup,
