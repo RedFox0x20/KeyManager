@@ -165,10 +165,15 @@ impl Default for SecretInput {
 
 impl SecretInput {
     pub fn show(&mut self, ui: &mut Ui, label: &str) -> Response {
+        self.show_sized(ui, label, 260.0)
+    }
+
+    /// The same with a field of this width, or as wide as there is space.
+    pub fn show_sized(&mut self, ui: &mut Ui, label: &str, width: f32) -> Response {
         let caption = ui.label(label);
         let field = egui::TextEdit::singleline(&mut *self.0)
             .password(true)
-            .desired_width(260.0);
+            .desired_width(width);
         secret_text(ui, field).labelled_by(caption.id)
     }
 

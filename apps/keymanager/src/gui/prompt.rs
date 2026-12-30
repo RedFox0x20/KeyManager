@@ -52,7 +52,7 @@ enum Decision {
     Allowed(Option<SecretString>),
 }
 
-/// The kind of question, large enough to be recognised at first glance.
+/// The kind of question, coloured to be recognised at first glance.
 fn badge(ui: &mut Ui, subject: Subject) {
     let symbol = match subject {
         Subject::Ssh => icon::TERMINAL_WINDOW,
@@ -63,7 +63,7 @@ fn badge(ui: &mut Ui, subject: Subject) {
     };
     let fill = ui.visuals().selection.bg_fill;
     let color = theme::readable_on(fill);
-    let size = ui.text_style_height(&TextStyle::Heading);
+    let size = ui.style().text_styles[&TextStyle::Body].size;
     let text = |text: &str| {
         let font = FontId::new(size, theme::heading_family());
         RichText::new(text).font(font).color(color)
@@ -71,7 +71,7 @@ fn badge(ui: &mut Ui, subject: Subject) {
     egui::Frame::new()
         .fill(fill)
         .corner_radius(8)
-        .inner_margin(egui::Margin::symmetric(14, 6))
+        .inner_margin(egui::Margin::symmetric(10, 4))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(text(symbol));
@@ -111,26 +111,20 @@ fn facts(ui: &mut Ui, facts: &[(&'static str, String)]) {
 
 /// What the question is about, up to where the user answers.
 fn introduction(ui: &mut Ui, words: &Wording) {
-    badge(ui, words.subject);
-    ui.heading(&words.title);
-    if let Some(mistake) = words.mistake {
-        let color = ui.visuals().error_fg_color;
-        let text = format!("{}  {mistake}", icon::WARNING_CIRCLE);
-        ui.label(RichText::new(text).color(color).strong());
+    let (headline, action) = words.headline();
+    ui.horizontal(|ui| {
+        badge(ui, words.subject);
+        ui.add(egui::Label::new(RichText::new(headline).heading()).wrap());
+    });
+    if let Some(action) = action {
+        let size = ui.style().text_styles[&TextStyle::Body].size * 1.15;
+        let action = RichText::new(action).family(theme::heading_family());
+        ui.label(action.size(size));
     }
-    let size = ui.style().text_styles[&TextStyle::Body].size * 1.15;
-    let action = RichText::new(&words.action).family(theme::heading_family());
-    ui.label(action.size(size));
     if !words.facts.is_empty() {
-        let frame = egui::Frame::new()
-            .fill(theme::card_fill(ui.visuals()))
-            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-            .corner_radius(8)
-            .inner_margin(12);
-        frame.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            facts(ui, &words.facts);
-        });
+        ui.add_space(4.0);
+        // Keeps the narrow lines from affecting what follows.
+        ui.scope(|ui| facts(ui, &words.facts));
     }
     if let Some(warning) = &words.warning {
         ui.colored_label(ui.visuals().warn_fg_color, warning);
@@ -146,7 +140,12 @@ fn ask_secret(
 ) -> Option<Decision> {
     introduction(ui, words);
     ui.add_space(4.0);
-    let field = input.show(ui, &words.field);
+    if let Some(mistake) = words.mistake {
+        let color = ui.visuals().error_fg_color;
+        let text = format!("{}  {mistake}", icon::WARNING_CIRCLE);
+        ui.label(RichText::new(text).color(color).strong());
+    }
+    let field = input.show_sized(ui, &words.field, f32::INFINITY);
     if !*focused {
         field.request_focus();
         *focused = true;

@@ -271,6 +271,7 @@ pub const FINGERPRINT: &str = "Fingerprint";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wording {
     pub subject: Subject,
+    /// Names the window. The question shows it only if there is nothing to type.
     pub title: String,
     /// What was wrong with the last answer.
     pub mistake: Option<&'static str>,
@@ -288,12 +289,16 @@ pub struct Wording {
 
 /// What a signature is for, as a line of its own.
 fn describe_action(request: &Request) -> String {
+    let is_openpgp = Subject::of(request) == Subject::OpenPgp;
     let text = match (&request.purpose, &request.host) {
         (Purpose::Login(user), Some(host)) => format!("Log in to {host} as {user}"),
         // The name of the host is not known here, so nothing is claimed about it.
         (Purpose::Login(user), None) => format!("Log in to an SSH server as {user}"),
         (Purpose::Signature(name), _) if name == "git" => "Sign for git".to_owned(),
         (Purpose::Signature(name), _) => format!("Make an SSH signature for `{name}`"),
+        // The badge says the rest.
+        (Purpose::OpenPgp, _) if is_openpgp => "Make a signature".to_owned(),
+        (Purpose::OpenPgpDecrypt, _) if is_openpgp => "Open a message".to_owned(),
         (Purpose::OpenPgp, _) => "Make an OpenPGP signature".to_owned(),
         (Purpose::OpenPgpDecrypt, _) => "Open an OpenPGP message".to_owned(),
         (Purpose::Unknown, _) => "Sign data of an unknown kind".to_owned(),
@@ -311,27 +316,21 @@ fn short_path(path: &str) -> String {
     printable(&rest.unwrap_or_else(|| path.to_owned()))
 }
 
-/// What to say when the passphrase of the key is needed.
-fn passphrase_note(subject: Subject, purpose: Option<&Purpose>) -> &'static str {
-    match (subject, purpose) {
-        (_, Some(Purpose::Login(_))) => {
-            "This is the passphrase of your key, not the password of the server."
-        }
-        (_, Some(Purpose::Signature(name))) if name == "git" => {
-            "This is the passphrase of your key, not the password of your git account."
-        }
-        (Subject::Certificate, _) => "This is the passphrase of the key of your certificate.",
-        _ => "This is the passphrase of your key, not your login password.",
+/// Which password is not meant, where the user could easily mistake it.
+fn passphrase_note(purpose: &Purpose) -> Option<&'static str> {
+    match purpose {
+        Purpose::Login(_) => Some("Not the password of the server."),
+        Purpose::Signature(name) if name == "git" => Some("Not the password of your git account."),
+        _ => None,
     }
 }
 
 impl Wording {
     fn facts(request: &Request) -> Vec<(&'static str, String)> {
-        let mut facts = vec![("Key", printable(&request.key))];
-        if let Some(file) = &request.file {
-            facts.push(("File", short_path(file)));
-        }
-        facts.push((FINGERPRINT, request.fingerprint.clone()));
+        let mut facts = vec![
+            ("Key", Self::key_name(request)),
+            (FINGERPRINT, request.fingerprint.clone()),
+        ];
         let program = request.program.as_deref().map(printable);
         let program = program.unwrap_or_else(|| "a program without a known name".to_owned());
         facts.push(("Asked by", program));
@@ -342,12 +341,15 @@ impl Wording {
         facts
     }
 
-    /// The name of the file is what the user gave the key. Its comment can say
+    /// The file comes first, since the user chose its name. The comment can say
     /// anything.
     fn key_name(request: &Request) -> String {
-        let file = request.file.as_ref().map(Path::new);
-        let name = file.and_then(|file| Some(file.file_name()?.to_string_lossy()));
-        printable(&name.unwrap_or_else(|| request.key.as_str().into()))
+        let comment = printable(&request.key);
+        match &request.file {
+            None => comment,
+            Some(file) if comment.is_empty() || comment == printable(file) => short_path(file),
+            Some(file) => format!("{} ({comment})", short_path(file)),
+        }
     }
 
     fn warning(request: &Request) -> Option<String> {
@@ -381,14 +383,14 @@ impl Wording {
     pub fn unlocking(request: &Request, wrong: bool) -> Self {
         let mut words = match &request.card {
             Some(card) => Self::card_pin(&request.key, card),
-            None => Self::passphrase(Subject::of(request), &Self::key_name(request)),
+            None => Self::passphrase(Subject::of(request), &request.key),
         };
         words.action = describe_action(request);
         // The card comes last.
         words.facts.splice(..0, Self::facts(request));
         words.warning = Self::warning(request);
         if request.card.is_none() {
-            words.note = Some(passphrase_note(words.subject, Some(&request.purpose)));
+            words.note = passphrase_note(&request.purpose);
         }
         words.mistake = wrong.then_some(match request.card {
             Some(_) => "That was not the right PIN.",
@@ -405,8 +407,7 @@ impl Wording {
             let title = "Passphrase of your certificate".to_owned();
             (title, format!("Use the certificate {name}"))
         } else {
-            let title = format!("{kind} passphrase");
-            (title, format!("Use the {kind} of {name}"))
+            (format!("{kind} passphrase"), format!("Use the key {name}"))
         };
         Self {
             subject,
@@ -415,9 +416,9 @@ impl Wording {
             action,
             facts: Vec::new(),
             warning: None,
-            field: subject.passphrase_label(key),
-            button: format!("Unlock {kind}"),
-            note: Some(passphrase_note(subject, None)),
+            field: "Key passphrase".to_owned(),
+            button: "Unlock".to_owned(),
+            note: None,
         }
     }
 
@@ -430,11 +431,11 @@ impl Wording {
             title: "Card PIN".to_owned(),
             mistake: None,
             action: format!("Use the OpenPGP key of {}", printable(key)),
-            field: format!("PIN of the card {name}"),
+            field: "User PIN of the card".to_owned(),
             facts: vec![("Card", format!("{name} ({left})"))],
             warning: None,
-            button: "Unlock card".to_owned(),
-            note: Some("This is the user PIN of the card, not a passphrase or password."),
+            button: "Unlock".to_owned(),
+            note: None,
         }
     }
 
@@ -475,15 +476,28 @@ impl Wording {
         }
     }
 
+    /// The first line of a question, and what comes below it. A secret is asked
+    /// for by its field, so the title would only repeat that.
+    pub fn headline(&self) -> (&str, Option<&str>) {
+        if self.field.is_empty() {
+            (&self.title, Some(&self.action))
+        } else {
+            (&self.action, None)
+        }
+    }
+
     /// All but the last line of a question in a terminal.
     fn in_terminal(&self) -> String {
         // Seen at first glance, like the badge in the window.
-        let mut text = format!("\n[{}] {}\n", self.subject.badge(), self.title);
+        let (headline, action) = self.headline();
+        let mut text = format!("\n[{}] {headline}\n", self.subject.badge());
         let mut add = |line: &str| {
             text.push_str(line);
             text.push('\n');
         };
-        add(&format!("  {}", self.action));
+        if let Some(action) = action {
+            add(&format!("  {action}"));
+        }
         for (name, value) in &self.facts {
             add(&format!("  {name}: {value}"));
         }
@@ -904,22 +918,45 @@ mod wording_tests {
     }
 
     #[test]
-    fn question_for_an_ssh_key_names_ssh_everywhere() {
+    fn question_for_an_ssh_key_says_everything_once() {
         let words = Wording::unlocking(&request(login()), false);
         assert_eq!(words.title, "SSH key passphrase");
-        assert_eq!(words.field, "Passphrase of the SSH key id_work");
-        assert_eq!(words.button, "Unlock SSH key");
-        assert!(
-            words
-                .in_terminal()
-                .starts_with("\n[SSH] SSH key passphrase\n")
+        assert_eq!(words.field, "Key passphrase");
+        assert_eq!(words.button, "Unlock");
+        assert_eq!(
+            words.in_terminal(),
+            "\n[SSH] Log in to an SSH server as me\n  Key: /keys/id_work (me@laptop)\n  \
+             Fingerprint: SHA256:abc\n  Asked by: ssh\nNot the password of the server.\n"
         );
-        assert!(
-            words
-                .note
-                .unwrap()
-                .contains("not the password of the server")
+    }
+
+    #[test]
+    fn question_for_an_openpgp_key_says_everything_once() {
+        let request = Request {
+            kind: Some(KeyKind::OpenPgp),
+            file: None,
+            program: Some("gpg".to_owned()),
+            ..request(Purpose::OpenPgp)
+        };
+        assert_eq!(
+            Wording::unlocking(&request, false).in_terminal(),
+            "\n[OpenPGP] Make a signature\n  Key: me@laptop\n  Fingerprint: SHA256:abc\n  \
+             Asked by: gpg\n"
         );
+    }
+
+    #[test]
+    fn question_without_a_secret_keeps_its_title() {
+        let text = Wording::approval(&request(login())).in_terminal();
+        let start = "\n[SSH] Allow the use of your SSH key?\n  Log in to an SSH server as me\n";
+        assert!(text.starts_with(start), "{text}");
+    }
+
+    #[test]
+    fn key_without_a_comment_is_named_by_its_file() {
+        let mut request = request(login());
+        request.key = String::new();
+        assert_eq!(Wording::key_name(&request), "/keys/id_work");
     }
 
     #[test]

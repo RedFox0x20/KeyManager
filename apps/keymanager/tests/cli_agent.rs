@@ -19,7 +19,7 @@ use zbus::zvariant::{OwnedFd, OwnedObjectPath, Value as Variant};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 /// How the agent asks for the passphrase in a terminal.
-const QUESTION: &str = "Passphrase of the SSH key id: ";
+const QUESTION: &str = "Key passphrase: ";
 const OWN_SESSION: &str = "/org/freedesktop/login1/session/_31";
 const OTHER_SESSION: &str = "/org/freedesktop/login1/session/_32";
 const SESSION: &str = "org.freedesktop.login1.Session";
