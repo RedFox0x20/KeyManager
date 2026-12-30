@@ -1,4 +1,4 @@
-//! Lets GnuPG sign, check and decrypt with keys that only it can use.
+//! Lets GnuPG sign, check, encrypt and decrypt with keys that only it can use.
 //!
 //! What it finds out comes through a file of its own. The texts that it writes
 //! for people can contain anything that a sender put into a message.
@@ -7,6 +7,8 @@ use super::{Gnupg, GnupgError, unescape_percent};
 use crate::info::Seconds;
 use crate::key::KeyError;
 use crate::message::{MessageError, Verdict, broken_hash};
+use pgp::composed::SignedPublicKey;
+use pgp::ser::Serialize as _;
 use secrecy::{ExposeSecret, SecretString};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -354,6 +356,60 @@ impl Gnupg {
         let answer = self.work(&arguments, None, passphrase, input, &mut signature)?;
         answer.check_signed()?;
         String::from_utf8(signature).map_err(|_| MessageError::Unrecognized("signature"))
+    }
+
+    /// Signs data with the key that has this fingerprint, and encrypts both for
+    /// recipients whose public keys need not be in the keyring.
+    ///
+    /// # Errors
+    /// Fails when GnuPG needs a passphrase and none was given, or it is wrong, or
+    /// GnuPG cannot use one of the public keys. What was written until then must be
+    /// discarded.
+    pub fn encrypt_signed(
+        &self,
+        fingerprint: &str,
+        recipients: &[SignedPublicKey],
+        armor: bool,
+        passphrase: Option<&SecretString>,
+        input: impl Read + Send,
+        output: &mut impl Write,
+    ) -> Result<(), MessageError> {
+        if recipients.is_empty() {
+            return Err(MessageError::NoRecipient);
+        }
+        // Nobody else can replace the keys in this folder.
+        let folder = tempfile::tempdir()?;
+        let mut files = Vec::new();
+        for (index, recipient) in recipients.iter().enumerate() {
+            let file = folder.path().join(index.to_string());
+            std::fs::write(&file, recipient.to_bytes().map_err(KeyError::from)?)?;
+            let file = file.into_os_string().into_string();
+            files.push(file.map_err(|_| io::Error::from(io::ErrorKind::InvalidFilename))?);
+        }
+        let mut arguments = vec![
+            // Only for these, whatever the settings of GnuPG say.
+            "--no-encrypt-to",
+            "--no-default-recipient",
+            "--personal-digest-preferences",
+            HASHES,
+            "--local-user",
+            fingerprint,
+            "--encrypt",
+            "--sign",
+        ];
+        if armor {
+            arguments.push("--armor");
+        }
+        for file in &files {
+            arguments.extend(["--recipient-file", file]);
+        }
+        let answer = self.work(&arguments, None, passphrase, input, output)?;
+        answer.check_signed()?;
+        if answer.has("END_ENCRYPTION") {
+            Ok(())
+        } else {
+            Err(answer.error())
+        }
     }
 
     /// Checks separate signatures over data.

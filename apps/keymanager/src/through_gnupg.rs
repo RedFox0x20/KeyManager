@@ -1,17 +1,20 @@
 //! Signing, checking and decrypting with keys that only GnuPG has. Some of them
 //! use algorithms that this program does not know.
 
+use crate::messages::printable;
 use crate::outdated_pgp;
 use anyhow::{Context as _, Result, bail};
+use km_core::algorithm::Strength;
 use km_core::outdated::Outdated;
 use km_pgp::gnupg::{Gnupg, GnupgError, GnupgKey};
 use km_pgp::key::KeyError;
-use km_pgp::message::{MessageError, Sealed};
+use km_pgp::message::{MessageError, Recipient, Sealed};
 use km_platform::paths::Paths;
 use secrecy::SecretString;
 
 /// Tells who did the work.
 pub const SIGNED: &str = "GnuPG made the signature, because only GnuPG has the key.";
+pub const ENCRYPTED: &str = "GnuPG signed and encrypted, because only GnuPG has the signing key.";
 pub const DECRYPTED: &str = "GnuPG decrypted the message, because only GnuPG has the key.";
 const MISSING: &str = "GnuPG, which may have the key, is not installed";
 
@@ -54,6 +57,32 @@ pub fn opener(paths: &Paths, sealed: &Sealed<'_>) -> Result<Option<GnupgKey>> {
     let mut keys = keys.into_iter();
     // An ID of zeros fits no key.
     Ok(ids.find_map(|id| keys.by_ref().find(|key| key.opens(id))))
+}
+
+/// Whether GnuPG can encrypt what it signs. It has to do both at once, since the
+/// signature is inside of the encrypted part.
+///
+/// # Errors
+/// Explains what GnuPG cannot do.
+pub fn check_encryption(signer: &str, recipients: &[Recipient], password: bool) -> Result<()> {
+    let signer = printable(signer);
+    let instead = "Sign first, and then encrypt the signed file.";
+    if password {
+        bail!(
+            "only GnuPG has the key of {signer}, and it cannot sign and use a password here. \
+             {instead}"
+        );
+    }
+    let mut recipients = recipients.iter();
+    let modern = recipients.find(|r| r.strength().is_some_and(Strength::is_quantum_safe));
+    if let Some(recipient) = modern {
+        bail!(
+            "only GnuPG has the key of {signer}, and it cannot encrypt for the post-quantum key \
+             of {}. {instead}",
+            printable(recipient.name())
+        );
+    }
+    Ok(())
 }
 
 /// Adds to an error about a missing key that `GnuPG` might have it.

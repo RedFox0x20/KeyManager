@@ -129,7 +129,7 @@ pub struct Encrypt {
     /// Read such a password from the first line of a file
     #[arg(long, value_name = "FILE")]
     password_file: Option<PathBuf>,
-    /// Also sign with this OpenPGP key
+    /// Also sign with this OpenPGP key. GnuPG does the work if only GnuPG has the key
     #[arg(long, value_name = "KEY")]
     sign: Option<String>,
     /// Produce text instead of binary data
@@ -577,14 +577,16 @@ pub fn encrypt(args: &Encrypt, cx: &Context) -> Result<Exit> {
         .target
         .file(&args.file, Some(with_extension(&args.file, "pgp")), cx)?;
     let file = target.as_deref();
-    let (mut recipients, mut warnings) = (Vec::new(), Vec::new());
+    let (mut recipients, mut public_keys, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
     let contacts = open_book(&cx.paths)?;
     for query in &args.recipients {
         let key = keys.find(query)?;
         if let Some(note) = Advice::for_pgp(&contacts, &key).note()? {
             cx.message(&format!("note: {note}"));
         }
-        recipients.push(Recipient::new(&keys.public_key(&key.info.fingerprint)?)?);
+        let public = keys.public_key(&key.info.fingerprint)?;
+        recipients.push(Recipient::new(&public)?);
+        public_keys.push(public);
         for mut outdated in outdated_pgp::of_key(&key) {
             let name = printable(key.info.name());
             outdated.what = format!("Key of {name}: {}", outdated.what);
@@ -602,33 +604,59 @@ pub fn encrypt(args: &Encrypt, cx: &Context) -> Result<Exit> {
         warnings,
         by_gnupg: None,
     };
+    let signing_key = match &args.sign {
+        Some(query) => Some(find_somewhere(&keys, query, cx)?),
+        None => None,
+    };
+    // Binary data would garble a terminal.
+    let armor = args.armor || (file.is_none() && io::stdout().is_terminal());
+    if let Some(Err(key)) = &signing_key {
+        let password = args.password || args.password_file.is_some();
+        through_gnupg::check_encryption(key.name(), &recipients, password)?;
+        used.warnings.extend(through_gnupg::outdated(key));
+        used.by_gnupg = Some(through_gnupg::ENCRYPTED);
+        let gnupg = through_gnupg::required(&cx.paths)?;
+        let data = Again::new(&args.file)?;
+        // Each try has a file of its own, so nothing of a failed one can stay.
+        unlock_gnupg(key, &args.source, cx, |passphrase| {
+            args.target.write(file, Access::Default, cx, |mut output| {
+                let (id, input) = (&key.fingerprint, data.open()?);
+                Ok(
+                    gnupg.encrypt_signed(
+                        id,
+                        &public_keys,
+                        armor,
+                        passphrase,
+                        input,
+                        &mut output,
+                    )?,
+                )
+            })
+        })?;
+        record(&cx.paths, "Encrypted", &args.file.display().to_string());
+        finish(file, None, used, cx)?;
+        return Ok(Exit::Success);
+    }
     let mut passwords = Vec::new();
     if let Some(file) = &args.password_file {
         passwords.push(passphrase::read_file(file)?);
     } else if args.password {
         passwords.push(passphrase::ask_new(cx.batch)?);
     }
-    let signer = match &args.sign {
-        Some(query) => {
-            let Ok(key) = find_somewhere(&keys, query, cx)? else {
-                bail!(
-                    "only GnuPG has the key `{query}`; sign the file with `keymanager sign` first, \
-                     and then encrypt the result"
-                );
-            };
+    let signer = match signing_key {
+        Some(Ok(key)) => {
             let signer = signer(&keys, &key, &args.source, cx)?;
             used.warnings
                 .extend(outdated_pgp::of_parts(&key, &[signer.part()]));
             Some(signer)
         }
-        None => None,
+        Some(Err(_)) | None => None,
     };
     let options = Options {
         recipients,
         passwords,
         signer,
-        // Binary data would garble a terminal.
-        armor: args.armor || (file.is_none() && io::stdout().is_terminal()),
+        armor,
         for_gnupg: args.for_gnupg,
     };
     let input = open(&args.file)?;

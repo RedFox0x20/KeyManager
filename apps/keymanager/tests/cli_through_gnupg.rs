@@ -295,3 +295,41 @@ fn old_message_stays_readable_although_its_signature_is_refused() {
         "--allow-sha1",
     ]));
 }
+
+#[test]
+fn gnupg_signs_and_encrypts_for_people_that_only_we_know() {
+    if !have_tools(&["gpg", "gpgconf"]) {
+        return;
+    }
+    let home = Home::new();
+    home.generate("secp256k1", "secp256k1");
+    home.forget();
+    let new_key = |name, algorithm| {
+        let args = ["pgp", "generate", name, "--no-passphrase", "--algorithm"];
+        home.ok(&[&args[..], &[algorithm]].concat());
+    };
+    new_key("Bob", "gnupg-compatible");
+    new_key("Carol", "mldsa65-mlkem768");
+    let encrypt = ["encrypt", "note", "--sign", "Ann", "-r", "Bob"];
+
+    // Nobody can be asked here, and nothing is left behind.
+    assert_eq!(home.run(&encrypt).status.code(), Some(5));
+    assert!(!home.0.path().join("note.pgp").exists());
+    let done = home.ok(&with_passphrase(&encrypt));
+    assert!(messages(&done).contains("GnuPG signed"), "{done:?}");
+    // Bob is a stranger to GnuPG, and stays one.
+    let known = String::from_utf8(home.gpg(&["-k"], b"")).unwrap();
+    assert!(!known.contains("Bob"), "{known}");
+    let opened = home.json(&["decrypt", "note.pgp", "-o", "opened"]);
+    assert_eq!(home.read("opened"), "hello\n");
+    assert_eq!(opened["signatures"].as_array().unwrap().len(), 1);
+
+    let modern = home.run(&with_passphrase(&[&encrypt[..], &["-r", "Carol"]].concat()));
+    assert_eq!(modern.status.code(), Some(1));
+    assert!(messages(&modern).contains("post-quantum key of Carol"));
+    let both = home.run(&with_passphrase(
+        &[&encrypt[..], &["--password-file", "pw", "--force"]].concat(),
+    ));
+    assert!(messages(&both).contains("password"), "{both:?}");
+    assert_eq!(both.status.code(), Some(1));
+}

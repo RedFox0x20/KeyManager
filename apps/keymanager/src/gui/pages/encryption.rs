@@ -22,6 +22,7 @@ use crate::{outdated_pgp, through_gnupg};
 use anyhow::{Context as _, Result, bail};
 use egui::Ui;
 use km_core::algorithm::Strength;
+use km_pgp::PublicKey;
 use km_pgp::gnupg::GnupgKey;
 use km_pgp::info::{Status, is_elgamal, now};
 use km_pgp::message::{self, MessageError, Options, Recipient, Sealed};
@@ -113,10 +114,42 @@ struct Job {
     recipients: Vec<String>,
     password: Option<SecretString>,
     signer: Option<String>,
+    /// The signing key, if only GnuPG has it.
+    in_gnupg: Option<GnupgKey>,
     unlock: Unlock,
     for_gnupg: bool,
     replace: bool,
     source: Source,
+}
+
+/// Lets GnuPG sign with a key that only it has, and encrypt.
+fn encrypt_with_gnupg(
+    job: &Job,
+    signer: &GnupgKey,
+    recipients: &[Recipient],
+    public_keys: &[PublicKey],
+) -> Result<Output> {
+    through_gnupg::check_encryption(signer.name(), recipients, job.password.is_some())?;
+    let gnupg = through_gnupg::required(&job.paths)?;
+    let passphrase = job.unlock.passphrase.as_ref();
+    let id = &signer.fingerprint;
+    match &job.source {
+        Source::Text(text) => {
+            let mut output = Vec::new();
+            let input = text.as_bytes();
+            gnupg.encrypt_signed(id, public_keys, true, passphrase, input, &mut output)?;
+            Ok(Output::Text(String::from_utf8(output)?.into()))
+        }
+        Source::File(file) => {
+            let input =
+                File::open(file).with_context(|| format!("cannot read {}", file.display()))?;
+            let path = with_extension(file, "pgp");
+            write_file(&path, job.replace, Access::Default, |output| {
+                Ok(gnupg.encrypt_signed(id, public_keys, false, passphrase, input, output)?)
+            })?;
+            Ok(Output::File(path))
+        }
+    }
 }
 
 fn encrypt(job: Job) -> Result<Output> {
@@ -126,14 +159,19 @@ fn encrypt(job: Job) -> Result<Output> {
         // The user may have rejected it since the list was read.
         Advice::for_pgp(&contacts, &keys.find(id)?).note()?;
         let key = keys.public_key(id)?;
-        Ok(Recipient::new(&key)?)
+        Ok((Recipient::new(&key)?, key))
     });
+    let (recipients, public_keys): (Vec<_>, Vec<_>) =
+        recipients.collect::<Result<Vec<_>>>()?.into_iter().unzip();
+    if let Some(key) = &job.in_gnupg {
+        return encrypt_with_gnupg(&job, key, &recipients, &public_keys);
+    }
     let signer = match &job.signer {
         Some(id) => Some(job.unlock.signer(&job.paths, id)?),
         None => None,
     };
     let mut options = Options {
-        recipients: recipients.collect::<Result<_>>()?,
+        recipients,
         passwords: job.password.into_iter().collect(),
         signer,
         armor: false,
@@ -452,7 +490,11 @@ impl Encryption {
             let text = "Readable with GnuPG 2.4 (weaker protection against guessing)";
             ui.checkbox(&mut self.for_gnupg, text);
         }
+        self.signer.with_gnupg = true;
         let ready = self.signer.show(ui, &keys, Some("Do not sign"), false);
+        if let Some(key) = &self.signer.in_gnupg {
+            outdated_notes(ui, through_gnupg::outdated(key));
+        }
         if self.input.is_file {
             let text = "Replace the encrypted file if there is one";
             ui.checkbox(&mut self.replace, text);
@@ -504,6 +546,7 @@ impl Encryption {
             recipients: self.recipients.iter().cloned().collect(),
             password: self.with_password.then(|| self.password.take()),
             signer,
+            in_gnupg: self.signer.in_gnupg.clone(),
             unlock: self.signer.take_unlock(ui.ctx()),
             for_gnupg: self.with_password && self.for_gnupg,
             replace: self.replace,
