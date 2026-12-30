@@ -5,8 +5,8 @@ use km_testkit::have_tools;
 use km_x509::cms::{Placement, Signature, Signer, Verdict, sign, verify};
 use km_x509::inspect::read_revocation_lists;
 use km_x509::revocation::{Reason, Record, Revoked};
-use km_x509::sha1::Sha1;
 use km_x509::trust::{Revocation, Trusted};
+use km_x509::weak::Weak;
 
 const MESSAGE: &[u8] = b"Pay 10 euros\n";
 const AUTHORITY: &str = "basicConstraints=critical,CA:TRUE
@@ -42,7 +42,7 @@ fn check(authority: &Authority, trusted: &Trusted, chain: &[&str]) -> Signature 
     let chain = String::from_utf8(chain).unwrap();
     let signer = Signer::new(&chain, &authority.key("alice")).unwrap();
     let message = sign(&signer, MESSAGE, Placement::Attached, now()).unwrap();
-    let mut verified = verify(&message, None, trusted, now(), Sha1::Refused).unwrap();
+    let mut verified = verify(&message, None, trusted, now(), Weak::NONE).unwrap();
     verified.signatures.remove(0)
 }
 

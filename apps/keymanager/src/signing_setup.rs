@@ -105,6 +105,7 @@ pub fn plan_pgp(paths: &Paths, scope: &Scope, query: &str) -> Result<Plan> {
 /// Plans to sign with one of the stored certificates.
 pub fn plan_certificate(paths: &Paths, scope: &Scope, query: &str) -> Result<Plan> {
     let own = crate::smime::find_signing(paths, query)?;
+    km_x509::cms::check_strength(&own.certificate)?;
     if !own.can_sign() {
         bail!("the certificate `{}` cannot sign", own.name);
     }

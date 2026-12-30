@@ -69,14 +69,16 @@ impl Window {
     }
 }
 
-/// An authority, and a person whom it knows.
-fn people(sandbox: &Sandbox) {
+/// An authority, and a person whom it knows. Her RSA key has this many bits.
+fn people(sandbox: &Sandbox, bits: u32) {
     let run = |arguments: &str| {
         let arguments: Vec<_> = arguments.split_whitespace().collect();
         sandbox.run_ok("openssl", &arguments, b"");
     };
-    for name in ["root", "alice"] {
-        run(&format!("genpkey -algorithm RSA -out {name}.key"));
+    for (name, bits) in [("root", 2048), ("alice", bits)] {
+        run(&format!(
+            "genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:{bits} -out {name}.key"
+        ));
     }
     run(
         "req -x509 -new -key root.key -subj /CN=Root -days 90 -out root.pem -addext \
@@ -103,7 +105,7 @@ fn message_with_sha1_is_shown_only_after_the_user_accepts_it() {
         return;
     }
     let sandbox = Sandbox::new();
-    people(&sandbox);
+    people(&sandbox, 2048);
     let root = Certificate::read_all(read(&sandbox, "root.pem").as_bytes()).unwrap();
     let list = authorities(&Paths::below(sandbox.path()));
     list.add(&root[0]).unwrap();
@@ -124,12 +126,42 @@ fn message_with_sha1_is_shown_only_after_the_user_accepts_it() {
 }
 
 #[test]
+fn every_weakness_of_a_message_has_its_own_choice() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    people(&sandbox, 1024);
+    let root = Certificate::read_all(read(&sandbox, "root.pem").as_bytes()).unwrap();
+    let list = authorities(&Paths::below(sandbox.path()));
+    list.add(&root[0]).unwrap();
+    let mut window = Window::new(&sandbox);
+    window.enter_message(&read(&sandbox, "signed.pem"));
+    window.wait_for("Check");
+    window.press("Check");
+    window.wait_for("NOT VALID");
+    let sha1 = "Accept SHA-1 in the next check, because I know that this is genuine";
+    let short = "Accept short RSA keys in the next check, because I know that this is genuine";
+    window.press(sha1);
+    window.press("Check");
+    // One choice is not enough, and it counted only once.
+    window.wait_for("NOT VALID: it was made with the RSA key of alice");
+    assert!(!window.shows("Contents of the message"));
+    window.press(sha1);
+    window.press(short);
+    window.press("Check");
+    window.wait_for("Valid signature by alice.");
+    assert!(window.shows("only 1024 bits"));
+    assert!(window.shows("Contents of the message"));
+}
+
+#[test]
 fn authority_of_the_system_can_be_excluded_and_trusted_again() {
     if !have_tools(&["openssl"]) {
         return;
     }
     let sandbox = Sandbox::new();
-    people(&sandbox);
+    people(&sandbox, 2048);
     let folder = sandbox.path().join("system-authorities");
     std::fs::create_dir(&folder).unwrap();
     std::fs::copy(sandbox.path().join("root.pem"), folder.join("root.pem")).unwrap();

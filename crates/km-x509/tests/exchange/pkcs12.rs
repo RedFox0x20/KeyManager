@@ -1,5 +1,6 @@
 use crate::authority::{Authority, SIGNING};
 use km_testkit::have_tools;
+use km_x509::manage;
 use km_x509::pkcs12::{Pkcs12Error, export, read};
 use km_x509::store::{PrivatePart, Store, StoreError};
 use secrecy::SecretString;
@@ -138,5 +139,39 @@ fn a_key_that_can_only_encrypt_is_compared_with_the_certificate() {
             matches!(read(&file("bad"), &secret("pw")), Err(Pkcs12Error::NoKey)),
             "{name}"
         );
+    }
+}
+
+#[test]
+fn short_rsa_keys_are_stored_and_tiny_ones_refused() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    let store = Store::new(authority.sandbox.path().join("store"));
+    for (bits, is_good) in [(1024, true), (768, false)] {
+        let algorithm = format!("RSA -pkeyopt rsa_keygen_bits:{bits}");
+        authority.issue("old", &algorithm, SIGNING);
+        let file = authority.openssl(
+            "pkcs12 -export -in old.pem -inkey old.key -certfile root.pem -passout pass:exchange",
+        );
+        let contents = read(&file, &secret("exchange"));
+        if is_good {
+            contents.unwrap().store(&store, "old", None).unwrap();
+            assert_eq!(
+                store.load_key("old", None).unwrap()[..],
+                authority.key("old")
+            );
+        } else {
+            assert!(matches!(contents.err(), Some(Pkcs12Error::UselessKey(768))));
+        }
+        let certificates = || vec![authority.certificate("old").der().to_vec()];
+        let key = authority.key("old");
+        let name = format!("imported-{bits}");
+        let imported = manage::import(&store, &name, certificates(), Some(&key), None);
+        assert_eq!(imported.is_ok(), is_good, "{imported:?}");
+        authority.issue("other", &algorithm, SIGNING);
+        let key = authority.key("other");
+        assert!(manage::import(&store, "other", certificates(), Some(&key), None).is_err());
     }
 }

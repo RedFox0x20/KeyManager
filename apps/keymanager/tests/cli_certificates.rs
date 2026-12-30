@@ -20,6 +20,9 @@ const TIMESTAMP: &str = "keyUsage=critical,digitalSignature
 extendedKeyUsage=critical,timeStamping
 ";
 
+/// An RSA key as they were usual around the year 2000.
+const SHORT: &str = "RSA -pkeyopt rsa_keygen_bits:1024";
+
 struct Home(Sandbox);
 
 impl Home {
@@ -259,7 +262,7 @@ fn messages_with_triple_des_are_opened_with_a_warning() {
     let messages = String::from_utf8(output.stderr).unwrap();
     assert!(messages.contains("WARNING: outdated"), "{messages}");
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let what = result["data"]["outdated"]["what"].as_str().unwrap();
+    let what = result["data"]["outdated"][0]["what"].as_str().unwrap();
     assert!(what.contains("3DES"), "{result}");
 }
 
@@ -624,11 +627,26 @@ fn accepted(home: &Home, arguments: &str) -> (Value, String) {
 /// Checks that SHA-1 is the reason for a refusal, and that the user can accept
 /// it for one check. Returns the data of that check.
 fn needs_permission(home: &Home, check: &str) -> Value {
+    needs_permissions(home, check, "SHA-1", &["--allow-sha1"])
+}
+
+/// Like [`needs_permission`], for another reason and all options that it needs.
+fn needs_permissions(home: &Home, check: &str, reason: &str, options: &[&str]) -> Value {
     let refused = home.run(&format!("--json {check}"));
     assert_eq!(refused.status.code(), Some(3), "{check}: {refused:?}");
-    assert!(String::from_utf8_lossy(&refused.stdout).contains("SHA-1"));
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("--allow-sha1"));
-    let (data, messages) = accepted(home, &format!("{check} --allow-sha1"));
+    assert!(String::from_utf8_lossy(&refused.stdout).contains(reason));
+    for option in ["--allow-sha1", "--allow-short-rsa"] {
+        let is_named = |output: &Output| String::from_utf8_lossy(&output.stderr).contains(option);
+        assert_eq!(is_named(&refused), options.contains(&option), "{refused:?}");
+        if options.len() > 1 {
+            // One permission is not enough, and only the other one is missing.
+            let partly = home.run(&format!("{check} {option}"));
+            assert_eq!(partly.status.code(), Some(3), "{check}: {partly:?}");
+            assert!(!is_named(&partly), "{partly:?}");
+            assert!(String::from_utf8_lossy(&partly.stderr).contains("--allow-"));
+        }
+    }
+    let (data, messages) = accepted(home, &format!("{check} {}", options.join(" ")));
     let warning = "WARNING: outdated and insecure. ";
     assert!(messages.contains(warning), "{check}: {messages}");
     // The permission is not remembered.
@@ -641,7 +659,11 @@ fn certificates_with_sha1_need_permission_for_each_check() {
     if !have_tools(&["openssl"]) {
         return;
     }
-    for algorithm in ["EC -pkeyopt ec_paramgen_curve:P-256", "RSA"] {
+    for algorithm in [
+        "EC -pkeyopt ec_paramgen_curve:P-256",
+        "EC -pkeyopt ec_paramgen_curve:P-384",
+        "RSA",
+    ] {
         let home = Home::new();
         home.openssl(&format!("genpkey -algorithm {algorithm} -out root.key"));
         home.openssl(
@@ -746,13 +768,12 @@ fn timestamps_with_sha1_need_permission() {
 }
 
 #[test]
-fn short_rsa_keys_are_mentioned_and_sign_nothing() {
+fn signatures_by_short_rsa_keys_need_permission() {
     if !have_tools(&["openssl"]) {
         return;
     }
     let home = Home::new();
-    let short = "RSA -pkeyopt rsa_keygen_bits:1024";
-    home.issue("short", short, SIGNING, "-days 30");
+    home.issue("short", SHORT, SIGNING, "-days 30");
     for command in [
         "cert verify short.pem --ca root.pem",
         "cert inspect short.pem",
@@ -761,13 +782,150 @@ fn short_rsa_keys_are_mentioned_and_sign_nothing() {
         assert!(messages.contains("only 1024 bits"), "{messages}");
         assert!(data.to_string().contains("only 1024 bits"), "{data}");
     }
-    home.openssl(
-        "cms -sign -binary -in letter -signer short.pem -inkey short.key -outform DER \
-         -out letter.p7s",
-    );
-    let output = home.run("smime verify letter.p7s --ca root.pem");
+    let verify = "smime verify letter.p7s --ca root.pem";
+    let reason = "only 1024 bits";
+    for (hash, options) in [
+        ("sha256", &["--allow-short-rsa"][..]),
+        ("sha1", &["--allow-sha1", "--allow-short-rsa"]),
+    ] {
+        home.openssl(&format!(
+            "cms -sign -binary -in letter -signer short.pem -inkey short.key -md {hash} \
+             -outform DER -out letter.p7s"
+        ));
+        let data = needs_permissions(&home, verify, reason, options);
+        assert_eq!(data["outcome"], "trusted");
+        let outdated = data["signatures"][0]["outdated"].to_string();
+        assert!(outdated.contains(reason), "{outdated}");
+    }
+
+    // A signature that does not fit is wrong, whatever the user accepts.
+    home.0.write("other", "Dear Eve\n");
+    let output = home.run("smime verify letter.p7s other --ca root.pem");
     assert_eq!(output.status.code(), Some(3), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("only 1024 bits"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("--allow-"));
+}
+
+#[test]
+fn certificates_of_a_short_authority_need_permission() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.openssl(&format!("genpkey -algorithm {SHORT} -out root.key"));
+    home.openssl(
+        "req -x509 -new -key root.key -subj /CN=Root -days 90 -out root.pem \
+         -addext keyUsage=critical,keyCertSign",
+    );
+    home.0.write("serial", "01\n");
+    home.0.write(
+        "tsa.cnf",
+        "[tsa]\ndefault_tsa = own\n[own]\nserial = serial\nsigner_cert = tsa.pem\n\
+         signer_key = tsa.key\nsigner_digest = sha256\ndefault_policy = 1.2.3\n\
+         digests = sha256\n",
+    );
+    let reason = "only 1024 bits";
+    for (validity, options) in [
+        ("-days 30", &["--allow-short-rsa"][..]),
+        ("-days 30 -sha1", &["--allow-sha1", "--allow-short-rsa"]),
+    ] {
+        home.issue("alice", "RSA", SIGNING, validity);
+        let check = "cert verify alice.pem --ca root.pem";
+        let data = needs_permissions(&home, check, reason, options);
+        assert_eq!(data["result"], "trusted");
+
+        home.openssl(
+            "cms -sign -binary -in letter -signer alice.pem -inkey alice.key -outform DER \
+             -out letter.p7s",
+        );
+        let check = "smime verify letter.p7s --ca root.pem";
+        let data = needs_permissions(&home, check, reason, options);
+        assert_eq!(data["outcome"], "trusted");
+
+        home.issue("tsa", "RSA", TIMESTAMP, validity);
+        home.openssl("ts -query -data letter -sha256 -cert -out letter.tsq");
+        home.openssl("ts -reply -config tsa.cnf -queryfile letter.tsq -out letter.tsr");
+        let check = "timestamp verify letter.tsr --ca root.pem";
+        let data = needs_permissions(&home, check, reason, options);
+        assert_eq!(data["outcome"], "trusted");
+    }
+
+    // It issues nothing new, and says so before it asks for a passphrase.
+    home.ok("cert import ca root.pem --key root.key --passphrase-file pw");
+    let refused = home.fails(
+        1,
+        "--batch cert issue new --issuer ca --for a.example --no-passphrase",
+    );
+    assert!(refused.contains("1024 bits"), "{refused}");
+}
+
+#[test]
+fn short_rsa_keys_open_old_messages_and_protect_nothing_new() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    let reason = "only 1024 bits";
+    let extensions = "keyUsage=critical,digitalSignature,keyEncipherment\n";
+    home.issue("old", SHORT, extensions, "-days 30");
+    home.openssl(
+        "pkcs12 -export -in old.pem -inkey old.key -certfile root.pem -passout pass:exchange \
+         -out old.p12",
+    );
+    for import in [
+        "smime import old.p12 --name old --password-file exchange --passphrase-file pw",
+        "cert import again old.pem --key old.key --passphrase-file pw",
+    ] {
+        let (_, messages) = accepted(&home, import);
+        assert!(messages.contains(reason), "{import}: {messages}");
+    }
+    home.ok("cert delete again --yes");
+
+    let encrypt = "cms -encrypt -binary -outform DER -out old.p7m";
+    for options in [
+        "-aes-256-cbc -in letter old.pem",
+        "-aes-192-cbc -in letter old.pem",
+        "-aes-192-gcm -in letter -recip old.pem -keyopt rsa_padding_mode:oaep",
+    ] {
+        home.openssl(&format!("{encrypt} {options}"));
+        let decrypt = "smime decrypt old.p7m --passphrase-file pw -o opened --force";
+        let (data, messages) = accepted(&home, decrypt);
+        assert_eq!(home.read("opened"), "Dear Bob\n");
+        assert!(messages.contains(reason), "{messages}");
+        assert!(data["outdated"].to_string().contains(reason), "{data}");
+    }
+    home.openssl(&format!("{encrypt} -des3 -in letter old.pem"));
+    let (data, _) = accepted(&home, "smime decrypt old.p7m --passphrase-file pw -o both");
+    let outdated = data["outdated"].to_string();
+    assert!(outdated.contains("3DES") && outdated.contains(reason));
+
+    // A signature inside needs its own permission.
+    home.openssl(
+        "cms -sign -binary -nodetach -in letter -signer old.pem -inkey old.key -md sha1 \
+         -outform DER -out signed",
+    );
+    home.openssl(&format!("{encrypt} -aes-256-cbc -in signed old.pem"));
+    let decrypt = "smime decrypt old.p7m --passphrase-file pw -o inner";
+    let refused = home.fails(3, decrypt);
+    assert!(refused.contains("--allow-sha1") && refused.contains("--allow-short-rsa"));
+    assert!(!home.0.path().join("inner").exists());
+    home.ok(&format!("{decrypt} --allow-sha1 --allow-short-rsa"));
+    assert_eq!(home.read("inner"), "Dear Bob\n");
+
+    for refused in [
+        "--batch smime sign letter --certificate old",
+        "--batch smime encrypt letter -r old",
+        "--batch smime encrypt letter -r ./old.pem",
+        "--batch git setup --certificate old",
+    ] {
+        let messages = home.fails(1, refused);
+        assert!(messages.contains(reason), "{refused}: {messages}");
+        assert!(
+            messages.contains("new certificate"),
+            "{refused}: {messages}"
+        );
+    }
+    home.fails(1, "--batch smime sign letter");
+    assert!(!home.0.path().join("letter.p7s").exists());
 }
 
 impl Home {

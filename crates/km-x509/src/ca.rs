@@ -63,6 +63,15 @@ pub enum CertError {
     /// The key does not fit.
     #[error("the private key does not belong to the certificate")]
     KeyMismatch,
+    /// The RSA key has this many bits, which is enough only for old messages.
+    #[error(
+        "an RSA key of only {0} bits can be broken. It is too short to sign or encrypt anything \
+         new, so use a new certificate with a new key"
+    )]
+    ShortKey(usize),
+    /// The RSA key has this many bits, which is not enough for anything.
+    #[error("an RSA key of only {0} bits is too short for any use")]
+    UselessKey(usize),
     /// The sender of a request does not hold the key.
     #[error("the signature of the request is wrong, so it may have been changed")]
     RequestSignature,

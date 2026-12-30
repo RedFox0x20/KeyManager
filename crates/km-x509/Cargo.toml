@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+aes-kw.workspace = true
 aws-lc-rs.workspace = true
 base64ct.workspace = true
 cbc.workspace = true
@@ -29,12 +30,15 @@ km-core.workspace = true
 km-legacy.workspace = true
 km-platform.workspace = true
 instant-acme.workspace = true
+p384 = { workspace = true, features = ["ecdsa"] }
 pkcs8.workspace = true
 rand.workspace = true
 rcgen.workspace = true
+rsa = { workspace = true, features = ["pkcs1v15"] }
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
 tokio.workspace = true
 x509-parser.workspace = true
 zeroize.workspace = true

@@ -4,9 +4,9 @@ use super::key::{self, Hash, Signer};
 use super::{CmsError, ID_DATA, ID_SIGNED, read_info, write_info};
 use crate::chain::{Certificate, Purpose, Trust, check, check_path};
 use crate::inspect::SHORTEST_RSA;
-use crate::sha1::Sha1;
 use crate::text::one_line;
 use crate::trust::{Revocation, Trusted, Voucher};
+use crate::weak::Weak;
 use cms::cert::{CertificateChoices, IssuerAndSerialNumber};
 use cms::content_info::CmsVersion;
 use cms::signed_data::{
@@ -71,10 +71,13 @@ pub struct Signature {
     pub revocation: Revocation,
     /// The authority that vouches for the signer, if one does.
     pub voucher: Option<Voucher>,
-    /// Whether it was refused only because of SHA-1.
-    pub needs_sha1: bool,
+    /// What the user would have to accept, if it was refused only because of
+    /// weak signatures.
+    pub needs: Weak,
     /// What the result relies on although it should be replaced.
     pub outdated: Vec<Outdated>,
+    /// Everything weak in it and above its certificate, accepted or not.
+    pub(crate) weak: Weak,
     pub(crate) attributes: Vec<Attribute>,
 }
 
@@ -200,21 +203,21 @@ fn looks_like_attributes(content: &[u8]) -> bool {
             .is_ok_and(|list| list.iter().any(|a| a.oid == MESSAGE_DIGEST))
 }
 
-/// Checks that the signature fits the contents. Returns whether it uses SHA-1,
-/// so that the caller can refuse it.
+/// Checks that the signature fits the contents. Returns why others may be able to
+/// forge it, so that the caller can refuse it.
 fn check_contents(
     info: &SignerInfo,
     certificate: &Certificate,
     content_type: ObjectIdentifier,
     content: &[u8],
-) -> Result<bool, String> {
+) -> Result<Weak, String> {
     const CHANGED: &str = "the contents or the signature were changed";
     let text = |error: CmsError| error.to_string();
-    if let Some(bits) = certificate.rsa_bits().filter(|bits| *bits < SHORTEST_RSA) {
-        return Err(format!(
-            "it was made with the RSA key of {}, which has only {bits} bits and can be broken",
-            one_line(&certificate.name)
-        ));
+    if certificate
+        .rsa_bits()
+        .is_some_and(|bits| bits < SHORTEST_RSA)
+    {
+        return Err(refusal(Weak::SHORT_RSA, certificate));
     }
     let hash = Hash::from_old_oid(info.digest_alg.oid).map_err(text)?;
     let signed = match &info.signed_attrs {
@@ -238,14 +241,11 @@ fn check_contents(
     };
     let algorithm = &info.signature_algorithm;
     let signature = info.signature.as_bytes();
-    let weak = hash == Hash::Sha1 || key::uses_sha1(algorithm);
-    let sha1 = if weak {
-        Sha1::AllowedOnce
-    } else {
-        Sha1::Refused
-    };
-    match key::verify(certificate, algorithm, hash, &signed, signature, sha1) {
-        Ok(true) => Ok(weak),
+    match key::verify(certificate, algorithm, hash, &signed, signature) {
+        Ok(true) => Ok(Weak::new(
+            hash == Hash::Sha1 || key::uses_sha1(algorithm),
+            certificate.short_rsa_bits().is_some(),
+        )),
         Ok(false) => Err(CHANGED.to_owned()),
         Err(error) => Err(text(error)),
     }
@@ -257,13 +257,27 @@ pub(crate) struct Judge<'a> {
     pub purpose: Purpose,
     /// Seconds since 1970.
     pub now: u64,
-    /// Whether the user accepts signatures with SHA-1.
-    pub sha1: Sha1,
+    /// Which weak signatures the user accepts.
+    pub accepted: Weak,
 }
 
-/// Why a signature with SHA-1 is refused.
-const WEAK: &str =
-    "the signature uses SHA-1, which is no longer secure, because others can forge it";
+/// Why a signature by this certificate is refused that is weak for the given
+/// reasons.
+fn refusal(weak: Weak, certificate: &Certificate) -> String {
+    let bits = certificate.rsa_bits().unwrap_or_default();
+    let name = one_line(&certificate.name);
+    match (weak.sha1, weak.short_rsa) {
+        (true, true) => format!(
+            "it was made with SHA-1 and with the RSA key of {name}, which has only {bits} bits, \
+             so others can forge it"
+        ),
+        (false, true) => format!(
+            "it was made with the RSA key of {name}, which has only {bits} bits and can be broken"
+        ),
+        _ => "the signature uses SHA-1, which is no longer secure, because others can forge it"
+            .to_owned(),
+    }
+}
 
 fn check_signature(
     info: &SignerInfo,
@@ -295,17 +309,23 @@ fn check_signature(
             intact: false,
             revocation: Revocation::Unknown,
             voucher: None,
-            needs_sha1: false,
+            needs: Weak::NONE,
+            weak: Weak::NONE,
             outdated: Vec::new(),
             attributes,
         };
     };
     let contents = check_contents(info, signer, content_type, content);
-    let is_weak = contents == Ok(true);
-    let contents = match contents {
-        Ok(true) if !judge.sha1.is_allowed() => Err(WEAK.to_owned()),
-        contents => contents,
-    };
+    let own_weak = contents.as_ref().copied().unwrap_or_default();
+    let fits = contents.is_ok();
+    let refused = own_weak.without(judge.accepted);
+    let contents = contents.and_then(|_| {
+        if refused.is_none() {
+            Ok(())
+        } else {
+            Err(refusal(refused, signer))
+        }
+    });
     let intact = contents.is_ok();
     let judgement = check(
         signer,
@@ -313,7 +333,7 @@ fn check_signature(
         judge.trusted,
         judge.purpose,
         judge.now,
-        judge.sha1,
+        judge.accepted,
     );
     let was_trusted = |time| {
         let path = check_path(
@@ -322,13 +342,13 @@ fn check_signature(
             judge.trusted,
             judge.purpose,
             time,
-            judge.sha1,
+            judge.accepted,
         );
         path.trust == Trust::Trusted
     };
     let verdict = match contents {
         Err(reason) => Verdict::Invalid(reason),
-        Ok(_) => match judgement.trust {
+        Ok(()) => match judgement.trust {
             Trust::Trusted => Verdict::Trusted,
             Trust::Unknown => Verdict::UnknownSigner,
             Trust::Expired => Verdict::Expired {
@@ -341,13 +361,22 @@ fn check_signature(
             }
         },
     };
+    // Everything at once, so that the user is not asked again for the next reason.
+    let weak = if fits {
+        own_weak.and(judgement.needs).and(judgement.accepted)
+    } else {
+        Weak::NONE
+    };
+    let is_refused = !refused.is_none() || !judgement.needs.is_none();
     Signature {
         certificate,
         time,
         verdict,
         voucher: judgement.voucher.filter(|_| intact),
-        needs_sha1: is_weak && !intact || intact && judgement.needs_sha1,
-        outdated: is_weak
+        needs: if is_refused { weak } else { Weak::NONE },
+        weak,
+        outdated: own_weak
+            .sha1
             .then(|| Outdated::sha1("these contents"))
             .into_iter()
             .chain(judgement.outdated)
@@ -406,9 +435,9 @@ pub(crate) fn verify_for(
 ///
 /// `detached` are the signed contents if they are not in the message.
 /// `trusted` says who can vouch for signers, and `now` is the current
-/// time in seconds since 1970. `sha1` says whether the user accepts signatures
-/// with SHA-1. A message without any signature gives an empty
-/// list, which proves nothing.
+/// time in seconds since 1970. `accepted` says which weak signatures the user
+/// accepts. A message without any signature gives an empty list, which proves
+/// nothing.
 ///
 /// # Errors
 /// Fails when the message cannot be read. A wrong signature is no error but a
@@ -418,13 +447,13 @@ pub fn verify(
     detached: Option<&[u8]>,
     trusted: &Trusted,
     now: u64,
-    sha1: Sha1,
+    accepted: Weak,
 ) -> Result<Signed, CmsError> {
     let judge = Judge {
         trusted,
         purpose: Purpose::Message,
         now,
-        sha1,
+        accepted,
     };
     verify_for(message, detached, &judge)
 }

@@ -7,9 +7,9 @@
 use crate::chain::{Certificate, Purpose};
 use crate::cms::{CmsError, Hash as Digest, Judge, Verdict, attribute, verify_for};
 use crate::inspect::hex;
-use crate::sha1::Sha1;
 use crate::text::one_line;
 use crate::trust::{Revocation, Trusted, Voucher};
+use crate::weak::Weak;
 use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use der::asn1::{Int, ObjectIdentifier, OctetString};
 use der::{Any, Decode, Encode, Sequence};
@@ -146,8 +146,9 @@ pub struct Timestamp {
     pub revocation: Revocation,
     /// The authority that vouches for the server, if one does.
     pub voucher: Option<Voucher>,
-    /// Whether it was refused only because of SHA-1.
-    pub needs_sha1: bool,
+    /// What the user would have to accept, if it was refused only because of
+    /// weak signatures.
+    pub needs: Weak,
     /// What the result relies on although it should be replaced.
     pub outdated: Vec<Outdated>,
 }
@@ -247,7 +248,7 @@ pub fn fetch(server: &str, request: &Request) -> Result<Vec<u8>, TimestampError>
         trusted: &Trusted::default(),
         purpose: Purpose::Timestamp,
         now: 0,
-        sha1: Sha1::Refused,
+        accepted: Weak::NONE,
     };
     let signed = verify_for(&token(&answer)?, None, &judge)?;
     fits(&read_info(&signed)?, request)?;
@@ -282,8 +283,8 @@ fn fits(info: &TstInfo, request: &Request) -> Result<(), TimestampError> {
 ///
 /// `request` is the request that it must answer, if that was kept.
 /// `trusted` says who can vouch for time servers, and `now` is the
-/// current time in seconds since 1970. `sha1` says whether the user accepts
-/// signatures and hashes with SHA-1.
+/// current time in seconds since 1970. `accepted` says which weak
+/// signatures the user accepts, and whether hashes with SHA-1.
 ///
 /// # Errors
 /// Fails when it cannot be read or does not answer the request. A timestamp
@@ -294,13 +295,13 @@ pub fn verify(
     request: Option<&Request>,
     trusted: &Trusted,
     now: u64,
-    sha1: Sha1,
+    accepted: Weak,
 ) -> Result<Timestamp, TimestampError> {
     let judge = Judge {
         trusted,
         purpose: Purpose::Timestamp,
         now,
-        sha1,
+        accepted,
     };
     let signed = verify_for(&token(timestamp)?, None, &judge)?;
     let info = read_info(&signed)?;
@@ -327,7 +328,7 @@ pub fn verify(
         _ if !fits_file => invalid("it was made for another file, or the file was changed"),
         (Verdict::Revoked(reason), _) => Verdict::Revoked(reason.clone()),
         (Verdict::Invalid(reason), _) => Verdict::Invalid(reason.clone()),
-        _ if is_weak && !sha1.is_allowed() => invalid(WEAK_HASH),
+        _ if is_weak && !accepted.sha1 => invalid(WEAK_HASH),
         _ if !named => invalid("it does not name the certificate of the time server"),
         _ if time > now.saturating_add(300) => invalid("it states a time in the future"),
         (verdict, _) => match (verdict, &signature.certificate) {
@@ -352,8 +353,14 @@ pub fn verify(
             .voucher
             .clone()
             .filter(|_| verdict == Verdict::Trusted),
-        needs_sha1: matches!(&verdict, Verdict::Invalid(reason) if reason == WEAK_HASH)
-            || signature.needs_sha1 && fits_file,
+        needs: if fits_file
+            && (!signature.needs.is_none()
+                || matches!(&verdict, Verdict::Invalid(reason) if reason == WEAK_HASH))
+        {
+            signature.weak.and(Weak::new(is_weak, false))
+        } else {
+            Weak::NONE
+        },
         outdated: is_weak
             .then(|| Outdated::sha1("this timestamp"))
             .into_iter()

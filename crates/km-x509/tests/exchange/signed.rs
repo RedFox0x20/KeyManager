@@ -1,8 +1,8 @@
 use crate::authority::{Authority, ENCRYPTION, SIGNING, TIMESTAMP, now};
 use km_testkit::have_tools;
 use km_x509::cms::{Placement, Verdict, mail, sign, verify};
-use km_x509::sha1::Sha1;
 use km_x509::trust::Trusted;
+use km_x509::weak::Weak;
 
 const MESSAGE: &[u8] = b"Pay 10 euros\nto Bob\n";
 const ALGORITHMS: &[&str] = &[
@@ -16,7 +16,7 @@ const ALGORITHMS: &[&str] = &[
 
 fn verdict(authority: &Authority, message: &[u8], content: Option<&[u8]>) -> Verdict {
     let trusted = authority.trusted();
-    let mut signed = verify(message, content, &trusted, now(), Sha1::Refused).unwrap();
+    let mut signed = verify(message, content, &trusted, now(), Weak::NONE).unwrap();
     assert_eq!(signed.signatures.len(), 1);
     signed.signatures.remove(0).verdict
 }
@@ -94,7 +94,7 @@ fn signatures_of_openssl_are_accepted_and_changes_noticed() {
             "{label}"
         );
         if is_attached {
-            let signed = verify(&message, None, &Trusted::default(), now(), Sha1::Refused).unwrap();
+            let signed = verify(&message, None, &Trusted::default(), now(), Weak::NONE).unwrap();
             assert_eq!(signed.content.as_deref(), Some(MESSAGE), "{label}");
             assert_eq!(signed.signatures[0].verdict, Verdict::UnknownSigner);
         }
@@ -124,7 +124,7 @@ fn no_single_changed_byte_is_accepted() {
     for position in 0..good.len() {
         let mut bad = good.clone();
         bad[position] ^= 1;
-        let Ok(signed) = verify(&bad, None, &trusted, now(), Sha1::Refused) else {
+        let Ok(signed) = verify(&bad, None, &trusted, now(), Weak::NONE) else {
             continue;
         };
         let is_accepted = signed
@@ -228,7 +228,7 @@ fn signed_mail_is_exchanged_with_openssl() {
                 found.content.as_deref(),
                 &trusted,
                 now(),
-                Sha1::Refused,
+                Weak::NONE,
             )
             .unwrap();
             assert_eq!(
@@ -313,7 +313,7 @@ fn trusting_a_certificate_does_not_extend_its_purpose() {
         authorities: vec![authority.certificate("server")],
         ..Trusted::default()
     };
-    let verified = verify(&message, None, &trusted, now(), Sha1::Refused).unwrap();
+    let verified = verify(&message, None, &trusted, now(), Weak::NONE).unwrap();
     let Verdict::Invalid(reason) = &verified.signatures[0].verdict else {
         panic!("{verified:?}");
     };
@@ -406,5 +406,129 @@ fn a_limit_that_cannot_be_checked_is_not_called_a_violation() {
             matches!(&verdict, Verdict::Invalid(why) if why.contains(words)),
             "{verdict:?}"
         );
+    }
+}
+
+const SHORT: &str = "RSA -pkeyopt rsa_keygen_bits:1024";
+
+/// Checks that a message is refused until the user accepts exactly what is weak
+/// about it, and that all of that is named at once.
+fn needs(authority: &Authority, message: &[u8], expected: Weak, words: &[&str]) {
+    let trusted = authority.trusted();
+    let check = |content: &[u8], accepted| {
+        let mut signed = verify(message, Some(content), &trusted, now(), accepted).unwrap();
+        signed.signatures.remove(0)
+    };
+    for accepted in [Weak::NONE, Weak::SHA1, Weak::SHORT_RSA, Weak::BOTH] {
+        let signature = check(MESSAGE, accepted);
+        let is_enough = expected.without(accepted).is_none();
+        if is_enough {
+            assert_eq!(signature.verdict, Verdict::Trusted, "{accepted:?}");
+            assert_eq!(signature.needs, Weak::NONE);
+            assert!(!signature.outdated.is_empty(), "{accepted:?}");
+        } else {
+            let Verdict::Invalid(reason) = &signature.verdict else {
+                panic!("{accepted:?}: {signature:?}");
+            };
+            assert_eq!(signature.needs, expected, "{accepted:?}: {reason}");
+            if accepted == Weak::NONE {
+                assert!(words.iter().all(|word| reason.contains(word)), "{reason}");
+            }
+        }
+        // Nobody is asked to accept a signature that does not fit.
+        let changed = check(b"Pay 99 euros\nto Bob\n", accepted);
+        assert!(matches!(changed.verdict, Verdict::Invalid(_)));
+        assert_eq!(changed.needs, Weak::NONE);
+    }
+}
+
+#[test]
+fn weak_signatures_count_only_if_the_user_accepts_all_reasons() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    authority.sandbox.write("message", MESSAGE);
+    let short = "only 1024 bits";
+    for (algorithm, hash, expected, words) in [
+        ("P-384", "sha1", Weak::SHA1, &["SHA-1"][..]),
+        ("RSA", "sha1", Weak::SHA1, &["SHA-1"]),
+        (SHORT, "sha256", Weak::SHORT_RSA, &[short]),
+        (SHORT, "sha384", Weak::SHORT_RSA, &[short]),
+        (SHORT, "sha512", Weak::SHORT_RSA, &[short]),
+        (SHORT, "sha1", Weak::BOTH, &[short, "SHA-1"]),
+    ] {
+        authority.issue("old", algorithm, SIGNING);
+        for options in ["", "-noattr"] {
+            let message = authority.openssl(&format!(
+                "cms -sign -binary -in message -signer old.pem -inkey old.key -md {hash} \
+                 {options} -outform DER"
+            ));
+            needs(&authority, &message, expected, words);
+        }
+    }
+}
+
+#[test]
+fn weak_issuers_count_only_if_the_user_accepts_all_reasons() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    authority.sandbox.write("message", MESSAGE);
+    let short = "only 1024 bits";
+    for (middle, own, hash, md, expected, words) in [
+        (
+            "P-384",
+            "P-256",
+            "-sha1",
+            "sha256",
+            Weak::SHA1,
+            &["SHA-1"][..],
+        ),
+        (SHORT, "P-256", "", "sha256", Weak::SHORT_RSA, &[short]),
+        (
+            SHORT,
+            "P-256",
+            "-sha1",
+            "sha256",
+            Weak::BOTH,
+            &[short, "SHA-1"],
+        ),
+        // One reason is in the message, and the other one above it.
+        (SHORT, "P-384", "", "sha1", Weak::BOTH, &["SHA-1"]),
+    ] {
+        authority.issue("middle", middle, VOUCHING);
+        authority.issue("alice", own, SIGNING);
+        authority.certify("alice", "middle", SIGNING, &format!("-days 30 {hash}"));
+        let message = authority.openssl(&format!(
+            "cms -sign -binary -in message -signer alice.pem -inkey alice.key -md {md} \
+             -certfile middle.pem -outform DER"
+        ));
+        needs(&authority, &message, expected, words);
+    }
+}
+
+#[test]
+fn nobody_can_accept_md5_or_rsa_keys_below_1024_bits() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    authority.sandbox.write("message", MESSAGE);
+    for (bits, hash, word) in [(1024, "md5", "MD5"), (768, "sha256", "only 768 bits")] {
+        let algorithm = format!("RSA -pkeyopt rsa_keygen_bits:{bits}");
+        authority.issue("old", &algorithm, SIGNING);
+        let message = authority.openssl(&format!(
+            "cms -sign -binary -in message -signer old.pem -inkey old.key -md {hash} -outform DER"
+        ));
+        let trusted = authority.trusted();
+        let signed = verify(&message, Some(MESSAGE), &trusted, now(), Weak::BOTH).unwrap();
+        let signature = &signed.signatures[0];
+        assert!(
+            matches!(&signature.verdict, Verdict::Invalid(reason) if reason.contains(word)),
+            "{signature:?}"
+        );
+        assert_eq!(signature.needs, Weak::NONE);
     }
 }

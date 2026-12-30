@@ -1,11 +1,11 @@
 //! Certificates of others, and whether a trusted authority vouches for them.
 
-use crate::inspect::{SHORTEST_RSA, address, hex, key_algorithm, parse, rsa_bits, seconds};
+use crate::inspect::{SAFE_RSA, address, hex, key_algorithm, parse, rsa_bits, seconds};
 use crate::name::Name;
-use crate::sha1::{Found, Sha1, algorithms, is_sha1};
 use crate::text::one_line;
 use crate::trust::{Revocation, Trusted, TrustedBy, Voucher};
 use crate::verify::{Problem, check_authority, check_constraints, is_same_authority, own_names};
+use crate::weak::{Found, Weak, algorithms, is_sha1};
 use aws_lc_rs::digest::{SHA256, digest};
 use km_core::algorithm::Strength;
 use km_core::outdated::Outdated;
@@ -128,8 +128,11 @@ pub struct Judgement {
     pub voucher: Option<Voucher>,
     /// What is known about its revocation.
     pub revocation: Revocation,
-    /// Whether it was refused only because of SHA-1.
-    pub needs_sha1: bool,
+    /// What the user would have to accept, if it was refused only because of
+    /// weak signatures.
+    pub needs: Weak,
+    /// What the user accepted, if the result relies on it.
+    pub accepted: Weak,
     /// What the result relies on although it should be replaced.
     pub outdated: Vec<Outdated>,
 }
@@ -265,6 +268,12 @@ impl Certificate {
             .and_then(|parsed| rsa_bits(parsed.public_key()))
     }
 
+    /// Length of its RSA key if that is too short to protect anything new.
+    #[must_use]
+    pub fn short_rsa_bits(&self) -> Option<usize> {
+        self.rsa_bits().filter(|bits| *bits < SAFE_RSA)
+    }
+
     /// Whether its issuer signed it with SHA-1.
     fn has_sha1(&self) -> bool {
         parse(&self.der)
@@ -377,8 +386,8 @@ fn build_path(
     authorities: &[Certificate],
     purpose: Purpose,
     time: u64,
-    sha1: Sha1,
-) -> Result<String, webpki::Error> {
+    accepted: Weak,
+) -> Result<(String, Vec<ShortKey>), webpki::Error> {
     let end = EndEntityCert::try_from(&certificate.der)?;
     let anchors: Vec<TrustAnchor<'_>> = authorities
         .iter()
@@ -388,7 +397,7 @@ fn build_path(
         .collect();
     let between: Vec<_> = others.iter().map(|other| other.der.clone()).collect();
     let path = end.verify_for_usage(
-        &algorithms(sha1),
+        &algorithms(accepted),
         &anchors,
         &between,
         at(time),
@@ -400,7 +409,18 @@ fn build_path(
         webpki::anchor_from_trusted_cert(&authority.der).is_ok_and(|own| own == *path.anchor())
     };
     let top = authorities.iter().find(is_top);
-    Ok(top.map(|top| top.name.clone()).unwrap_or_default())
+    let between = path.intermediate_certificates();
+    let between = between.filter_map(|issuer| Certificate::from_der(&issuer.der()).ok());
+    let short = between
+        .chain(top.cloned())
+        .filter_map(|issuer| {
+            let bits = issuer.short_rsa_bits()?;
+            let name = one_line(&issuer.name);
+            Some(ShortKey { name, bits })
+        })
+        .collect();
+    let name = top.map(|top| top.name.clone()).unwrap_or_default();
+    Ok((name, short))
 }
 
 fn subject_emails(certificate: &X509Certificate<'_>) -> Vec<Name> {
@@ -538,8 +558,8 @@ pub(crate) fn apply(revocation: &Revocation, trust: Trust) -> Trust {
 
 /// Finds out whether one of the authorities vouches for a certificate at a
 /// time, in seconds since 1970, and what is known about its revocation.
-/// `others` are certificates that may lie between them, and `sha1` says whether
-/// the user accepts signatures with SHA-1.
+/// `others` are certificates that may lie between them, and `accepted` says which
+/// weak signatures the user accepts.
 ///
 /// A certificate among the authorities is trusted itself, but it can vouch for
 /// others only if it may sign certificates.
@@ -550,14 +570,15 @@ pub fn check(
     trusted: &Trusted,
     purpose: Purpose,
     time: u64,
-    sha1: Sha1,
+    accepted: Weak,
 ) -> Judgement {
     let revocation = trusted.revocation(certificate, others, time);
     let PathResult {
         trust,
         found,
         voucher,
-    } = check_path(certificate, others, trusted, purpose, time, sha1);
+        short,
+    } = check_path(certificate, others, trusted, purpose, time, accepted);
     let name = one_line(&certificate.name);
     let mut outdated = Vec::new();
     outdated.extend(
@@ -565,7 +586,15 @@ pub fn check(
             .rsa_bits()
             .and_then(|bits| Outdated::rsa_certificate(&name, bits)),
     );
-    if found == Found::Accepted {
+    let relied_on = match found {
+        Found::Accepted(weak) => weak,
+        Found::Nothing | Found::Refused(_) => Weak::NONE,
+    };
+    if relied_on.short_rsa {
+        let issuers = short.iter();
+        outdated.extend(issuers.filter_map(|key| Outdated::rsa_certificate(&key.name, key.bits)));
+    }
+    if relied_on.sha1 {
         outdated.push(Outdated::sha1(&if certificate.has_sha1() {
             format!("the certificate of {name}")
         } else {
@@ -574,7 +603,11 @@ pub fn check(
     }
     let trust = apply(&revocation, trust);
     Judgement {
-        needs_sha1: found == Found::Refused && !matches!(trust, Trust::Revoked(_)),
+        needs: match found {
+            Found::Refused(weak) if !matches!(trust, Trust::Revoked(_)) => weak,
+            _ => Weak::NONE,
+        },
+        accepted: relied_on,
         voucher: voucher.filter(|_| trust == Trust::Trusted),
         trust,
         revocation,
@@ -585,10 +618,68 @@ pub fn check(
 /// Where the way from a certificate leads.
 pub(crate) struct PathResult {
     pub trust: Trust,
-    /// How SHA-1 mattered.
+    /// How weak signatures mattered.
     pub found: Found,
     /// The authority at the end, if it is trusted.
     pub voucher: Option<Voucher>,
+    /// Short RSA keys above the certificate on this way.
+    pub short: Vec<ShortKey>,
+}
+
+/// An RSA key that others may break.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShortKey {
+    /// Name of the owner.
+    pub name: String,
+    pub bits: usize,
+}
+
+/// Where one search for a way ended.
+struct Way {
+    trust: Trust,
+    voucher: Option<Voucher>,
+    short: Vec<ShortKey>,
+}
+
+impl Way {
+    const fn end(trust: Trust) -> Self {
+        Self {
+            trust,
+            voucher: None,
+            short: Vec::new(),
+        }
+    }
+
+    fn result(self, found: Found) -> PathResult {
+        PathResult {
+            trust: self.trust,
+            found,
+            voucher: self.voucher,
+            short: self.short,
+        }
+    }
+}
+
+/// Says why a way is refused that relies on something weak.
+fn explain_weak(weak: Weak, short: &[ShortKey]) -> String {
+    let key = short.first().map_or_else(String::new, |key| {
+        format!(
+            "the RSA key of {}, which has only {} bits",
+            key.name, key.bits
+        )
+    });
+    match weak {
+        Weak {
+            sha1: true,
+            short_rsa: true,
+        } => format!("it relies on a signature with SHA-1 and on {key}, so others can forge it"),
+        Weak {
+            short_rsa: true, ..
+        } => format!("it relies on {key} and can be broken"),
+        _ => "it or an authority above it was signed with SHA-1, which is no longer secure, \
+              because others can forge it"
+            .to_owned(),
+    }
 }
 
 /// Like [`check`], but without asking whether anything was revoked.
@@ -598,15 +689,10 @@ pub(crate) fn check_path(
     trusted: &Trusted,
     purpose: Purpose,
     time: u64,
-    sha1: Sha1,
+    accepted: Weak,
 ) -> PathResult {
-    let result = |(trust, voucher), found| PathResult {
-        trust,
-        found,
-        voucher,
-    };
     if trusted.is_distrusted(certificate) {
-        return result((Trust::Unknown, None), Found::Nothing);
+        return Way::end(Trust::Unknown).result(Found::Nothing);
     }
     let keep = |list: &[Certificate]| -> Vec<Certificate> {
         let kept = list.iter().filter(|c| !trusted.is_distrusted(c));
@@ -615,37 +701,51 @@ pub(crate) fn check_path(
     let others = &keep(&[others, &trusted.issuers].concat())[..];
     let own = keep(&trusted.authorities);
     let all = [&own[..], &keep(&trusted.system)].concat();
-    let follow = |sha1| {
+    let follow = |accepted| {
         // Those of the user come first, because the result names who vouches.
-        let first = follow_path(certificate, others, &own, purpose, time, sha1);
-        if all.len() == own.len() || first.0 == Trust::Trusted {
+        let first = follow_path(certificate, others, &own, purpose, time, accepted);
+        if all.len() == own.len() || first.trust == Trust::Trusted {
             return first;
         }
-        let (trust, voucher) = follow_path(certificate, others, &all, purpose, time, sha1);
-        let by = TrustedBy::System;
-        (trust, voucher.map(|voucher| Voucher { by, ..voucher }))
+        let mut way = follow_path(certificate, others, &all, purpose, time, accepted);
+        if let Some(voucher) = &mut way.voucher {
+            voucher.by = TrustedBy::System;
+        }
+        way
     };
-    let first = follow(Sha1::Refused);
-    let trust = &first.0;
-    let may_differ = matches!(trust, Trust::Unknown | Trust::Refused(_))
-        && std::iter::once(certificate)
+    let first = follow(Weak::NONE);
+    if !matches!(first.trust, Trust::Unknown | Trust::Refused(_)) {
+        return first.result(Found::Nothing);
+    }
+    let present = Weak::new(
+        std::iter::once(certificate)
             .chain(others)
-            .any(Certificate::has_sha1);
-    if !may_differ {
-        return result(first, Found::Nothing);
+            .any(Certificate::has_sha1),
+        others
+            .iter()
+            .chain(&all)
+            .any(|issuer| issuer.short_rsa_bits().is_some()),
+    );
+    // Trying it is the only way to tell whether a weak signature is the reason,
+    // and nobody should be asked to accept one for nothing. What the user accepts
+    // already comes first.
+    let mut choices = Weak::CHOICES;
+    choices.sort_by_key(|weak| !weak.is_covered_by(accepted));
+    for weak in choices {
+        if !weak.is_covered_by(present) {
+            continue;
+        }
+        let relaxed = follow(weak);
+        if !matches!(relaxed.trust, Trust::Trusted | Trust::Expired) {
+            continue;
+        }
+        if weak.is_covered_by(accepted) {
+            return relaxed.result(Found::Accepted(weak));
+        }
+        let reason = explain_weak(weak.without(accepted), &relaxed.short);
+        return Way::end(Trust::Refused(reason)).result(Found::Refused(weak));
     }
-    // Trying it is the only way to tell whether SHA-1 is the reason, and nobody
-    // should be asked to accept it for nothing.
-    let relaxed = follow(Sha1::AllowedOnce);
-    if !matches!(relaxed.0, Trust::Trusted | Trust::Expired) {
-        result(first, Found::Nothing)
-    } else if sha1.is_allowed() {
-        result(relaxed, Found::Accepted)
-    } else {
-        let reason = "it or an authority above it was signed with SHA-1, which is no longer \
-                      secure, because others can forge it";
-        result((Trust::Refused(reason.to_owned()), None), Found::Refused)
-    }
+    first.result(Found::Nothing)
 }
 
 /// Looks for a way from a certificate to an authority, whose name is returned
@@ -656,14 +756,14 @@ fn follow_path(
     authorities: &[Certificate],
     purpose: Purpose,
     time: u64,
-    sha1: Sha1,
-) -> (Trust, Option<Voucher>) {
+    accepted: Weak,
+) -> Way {
     let voucher = |name| {
         let by = TrustedBy::You;
         Some(Voucher { name, by })
     };
     if let Err(reason) = own_limits(certificate, purpose) {
-        return (Trust::Refused(reason), None);
+        return Way::end(Trust::Refused(reason));
     }
     if authorities.contains(certificate) {
         let trust = if time > certificate.not_after {
@@ -673,11 +773,20 @@ fn follow_path(
         } else {
             Trust::Trusted
         };
-        return (trust, voucher(certificate.name.clone()));
+        return Way {
+            voucher: voucher(certificate.name.clone()),
+            ..Way::end(trust)
+        };
     }
-    let build = |time| build_path(certificate, others, authorities, purpose, time, sha1);
+    let build = |time| build_path(certificate, others, authorities, purpose, time, accepted);
     let trust = match build(time) {
-        Ok(name) => return (Trust::Trusted, voucher(name)),
+        Ok((name, short)) => {
+            return Way {
+                trust: Trust::Trusted,
+                voucher: voucher(name),
+                short,
+            };
+        }
         // Nobody vouches for an authority that signed itself.
         Err(webpki::Error::CaUsedAsEndEntity) if certificate.is_self_issued => Trust::Unknown,
         Err(webpki::Error::UnknownIssuer | webpki::Error::CertExpired { .. }) => {
@@ -691,16 +800,14 @@ fn follow_path(
                 .collect();
             ends.sort_unstable();
             ends.dedup();
-            if ends
-                .into_iter()
-                .rev()
-                .take(16)
-                .any(|end| build(end).is_ok())
-            {
-                Trust::Expired
-            } else {
-                Trust::Unknown
+            let mut ends = ends.into_iter().rev().take(16);
+            if let Some((_, short)) = ends.find_map(|end| build(end).ok()) {
+                return Way {
+                    short,
+                    ..Way::end(Trust::Expired)
+                };
             }
+            Trust::Unknown
         }
         Err(webpki::Error::NameConstraintViolation) => {
             // The trusted ones first, since a message cannot add to them.
@@ -709,7 +816,7 @@ fn follow_path(
         }
         Err(error) => {
             let short = authorities.iter().chain(others).find_map(|issuer| {
-                let bits = issuer.rsa_bits().filter(|bits| *bits < SHORTEST_RSA)?;
+                let bits = issuer.short_rsa_bits()?;
                 (issuer.subject == certificate.issuer).then_some(bits)
             });
             Trust::Refused(match short {
@@ -720,7 +827,7 @@ fn follow_path(
             })
         }
     };
-    (trust, None)
+    Way::end(trust)
 }
 
 /// The authorities that the user trusts, kept in one file in PEM format. Another

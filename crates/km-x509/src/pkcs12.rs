@@ -2,6 +2,8 @@
 //! has names such as `me.p12` or `me.pfx`.
 
 use crate::chain::{Certificate, ChainError};
+use crate::cms::short_rsa;
+use crate::inspect::SHORTEST_RSA;
 use crate::issue::private_key_belongs;
 use crate::store::{Store, StoreError};
 use p12_keystore::{
@@ -30,6 +32,9 @@ pub enum Pkcs12Error {
     /// Only one can be stored under a name.
     #[error("the file contains several private keys, which is not supported")]
     SeveralKeys,
+    /// The RSA key has this many bits.
+    #[error("the file contains an RSA key of only {0} bits, which is too short for any use")]
+    UselessKey(usize),
     /// The file must not be open to everyone.
     #[error("the password of the file is empty")]
     EmptyPassword,
@@ -99,6 +104,9 @@ pub fn read(data: &[u8], password: &SecretString) -> Result<Contents, Pkcs12Erro
         _ => return Err(Pkcs12Error::SeveralKeys),
     };
     let key = Zeroizing::new(bag.key.as_der().to_vec());
+    if let Some(bits) = short_rsa::length(&key).filter(|bits| *bits < SHORTEST_RSA) {
+        return Err(Pkcs12Error::UselessKey(bits));
+    }
     let linked = bag.local_key_id.as_ref().and_then(|id| {
         archive
             .certs

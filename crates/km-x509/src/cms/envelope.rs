@@ -1,15 +1,18 @@
 //! Encrypting for the owners of certificates, and decrypting.
 
 use super::key::{self, EC, Hash, P256, P384, RSA};
+use super::short_rsa::{self, Padding};
 use super::{
     CmsError, ID_AUTH_ENVELOPED, ID_DATA, ID_ENVELOPED, read_info, triple_des, write_info,
 };
 use crate::chain::{Certificate, ChainError};
+use crate::inspect::SHORTEST_RSA;
 use crate::text::one_line;
-use aws_lc_rs::aead::{AES_128_GCM, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use aes_kw::{KeyInit, KwAes192};
+use aws_lc_rs::aead::{AES_128_GCM, AES_192_GCM, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use aws_lc_rs::agreement::{self, PrivateKey, UnparsedPublicKey, agree};
 use aws_lc_rs::cipher::{
-    AES_128, AES_256, DecryptionContext, EncryptionContext, PaddedBlockDecryptingKey,
+    AES_128, AES_192, AES_256, DecryptionContext, EncryptionContext, PaddedBlockDecryptingKey,
     PaddedBlockEncryptingKey, UnboundCipherKey,
 };
 use aws_lc_rs::digest::{self, SHA1_FOR_LEGACY_USE_ONLY, SHA256, SHA384, SHA512};
@@ -51,6 +54,9 @@ const ML_KEM_1024: ObjectIdentifier = oid("2.16.840.1.101.3.4.4.3");
 const AES128_CBC: ObjectIdentifier = oid("2.16.840.1.101.3.4.1.2");
 const AES128_WRAP: ObjectIdentifier = oid("2.16.840.1.101.3.4.1.5");
 const AES128_GCM: ObjectIdentifier = oid("2.16.840.1.101.3.4.1.6");
+const AES192_CBC: ObjectIdentifier = oid("2.16.840.1.101.3.4.1.22");
+const AES192_WRAP: ObjectIdentifier = oid("2.16.840.1.101.3.4.1.25");
+const AES192_GCM: ObjectIdentifier = oid("2.16.840.1.101.3.4.1.26");
 const AES256_CBC: ObjectIdentifier = oid("2.16.840.1.101.3.4.1.42");
 const AES256_WRAP: ObjectIdentifier = oid("2.16.840.1.101.3.4.1.45");
 const AES256_GCM: ObjectIdentifier = oid("2.16.840.1.101.3.4.1.46");
@@ -113,8 +119,15 @@ impl Recipient {
     /// Uses the key in a certificate.
     ///
     /// # Errors
-    /// Fails when the key is not for encryption.
+    /// Fails when the key is not for encryption, or too short.
     pub fn new(certificate: Certificate) -> Result<Self, CmsError> {
+        key::check_strength(&certificate)?;
+        Self::read(certificate)
+    }
+
+    /// Like [`Self::new`], but also takes a key that is only good enough to open
+    /// old messages.
+    fn read(certificate: Certificate) -> Result<Self, CmsError> {
         let parsed = key::parse(&certificate)?;
         let (algorithm, public) = key::public_key(&certificate)?;
         let Some(method) = method(&algorithm) else {
@@ -388,6 +401,16 @@ fn unwrap_key(
         return triple_des::unwrap(wrapping, key);
     }
     let mut output = Zeroizing::new(vec![0; key.len()]);
+    if wrap.oid == AES192_WRAP {
+        // The usual library wraps keys only with the other lengths of AES.
+        let length = KwAes192::new_from_slice(wrapping)
+            .map_err(|_| CmsError::CannotOpen)?
+            .unwrap_key(key, &mut output)
+            .map_err(|_| CmsError::CannotOpen)?
+            .len();
+        output.truncate(length);
+        return Ok(output);
+    }
     let length = kek(wrapping)?
         .unwrap(key, &mut output)
         .map_err(|_| CmsError::CannotOpen)?
@@ -400,8 +423,8 @@ fn unwrap_key(
 fn wrap_length(wrap: &AlgorithmIdentifierOwned) -> Result<u16, CmsError> {
     match wrap.oid {
         AES128_WRAP => Ok(16),
-        // Only old messages use it. We always wrap with AES.
-        DES3_WRAP => Ok(24),
+        // Only for messages of others. We always wrap with AES-256.
+        AES192_WRAP | DES3_WRAP => Ok(24),
         AES256_WRAP => Ok(32),
         other => Err(CmsError::Unsupported(format!("the key wrapping {other}"))),
     }
@@ -511,10 +534,10 @@ pub fn ml_kem_public(key: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn gcm(key: &[u8]) -> Result<LessSafeKey, CmsError> {
-    let algorithm = if key.len() == 16 {
-        &AES_128_GCM
-    } else {
-        &AES_256_GCM
+    let algorithm = match key.len() {
+        16 => &AES_128_GCM,
+        24 => &AES_192_GCM,
+        _ => &AES_256_GCM,
     };
     UnboundKey::new(algorithm, key)
         .map(LessSafeKey::new)
@@ -707,7 +730,8 @@ fn unwrap_ecdh(
     unwrap_key(&wrap, &kek, wrapped)
 }
 
-fn oaep(parameters: Option<&Any>) -> Result<&'static OaepAlgorithm, CmsError> {
+/// The hash function that OAEP uses for everything.
+fn oaep(parameters: Option<&Any>) -> Result<Hash, CmsError> {
     let unsupported = || CmsError::Unsupported("RSA-OAEP with unusual parameters".into());
     let parameters: OaepParameters = parameters
         .ok_or(CmsError::Unreadable)?
@@ -724,34 +748,54 @@ fn oaep(parameters: Option<&Any>) -> Result<&'static OaepAlgorithm, CmsError> {
     }
     let sha1 = oid("1.3.14.3.2.26");
     match hash {
-        Some(hash) if hash != sha1 => Ok(match Hash::from_oid(hash)? {
-            Hash::Sha1 => &OAEP_SHA1_MGF1SHA1,
-            Hash::Sha256 => &OAEP_SHA256_MGF1SHA256,
-            Hash::Sha384 => &OAEP_SHA384_MGF1SHA384,
-            Hash::Sha512 => &OAEP_SHA512_MGF1SHA512,
-        }),
-        _ => Ok(&OAEP_SHA1_MGF1SHA1),
+        Some(hash) if hash != sha1 => Hash::from_oid(hash),
+        _ => Ok(Hash::Sha1),
     }
 }
 
-fn unwrap_rsa(info: &KeyTransRecipientInfo, key: &[u8]) -> Result<Secret, CmsError> {
+const fn oaep_algorithm(hash: Hash) -> &'static OaepAlgorithm {
+    match hash {
+        Hash::Sha1 => &OAEP_SHA1_MGF1SHA1,
+        Hash::Sha256 => &OAEP_SHA256_MGF1SHA256,
+        Hash::Sha384 => &OAEP_SHA384_MGF1SHA384,
+        Hash::Sha512 => &OAEP_SHA512_MGF1SHA512,
+    }
+}
+
+/// `short` is the length of the key if it is too short for the usual library.
+fn unwrap_rsa(
+    info: &KeyTransRecipientInfo,
+    key: &[u8],
+    short: Option<usize>,
+) -> Result<Secret, CmsError> {
+    let wrapped = info.enc_key.as_bytes();
+    let padding = match info.key_enc_alg.oid {
+        RSA_OAEP => Padding::Oaep(oaep(info.key_enc_alg.parameters.as_ref())?),
+        RSA => Padding::Pkcs1,
+        other => return Err(CmsError::Unsupported(format!("the key encryption {other}"))),
+    };
+    if let Some(bits) = short {
+        if bits < SHORTEST_RSA {
+            return Err(CmsError::Key(format!(
+                "an RSA key of only {bits} bits is too short for any use"
+            )));
+        }
+        return short_rsa::decrypt(key, padding, wrapped);
+    }
     let private =
         PrivateDecryptingKey::from_pkcs8(key).map_err(|e| CmsError::Key(e.to_string()))?;
     let failed = |_| CmsError::CannotOpen;
-    let wrapped = info.enc_key.as_bytes();
     let mut output = Zeroizing::new(vec![0; private.key_size_bytes()]);
-    let length = match info.key_enc_alg.oid {
-        RSA_OAEP => {
-            let algorithm = oaep(info.key_enc_alg.parameters.as_ref())?;
+    let length = match padding {
+        Padding::Oaep(hash) => {
+            let algorithm = oaep_algorithm(hash);
             OaepPrivateDecryptingKey::new(private)
                 .and_then(|key| Ok(key.decrypt(algorithm, wrapped, &mut output, None)?.len()))
                 .map_err(failed)?
         }
-        // What older software uses.
-        RSA => Pkcs1PrivateDecryptingKey::new(private)
+        Padding::Pkcs1 => Pkcs1PrivateDecryptingKey::new(private)
             .and_then(|key| Ok(key.decrypt(wrapped, &mut output)?.len()))
             .map_err(failed)?,
-        other => return Err(CmsError::Unsupported(format!("the key encryption {other}"))),
     };
     output.truncate(length);
     Ok(output)
@@ -823,16 +867,21 @@ impl Envelope {
         self.authentication.is_some()
     }
 
-    /// Warns about a message whose encryption is no longer secure.
+    /// Warns about encryption that is no longer secure, of the message or of the
+    /// key in the certificate that opens it.
     #[must_use]
-    pub fn outdated(&self) -> Option<Outdated> {
-        (self.content.content_enc_alg.oid == DES3_CBC).then(Outdated::triple_des)
+    pub fn outdated(&self, certificate: &Certificate) -> Vec<Outdated> {
+        let cipher = (self.content.content_enc_alg.oid == DES3_CBC).then(Outdated::triple_des);
+        let key = certificate
+            .rsa_bits()
+            .and_then(|bits| Outdated::rsa_certificate(&one_line(&certificate.name), bits));
+        cipher.into_iter().chain(key).collect()
     }
 
     /// Whether the owner of a certificate can open it.
     #[must_use]
     pub fn is_for(&self, certificate: &Certificate) -> bool {
-        Recipient::new(certificate.clone()).is_ok_and(|recipient| {
+        Recipient::read(certificate.clone()).is_ok_and(|recipient| {
             self.recipients
                 .0
                 .iter()
@@ -850,15 +899,17 @@ impl Envelope {
     /// Fails when the message is not for this certificate, the key is wrong,
     /// or the message was changed.
     pub fn open(&self, certificate: &Certificate, key: &[u8]) -> Result<Secret, CmsError> {
-        let recipient = Recipient::new(certificate.clone())?;
+        let recipient = Recipient::read(certificate.clone())?;
         let info = self
             .recipients
             .0
             .iter()
             .find(|info| is_for(info, &recipient))
             .ok_or_else(|| CmsError::NotForYou(one_line(&certificate.name)))?;
+        // First, because its errors must not tell anyone that the key was right.
+        let contents = self.contents()?;
         let key = match info {
-            RecipientInfo::Ktri(info) => unwrap_rsa(info, key)?,
+            RecipientInfo::Ktri(info) => unwrap_rsa(info, key, certificate.short_rsa_bits())?,
             RecipientInfo::Kari(info) => {
                 let wrapped = agreed_key(info, &recipient).ok_or(CmsError::Unreadable)?;
                 unwrap_ecdh(info, wrapped.as_bytes(), key)?
@@ -868,26 +919,27 @@ impl Envelope {
             }
             RecipientInfo::Kekri(_) | RecipientInfo::Pwri(_) => return Err(CmsError::Unreadable),
         };
-        self.open_contents(&key)
+        contents.open(&key)
     }
 
-    fn open_contents(&self, key: &[u8]) -> Result<Secret, CmsError> {
+    /// Checks everything about the contents that needs no key.
+    fn contents(&self) -> Result<Contents<'_>, CmsError> {
         let algorithm = &self.content.content_enc_alg;
-        let contents = self.content.encrypted_content.as_ref();
-        let contents = contents.ok_or(CmsError::Unreadable)?.as_bytes();
+        let data = self.content.encrypted_content.as_ref();
+        let data = data.ok_or(CmsError::Unreadable)?.as_bytes();
         let parameters = algorithm.parameters.as_ref().ok_or(CmsError::Unreadable)?;
-        let expected = match algorithm.oid {
+        let key = match algorithm.oid {
             AES128_CBC | AES128_GCM => 16,
+            AES192_CBC | AES192_GCM => 24,
             AES256_CBC | AES256_GCM => 32,
             DES3_CBC => triple_des::KEY,
             other => return Err(CmsError::Unsupported(format!("the cipher {other}"))),
         };
-        if key.len() != expected {
-            return Err(CmsError::CannotOpen);
-        }
-        let mut data = Zeroizing::new(contents.to_vec());
-        let length = match (algorithm.oid, &self.authentication) {
-            (AES128_GCM | AES256_GCM, Some((tag, covered))) => {
+        let start = || -> Result<OctetString, CmsError> {
+            parameters.decode_as().map_err(|_| CmsError::Unreadable)
+        };
+        let mode = match (algorithm.oid, &self.authentication) {
+            (AES128_GCM | AES192_GCM | AES256_GCM, Some((tag, covered))) => {
                 let parameters: GcmParameters =
                     parameters.decode_as().map_err(|_| CmsError::Unreadable)?;
                 // A shorter code would make it easier to guess one.
@@ -898,33 +950,128 @@ impl Envelope {
                 }
                 let nonce = Nonce::try_assume_unique_for_key(parameters.nonce.as_bytes())
                     .map_err(|_| CmsError::Unreadable)?;
+                Mode::Gcm {
+                    nonce,
+                    tag,
+                    covered,
+                }
+            }
+            (AES128_CBC | AES192_CBC | AES256_CBC, None) => {
+                let start = start()?.as_bytes().try_into();
+                Mode::Cbc(start.map_err(|_| CmsError::Unreadable)?)
+            }
+            (DES3_CBC, None) => {
+                let start = start()?.as_bytes().try_into();
+                Mode::TripleDes(start.map_err(|_| CmsError::Unreadable)?)
+            }
+            // Contents without the protection that the cipher is for.
+            _ => return Err(CmsError::Unreadable),
+        };
+        Ok(Contents { data, key, mode })
+    }
+}
+
+/// How the contents are encrypted, with everything but the key.
+enum Mode<'a> {
+    Gcm {
+        nonce: Nonce,
+        tag: &'a [u8],
+        /// What the code covers besides the contents.
+        covered: &'a [u8],
+    },
+    Cbc([u8; 16]),
+    TripleDes([u8; triple_des::BLOCK]),
+}
+
+/// Encrypted contents that are ready for their key.
+struct Contents<'a> {
+    data: &'a [u8],
+    /// Length of the key in bytes.
+    key: usize,
+    mode: Mode<'a>,
+}
+
+impl Contents<'_> {
+    /// Every failure looks the same, see [`triple_des::open`].
+    fn open(self, key: &[u8]) -> Result<Secret, CmsError> {
+        if key.len() != self.key {
+            return Err(CmsError::CannotOpen);
+        }
+        let mut data = Zeroizing::new(self.data.to_vec());
+        let length = match self.mode {
+            Mode::Gcm {
+                nonce,
+                tag,
+                covered,
+            } => {
                 data.extend_from_slice(tag);
                 gcm(key)?
-                    .open_in_place(nonce, Aad::from(&covered[..]), &mut data)
+                    .open_in_place(nonce, Aad::from(covered), &mut data)
                     .map_err(|_| CmsError::CannotOpen)?
                     .len()
             }
-            (AES128_CBC | AES256_CBC, None) => {
-                let iv: OctetString = parameters.decode_as().map_err(|_| CmsError::Unreadable)?;
-                let iv: [u8; 16] = iv.as_bytes().try_into().map_err(|_| CmsError::Unreadable)?;
-                let context = DecryptionContext::Iv128(FixedLength::from(&iv));
-                let cipher = if expected == 16 { &AES_128 } else { &AES_256 };
+            Mode::Cbc(start) => {
+                let context = DecryptionContext::Iv128(FixedLength::from(&start));
+                let cipher = match self.key {
+                    16 => &AES_128,
+                    24 => &AES_192,
+                    _ => &AES_256,
+                };
                 UnboundCipherKey::new(cipher, key)
                     .and_then(PaddedBlockDecryptingKey::cbc_pkcs7)
                     .and_then(|key| Ok(key.decrypt(&mut data, context)?.len()))
                     .map_err(|_| CmsError::CannotOpen)?
             }
-            (DES3_CBC, None) => {
-                let iv: OctetString = parameters.decode_as().map_err(|_| CmsError::Unreadable)?;
-                if iv.as_bytes().len() != triple_des::BLOCK {
-                    return Err(CmsError::Unreadable);
-                }
-                triple_des::open(key, iv.as_bytes(), &mut data)?
-            }
-            // Contents without the protection that the cipher is for.
-            _ => return Err(CmsError::Unreadable),
+            Mode::TripleDes(start) => triple_des::open(key, &start, &mut data)?,
         };
         data.truncate(length);
         Ok(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// OpenSSL encrypts with ML-KEM only since version 3.6, so this makes the
+    /// message itself.
+    #[test]
+    fn key_for_ml_kem_can_be_wrapped_with_aes_192() {
+        let private = DecapsulationKey::generate(&kem::ML_KEM_768).unwrap();
+        let public = private.encapsulation_key().unwrap();
+        let (ciphertext, secret) = public.encapsulate().unwrap();
+        let wrap = plain(AES192_WRAP);
+        let length = wrap_length(&wrap).unwrap();
+        assert_eq!(length, 24);
+        let kek = kem_key(secret.as_ref(), &wrap, length, None).unwrap();
+        let mut wrapped = [0; 32];
+        KwAes192::new_from_slice(&kek)
+            .unwrap()
+            .wrap_key(&[7; 24], &mut wrapped)
+            .unwrap();
+        let info = |wrapped: &[u8], wrap| KemRecipientInfo {
+            version: CmsVersion::V0,
+            rid: RecipientIdentifier::SubjectKeyIdentifier(SubjectKeyIdentifier(
+                OctetString::new([1]).unwrap(),
+            )),
+            kem: plain(ML_KEM_768),
+            kem_ct: OctetString::new(ciphertext.as_ref()).unwrap(),
+            kdf: plain(HKDF_WITH_SHA256),
+            kek_length: 24,
+            ukm: None,
+            wrap,
+            encrypted_key: OctetString::new(wrapped).unwrap(),
+        };
+        let long = OctetString::new(private.key_bytes().unwrap().as_ref()).unwrap();
+        let key = pkcs8::PrivateKeyInfoOwned::new(
+            plain(ML_KEM_768),
+            OctetString::new(long.to_der().unwrap()).unwrap(),
+        );
+        let key = key.to_der().unwrap();
+        let opened = unwrap_ml_kem(&info(&wrapped, wrap.clone()), &key).unwrap();
+        assert_eq!(opened[..], [7; 24]);
+        wrapped[5] ^= 1;
+        let damaged = unwrap_ml_kem(&info(&wrapped, wrap), &key);
+        assert!(matches!(damaged, Err(CmsError::CannotOpen)));
     }
 }

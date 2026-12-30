@@ -3,14 +3,14 @@
 use crate::ca::CertError;
 use crate::chain::Certificate;
 use crate::inspect::{
-    self, SHORTEST_RSA, addresses, comparable_names, parse, rsa_bits, seconds, serial,
+    self, SAFE_RSA, SHORTEST_RSA, addresses, comparable_names, parse, rsa_bits, seconds, serial,
 };
 use crate::issue::Usage;
 use crate::name::Name;
 use crate::revocation::{Reason, Record};
-use crate::sha1::{self, Sha1, is_sha1};
 use crate::text::one_line;
 use crate::trust::TrustedBy;
+use crate::weak::{self, Weak, is_sha1};
 use aws_lc_rs::signature::{
     ECDSA_P256_SHA512_ASN1, ECDSA_P384_SHA512_ASN1, ECDSA_P521_SHA256_ASN1, ECDSA_P521_SHA384_ASN1,
     ECDSA_P521_SHA512_ASN1, ML_DSA_44, ML_DSA_65, ML_DSA_87, UnparsedPublicKey,
@@ -45,29 +45,50 @@ pub enum SignatureError {
     /// The RSA key of the signer has this many bits.
     #[error("the signature was made with an RSA key of only {0} bits, which can be broken")]
     ShortKey(usize),
+    /// It uses SHA-1, and the RSA key of the signer has this many bits.
+    #[error(
+        "the signature uses SHA-1 and was made with an RSA key of only {0} bits, so others can \
+         forge it"
+    )]
+    WeakShortKey(usize),
 }
 
-/// Checks a signature with SHA-1. It has to fit in any case, so that the user is
-/// asked to accept only what would be accepted then.
-fn check_sha1(
+impl SignatureError {
+    /// What the user would have to accept.
+    const fn reasons(self) -> Weak {
+        match self {
+            Self::Weak => Weak::SHA1,
+            Self::ShortKey(bits) if bits >= SHORTEST_RSA => Weak::SHORT_RSA,
+            Self::WeakShortKey(_) => Weak::BOTH,
+            _ => Weak::NONE,
+        }
+    }
+}
+
+/// Checks a signature that others may be able to forge, for these reasons. It has
+/// to fit in any case, so that the user is asked to accept only what would be
+/// accepted then.
+fn check_weak(
     key: &SubjectPublicKeyInfo,
     algorithm: &AlgorithmIdentifier,
     signature: &[u8],
     data: &[u8],
-    sha1: Sha1,
+    refused: Weak,
 ) -> Result<(), SignatureError> {
-    let ours = sha1::find(key, algorithm).ok_or(SignatureError::Unsupported)?;
+    let ours = weak::find(key, algorithm).ok_or(SignatureError::Unsupported)?;
     ours.verify_signature(&key.subject_public_key.data, data, signature)
         .map_err(|_| SignatureError::Wrong)?;
-    if sha1.is_allowed() {
-        Ok(())
-    } else {
-        Err(SignatureError::Weak)
+    let bits = rsa_bits(key).unwrap_or_default();
+    match (refused.sha1, refused.short_rsa) {
+        (false, false) => Ok(()),
+        (true, false) => Err(SignatureError::Weak),
+        (false, true) => Err(SignatureError::ShortKey(bits)),
+        (true, true) => Err(SignatureError::WeakShortKey(bits)),
     }
 }
 
-/// Checks a signature over `data`, including ML-DSA. `sha1` says whether the
-/// user accepts SHA-1.
+/// Checks a signature over `data`, including ML-DSA. `accepted` says which weak
+/// signatures the user accepts.
 ///
 /// # Errors
 /// Fails when it is wrong, weak or of an unknown kind.
@@ -76,22 +97,28 @@ pub fn check_signature(
     algorithm: &AlgorithmIdentifier,
     signature: &[u8],
     data: &[u8],
-    sha1: Sha1,
+    accepted: Weak,
 ) -> Result<(), SignatureError> {
     let id = algorithm.algorithm.to_id_string();
-    if let Some(bits) = rsa_bits(key).filter(|bits| *bits < SHORTEST_RSA) {
+    let bits = rsa_bits(key);
+    if let Some(bits) = bits.filter(|bits| *bits < SHORTEST_RSA) {
         return Err(SignatureError::ShortKey(bits));
     }
-    if is_sha1(&id) {
-        return check_sha1(key, algorithm, signature, data, sha1);
+    match id.as_str() {
+        "1.2.840.113549.1.1.2" => return Err(SignatureError::Broken("MD2")),
+        "1.2.840.113549.1.1.3" => return Err(SignatureError::Broken("MD4")),
+        "1.2.840.113549.1.1.4" => return Err(SignatureError::Broken("MD5")),
+        _ => {}
+    }
+    let weak = Weak::new(is_sha1(&id), bits.is_some_and(|bits| bits < SAFE_RSA));
+    if !weak.is_none() {
+        let refused = weak.without(accepted);
+        return check_weak(key, algorithm, signature, data, refused);
     }
     let own: Option<&'static dyn VerificationAlgorithm> = match id.as_str() {
         "2.16.840.1.101.3.4.3.17" => Some(&ML_DSA_44),
         "2.16.840.1.101.3.4.3.18" => Some(&ML_DSA_65),
         "2.16.840.1.101.3.4.3.19" => Some(&ML_DSA_87),
-        "1.2.840.113549.1.1.2" => return Err(SignatureError::Broken("MD2")),
-        "1.2.840.113549.1.1.3" => return Err(SignatureError::Broken("MD4")),
-        "1.2.840.113549.1.1.4" => return Err(SignatureError::Broken("MD5")),
         _ => None,
     };
     if own.is_some() && key.algorithm.algorithm != algorithm.algorithm {
@@ -220,6 +247,9 @@ pub struct Report {
     pub untrusted_root: Option<Vec<u8>>,
     /// What still works, but should be replaced.
     pub outdated: Vec<Outdated>,
+    /// What the user would have to accept, if a signature was refused only
+    /// because it is weak.
+    pub needs: Weak,
 }
 
 impl Report {
@@ -229,13 +259,6 @@ impl Report {
     pub fn root_to_trust(&self) -> Option<&[u8]> {
         let is_reason = self.outcome() == Outcome::UnknownAuthority;
         self.untrusted_root.as_deref().filter(|_| is_reason)
-    }
-
-    /// Whether a signature was refused only because of SHA-1.
-    #[must_use]
-    pub fn needs_sha1(&self) -> bool {
-        let weak = Problem::Signature(SignatureError::Weak);
-        self.links.iter().any(|link| link.problems.contains(&weak))
     }
 
     /// Sums up the report.
@@ -272,9 +295,9 @@ pub struct Check {
     pub usage: Option<Usage>,
     /// The name it should be valid for.
     pub name: Option<Name>,
-    /// Whether the user accepts signatures with SHA-1 in this check. They never
-    /// count for revocation lists.
-    pub sha1: Sha1,
+    /// Which weak signatures the user accepts in this check. They never count for
+    /// revocation lists.
+    pub accepted: Weak,
 }
 
 struct Path<'a> {
@@ -307,7 +330,7 @@ fn names_other_key(certificate: &X509Certificate, issuer: &X509Certificate) -> b
 pub(crate) fn check_issuer(
     certificate: &X509Certificate,
     issuer: &X509Certificate,
-    sha1: Sha1,
+    accepted: Weak,
 ) -> Result<(), SignatureError> {
     // The algorithm is written twice, and only one of them is signed.
     if certificate.signature_algorithm != certificate.tbs_certificate.signature {
@@ -318,7 +341,7 @@ pub(crate) fn check_issuer(
         &certificate.signature_algorithm,
         &certificate.signature_value.data,
         certificate.tbs_certificate.as_ref(),
-        sha1,
+        accepted,
     )
 }
 
@@ -326,7 +349,7 @@ pub(crate) fn check_issuer(
 pub(crate) fn issued_by(certificate: &X509Certificate, authority: &X509Certificate) -> bool {
     certificate.issuer().as_raw() == authority.subject().as_raw()
         && certificate.as_raw() != authority.as_raw()
-        && check_issuer(certificate, authority, Sha1::Refused).is_ok()
+        && check_issuer(certificate, authority, Weak::NONE).is_ok()
 }
 
 fn is_valid_at(certificate: &X509Certificate, time: u64) -> bool {
@@ -366,7 +389,7 @@ fn find_path<'a>(
     chain: &'a [X509Certificate<'a>],
     known: &'a Known<'a>,
     time: u64,
-    sha1: Sha1,
+    accepted: Weak,
 ) -> Path<'a> {
     let mut path = Path {
         certificates: vec![&chain[0]],
@@ -385,7 +408,7 @@ fn find_path<'a>(
             break;
         }
         if last.subject().as_raw() == last.issuer().as_raw() {
-            path.signature = check_issuer(last, last, sha1).err();
+            path.signature = check_issuer(last, last, accepted).err();
             break;
         }
         let used = |found: &X509Certificate| {
@@ -416,12 +439,12 @@ fn find_path<'a>(
         }
         let good = candidates
             .iter()
-            .find(|found| check_issuer(last, found, sha1).is_ok());
+            .find(|found| check_issuer(last, found, accepted).is_ok());
         let Some(issuer) = good else {
             // An issuer whose signature is only weak says more than a wrong one.
             let mut errors: Vec<_> = candidates
                 .iter()
-                .filter_map(|found| check_issuer(last, found, sha1).err())
+                .filter_map(|found| check_issuer(last, found, accepted).err())
                 .collect();
             errors.sort_by_key(|error| *error == SignatureError::Wrong);
             path.signature = errors.first().copied();
@@ -707,7 +730,7 @@ pub(crate) fn check_revocation(
             &list.signature_algorithm,
             &list.signature_value.data,
             list.tbs_cert_list.as_ref(),
-            Sha1::Refused,
+            Weak::NONE,
         );
         let scope = scope(&list, certificate);
         if !may_sign
@@ -781,7 +804,19 @@ impl Check {
         if chain.is_empty() {
             return Err(CertError::Missing("certificate"));
         }
-        let path = find_path(&chain, &known, self.time, self.sha1);
+        let path = find_path(&chain, &known, self.time, self.accepted);
+        let is_weak = path
+            .signature
+            .is_some_and(|error| !error.reasons().is_none());
+        // Further up, something else may be wrong or weak too.
+        let needs = Weak::CHOICES
+            .into_iter()
+            .filter(|_| is_weak)
+            .find(|weak| {
+                let path = find_path(&chain, &known, self.time, *weak);
+                path.signature.is_none()
+            })
+            .unwrap_or_default();
         let names = own_names(&chain[0]);
         let last = path.certificates.len() - 1;
         let mut links = Vec::new();
@@ -833,6 +868,7 @@ impl Check {
             distrusted: path.distrusted,
             missing_issuer: path.missing_issuer,
             outdated,
+            needs,
         })
     }
 }

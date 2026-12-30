@@ -3,9 +3,9 @@
 use crate::ca::CertError;
 use crate::name::Name;
 use crate::revocation::Reason;
-use crate::sha1::{Sha1, is_sha1};
 use crate::text::one_line;
 use crate::verify::check_signature;
+use crate::weak::{Weak, is_sha1};
 use km_core::algorithm::Strength;
 use km_core::outdated::Outdated;
 use serde::Serialize;
@@ -135,8 +135,11 @@ pub enum Item {
     PrivateKey,
 }
 
-/// Signatures by RSA keys with fewer bits than this are refused.
-pub(crate) const SHORTEST_RSA: usize = 2048;
+/// RSA keys with fewer bits than this are good for nothing.
+pub(crate) const SHORTEST_RSA: usize = 1024;
+/// RSA keys with fewer bits than this can only open old messages. Their
+/// signatures count only if the user accepts them, and they protect nothing new.
+pub(crate) const SAFE_RSA: usize = 2048;
 
 fn unreadable(what: &str) -> impl Fn() -> CertError + '_ {
     move || CertError::Unreadable(what.to_owned())
@@ -252,10 +255,19 @@ fn signature_algorithm(algorithm: &AlgorithmIdentifier) -> Algorithm {
     by_identifier(&algorithm.algorithm.to_id_string())
 }
 
+/// Length of the modulus of an RSA key, which can begin with zeros.
+pub(crate) fn modulus_bits(modulus: &[u8]) -> usize {
+    let mut bytes = modulus.iter().skip_while(|byte| **byte == 0);
+    bytes.next().map_or(0, |first| {
+        let first = 8 - first.leading_zeros() as usize;
+        first + 8 * bytes.count()
+    })
+}
+
 /// Length of an RSA key. `None` for keys of another kind.
 pub(crate) fn rsa_bits(key: &SubjectPublicKeyInfo) -> Option<usize> {
     match key.parsed() {
-        Ok(PublicKey::RSA(rsa)) => Some(rsa.key_size()),
+        Ok(PublicKey::RSA(rsa)) => Some(modulus_bits(rsa.modulus)),
         _ => None,
     }
 }
@@ -291,9 +303,10 @@ pub(crate) fn key_algorithm(key: &SubjectPublicKeyInfo) -> Algorithm {
             known(&name, Strength::Classical)
         }
         ("1.2.840.113549.1.1.1" | "1.2.840.113549.1.1.10", _) => match key.parsed() {
-            Ok(PublicKey::RSA(rsa)) => {
-                known(&format!("RSA {}", rsa.key_size()), Strength::Classical)
-            }
+            Ok(PublicKey::RSA(rsa)) => known(
+                &format!("RSA {}", modulus_bits(rsa.modulus)),
+                Strength::Classical,
+            ),
             _ => known("RSA", Strength::Classical),
         },
         (id, _) => by_identifier(id),
@@ -474,7 +487,7 @@ pub fn request(der: &[u8]) -> Result<RequestInfo, CertError> {
             &request.signature_algorithm,
             &request.signature_value.data,
             info.raw,
-            Sha1::Refused,
+            Weak::NONE,
         )
         .is_ok(),
         fingerprint: fingerprint(der),
@@ -596,4 +609,22 @@ pub fn read_revocation_lists(data: &[u8]) -> Result<Vec<Vec<u8>>, CertError> {
         revocation_list(der)?;
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn length_of_a_key_counts_from_its_first_bit() {
+        for (modulus, bits) in [
+            (&[0, 0x80, 0][..], 16),
+            (&[0x7f, 0xff], 15),
+            (&[1, 0], 9),
+            (&[0], 0),
+            (&[], 0),
+        ] {
+            assert_eq!(modulus_bits(modulus), bits, "{modulus:?}");
+        }
+    }
 }

@@ -4,9 +4,9 @@
 //! user can see what is wrong with it. Nothing else is ever sent over it.
 
 use crate::chain::{Certificate, Purpose, Trust, apply, check as check_trust};
-use crate::sha1::Sha1;
 use crate::text::one_line;
 use crate::trust::{Revocation, Trusted};
+use crate::weak::Weak;
 use km_core::algorithm::Strength;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs::{self as provider, kx_group};
@@ -581,7 +581,7 @@ fn relies_on_distrusted(
     now: u64,
 ) -> bool {
     let is_trusted = |trusted: &Trusted| {
-        let judgement = check_trust(end, chain, trusted, Purpose::Server, now, Sha1::Refused);
+        let judgement = check_trust(end, chain, trusted, Purpose::Server, now, Weak::NONE);
         judgement.trust == Trust::Trusted
     };
     let mut forgiving = trusted.clone();
@@ -605,7 +605,7 @@ fn ask_trust(
             trusted,
             Purpose::Server,
             options.now,
-            Sha1::Refused,
+            Weak::NONE,
         );
         return (Ok(judgement.trust), judgement.revocation);
     }

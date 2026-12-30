@@ -3,7 +3,7 @@
 use super::{Places, forms::read_names, load, show_outdated, show_parts, show_report};
 use crate::certificates::{certificate_parts, list_parts, request_parts};
 use crate::dates;
-use crate::gui::pages::smime::{Sha1Choice, warning};
+use crate::gui::pages::smime::{WeakChoice, warning};
 use crate::gui::pages::{Shared, parts};
 use crate::gui::widgets::{card, primary_button, strength_badge, text_field};
 use crate::gui::worker::Task;
@@ -44,7 +44,7 @@ pub struct Examine {
     work: Option<Task<Result<Findings>>>,
     asked: Option<Question>,
     findings: Option<Findings>,
-    sha1: Sha1Choice,
+    weak: WeakChoice,
 }
 
 impl Examine {
@@ -113,11 +113,11 @@ impl Examine {
                 && let Some(findings) = &self.findings
             {
                 wanted_root = show_findings(ui, findings);
-                if findings.report.as_ref().is_some_and(Report::needs_sha1) {
-                    self.sha1.show(ui);
+                if let Some(report) = &findings.report {
+                    self.weak.show(ui, report.needs);
                 }
             } else if self.work.is_none() {
-                self.sha1 = Sha1Choice::default();
+                self.weak = WeakChoice::default();
             }
         });
         wanted_root
@@ -140,7 +140,7 @@ impl Examine {
 
     fn start(&mut self, ui: &Ui, name: Option<Name>, places: &Places) {
         let (source, usage, places) = (self.input.source(), self.usage, places.clone());
-        let sha1 = self.sha1.take();
+        let accepted = self.weak.take();
         self.findings = None;
         self.asked = Some(self.question());
         self.work = Some(Task::spawn(ui.ctx(), move || {
@@ -155,7 +155,7 @@ impl Examine {
                     let (mut check, problem) = certificate_check(&places.paths, chain, &[])?;
                     check.name = name;
                     check.usage = usage;
-                    check.sha1 = sha1;
+                    check.accepted = accepted;
                     Ok((check.run()?, problem))
                 })
                 .transpose()?;

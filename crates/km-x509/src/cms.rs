@@ -7,13 +7,14 @@ mod ber;
 mod envelope;
 mod key;
 pub mod mail;
+pub(crate) mod short_rsa;
 mod signed;
 mod triple_des;
 
 pub(crate) use envelope::ml_kem_public;
 pub use envelope::{Cipher, Envelope, Recipient, encrypt};
 pub(crate) use key::Hash;
-pub use key::Signer;
+pub use key::{Signer, check_strength};
 pub(crate) use signed::{Judge, attribute, verify_for};
 pub use signed::{Placement, Signature, Signed, Verdict, sign, verify};
 
@@ -54,6 +55,17 @@ pub enum CmsError {
     /// The key belongs to another certificate.
     #[error("the private key does not belong to the certificate of {0}")]
     WrongKey(String),
+    /// The RSA key in a certificate is enough only for old messages.
+    #[error(
+        "the RSA key of {name} has only {bits} bits and can be broken. It is too short to sign \
+         or encrypt anything new, so use a new certificate with a new key"
+    )]
+    ShortKey {
+        /// Name in the certificate.
+        name: String,
+        /// Length of its key.
+        bits: usize,
+    },
     /// Nobody could read the message.
     #[error("choose at least one recipient")]
     NoRecipient,

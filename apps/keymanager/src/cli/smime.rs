@@ -16,10 +16,11 @@ use km_core::settings::Settings;
 use km_platform::fs::Access;
 use km_x509::chain::Certificate;
 use km_x509::cms::{Cipher, Placement, Signer, mail::Format};
+use km_x509::inspect;
 use km_x509::pkcs12;
-use km_x509::sha1::Sha1;
 use km_x509::store::PrivatePart;
 use km_x509::trust::Trusted;
+use km_x509::weak::Weak;
 use secrecy::SecretString;
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -121,20 +122,21 @@ pub struct Sign {
 
 /// Lets the user accept what is refused otherwise.
 #[derive(Debug, Clone, Copy, Args)]
-pub struct AllowSha1 {
+pub struct AllowWeak {
     /// Accept signatures with SHA-1 this time. Others can forge them, so use
     /// this only if you know in another way that they are genuine
     #[arg(long)]
     allow_sha1: bool,
+    /// Accept signatures by RSA keys of 1024 to 2047 bits this time. Such keys
+    /// can be broken, so use this only if you know in another way that the
+    /// signatures are genuine
+    #[arg(long)]
+    allow_short_rsa: bool,
 }
 
-impl AllowSha1 {
-    pub const fn choice(self) -> Sha1 {
-        if self.allow_sha1 {
-            Sha1::AllowedOnce
-        } else {
-            Sha1::Refused
-        }
+impl AllowWeak {
+    pub const fn choice(self) -> Weak {
+        Weak::new(self.allow_sha1, self.allow_short_rsa)
     }
 }
 
@@ -152,7 +154,7 @@ pub struct Verify {
     #[arg(long, value_name = "FILE")]
     crl: Vec<PathBuf>,
     #[command(flatten)]
-    old: AllowSha1,
+    old: AllowWeak,
     /// Also write the signed contents, if they are in the message
     #[command(flatten)]
     target: Target,
@@ -195,7 +197,7 @@ pub struct Decrypt {
     #[arg(long)]
     raw: bool,
     #[command(flatten)]
-    old: AllowSha1,
+    old: AllowWeak,
     #[command(flatten)]
     target: Target,
     /// Passphrase of the key
@@ -240,8 +242,8 @@ struct Written<'a> {
     output: &'a Path,
     #[serde(skip_serializing_if = "Option::is_none")]
     signatures: Option<&'a [Report]>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    outdated: Option<&'a Outdated>,
+    #[serde(skip_serializing_if = "<[Outdated]>::is_empty")]
+    outdated: &'a [Outdated],
 }
 
 #[derive(Serialize)]
@@ -293,23 +295,31 @@ pub(super) const fn exit(outcome: Outcome) -> Exit {
     }
 }
 
-/// Says what to do about a signature with SHA-1.
-pub(super) fn explain_sha1(cx: &Context) {
-    cx.message(&format!(
-        "{} To accept SHA-1 for this check only, add --allow-sha1.",
-        shared::SHA1_ADVICE
-    ));
+/// Says what to do about weak signatures that the user did not accept yet.
+pub(super) fn explain_weak(refused: Weak, cx: &Context) {
+    if refused.sha1 {
+        cx.message(&format!(
+            "{} To accept SHA-1 for this check only, add --allow-sha1.",
+            shared::SHA1_ADVICE
+        ));
+    }
+    if refused.short_rsa {
+        cx.message(&format!(
+            "{} To accept such keys for this check only, add --allow-short-rsa.",
+            shared::SHORT_RSA_ADVICE
+        ));
+    }
 }
 
-/// Warns about what the results rely on, and explains a refusal because of
-/// SHA-1.
-pub(super) fn warn_outdated(reports: &[Report], cx: &Context) {
+/// Warns about what the results rely on, and explains a refusal because of weak
+/// signatures.
+pub(super) fn warn_outdated(reports: &[Report], accepted: Weak, cx: &Context) {
     for outdated in reports.iter().flat_map(|report| &report.outdated) {
         cx.message(&printable(&outdated.to_string()));
     }
-    if reports.iter().any(|report| report.needs_sha1) {
-        explain_sha1(cx);
-    }
+    let needs = reports.iter().map(|report| report.needs);
+    let needs = needs.fold(Weak::NONE, Weak::and);
+    explain_weak(needs.without(accepted), cx);
 }
 
 /// Says why authorities of the system are missing.
@@ -339,7 +349,7 @@ fn write(
     let written = Written {
         output,
         signatures: None,
-        outdated: None,
+        outdated: &[],
     };
     cx.out.print(written, &format!("{}\n", output.display()))
 }
@@ -404,7 +414,7 @@ fn check(args: &Verify, cx: &Context) -> Result<shared::Checked> {
 
 fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
     let checked = check(args, cx)?;
-    warn_outdated(&checked.reports, cx);
+    warn_outdated(&checked.reports, args.old.choice(), cx);
     let outcome = overall(&checked.reports);
     let text = describe(&checked.reports);
     let mut to_stream = false;
@@ -488,13 +498,14 @@ fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
         &cx.paths,
     )?;
     warn_system(opened.system_problem.as_ref(), cx);
-    warn_outdated(opened.reports.as_deref().unwrap_or_default(), cx);
+    let outdated = sealed.outdated(&own);
+    for outdated in &outdated {
+        cx.message(&printable(&outdated.to_string()));
+    }
+    let reports = opened.reports.as_deref().unwrap_or_default();
+    warn_outdated(reports, args.old.choice(), cx);
     if let Some(report) = opened.reports.as_deref().and_then(forged) {
         return Err(BadSignature(report.summary.clone()).into());
-    }
-    let outdated = sealed.outdated();
-    if let Some(outdated) = &outdated {
-        cx.message(&outdated.to_string());
     }
     if !sealed.is_authenticated() {
         cx.message(&format!("warning: {NO_PROTECTION}"));
@@ -512,7 +523,7 @@ fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
         let written = Written {
             output,
             signatures: opened.reports.as_deref(),
-            outdated: outdated.as_ref(),
+            outdated: &outdated,
         };
         cx.out.print(written, &format!("{}\n", output.display()))?;
     }
@@ -610,6 +621,9 @@ fn import(args: &Import, cx: &Context) -> Result<()> {
         .chain
         .first()
         .context("the file has no certificate")?;
+    for outdated in &inspect::certificate(certificate.der())?.outdated {
+        cx.message(&printable(&outdated.to_string()));
+    }
     let text = format!(
         "{}  {}, {}\n",
         args.name,

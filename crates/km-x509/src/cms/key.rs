@@ -2,8 +2,8 @@
 
 use super::CmsError;
 use crate::chain::{Certificate, ChainError};
-use crate::sha1::{self, Sha1};
 use crate::text::one_line;
+use crate::weak::{self, Weak};
 use aws_lc_rs::digest::{self, SHA1_FOR_LEGACY_USE_ONLY, SHA256, SHA384, SHA512, digest};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::rsa::KeyPair as RsaKeyPair;
@@ -15,7 +15,6 @@ use der::{Any, Decode, Encode};
 use pkcs8::PrivateKeyInfoRef;
 use rustls::pki_types::{CertificateDer, SignatureVerificationAlgorithm};
 use webpki::EndEntityCert;
-use webpki::aws_lc_rs as algorithms;
 use x509_cert::spki::AlgorithmIdentifierOwned;
 
 const fn oid(text: &str) -> ObjectIdentifier {
@@ -140,6 +139,21 @@ pub fn curve(parameters: Option<&Any>) -> Option<ObjectIdentifier> {
     parameters?.decode_as().ok()
 }
 
+/// Checks that the key in a certificate is good enough for something new.
+///
+/// # Errors
+/// Fails when it is an RSA key that is too short. Such a key can only open old
+/// messages.
+pub fn check_strength(certificate: &Certificate) -> Result<(), CmsError> {
+    match certificate.short_rsa_bits() {
+        Some(bits) => Err(CmsError::ShortKey {
+            name: one_line(&certificate.name),
+            bits,
+        }),
+        None => Ok(()),
+    }
+}
+
 fn load(key: &[u8]) -> Result<Private, CmsError> {
     let info =
         PrivateKeyInfoRef::try_from(key).map_err(|error| CmsError::Key(error.to_string()))?;
@@ -175,10 +189,12 @@ impl Signer {
     /// key in PKCS#8 form.
     ///
     /// # Errors
-    /// Fails when the key cannot sign or belongs to another certificate.
+    /// Fails when the key cannot sign, is too short or belongs to another
+    /// certificate.
     pub fn new(chain: &str, key: &[u8]) -> Result<Self, CmsError> {
         let mut issuers = Certificate::read_all(chain.as_bytes())?;
         let certificate = issuers.remove(0);
+        check_strength(&certificate)?;
         let private = load(key)?;
         let own = match &private {
             Private::MlDsa(pair, _) => pair.public_key().as_ref(),
@@ -261,37 +277,27 @@ impl Signer {
 
 /// Whether a signature algorithm uses SHA-1.
 pub fn uses_sha1(algorithm: &AlgorithmIdentifierOwned) -> bool {
-    sha1::is_sha1(&algorithm.oid.to_string())
+    weak::is_sha1(&algorithm.oid.to_string())
 }
 
-/// Checks a signature over `data`. Returns whether it is right. `sha1` says
-/// whether signatures with SHA-1 can be right at all.
+/// Checks a signature over `data`. Returns whether it is right. The caller has
+/// to ask whether the user accepts it if it is [`Weak`].
 pub fn verify(
     certificate: &Certificate,
     algorithm: &AlgorithmIdentifierOwned,
     hash: Hash,
     data: &[u8],
     signature: &[u8],
-    sha1: Sha1,
 ) -> Result<bool, CmsError> {
-    let weak = || CmsError::Unsupported("SHA-1, which is no longer secure".to_owned());
-    if !sha1.is_allowed() && (hash == Hash::Sha1 || uses_sha1(algorithm)) {
-        return Err(weak());
-    }
     let candidates: Vec<&dyn SignatureVerificationAlgorithm> = if algorithm.oid == RSA {
         // Here the hash function is only named elsewhere.
-        vec![match hash {
-            Hash::Sha1 => sha1::RSA,
-            Hash::Sha256 => algorithms::RSA_PKCS1_2048_8192_SHA256,
-            Hash::Sha384 => algorithms::RSA_PKCS1_2048_8192_SHA384,
-            Hash::Sha512 => algorithms::RSA_PKCS1_2048_8192_SHA512,
-        }]
+        vec![weak::any_length(hash)]
     } else {
         let mut wanted = algorithm.oid.to_der()?;
         if let Some(parameters) = &algorithm.parameters {
             wanted.extend(parameters.to_der()?);
         }
-        sha1::algorithms(sha1)
+        weak::algorithms(Weak::BOTH)
             .into_iter()
             .filter(|candidate| candidate.signature_alg_id().as_ref() == wanted)
             .collect()

@@ -405,7 +405,7 @@ pub struct Verify {
     #[arg(long, value_enum)]
     usage: Option<Usage>,
     #[command(flatten)]
-    old: super::smime::AllowSha1,
+    old: super::smime::AllowWeak,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1086,12 +1086,10 @@ impl Session<'_> {
         }
         check.name.clone_from(&arguments.name);
         check.usage = arguments.usage.map(Into::into);
-        check.sha1 = arguments.old.choice();
+        check.accepted = arguments.old.choice();
         let report = check.run()?;
         self.warn(&report.outdated);
-        if report.needs_sha1() {
-            super::smime::explain_sha1(self.cx);
-        }
+        super::smime::explain_weak(report.needs.without(check.accepted), self.cx);
         let text = crate::certificates::report_lines(&report).join("\n") + "\n";
         self.cx.out.print(report_row(&report), &text)?;
         if let Some(authority) = report.distrusted.as_ref() {

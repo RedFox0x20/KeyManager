@@ -1,11 +1,14 @@
 //! Builds and signs certificates and requests.
 
 use crate::ca::CertError;
-use crate::inspect::{self, CertificateInfo, parse, parse_request};
+use crate::cms::short_rsa;
+use crate::inspect::{
+    self, CertificateInfo, SAFE_RSA, SHORTEST_RSA, parse, parse_request, rsa_bits,
+};
 use crate::kem;
 use crate::name::Name;
-use crate::sha1::Sha1;
-use crate::verify::check_signature;
+use crate::verify::{SignatureError, check_signature};
+use crate::weak::Weak;
 use rcgen::{
     BasicConstraints, CertificateParams, CrlDistributionPoint, DistinguishedName, DnType, DnValue,
     ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, PublicKeyData, SanType, SerialNumber,
@@ -286,6 +289,10 @@ impl Issuer {
         if !info.authority || usage.is_some_and(|usage| !usage.value.key_cert_sign()) {
             return Err(CertError::NotAuthority(name.to_owned()));
         }
+        // Nobody should rely on what such a key signs.
+        if let Some(bits) = rsa_bits(certificate.public_key()).filter(|bits| *bits < SAFE_RSA) {
+            return Err(CertError::ShortKey(bits));
+        }
         let key = KeyPair::try_from(key)?;
         if !belongs(&key, der)? {
             return Err(CertError::KeyMismatch);
@@ -423,9 +430,14 @@ impl Issuer {
             &request.signature_algorithm,
             signature,
             info.raw,
-            Sha1::Refused,
+            Weak::NONE,
         )
-        .map_err(|_| CertError::RequestSignature)?;
+        .map_err(|error| match error {
+            SignatureError::ShortKey(bits) | SignatureError::WeakShortKey(bits) => {
+                CertError::ShortKey(bits)
+            }
+            _ => CertError::RequestSignature,
+        })?;
         let key = RequestKey::new(&info.subject_pki)?;
         let mut params = template.params(key.algorithm)?;
         params.crl_distribution_points = distribution_points(template);
@@ -584,6 +596,14 @@ pub(crate) fn private_key_belongs(key: &[u8], certificate: &[u8]) -> Result<bool
     if let Some(public) = crate::cms::ml_kem_public(key) {
         let certificate = parse(certificate)?;
         return Ok(certificate.public_key().subject_public_key.data == public);
+    }
+    if let Some(bits) = short_rsa::length(key) {
+        if bits < SHORTEST_RSA {
+            return Err(CertError::UselessKey(bits));
+        }
+        let public =
+            short_rsa::public(key).map_err(|_| CertError::Unreadable("private key".to_owned()))?;
+        return Ok(parse(certificate)?.public_key().subject_public_key.data == public);
     }
     belongs(&KeyPair::try_from(key)?, certificate)
 }

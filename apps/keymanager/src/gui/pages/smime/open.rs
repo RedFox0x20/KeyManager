@@ -1,12 +1,12 @@
 //! Decrypting messages and checking signatures.
 
-use super::fields::{Sha1Choice, reports, warning};
+use super::fields::{WeakChoice, reports, warning};
 use crate::activity;
 use crate::gui::pages::Shared;
 use crate::gui::pages::parts::{FileField, Input, Source, Subject, collect, output_box};
 use crate::gui::widgets::{SecretInput, primary_button};
 use crate::gui::worker::Task;
-use crate::messages::{printable_lines, write_file};
+use crate::messages::{printable, printable_lines, write_file};
 use crate::smime::{
     Checked, NO_PROTECTION, Report, Sealed, Stored, forged, trusted, verify, verify_or_read,
     without_extension,
@@ -17,8 +17,8 @@ use km_core::outdated::Outdated;
 use km_platform::fs::Access;
 use km_platform::paths::Paths;
 use km_x509::cms::{CmsError, Kind, kind, mail};
-use km_x509::sha1::Sha1;
 use km_x509::store::PrivatePart;
+use km_x509::weak::Weak;
 use secrecy::SecretString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -41,8 +41,8 @@ struct Opened {
     text: Option<Zeroizing<String>>,
     file: Option<PathBuf>,
     is_unprotected: bool,
-    /// Set if the encryption is no longer secure.
-    outdated: Option<Outdated>,
+    /// What is no longer secure about the encryption.
+    outdated: Vec<Outdated>,
     /// Why authorities of the system are missing.
     system_problem: Option<String>,
 }
@@ -54,7 +54,7 @@ pub struct Open {
     need: Option<(Subject, Task<Result<Need, String>>)>,
     passphrase: SecretInput,
     replace: bool,
-    sha1: Sha1Choice,
+    weak: WeakChoice,
     work: Option<Task<Result<Opened>>>,
     /// What the result is about: the message, and the path of the signed file.
     subject: (Subject, String),
@@ -81,14 +81,14 @@ fn inspect(paths: &Paths, source: &Source) -> Result<Need> {
     })
 }
 
-fn check(paths: &Paths, source: &Source, file: Option<PathBuf>, sha1: Sha1) -> Result<Opened> {
+fn check(paths: &Paths, source: &Source, file: Option<PathBuf>, accepted: Weak) -> Result<Opened> {
     let trusted = trusted(paths, &[], &[])?;
     let message = load(source)?;
     let read = |file: &Path| {
         std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))
     };
     let checked = if let Some(file) = file {
-        verify(&message, Some(&read(&file)?), &trusted, sha1)?
+        verify(&message, Some(&read(&file)?), &trusted, accepted)?
     } else {
         let read_signed = || {
             let Source::File(path) = source else {
@@ -97,7 +97,7 @@ fn check(paths: &Paths, source: &Source, file: Option<PathBuf>, sha1: Sha1) -> R
             let file = without_extension(path).filter(|file| file.is_file());
             read(&file.context("Choose the signed file.")?)
         };
-        verify_or_read(&message, read_signed, &trusted, sha1)?
+        verify_or_read(&message, read_signed, &trusted, accepted)?
     };
     let Checked { reports, contents } = checked;
     // Contents that were changed could deceive the reader.
@@ -111,7 +111,7 @@ fn check(paths: &Paths, source: &Source, file: Option<PathBuf>, sha1: Sha1) -> R
         text,
         file: None,
         is_unprotected: false,
-        outdated: None,
+        outdated: Vec::new(),
         system_problem: trusted.system_problem,
     })
 }
@@ -122,19 +122,19 @@ fn decrypt(
     passphrase: Option<&SecretString>,
     source: &Source,
     replace: bool,
-    sha1: Sha1,
+    accepted: Weak,
 ) -> Result<Opened> {
     let sealed = Sealed::read(&load(source)?)?;
-    let opened = sealed.open(own, passphrase, true, sha1, paths)?;
+    let opened = sealed.open(own, passphrase, true, accepted, paths)?;
     if let Some(report) = opened.reports.as_deref().and_then(forged) {
-        if report.needs_sha1 {
+        if !report.needs.is_none() {
             // The user can still decide to accept it.
             return Ok(Opened {
                 reports: opened.reports,
                 text: None,
                 file: None,
                 is_unprotected: !sealed.is_authenticated(),
-                outdated: sealed.outdated(),
+                outdated: sealed.outdated(own),
                 system_problem: opened.system_problem,
             });
         }
@@ -162,15 +162,18 @@ fn decrypt(
         text,
         file,
         is_unprotected: !sealed.is_authenticated(),
-        outdated: sealed.outdated(),
+        outdated: sealed.outdated(own),
         system_problem: opened.system_problem,
     })
 }
 
-/// Whether the only reason for the last result was SHA-1.
-fn needs_sha1(opened: Option<&Opened>) -> bool {
+/// The weak signatures that were the only reason for the last result.
+fn needs(opened: Option<&Opened>) -> Weak {
     let reports = opened.and_then(|opened| opened.reports.as_deref());
-    reports.is_some_and(|reports| reports.iter().any(|report| report.needs_sha1))
+    let reports = reports.unwrap_or_default().iter();
+    reports
+        .map(|report| report.needs)
+        .fold(Weak::NONE, Weak::and)
 }
 
 impl Open {
@@ -199,7 +202,7 @@ impl Open {
             // The result would seem to be about the new choice.
             self.work = None;
             self.opened = None;
-            self.sha1 = Sha1Choice::default();
+            self.weak = WeakChoice::default();
         }
         self.inspect(ui, shared);
         let need = match &self.need {
@@ -228,9 +231,7 @@ impl Open {
                         .show(ui, "Signed file, if it is separate", &hint, shared);
                 }
                 ui.add_space(4.0);
-                if needs_sha1(self.opened.as_ref()) {
-                    self.sha1.show(ui);
-                }
+                self.weak.show(ui, needs(self.opened.as_ref()));
                 primary_button(ui, "Check", idle)
             }
             Need::Decrypt(own) => {
@@ -245,9 +246,7 @@ impl Open {
                     ui.checkbox(&mut self.replace, text);
                 }
                 ui.add_space(4.0);
-                if needs_sha1(self.opened.as_ref()) {
-                    self.sha1.show(ui);
-                }
+                self.weak.show(ui, needs(self.opened.as_ref()));
                 let ready = idle && (!locked || !self.passphrase.is_empty());
                 primary_button(ui, "Decrypt", ready)
             }
@@ -276,7 +275,7 @@ impl Open {
     }
 
     fn start(&mut self, ui: &Ui, shared: &Shared) {
-        let sha1 = self.sha1.take();
+        let accepted = self.weak.take();
         let Some((_, Task::Done(Ok(need)))) = &self.need else {
             return;
         };
@@ -286,7 +285,7 @@ impl Open {
         self.work = Some(match need {
             Need::Check => {
                 let file = (self.input.is_file && !self.data.is_empty()).then(|| self.data.path());
-                Task::spawn(ui.ctx(), move || check(&paths, &source, file, sha1))
+                Task::spawn(ui.ctx(), move || check(&paths, &source, file, accepted))
             }
             Need::Decrypt(own) => {
                 let own = own.clone();
@@ -294,7 +293,14 @@ impl Open {
                     (own.private == PrivatePart::Encrypted).then(|| self.passphrase.take());
                 let replace = self.replace;
                 Task::spawn(ui.ctx(), move || {
-                    decrypt(&paths, &own, passphrase.as_ref(), &source, replace, sha1)
+                    decrypt(
+                        &paths,
+                        &own,
+                        passphrase.as_ref(),
+                        &source,
+                        replace,
+                        accepted,
+                    )
                 })
             }
         });
@@ -307,8 +313,8 @@ impl Open {
         if let Some(problem) = &opened.system_problem {
             warning(ui, problem);
         }
-        if let Some(outdated) = &opened.outdated {
-            warning(ui, &outdated.to_string());
+        for outdated in &opened.outdated {
+            warning(ui, &printable(&outdated.to_string()));
         }
         if opened.is_unprotected {
             warning(ui, NO_PROTECTION);

@@ -1,7 +1,7 @@
 use crate::authority::{Authority, ENCRYPTION, SIGNING};
 use km_testkit::have_tools;
 use km_x509::chain::Certificate;
-use km_x509::cms::{Cipher, CmsError, Envelope, Recipient, encrypt, mail};
+use km_x509::cms::{Cipher, CmsError, Envelope, Recipient, Signer, encrypt, mail};
 
 const MESSAGE: &[u8] = b"The password is swordfish\n";
 const CLASSIC: &[&str] = &["P-256", "P-384", "RSA"];
@@ -70,6 +70,11 @@ fn we_open_what_openssl_encrypts() {
         ("P-256", "-aes-256-cbc", "-keyopt ecdh_kdf_md:sha256"),
         ("P-256", "-aes-128-gcm", "-keyid"),
         ("P-384", "-aes-256-cbc", "-stream"),
+        ("P-256", "-aes-192-cbc", ""),
+        ("P-256", "-aes-192-gcm", "-keyopt ecdh_kdf_md:sha384"),
+        ("P-384", "-aes-192-gcm", ""),
+        ("RSA", "-aes-192-cbc", ""),
+        ("RSA", "-aes-192-gcm", "-keyopt rsa_padding_mode:oaep"),
         ("RSA", "-aes-128-cbc", ""),
         ("RSA", "-aes-256-gcm", "-keyopt rsa_padding_mode:oaep"),
         (
@@ -98,7 +103,170 @@ fn we_open_what_openssl_encrypts() {
         assert!(envelope.is_for(&certificate), "{label}");
         let opened = envelope.open(&certificate, &authority.key(name));
         assert_eq!(opened.expect(&label).as_slice(), MESSAGE, "{label}");
+        assert!(envelope.outdated(&certificate).is_empty(), "{label}");
     }
+}
+
+/// The number of AES-192 key wrap in DER format.
+const AES192_WRAP: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x19];
+
+#[test]
+fn damaged_messages_with_aes_192_are_not_opened() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    authority.sandbox.write("message", MESSAGE);
+    authority.issue("P-256", "P-256", ENCRYPTION);
+    let (certificate, key) = (authority.certificate("P-256"), authority.key("P-256"));
+    for cipher in ["-aes-192-gcm", "-aes-192-cbc"] {
+        let message = authority.openssl(&format!(
+            "cms -encrypt -binary -in message -outform DER {cipher} -recip P-256.pem"
+        ));
+        let find = |wanted: &[u8]| message.windows(wanted.len()).position(|w| w == wanted);
+        // The wrapped key is the last thing before the contents.
+        let wrap = find(AES192_WRAP).unwrap();
+        let contents = wrap + find_after(&message[wrap..], &[0x2a, 0x86, 0x48, 0x86, 0xf7]);
+        let mut bad = message.clone();
+        bad[contents - 10] ^= 1;
+        let opened = Envelope::read(&bad).unwrap().open(&certificate, &key);
+        assert!(matches!(opened, Err(CmsError::CannotOpen)), "{cipher}");
+        authority.issue("other", "P-256", ENCRYPTION);
+        let envelope = Envelope::read(&message).unwrap();
+        let opened = envelope.open(&certificate, &authority.key("other"));
+        assert!(matches!(opened, Err(CmsError::CannotOpen)), "{cipher}");
+    }
+}
+
+fn find_after(data: &[u8], wanted: &[u8]) -> usize {
+    let mut windows = data.windows(wanted.len());
+    windows.position(|window| window == wanted).unwrap()
+}
+
+#[test]
+fn short_rsa_keys_only_open_old_messages() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    authority.sandbox.write("message", MESSAGE);
+    for bits in [1024, 1536, 2047] {
+        let algorithm = format!("RSA -pkeyopt rsa_keygen_bits:{bits}");
+        authority.issue("old", &algorithm, ENCRYPTION);
+        let (certificate, key) = (authority.certificate("old"), authority.key("old"));
+        assert_eq!(certificate.rsa_bits(), Some(bits));
+        for command in [
+            "cms -encrypt -aes-256-cbc -recip old.pem",
+            "cms -encrypt -aes-192-gcm -recip old.pem",
+            "cms -encrypt -aes-128-cbc -recip old.pem -keyopt rsa_padding_mode:oaep",
+            "cms -encrypt -aes-256-gcm -recip old.pem -keyopt rsa_padding_mode:oaep \
+             -keyopt rsa_oaep_md:sha256",
+            "smime -encrypt -des3 old.pem",
+        ] {
+            let (program, options) = command.split_once(' ').unwrap();
+            let message = authority.openssl(&format!(
+                "{program} -binary -in message -outform DER {options}"
+            ));
+            let label = format!("{bits} {command}");
+            let envelope = Envelope::read(&message).unwrap();
+            assert!(envelope.is_for(&certificate), "{label}");
+            let opened = envelope.open(&certificate, &key).expect(&label);
+            assert_eq!(opened.as_slice(), MESSAGE, "{label}");
+            let warnings = envelope.outdated(&certificate);
+            let short = format!("only {bits} bits");
+            assert!(
+                warnings.iter().any(|found| found.what.contains(&short)),
+                "{label}"
+            );
+            assert_eq!(warnings.len(), 1 + usize::from(command.contains("des3")));
+        }
+        let refused = Recipient::new(certificate).unwrap_err();
+        assert!(matches!(refused, CmsError::ShortKey { .. }), "{refused}");
+        assert!(refused.to_string().contains("new certificate"), "{refused}");
+        let chain = String::from_utf8(authority.read("old.pem")).unwrap();
+        let refused = Signer::new(&chain, &key).err().unwrap();
+        assert!(matches!(refused, CmsError::ShortKey { .. }), "{refused}");
+    }
+}
+
+#[test]
+fn every_failure_with_a_short_rsa_key_looks_the_same() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    authority.sandbox.write("message", MESSAGE);
+    let algorithm = "RSA -pkeyopt rsa_keygen_bits:1024";
+    authority.issue("other", algorithm, ENCRYPTION);
+    authority.issue("old", algorithm, ENCRYPTION);
+    let (certificate, key) = (authority.certificate("old"), authority.key("old"));
+    let modulus = 128;
+    for options in ["", "-keyopt rsa_padding_mode:oaep"] {
+        let message = authority.openssl(&format!(
+            "cms -encrypt -binary -in message -outform DER -aes-256-gcm -recip old.pem {options}"
+        ));
+        let envelope = Envelope::read(&message).unwrap();
+        // The encrypted key is a string of as many bytes as the modulus.
+        let start = 3 + find_after(&message, &[0x04, 0x81, modulus]);
+        let mut errors = vec![
+            envelope
+                .open(&certificate, &authority.key("other"))
+                .unwrap_err()
+                .to_string(),
+        ];
+        for position in 0..usize::from(modulus) {
+            let mut bad = message.clone();
+            bad[start + position] ^= 1;
+            let opened = Envelope::read(&bad).unwrap().open(&certificate, &key);
+            errors.push(opened.unwrap_err().to_string());
+        }
+        errors.dedup();
+        assert_eq!(errors, [CmsError::CannotOpen.to_string()], "{options}");
+    }
+}
+
+#[test]
+fn what_is_wrong_with_the_contents_does_not_depend_on_the_key() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    authority.sandbox.write("message", MESSAGE);
+    for algorithm in ["RSA", "RSA -pkeyopt rsa_keygen_bits:1024"] {
+        for name in ["other", "own"] {
+            authority.issue(name, algorithm, ENCRYPTION);
+        }
+        let mut message = authority
+            .openssl("cms -encrypt -binary -in message -outform DER -aes-256-cbc -recip own.pem");
+        // Another cipher, which nobody knows.
+        let number = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2a];
+        let cipher = find_after(&message, &number);
+        message[cipher + 8] = 0x7f;
+        let envelope = Envelope::read(&message).unwrap();
+        let errors = ["own", "other"].map(|name| {
+            let opened = envelope.open(&authority.certificate("own"), &authority.key(name));
+            opened.unwrap_err().to_string()
+        });
+        assert_eq!(errors[0], errors[1]);
+        assert!(errors[0].contains("the cipher"), "{}", errors[0]);
+    }
+}
+
+#[test]
+fn rsa_keys_below_1024_bits_open_nothing() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    authority.sandbox.write("message", MESSAGE);
+    authority.issue("tiny", "RSA -pkeyopt rsa_keygen_bits:768", ENCRYPTION);
+    let message = authority
+        .openssl("cms -encrypt -binary -in message -outform DER -aes-256-cbc -recip tiny.pem");
+    let opened = Envelope::read(&message)
+        .unwrap()
+        .open(&authority.certificate("tiny"), &authority.key("tiny"));
+    let error = opened.unwrap_err().to_string();
+    assert!(error.contains("only 768 bits"), "{error}");
 }
 
 #[test]
@@ -127,7 +295,9 @@ fn messages_with_triple_des_are_opened_with_a_warning() {
         let (certificate, key) = (authority.certificate(name), authority.key(name));
         let envelope = Envelope::read(&message).unwrap();
         assert!(!envelope.is_authenticated(), "{label}");
-        let warning = envelope.outdated().expect(&label).to_string();
+        let warnings = envelope.outdated(&certificate);
+        assert_eq!(warnings.len(), 1, "{label}");
+        let warning = warnings[0].to_string();
         assert!(warning.contains("3DES"), "{warning}");
         let opened = envelope.open(&certificate, &key).expect(&label);
         assert_eq!(opened.as_slice(), MESSAGE, "{label}");
@@ -148,8 +318,11 @@ fn messages_with_triple_des_are_opened_with_a_warning() {
     }
     // What we write never needs the warning.
     for cipher in [Cipher::Authenticated, Cipher::Older] {
-        let message = encrypt(&[recipient(&authority, "RSA")], MESSAGE, cipher).unwrap();
-        assert!(Envelope::read(&message).unwrap().outdated().is_none());
+        let recipient = recipient(&authority, "RSA");
+        let certificate = recipient.certificate().clone();
+        let message = encrypt(&[recipient], MESSAGE, cipher).unwrap();
+        let envelope = Envelope::read(&message).unwrap();
+        assert_eq!(envelope.outdated(&certificate), []);
     }
 }
 

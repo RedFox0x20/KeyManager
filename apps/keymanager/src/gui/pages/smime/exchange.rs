@@ -6,12 +6,13 @@ use crate::gui::pages::parts::FileField;
 use crate::gui::pages::{Shared, finish_work};
 use crate::gui::widgets::{NewPassphrase, SecretInput, primary_button, text_field};
 use crate::gui::worker::{Task, Work};
-use crate::messages::write_file;
+use crate::messages::{printable, write_file};
 use crate::smime::{Stored, store};
 use anyhow::{Context as _, Result};
 use egui::Ui;
 use km_platform::fs::Access;
 use km_platform::paths::Paths;
+use km_x509::inspect;
 use km_x509::pkcs12;
 use km_x509::store::PrivatePart;
 use secrecy::SecretString;
@@ -44,7 +45,14 @@ fn import(
     let contents = pkcs12::read(&Zeroizing::new(data), password)?;
     contents.store(&store(paths), name, passphrase)?;
     activity::record(paths, "Imported a certificate and its key", name);
-    Ok(format!("Stored the certificate as {name}."))
+    let mut text = format!("Stored the certificate as {name}.");
+    if let Some(own) = contents.chain.first() {
+        for outdated in &inspect::certificate(own.der())?.outdated {
+            text.push(' ');
+            text.push_str(&printable(&outdated.to_string()));
+        }
+    }
+    Ok(text)
 }
 
 fn export(

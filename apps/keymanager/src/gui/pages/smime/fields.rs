@@ -3,12 +3,12 @@
 use crate::gui::widgets::SecretInput;
 use crate::gui::worker::Task;
 use crate::messages::{printable, printable_lines};
-use crate::smime::{Outcome, Report, SHA1_ADVICE, Stored, stored, validity};
+use crate::smime::{Outcome, Report, SHA1_ADVICE, SHORT_RSA_ADVICE, Stored, stored, validity};
 use egui::{ComboBox, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_platform::paths::Paths;
-use km_x509::sha1::Sha1;
 use km_x509::store::PrivatePart;
+use km_x509::weak::Weak;
 use secrecy::SecretString;
 
 /// The stored certificates, read in the background.
@@ -132,25 +132,30 @@ impl CertificateField {
     }
 }
 
-/// Lets the user accept SHA-1 for the next check, after one was refused.
+/// Lets the user accept weak signatures for the next check, after one was
+/// refused.
 #[derive(Default)]
-pub struct Sha1Choice(bool);
+pub struct WeakChoice(Weak);
 
-impl Sha1Choice {
-    /// Explains the refusal, and shows the choice.
-    pub fn show(&mut self, ui: &mut Ui) {
-        warning(ui, SHA1_ADVICE);
-        let text = "Accept SHA-1 in the next check, because I know that this is genuine";
-        ui.checkbox(&mut self.0, text);
+impl WeakChoice {
+    /// Explains why a check was refused, and shows the choices that it needs.
+    pub fn show(&mut self, ui: &mut Ui, needs: Weak) {
+        if needs.sha1 {
+            warning(ui, SHA1_ADVICE);
+            let text = "Accept SHA-1 in the next check, because I know that this is genuine";
+            ui.checkbox(&mut self.0.sha1, text);
+        }
+        if needs.short_rsa {
+            warning(ui, SHORT_RSA_ADVICE);
+            let text = "Accept short RSA keys in the next check, because I know that this is \
+                        genuine";
+            ui.checkbox(&mut self.0.short_rsa, text);
+        }
     }
 
     /// Returns the choice, which counts only once.
-    pub fn take(&mut self) -> Sha1 {
-        if std::mem::take(&mut self.0) {
-            Sha1::AllowedOnce
-        } else {
-            Sha1::Refused
-        }
+    pub const fn take(&mut self) -> Weak {
+        std::mem::replace(&mut self.0, Weak::NONE)
     }
 }
 

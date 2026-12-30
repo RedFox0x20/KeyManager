@@ -4,7 +4,7 @@ use super::parts::{
     FileField, Input, KeyList, Keys, SignerField, SigningKey, Source, Subject, collect,
     outdated_notes, output_box, reports,
 };
-use super::smime::Sha1Choice;
+use super::smime::WeakChoice;
 use super::{Page, Shared};
 use crate::activity::record;
 use crate::cards;
@@ -24,6 +24,7 @@ use km_pgp::message::{self, Kind, Sealed, detect};
 use km_platform::fs::Access;
 use km_platform::paths::Paths;
 use km_ssh::signature as ssh_signature;
+use km_x509::weak::Weak;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -58,7 +59,7 @@ pub struct Signing {
     /// What is or was checked: the signature, and the path of the signed file.
     checked: (Subject, String),
     verified: Option<Verified>,
-    sha1: Sha1Choice,
+    weak: WeakChoice,
 }
 
 /// Signs text or a file. The signature of a file goes to a file next to it.
@@ -316,7 +317,7 @@ impl Signing {
                 let paths = shared.paths.clone();
                 let source = self.check.source();
                 let data = (!self.data.is_empty()).then(|| self.data.path());
-                let sha1 = self.sha1.take().is_allowed();
+                let sha1 = self.weak.take().sha1;
                 let work = move || verify(&paths, &source, data, sha1);
                 self.checking = Some(Task::spawn(ui.ctx(), work));
             }
@@ -328,7 +329,7 @@ impl Signing {
             ui.add_space(8.0);
             reports(ui, &verified.reports);
             if verified.reports.iter().any(|report| report.needs_sha1) {
-                self.sha1.show(ui);
+                self.weak.show(ui, Weak::SHA1);
             }
             if let Some(text) = &verified.text {
                 output_box(ui, "This is what was signed", text, shared);

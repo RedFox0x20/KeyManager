@@ -141,14 +141,17 @@ pub fn open_authority(
     open_to_revoke(store, name, passphrase)
 }
 
-/// Fails if new certificates of an authority would be worthless, because it or
-/// one above it was revoked.
+/// Fails if new certificates of an authority would be worthless, because its key
+/// is too short, or because it or one above it was revoked.
 ///
 /// # Errors
 /// Fails also when the certificate or a record cannot be read.
 pub fn check_not_revoked(store: &Store, name: &str) -> Result<(), CertError> {
     let unreadable = |_| CertError::Unreadable("certificate".to_owned());
     let chain = Certificate::read_all(store.get(name)?.chain.as_bytes()).map_err(unreadable)?;
+    if let Some(bits) = chain[0].short_rsa_bits() {
+        return Err(CertError::ShortKey(bits));
+    }
     let known = Trusted::from_store(store)?;
     match known.revocation(&chain[0], &chain, issue::now()) {
         Revocation::Revoked(reason) => Err(CertError::AuthorityRevoked(reason)),

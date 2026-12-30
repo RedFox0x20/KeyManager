@@ -24,6 +24,7 @@ km-x509 = { path = "crates/km-x509" }
 listenfd = "1.0.2"
 
 aes = "0.9"
+aes-kw = { version = "0.3", features = ["zeroize"] }
 anyhow = "1"
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 assert_cmd = "2"

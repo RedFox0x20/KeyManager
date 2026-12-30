@@ -4,7 +4,7 @@ mod examine;
 mod forms;
 mod order;
 
-use super::smime::{Sha1Choice, TrustQuestion, stop_trusting, warning};
+use super::smime::{TrustQuestion, WeakChoice, stop_trusting, warning};
 use super::{Page, Shared, finish_work, parts};
 use crate::certificates::{
     Severity, certificate_parts, is_due, report_lines, request_parts, sentence, state,
@@ -28,9 +28,9 @@ use km_platform::paths::Paths;
 use km_x509::chain::Certificate;
 use km_x509::inspect;
 use km_x509::manage::{self, Kind, Stored};
-use km_x509::sha1::Sha1;
 use km_x509::store::{PrivatePart, Store};
 use km_x509::verify::{Outcome, Report};
+use km_x509::weak::Weak;
 use order::{Order, Progress};
 
 /// Where the certificates are, and where actions are noted.
@@ -76,23 +76,23 @@ struct Checked {
     name: String,
     work: Option<Task<Result<Outcomes>>>,
     report: Option<Outcomes>,
-    sha1: Sha1Choice,
+    weak: WeakChoice,
 }
 
 impl Checked {
-    fn start(ctx: &egui::Context, stored: &Stored, places: &Places, sha1: Sha1) -> Self {
+    fn start(ctx: &egui::Context, stored: &Stored, places: &Places, accepted: Weak) -> Self {
         let (places, chain) = (places.clone(), stored.entry.chain.clone());
         let work = Task::spawn(ctx, move || {
             let chain = inspect::read_certificates(chain.as_bytes())?;
             let (mut check, problem) = certificate_check(&places.paths, chain, &[])?;
-            check.sha1 = sha1;
+            check.accepted = accepted;
             Ok((check.run()?, problem))
         });
         Self {
             name: stored.entry.name.clone(),
             work: Some(work),
             report: None,
-            sha1: Sha1Choice::default(),
+            weak: WeakChoice::default(),
         }
     }
 }
@@ -367,9 +367,7 @@ impl Certificates {
             if let Some(root) = show_report(ui, report) {
                 self.question.ask(root);
             }
-            if report.needs_sha1() {
-                checked.sha1.show(ui);
-            }
+            checked.weak.show(ui, report.needs);
         }
     }
 
@@ -414,13 +412,13 @@ impl Certificates {
         ui.horizontal_wrapped(|ui| {
             let mut button = |symbol, label| ui.button(format!("{symbol}  {label}")).clicked();
             if stored.certificate.is_some() && button(icon::SEAL_CHECK, "Check") {
-                let sha1 = self
+                let accepted = self
                     .checked
                     .as_mut()
                     .filter(|checked| checked.name == stored.entry.name)
-                    .map(|checked| checked.sha1.take())
+                    .map(|checked| checked.weak.take())
                     .unwrap_or_default();
-                self.checked = Some(Checked::start(&ctx, stored, places, sha1));
+                self.checked = Some(Checked::start(&ctx, stored, places, accepted));
             }
             if stored.order.is_some() && button(icon::ARROWS_CLOCKWISE, "Renew") {
                 self.order = Some(Order::renew(stored.clone()));

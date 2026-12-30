@@ -10,9 +10,9 @@ use km_x509::inspect;
 use km_x509::issue::{self, Issuer, Subject, Template, Usage, now};
 use km_x509::manage::{self, NewKey};
 use km_x509::revocation::Reason;
-use km_x509::sha1::Sha1;
 use km_x509::store::Store;
 use km_x509::verify::{Check, Outcome, Problem, Revocation};
+use km_x509::weak::Weak;
 use secrecy::SecretString;
 
 const NAME: &str = "www.example.org";
@@ -482,11 +482,156 @@ fn permission_for_sha1_does_not_cover_revocation_lists() {
             trusted: vec![certificate("root.pem")],
             lists: inspect::read_revocation_lists(&read("crl.pem")).unwrap(),
             time: now(),
-            sha1: Sha1::AllowedOnce,
+            accepted: Weak::SHA1,
             ..Check::default()
         };
         assert_eq!(check.run().unwrap().links[0].revocation, expected, "{hash}");
     }
+}
+
+const SHORT: &str = "RSA -pkeyopt rsa_keygen_bits:1024";
+
+#[test]
+fn permission_for_short_rsa_keys_does_not_cover_revocation_lists() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    openssl_chain(&sandbox, SHORT);
+    sandbox.write("index.txt", "");
+    sandbox.write(
+        "ca.cnf",
+        "[ca]\ndefault_ca=own\n[own]\ndatabase=index.txt\ndefault_crl_days=5\n",
+    );
+    openssl(
+        &sandbox,
+        "ca -config ca.cnf -cert mid.pem -keyfile mid.key -md sha256 -gencrl -out crl.pem",
+    );
+    let read = |name: &str| std::fs::read(sandbox.path().join(name)).unwrap();
+    let certificate = |name| {
+        inspect::read_certificates(&read(name))
+            .unwrap()
+            .swap_remove(0)
+    };
+    let check = Check {
+        chain: vec![certificate("leaf.pem"), certificate("mid.pem")],
+        trusted: vec![certificate("root.pem")],
+        lists: inspect::read_revocation_lists(&read("crl.pem")).unwrap(),
+        time: now(),
+        accepted: Weak::BOTH,
+        ..Check::default()
+    };
+    let report = check.run().unwrap();
+    assert_eq!(report.outcome(), Outcome::Trusted, "{report:?}");
+    assert_eq!(report.links[0].revocation, Revocation::Unknown);
+}
+
+#[test]
+fn weak_chains_count_only_if_the_user_accepts_all_reasons() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    // The hash functions are those of the leaf and of the authority above it.
+    for (kind, hashes, expected) in [
+        (
+            "EC -pkeyopt ec_paramgen_curve:P-384",
+            ["sha1", "sha256"],
+            Some(Weak::SHA1),
+        ),
+        (
+            "EC -pkeyopt ec_paramgen_curve:P-384",
+            ["sha384", "sha1"],
+            Some(Weak::SHA1),
+        ),
+        (SHORT, ["sha256", "sha512"], Some(Weak::SHORT_RSA)),
+        (SHORT, ["sha1", "sha256"], Some(Weak::BOTH)),
+        (SHORT, ["sha256", "sha1"], Some(Weak::BOTH)),
+        (SHORT, ["md5", "sha256"], None),
+        (
+            "RSA -pkeyopt rsa_keygen_bits:768",
+            ["sha256", "sha256"],
+            None,
+        ),
+    ] {
+        let sandbox = Sandbox::new();
+        openssl_chain(&sandbox, kind);
+        for (name, issuer, section, hash) in [
+            ("mid", "root", "ca", hashes[1]),
+            ("leaf", "mid", "leaf", hashes[0]),
+        ] {
+            openssl(
+                &sandbox,
+                &format!(
+                    "x509 -req -in {name}.csr -CA {issuer}.pem -CAkey {issuer}.key -days 9 \
+                     -{hash} -extfile ext -extensions {section} -out {name}.pem"
+                ),
+            );
+        }
+        let read = |name: &str| {
+            let text = std::fs::read(sandbox.path().join(name)).unwrap();
+            inspect::read_certificates(&text).unwrap().swap_remove(0)
+        };
+        let run = |leaf: Vec<u8>, accepted| {
+            let check = Check {
+                chain: vec![leaf, read("mid.pem")],
+                trusted: vec![read("root.pem")],
+                time: now(),
+                accepted,
+                ..Check::default()
+            };
+            check.run().unwrap()
+        };
+        for accepted in [Weak::NONE, Weak::SHA1, Weak::SHORT_RSA, Weak::BOTH] {
+            let report = run(read("leaf.pem"), accepted);
+            let label = format!("{kind} {hashes:?} {accepted:?}: {report:?}");
+            if expected.is_some_and(|weak| weak.without(accepted).is_none()) {
+                assert_eq!(report.outcome(), Outcome::Trusted, "{label}");
+                assert!(!report.outdated.is_empty(), "{label}");
+                assert_eq!(report.needs, Weak::NONE, "{label}");
+            } else {
+                assert_eq!(report.outcome(), Outcome::Invalid, "{label}");
+                assert_eq!(report.needs, expected.unwrap_or_default(), "{label}");
+            }
+            // The last byte belongs to the signature.
+            let mut changed = read("leaf.pem");
+            *changed.last_mut().unwrap() ^= 1;
+            let report = run(changed, accepted);
+            assert_eq!(report.outcome(), Outcome::Invalid, "{label}");
+            assert_eq!(report.needs, Weak::NONE, "{label}");
+        }
+    }
+}
+
+#[test]
+fn authorities_with_short_rsa_keys_issue_nothing() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let store = Store::new(sandbox.path().join("store"));
+    openssl(&sandbox, &format!("genpkey -algorithm {SHORT} -out ca.key"));
+    openssl(
+        &sandbox,
+        "req -x509 -new -key ca.key -subj /CN=Root -addext keyUsage=critical,keyCertSign \
+         -days 9 -out ca.pem",
+    );
+    let text = |name: &str| std::fs::read_to_string(sandbox.path().join(name)).unwrap();
+    let key = manage::read_key(&text("ca.key"), None).unwrap();
+    let certificates = inspect::read_certificates(text("ca.pem").as_bytes()).unwrap();
+    manage::import(&store, "ca", certificates, Some(&key), None).unwrap();
+    let error = manage::open_authority(&store, "ca", None).err().unwrap();
+    assert!(error.to_string().contains("only 1024 bits"), "{error}");
+
+    // Nobody gets a new certificate for such a key either.
+    openssl(
+        &sandbox,
+        "req -new -key ca.key -subj /CN=Theirs -out theirs.csr",
+    );
+    let request = inspect::read_request(text("theirs.csr").as_bytes()).unwrap();
+    let issuer = authority(&store, CertAlgorithm::default());
+    let allowed = template(&["b.example.org"], Usage::Server);
+    let error = issuer.issue_for_request(&allowed, &request).unwrap_err();
+    assert!(error.to_string().contains("only 1024 bits"), "{error}");
 }
 
 #[test]
