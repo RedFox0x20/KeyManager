@@ -4,6 +4,7 @@
 pub mod card;
 pub mod certificate;
 pub mod edit;
+mod elgamal;
 pub mod gnupg;
 pub mod info;
 pub mod key;

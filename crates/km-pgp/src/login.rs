@@ -54,6 +54,8 @@ fn public(params: &PublicParams) -> Option<KeyData> {
             }
             _ => None,
         },
+        // SSH has given these up.
+        Numbers::Dsa { .. } | Numbers::Elgamal { .. } => None,
     }
 }
 

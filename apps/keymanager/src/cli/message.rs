@@ -10,17 +10,20 @@ use crate::cards;
 use crate::contacts::{Advice, open_book};
 use crate::messages::{
     DEFAULT_NAMESPACE, KnownKeys, Outcome, Report, can_sign_somehow, forged, keys_for, overall,
-    printable, quantum_warning, with_extension, without_extension, write_file,
+    printable, quantum_warning, read_secret, with_extension, without_extension, write_file,
 };
-use anyhow::{Context as _, Result, bail};
+use crate::{outdated_pgp, through_gnupg};
+use anyhow::{Context as _, Result, anyhow, bail};
 use clap::Args;
 use km_agent::policy::Purpose;
+use km_core::outdated::Outdated;
 use km_hardware::fido::Prompts;
+use km_pgp::gnupg::{Form, GnupgKey};
 use km_pgp::key::KeyError;
 use km_pgp::message::{
     self, Kind, MessageError, Opener, Options, Recipient, Sealed, Signer, detect,
 };
-use km_pgp::store::{KeyEntry, KeyStore};
+use km_pgp::store::{KeyEntry, KeyStore, StoreError};
 use km_platform::fs::Access;
 use km_ssh::signature as ssh_signature;
 use km_ssh::store::{KeyStore as SshKeyStore, PrivatePart};
@@ -52,8 +55,9 @@ pub struct Target {
 pub struct Sign {
     /// The file, or `-` for standard input
     file: PathBuf,
-    /// OpenPGP key: fingerprint, key ID or a part of the name
-    #[arg(long, value_name = "KEY")]
+    /// OpenPGP key: fingerprint, key ID or a part of the name. GnuPG signs if only
+    /// GnuPG has the key
+    #[arg(short = 'u', long, value_name = "KEY")]
     key: Option<String>,
     /// Sign with this SSH key instead
     #[arg(long, value_name = "NAME", conflicts_with_all = ["key", "clear_text"])]
@@ -121,7 +125,8 @@ pub struct Encrypt {
 pub struct Decrypt {
     /// The file, or `-` for standard input
     file: PathBuf,
-    /// Use this OpenPGP key instead of looking for the right one
+    /// Use this OpenPGP key instead of looking for the right one. GnuPG decrypts if
+    /// only GnuPG has the key
     #[arg(long, value_name = "KEY")]
     key: Option<String>,
     /// Read the password of the message from the first line of a file
@@ -139,6 +144,35 @@ struct Written<'a> {
     output: &'a Path,
     #[serde(skip_serializing_if = "Option::is_none")]
     signatures: Option<&'a [Report]>,
+    /// What is outdated about the key that was used.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<Outdated>,
+    /// Whether GnuPG did the work, and not this program.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    by_gnupg: bool,
+}
+
+/// A file, or standard input, which can be read only once.
+enum Again<'a> {
+    File(&'a Path),
+    Read(Zeroizing<Vec<u8>>),
+}
+
+impl<'a> Again<'a> {
+    fn new(path: &'a Path) -> Result<Self> {
+        Ok(if is_stream(path) {
+            Self::Read(read_secret(open(path)?)?)
+        } else {
+            Self::File(path)
+        })
+    }
+
+    fn open(&self) -> Result<Box<dyn Input + '_>> {
+        match self {
+            Self::File(path) => open(path),
+            Self::Read(data) => Ok(Box::new(&data[..])),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -220,17 +254,104 @@ pub(super) fn say_where(
 ) -> Result<()> {
     let Some(output) = file else { return Ok(()) };
     let text = format!("{}\n", output.display());
-    cx.out.print(Written { output, signatures }, &text)
+    let written = Written {
+        output,
+        signatures,
+        warnings: Vec::new(),
+        by_gnupg: false,
+    };
+    cx.out.print(written, &text)
+}
+
+/// Like [`say_where`], and tells about the key and who did the work.
+fn finish(
+    file: Option<&Path>,
+    signatures: Option<&[Report]>,
+    used: Used,
+    cx: &Context,
+) -> Result<()> {
+    if let Some(note) = used.by_gnupg {
+        cx.message(note);
+    }
+    warn(&used.warnings, cx);
+    let Some(output) = file else { return Ok(()) };
+    let text = format!("{}\n", output.display());
+    let written = Written {
+        output,
+        signatures,
+        warnings: used.warnings,
+        by_gnupg: used.by_gnupg.is_some(),
+    };
+    cx.out.print(written, &text)
+}
+
+/// What there is to say about a key after its use.
+#[derive(Default)]
+struct Used {
+    warnings: Vec<Outdated>,
+    /// How to say that GnuPG did the work, if it did.
+    by_gnupg: Option<&'static str>,
+}
+
+impl Used {
+    fn in_gnupg(key: &GnupgKey, note: &'static str) -> Self {
+        Self {
+            warnings: through_gnupg::outdated(key),
+            by_gnupg: Some(note),
+        }
+    }
+}
+
+/// Shows warnings about old algorithms.
+pub(super) fn warn(list: &[Outdated], cx: &Context) {
+    for outdated in list {
+        cx.message(&printable(&outdated.to_string()));
+    }
+}
+
+/// Asks for the passphrase of a key in GnuPG, unless GnuPG remembers it.
+fn unlock_gnupg<T>(
+    key: &GnupgKey,
+    source: &Source,
+    cx: &Context,
+    work: impl FnMut(Option<&SecretString>) -> Result<T>,
+) -> Result<T> {
+    let text = format!("Passphrase of {} in GnuPG: ", printable(key.name()));
+    let ask = || passphrase::ask(&text, cx.batch);
+    through_gnupg::unlock(source.given()?.as_ref(), ask, work)
+}
+
+/// Finds a key that the user named. GnuPG is asked if we lack its secret.
+fn find_somewhere(
+    keys: &KeyStore,
+    query: &str,
+    cx: &Context,
+) -> Result<Result<KeyEntry, GnupgKey>> {
+    let found = keys.find(query);
+    match found {
+        Ok(key) if key.has_secret() => return Ok(Ok(key)),
+        Ok(_) | Err(StoreError::NotFound(_)) => {}
+        Err(error) => return Err(error.into()),
+    }
+    if let Some(key) = through_gnupg::find(&cx.paths, query)? {
+        return Ok(Err(key));
+    }
+    let missing = |error: StoreError| through_gnupg::explain_missing(error.into());
+    found.map(Ok).map_err(missing)
 }
 
 /// The key to sign with: the one asked for, or the only one there is.
-fn signing_key(keys: &KeyStore, query: Option<&str>) -> Result<KeyEntry> {
+fn signing_key(
+    keys: &KeyStore,
+    query: Option<&str>,
+    cx: &Context,
+) -> Result<Result<KeyEntry, GnupgKey>> {
     if let Some(query) = query {
-        return Ok(keys.find(query)?);
+        return find_somewhere(keys, query, cx);
     }
     let mut own = keys.list()?.keys.into_iter().filter(can_sign_somehow);
     match (own.next(), own.next()) {
-        (Some(key), None) => Ok(key),
+        (Some(key), None) => Ok(Ok(key)),
         (None, _) => {
             bail!("there is no key to sign with; create one with `keymanager pgp generate`")
         }
@@ -257,11 +378,46 @@ fn signer(keys: &KeyStore, key: &KeyEntry, source: &Source, cx: &Context) -> Res
     Ok(signer)
 }
 
+/// Signs with an OpenPGP key.
+fn sign_pgp(args: &Sign, cx: &Context) -> Result<(String, Used)> {
+    let read_text = || {
+        String::from_utf8(read(&args.file)?).context("only text can be signed with --clear-text")
+    };
+    let keys = KeyStore::new(cx.paths.openpgp());
+    let key = match signing_key(&keys, args.key.as_deref(), cx)? {
+        Ok(key) => key,
+        Err(key) => {
+            let gnupg = through_gnupg::required(&cx.paths)?;
+            let (form, data) = if args.clear_text {
+                let text = Zeroizing::new(read_text()?.into_bytes());
+                (Form::ClearText, Again::Read(text))
+            } else {
+                (Form::Separate, Again::new(&args.file)?)
+            };
+            let signature = unlock_gnupg(&key, &args.source, cx, |passphrase| {
+                Ok(gnupg.sign(&key.fingerprint, form, passphrase, data.open()?)?)
+            })?;
+            return Ok((signature, Used::in_gnupg(&key, through_gnupg::SIGNED)));
+        }
+    };
+    let signer = signer(&keys, &key, &args.source, cx)?;
+    let used = Used {
+        warnings: outdated_pgp::of_parts(&key, &[signer.part()]),
+        by_gnupg: None,
+    };
+    let signature = if args.clear_text {
+        message::sign_text(&signer, &read_text()?)?
+    } else {
+        message::sign(&signer, open(&args.file)?)?
+    };
+    Ok((signature, used))
+}
+
 pub fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
     let usual = if args.ssh_key.is_some() { "sig" } else { "asc" };
     let usual = with_extension(&args.file, usual);
     let target = args.target.file(&args.file, Some(usual), cx)?;
-    let signature = if let Some(name) = &args.ssh_key {
+    let (signature, used) = if let Some(name) = &args.ssh_key {
         let keys = SshKeyStore::new(cx.paths.ssh());
         let passphrase = match keys.get(name)?.private {
             PrivatePart::Encrypted => {
@@ -272,25 +428,17 @@ pub fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
         };
         let key = keys.load(name, passphrase.as_ref())?;
         let prompts = || Ok(Prompts::Terminal);
-        cards::sign_ssh(&key, &args.namespace, open(&args.file)?, prompts)?
+        let signature = cards::sign_ssh(&key, &args.namespace, open(&args.file)?, prompts)?;
+        (signature, Used::default())
     } else {
-        let keys = KeyStore::new(cx.paths.openpgp());
-        let key = signing_key(&keys, args.key.as_deref())?;
-        let signer = signer(&keys, &key, &args.source, cx)?;
-        if args.clear_text {
-            let text = String::from_utf8(read(&args.file)?)
-                .context("only text can be signed with --clear-text")?;
-            message::sign_text(&signer, &text)?
-        } else {
-            message::sign(&signer, open(&args.file)?)?
-        }
+        sign_pgp(args, cx)?
     };
     let file = target.as_deref();
     args.target.write(file, Access::Default, cx, |output| {
         Ok(output.write_all(signature.as_bytes())?)
     })?;
     record(&cx.paths, "Signed", &args.file.display().to_string());
-    say_where(file, None, cx)?;
+    finish(file, None, used, cx)?;
     Ok(Exit::Success)
 }
 
@@ -323,11 +471,11 @@ pub fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
                 contents.extend_from_slice(text.as_bytes());
                 reports
             } else {
-                let sealed = Sealed::read(input)?;
-                if sealed.is_encrypted() {
+                let data = read_secret(input)?;
+                if Sealed::read(&data[..])?.is_encrypted() {
                     bail!("this message is encrypted; use `keymanager decrypt`");
                 }
-                known.open(sealed, &[], &[], &mut *contents)?
+                known.open_signed(&data, &mut contents)?
             };
             if let Some(output) = &args.target.output {
                 if overall(&reports) == Outcome::Invalid {
@@ -407,7 +555,7 @@ pub fn encrypt(args: &Encrypt, cx: &Context) -> Result<Exit> {
         .target
         .file(&args.file, Some(with_extension(&args.file, "pgp")), cx)?;
     let file = target.as_deref();
-    let mut recipients = Vec::new();
+    let (mut recipients, mut warnings) = (Vec::new(), Vec::new());
     let contacts = open_book(&cx.paths)?;
     for query in &args.recipients {
         let key = keys.find(query)?;
@@ -415,6 +563,11 @@ pub fn encrypt(args: &Encrypt, cx: &Context) -> Result<Exit> {
             cx.message(&format!("note: {note}"));
         }
         recipients.push(Recipient::new(&keys.public_key(&key.info.fingerprint)?)?);
+        for mut outdated in outdated_pgp::of_key(&key) {
+            let name = printable(key.info.name());
+            outdated.what = format!("Key of {name}: {}", outdated.what);
+            warnings.push(outdated);
+        }
     }
     if recipients.is_empty() && !args.password && args.password_file.is_none() {
         // Before asking for the passphrase of the signing key.
@@ -423,6 +576,10 @@ pub fn encrypt(args: &Encrypt, cx: &Context) -> Result<Exit> {
     if let Some(warning) = quantum_warning(&recipients) {
         cx.message(&format!("warning: {warning}"));
     }
+    let mut used = Used {
+        warnings,
+        by_gnupg: None,
+    };
     let mut passwords = Vec::new();
     if let Some(file) = &args.password_file {
         passwords.push(passphrase::read_file(file)?);
@@ -430,7 +587,18 @@ pub fn encrypt(args: &Encrypt, cx: &Context) -> Result<Exit> {
         passwords.push(passphrase::ask_new(cx.batch)?);
     }
     let signer = match &args.sign {
-        Some(query) => Some(signer(&keys, &keys.find(query)?, &args.source, cx)?),
+        Some(query) => {
+            let Ok(key) = find_somewhere(&keys, query, cx)? else {
+                bail!(
+                    "only GnuPG has the key `{query}`; sign the file with `keymanager sign` first, \
+                     and then encrypt the result"
+                );
+            };
+            let signer = signer(&keys, &key, &args.source, cx)?;
+            used.warnings
+                .extend(outdated_pgp::of_parts(&key, &[signer.part()]));
+            Some(signer)
+        }
         None => None,
     };
     let options = Options {
@@ -446,7 +614,7 @@ pub fn encrypt(args: &Encrypt, cx: &Context) -> Result<Exit> {
         Ok(message::encrypt(&options, input, output)?)
     })?;
     record(&cx.paths, "Encrypted", &args.file.display().to_string());
-    say_where(file, None, cx)?;
+    finish(file, None, used, cx)?;
     Ok(Exit::Success)
 }
 
@@ -493,6 +661,25 @@ fn find_hidden_opener(
         MessageError::Key(KeyError::WrongPassphrase)
     }
     .into())
+}
+
+/// Finds the key in GnuPG that has to open the message, because we lack it.
+fn find_in_gnupg(
+    args: &Decrypt,
+    sealed: &Sealed<'_>,
+    keys: &KeyStore,
+    cx: &Context,
+) -> Result<Option<GnupgKey>> {
+    if args.password_file.is_some() {
+        return Ok(None);
+    }
+    if let Some(query) = &args.key {
+        return Ok(find_somewhere(keys, query, cx)?.err());
+    }
+    if keys_for(sealed, keys)?.is_empty() {
+        return through_gnupg::opener(&cx.paths, sealed);
+    }
+    Ok(None)
 }
 
 /// Finds a key that opens the message, or asks for its password.
@@ -555,7 +742,26 @@ fn find_opener(
             .existing("Password of the message: ", cx.batch)?;
         return Ok((Vec::new(), vec![password]));
     }
-    bail!("you do not have a key that opens this message")
+    Err(through_gnupg::explain_missing(anyhow!(
+        "you do not have a key that opens this message"
+    )))
+}
+
+/// What is outdated about the user's keys that the message is encrypted for.
+fn outdated_openers(
+    sealed: &Sealed<'_>,
+    keys: &KeyStore,
+    openers: &[Opener],
+) -> Result<Vec<Outdated>> {
+    let mut warnings = Vec::new();
+    if openers.is_empty() {
+        return Ok(warnings);
+    }
+    for key in keys.list()?.keys.iter().filter(|key| key.has_secret()) {
+        let parts = sealed.named_parts(&keys.public_key(&key.info.fingerprint)?);
+        warnings.extend(outdated_pgp::of_parts(key, &parts));
+    }
+    Ok(warnings)
 }
 
 pub fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
@@ -564,33 +770,59 @@ pub fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
         .file(&args.file, without_extension(&args.file), cx)?;
     let file = target.as_deref();
     let known = KnownKeys::load(&cx.paths, None)?;
-    let sealed = Sealed::read(open(&args.file)?)?;
+    let input = if through_gnupg::gnupg(&cx.paths).is_some() {
+        // It may have to read the message as well.
+        Again::new(&args.file)?
+    } else {
+        Again::File(&args.file)
+    };
+    let sealed = Sealed::read(input.open()?)?;
     if !sealed.is_encrypted() {
         bail!("this message is only signed; use `keymanager verify --output FILE`");
     }
     let keys = KeyStore::new(cx.paths.openpgp());
-    let (openers, passwords) = find_opener(args, &sealed, &keys, cx)?;
-    let reports = args.target.write(file, Access::Private, cx, |mut output| {
-        let reports = known
-            .open(sealed, &openers, &passwords, &mut output)
-            .map_err(|error| match error.downcast_ref() {
-                Some(MessageError::CannotOpen) if !passwords.is_empty() => {
-                    PassphraseError::Wrong.into()
-                }
-                _ => error,
-            })?;
-        if let Some(report) = forged(&reports) {
-            return Err(BadSignature(report.summary.clone()).into());
-        }
-        Ok(reports)
-    })?;
+    let write = |open: &mut dyn FnMut(&mut dyn Write) -> Result<Vec<Report>>| {
+        args.target.write(file, Access::Private, cx, |output| {
+            let reports = open(output)?;
+            if let Some(report) = forged(&reports) {
+                return Err(BadSignature(report.summary.clone()).into());
+            }
+            Ok(reports)
+        })
+    };
+    let (reports, used) = if let Some(key) = find_in_gnupg(args, &sealed, &keys, cx)? {
+        // Each try has a file of its own, so nothing of a failed one can stay.
+        let reports = unlock_gnupg(&key, &args.source, cx, |passphrase| {
+            write(&mut |mut output| known.open_with_gnupg(passphrase, input.open()?, &mut output))
+        })?;
+        (reports, Used::in_gnupg(&key, through_gnupg::DECRYPTED))
+    } else {
+        let (openers, passwords) = find_opener(args, &sealed, &keys, cx)?;
+        let used = Used {
+            warnings: outdated_openers(&sealed, &keys, &openers)?,
+            by_gnupg: None,
+        };
+        let mut sealed = Some(sealed);
+        let reports = write(&mut |mut output| {
+            let sealed = sealed.take().context("the message was already read")?;
+            known
+                .open(sealed, &openers, &passwords, &mut output)
+                .map_err(|error| match error.downcast_ref() {
+                    Some(MessageError::CannotOpen) if !passwords.is_empty() => {
+                        PassphraseError::Wrong.into()
+                    }
+                    _ => error,
+                })
+        })?;
+        (reports, used)
+    };
     record(&cx.paths, "Decrypted", &args.file.display().to_string());
     if reports.is_empty() {
         cx.message("The message is not signed, so anyone could have written it.");
     } else {
         cx.message(describe(&reports).trim_end());
     }
-    say_where(file, Some(&reports), cx)?;
+    finish(file, Some(&reports), used, cx)?;
     let is_invalid = |report: &Report| report.outcome == Outcome::Invalid;
     Ok(if reports.iter().any(is_invalid) {
         Exit::BadSignature

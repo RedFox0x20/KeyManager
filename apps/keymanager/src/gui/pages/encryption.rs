@@ -1,8 +1,8 @@
 //! Encrypting for people or with a password, and decrypting.
 
 use super::parts::{
-    Input, KeyList, Keys, SignerField, SigningKey, Source, Subject, collect, output_box,
-    recipient_box, reports, unverified_notes,
+    Input, KeyList, Keys, SignerField, SigningKey, Source, Subject, collect, gnupg_passphrase,
+    outdated_notes, output_box, recipient_box, reports, unverified_notes,
 };
 use super::{Page, Shared};
 use crate::activity::record;
@@ -18,10 +18,12 @@ use crate::gui::worker::Task;
 use crate::messages::{
     KnownKeys, Report, forged, keys_for, printable, with_extension, without_extension, write_file,
 };
+use crate::{outdated_pgp, through_gnupg};
 use anyhow::{Context as _, Result, bail};
 use egui::Ui;
 use km_core::algorithm::Strength;
-use km_pgp::info::{Status, now};
+use km_pgp::gnupg::GnupgKey;
+use km_pgp::info::{Status, is_elgamal, now};
 use km_pgp::message::{self, MessageError, Options, Recipient, Sealed};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::fs::Access;
@@ -58,6 +60,8 @@ struct Candidate {
 enum Need {
     /// One of these keys; several if the message does not say which one.
     Key(Vec<Candidate>),
+    /// This key, which only GnuPG has.
+    Gnupg(GnupgKey),
     Password,
 }
 
@@ -188,10 +192,37 @@ fn find_need(paths: &Paths, source: &Source) -> Result<Need> {
     let candidates = candidates.collect::<Result<Vec<_>>>()?;
     if !candidates.is_empty() {
         Ok(Need::Key(candidates))
+    } else if let Some(key) = through_gnupg::opener(paths, &sealed)? {
+        Ok(Need::Gnupg(key))
     } else if sealed.accepts_password() {
         Ok(Need::Password)
     } else {
-        bail!("you do not have a key that opens this message")
+        let missing = anyhow::anyhow!("you do not have a key that opens this message");
+        Err(through_gnupg::explain_missing(missing))
+    }
+}
+
+/// What opens a message.
+enum With {
+    Key(String),
+    Gnupg,
+    Password,
+}
+
+/// Lets GnuPG open a message.
+fn open_with_gnupg(
+    known: &KnownKeys,
+    source: &Source,
+    passphrase: Option<&SecretString>,
+    mut output: &mut dyn Write,
+) -> Result<Vec<Report>> {
+    match source {
+        Source::Text(text) => known.open_with_gnupg(passphrase, text.as_bytes(), &mut output),
+        Source::File(file) => {
+            let input =
+                File::open(file).with_context(|| format!("cannot read {}", file.display()))?;
+            known.open_with_gnupg(passphrase, input, &mut output)
+        }
     }
 }
 
@@ -199,26 +230,31 @@ fn find_need(paths: &Paths, source: &Source) -> Result<Need> {
 fn decrypt(
     paths: &Paths,
     source: &Source,
-    key: Option<&str>,
+    with: &With,
     unlock: Unlock,
     replace: bool,
 ) -> Result<Decrypted> {
     let known = KnownKeys::load(paths, None)?;
     let sealed = read(source)?;
-    let (openers, passwords) = match key {
-        Some(id) => (vec![unlock.opener(paths, id, &sealed)?], Vec::new()),
-        None => (Vec::new(), unlock.passphrase.into_iter().collect()),
+    let (openers, passwords) = match with {
+        With::Key(id) => (vec![unlock.opener(paths, id, &sealed)?], Vec::new()),
+        With::Gnupg | With::Password => (Vec::new(), unlock.passphrase.into_iter().collect()),
     };
-    let open = |output: &mut dyn Write| -> Result<Vec<Report>> {
-        let mut output = output;
-        let reports = known
+    let open_here = |mut output: &mut dyn Write| {
+        known
             .open(sealed, &openers, &passwords, &mut output)
             .map_err(|error| match error.downcast_ref() {
-                Some(MessageError::CannotOpen) if key.is_none() => {
+                Some(MessageError::CannotOpen) if matches!(with, With::Password) => {
                     anyhow::anyhow!("the password is wrong")
                 }
                 _ => error,
-            })?;
+            })
+    };
+    let open = |output: &mut dyn Write| -> Result<Vec<Report>> {
+        let reports = match with {
+            With::Gnupg => open_with_gnupg(&known, source, passwords.first(), output)?,
+            With::Key(_) | With::Password => open_here(output)?,
+        };
         if let Some(report) = forged(&reports) {
             bail!("{} The contents are not shown.", report.summary);
         }
@@ -249,7 +285,8 @@ fn decrypt(
 fn can_receive(key: &KeyEntry) -> bool {
     key.info.status(now()) == Status::Valid
         && key.info.subkeys.iter().any(|subkey| {
-            subkey.encrypts && !subkey.revoked && subkey.expires.is_none_or(|time| time > now())
+            let can_encrypt = subkey.encrypts && !is_elgamal(subkey.algorithm_number);
+            can_encrypt && !subkey.revoked && subkey.expires.is_none_or(|time| time > now())
         })
 }
 
@@ -370,6 +407,11 @@ impl Encryption {
                 }
             });
         unverified_notes(ui, self.recipients.iter().map(|id| advice(id)));
+        for key in &keys.pgp {
+            if self.recipients.contains(&key.info.fingerprint) {
+                outdated_notes(ui, outdated_pgp::of_key(key));
+            }
+        }
         let weak = keys.pgp.iter().any(|key| {
             self.recipients.contains(&key.info.fingerprint)
                 && !key.info.strength.is_some_and(Strength::is_quantum_safe)
@@ -502,7 +544,7 @@ impl Encryption {
     fn decrypt_card(&mut self, ui: &mut Ui, shared: &mut Shared) {
         self.sealed.show(ui, "Encrypted text or file", shared);
         self.update_need(ui, &shared.paths);
-        let mut key = None;
+        let mut with = With::Password;
         let mut on_card = None;
         let mut ready = false;
         match self.need.as_ref().map(|(_, task)| task) {
@@ -529,7 +571,8 @@ impl Encryption {
                 else {
                     return;
                 };
-                key = Some(entry.info.fingerprint.clone());
+                with = With::Key(entry.info.fingerprint.clone());
+                outdated_notes(ui, outdated_pgp::of_key(entry));
                 let name = printable(entry.info.name());
                 if let Some(found) = place.as_ref().filter(|_| !in_agent) {
                     ui.label(format!("Opens with the key of {name}."));
@@ -542,6 +585,12 @@ impl Encryption {
                     ui.label(format!("Opens with the key of {name}."));
                     ready = true;
                 }
+            }
+            Some(Task::Done(Ok(Need::Gnupg(key)))) => {
+                gnupg_passphrase(ui, key, &mut self.secret);
+                outdated_notes(ui, through_gnupg::outdated(key));
+                with = With::Gnupg;
+                ready = true;
             }
             Some(Task::Done(Ok(Need::Password))) => {
                 self.secret.show(ui, "Password of the message");
@@ -565,7 +614,7 @@ impl Encryption {
                 };
                 let replace = self.replace_opened;
                 self.decrypting = Some(Task::spawn(ui.ctx(), move || {
-                    let decrypted = decrypt(&paths, &source, key.as_deref(), unlock, replace)?;
+                    let decrypted = decrypt(&paths, &source, &with, unlock, replace)?;
                     record(&paths, "Decrypted", &source.describe());
                     Ok(decrypted)
                 }));

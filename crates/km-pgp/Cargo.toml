@@ -12,17 +12,18 @@ workspace = true
 [dependencies]
 km-core.workspace = true
 km-platform.workspace = true
+crypto-bigint.workspace = true
 pgp.workspace = true
 elliptic-curve.workspace = true
 rand.workspace = true
 secrecy.workspace = true
 sha1.workspace = true
 ssh-key.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 x25519-dalek.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 signature.workspace = true
-tempfile.workspace = true
 km-testkit.workspace = true

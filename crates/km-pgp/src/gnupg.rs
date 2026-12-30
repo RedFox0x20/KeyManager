@@ -1,6 +1,13 @@
 //! Exchanging keys with GnuPG through its own program.
 
-use km_platform::tools::background_command;
+mod work;
+
+pub use work::{Belief, Form, Judged};
+
+use crate::info::outdated;
+use crate::store::{is_key_id, key_digits};
+use km_core::outdated::Outdated;
+use km_platform::tools::{background_command, find_program};
 use secrecy::{ExposeSecret, SecretString};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -18,6 +25,48 @@ pub enum GnupgError {
     /// The program reported an error.
     #[error("GnuPG reported: {0}")]
     Failed(String),
+    /// The settings of GnuPG ask for it.
+    #[error(
+        "GnuPG signed with a hash algorithm that is no longer secure, so the signature was \
+         discarded; remove `digest-algo` from its settings"
+    )]
+    BrokenHash,
+}
+
+impl GnupgError {
+    fn from_start(error: io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::NotFound => Self::NotInstalled,
+            _ => error.into(),
+        }
+    }
+}
+
+/// The primary key or a subkey in the keyring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+// A key can have any combination of these, so there is no state that a check
+// could forget.
+#[expect(clippy::struct_excessive_bools, reason = "independent facts")]
+pub struct GnupgPart {
+    /// Fingerprint in upper case hexadecimal digits.
+    pub fingerprint: String,
+    /// Number of the algorithm in the OpenPGP standard.
+    pub algorithm: u8,
+    /// Size of the key.
+    pub bits: Option<u32>,
+    /// The curve, if the algorithm has one.
+    pub curve: Option<String>,
+    /// The name of the file with the secret.
+    keygrip: String,
+    /// Whether GnuPG has the secret, or knows the card that has it. Only
+    /// [`Gnupg::own_keys`] finds this out.
+    pub secret: bool,
+    /// Whether the part makes signatures.
+    pub signs: bool,
+    /// Whether messages can be encrypted to it.
+    pub encrypts: bool,
+    /// Whether GnuPG considers the part revoked, expired or invalid.
+    pub unusable: bool,
 }
 
 /// A key in the user's GnuPG keyring.
@@ -34,6 +83,51 @@ pub struct GnupgKey {
     /// Whether somebody decided how far to trust the owner of the key, be it
     /// fully or not at all.
     pub owner_judged: bool,
+    /// The primary key, and then the subkeys.
+    pub parts: Vec<GnupgPart>,
+}
+
+impl GnupgKey {
+    /// The main name on the key.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.user_ids.first().map_or("(no name)", |name| name)
+    }
+
+    /// Whether the key can sign now.
+    #[must_use]
+    pub fn can_sign(&self) -> bool {
+        let mut parts = self.parts.iter();
+        !self.unusable && parts.any(|part| part.signs && part.secret && !part.unusable)
+    }
+
+    /// Whether the key opens messages for this key ID. Old messages stay readable
+    /// after a key has expired.
+    #[must_use]
+    pub fn opens(&self, id: &str) -> bool {
+        let mut parts = self.parts.iter();
+        parts.any(|part| part.secret && is_key_id(&part.fingerprint, id))
+    }
+
+    /// Whether a fingerprint, a key ID or a part of the name means this key.
+    #[must_use]
+    pub fn matches(&self, query: &str) -> bool {
+        if let Some(digits) = key_digits(query) {
+            let mut parts = self.parts.iter();
+            return parts.any(|part| is_key_id(&part.fingerprint, &digits));
+        }
+        let query = query.trim().to_lowercase();
+        let mut names = self.user_ids.iter();
+        !query.is_empty() && names.any(|name| name.to_lowercase().contains(&query))
+    }
+
+    /// What is outdated about the parts that are in use.
+    #[must_use]
+    pub fn outdated(&self) -> Vec<Outdated> {
+        let parts = self.parts.iter().filter(|part| !part.unusable);
+        let found = parts.filter_map(|p| outdated(p.algorithm, p.bits, p.curve.as_deref()));
+        crate::info::distinct(found)
+    }
 }
 
 /// Where GnuPG has its agent.
@@ -98,15 +192,20 @@ impl Gnupg {
         result
     }
 
+    /// Where GnuPG keeps its files. They need not exist.
+    fn directory(&self) -> Result<PathBuf, GnupgError> {
+        if let Some(home) = &self.home {
+            return Ok(home.clone());
+        }
+        let home = self.configuration(&["--list-dirs", "homedir"])?;
+        Ok(PathBuf::from(unescape_percent(home.trim_end())))
+    }
+
     fn uses_key_service(&self) -> bool {
-        let home = match &self.home {
-            Some(home) => Some(home.clone()),
-            None => self
-                .configuration(&["--list-dirs", "homedir"])
-                .ok()
-                .map(|home| PathBuf::from(home.trim_end())),
-        };
-        let settings = home.map(|home| std::fs::read_to_string(home.join("common.conf")));
+        let settings = self
+            .directory()
+            .ok()
+            .map(|home| std::fs::read_to_string(home.join("common.conf")));
         settings.is_some_and(|text| {
             text.is_ok_and(|text| text.lines().any(|line| line.trim() == "use-keyboxd"))
         })
@@ -132,7 +231,7 @@ impl Gnupg {
         let find = |text: &str, name: &str, field| {
             let mut lines = text.lines().map(|line| line.split(':'));
             let mut line = lines.find(|line| line.clone().next() == Some(name))?;
-            Some(PathBuf::from(unescape_path(line.nth(field)?)))
+            Some(PathBuf::from(unescape_percent(line.nth(field)?)))
         };
         let place = || {
             Some(AgentPlace {
@@ -162,10 +261,7 @@ impl Gnupg {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::NotFound => GnupgError::NotInstalled,
-                _ => error.into(),
-            })?;
+            .map_err(GnupgError::from_start)?;
         // Written from another thread: GnuPG may answer before it has read all.
         let stdin = child.stdin.take();
         let output = std::thread::scope(|scope| {
@@ -179,13 +275,7 @@ impl Gnupg {
         if output.status.success() {
             return Ok(output.stdout);
         }
-        let messages = String::from_utf8_lossy(&output.stderr);
-        let messages: Vec<_> = messages
-            .lines()
-            .map(|line| line.trim_start_matches("gpg: ").trim())
-            .filter(|line| !line.is_empty())
-            .collect();
-        Err(GnupgError::Failed(messages.join("; ")))
+        Err(GnupgError::Failed(for_people(&output.stderr)))
     }
 
     /// Lists the keys in the keyring.
@@ -199,6 +289,36 @@ impl Gnupg {
         let command = || self.command(&["--with-colons", "--with-secret", "--list-keys"]);
         let listing = self.gpg(command, b"")?;
         Ok(parse_listing(&String::from_utf8_lossy(&listing)))
+    }
+
+    /// Lists the keys whose secret GnuPG has at least in part. Starts no agent, and
+    /// creates nothing if the user never used GnuPG.
+    ///
+    /// # Errors
+    /// Fails when GnuPG is missing or reports an error.
+    pub fn own_keys(&self) -> Result<Vec<GnupgKey>, GnupgError> {
+        let folder = self.directory()?.join("private-keys-v1.d");
+        if !folder.is_dir() {
+            return Ok(Vec::new());
+        }
+        let quiet = self.clone().without_agent();
+        let command = || quiet.command(&["--with-colons", "--with-keygrip", "--list-keys"]);
+        let listing = quiet.gpg(command, b"")?;
+        let mut keys = parse_listing(&String::from_utf8_lossy(&listing));
+        for key in &mut keys {
+            for part in &mut key.parts {
+                part.secret = folder.join(format!("{}.key", part.keygrip)).is_file();
+                key.secret |= part.secret;
+            }
+        }
+        keys.retain(|key| key.secret);
+        Ok(keys)
+    }
+
+    /// Whether the user has GnuPG and has used it.
+    #[must_use]
+    pub fn is_in_use(&self) -> bool {
+        find_program("gpg").is_some() && self.directory().is_ok_and(|home| home.is_dir())
     }
 
     /// Copies a public key out of the keyring.
@@ -250,6 +370,23 @@ impl Gnupg {
     }
 }
 
+/// The messages of a program in one line.
+fn for_people(messages: &[u8]) -> String {
+    let messages = String::from_utf8_lossy(messages);
+    let lines = messages
+        .lines()
+        .map(|line| line.trim_start_matches("gpg: ").trim())
+        .filter(|line| !line.is_empty());
+    // GnuPG says some things twice.
+    let mut different: Vec<&str> = Vec::new();
+    for line in lines {
+        if !different.contains(&line) {
+            different.push(line);
+        }
+    }
+    different.join("; ")
+}
+
 /// GnuPG succeeds with no output when it does not have the key.
 fn found(key: Vec<u8>) -> Result<Vec<u8>, GnupgError> {
     if key.is_empty() {
@@ -272,12 +409,41 @@ fn parse_listing(text: &str) -> Vec<GnupgKey> {
                 secret: field(14) == "+",
                 unusable: matches!(field(1), "r" | "e" | "i" | "d" | "n"),
                 owner_judged: matches!(field(8), "n" | "m" | "f" | "u"),
+                parts: Vec::new(),
             });
         }
         let Some(key) = keys.last_mut() else { continue };
+        if matches!(field(0), "pub" | "sub") {
+            // Large letters are about the whole key.
+            let has = |use_: char| field(11).contains(use_);
+            key.parts.push(GnupgPart {
+                fingerprint: String::new(),
+                algorithm: field(3).parse().unwrap_or_default(),
+                bits: field(2).parse().ok(),
+                curve: Some(field(16).to_owned()).filter(|curve| !curve.is_empty()),
+                keygrip: String::new(),
+                secret: false,
+                signs: has('s'),
+                encrypts: has('e'),
+                unusable: matches!(field(1), "r" | "e" | "i" | "d" | "n"),
+            });
+        }
+        let part = key.parts.last_mut();
         match field(0) {
             // Subkeys have such a line too; the first one is the primary key's.
-            "fpr" if key.fingerprint.is_empty() => field(9).clone_into(&mut key.fingerprint),
+            "fpr" => {
+                if key.fingerprint.is_empty() {
+                    field(9).clone_into(&mut key.fingerprint);
+                }
+                if let Some(part) = part {
+                    field(9).clone_into(&mut part.fingerprint);
+                }
+            }
+            "grp" => {
+                if let Some(part) = part {
+                    field(9).clone_into(&mut part.keygrip);
+                }
+            }
             "uid" if field(1) != "r" => key.user_ids.push(unescape(field(9))),
             _ => {}
         }
@@ -286,8 +452,8 @@ fn parse_listing(text: &str) -> Vec<GnupgKey> {
     keys
 }
 
-/// Resolves the `%3a` notation that `gpgconf` uses in paths.
-fn unescape_path(text: &str) -> String {
+/// Resolves the `%3a` notation that `gpgconf` uses in paths, and `gpg` in names.
+fn unescape_percent(text: &str) -> String {
     let mut parts = text.split('%');
     let mut plain = parts.next().unwrap_or_default().as_bytes().to_vec();
     for part in parts {
@@ -328,7 +494,7 @@ mod tests {
 
     #[test]
     fn paths_of_gpgconf_are_resolved() {
-        assert_eq!(unescape_path("/a%3ab%25/%zz/ä%"), "/a:b%/%zz/ä%");
+        assert_eq!(unescape_percent("/a%3ab%25/%zz/ä%"), "/a:b%/%zz/ä%");
     }
 
     #[test]
@@ -336,30 +502,43 @@ mod tests {
         let text = "tru::1:1:0:3:1:5\n\
                     pub:u:255:22:AAAA:1:::u:::scESC:::+::ed25519:::0:\n\
                     fpr:::::::::1111:\n\
+                    grp:::::::::AB12:\n\
                     uid:u::::1::X::Me\\x3a me <me@example.org>::::::::::0:\n\
-                    sub:u:255:18:BBBB:1::::::e:::+::cv25519::\n\
+                    sub:e:255:18:BBBB:1::::::e:::+::cv25519::\n\
                     fpr:::::::::2222:\n\
-                    pub:r:255:22:CCCC:1:::-:::sc::::::ed25519:::0:\n\
+                    pub:r:1024:17:CCCC:1:::-:::sc:::::::::0:\n\
                     fpr:::::::::3333:\n";
         let keys = parse_listing(text);
+        let [mine, other] = &keys[..] else {
+            panic!("{keys:?}")
+        };
+        assert_eq!((&*mine.fingerprint, &*other.fingerprint), ("1111", "3333"));
+        assert_eq!(mine.user_ids, ["Me: me <me@example.org>"]);
         assert_eq!(
-            keys,
-            [
-                GnupgKey {
-                    fingerprint: "1111".to_owned(),
-                    user_ids: vec!["Me: me <me@example.org>".to_owned()],
-                    secret: true,
-                    unusable: false,
-                    owner_judged: true,
-                },
-                GnupgKey {
-                    fingerprint: "3333".to_owned(),
-                    user_ids: vec![],
-                    secret: false,
-                    unusable: true,
-                    owner_judged: false,
-                },
-            ]
+            [mine.secret, mine.unusable, mine.owner_judged],
+            [true, false, true]
+        );
+        assert_eq!(
+            [other.secret, other.unusable, other.owner_judged],
+            [false, true, false]
+        );
+        let [primary, subkey] = &mine.parts[..] else {
+            panic!("{mine:?}")
+        };
+        assert_eq!((&*primary.fingerprint, &*primary.keygrip), ("1111", "AB12"));
+        assert_eq!((&*subkey.fingerprint, &*subkey.keygrip), ("2222", ""));
+        assert_eq!(
+            [primary.signs, primary.encrypts, primary.unusable],
+            [true, false, false]
+        );
+        assert_eq!(
+            [subkey.signs, subkey.encrypts, subkey.unusable],
+            [false, true, true]
+        );
+        assert_eq!(subkey.curve.as_deref(), Some("cv25519"));
+        assert_eq!(
+            (other.parts[0].algorithm, other.parts[0].bits),
+            (17, Some(1024))
         );
     }
 

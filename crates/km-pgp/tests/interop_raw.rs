@@ -3,6 +3,7 @@
 // whole file is for tests. A panic there is a failed test and harms nothing.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
+use km_pgp::message::{MessageError, Opener, Sealed};
 use km_pgp::raw::{Encrypted, Numbers, Part, RawKey, parts};
 use km_pgp::store::KeyStore;
 use km_testkit::{Sandbox, have_tools};
@@ -79,6 +80,14 @@ fn refuses_nonsense(raw: &RawKey, part: &Part) {
         Encrypted::Ecdh([&[0x40][..], &[0; 32]].concat()),
         Encrypted::Ecdh([&[4][..], &[1; 64]].concat()),
         Encrypted::Ecdh([&[4][..], &[1; 96]].concat()),
+        Encrypted::Elgamal {
+            a: vec![1],
+            b: vec![2],
+        },
+        Encrypted::Elgamal {
+            a: vec![0xff; 1024],
+            b: vec![2],
+        },
     ];
     // An RSA key answers damaged numbers with random data, so that nobody learns
     // from the errors.
@@ -100,4 +109,41 @@ fn keygrips_are_those_of_gnupg() {
         check(&sandbox, algorithm);
     }
     check(&sandbox, "rsa2048");
+}
+
+#[test]
+fn old_keys_of_gnupg_work_the_same_way() {
+    if !have_tools(&["gpg"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    for algorithm in ["dsa1024/elg1024", "dsa2048/elg2048", "dsa3072/elg3072"] {
+        check(&sandbox, algorithm);
+    }
+}
+
+#[test]
+fn message_to_an_elgamal_key_opens_and_changes_to_it_do_not() {
+    if !have_tools(&["gpg"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let key = generate(&sandbox, "dsa2048/elg2048");
+    let id = &parts(&key.to_public_key())[0].fingerprint.clone();
+    let text = b"secret text ".repeat(10_000);
+    // With a key ID, and without one.
+    for recipient in ["-r", "-R"] {
+        let sealed = gpg(&sandbox, &format!("{recipient} {id} -e"), &text);
+        let read = |data: &[u8], key: &SignedSecretKey| {
+            let opener = Opener::new(key.clone(), None)?;
+            let mut output = Vec::new();
+            Sealed::read(&*data.to_vec())?.open(&[opener], &[], &[], &mut output)?;
+            Ok::<_, MessageError>(output)
+        };
+        assert!(read(&sealed, &key).unwrap() == text, "{recipient}");
+        // The numbers of the session key are at the start.
+        let mut changed = sealed.clone();
+        changed[200] ^= 1;
+        assert!(read(&changed, &key).is_err(), "{recipient}");
+    }
 }

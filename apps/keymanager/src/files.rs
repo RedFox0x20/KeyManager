@@ -164,6 +164,7 @@ impl MinisignKeys {
             key: Some(id),
             created: signature.created().filter(|_| known),
             intact: known,
+            by_gnupg: false,
         })
     }
 }

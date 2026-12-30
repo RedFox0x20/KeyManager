@@ -5,7 +5,8 @@
 //! successfully**, because an attacker may have changed it.
 
 use crate::edit::{SecretHalf, unlock};
-use crate::info::{self, KeyInfo, Seconds, hex, inspect, now};
+use crate::gnupg::GnupgError;
+use crate::info::{self, KeyInfo, Seconds, hex, inspect, is_elgamal, now};
 use crate::key::KeyError;
 use crate::remote::{RawSignature, SessionKey};
 use km_core::algorithm::Strength;
@@ -24,8 +25,8 @@ use pgp::packet::{
 };
 
 use pgp::types::{
-    DecryptionKey, EskType, KeyDetails, KeyId, KeyVersion, Password, PkeskVersion, Seipdv1ReadMode,
-    SigningKey, StringToKey, VerifyingKey,
+    DecryptionKey, EcdsaPublicParams, EskType, KeyDetails, KeyId, KeyVersion, Password, PkeskBytes,
+    PkeskVersion, PublicParams, Seipdv1ReadMode, SigningKey, StringToKey, VerifyingKey,
 };
 use secrecy::{ExposeSecret, SecretString};
 use std::fmt::Debug;
@@ -71,6 +72,15 @@ pub enum MessageError {
     /// The key itself is at fault.
     #[error(transparent)]
     Key(#[from] KeyError),
+    /// GnuPG, which did the work, failed.
+    #[error(transparent)]
+    Gnupg(#[from] GnupgError),
+    /// The recipient has only a key that is no longer secure.
+    #[error(
+        "the key of {0} can only receive messages that are encrypted with ElGamal, which is \
+         outdated and insecure; ask for a new key"
+    )]
+    OutdatedRecipient(String),
     /// Reading or writing failed.
     #[error("cannot read or write: {0}")]
     Io(#[from] io::Error),
@@ -134,7 +144,13 @@ impl Recipient {
     pub fn new(key: &SignedPublicKey) -> Result<Self, MessageError> {
         let info = describe_valid(key)?;
         let cannot = || MessageError::CannotEncrypt(info.name().to_owned());
-        let chosen = current_subkey(&info, |subkey| subkey.encrypts).ok_or_else(cannot)?;
+        let chosen = current_subkey(&info, |s| s.encrypts && !is_elgamal(s.algorithm_number));
+        let Some(chosen) = chosen else {
+            return Err(match current_subkey(&info, |s| s.encrypts) {
+                Some(_) => MessageError::OutdatedRecipient(info.name().to_owned()),
+                None => cannot(),
+            });
+        };
         let subkey = key
             .public_subkeys
             .iter()
@@ -548,6 +564,16 @@ fn is_proven(key: &SignedPublicKey, candidate: &Candidate<'_>) -> bool {
     })
 }
 
+/// Whether the library refuses half of the genuine signatures by such a key. For
+/// secp256k1 it accepts only the smaller of two equal forms, and `GnuPG` writes
+/// both.
+fn is_refused_without_reason(key: &PublicParams) -> bool {
+    matches!(
+        key,
+        PublicParams::ECDSA(EcdsaPublicParams::Secp256k1 { .. })
+    )
+}
+
 /// Judges a signature. `matches` tells whether it fits the data and the key.
 fn judge(
     signature: &Signature,
@@ -574,6 +600,8 @@ fn judge(
     };
     let verdict = if matches(&candidate)? {
         verdict(signature, key, &info, &candidate, checked.details.created)
+    } else if is_refused_without_reason(candidate.key().public_params()) {
+        return Ok(checked);
     } else {
         Verdict::Invalid
     };
@@ -908,7 +936,7 @@ impl Opener {
             OpenerKind::Here { key, password } => {
                 let values = esk.values()?;
                 matching_parts(&esk, key)
-                    .find_map(|part| part.decrypt(password, values, kind).ok()?.ok())
+                    .find_map(|part| part.open_session_key(password, values, kind))
                     .map(SessionKey::from)
                     .ok_or(MessageError::CannotOpen)
             }
@@ -1058,7 +1086,7 @@ impl<'a> Sealed<'a> {
             OpenerKind::Here { key, password } => esk_type(esk).is_some_and(|kind| {
                 esk.values().is_ok_and(|values| {
                     matching_parts(esk, key)
-                        .any(|part| matches!(part.decrypt(password, values, kind), Ok(Ok(_))))
+                        .any(|part| part.open_session_key(password, values, kind).is_some())
                 })
             }),
         })
@@ -1087,6 +1115,24 @@ impl<'a> Sealed<'a> {
         failure.map_or_else(|| Ok(Vec::new()), Err)
     }
 
+    /// Opens the message with `ElGamal` keys, which the library cannot use.
+    fn elgamal_session_key(&self, openers: &[Opener]) -> Option<PlainSessionKey> {
+        self.sealed_keys().find_map(|esk| {
+            let kind = esk_type(esk)?;
+            let values = esk.values().ok()?;
+            if !matches!(values, PkeskBytes::Elgamal { .. }) {
+                return None;
+            }
+            openers.iter().find_map(|opener| {
+                let OpenerKind::Here { key, password } = &opener.0 else {
+                    return None;
+                };
+                matching_parts(esk, key)
+                    .find_map(|part| part.open_session_key(password, values, kind))
+            })
+        })
+    }
+
     /// Decrypts the message if necessary, writes its contents and checks its
     /// signatures against `keys`.
     ///
@@ -1100,7 +1146,10 @@ impl<'a> Sealed<'a> {
         keys: &[SignedPublicKey],
         output: &mut impl Write,
     ) -> Result<Vec<Checked>, MessageError> {
-        let session_keys = self.outside_session_keys(openers)?;
+        let mut session_keys = self.outside_session_keys(openers)?;
+        if session_keys.is_empty() {
+            session_keys.extend(self.elgamal_session_key(openers));
+        }
         let here = || {
             openers.iter().filter_map(|opener| match &opener.0 {
                 OpenerKind::Here { key, password } => Some((&**key, password)),
@@ -1155,15 +1204,15 @@ fn hides_recipient(esk: &PublicKeyEncryptedSessionKey) -> bool {
 fn matching_parts<'a>(
     esk: &'a PublicKeyEncryptedSessionKey,
     key: &'a SignedSecretKey,
-) -> impl Iterator<Item = &'a dyn DecryptionKey> {
+) -> impl Iterator<Item = &'a dyn SecretHalf> {
     let primary: &SecretKey = &key.primary_key;
     let primary =
-        (primary.is_here() && esk.match_identity(primary)).then_some(primary as &dyn DecryptionKey);
+        (primary.is_here() && esk.match_identity(primary)).then_some(primary as &dyn SecretHalf);
     let subkeys = key
         .secret_subkeys
         .iter()
         .filter(|subkey| subkey.key.is_here() && esk.match_identity(&subkey.key))
-        .map(|subkey| -> &dyn DecryptionKey { &subkey.key });
+        .map(|subkey| -> &dyn SecretHalf { &subkey.key });
     primary.into_iter().chain(subkeys)
 }
 

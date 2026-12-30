@@ -3442,6 +3442,7 @@ dependencies = [
 name = "km-pgp"
 version = "0.1.0"
 dependencies = [
+ "crypto-bigint",
  "elliptic-curve",
  "km-core",
  "km-platform",

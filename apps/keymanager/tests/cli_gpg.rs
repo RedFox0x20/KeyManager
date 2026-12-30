@@ -300,3 +300,34 @@ fn messages_for_other_keys_go_to_the_real_gpg() {
         "{list}"
     );
 }
+
+#[test]
+fn message_to_an_old_key_of_ours_opens() {
+    if !have_tools(&["gpg"]) {
+        return;
+    }
+    let home = Home::empty();
+    let real = |arguments: &str| {
+        let common = "--batch --yes --quiet --trust-model always --pinentry-mode loopback";
+        let mut command = home.0.command("gpg");
+        home.isolate(&mut command);
+        // Another keyring, so that the real one cannot help afterwards.
+        command.env("GNUPGHOME", home.path());
+        command.args(common.split(' ')).args(["--passphrase", ""]);
+        let output = command.args(arguments.split(' ')).output().unwrap();
+        assert!(output.status.success(), "{arguments}: {output:?}");
+        output.stdout
+    };
+    real("--quick-gen-key Old dsa2048 sign never");
+    let listed = String::from_utf8(real("--with-colons -k")).unwrap();
+    let id = listed.lines().find(|line| line.starts_with("fpr")).unwrap();
+    let id = id.split(':').nth(9).unwrap();
+    real(&format!("--quick-add-key {id} elg2048 encr never"));
+    std::fs::write(home.path().join("text"), "secret text").unwrap();
+    real(&format!("-r {id} -o sealed.gpg -e text"));
+    std::fs::write(home.path().join("key"), real("--export-secret-keys")).unwrap();
+    home.ok("pgp import key --mine");
+    let opened = home.gpg("--batch --quiet -d sealed.gpg", "");
+    assert!(opened.status.success(), "{opened:?}");
+    assert_eq!(opened.stdout, b"secret text");
+}

@@ -16,6 +16,7 @@ mod gnupg_setup;
 mod gui;
 mod health;
 mod messages;
+mod outdated_pgp;
 mod own;
 mod pgp_import;
 mod prompt;
@@ -23,6 +24,7 @@ mod rotation;
 mod signing_setup;
 mod smime;
 mod tailnet;
+mod through_gnupg;
 
 use std::process::ExitCode;
 

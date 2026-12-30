@@ -3,12 +3,13 @@
 
 use crate::contacts::open_book;
 use crate::own::{PGP_HINT, SSH_HINT, is_own_ssh};
-use crate::{cards, dates};
+use crate::{cards, dates, through_gnupg};
 use anyhow::{Context as _, Result};
 use km_core::algorithm::Strength;
 use km_discovery::contacts::{Book, Kind, Trust};
 use km_pgp::PublicKey;
-use km_pgp::info::{Status, now};
+use km_pgp::gnupg::{Belief, Gnupg, Judged};
+use km_pgp::info::{Status, key_id, now};
 use km_pgp::message::{self, Opener, Recipient, Verdict};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::fs::{Access, Existing, Staged};
@@ -156,6 +157,9 @@ pub struct Report {
     /// example because the key was revoked.
     #[serde(skip)]
     pub intact: bool,
+    /// Whether GnuPG checked it, and not this program.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub by_gnupg: bool,
 }
 
 impl Report {
@@ -220,6 +224,45 @@ fn describe_valid(trust: Standing, name: &str) -> (Outcome, String) {
             (Outcome::Invalid, text)
         }
     }
+}
+
+/// Describes a signature that is worth nothing.
+fn describe_worthless(verdict: &Verdict, name: &str) -> (Outcome, String) {
+    let text = match verdict {
+        Verdict::Revoked => {
+            format!("The key of {name} was revoked. Do not rely on this signature.")
+        }
+        Verdict::Expired => {
+            format!("The signature by {name}, or the key when it signed, had expired.")
+        }
+        _ => format!("WRONG signature. {name} did not sign this, or it was changed."),
+    };
+    (Outcome::Invalid, text)
+}
+
+fn is_intact(verdict: &Verdict) -> bool {
+    matches!(
+        verdict,
+        Verdict::Valid | Verdict::Revoked | Verdict::Expired
+    )
+}
+
+/// Whether GnuPG and this program talk about the same signature.
+fn is_same_signature(checked: &message::Checked, judged: &Judged) -> bool {
+    let issuer = checked.details.issuer.as_deref();
+    let is_same_key = issuer.is_some_and(|id| key_id(id) == key_id(&judged.signed_with));
+    // Nobody can date a wrong signature.
+    is_same_key && (judged.created.is_none() || judged.created == checked.details.created)
+}
+
+/// Whether two programs read the same signed text. They treat the ends of lines
+/// differently, which a signature does not cover.
+fn is_same_text(one: &str, other: &str) -> bool {
+    let lines = |text: &str| -> Vec<String> {
+        let lines = text.trim_end().lines();
+        lines.map(|line| line.trim_end().to_owned()).collect()
+    };
+    lines(one) == lines(other)
 }
 
 /// The keys that signatures are compared with.
@@ -288,6 +331,73 @@ impl KnownKeys {
         Some((printable(&contact.name), key.trust))
     }
 
+    /// Describes signatures. For those by keys that are not here, `ask` lets GnuPG
+    /// check the same data.
+    fn describe_all(
+        &self,
+        checked: &[message::Checked],
+        ask: impl FnOnce(&Gnupg) -> Option<Vec<Judged>>,
+    ) -> Vec<Report> {
+        let is_unknown = |c: &message::Checked| c.verdict == Verdict::UnknownKey;
+        let judged = if checked.iter().any(is_unknown) {
+            through_gnupg::gnupg(&self.paths).and_then(|gnupg| ask(&gnupg))
+        } else {
+            None
+        };
+        let judged = judged.unwrap_or_default();
+        let reports = checked.iter().map(|checked| {
+            let mut judged = judged.iter();
+            let found = judged.find(|judged| is_same_signature(checked, judged));
+            match found.filter(|_| is_unknown(checked)) {
+                Some(judged) if judged.verdict != Verdict::UnknownKey => {
+                    self.describe_judged(judged)
+                }
+                _ => self.describe_pgp(checked),
+            }
+        });
+        reports.collect()
+    }
+
+    /// Describes what GnuPG found out about a signature.
+    fn describe_judged(&self, judged: &Judged) -> Report {
+        let contact = self.contact(Kind::OpenPgp, &judged.key);
+        let decided_here = match &contact {
+            Some((_, Trust::Rejected)) => Some(Standing::Rejected),
+            Some((_, Trust::Verified)) => Some(Standing::Verified),
+            _ => None,
+        };
+        let trust = if judged.verdict == Verdict::UnknownKey {
+            Standing::Unknown
+        } else {
+            decided_here.unwrap_or(match judged.belief {
+                Belief::Rejected => Standing::Rejected,
+                Belief::Confirmed => Standing::Verified,
+                Belief::Unconfirmed => Standing::Unverified,
+            })
+        };
+        let name = match contact {
+            Some((name, _)) => name,
+            None => printable(&judged.name),
+        };
+        let (outcome, summary) = match judged.verdict {
+            Verdict::Valid => describe_valid(trust, &name),
+            Verdict::UnknownKey => {
+                let text = "Cannot be checked: GnuPG does not have the key of the signer.";
+                (Outcome::UnknownKey, text.to_owned())
+            }
+            _ => describe_worthless(&judged.verdict, &name),
+        };
+        Report {
+            outcome,
+            trust,
+            summary: summary + " Checked by GnuPG.",
+            key: (!judged.key.is_empty()).then(|| judged.key.clone()),
+            created: judged.created,
+            intact: is_intact(&judged.verdict),
+            by_gnupg: true,
+        }
+    }
+
     fn describe_pgp(&self, checked: &message::Checked) -> Report {
         let info = checked.signer.as_ref();
         let id = info.map_or("", |info| &info.fingerprint);
@@ -326,18 +436,8 @@ impl KnownKeys {
                     "Cannot be checked: the key of the signer is not among your OpenPGP keys.";
                 (Outcome::UnknownKey, text.to_owned())
             }
-            Verdict::Revoked => {
-                let text = format!("The key of {name} was revoked. Do not rely on this signature.");
-                (Outcome::Invalid, text)
-            }
-            Verdict::Expired => {
-                let text =
-                    format!("The signature by {name}, or the key when it signed, had expired.");
-                (Outcome::Invalid, text)
-            }
-            Verdict::Invalid => {
-                let text = format!("WRONG signature. {name} did not sign this, or it was changed.");
-                (Outcome::Invalid, text)
+            Verdict::Revoked | Verdict::Expired | Verdict::Invalid => {
+                describe_worthless(&checked.verdict, &name)
             }
         };
         Report {
@@ -348,10 +448,8 @@ impl KnownKeys {
                 .map(|info| info.fingerprint.clone())
                 .or_else(|| checked.details.issuer.clone()),
             created: checked.details.created,
-            intact: matches!(
-                checked.verdict,
-                Verdict::Valid | Verdict::Revoked | Verdict::Expired
-            ),
+            intact: is_intact(&checked.verdict),
+            by_gnupg: false,
         }
     }
 
@@ -405,12 +503,13 @@ impl KnownKeys {
             key: Some(checked.fingerprint.clone()),
             created: None,
             intact: checked.valid,
+            by_gnupg: false,
         })
     }
 
     /// Checks a signature that is separate from the data. `open` starts to read
     /// the data from the beginning.
-    pub fn verify<R: Read>(
+    pub fn verify<R: Read + Send>(
         &self,
         signature: &[u8],
         namespace: &str,
@@ -421,14 +520,44 @@ impl KnownKeys {
             let checked = ssh_signature::verify(signature, namespace, data)?;
             return Ok(vec![self.describe_ssh(&checked, namespace)?]);
         }
-        let checked = message::verify(signature, open, &self.pgp)?;
-        Ok(checked.iter().map(|c| self.describe_pgp(c)).collect())
+        let checked = message::verify(signature, &open, &self.pgp)?;
+        Ok(self.describe_all(&checked, |gnupg| gnupg.verify(signature, open().ok()?).ok()))
     }
 
     /// Checks readable text with a signature below it. Returns the text.
     pub fn verify_text(&self, text: &str) -> Result<(Vec<Report>, String)> {
-        let (checked, text) = message::verify_text(text, &self.pgp)?;
-        Ok((checked.iter().map(|c| self.describe_pgp(c)).collect(), text))
+        let (checked, contents) = message::verify_text(text, &self.pgp)?;
+        let reports = self.describe_all(&checked, |gnupg| {
+            let (judged, seen) = gnupg.open_signed(text.as_bytes()).ok()?;
+            let seen = std::str::from_utf8(&seen).ok()?;
+            is_same_text(seen, &contents).then_some(judged)
+        });
+        Ok((reports, contents))
+    }
+
+    /// Reads a message that is signed and not encrypted. Writes its contents, which
+    /// must be discarded when this fails.
+    pub fn open_signed(&self, message: &[u8], output: &mut Vec<u8>) -> Result<Vec<Report>> {
+        let sealed = message::Sealed::read(message)?;
+        let checked = sealed.open(&[], &[], &self.pgp, output)?;
+        Ok(self.describe_all(&checked, |gnupg| {
+            let (judged, seen) = gnupg.open_signed(message).ok()?;
+            // Otherwise, the two programs do not agree about what was signed.
+            (*seen == *output).then_some(judged)
+        }))
+    }
+
+    /// Lets GnuPG open a message with a key that only it has. The output must be
+    /// discarded when this fails.
+    pub fn open_with_gnupg(
+        &self,
+        passphrase: Option<&secrecy::SecretString>,
+        message: impl Read + Send,
+        output: &mut impl Write,
+    ) -> Result<Vec<Report>> {
+        let gnupg = through_gnupg::required(&self.paths)?;
+        let judged = gnupg.decrypt(passphrase, message, output)?;
+        Ok(judged.iter().map(|j| self.describe_judged(j)).collect())
     }
 
     /// Opens a message and checks the signatures in it. The output must be
@@ -610,6 +739,7 @@ mod tests {
             key: None,
             created: None,
             intact: outcome != Outcome::Invalid,
+            by_gnupg: false,
         }
     }
 
@@ -623,6 +753,14 @@ mod tests {
         assert_eq!(all(&[Valid, Invalid]), Invalid);
         assert_eq!(all(&[UnknownKey, Valid]), Valid);
         assert_eq!(all(&[UnknownKey]), UnknownKey);
+    }
+
+    #[test]
+    fn only_the_ends_of_lines_may_differ_between_two_programs() {
+        assert!(is_same_text("one  \r\ntwo\n", "one\ntwo"));
+        assert!(!is_same_text("one\ntwo\n", "one\n\ntwo\n"));
+        assert!(!is_same_text("one\ntwo\n", "one\ntwo\nthree\n"));
+        assert!(!is_same_text(" one\n", "one\n"));
     }
 
     #[test]

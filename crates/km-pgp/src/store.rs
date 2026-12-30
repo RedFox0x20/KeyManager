@@ -10,8 +10,10 @@ use crate::login::login_keys;
 use crate::transfer::{self, merge, to_public};
 use km_core::algorithm::PgpProfile;
 use km_platform::fs::{Existing, WriteError, create_private_dir, lock, write_private};
+use km_platform::tools::find_program;
 use pgp::composed::{ArmorOptions, PublicOrSecret, SignedPublicKey, SignedSecretKey};
-use pgp::types::Password;
+use pgp::crypto::ecc_curve::ECCCurve;
+use pgp::types::{KeyDetails as _, Password, PublicParams};
 use secrecy::SecretString;
 use std::path::{Path, PathBuf};
 use std::{fmt, io};
@@ -60,6 +62,18 @@ pub enum StoreError {
         "GnuPG 2.4 cannot use keys in the current OpenPGP format, which post-quantum keys need"
     )]
     NotForGnupg,
+    /// Nothing can be done with the key here, but `GnuPG` knows the curve.
+    #[error(
+        "this key uses the curve {curve}, which only GnuPG can use. {first} the file with `gpg \
+         --import FILE`. `keymanager sign`, `verify` and `decrypt` then let GnuPG do the work. Few \
+         programs support this curve, so a new key is better"
+    )]
+    OnlyGnupg {
+        /// Name of the curve.
+        curve: &'static str,
+        /// What to do first.
+        first: &'static str,
+    },
     /// GnuPG failed.
     #[error(transparent)]
     Gnupg(#[from] GnupgError),
@@ -89,6 +103,25 @@ impl StoreError {
     fn io(path: &Path) -> impl FnOnce(io::Error) -> Self {
         let path = path.to_owned();
         move |source| Self::Io { path, source }
+    }
+
+    fn only_gnupg(curve: &'static str) -> Self {
+        let first = if find_program("gpg").is_some() {
+            "Give it"
+        } else {
+            "GnuPG is not installed. Install it, and give it"
+        };
+        Self::OnlyGnupg { curve, first }
+    }
+
+    /// Finds the real reason why the library could not read a key.
+    fn unreadable(error: pgp::errors::Error) -> Self {
+        let text = error.to_string();
+        match foreign_curve(|curve| text.contains(&format!("{curve:?}"))) {
+            // Only messages about curves name one.
+            Some(curve) if text.contains("curve") => Self::only_gnupg(curve),
+            _ => error.into(),
+        }
     }
 
     /// Whether the cause is in one key, so that others may still work.
@@ -209,6 +242,26 @@ pub fn is_part_here(key: &SignedSecretKey, part: &str) -> bool {
 /// Whether some secret parts have a passphrase and others have none.
 fn is_partly_open(key: &PublicOrSecret) -> bool {
     matches!(key, PublicOrSecret::Secret(key) if edit::has_locked(key) && edit::has_open(key))
+}
+
+/// Names a curve that `GnuPG` can use and the library cannot, at least not for
+/// everything.
+fn foreign_curve(is_it: impl Fn(&ECCCurve) -> bool) -> Option<&'static str> {
+    let curves = [
+        (ECCCurve::Secp256k1, "secp256k1"),
+        (ECCCurve::BrainpoolP512r1, "brainpoolP512r1"),
+    ];
+    let mut curves = curves.into_iter();
+    curves.find_map(|(curve, name)| is_it(&curve).then_some(name))
+}
+
+/// The curve of a primary key whose signatures the library cannot check, at least
+/// not reliably.
+fn key_curve(key: &PublicOrSecret) -> Option<&'static str> {
+    match to_public(key).primary_key.public_params() {
+        PublicParams::ECDSA(params) => foreign_curve(|foreign| *foreign == params.curve()),
+        _ => None,
+    }
 }
 
 fn describe(key: &PublicOrSecret) -> Option<KeyEntry> {
@@ -510,12 +563,18 @@ impl KeyStore {
             .into_iter()
             .map(|problem| Skipped {
                 fingerprint: None,
-                reason: problem.into(),
+                reason: StoreError::unreadable(problem),
             })
             .collect();
         let own = contents.keys.into_iter().map(|key| {
             let fingerprint = crate::info::hex(&to_public(&key).primary_key);
-            let result = self.import_key(&fingerprint, key);
+            let is_new = !self.path(&fingerprint, SECRET).exists()
+                && !self.path(&fingerprint, PUBLIC).exists();
+            // Earlier versions took some of these keys, which still get news.
+            let result = match key_curve(&key).filter(|_| is_new) {
+                Some(curve) => Err(StoreError::only_gnupg(curve)),
+                None => self.import_key(&fingerprint, key),
+            };
             (Some(fingerprint), result)
         });
         let revocations = contents.revocations.iter().map(|revocation| {
@@ -859,7 +918,7 @@ impl KeyStore {
 }
 
 /// The digits of a fingerprint or key ID, if the query is one.
-fn key_digits(query: &str) -> Option<String> {
+pub(crate) fn key_digits(query: &str) -> Option<String> {
     let digits: String = query.split_whitespace().collect();
     let digits = digits.trim_start_matches("0x").to_uppercase();
     let is_id = digits.len() >= 16 && digits.bytes().all(|b| b.is_ascii_hexdigit());
@@ -911,7 +970,7 @@ fn is_named(user_id: &str, query: &str) -> bool {
 
 /// Whether `digits` is a fingerprint, or the key ID that is part of it: the end
 /// of old fingerprints, and the start of current ones.
-fn is_key_id(fingerprint: &str, digits: &str) -> bool {
+pub(crate) fn is_key_id(fingerprint: &str, digits: &str) -> bool {
     if digits.len() == 16 && fingerprint.len() == 64 {
         fingerprint.starts_with(digits)
     } else {

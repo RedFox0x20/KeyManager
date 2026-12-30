@@ -3,8 +3,10 @@
 use anyhow::{Context as _, Result};
 use km_agent::client::{Client, GnupgStatus};
 use km_agent::gnupg::{Broken, Setup};
+use km_core::algorithm::Strength;
 use km_core::settings::Settings;
 use km_pgp::gnupg::{AgentPlace, Gnupg};
+use km_pgp::info::KeyInfo;
 use km_pgp::raw::parts;
 use km_pgp::store::{KeyEntry, KeyStore};
 use km_platform::paths::Paths;
@@ -69,7 +71,8 @@ pub fn plan(paths: &Paths) -> Result<Plan> {
         if !key.has_secret() {
             continue;
         }
-        if parts(&store.public_key(id)?).is_empty() {
+        // GnuPG refuses the format, even with algorithms that it knows.
+        if key.info.version > 4 || parts(&store.public_key(id)?).is_empty() {
             unusable.push(key);
             continue;
         }
@@ -204,6 +207,17 @@ impl Plan {
     }
 }
 
+/// Why GnuPG cannot use a key.
+fn reason(info: &KeyInfo) -> String {
+    if info.strength.is_some_and(Strength::is_quantum_safe) {
+        "it is post-quantum".to_owned()
+    } else if info.version > 4 {
+        "it has the current OpenPGP format, which GnuPG does not know".to_owned()
+    } else {
+        format!("our agent cannot use {} for GnuPG", info.algorithm)
+    }
+}
+
 fn describe_key(key: &KeyEntry) -> String {
     let name = crate::messages::printable(key.info.name());
     format!("{name}  {}", key.info.fingerprint)
@@ -222,7 +236,11 @@ impl fmt::Display for Plan {
         }
         for key in &self.unusable {
             let name = crate::messages::printable(key.info.name());
-            writeln!(f, "GnuPG cannot use this post-quantum key  {name}")?;
+            writeln!(
+                f,
+                "GnuPG cannot use this key  {name}, because {}",
+                reason(&key.info)
+            )?;
         }
         if let Some(note) = self.unconfirmed_note() {
             writeln!(f, "{note}")?;
@@ -243,5 +261,25 @@ pub fn describe(status: &GnupgStatus) -> String {
             }
             text
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use km_core::algorithm::PgpProfile;
+
+    #[test]
+    fn reason_names_what_gnupg_does_not_know() {
+        let home = tempfile::tempdir().unwrap();
+        let store = KeyStore::new(home.path());
+        let generate = |profile| store.generate(profile, "Me", None, None).unwrap().info;
+        let post_quantum = generate(PgpProfile::default());
+        assert_eq!(reason(&post_quantum), "it is post-quantum");
+        let mut key = generate(PgpProfile::GnupgCompatible);
+        key.algorithm = "Ed448".to_owned();
+        assert!(reason(&key).contains("cannot use Ed448"));
+        key.version = 6;
+        assert!(reason(&key).contains("current OpenPGP format"));
     }
 }

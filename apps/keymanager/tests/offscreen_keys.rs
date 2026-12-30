@@ -213,3 +213,68 @@ fn message_opens_in_the_window_without_the_passphrase_that_the_agent_knows() {
     let opens = [&open[..], &["click:Clear"]].concat();
     home.click("Encrypt & decrypt", &opens);
 }
+
+/// Creates a key called `Ann` that only GnuPG has, and returns a message for it.
+#[cfg(unix)]
+fn make_key_for_gnupg(home: &Home) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+    let folder = home.file("gnupg");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let gpg = |arguments: &[&str]| {
+        let mut command = Command::new(km_testkit::find_tool("gpg").unwrap());
+        for name in ["DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"] {
+            command.env_remove(name);
+        }
+        command.arg("--homedir").arg(&folder);
+        command.args(["--batch", "--quiet", "--pinentry-mode", "loopback"]);
+        command.args(["--passphrase", "secret"]).args(arguments);
+        let output = command.write_stdin("secret text").output().unwrap();
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let curve = "brainpoolP512r1";
+    gpg(&["--quick-gen-key", "Ann", curve, "sign", "never"]);
+    let listed = gpg(&["--with-colons", "-k"]);
+    let id = listed.lines().find(|line| line.starts_with("fpr")).unwrap();
+    let id = id.split(':').nth(9).unwrap();
+    gpg(&["--quick-add-key", id, curve, "encr", "never"]);
+    let sealed = gpg(&["--armor", "-r", id, "-es"]);
+    let kill = ["--homedir", folder.to_str().unwrap(), "--kill", "all"];
+    Command::new("gpgconf").args(kill).assert().success();
+    sealed
+}
+
+#[cfg(unix)]
+#[test]
+fn gnupg_signs_and_decrypts_for_the_window() {
+    if !km_testkit::have_tools(&["gpg", "gpgconf"]) {
+        return;
+    }
+    let home = Home::new();
+    let sealed = make_key_for_gnupg(&home);
+    let passphrase = "click:Passphrase in GnuPG, if it has one";
+    let steps = [
+        "click:Text or file to sign",
+        "type:hello",
+        passphrase,
+        "type:secret",
+        "click:Sign",
+        // The button is there once the text is signed.
+        "click:Copy",
+    ];
+    home.click("Sign & verify", &steps);
+    let text = format!("type:{sealed}");
+    let steps = [
+        "click:Encrypted text or file",
+        &text,
+        passphrase,
+        "type:secret",
+        "click:Decrypt",
+        "click:Clear",
+    ];
+    home.click("Encrypt & decrypt", &steps);
+    let kill = home.file("gnupg");
+    let kill = ["--homedir", kill.to_str().unwrap(), "--kill", "all"];
+    Command::new("gpgconf").args(kill).assert().success();
+}

@@ -3,11 +3,13 @@
 //! A key describes itself through signatures. Every change replaces the newest
 //! of them with a new one that keeps everything else it said.
 
+use crate::elgamal;
 use crate::info::{Seconds, direct_signature, hex, inspect, now, subkey_signature, user_signature};
 use crate::key::{KeyError, check_user_id};
 use pgp::armor::{self, BlockType};
 use pgp::composed::{
-    ArmorOptions, KeyType, SignedKeyDetails, SignedPublicKey, SignedSecretKey, SignedSecretSubKey,
+    ArmorOptions, KeyType, PlainSessionKey, SignedKeyDetails, SignedPublicKey, SignedSecretKey,
+    SignedSecretSubKey,
 };
 use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::crypto::public_key::PublicKeyAlgorithm;
@@ -16,8 +18,8 @@ use pgp::packet::{
     Signature, SignatureConfig, SignatureType, Subpacket, SubpacketData, UserId,
 };
 use pgp::types::{
-    ExpirationDuration, KeyDetails, KeyVersion, PacketHeaderVersion, Password, S2kParams,
-    SecretParams, StringToKey, Tag, Timestamp,
+    DecryptionKey, EskType, ExpirationDuration, KeyDetails, KeyVersion, PacketHeaderVersion,
+    Password, PkeskBytes, S2kParams, SecretParams, StringToKey, Tag, Timestamp,
 };
 use secrecy::{ExposeSecret, SecretString};
 use std::time::Duration;
@@ -51,6 +53,14 @@ impl From<Reason> for RevocationCode {
 pub(crate) trait SecretHalf {
     fn params(&self) -> &SecretParams;
     fn opens_with(&self, password: &Password) -> bool;
+
+    /// Opens an encrypted session key. All failures look the same.
+    fn open_session_key(
+        &self,
+        password: &Password,
+        values: &PkeskBytes,
+        kind: EskType,
+    ) -> Option<PlainSessionKey>;
 
     /// Whether the secret is really here. `GnuPG` leaves a marker in its place
     /// when it is on a smart card or was left out on purpose.
@@ -91,6 +101,19 @@ impl SecretHalf for SecretKey {
     fn opens_with(&self, password: &Password) -> bool {
         matches!(self.unlock(password, |_, _| Ok(())), Ok(Ok(())))
     }
+
+    fn open_session_key(
+        &self,
+        password: &Password,
+        values: &PkeskBytes,
+        kind: EskType,
+    ) -> Option<PlainSessionKey> {
+        if matches!(values, PkeskBytes::Elgamal { .. }) {
+            let open = |public: &_, secret: &_| Ok(elgamal::open(public, secret, values, kind));
+            return self.unlock(password, open).ok()?.ok()?;
+        }
+        self.decrypt(password, values, kind).ok()?.ok()
+    }
 }
 
 impl SecretHalf for SecretSubkey {
@@ -100,6 +123,19 @@ impl SecretHalf for SecretSubkey {
 
     fn opens_with(&self, password: &Password) -> bool {
         matches!(self.unlock(password, |_, _| Ok(())), Ok(Ok(())))
+    }
+
+    fn open_session_key(
+        &self,
+        password: &Password,
+        values: &PkeskBytes,
+        kind: EskType,
+    ) -> Option<PlainSessionKey> {
+        if matches!(values, PkeskBytes::Elgamal { .. }) {
+            let open = |public: &_, secret: &_| Ok(elgamal::open(public, secret, values, kind));
+            return self.unlock(password, open).ok()?.ok()?;
+        }
+        self.decrypt(password, values, kind).ok()?.ok()
     }
 }
 

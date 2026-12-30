@@ -1,0 +1,226 @@
+//! Uses keys that only GnuPG has, and old kinds of keys.
+#![cfg(unix)]
+// Only tests call these helpers, and a panic there names the line that failed.
+#![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
+
+use km_testkit::{Sandbox, have_tools};
+use serde_json::Value;
+use std::io::Write as _;
+use std::process::{Command, Output, Stdio};
+
+struct Home(Sandbox);
+
+impl Home {
+    fn new() -> Self {
+        let home = Self(Sandbox::new());
+        std::fs::create_dir(home.0.path().join("gnupg")).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(home.0.path().join("gnupg"), mode).unwrap();
+        home.0.write("note", "hello\n");
+        home.0.write("pw", "secret\n");
+        home
+    }
+
+    fn start(&self, mut command: Command, arguments: &[&str], input: &[u8]) -> Output {
+        command
+            .current_dir(self.0.path())
+            .env("HOME", self.0.path())
+            .env("KEYMANAGER_HOME", self.0.path())
+            .env("GNUPGHOME", self.0.path().join("gnupg"))
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for name in [
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "WAYLAND_SOCKET",
+            "SSH_AUTH_SOCK",
+        ] {
+            command.env_remove(name);
+        }
+        let mut child = command.spawn().unwrap();
+        // The program may stop before it has read everything.
+        let _ = child.stdin.take().unwrap().write_all(input);
+        child.wait_with_output().unwrap()
+    }
+
+    fn run_with(&self, arguments: &[&str], input: &[u8]) -> Output {
+        let command = Command::new(env!("CARGO_BIN_EXE_keymanager"));
+        self.start(command, arguments, input)
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        self.run_with(arguments, b"")
+    }
+
+    fn ok(&self, arguments: &[&str]) -> Output {
+        let output = self.run(arguments);
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        output
+    }
+
+    fn json(&self, arguments: &[&str]) -> Value {
+        let output = self.ok(&[&["--json"], arguments].concat());
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        value["data"].clone()
+    }
+
+    fn gpg(&self, arguments: &[&str], input: &[u8]) -> Vec<u8> {
+        let common = "--batch --yes --quiet --pinentry-mode loopback --trust-model always";
+        let mut all: Vec<_> = common.split(' ').collect();
+        all.extend(["--passphrase-file", "pw"]);
+        all.extend(arguments);
+        let output = self.start(self.0.command("gpg"), &all, input);
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        output.stdout
+    }
+
+    /// Lets GnuPG create a key called `Ann` that signs and decrypts.
+    fn generate(&self, sign: &str, encrypt: &str) -> String {
+        self.gpg(&["--quick-gen-key", "Ann", sign, "sign", "never"], b"");
+        let listed = String::from_utf8(self.gpg(&["--with-colons", "-k"], b"")).unwrap();
+        let id = listed.lines().find(|line| line.starts_with("fpr")).unwrap();
+        let id = id.split(':').nth(9).unwrap().to_owned();
+        self.gpg(&["--quick-add-key", &id, encrypt, "encr", "never"], b"");
+        id
+    }
+
+    fn forget(&self) {
+        let _ = self.start(self.0.command("gpgconf"), &["--kill", "all"], b"");
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.0.path().join(name)).unwrap()
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        self.forget();
+    }
+}
+
+fn messages(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+const PW: [&str; 2] = ["--passphrase-file", "pw"];
+
+fn with_passphrase<'a>(arguments: &[&'a str]) -> Vec<&'a str> {
+    [arguments, &PW[..]].concat()
+}
+
+#[test]
+fn gnupg_works_for_us_with_keys_that_only_it_has() {
+    if !have_tools(&["gpg", "gpgconf"]) {
+        return;
+    }
+    for curve in ["secp256k1", "brainpoolP512r1"] {
+        let home = Home::new();
+        let id = home.generate(curve, curve);
+        home.forget();
+        home.0.write("key.asc", home.gpg(&["--export"], b""));
+        let refused = home.run(&["pgp", "import", "key.asc"]);
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(messages(&refused).contains(curve), "{refused:?}");
+
+        // Nobody can be asked here.
+        assert_eq!(
+            home.run(&["sign", "-u", "Ann", "note"]).status.code(),
+            Some(5)
+        );
+        let signed = home.ok(&with_passphrase(&["sign", "-u", "Ann", "note"]));
+        assert!(messages(&signed).contains("GnuPG made"), "{signed:?}");
+        assert!(messages(&signed).contains(curve), "{signed:?}");
+        let verified = home.json(&["verify", "note.asc"]);
+        assert_eq!(verified["outcome"], "valid");
+        assert_eq!(verified["signatures"][0]["trust"], "verified");
+        assert_eq!(verified["signatures"][0]["key"], id.as_str());
+        assert_eq!(verified["signatures"][0]["by_gnupg"], true);
+        home.0.write("other", "changed\n");
+        let wrong = home.run(&["verify", "note.asc", "other"]);
+        assert_eq!(wrong.status.code(), Some(3), "{wrong:?}");
+
+        // From standard input, and as readable text.
+        let arguments = with_passphrase(&["sign", "-u", "Ann", "--clear-text", "-"]);
+        let text = home.run_with(&arguments, b"hello\n").stdout;
+        home.0.write("text.asc", &text);
+        assert_eq!(
+            home.ok(&["verify", "text.asc", "-o", "-"])
+                .stdout
+                .trim_ascii(),
+            b"hello"
+        );
+        let changed = String::from_utf8(text).unwrap().replace("hello", "hallo");
+        home.0.write("text.asc", changed);
+        assert_eq!(home.run(&["verify", "text.asc"]).status.code(), Some(3));
+
+        let sealed = home.gpg(&["-r", &id, "-es"], b"secret text");
+        home.0.write("secret.pgp", &sealed);
+        home.forget();
+        assert_eq!(home.run(&["decrypt", "secret.pgp"]).status.code(), Some(5));
+        assert!(!home.0.path().join("secret").exists());
+        let opened = home.json(&with_passphrase(&["decrypt", "secret.pgp"]));
+        assert_eq!(home.read("secret"), "secret text");
+        assert_eq!(opened["by_gnupg"], true);
+        assert_eq!(opened["signatures"][0]["outcome"], "valid");
+        assert!(
+            opened["warnings"][0]["what"]
+                .as_str()
+                .unwrap()
+                .contains(curve)
+        );
+        let output = home.run_with(&with_passphrase(&["decrypt", "-"]), &sealed);
+        assert_eq!(output.stdout, b"secret text", "{output:?}");
+    }
+}
+
+#[test]
+fn signer_that_nobody_confirmed_in_gnupg_is_not_trusted() {
+    if !have_tools(&["gpg", "gpgconf"]) {
+        return;
+    }
+    let (me, other) = (Home::new(), Home::new());
+    other.generate("secp256k1", "secp256k1");
+    other.ok(&with_passphrase(&["sign", "-u", "Ann", "note"]));
+    me.0.write("note.asc", other.read("note.asc"));
+    // The key is nowhere here.
+    assert_eq!(me.run(&["verify", "note.asc"]).status.code(), Some(4));
+    me.gpg(&["--import"], &other.gpg(&["--export"], b""));
+    let unverified = me.run(&["verify", "note.asc"]);
+    assert_eq!(unverified.status.code(), Some(4));
+    let text = String::from_utf8_lossy(&unverified.stdout).into_owned();
+    assert!(text.contains("have not verified"), "{text}");
+}
+
+#[test]
+fn old_keys_still_work_here_with_a_warning() {
+    if !have_tools(&["gpg", "gpgconf"]) {
+        return;
+    }
+    let home = Home::new();
+    let id = home.generate("dsa2048", "elg2048");
+    home.0
+        .write("key.asc", home.gpg(&["--export-secret-keys"], b""));
+    let sealed = home.gpg(&["-r", &id, "-e"], b"secret text");
+    home.0.write("secret.pgp", &sealed);
+    std::fs::remove_dir_all(home.0.path().join("gnupg")).unwrap();
+    let imported = home.ok(&["pgp", "import", "key.asc", "--mine"]);
+    let text = messages(&imported);
+    assert!(text.contains("DSA") && text.contains("ElGamal"), "{text}");
+    assert!(text.contains("keymanager pgp generate"), "{text}");
+    let shown = home.json(&["pgp", "show", "Ann"]);
+    assert_eq!(shown["outdated"].as_array().unwrap().len(), 2);
+
+    let signed = home.json(&with_passphrase(&["sign", "note"]));
+    assert_eq!(signed["warnings"][0]["urgency"], "insecure");
+    assert_eq!(home.json(&["verify", "note.asc"])["outcome"], "valid");
+    let opened = home.ok(&with_passphrase(&["decrypt", "secret.pgp"]));
+    assert!(messages(&opened).contains("ElGamal"), "{opened:?}");
+    assert_eq!(home.read("secret"), "secret text");
+    // Nothing new is encrypted with ElGamal.
+    let refused = home.run(&["encrypt", "note", "-r", "Ann"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(messages(&refused).contains("ElGamal"), "{refused:?}");
+}
