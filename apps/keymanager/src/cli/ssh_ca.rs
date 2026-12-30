@@ -52,11 +52,13 @@ pub enum Command {
     Issued { authority: String },
     /// Show what a certificate says
     ///
-    /// Ends with exit code 3 if it is not valid, and 4 if none of your
-    /// authorities issued it.
+    /// Ends with exit code 3 if it is not valid.
     Inspect {
         /// The certificate, or `-` for standard input
         file: PathBuf,
+        /// Also end with exit code 4 if none of your authorities issued it
+        #[arg(long)]
+        require_trusted: bool,
     },
     /// Withdraw certificates; servers need the new revocation list
     #[command(group = clap::ArgGroup::new("what").required(true))]
@@ -555,7 +557,7 @@ impl Withdrawal {
     }
 }
 
-fn inspect(file: &Path, cx: &Context) -> Result<Exit> {
+fn inspect(file: &Path, require_trusted: bool, cx: &Context) -> Result<Exit> {
     let certificate = Certificate::parse(&read(file)?)?;
     let (authority, revoked) = look_up(&cx.paths, &certificate)?;
     let authority = authority.as_deref();
@@ -564,7 +566,7 @@ fn inspect(file: &Path, cx: &Context) -> Result<Exit> {
         .print(row(&certificate, authority, revoked, None), &text)?;
     Ok(if state(&certificate, revoked) != "valid" {
         Exit::BadSignature
-    } else if authority.is_none() {
+    } else if authority.is_none() && require_trusted {
         Exit::UnknownSigner
     } else {
         Exit::Success
@@ -821,7 +823,10 @@ fn execute(command: &Command, cx: &Context) -> Result<Exit> {
         Command::User(args) => certify_user(args, cx)?,
         Command::Host(args) => certify_host(args, cx)?,
         Command::Issued { authority } => list_issued(authority, &authorities, cx)?,
-        Command::Inspect { file } => return inspect(file, cx),
+        Command::Inspect {
+            file,
+            require_trusted,
+        } => return inspect(file, *require_trusted, cx),
         Command::Revoke {
             authority,
             serial,

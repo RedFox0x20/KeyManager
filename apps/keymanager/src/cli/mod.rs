@@ -26,13 +26,14 @@ mod tailscale;
 mod timestamp;
 mod tls;
 
-use crate::messages::{printable, printable_lines};
+use crate::messages::{Outcome, printable, printable_lines};
 use anyhow::{Context as _, Result, bail};
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use km_core::settings::Settings;
 use km_platform::paths::Paths;
 use output::Output;
+use serde::Serialize;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -49,10 +50,61 @@ pub enum Exit {
     Usage = 2,
     /// A signature is wrong, or there is none.
     BadSignature = 3,
-    /// The key that signed is not known.
+    /// The key that signed is not known, or nobody confirmed whose it is and the
+    /// user insists on that.
     UnknownSigner = 4,
     /// A passphrase is missing or wrong.
     Passphrase = 5,
+}
+
+/// How sure a check has to be.
+#[derive(Debug, Args)]
+pub struct Demand {
+    /// Also end with exit code 4 if nobody confirmed whose key it is. Without this,
+    /// a genuine signature by such a key counts as a success, with a warning
+    #[arg(long)]
+    require_trusted: bool,
+}
+
+impl Demand {
+    /// The exit code for something genuine by somebody whom nobody confirmed.
+    fn unconfirmed(&self, cx: &Context) -> Exit {
+        if self.require_trusted {
+            return Exit::UnknownSigner;
+        }
+        cx.message(
+            "warning: Nobody confirmed whose key this is. In a script, add --require-trusted to \
+             make that an error.",
+        );
+        Exit::Success
+    }
+
+    fn exit(&self, outcome: Outcome, cx: &Context) -> Exit {
+        match outcome {
+            Outcome::Valid => Exit::Success,
+            Outcome::Unconfirmed => self.unconfirmed(cx),
+            Outcome::UnknownKey => Exit::UnknownSigner,
+            Outcome::Invalid => Exit::BadSignature,
+        }
+    }
+}
+
+/// What a check proved, for scripts.
+#[derive(Debug, Clone, Copy, Serialize)]
+struct Proof {
+    /// Whether the signature is genuine.
+    verified: bool,
+    /// Whether it is also certain whose key it is.
+    trusted: bool,
+}
+
+impl From<Outcome> for Proof {
+    fn from(outcome: Outcome) -> Self {
+        Self {
+            verified: matches!(outcome, Outcome::Valid | Outcome::Unconfirmed),
+            trusted: outcome == Outcome::Valid,
+        }
+    }
 }
 
 /// What every command needs.

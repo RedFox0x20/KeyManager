@@ -189,7 +189,9 @@ fn signer_that_nobody_confirmed_in_gnupg_is_not_trusted() {
     assert_eq!(me.run(&["verify", "note.asc"]).status.code(), Some(4));
     me.gpg(&["--import"], &other.gpg(&["--export"], b""));
     let unverified = me.run(&["verify", "note.asc"]);
-    assert_eq!(unverified.status.code(), Some(4));
+    assert_eq!(unverified.status.code(), Some(0));
+    let strict = me.run(&["verify", "note.asc", "--require-trusted"]);
+    assert_eq!(strict.status.code(), Some(4));
     let text = String::from_utf8_lossy(&unverified.stdout).into_owned();
     assert!(text.contains("have not verified"), "{text}");
 }

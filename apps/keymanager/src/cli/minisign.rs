@@ -2,10 +2,10 @@
 
 use super::message::{Target, describe, is_stream, open, say_where};
 use super::passphrase::Source;
-use super::{Context, Exit};
+use super::{Context, Demand, Exit, Proof};
 use crate::activity;
 use crate::files::{MinisignKeys, minisign_keys, private_state};
-use crate::messages::{Outcome, Report, read_secret_text, with_extension};
+use crate::messages::{Report, read_secret_text, with_extension};
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
 use km_files::PrivatePart;
@@ -103,6 +103,16 @@ pub struct Verify {
     /// Accept only this public key, written in one line
     #[arg(long, value_name = "KEY", conflicts_with = "key")]
     public_key: Option<String>,
+    #[command(flatten)]
+    demand: Demand,
+}
+
+#[derive(Serialize)]
+struct Verified<'a> {
+    #[serde(flatten)]
+    report: &'a Report,
+    #[serde(flatten)]
+    proof: Proof,
 }
 
 #[derive(Serialize)]
@@ -300,14 +310,13 @@ fn verify(args: &Verify, keys: &Keys, cx: &Context) -> Result<Exit> {
             .with_context(|| format!("cannot check {}", file.display()))?
     };
     print_report(&report, cx)?;
-    Ok(match report.outcome {
-        Outcome::Valid => Exit::Success,
-        Outcome::UnknownKey => Exit::UnknownSigner,
-        Outcome::Invalid => Exit::BadSignature,
-    })
+    Ok(args.demand.exit(report.outcome, cx))
 }
 
 fn print_report(report: &Report, cx: &Context) -> Result<()> {
-    cx.out
-        .print(report, &describe(std::slice::from_ref(report)))
+    let data = Verified {
+        report,
+        proof: report.outcome.into(),
+    };
+    cx.out.print(data, &describe(std::slice::from_ref(report)))
 }

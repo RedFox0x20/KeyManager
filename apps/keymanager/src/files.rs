@@ -300,6 +300,10 @@ pub enum ReleaseOutcome {
     FilesMissing,
     /// Files are there that the list does not mention.
     AdditionalFiles,
+    /// Everything fits, but nobody confirmed whose key signed the list.
+    // Like the outcome of a single signature.
+    #[serde(rename = "unknown-key")]
+    Unconfirmed,
     /// Everything fits, but the key is not known here.
     UnknownKey,
     Valid,
@@ -315,6 +319,9 @@ impl ReleaseOutcome {
             Self::FilesChanged => "Files were changed. Do not use them.",
             Self::FilesMissing => "Files are missing.",
             Self::AdditionalFiles => "There are files that nobody signed.",
+            Self::Unconfirmed => {
+                "The files fit the list, but nobody confirmed whose key signed it."
+            }
             Self::UnknownKey => "The files fit the list, but the key that signed it is not known.",
             Self::Valid => "Genuine and complete.",
         }
@@ -378,6 +385,7 @@ pub fn verify_release(
     let outcome = if signatures.is_empty() {
         ReleaseOutcome::Unsigned
     } else if signed == Outcome::Invalid {
+        // Before all else that may be wrong.
         ReleaseOutcome::InvalidSignature
     } else if any(State::Changed) {
         ReleaseOutcome::FilesChanged
@@ -385,10 +393,13 @@ pub fn verify_release(
         ReleaseOutcome::FilesMissing
     } else if any(State::Additional) && !tolerance.additional {
         ReleaseOutcome::AdditionalFiles
-    } else if signed == Outcome::UnknownKey {
-        ReleaseOutcome::UnknownKey
     } else {
-        ReleaseOutcome::Valid
+        match signed {
+            Outcome::Valid => ReleaseOutcome::Valid,
+            Outcome::Unconfirmed => ReleaseOutcome::Unconfirmed,
+            Outcome::UnknownKey => ReleaseOutcome::UnknownKey,
+            Outcome::Invalid => ReleaseOutcome::InvalidSignature,
+        }
     };
     Ok(ReleaseReport {
         outcome,

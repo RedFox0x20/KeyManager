@@ -195,7 +195,12 @@ fn key_returns_from_typed_paper() {
     assert!(message.contains("check these lines"), "{message}");
 
     // Post-quantum keys are too long.
-    home.ok(&["ssh", "generate", "large", "--no-passphrase"]);
+    let modern = ["--algorithm", "mldsa44-ed25519"];
+    home.ok(&[
+        &["ssh", "generate", "large", "--no-passphrase"],
+        &modern[..],
+    ]
+    .concat());
     let args = ["backup", "paper", "--ssh", "large", "-o", "large.html"];
     assert_eq!(home.code(&args), 1);
     assert!(!home.exists("large.html"));
@@ -350,7 +355,7 @@ fn restored_ssh_key_stays_unconfirmed() {
     let new = Home::empty();
     bring(&new);
     new.ok(&with_passphrase(&[&single[..], &["--in-place"]].concat()));
-    assert_eq!(new.code(&["verify", "note.sig"]), 4);
+    assert_eq!(new.code(&["verify", "note.sig", "--require-trusted"]), 4);
 
     // The same in another folder.
     new.ok(&with_passphrase(&[&single[..], &["--to", "out"]].concat()));
@@ -381,7 +386,7 @@ fn ssh_key_typed_from_paper_needs_a_confirmation_among_those_of_ssh() {
     me.write("typed", text.split_once("</pre>").unwrap().0);
     std::fs::create_dir(me.0.path().join("ssh")).unwrap();
     me.ok(&["backup", "from-paper", "typed", "-o", "ssh/id_a"]);
-    assert_eq!(me.code(&["verify", "note.sig"]), 4);
+    assert_eq!(me.code(&["verify", "note.sig", "--require-trusted"]), 4);
     me.ok(&["--yes", "ssh", "claim", "id_a"]);
     me.ok(&["verify", "note.sig"]);
 }

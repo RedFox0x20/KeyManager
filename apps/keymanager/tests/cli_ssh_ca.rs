@@ -159,12 +159,14 @@ fn certificates_of_others_and_changed_ones_are_told_apart() {
     let certificate = home.ok(&format!("{ISSUE} -o -"));
     let other = Home::new();
     let inspect = |home: &Home, text: String| {
-        let mut command = home.command("ssh-ca inspect -");
+        let mut command = home.command("ssh-ca inspect - --require-trusted");
         let output = command.write_stdin(text).output().unwrap();
         output.status.code().unwrap()
     };
     assert_eq!(inspect(&home, certificate.clone()), 0);
     assert_eq!(inspect(&other, certificate.clone()), 4);
+    let mut lenient = other.command("ssh-ca inspect -");
+    lenient.write_stdin(certificate.clone()).assert().code(0);
     assert_eq!(inspect(&home, "nonsense".to_owned()), 1);
 
     // `alice` in base64, at any of the three positions.

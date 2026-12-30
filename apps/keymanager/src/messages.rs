@@ -120,7 +120,12 @@ pub enum Outcome {
     /// Genuine, and made with a trusted key: one's own, one that the user
     /// verified, or one in the list of allowed signers.
     Valid,
-    /// Nobody confirmed whose key this is, or the key is not here at all.
+    /// Genuine, but nobody confirmed whose key it is.
+    // Scripts know both kinds of doubt by this name. Two more fields of the JSON
+    // output tell them apart.
+    #[serde(rename = "unknown-key")]
+    Unconfirmed,
+    /// The key is not here, or not in the list that has to be used.
     UnknownKey,
     /// Not to be relied on.
     Invalid,
@@ -185,6 +190,8 @@ pub fn overall(reports: &[Report]) -> Outcome {
         Outcome::Invalid
     } else if has(Outcome::Valid) {
         Outcome::Valid
+    } else if has(Outcome::Unconfirmed) {
+        Outcome::Unconfirmed
     } else {
         Outcome::UnknownKey
     }
@@ -214,7 +221,7 @@ fn describe_valid(trust: Standing, name: &str) -> (Outcome, String) {
             let text = format!(
                 "Valid signature by {name}, but you have not verified that the key is theirs."
             );
-            (Outcome::UnknownKey, text)
+            (Outcome::Unconfirmed, text)
         }
         Standing::Rejected => {
             let text = format!(
@@ -490,11 +497,21 @@ impl KnownKeys {
         } else if trust == Standing::Unknown {
             let text = "Intact, but the key is neither yours nor in your list of allowed signers.";
             (Outcome::UnknownKey, text.to_owned())
-        } else if trust == Standing::Unverified && is_unconfirmed {
-            let text = format!("Valid signature by {name}, but it is not verified. {SSH_HINT}");
-            (Outcome::UnknownKey, text)
         } else {
-            describe_valid(trust, &name)
+            let (outcome, text) = if trust == Standing::Unverified && is_unconfirmed {
+                let text = format!("Valid signature by {name}, but it is not verified. {SSH_HINT}");
+                (Outcome::Unconfirmed, text)
+            } else {
+                describe_valid(trust, &name)
+            };
+            // The user named the only signers that count.
+            let is_unlisted = outcome == Outcome::Unconfirmed && !self.contacts_sign;
+            let outcome = if is_unlisted {
+                Outcome::UnknownKey
+            } else {
+                outcome
+            };
+            (outcome, text)
         };
         Ok(Report {
             outcome,
@@ -745,13 +762,16 @@ mod tests {
 
     #[test]
     fn one_wrong_signature_spoils_the_result() {
-        use Outcome::{Invalid, UnknownKey, Valid};
+        use Outcome::{Invalid, Unconfirmed, UnknownKey, Valid};
         let all = |outcomes: &[Outcome]| {
             overall(&outcomes.iter().copied().map(report).collect::<Vec<_>>())
         };
         assert_eq!(all(&[]), Invalid);
         assert_eq!(all(&[Valid, Invalid]), Invalid);
         assert_eq!(all(&[UnknownKey, Valid]), Valid);
+        assert_eq!(all(&[Unconfirmed, Valid]), Valid);
+        assert_eq!(all(&[Unconfirmed, Invalid]), Invalid);
+        assert_eq!(all(&[UnknownKey, Unconfirmed]), Unconfirmed);
         assert_eq!(all(&[UnknownKey]), UnknownKey);
     }
 

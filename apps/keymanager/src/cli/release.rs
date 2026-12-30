@@ -5,14 +5,14 @@ use super::message::describe;
 use super::minisign::signing_key;
 use super::output::lines;
 use super::passphrase::{Source, ask_pin};
-use super::{Context, Exit};
+use super::{Context, Demand, Exit, Proof};
 use crate::agent_keys::{self, Asking};
 use crate::cards;
 use crate::files::{
     MinisignKeys, ReleaseOutcome, ReleaseReport, ReleaseSigner, Tolerance, minisign_keys,
     sign_release, verify_release,
 };
-use crate::messages::{KnownKeys, printable};
+use crate::messages::{KnownKeys, overall, printable};
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use km_agent::policy::Purpose;
@@ -80,6 +80,8 @@ pub struct Verify {
     /// Accept other files in the folder
     #[arg(long)]
     ignore_additional: bool,
+    #[command(flatten)]
+    demand: Demand,
 }
 
 #[derive(Serialize)]
@@ -92,6 +94,8 @@ struct FileRow<'a> {
 struct Verified<'a> {
     #[serde(flatten)]
     report: &'a ReleaseReport,
+    #[serde(flatten)]
+    proof: Proof,
     files: Vec<FileRow<'a>>,
 }
 
@@ -192,6 +196,7 @@ fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
     });
     let data = Verified {
         report: &report,
+        proof: overall(&report.signatures).into(),
         files: files.collect(),
     };
     let mut text = describe(&report.signatures);
@@ -210,6 +215,7 @@ fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
     cx.out.print(data, &text)?;
     Ok(match report.outcome {
         ReleaseOutcome::Valid => Exit::Success,
+        ReleaseOutcome::Unconfirmed => args.demand.unconfirmed(cx),
         ReleaseOutcome::UnknownKey => Exit::UnknownSigner,
         _ => Exit::BadSignature,
     })

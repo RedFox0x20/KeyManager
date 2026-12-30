@@ -3,7 +3,7 @@
 use super::hardware::{pin_for, touch_now};
 use super::passphrase::{self, PassphraseError, Source};
 use super::pgp::current_passphrase;
-use super::{Context, Exit};
+use super::{Context, Demand, Exit, Proof};
 use crate::activity::record;
 use crate::agent_keys::{self, Asking};
 use crate::cards;
@@ -87,6 +87,8 @@ pub struct Verify {
     /// Purpose that an SSH signature must have been made for
     #[arg(long, value_name = "NAME", default_value = DEFAULT_NAMESPACE)]
     namespace: String,
+    #[command(flatten)]
+    demand: Demand,
     /// Also write the signed contents, if they are in the same file
     #[command(flatten)]
     target: Target,
@@ -178,6 +180,8 @@ impl<'a> Again<'a> {
 #[derive(Serialize)]
 struct Verified<'a> {
     outcome: Outcome,
+    #[serde(flatten)]
+    proof: Proof,
     signatures: &'a [Report],
 }
 
@@ -489,6 +493,7 @@ pub fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
     let outcome = overall(&reports);
     let data = Verified {
         outcome,
+        proof: outcome.into(),
         signatures: &reports,
     };
     let mut text = describe(&reports);
@@ -501,11 +506,7 @@ pub fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
     } else {
         cx.out.print(data, &text)?;
     }
-    Ok(match outcome {
-        Outcome::Valid => Exit::Success,
-        Outcome::UnknownKey => Exit::UnknownSigner,
-        Outcome::Invalid => Exit::BadSignature,
-    })
+    Ok(args.demand.exit(outcome, cx))
 }
 
 fn detached(args: &Verify, mut input: impl Read, known: &KnownKeys) -> Result<Vec<Report>> {

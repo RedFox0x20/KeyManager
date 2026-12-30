@@ -518,7 +518,7 @@ pub fn reports(ui: &mut Ui, reports: &[Report]) {
         let visuals = ui.visuals();
         let (symbol, color) = match report.outcome {
             Outcome::Valid => (icon::SEAL_CHECK, visuals.strong_text_color()),
-            Outcome::UnknownKey => (icon::QUESTION, visuals.warn_fg_color),
+            Outcome::Unconfirmed | Outcome::UnknownKey => (icon::QUESTION, visuals.warn_fg_color),
             Outcome::Invalid => (icon::X_CIRCLE, visuals.error_fg_color),
         };
         let text = format!("{symbol}  {}", report.summary);

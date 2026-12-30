@@ -15,7 +15,12 @@ impl Home {
         home.write("pw", "secret\n");
         home.write("bad", "wrong\n");
         home.write("note", "hello\n");
-        home.ok(&["pgp", "generate", name, "--passphrase-file", "pw"]);
+        let modern = ["--algorithm", "mldsa65-mlkem768"];
+        home.ok(&[
+            &["pgp", "generate", name, "--passphrase-file", "pw"],
+            &modern[..],
+        ]
+        .concat());
         home
     }
 
@@ -82,10 +87,18 @@ fn signature_is_checked_with_distinct_exit_codes() {
     other.write("note.asc", me.read("note.asc"));
     assert_eq!(other.code(&["verify", "note.asc"]), 4);
     other.meet(&me, "Me");
-    // The name on a key proves nothing yet.
-    assert_eq!(other.code(&["verify", "note.asc"]), 4);
+    // The signature is genuine, but the name on a key proves nothing yet.
+    let strict = ["verify", "note.asc", "--require-trusted"];
+    let output = other.run(&["--json", "verify", "note.asc"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let warning = String::from_utf8(output.stderr).unwrap();
+    assert!(warning.contains("warning: Nobody confirmed"), "{warning}");
+    let data: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(data["data"]["verified"], true);
+    assert_eq!(data["data"]["trusted"], false);
+    assert_eq!(other.code(&strict), 4);
     other.ok(&["contacts", "import", "My friend", "other.asc"]);
-    assert_eq!(other.code(&["verify", "note.asc"]), 4);
+    assert_eq!(other.code(&strict), 4);
     other.ok(&["contacts", "trust", "friend", "--yes"]);
     let text = String::from_utf8(other.ok(&["verify", "note.asc"])).unwrap();
     assert!(
@@ -231,7 +244,8 @@ fn public_ssh_key_of_someone_else_is_not_taken_for_an_own_one() {
     other.write("note.sig", me.read("note.sig"));
     assert_eq!(other.code(&["verify", "note.sig"]), 4);
     other.ok(&["contacts", "import", "Friend", "ssh/friend.pub"]);
-    assert_eq!(other.code(&["verify", "note.sig"]), 4);
+    assert_eq!(other.code(&["verify", "note.sig"]), 0);
+    assert_eq!(other.code(&["verify", "note.sig", "--require-trusted"]), 4);
     other.ok(&["contacts", "trust", "Friend", "--yes"]);
     assert_eq!(other.code(&["verify", "note.sig"]), 0);
     // A list of signers that the user names is the only one that counts.
@@ -365,7 +379,7 @@ fn imported_secret_key_is_trusted_only_after_a_confirmation() {
     assert!(output.status.success(), "{output:?}");
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(message.contains("is not verified"), "{message}");
-    let output = me.run(&["verify", "note.asc"]);
+    let output = me.run(&["verify", "note.asc", "--require-trusted"]);
     assert_eq!(output.status.code(), Some(4), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("keymanager pgp claim"), "{text}");
@@ -397,7 +411,7 @@ fn imported_private_ssh_key_is_trusted_only_after_a_confirmation() {
     assert!(output.status.success(), "{output:?}");
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(message.contains("is not verified"), "{message}");
-    assert_eq!(me.code(&["verify", "note.sig"]), 4);
+    assert_eq!(me.code(&["verify", "note.sig", "--require-trusted"]), 4);
     me.ok(&["--yes", "ssh", "claim", "sent"]);
     me.ok(&["verify", "note.sig"]);
     // A second copy of an own key is no news.
@@ -407,7 +421,7 @@ fn imported_private_ssh_key_is_trusted_only_after_a_confirmation() {
     // The confirmation goes with the key.
     me.ok(&["--yes", "ssh", "delete", "sent"]);
     me.ok(&["ssh", "import", "sent", "--name", "again"]);
-    assert_eq!(me.code(&["verify", "note.sig"]), 4);
+    assert_eq!(me.code(&["verify", "note.sig", "--require-trusted"]), 4);
     me.ok(&["--yes", "ssh", "delete", "again"]);
     me.ok(&["ssh", "import", "sent", "--name", "mine", "--mine"]);
     me.ok(&["verify", "note.sig"]);
@@ -436,5 +450,5 @@ fn unconfirmed_ssh_key_stays_so_until_its_last_copy_is_deleted() {
     me.ok(&["ssh", "import", "sent", "--name", "one"]);
     me.ok(&["ssh", "import", "sent", "--name", "two"]);
     me.ok(&["--yes", "ssh", "delete", "one"]);
-    assert_eq!(me.code(&["verify", "note.sig"]), 4);
+    assert_eq!(me.code(&["verify", "note.sig", "--require-trusted"]), 4);
 }
