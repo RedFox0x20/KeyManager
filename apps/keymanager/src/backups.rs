@@ -13,8 +13,9 @@ use km_pgp::store::KeyStore;
 use km_platform::fs::{Existing, is_same_file, write_private};
 use km_platform::paths::Paths;
 use km_ssh::authority::Authorities;
-use km_ssh::key::KeyError;
-use km_ssh::store::PrivatePart;
+use km_ssh::key::{KeyError, current, fingerprint, is_old};
+use km_ssh::store::{PrivatePart, StoreError, is_private_key};
+use km_ssh::{LineEnding, health};
 use secrecy::{ExposeSecret, SecretString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -249,9 +250,16 @@ pub fn print_key(
         }
     }
     let page = key_page(paths, key)?;
-    let warning = page.warning.clone();
+    let mut warnings: Vec<_> = page.warning.clone().into_iter().collect();
+    if let PaperKey::Ssh(name) = key
+        && is_old(page.secret.as_bytes())
+    {
+        let old = health::old_file(&paths.ssh().join(name));
+        let old = old.with_command(crate::ssh_keys::convert_command(name));
+        warnings.push(format!("{old} Then make this page again."));
+    }
     write_paper(paths, &[page], output, replace)?;
-    Ok(warning)
+    Ok((!warnings.is_empty()).then(|| warnings.join("\n")))
 }
 
 /// Makes a page with one secret key.
@@ -354,26 +362,42 @@ fn is_used_by_ssh(paths: &Paths, file: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Whether an error means that a passphrase is needed.
+pub fn needs_passphrase(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(StoreError::Key(KeyError::PassphraseNeeded))
+    )
+}
+
 /// Saves a key that someone typed from paper. Returns whether it is an SSH key
 /// that nobody confirmed, among those that ssh uses.
-pub fn type_in(paths: &Paths, typed: &str, file: &Path, replace: bool) -> Result<bool> {
-    let text = paper::read_listing(typed)?;
+///
+/// Among those, a key gets the current format. If it is encrypted in an older one,
+/// this needs its passphrase: see [`needs_passphrase`].
+pub fn type_in(
+    paths: &Paths,
+    typed: &str,
+    file: &Path,
+    replace: bool,
+    passphrase: Option<&SecretString>,
+) -> Result<bool> {
+    let mut text = paper::read_listing(typed)?;
     let store = km_ssh::store::KeyStore::new(paths.ssh());
     let key_here = || -> Result<_> {
         let mut keys = store.list()?.into_iter();
         Ok(keys.find(|key| is_same_file(&key.path, file)))
     };
-    let fingerprint = km_ssh::key::fingerprint(text.as_bytes()).ok();
-    if fingerprint.is_none() && km_ssh::store::is_private_key(&text) && is_used_by_ssh(paths, file)?
-    {
-        // Without the fingerprint, no doubt can be recorded, and the key would
-        // count as the user's own as soon as its public key is next to it.
-        bail!(
-            "this key has an older format, which does not tell whose key it is; save it in another \
-             folder, convert it there with `ssh-keygen -p -f FILE`, and import it on the page SSH \
-             keys or with `keymanager ssh import`"
-        );
+    if is_private_key(&text) && is_used_by_ssh(paths, file)? {
+        // Whoever cannot be named cannot be doubted, and the key would count as the
+        // user's own as soon as its public key is next to it.
+        let key = current(text.as_bytes(), passphrase).map_err(StoreError::from)?;
+        if is_old(text.as_bytes()) {
+            let current = key.to_openssh(LineEnding::LF).map_err(KeyError::from);
+            text = current.map_err(StoreError::from)?;
+        }
     }
+    let fingerprint = fingerprint(text.as_bytes(), None).ok();
     own::with_doubt(paths, fingerprint.as_slice(), || {
         Ok(write_private(file, text.as_bytes(), existing(replace))?)
     })?;

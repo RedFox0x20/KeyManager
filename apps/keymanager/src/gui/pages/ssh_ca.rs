@@ -14,6 +14,7 @@ use crate::gui::widgets::{
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
+use crate::ssh_keys;
 use egui::{ComboBox, Grid, RichText, ScrollArea, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::SshAlgorithm;
@@ -22,7 +23,7 @@ use km_ssh::authority::{
     Authorities, Authority, Certificate, EXTENSIONS, HOST_LIFETIME, Issued, IssuedList, Kind,
     Request, USER_LIFETIME, parse_lifetime,
 };
-use km_ssh::store::{KeyStore, PrivatePart, check_name};
+use km_ssh::store::{KeyStore, check_name};
 use secrecy::SecretString;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -186,7 +187,7 @@ impl IssueForm {
                 .collect(),
         };
         request.check().map_err(|e| e.to_string())?;
-        let locked = self.authority.key.private == PrivatePart::Encrypted;
+        let locked = self.authority.key.private.is_encrypted();
         if locked && self.passphrase.is_empty() {
             return Err("Enter the passphrase of the authority.".to_owned());
         }
@@ -405,7 +406,7 @@ impl SshCa {
                     strength_badge(ui, strength);
                 }
                 ui.label(&authority.key.algorithm);
-                if authority.key.private == PrivatePart::Encrypted {
+                if authority.key.private.is_encrypted() {
                     ui.label(icon::LOCK_KEY)
                         .on_hover_text("Protected by a passphrase");
                 } else {
@@ -776,7 +777,7 @@ fn issue(ui: &mut Ui, form: &mut IssueForm, keys: &[String], paths: &Paths) -> A
         ((_, true), Ok(wish)) => {
             let paths = paths.clone();
             let name = form.authority.name.clone();
-            let locked = form.authority.key.private == PrivatePart::Encrypted;
+            let locked = form.authority.key.private.is_encrypted();
             let passphrase = locked.then(|| form.passphrase.take());
             Action::Run(Task::spawn(ui.ctx(), move || {
                 wish.issue(&paths, &name, passphrase.as_ref())
@@ -833,7 +834,7 @@ fn issue_fields(ui: &mut Ui, form: &mut IssueForm, keys: &[String]) {
         let hint = "192.0.2.0/24, 2001:db8::/32";
         text_field(ui, "Only from these networks", &mut form.networks, hint);
     }
-    if form.authority.key.private == PrivatePart::Encrypted {
+    if form.authority.key.private.is_encrypted() {
         let label = format!("Passphrase of the authority {}", form.authority.name);
         form.passphrase.show(ui, &label);
     }
@@ -847,7 +848,7 @@ fn change_passphrase(
     paths: &Paths,
 ) -> Action {
     ui.heading(format!("Change the passphrase of {}", authority.name));
-    let locked = authority.key.private == PrivatePart::Encrypted;
+    let locked = authority.key.private.is_encrypted();
     if locked {
         old.show(ui, "Current passphrase");
     }
@@ -859,11 +860,11 @@ fn change_passphrase(
             let (paths, name) = (paths.clone(), authority.name.clone());
             let (old, new) = (locked.then(|| old.take()), new.take());
             Action::Run(Task::spawn(ui.ctx(), move || {
-                Authorities::new(paths.ssh_authorities())
+                let original = Authorities::new(paths.ssh_authorities())
                     .change_passphrase(&name, old.as_ref(), new.as_ref())
                     .map_err(|e| e.to_string())?;
                 record(&paths, "Changed a passphrase", &name);
-                Ok(format!("Changed the passphrase of {name}."))
+                Ok(ssh_keys::changed_passphrase(&name, original.as_deref()))
             }))
         }
         _ => Action::None,

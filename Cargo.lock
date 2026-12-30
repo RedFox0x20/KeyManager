@@ -3475,11 +3475,18 @@ dependencies = [
 name = "km-ssh"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "jiff",
  "km-core",
+ "km-legacy",
  "km-platform",
  "km-testkit",
+ "p256",
+ "p384",
+ "p521",
+ "pkcs8",
  "rand",
+ "rsa",
  "secrecy",
  "serde",
  "serde_json",
@@ -3488,6 +3495,7 @@ dependencies = [
  "ssh-key",
  "tempfile",
  "thiserror 2.0.24",
+ "zeroize",
 ]
 
 [[package]]

@@ -7,7 +7,7 @@ use km_core::algorithm::SshAlgorithm;
 use km_platform::paths::Paths;
 use km_ssh::config_file::ConfigFile;
 use km_ssh::config_tree::{Root, Tree, TreeFile, Usage};
-use km_ssh::rotation::{Rotation, RotationError, Rotations, Step};
+use km_ssh::rotation::{Rotation, RotationError, Rotations, Step, identity_value};
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart};
 use secrecy::SecretString;
 use std::path::PathBuf;
@@ -180,7 +180,7 @@ pub fn plan_additions(
             if document.host(host).is_none() {
                 return true;
             }
-            let path = new.path.display().to_string();
+            let path = identity_value(&new.path);
             // Other keys there may be needed too.
             match document.add_value(host, "IdentityFile", &path) {
                 Ok(()) => is_changed = true,

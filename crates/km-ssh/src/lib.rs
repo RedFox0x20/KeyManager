@@ -18,4 +18,4 @@ pub mod store;
 pub mod tailscale;
 pub mod way_back;
 
-pub use ssh_key::PrivateKey;
+pub use ssh_key::{LineEnding, PrivateKey};

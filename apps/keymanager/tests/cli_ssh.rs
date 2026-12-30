@@ -3,6 +3,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
+use km_testkit::{Sandbox, have_tools};
 use std::path::PathBuf;
 use std::process::Output;
 
@@ -18,13 +19,19 @@ impl Home {
     }
 
     fn command(&self, arguments: &str) -> Command {
+        let words: Vec<_> = arguments.split_whitespace().collect();
+        self.command_words(&words)
+    }
+
+    fn command_words(&self, arguments: &[&str]) -> Command {
         let mut command = Command::cargo_bin("keymanager").unwrap();
         command
             .env("KEYMANAGER_HOME", self.0.path())
             .env_remove("SSH_AUTH_SOCK")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
-            .args(arguments.split_whitespace());
+            .current_dir(self.0.path())
+            .args(arguments);
         command
     }
 
@@ -193,29 +200,50 @@ fn restore_reads_only_backups() {
     assert_eq!(output.status.code(), Some(1));
 }
 
+/// An agent of OpenSSH, which ends with this value.
+#[cfg(unix)]
+struct Agent {
+    sandbox: Sandbox,
+    process: std::process::Child,
+}
+
+#[cfg(unix)]
+impl Agent {
+    fn start() -> Self {
+        let sandbox = Sandbox::new();
+        let socket = sandbox.path().join("agent");
+        let mut command = sandbox.command("ssh-agent");
+        let process = command.arg("-D").arg("-a").arg(&socket).spawn().unwrap();
+        for _ in 0..200 {
+            if socket.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Self { sandbox, process }
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.sandbox.path().join("agent")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn agent_holds_a_key_until_it_is_removed() {
-    use km_testkit::{Sandbox, have_tools};
     if !have_tools(&["ssh-agent", "ssh-add"]) {
         return;
     }
-    let sandbox = Sandbox::new();
-    let socket = sandbox.path().join("agent");
-    let mut agent = sandbox
-        .command("ssh-agent")
-        .arg("-D")
-        .arg("-a")
-        .arg(&socket)
-        .spawn()
-        .unwrap();
-    for _ in 0..200 {
-        if socket.exists() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-
+    let agent = Agent::start();
+    let socket = agent.socket();
     let home = Home::new();
     home.ok("ssh generate id --no-passphrase --comment test");
     let list = || {
@@ -237,11 +265,187 @@ fn agent_holds_a_key_until_it_is_removed() {
     let with_key = list();
     let removed = run("ssh agent remove id");
     let without_key = list();
-    agent.kill().unwrap();
-    agent.wait().unwrap();
 
     assert!(added.status.success(), "{added:?}");
     assert!(with_key.starts_with("ssh-mldsa44-ed25519 "), "{with_key}");
     assert!(removed.status.success(), "{removed:?}");
     assert_eq!(without_key, "");
+}
+
+fn text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap()
+}
+
+/// A home with the encrypted RSA key `old` in the format of older versions of
+/// OpenSSH, and its public key.
+fn home_with_old_key() -> (Home, String) {
+    let home = Home::new();
+    std::fs::create_dir(home.file("ssh")).unwrap();
+    std::fs::write(home.file("pw"), "secret\n").unwrap();
+    let sandbox = Sandbox::new();
+    let args = "-q -t rsa -b 2048 -m PEM -N secret -C me -f made".split(' ');
+    sandbox.run_ok("ssh-keygen", &args.collect::<Vec<_>>(), b"");
+    std::fs::copy(sandbox.path().join("made"), home.file("ssh/old")).unwrap();
+    let public = std::fs::read_to_string(sandbox.path().join("made.pub")).unwrap();
+    (home, public)
+}
+
+/// Algorithm and key, without the comment.
+fn blob(line: &str) -> Vec<&str> {
+    line.split_whitespace().take(2).collect()
+}
+
+#[test]
+fn old_key_without_public_file_is_shown_and_converted() {
+    if !have_tools(&["ssh-keygen"]) {
+        return;
+    }
+    let (home, public) = home_with_old_key();
+    let original = std::fs::read(home.file("ssh/old")).unwrap();
+    let list = home.run("ssh list");
+    assert!(list.status.success(), "{list:?}");
+    let (shown, messages) = (text(list.stdout), text(list.stderr));
+    assert!(shown.contains("keymanager ssh convert old"), "{shown}");
+    assert!(
+        messages.contains("WARNING: outdated and insecure"),
+        "{messages}"
+    );
+    // What needs the public key says how to get it.
+    let output = home.run("ssh public old");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(home.run("--batch ssh convert old").status.code(), Some(5));
+
+    let output = home.run("--json ssh convert old --passphrase-file pw");
+    assert!(output.status.success(), "{output:?}");
+    let messages = text(output.stderr);
+    assert!(messages.contains("ssh/backups/old."), "{messages}");
+    assert!(
+        messages.contains("keymanager keys rotate old"),
+        "{messages}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let key = &json["data"];
+    assert_eq!(key["private_key"], "encrypted");
+    assert_eq!(key["old_format"], false);
+    assert_eq!(key["outdated"][0]["urgency"], "aging");
+    assert_eq!(blob(&home.ok("ssh public old")), blob(&public));
+    let kept: Vec<_> = std::fs::read_dir(home.file("ssh/backups"))
+        .unwrap()
+        .collect();
+    assert_eq!(kept.len(), 1);
+    let kept = kept[0].as_ref().unwrap().path();
+    assert_eq!(std::fs::read(kept).unwrap(), original);
+    // Again, there is nothing to do, which is no failure.
+    home.ok("ssh convert old");
+    let output = home.run("ssh delete old --yes");
+    assert!(text(output.stderr).contains("ssh/backups/old."));
+}
+
+#[cfg(unix)]
+#[test]
+fn old_key_is_used_without_converting_it() {
+    if !have_tools(&["ssh-keygen", "ssh-agent"]) {
+        return;
+    }
+    let (home, public) = home_with_old_key();
+    let before = std::fs::read(home.file("ssh/old")).unwrap();
+    std::fs::write(home.file("note"), "hello").unwrap();
+    let agent = Agent::start();
+    for has_public in [false, true] {
+        if has_public {
+            std::fs::write(home.file("ssh/old.pub"), &public).unwrap();
+        }
+        let output = home.run("sign note --ssh-key old --passphrase-file pw --force");
+        assert!(output.status.success(), "{output:?}");
+        assert!(text(output.stderr).contains("keymanager ssh convert old"));
+        let sandbox = Sandbox::new();
+        sandbox.write("allowed", format!("me {public}"));
+        std::fs::copy(home.file("note.sig"), sandbox.path().join("note.sig")).unwrap();
+        let args = "-Y verify -n file -f allowed -I me -s note.sig".split(' ');
+        sandbox.run_ok("ssh-keygen", &args.collect::<Vec<_>>(), b"hello");
+
+        let mut add = home.command("ssh agent add old --passphrase-file pw");
+        let output = add.env("SSH_AUTH_SOCK", agent.socket()).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let mut list = home.command("ssh agent list");
+        let output = list.env("SSH_AUTH_SOCK", agent.socket()).output().unwrap();
+        assert!(text(output.stdout).starts_with("ssh-rsa "));
+    }
+    home.ok("release sign note --ssh-key old --passphrase-file pw --force");
+    assert_eq!(std::fs::read(home.file("ssh/old")).unwrap(), before);
+}
+
+#[test]
+fn old_key_is_imported_in_the_current_format() {
+    if !have_tools(&["ssh-keygen"]) {
+        return;
+    }
+    let (home, public) = home_with_old_key();
+    let output = home.run("--batch ssh import ssh/old --name copy");
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    home.ok("ssh import ssh/old --name copy --passphrase-file pw");
+    assert_eq!(blob(&home.ok("ssh public copy")), blob(&public));
+    let copy = std::fs::read_to_string(home.file("ssh/copy")).unwrap();
+    assert!(copy.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+}
+
+#[cfg(unix)]
+#[test]
+fn key_names_may_have_spaces() {
+    if !have_tools(&["ssh-agent", "ssh"]) {
+        return;
+    }
+    let home = Home::new();
+    std::fs::write(home.file("pw"), "secret\n").unwrap();
+    let agent = Agent::start();
+    let ok = |arguments: &[&str]| {
+        let mut command = home.command_words(arguments);
+        let output = command.env("SSH_AUTH_SOCK", agent.socket()).output();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        text(output.stdout)
+    };
+    ok(&[
+        "ssh",
+        "generate",
+        "my key",
+        "--no-passphrase",
+        "--algorithm",
+        "ed25519",
+    ]);
+    let public = ok(&["ssh", "public", "my key"]);
+    assert!(public.starts_with("ssh-ed25519 "));
+    ok(&["ssh", "passwd", "my key", "--new-passphrase-file", "pw"]);
+    ok(&["ssh", "agent", "add", "my key", "--passphrase-file", "pw"]);
+    assert!(ok(&["ssh", "agent", "list"]).starts_with("ssh-ed25519 "));
+    ok(&["ssh", "agent", "remove", "my key"]);
+    assert_eq!(ok(&["ssh", "agent", "list"]), "");
+
+    let file = home.file("ssh/my key").display().to_string();
+    let option = format!("IdentityFile={file}");
+    ok(&["ssh", "config", "add-host", "web", &option, "--save"]);
+    let ssh = std::process::Command::new("ssh")
+        .args(["-G", "-F"])
+        .args([home.file("ssh/config"), "web".into()])
+        .output()
+        .unwrap();
+    let resolved = text(ssh.stdout);
+    assert!(
+        resolved.contains(&format!("identityfile {file}\n")),
+        "{resolved}"
+    );
+
+    ok(&["backup", "create", "-o", "b", "--passphrase-file", "pw"]);
+    ok(&["ssh", "delete", "my key", "--yes"]);
+    assert_eq!(ok(&["ssh", "list"]), "");
+    let restore = [
+        "backup",
+        "restore",
+        "b",
+        "--in-place",
+        "--passphrase-file",
+        "pw",
+    ];
+    ok(&[&restore[..], &["--item", "ssh/my key"]].concat());
+    assert_eq!(blob(&ok(&["ssh", "public", "my key"])), blob(&public));
 }

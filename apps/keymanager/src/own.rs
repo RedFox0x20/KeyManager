@@ -8,8 +8,9 @@
 use anyhow::{Context as _, Result, bail};
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
 use km_platform::paths::Paths;
-use km_ssh::key::fingerprint;
+use km_ssh::key::{fingerprint, needs_passphrase};
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart, StoreError};
+use secrecy::SecretString;
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -48,15 +49,28 @@ pub fn own_ssh(paths: &Paths) -> Result<BTreeSet<String>> {
         .collect())
 }
 
+fn read(file: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    let text = std::fs::read(file).map(Zeroizing::new);
+    text.with_context(|| format!("cannot read {}", file.display()))
+}
+
+/// Whether [`import_ssh`] needs the passphrase of a key.
+pub fn import_needs_passphrase(file: &Path) -> Result<bool> {
+    Ok(needs_passphrase(&read(file)?))
+}
+
 /// Copies a private key to the others. It counts as unconfirmed, unless the
 /// user has the same key already.
-pub fn import_ssh(paths: &Paths, file: &Path, name: &str) -> Result<KeyEntry> {
-    let text = std::fs::read(file).map(Zeroizing::new);
-    let text = text.with_context(|| format!("cannot read {}", file.display()))?;
-    let expected = fingerprint(&text).map_err(StoreError::from)?;
+pub fn import_ssh(
+    paths: &Paths,
+    file: &Path,
+    name: &str,
+    passphrase: Option<&SecretString>,
+) -> Result<KeyEntry> {
+    let expected = fingerprint(&read(file)?, passphrase).map_err(StoreError::from)?;
     let store = KeyStore::new(paths.ssh());
     let key = with_doubt(paths, std::slice::from_ref(&expected), || {
-        Ok(store.import(file, name)?)
+        Ok(store.import(file, name, passphrase)?)
     })?;
     if key.fingerprint != expected {
         // The doubt is about another key, so this one would be trusted.
@@ -155,7 +169,7 @@ mod tests {
         let ids = [id.clone()];
         with_doubt(&paths, &ids, || {
             assert!(!is_own_ssh(&paths, &id));
-            Ok(store.import(&file, "id")?)
+            Ok(store.import(&file, "id", None)?)
         })
         .unwrap();
         assert!(!is_own_ssh(&paths, &id));
@@ -168,7 +182,7 @@ mod tests {
         let store = KeyStore::new(paths.ssh());
         let ids = [id.clone()];
         let result: Result<()> = with_doubt(&paths, &ids, || {
-            store.import(&file, "id")?;
+            store.import(&file, "id", None)?;
             bail!("a later step failed")
         });
         assert!(result.is_err());
@@ -187,10 +201,10 @@ mod tests {
     #[test]
     fn importing_a_key_that_is_here_already_raises_no_doubt() {
         let (_dir, paths, file, id) = stranger();
-        import_ssh(&paths, &file, "first").unwrap();
+        import_ssh(&paths, &file, "first", None).unwrap();
         assert!(!is_own_ssh(&paths, &id));
         claim_ssh(&paths, &id).unwrap();
-        import_ssh(&paths, &file, "second").unwrap();
+        import_ssh(&paths, &file, "second", None).unwrap();
         assert!(is_own_ssh(&paths, &id));
     }
 }

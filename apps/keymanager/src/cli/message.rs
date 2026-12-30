@@ -26,7 +26,7 @@ use km_pgp::message::{
 use km_pgp::store::{KeyEntry, KeyStore, StoreError};
 use km_platform::fs::Access;
 use km_ssh::signature as ssh_signature;
-use km_ssh::store::{KeyStore as SshKeyStore, PrivatePart};
+use km_ssh::store::KeyStore as SshKeyStore;
 use secrecy::SecretString;
 use serde::Serialize;
 use std::fmt::{Debug, Write as _};
@@ -419,13 +419,7 @@ pub fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
     let target = args.target.file(&args.file, Some(usual), cx)?;
     let (signature, used) = if let Some(name) = &args.ssh_key {
         let keys = SshKeyStore::new(cx.paths.ssh());
-        let passphrase = match keys.get(name)?.private {
-            PrivatePart::Encrypted => {
-                let text = format!("Passphrase of {name}: ");
-                Some(args.source.existing(&text, cx.batch)?)
-            }
-            _ => None,
-        };
+        let passphrase = super::ssh::key_passphrase(name, &args.source, cx)?;
         let key = keys.load(name, passphrase.as_ref())?;
         let prompts = || Ok(Prompts::Terminal);
         let signature = cards::sign_ssh(&key, &args.namespace, open(&args.file)?, prompts)?;

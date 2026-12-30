@@ -26,7 +26,7 @@ use km_pgp::store::{KeyStore, SecretPart};
 #[cfg(unix)]
 use km_platform::tty::Tty;
 use km_ssh::agent_client;
-use km_ssh::store::{KeyStore as SshKeyStore, PrivatePart};
+use km_ssh::store::KeyStore as SshKeyStore;
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -371,14 +371,7 @@ fn add(args: &Add, client: &mut Client, cx: &Context) -> Result<()> {
             key.info.name().to_owned()
         }
         (None, Some(name)) => {
-            let entry = SshKeyStore::new(cx.paths.ssh()).get(name)?;
-            let passphrase = match entry.private {
-                PrivatePart::Encrypted => {
-                    let text = format!("Passphrase of {name}: ");
-                    Some(args.source.existing(&text, cx.batch)?)
-                }
-                _ => None,
-            };
+            let passphrase = super::ssh::key_passphrase(name, &args.source, cx)?;
             agent_keys::add_ssh(client, &cx.paths, name, passphrase.as_ref(), policy)?;
             name.clone()
         }

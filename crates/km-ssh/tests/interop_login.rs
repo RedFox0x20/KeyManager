@@ -95,7 +95,7 @@ fn our_default_key_logs_in_over_a_post_quantum_connection() {
     for command in ["true", "false"] {
         let server = Server::start(&key.public_key, command);
         KeyStore::new(server.sandbox.path().join("keys"))
-            .import(&key.path, "id")
+            .import(&key.path, "id", None)
             .unwrap();
         let report = server.client().test("test").unwrap();
         assert_eq!(report.outcome, Outcome::Success, "{command}: {report:?}");

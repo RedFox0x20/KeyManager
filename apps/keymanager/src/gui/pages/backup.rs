@@ -243,6 +243,8 @@ pub struct Backup {
     /// Lines of a printed key.
     typed: Zeroizing<String>,
     typed_file: String,
+    /// The passphrase of the typed key, once it is known that one is needed.
+    typed_passphrase: Option<SecretInput>,
 }
 
 impl Backup {
@@ -269,6 +271,7 @@ impl Backup {
             printing: None,
             typed: Zeroizing::default(),
             typed_file: String::new(),
+            typed_passphrase: None,
         }
     }
 
@@ -667,17 +670,31 @@ impl Backup {
                 .desired_width(620.0),
         )
         .labelled_by(caption.id);
+        if let Some(passphrase) = &mut self.typed_passphrase {
+            ui.label(
+                "This SSH key has an old format, which is replaced by the current one. That needs \
+                 the passphrase of the key.",
+            );
+            passphrase.show(ui, "Passphrase of the SSH key");
+        }
         let ready = !self.typed.trim().is_empty() && !self.typed_file.trim().is_empty();
         if primary_button(ui, "Save key", ready) {
             let file = PathBuf::from(self.typed_file.trim());
-            match backups::type_in(&shared.paths, &self.typed, &file, false) {
+            let secret = self.typed_passphrase.as_mut().map(SecretInput::take);
+            match backups::type_in(&shared.paths, &self.typed, &file, false, secret.as_ref()) {
                 Ok(is_doubtful) => {
                     self.typed = Zeroizing::default();
+                    self.typed_passphrase = None;
                     let hint = if is_doubtful { SSH_HINT } else { "" };
                     let text = format!("Saved the key in {}. {hint}", file.display());
                     shared.notices.success(text);
                 }
-                Err(error) => shared.notices.error(format!("{error:#}")),
+                Err(error) => {
+                    if backups::needs_passphrase(&error) {
+                        self.typed_passphrase.get_or_insert_default();
+                    }
+                    shared.notices.error(format!("{error:#}"));
+                }
             }
         }
     }

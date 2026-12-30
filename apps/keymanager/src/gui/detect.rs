@@ -82,7 +82,8 @@ impl FileKind {
             Self::PgpSignature => &[Intent::Verify, Intent::ImportPgpKey],
             Self::Certificate => &[Intent::InspectCertificate, Intent::ImportCertificate],
             Self::CertificateRequest | Self::RevocationList => &[Intent::InspectCertificate],
-            Self::PrivateKey => &[Intent::Encrypt, Intent::EncryptForAge],
+            // SSH keys had this form in the past.
+            Self::PrivateKey => &[Intent::ImportSshKey, Intent::Encrypt, Intent::EncryptForAge],
             Self::Pkcs12 => &[Intent::OpenPkcs12],
             Self::Cms => &[Intent::SmimeOpen],
             Self::AgeFile => &[Intent::DecryptAge],

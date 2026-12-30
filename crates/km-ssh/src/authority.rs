@@ -563,7 +563,8 @@ impl Authorities {
         }
     }
 
-    /// Changes, adds or removes the passphrase of the key.
+    /// Changes, adds or removes the passphrase of the key. The result is where the
+    /// original is kept, if the key had an older format.
     ///
     /// # Errors
     /// Fails when the old passphrase is wrong; the key stays as it is.
@@ -572,7 +573,7 @@ impl Authorities {
         name: &str,
         old: Option<&SecretString>,
         new: Option<&SecretString>,
-    ) -> Result<(), AuthorityError> {
+    ) -> Result<Option<PathBuf>, AuthorityError> {
         self.get(name)?;
         Ok(KeyStore::new(self.directory(name)?).change_passphrase(KEY, old, new)?)
     }

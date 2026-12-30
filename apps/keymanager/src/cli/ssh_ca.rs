@@ -16,7 +16,7 @@ use km_ssh::authority::{
     Authorities, Authority, AuthorityError, CLOCK_TOLERANCE, Certificate, HOST_LIFETIME, Kind,
     Request, Status, USER_LIFETIME, certificate_path, parse_lifetime,
 };
-use km_ssh::store::{KeyStore, PrivatePart, check_name};
+use km_ssh::store::{KeyStore, check_name};
 use secrecy::SecretString;
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -208,7 +208,7 @@ impl<'a> From<&'a Authority> for AuthorityRow<'a> {
             algorithm: &key.algorithm,
             strength: key.strength.map(Strength::id),
             fingerprint: &key.fingerprint,
-            encrypted: key.private == PrivatePart::Encrypted,
+            encrypted: key.private.is_encrypted(),
             public_key: &key.public_key,
         }
     }
@@ -217,7 +217,7 @@ impl<'a> From<&'a Authority> for AuthorityRow<'a> {
 fn describe_authority(authority: &Authority) -> String {
     let key = &authority.key;
     let strength = key.strength.map_or("Unknown", Strength::label);
-    let state = if key.private == PrivatePart::Encrypted {
+    let state = if key.private.is_encrypted() {
         "encrypted"
     } else {
         "unencrypted"
@@ -384,7 +384,7 @@ fn read(file: &Path) -> Result<String> {
 /// Finds a public key by its name in ~/.ssh or in a file. Returns also where
 /// its certificate belongs.
 pub fn find_key(paths: &Paths, key: &Path) -> Result<(String, PathBuf)> {
-    if let Some(name) = key.to_str().filter(|name| check_name(name).is_ok())
+    if let Some(name) = key.to_str()
         && let Ok(own) = KeyStore::new(paths.ssh()).get(name)
     {
         return Ok((own.public_key, certificate_path(&own.path)));
@@ -406,7 +406,7 @@ fn authority_passphrase(
     source: &Source,
     cx: &Context,
 ) -> Result<Option<SecretString>> {
-    if authority.key.private != PrivatePart::Encrypted {
+    if !authority.key.private.is_encrypted() {
         return Ok(None);
     }
     let text = format!("Passphrase of the authority {}: ", authority.name);
@@ -811,9 +811,12 @@ fn execute(command: &Command, cx: &Context) -> Result<Exit> {
                 Some(file) => Some(passphrase::read_file(file)?),
                 None => Some(passphrase::ask_new(cx.batch)?),
             };
-            authorities.change_passphrase(authority, old.as_ref(), new.as_ref())?;
+            let original = authorities.change_passphrase(authority, old.as_ref(), new.as_ref())?;
             record(&cx.paths, "Changed a passphrase", authority);
-            cx.message("Passphrase changed.");
+            cx.message(&crate::ssh_keys::changed_passphrase(
+                authority,
+                original.as_deref(),
+            ));
         }
         Command::User(args) => certify_user(args, cx)?,
         Command::Host(args) => certify_host(args, cx)?,

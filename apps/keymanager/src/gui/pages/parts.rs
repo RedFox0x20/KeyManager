@@ -8,14 +8,14 @@ use crate::gui::card_pin::{CardPin, Unlock};
 use crate::gui::widgets::{SecretInput, loaded, secret_text};
 use crate::gui::worker::Task;
 use crate::messages::{Outcome, Report, can_sign, can_sign_somehow, printable};
-use crate::through_gnupg;
+use crate::{ssh_keys, through_gnupg};
 use egui::{Checkbox, ComboBox, Response, RichText, TextEdit, Ui};
 use egui_phosphor::regular as icon;
-use km_core::outdated::Outdated;
+use km_core::outdated::{Outdated, Urgency};
 use km_pgp::gnupg::GnupgKey;
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::paths::Paths;
-use km_ssh::store::{KeyEntry as SshKeyEntry, KeyStore as SshKeyStore, PrivatePart};
+use km_ssh::store::{KeyEntry as SshKeyEntry, KeyStore as SshKeyStore};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -169,6 +169,8 @@ impl Input {
 pub struct Keys {
     pub pgp: Vec<KeyEntry>,
     pub ssh: Vec<SshKeyEntry>,
+    /// What is outdated about SSH keys, by name.
+    pub ssh_warnings: HashMap<String, Vec<Outdated>>,
     /// What the user decided about each OpenPGP key, by fingerprint.
     pub advice: HashMap<String, Advice>,
     /// Keys that sign with a card, by fingerprint.
@@ -204,10 +206,13 @@ fn load_keys(paths: &Paths) -> anyhow::Result<Keys> {
     // The keys that are here work even if GnuPG has a problem.
     let mut in_gnupg = through_gnupg::own_keys(paths).unwrap_or_default();
     in_gnupg.retain(|key| key.can_sign() && !is_here(&key.fingerprint));
+    let ssh = ssh.list()?;
+    let warnings = |key: &SshKeyEntry| (key.name.clone(), ssh_keys::warnings(key));
     Ok(Keys {
         in_gnupg,
         pgp: keys,
-        ssh: ssh.list()?,
+        ssh_warnings: ssh.iter().map(warnings).collect(),
+        ssh,
         advice,
         signing_cards,
         in_agent: InAgent::find(paths),
@@ -263,6 +268,19 @@ pub fn unverified_notes<'a>(ui: &mut Ui, chosen: impl IntoIterator<Item = &'a Ad
         if let Advice::Unverified(note) = advice {
             ui.colored_label(ui.visuals().warn_fg_color, note);
         }
+    }
+}
+
+/// Tells what is outdated about a key.
+pub fn warnings<'a>(ui: &mut Ui, found: impl IntoIterator<Item = &'a Outdated>) {
+    for warning in found {
+        let visuals = ui.visuals();
+        let color = match warning.urgency {
+            Urgency::Insecure => visuals.error_fg_color,
+            Urgency::Aging => visuals.warn_fg_color,
+        };
+        let text = printable(&warning.to_string());
+        ui.colored_label(color, format!("{}  {text}", icon::WARNING));
     }
 }
 
@@ -324,18 +342,13 @@ fn choices(keys: &Keys, with_ssh: bool, with_cards: bool) -> Vec<Choice> {
             place,
         }
     });
-    let ssh = keys.ssh.iter().filter(|key| {
-        with_ssh
-            && matches!(
-                key.private,
-                PrivatePart::Encrypted | PrivatePart::Unencrypted
-            )
-    });
+    let ssh = keys.ssh.iter();
+    let ssh = ssh.filter(|key| with_ssh && key.private.is_usable());
     let ssh = ssh.map(|key| Choice {
         key: SigningKey::Ssh(key.name.clone()),
         in_gnupg: None,
         label: format!("{}  SSH key {}", icon::KEY, key.name),
-        locked: key.private == PrivatePart::Encrypted,
+        locked: key.private.is_encrypted(),
         place: None,
     });
     pgp.chain(ssh).collect()
@@ -368,12 +381,11 @@ pub fn gnupg_passphrase(ui: &mut Ui, key: &GnupgKey, passphrase: &mut SecretInpu
 
 /// Shows warnings about old algorithms, without the commands that solve them. The
 /// window has buttons for that.
-pub fn outdated_notes(ui: &mut Ui, list: Vec<Outdated>) {
-    for mut outdated in list {
+pub fn outdated_notes(ui: &mut Ui, mut list: Vec<Outdated>) {
+    for outdated in &mut list {
         outdated.command = None;
-        let text = format!("{}  {}", icon::WARNING, printable(&outdated.to_string()));
-        ui.colored_label(ui.visuals().warn_fg_color, text);
     }
+    warnings(ui, &list);
 }
 
 impl SignerField {
@@ -396,17 +408,21 @@ impl SignerField {
         if self.with_gnupg {
             choices.extend(keys.in_gnupg.iter().map(gnupg_choice));
         }
-        if !self.choose(ui, label, choices, none) {
+        if !self.choose(ui, label, keys, choices, none) {
             return false;
         }
         if let Some(key) = &self.in_gnupg {
             gnupg_passphrase(ui, key, &mut self.passphrase);
             return true;
         }
-        match &self.place {
-            Some(place) => self.card.show(ui, &place.card),
-            None => self.show_passphrase(ui, &format!("Passphrase of the {name}")),
+        if let Some(place) = &self.place {
+            return self.card.show(ui, &place.card);
         }
+        let label = match &self.chosen {
+            Some(SigningKey::Ssh(key)) => format!("Passphrase of the SSH key {key}"),
+            _ => format!("Passphrase of the {name}"),
+        };
+        self.show_passphrase(ui, &label)
     }
 
     /// Shows the field for the passphrase if the chosen key has one. Returns
@@ -428,13 +444,14 @@ impl SignerField {
         none: Option<&str>,
         with_ssh: bool,
     ) -> bool {
-        self.choose(ui, label, choices(keys, with_ssh, false), none)
+        self.choose(ui, label, keys, choices(keys, with_ssh, false), none)
     }
 
     fn choose(
         &mut self,
         ui: &mut Ui,
         label: &str,
+        keys: &Keys,
         choices: Vec<Choice>,
         none: Option<&str>,
     ) -> bool {
@@ -471,6 +488,9 @@ impl SignerField {
         self.locked = chosen.as_ref().is_some_and(|choice| choice.locked);
         (self.place, self.in_gnupg) =
             chosen.map_or((None, None), |choice| (choice.place, choice.in_gnupg));
+        if let Some(SigningKey::Ssh(name)) = &self.chosen {
+            warnings(ui, keys.ssh_warnings.get(name).into_iter().flatten());
+        }
         true
     }
 

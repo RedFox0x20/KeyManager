@@ -8,7 +8,6 @@ use km_core::settings::Settings;
 use km_platform::paths::Paths;
 use km_platform::tools::{background_command, find_program};
 use km_ssh::authority::certificate_for;
-use km_ssh::store::PrivatePart;
 use std::fs::File;
 use std::io::{Read as _, Seek as _};
 #[cfg(unix)]
@@ -162,7 +161,7 @@ fn ssh_offers(paths: &Paths) -> impl Iterator<Item = Offer> {
     let now = km_pgp::info::now();
     let keys = km_ssh::store::KeyStore::new(paths.ssh());
     let keys = keys.list().unwrap_or_default().into_iter();
-    keys.filter(|key| key.private != PrivatePart::Missing)
+    keys.filter(|key| key.private.is_usable())
         .map(move |key| Offer::Ssh {
             certificate: certificate_for(&key, now).map(|certificate| certificate.text),
             name: key.name,

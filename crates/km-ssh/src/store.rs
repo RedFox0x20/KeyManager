@@ -1,6 +1,7 @@
 //! The SSH keys in the user's `~/.ssh` directory.
 
 use crate::authority::{Certificate, certificate_path};
+use crate::config_file::{back_up, backups_of};
 use crate::key::{self, KeyError};
 use km_core::algorithm::{SshAlgorithm, Strength};
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
@@ -10,6 +11,7 @@ use ssh_key::public::KeyData;
 use ssh_key::{Algorithm, EcdsaCurve, HashAlg, LineEnding, PrivateKey, PublicKey};
 use std::io;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 /// Larger files are never keys, so listing does not read them.
 const MAX_KEY_SIZE: u64 = 64 * 1024;
@@ -42,6 +44,12 @@ pub enum StoreError {
     /// Only the public half is present.
     #[error("`{0}` has no private key here")]
     NoPrivateKey(String),
+    /// Without the public file, an encrypted key in an older format tells nothing.
+    #[error(
+        "`{0}` is encrypted in an old format and `{0}.pub` is missing, so it has to be converted \
+         first"
+    )]
+    Locked(String),
     /// The key itself is at fault.
     #[error(transparent)]
     Key(#[from] KeyError),
@@ -130,8 +138,48 @@ pub enum PrivatePart {
     Encrypted,
     /// Readable by anyone who obtains the file.
     Unencrypted,
-    /// In an older format, which can be used but not changed here.
+    /// In an older format, which protects the passphrase badly. It can be used, and
+    /// [`KeyStore::convert`] gives it the current one.
+    OldFormat {
+        /// Whether it is protected by a passphrase.
+        encrypted: bool,
+    },
+    /// Damaged, or of a kind that SSH no longer uses.
     Unsupported,
+}
+
+impl PrivatePart {
+    /// Whether the passphrase is needed to use the key.
+    #[must_use]
+    pub const fn is_encrypted(self) -> bool {
+        matches!(self, Self::Encrypted | Self::OldFormat { encrypted: true })
+    }
+
+    /// Whether the key can be read here, perhaps with its passphrase.
+    #[must_use]
+    pub const fn is_usable(self) -> bool {
+        !matches!(self, Self::Missing | Self::Unsupported)
+    }
+
+    /// Whether [`KeyStore::convert`] has something to do.
+    #[must_use]
+    pub const fn is_old(self) -> bool {
+        matches!(self, Self::OldFormat { .. })
+    }
+}
+
+/// Finds out how a private key is stored, and reads it as far as that is possible
+/// without its passphrase.
+fn inspect(text: &str) -> (PrivatePart, Option<PrivateKey>) {
+    match PrivateKey::from_openssh(text) {
+        Ok(key) if key.is_encrypted() => (PrivatePart::Encrypted, Some(key)),
+        Ok(key) => (PrivatePart::Unencrypted, Some(key)),
+        Err(_) => match key::unlock(text.as_bytes(), None) {
+            Ok(key) => (PrivatePart::OldFormat { encrypted: false }, Some(key)),
+            Err(KeyError::PassphraseNeeded) => (PrivatePart::OldFormat { encrypted: true }, None),
+            Err(_) => (PrivatePart::Unsupported, None),
+        },
+    }
 }
 
 /// Rates an algorithm, including ones this application does not create.
@@ -161,20 +209,61 @@ pub(crate) fn algorithm_name(algorithm: &Algorithm) -> String {
     }
 }
 
-/// Checks a name for a new key file.
+/// Checks a name that must work everywhere without quotes, such as that of an
+/// authority.
 ///
 /// # Errors
 /// Explains what is wrong with the name.
 pub fn check_name(name: &str) -> Result<(), StoreError> {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "._-@+".contains(c);
+    let reason = "use only letters, digits and . _ - @ +";
+    check(name, |name| (!name.chars().all(is_plain)).then_some(reason))
+}
+
+/// Checks a name for a new key file, which may have spaces inside.
+///
+/// # Errors
+/// Explains what is wrong with the name.
+pub fn check_new_name(name: &str) -> Result<(), StoreError> {
+    let is_allowed = |c: char| c.is_ascii_alphanumeric() || "._-@+ ".contains(c);
+    check(name, |name| {
+        if name.trim() != name {
+            Some("it must not start or end with a space")
+        } else if name.chars().all(is_allowed) {
+            None
+        } else {
+            Some("use only letters, digits, spaces and . _ - @ +")
+        }
+    })
+}
+
+/// Checks the name of a key that is there already. Other programs allow more than
+/// this one does for new keys.
+///
+/// # Errors
+/// Explains what is wrong with the name.
+pub fn check_existing_name(name: &str) -> Result<(), StoreError> {
+    // On Windows, a colon names a drive or a hidden part of a file.
+    let leaves = |c: char| c == '/' || (cfg!(windows) && ['\\', ':'].contains(&c));
+    check(name, |name| {
+        if name.contains(leaves) {
+            Some("it must be the name of a file, not a path")
+        } else if name.contains(char::is_control) {
+            Some("it contains control characters")
+        } else {
+            None
+        }
+    })
+}
+
+/// What all names have in common. `letters` finds what is wrong with the rest.
+fn check(name: &str, letters: impl Fn(&str) -> Option<&'static str>) -> Result<(), StoreError> {
     let reason = if name.is_empty() {
         "it is empty"
     } else if name.starts_with(['.', '-']) {
         "it must not start with a dot or a dash"
-    } else if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || "._-@+".contains(c))
-    {
-        "use only letters, digits and . _ - @ +"
+    } else if let Some(reason) = letters(name) {
+        reason
     } else if name.to_ascii_lowercase().ends_with(".pub") {
         "the .pub file is created automatically"
     } else if RESERVED.contains(&name) {
@@ -234,23 +323,51 @@ impl KeyStore {
     /// # Errors
     /// Fails when there is no such key.
     pub fn get(&self, name: &str) -> Result<KeyEntry, StoreError> {
-        check_name(name)?;
-        self.entry(name)
-            .ok_or_else(|| StoreError::NotFound(name.to_owned()))
+        check_existing_name(name)?;
+        self.entry(name).ok_or_else(|| {
+            let name = name.to_owned();
+            match self.private_text(&name).map(|text| inspect(&text)) {
+                None => StoreError::NotFound(name),
+                Some((PrivatePart::OldFormat { .. }, _)) => StoreError::Locked(name),
+                Some(_) => self.unreadable(&name),
+            }
+        })
+    }
+
+    /// Why a private key cannot be read at all.
+    fn unreadable(&self, name: &str) -> StoreError {
+        match self.load(name, None) {
+            Err(error) => error,
+            // Somebody repaired it just now.
+            Ok(_) => StoreError::NotFound(name.to_owned()),
+        }
+    }
+
+    /// The file of a private key, if it is one.
+    fn private_text(&self, name: &str) -> Option<Zeroizing<String>> {
+        read_small(&self.private_path(name))
+            .map(Zeroizing::new)
+            .filter(|text| is_private_key(text))
+    }
+
+    /// Protection of a private key. This also works for those that
+    /// [`Self::list`] cannot show.
+    ///
+    /// # Errors
+    /// Fails when there is no such key.
+    pub fn private_part(&self, name: &str) -> Result<PrivatePart, StoreError> {
+        check_existing_name(name)?;
+        match self.private_text(name) {
+            Some(text) => Ok(inspect(&text).0),
+            None => self.get(name).map(|key| key.private),
+        }
     }
 
     fn entry(&self, name: &str) -> Option<KeyEntry> {
         let path = self.private_path(name);
-        let private_text = read_small(&path).filter(|text| is_private_key(text));
-        let parsed = private_text
-            .as_deref()
-            .and_then(|text| PrivateKey::from_openssh(text).ok());
-        let private = match (&private_text, &parsed) {
-            (None, _) => PrivatePart::Missing,
-            (Some(_), None) => PrivatePart::Unsupported,
-            (Some(_), Some(key)) if key.is_encrypted() => PrivatePart::Encrypted,
-            (Some(_), Some(_)) => PrivatePart::Unencrypted,
-        };
+        let (private, parsed) = self
+            .private_text(name)
+            .map_or((PrivatePart::Missing, None), |text| inspect(&text));
         // An encrypted private key hides its comment, so prefer the .pub file.
         // It counts only if both belong together.
         let own = parsed.as_ref().map(|key| key.public_key().clone());
@@ -286,8 +403,7 @@ impl KeyStore {
         comment: &str,
         passphrase: Option<&SecretString>,
     ) -> Result<KeyEntry, StoreError> {
-        check_name(name)?;
-        self.check_free(name)?;
+        self.check_new(name)?;
         self.save_new(
             name,
             &key::generate(algorithm, comment, passphrase)?,
@@ -315,20 +431,27 @@ impl KeyStore {
     /// # Errors
     /// Fails when the name is unusable or taken.
     pub fn check_new(&self, name: &str) -> Result<(), StoreError> {
-        check_name(name)?;
+        check_new_name(name)?;
         self.check_free(name)
     }
 
-    /// Copies a private key from elsewhere into the directory.
+    /// Copies a private key from elsewhere into the directory. One in an older
+    /// format gets the current format on the way, with the same passphrase. Only
+    /// this needs the passphrase.
     ///
     /// # Errors
-    /// Fails when the file is not an OpenSSH private key, or the name is
-    /// unusable or taken.
-    pub fn import(&self, source: &Path, name: &str) -> Result<KeyEntry, StoreError> {
-        check_name(name)?;
-        self.check_free(name)?;
-        let text = std::fs::read(source).map_err(StoreError::io(source))?;
-        let key = PrivateKey::from_openssh(&text).map_err(KeyError::from)?;
+    /// Fails when the file is not a private key for SSH, a passphrase that is
+    /// needed is missing or wrong, or the name is unusable or taken.
+    pub fn import(
+        &self,
+        source: &Path,
+        name: &str,
+        passphrase: Option<&SecretString>,
+    ) -> Result<KeyEntry, StoreError> {
+        self.check_new(name)?;
+        let text = std::fs::read(source).map(Zeroizing::new);
+        let text = text.map_err(StoreError::io(source))?;
+        let key = key::current(&text, passphrase)?;
         // An encrypted key hides its comment; a public key next to it does not.
         let mut public_path = source.as_os_str().to_owned();
         public_path.push(".pub");
@@ -360,11 +483,7 @@ impl KeyStore {
     ) -> Result<KeyEntry, StoreError> {
         create_private_dir(&self.dir).map_err(StoreError::io(&self.dir))?;
         let private = key.to_openssh(LineEnding::LF).map_err(KeyError::from)?;
-        let mut public_key = key.public_key().clone();
-        public_key.set_comment(comment);
-        let mut public = public_key.to_openssh().map_err(KeyError::from)?;
-        public.push('\n');
-
+        let public = public_line(key, comment)?;
         let path = self.private_path(name);
         write_private(&path, private.as_bytes(), Existing::Keep)?;
         if let Err(error) =
@@ -386,19 +505,38 @@ impl KeyStore {
         name: &str,
         passphrase: Option<&SecretString>,
     ) -> Result<PrivateKey, StoreError> {
-        let entry = self.get(name)?;
-        if entry.private == PrivatePart::Missing {
-            return Err(StoreError::NoPrivateKey(name.to_owned()));
-        }
-        let text = std::fs::read(&entry.path).map_err(StoreError::io(&entry.path))?;
-        let mut key = key::unlock(&text, passphrase)?;
-        if key.comment().as_bytes().is_empty() {
-            key.set_comment(entry.comment.as_str());
+        check_existing_name(name)?;
+        self.unlock(name, &self.existing_text(name)?, passphrase)
+    }
+
+    fn existing_text(&self, name: &str) -> Result<Zeroizing<String>, StoreError> {
+        self.private_text(name)
+            .ok_or_else(|| match self.entry(name) {
+                Some(_) => StoreError::NoPrivateKey(name.to_owned()),
+                None => StoreError::NotFound(name.to_owned()),
+            })
+    }
+
+    fn unlock(
+        &self,
+        name: &str,
+        text: &str,
+        passphrase: Option<&SecretString>,
+    ) -> Result<PrivateKey, StoreError> {
+        let mut key = key::unlock(text.as_bytes(), passphrase)?;
+        if key.comment().as_bytes().is_empty()
+            // Older formats have no comment, but the public file does.
+            && let Some(text) = read_small(&self.public_path(name))
+            && let Ok(public) = PublicKey::from_openssh(text.trim())
+            && public.key_data() == key.public_key().key_data()
+        {
+            key.set_comment(public.comment().clone());
         }
         Ok(key)
     }
 
-    /// Changes, adds or removes the passphrase of a key.
+    /// Changes, adds or removes the passphrase of a key. One in an older format
+    /// gets the current format, and the result is where the original is kept.
     ///
     /// # Errors
     /// Fails when the old passphrase is wrong; the file stays as it is.
@@ -407,11 +545,59 @@ impl KeyStore {
         name: &str,
         old: Option<&SecretString>,
         new: Option<&SecretString>,
-    ) -> Result<(), StoreError> {
-        let key = key::protect(self.load(name, old)?, new)?;
+    ) -> Result<Option<PathBuf>, StoreError> {
+        check_existing_name(name)?;
+        let original = self.existing_text(name)?;
+        let key = self.unlock(name, &original, old)?;
+        let comment = key.comment().to_string();
+        let key = key::protect(key, new)?;
         let text = key.to_openssh(LineEnding::LF).map_err(KeyError::from)?;
+        let mut kept = None;
+        if key::is_old(original.as_bytes()) {
+            // First, so that the key is never lost, whatever happens later.
+            kept = Some(back_up(&self.backups(), name, original.as_bytes())?);
+            let public = self.public_path(name);
+            if public.symlink_metadata().is_err() {
+                let line = public_line(&key, &comment)?;
+                write_private(&public, line.as_bytes(), Existing::Keep)?;
+            }
+        }
         write_private(&self.private_path(name), text.as_bytes(), Existing::Replace)?;
-        Ok(())
+        Ok(kept)
+    }
+
+    /// Gives a key in an older format the current one, with the same passphrase, and
+    /// writes its public file if that is missing. The result is where the original
+    /// is kept, or `None` if there was nothing to do.
+    ///
+    /// # Errors
+    /// Fails when the passphrase is missing or wrong, or a file cannot be written.
+    /// The key stays as it is then.
+    pub fn convert(
+        &self,
+        name: &str,
+        passphrase: Option<&SecretString>,
+    ) -> Result<Option<PathBuf>, StoreError> {
+        match self.private_part(name)? {
+            PrivatePart::OldFormat { encrypted } => {
+                let passphrase = passphrase.filter(|_| encrypted);
+                self.change_passphrase(name, passphrase, passphrase)
+            }
+            PrivatePart::Encrypted | PrivatePart::Unencrypted => Ok(None),
+            PrivatePart::Missing => Err(StoreError::NoPrivateKey(name.to_owned())),
+            PrivatePart::Unsupported => Err(self.unreadable(name)),
+        }
+    }
+
+    fn backups(&self) -> PathBuf {
+        self.dir.join("backups")
+    }
+
+    /// The files that were kept when a key was converted, newest first. Their
+    /// protection is still the old one.
+    #[must_use]
+    pub fn originals(&self, name: &str) -> Vec<PathBuf> {
+        backups_of(&self.backups(), name)
     }
 
     /// Deletes both files of a key and its certificate. This cannot be undone.
@@ -467,6 +653,15 @@ impl KeyEntry {
     }
 }
 
+/// The contents of the public file.
+fn public_line(key: &PrivateKey, comment: &str) -> Result<String, StoreError> {
+    let mut public = key.public_key().clone();
+    public.set_comment(comment);
+    let mut line = public.to_openssh().map_err(KeyError::from)?;
+    line.push('\n');
+    Ok(line)
+}
+
 /// Removes a file or a link, which may be missing.
 fn remove_file(path: &Path) -> Result<(), StoreError> {
     match std::fs::remove_file(path) {
@@ -487,10 +682,12 @@ pub(crate) fn read_small(path: &Path) -> Option<String> {
 /// reads, by its first line.
 #[must_use]
 pub fn is_private_key(text: &str) -> bool {
-    text.trim_start()
-        .lines()
-        .next()
-        .is_some_and(|line| line.starts_with("-----BEGIN ") && line.contains("PRIVATE KEY-----"))
+    let first = text.trim_start().lines().next().unwrap_or_default();
+    if first.starts_with("-----BEGIN EC PARAMETERS-----") {
+        // OpenSSL writes them in front of the key, and ssh skips them.
+        return km_legacy::describe(text).is_some();
+    }
+    first.starts_with("-----BEGIN ") && first.contains("PRIVATE KEY-----")
 }
 
 #[cfg(test)]
@@ -603,6 +800,32 @@ mod tests {
     }
 
     #[test]
+    fn existing_keys_may_have_more_names_than_new_ones() {
+        for name in ["my key", "schlüssel", "a'b"] {
+            assert!(check_existing_name(name).is_ok(), "refused {name:?}");
+        }
+        for name in [
+            "", "../x", "a/b", "-x key", ".x", "config", "a b.pub", "a\nb",
+        ] {
+            assert!(check_existing_name(name).is_err(), "accepted {name:?}");
+        }
+        assert!(check_new_name("my key").is_ok());
+        for name in [" a", "a ", "schlüssel", "a'b", "a/b"] {
+            assert!(check_new_name(name).is_err(), "accepted {name:?}");
+        }
+    }
+
+    #[test]
+    fn passphrase_of_a_current_key_leaves_no_copy_behind() {
+        let (_dir, store) = store();
+        store.generate("my key", FAST, "", None).unwrap();
+        let kept = store.change_passphrase("my key", None, Some(&secret("pw")));
+        assert_eq!(kept.unwrap(), None);
+        assert_eq!(store.convert("my key", None).unwrap(), None);
+        assert_eq!(store.originals("my key"), Vec::<PathBuf>::new());
+    }
+
+    #[test]
     fn change_passphrase_makes_the_new_one_work() {
         let (_dir, store) = store();
         store.generate("k", FAST, "", Some(&secret("old"))).unwrap();
@@ -644,7 +867,7 @@ mod tests {
         let key = store.generate("a", FAST, "c", None).unwrap();
         let source = dir.path().join("elsewhere");
         std::fs::copy(&key.path, &source).unwrap();
-        let imported = store.import(&source, "b").unwrap();
+        let imported = store.import(&source, "b", None).unwrap();
         assert_eq!(imported.public_key, key.public_key);
     }
 
@@ -657,7 +880,7 @@ mod tests {
         let source = dir.path().join("elsewhere");
         std::fs::copy(&key.path, &source).unwrap();
         std::fs::copy(store.public_path("a"), dir.path().join("elsewhere.pub")).unwrap();
-        let imported = store.import(&source, "b").unwrap();
+        let imported = store.import(&source, "b", None).unwrap();
         assert_eq!([key.comment, imported.comment], ["me@work", "me@work"]);
     }
 

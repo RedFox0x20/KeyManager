@@ -14,7 +14,7 @@ use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::paths::Paths;
 use km_ssh::agent_client;
 use km_ssh::authority::certificate_for;
-use km_ssh::store::KeyStore as SshKeyStore;
+use km_ssh::store::{KeyStore as SshKeyStore, StoreError};
 use secrecy::SecretString;
 #[cfg(feature = "gui")]
 use std::collections::HashSet;
@@ -156,11 +156,23 @@ pub fn add_ssh(
     policy: Policy,
 ) -> Result<()> {
     let keys = SshKeyStore::new(paths.ssh());
-    let entry = keys.get(name)?;
-    let certificate = certificate_for(&entry, km_pgp::info::now());
+    // Without its public file, nothing is known about an old key before it is
+    // unlocked, and there is no certificate either.
+    let entry = match keys.get(name) {
+        Ok(entry) => Some(entry),
+        Err(StoreError::Locked(_)) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let certificate = entry.and_then(|entry| certificate_for(&entry, km_pgp::info::now()));
     let certificate = certificate.as_ref().map(|c| c.text.as_str());
     let key = keys.load(name, passphrase)?;
-    client.add_ssh(name, &key, certificate, policy, Some(&entry.path))?;
+    client.add_ssh(
+        name,
+        &key,
+        certificate,
+        policy,
+        Some(&paths.ssh().join(name)),
+    )?;
     Ok(())
 }
 

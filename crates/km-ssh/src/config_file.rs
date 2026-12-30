@@ -70,11 +70,56 @@ fn read(path: &Path) -> Result<Option<String>, ConfigError> {
     }
 }
 
-/// Whether the end of a file name is a date as [`ConfigFile::back_up`] writes it.
+/// Whether the end of a file name is a date as [`back_up`] writes it.
 /// The files `config.work` and `config` can have backups in the same folder.
 fn is_date(ending: &str) -> bool {
     let is_part = |c: char| c.is_ascii_digit() || matches!(c, '-' | 'T');
     ending.starts_with(|c: char| c.is_ascii_digit()) && ending.chars().all(is_part)
+}
+
+/// Copies something to a dated file in the folder `backups`. Backups are never
+/// deleted or replaced.
+pub(crate) fn back_up(dir: &Path, name: &str, contents: &[u8]) -> Result<PathBuf, WriteError> {
+    create_private_dir(dir).map_err(|source| WriteError::Io {
+        path: dir.to_owned(),
+        source,
+    })?;
+    let time = jiff::ZonedDateTime::now()
+        .strftime("%Y-%m-%dT%H-%M-%S")
+        .to_string();
+    let mut attempt = 1;
+    loop {
+        let suffix = if attempt == 1 {
+            String::new()
+        } else {
+            format!("-{attempt:02}")
+        };
+        let path = dir.join(format!("{name}.{time}{suffix}"));
+        match write_private(&path, contents, Existing::Keep) {
+            Ok(()) => return Ok(path),
+            // Saved twice within a second.
+            Err(WriteError::Exists(_)) if attempt < 99 => attempt += 1,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// The backups of the file with this name, newest first.
+pub(crate) fn backups_of(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let prefix = format!("{name}.");
+    let mut backups: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_string_lossy().strip_prefix(&prefix).map(is_date))
+                .unwrap_or(false)
+        })
+        .collect();
+    // The names contain the date in an order that sorts correctly.
+    backups.sort_unstable_by(|a, b| b.cmp(a));
+    backups
 }
 
 /// Whether the file belongs to a tool that would overwrite our changes.
@@ -132,48 +177,7 @@ impl ConfigFile {
     /// Backups of this file, newest first.
     #[must_use]
     pub fn backups(&self) -> Vec<PathBuf> {
-        let prefix = format!("{}.", self.file_name());
-        let mut backups: Vec<_> = std::fs::read_dir(self.backup_dir())
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| Some(entry.ok()?.path()))
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_string_lossy().strip_prefix(&prefix).map(is_date))
-                    .unwrap_or(false)
-            })
-            .collect();
-        // The names contain the date in an order that sorts correctly.
-        backups.sort_unstable_by(|a, b| b.cmp(a));
-        backups
-    }
-
-    /// Copies the current contents to a dated file. Backups are never deleted
-    /// or replaced.
-    fn back_up(&self, contents: &str) -> Result<PathBuf, WriteError> {
-        let dir = self.backup_dir();
-        create_private_dir(&dir).map_err(|source| WriteError::Io {
-            path: dir.clone(),
-            source,
-        })?;
-        let time = jiff::ZonedDateTime::now()
-            .strftime("%Y-%m-%dT%H-%M-%S")
-            .to_string();
-        let mut attempt = 1;
-        loop {
-            let suffix = if attempt == 1 {
-                String::new()
-            } else {
-                format!("-{attempt:02}")
-            };
-            let path = dir.join(format!("{}.{time}{suffix}", self.file_name()));
-            match write_private(&path, contents.as_bytes(), Existing::Keep) {
-                Ok(()) => return Ok(path),
-                // Saved twice within a second.
-                Err(WriteError::Exists(_)) if attempt < 99 => attempt += 1,
-                Err(error) => return Err(error),
-            }
-        }
+        backups_of(&self.backup_dir(), &self.file_name())
     }
 
     /// Checks the new contents, backs up the old ones, and saves.
@@ -194,7 +198,7 @@ impl ConfigFile {
         }
         let checked = check(text)?;
         let backup = current
-            .map(|contents| self.back_up(&contents))
+            .map(|contents| back_up(&self.backup_dir(), &self.file_name(), contents.as_bytes()))
             .transpose()
             .map_err(ConfigError::Backup)?;
 

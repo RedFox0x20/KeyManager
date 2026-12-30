@@ -21,7 +21,7 @@ use km_ssh::rotation::{
     Identity, KeyTest, Rotation, RotationError, Rotations, Step, remove_old_key, retire,
 };
 use km_ssh::session::{Client, Outcome};
-use km_ssh::store::{KeyEntry, KeyStore, PrivatePart, check_name};
+use km_ssh::store::{KeyEntry, KeyStore, check_new_name};
 use secrecy::SecretString;
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -247,10 +247,10 @@ fn begin(args: &Rotate, cx: &Context) -> Result<(Rotation, Option<SecretString>)
         Some(name) => name.clone(),
         None => free_name(algorithm, &existing),
     };
-    check_name(&name)?;
     let successor = if existing.iter().any(|key| key.name == name) {
         Successor::Existing(name)
     } else {
+        check_new_name(&name)?;
         cx.message(&format!("Creating the new key {name}."));
         let passphrase = if args.no_passphrase {
             None
@@ -717,9 +717,9 @@ fn rotate(args: &Rotate, cx: &Context) -> Result<Exit> {
             work.update_config(true)?;
         }
     } else if !work.rotation.is_finished() {
-        let unlocked = if work.new.private == PrivatePart::Encrypted {
+        let unlocked = if work.new.private.is_encrypted() {
             if passphrase.is_none() {
-                let text = format!("Passphrase of {}: ", work.new.name);
+                let text = format!("Passphrase of the SSH key {}: ", work.new.name);
                 passphrase = Some(args.source.existing(&text, cx.batch)?);
             }
             Some(keys.load(&work.new.name, passphrase.as_ref())?)
@@ -754,7 +754,7 @@ fn rotate(args: &Rotate, cx: &Context) -> Result<Exit> {
     } else if finish || !work.rotation.is_finished() {
         cx.message(&format!(
             "Not finished yet. Continue with `keymanager keys rotate {}`.",
-            work.old.name
+            crate::ssh_keys::word(&work.old.name)
         ));
     }
     let text = describe(&work.rotation);

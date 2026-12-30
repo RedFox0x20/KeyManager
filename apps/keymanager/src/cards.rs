@@ -486,7 +486,7 @@ mod tests {
         let paths = Paths::below(dir.path());
         let sent = SshKeyStore::new(dir.path().join("sent"));
         let sent = sent.generate("rk", SshAlgorithm::Ed25519, "", None);
-        let key = own::import_ssh(&paths, &sent.unwrap().path, "rk").unwrap();
+        let key = own::import_ssh(&paths, &sent.unwrap().path, "rk", None).unwrap();
         let id = key.fingerprint.clone();
         assert!(!own::is_own_ssh(&paths, &id));
         let loaded = LoadedKeys {
