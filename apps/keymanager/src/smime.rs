@@ -894,7 +894,9 @@ mod tests {
         let (_dir, paths) = paths();
         let end = now() + 2;
         create(&paths, "alice", end);
-        signer(&paths, "alice", None).unwrap();
+        // Another one, as a busy computer may need longer than that until here.
+        create(&paths, "bob", end + 3600);
+        signer(&paths, "bob", None).unwrap();
         while now() <= end {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
