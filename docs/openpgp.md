@@ -45,7 +45,7 @@ that nobody confirmed. In scripts:
 | Exit code | Meaning |
 |---|---|
 | 0 | the signature is genuine; a warning says if nobody confirmed whose key it is |
-| 3 | the signature is wrong |
+| 3 | the signature is wrong, or refused because others can forge it |
 | 4 | the key is not here, so nothing could be checked |
 
 With `--require-trusted`, it also ends with 4 if nobody confirmed whose key it is. Use that
@@ -87,7 +87,7 @@ use it, create a second key with the GnuPG-compatible profile. If GnuPG 2.4 is i
 new keys have that profile, unless you choose another.
 
 Keys on the curves secp256k1 and brainpoolP512 stay in GnuPG. `sign`, `verify` and `decrypt`
-let GnuPG do the work with them. Older kinds, such as DSA and ElGamal, can be imported and used,
+let GnuPG do the work with them, and so does `encrypt --sign`. Older kinds, such as DSA and ElGamal, can be imported and used,
 with a warning to replace them.
 
 ### Use your keys in programs that need gpg

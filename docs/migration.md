@@ -44,8 +44,15 @@ what kind of key it is. Such keys are listed separately until you convert them.
 ### Signatures with SHA-1
 
 Others can forge them, so they are refused, and the program says why. If you know in another way
-that a file is genuine, `--allow-sha1` accepts them for one check, with `cert verify`,
-`smime verify`, `smime decrypt` and `timestamp verify`. There is no such option for OpenPGP.
+that a file is genuine, `--allow-sha1` accepts them for one check, with `verify`, `decrypt`,
+`cert verify`, `smime verify`, `smime decrypt` and `timestamp verify`. Signatures with MD5 or
+RIPEMD-160 are always refused.
+
+The same goes for signatures by certificates with RSA keys of 1024 to 2047 bits, which
+`--allow-short-rsa` accepts. It works with the last four of these commands.
+
+An encrypted OpenPGP message still opens if only its signature is refused. The command then ends
+with 3. `km-gpg` refuses these signatures too, so git shows old commits with SHA-1 as not checked.
 
 ## Use the agent instead of `ssh-agent` and `gpg-agent`
 
@@ -61,6 +68,8 @@ that a file is genuine, `--allow-sha1` accepts them for one check, with `cert ve
 - **Old servers** that only know `ssh-rsa` get a signature with SHA-1, as from `ssh-agent`, if
   your settings for `ssh` allow that. The approval question and `keymanager agent status`
   warn about it.
+- **DSA keys with 1024 bits** sign with SHA-1 if `gpg` chooses it, with the same warnings.
+  Replace such a key. Until then, `digest-algo SHA256` in `gpg.conf` avoids SHA-1.
 
 ## New keys
 
@@ -86,12 +95,15 @@ signer, add `--require-trusted`**, which ends with 4 in that case.
 - In the JSON output of `ssh list`, keys in an older format are now described like others.
 - New OpenPGP keys are classical if GnuPG 2.4 is installed.
 - The authorities of the system are trusted for certificates, S/MIME and timestamps.
+- OpenPGP signatures with SHA-1, MD5 or RIPEMD-160 are refused. Earlier versions showed them as
+  valid.
+- In the JSON output of `smime decrypt`, `outdated` is now a list.
 
 ## What still does not work
 
 - SSH keys of the kind DSA, which OpenSSH has removed too.
 - OpenPGP keys on the curves secp256k1 and brainpoolP512 cannot be imported. If GnuPG has them,
-  `sign`, `verify` and `decrypt` let GnuPG do the work.
-- OpenPGP signatures with SHA-1. A DSA key of 1024 bits makes only these, unless you tell `gpg`
-  to use another digest.
-- S/MIME messages with RC2 or single DES, and S/MIME keys of RSA with 1024 bits.
+  `sign`, `verify`, `encrypt --sign` and `decrypt` let GnuPG do the work. Such a key cannot sign a
+  message for a post-quantum key or with a password in one step. Sign first, then encrypt.
+- S/MIME messages with RC2 or single DES, which are too weak to protect anything. OpenSSL
+  can still open them with `openssl cms -decrypt -provider legacy -provider default`.

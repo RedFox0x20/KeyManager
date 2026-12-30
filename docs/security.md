@@ -43,9 +43,13 @@ Old keys, files and messages can still be opened, always with a warning, so that
 to something better. The program does not create them. These are the limits:
 
 - **SHA-1** in signatures is refused, since others can forge such signatures. `--allow-sha1`
-  accepts it for one check of a certificate, S/MIME message or timestamp. MD5 is always refused.
+  accepts it for one check. MD5 and RIPEMD-160 are always refused.
+- **Certificates with RSA keys of 1024 to 2047 bits** only open old messages. Their signatures
+  are refused, unless `--allow-short-rsa` accepts them for one check. Shorter keys do nothing.
 - **`ssh-rsa` with SHA-1** is signed by the agent only if a program asks for exactly that, for
   logging in to an old server. The agent says so in its question, status and log.
+- **DSA keys with 1024 bits** sign with SHA-1 through the agent, since `gpg` chooses that for
+  them. The same warnings apply, and programs on other computers never get such a signature.
 - **3DES** is used only to open old messages and keys.
 - **Weak keys**, such as RSA below 3072 bits or DSA, are listed in [Key health](key-care.md).
 
