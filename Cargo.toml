@@ -15,6 +15,7 @@ km-core = { path = "crates/km-core" }
 km-discovery = { path = "crates/km-discovery" }
 km-files = { path = "crates/km-files" }
 km-hardware = { path = "crates/km-hardware" }
+km-legacy = { path = "crates/km-legacy" }
 km-pgp = { path = "crates/km-pgp" }
 km-platform = { path = "crates/km-platform" }
 km-ssh = { path = "crates/km-ssh" }
@@ -22,11 +23,14 @@ km-testkit = { path = "crates/km-testkit" }
 km-x509 = { path = "crates/km-x509" }
 listenfd = "1.0.2"
 
+aes = "0.9"
 anyhow = "1"
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 assert_cmd = "2"
+cbc = { version = "0.2", features = ["alloc", "block-padding"] }
 clap = { version = "4.5", features = ["derive"] }
 clap_complete = "4.5"
+des = "0.9"
 directories = "6"
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "wayland", "x11"] }
 elliptic-curve = { version = "0.14", default-features = false, features = ["alloc", "arithmetic", "sec1"] }
@@ -36,6 +40,7 @@ egui_kittest = "0.38"
 futures-util = { version = "0.3", default-features = false }
 instant-acme = { version = "0.8.6", default-features = false, features = ["aws-lc-rs", "hyper-rustls"] }
 jiff = "1"
+md-5 = "0.11"
 png = "0.18"
 pkcs8 = { version = "0.11", features = ["encryption", "pem", "std"] }
 pollster = "1"
@@ -45,6 +50,7 @@ rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"
 rfd = "0.18"
 rpassword = "8"
 rustix = { version = "1", features = ["event", "fs", "mm", "process", "termios"] }
+sec1 = { version = "0.8", features = ["alloc", "der"] }
 secrecy = "0.10"
 signature = "3"
 similar = "3"

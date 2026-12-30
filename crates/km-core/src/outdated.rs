@@ -1,0 +1,162 @@
+//! Warnings about old algorithms and formats, in the same words everywhere.
+
+use serde::Serialize;
+use std::fmt;
+
+/// RSA keys with fewer bits than this should be replaced in the next years. NIST
+/// wants them gone by 2030.
+const AGING_RSA: usize = 3072;
+/// RSA keys with fewer bits than this can be broken with a large effort.
+const WEAK_RSA: usize = 2048;
+
+/// How urgent it is to replace something.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Urgency {
+    /// Nobody can break it yet, but it will not last.
+    Aging,
+    /// It is broken, or can be broken with enough effort.
+    Insecure,
+}
+
+/// Something that still works here, but that the user should replace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Outdated {
+    /// How urgent it is.
+    pub urgency: Urgency,
+    /// What is old, as a sentence.
+    pub what: String,
+    /// What to use instead, as a sentence.
+    pub advice: String,
+    /// The command that does it, if there is one.
+    pub command: Option<String>,
+}
+
+impl Outdated {
+    fn new(urgency: Urgency, what: impl Into<String>, advice: impl Into<String>) -> Self {
+        Self {
+            urgency,
+            what: what.into(),
+            advice: advice.into(),
+            command: None,
+        }
+    }
+
+    /// Names the command that replaces it.
+    #[must_use]
+    pub fn with_command(mut self, command: impl Into<String>) -> Self {
+        self.command = Some(command.into());
+        self
+    }
+
+    /// An RSA key, if it is too short.
+    #[must_use]
+    pub fn rsa(bits: usize) -> Option<Self> {
+        let advice = "Replace it with a post-quantum or Ed25519 key.";
+        if bits < WEAK_RSA {
+            let what = format!("This RSA key has only {bits} bits and can be broken.");
+            Some(Self::new(Urgency::Insecure, what, advice))
+        } else if bits < AGING_RSA {
+            let what = format!("This RSA key has {bits} bits, which is too short for the future.");
+            Some(Self::new(Urgency::Aging, what, advice))
+        } else {
+            None
+        }
+    }
+
+    /// A DSA key.
+    #[must_use]
+    pub fn dsa() -> Self {
+        Self::new(
+            Urgency::Insecure,
+            "This is a DSA key. DSA is no longer secure, and most programs refuse it.",
+            "Replace it with a post-quantum or Ed25519 key.",
+        )
+    }
+
+    /// An `ElGamal` key.
+    #[must_use]
+    pub fn elgamal() -> Self {
+        Self::new(
+            Urgency::Insecure,
+            "This key encrypts with ElGamal, which current standards no longer allow.",
+            "Create a new key, and encrypt again what you want to keep.",
+        )
+    }
+
+    /// A key on a curve that few programs support.
+    #[must_use]
+    pub fn rare_curve(curve: &str) -> Self {
+        Self::new(
+            Urgency::Aging,
+            format!("This key uses the curve {curve}, which few OpenPGP programs support."),
+            "Replace it with a post-quantum or Curve25519 key.",
+        )
+    }
+
+    /// A key file whose passphrase is badly protected.
+    #[must_use]
+    pub fn key_file() -> Self {
+        Self::new(
+            Urgency::Insecure,
+            "The file of this key has an old format, in which the passphrase is easy to guess.",
+            "Convert the file.",
+        )
+    }
+
+    /// A message that is encrypted with triple DES.
+    #[must_use]
+    pub fn triple_des() -> Self {
+        Self::new(
+            Urgency::Insecure,
+            "This was encrypted with 3DES, which is no longer secure.",
+            "Ask the sender to use AES, and encrypt again what you want to keep.",
+        )
+    }
+
+    /// A signature with SHA-1. `subject` names what it is on.
+    #[must_use]
+    pub fn sha1(subject: &str) -> Self {
+        Self::new(
+            Urgency::Insecure,
+            format!("The signature on {subject} uses SHA-1. Others can forge such signatures."),
+            "Ask for a new one with SHA-256.",
+        )
+    }
+}
+
+impl fmt::Display for Outdated {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let word = match self.urgency {
+            Urgency::Insecure => "outdated and insecure",
+            Urgency::Aging => "outdated",
+        };
+        write!(f, "WARNING: {word}. {} {}", self.what, self.advice)?;
+        if let Some(command) = &self.command {
+            write!(f, " Use `{command}`.")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_rsa_keys_are_more_urgent() {
+        let urgency = |bits| Outdated::rsa(bits).map(|found| found.urgency);
+        assert_eq!(urgency(1024), Some(Urgency::Insecure));
+        assert_eq!(urgency(2048), Some(Urgency::Aging));
+        assert_eq!(urgency(3072), None);
+    }
+
+    #[test]
+    fn text_starts_with_the_warning_and_ends_with_the_command() {
+        let text = Outdated::key_file()
+            .with_command("keymanager ssh convert id")
+            .to_string();
+        assert!(text.starts_with("WARNING: outdated and insecure. "));
+        assert!(text.ends_with(" Use `keymanager ssh convert id`."));
+    }
+}

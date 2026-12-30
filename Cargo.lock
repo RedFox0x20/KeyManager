@@ -3420,6 +3420,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "km-legacy"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "base64ct",
+ "cbc",
+ "der",
+ "des",
+ "km-testkit",
+ "md-5",
+ "pkcs8",
+ "sec1",
+ "secrecy",
+ "sha1",
+ "thiserror 2.0.24",
+ "zeroize",
+]
+
+[[package]]
 name = "km-pgp"
 version = "0.1.0"
 dependencies = [
@@ -4712,6 +4731,7 @@ dependencies = [
  "aes-gcm",
  "cbc",
  "der",
+ "des",
  "pbkdf2",
  "rand_core",
  "scrypt",

@@ -3,5 +3,6 @@
 
 pub mod activity;
 pub mod algorithm;
+pub mod outdated;
 mod patch;
 pub mod settings;
