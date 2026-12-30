@@ -13,8 +13,12 @@ and what was not.
     nix run .              # graphical interface
     nix run . -- --help    # command line
 
-Without Nix, use `cargo run --release`. On a server, build with
-`--no-default-features` for a program without the graphical interface.
+Without Nix, use `cargo run --release`. This needs Rust 1.95 or newer, a C compiler and, on
+Linux, `pkg-config` and the header files of PC/SC, for example `libpcsclite-dev`. On a server,
+build with `--no-default-features` for a program without the graphical interface.
+
+There are no published packages yet. [Packages](docs/packages.md) explains how to build them,
+and has the options for NixOS and home-manager.
 
 ## Examples
 
@@ -44,10 +48,12 @@ Without Nix, use `cargo run --release`. On a server, build with
     keymanager cert issue web --issuer home --for web.example.org
     keymanager cert acme issue site --for www.example.org   # test server of Let's Encrypt
     keymanager tls check www.example.org
+    keymanager smime sign report.pdf --certificate me@example.org
     keymanager age generate mine
     keymanager age encrypt folder -r mine             # writes folder.age
     keymanager release sign dist --key Me --ssh-key id_work
     keymanager release verify dist
+    keymanager hardware fido create id_token          # SSH key on a security key
     keymanager contacts find alice@example.org        # asks the server of the domain
     keymanager backup create --recovery --split 3/5   # any 3 of 5 shares open it
     keymanager --json ssh list
@@ -72,6 +78,8 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
 - `verify` ends with 0 if a signature is genuine, and warns if nobody confirmed whose key it is.
   In scripts that rely on the signer, add `--require-trusted`. Confirm a key with
   `keymanager contacts trust`.
+- Signatures with SHA-1 are refused, because others can forge them. `--allow-sha1` accepts them
+  for one check. See [Outdated algorithms](docs/security.md#outdated-algorithms).
 - The program contacts a server only when you ask for it, and names the server first.
 - The post-quantum SSH key type, `ssh-mldsa44-ed25519`, needs OpenSSH 10.6 or
   compatible software on both ends. GnuPG 2.4 cannot use post-quantum keys.
@@ -162,15 +170,19 @@ The project has no licence yet, so nobody else may use or distribute it.
     scripts/lint.sh
     scripts/test.sh
 
-CI runs the same scripts with the same tools, from `flake.lock`. They check the program
-with every set of features: the default, all of them, and only the command line. CI also
-runs `scripts/test.sh platform` on Linux, macOS and Windows with the latest stable Rust.
+CI runs the same scripts with the same tools, from `flake.lock`. `scripts/test.sh` runs every
+test with all features. Then it repeats those that depend on features with the default ones,
+and with only the command line. To run one of these suites, name it: `all-features`, `default`
+or `command-line`. CI also runs `scripts/test.sh platform` on Linux, macOS and Windows with the
+latest stable Rust.
 
 To see a change to the interface without opening a window, draw it into an image
 file. Release builds leave this feature out:
 
     env -u DISPLAY -u WAYLAND_DISPLAY -u SSH_AUTH_SOCK KEYMANAGER_HOME=/tmp/sample \
         cargo run --features offscreen -- gui --render hosts.png --step click:Hosts
+
+To try only the steps, which is faster, use `--only-steps` instead of `--render FILE`.
 
 Pictures never show your own Tailscale devices. For a sample, put a script that prints the
 output of `tailscale status --json` at `bin/tailscale` in `KEYMANAGER_HOME`.
