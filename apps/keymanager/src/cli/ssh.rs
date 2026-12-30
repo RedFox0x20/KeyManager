@@ -6,6 +6,7 @@ use super::{Context, Exit, tailscale};
 use crate::activity::{INSTALLED_SSH_KEY, LET_HOST_IN, record};
 use crate::agent_keys;
 use crate::messages::printable;
+use crate::new_keys;
 use crate::own;
 use crate::prompt::Subject;
 use crate::rotation::user_files;
@@ -405,10 +406,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Generate(args) => {
             // Checked before asking for a passphrase twice.
             store::check_new_name(&args.name)?;
-            let algorithm = match args.algorithm {
-                Some(algorithm) => algorithm,
-                None => Settings::load(&cx.paths)?.defaults.ssh,
-            };
+            let algorithm = super::algorithm(args.algorithm, new_keys::ssh, cx)?;
             let secret = if args.no_passphrase {
                 None
             } else {
@@ -785,7 +783,7 @@ fn user_name(cx: &Context) -> String {
 /// Allows the account on a host to log in to this computer. Returns false if the
 /// user has to do it instead.
 fn let_in(login: &Login, host: &str, cx: &Context) -> Result<bool> {
-    let algorithm = Settings::load(&cx.paths)?.defaults.ssh;
+    let algorithm = new_keys::ssh(&Settings::load(&cx.paths)?.defaults).algorithm;
     let key = login.offered_key(algorithm)?;
     if key.is_new {
         cx.message(&format!("Created a key without a passphrase on {host}."));

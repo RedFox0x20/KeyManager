@@ -7,13 +7,13 @@ use super::{Context, Exit};
 use crate::activity::record;
 use crate::dates;
 use crate::messages::{printable, read_secret};
+use crate::new_keys;
 use crate::outdated_pgp;
 use crate::pgp_import::{copies_note, old_passphrase_note, replaced_note, settle, unclaimed_note};
 use anyhow::{Context as _, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use km_core::algorithm::PgpProfile;
 use km_core::outdated::Outdated;
-use km_core::settings::Settings;
 use km_pgp::edit;
 use km_pgp::gnupg::Gnupg;
 use km_pgp::info::{Status, now};
@@ -437,10 +437,7 @@ fn list(keys: &KeyStore, cx: &Context) -> Result<()> {
 fn generate(args: &Generate, keys: &KeyStore, cx: &Context) -> Result<()> {
     // Checked before asking for a passphrase twice.
     km_pgp::key::check_user_id(&args.name)?;
-    let algorithm = match args.algorithm {
-        Some(algorithm) => algorithm,
-        None => Settings::load(&cx.paths)?.defaults.pgp,
-    };
+    let algorithm = super::algorithm(args.algorithm, new_keys::pgp, cx)?;
     let secret = if args.no_passphrase {
         None
     } else {

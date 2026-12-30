@@ -32,17 +32,118 @@ fn json_output_states_its_format_version() {
     assert_eq!(json(&home, &["algorithms"])["version"], 1);
 }
 
+/// Strength of the default algorithm for each kind of key, in the order of the list.
+fn strengths_of_the_defaults(command: &mut Command) -> Vec<String> {
+    let output = command.args(["--json", "algorithms"]).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = document["data"].as_array().unwrap().iter();
+    let defaults = rows.filter(|row| row["default"] == true);
+    defaults
+        .map(|row| row["strength"].as_str().unwrap().to_owned())
+        .collect()
+}
+
 #[test]
-fn every_default_algorithm_is_quantum_safe() {
+fn without_other_programs_every_default_algorithm_is_quantum_safe() {
     let home = tempfile::tempdir().unwrap();
-    let document = json(&home, &["algorithms"]);
-    let rows = document["data"].as_array().unwrap();
-    let defaults: Vec<_> = rows.iter().filter(|row| row["default"] == true).collect();
-    assert_eq!(defaults.len(), 3);
+    let mut command = keymanager(&home);
+    let strengths = strengths_of_the_defaults(command.env("PATH", home.path()));
+    assert_eq!(strengths.len(), 3);
     assert!(
-        defaults.iter().all(|row| row["strength"] != "classical"),
-        "{defaults:?}"
+        strengths.iter().all(|strength| strength != "classical"),
+        "{strengths:?}"
     );
+}
+
+/// Defaults depend on the programs that are installed.
+#[cfg(unix)]
+mod defaults {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const OLD_SSH: &str = "ssh-ed25519\nssh-rsa";
+    const NEW_SSH: &str = "ssh-ed25519\nssh-mldsa44-ed25519";
+    const OLD_GPG: &str = "cfg:pubkey:1;16;17;18;19;22";
+    const NEW_GPG: &str = "cfg:pubkey:1;18;19;22;27;30;35";
+
+    /// The program with an OpenSSH and a GnuPG that only list these algorithms.
+    fn with_programs(home: &tempfile::TempDir, ssh: &str, gpg: &str) -> Command {
+        let programs = home.path().join("programs");
+        std::fs::create_dir_all(&programs).unwrap();
+        for (name, output) in [("ssh", ssh), ("gpg", gpg)] {
+            let path = programs.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\necho '{output}'\n")).unwrap();
+            let executable = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&path, executable).unwrap();
+        }
+        let mut command = keymanager(home);
+        command.env("PATH", programs);
+        command
+    }
+
+    /// Creates an SSH key, and returns the messages.
+    fn new_ssh_key(command: &mut Command) -> String {
+        let output = command
+            .args(["ssh", "generate", "id_new", "--no-passphrase"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    }
+
+    #[test]
+    fn programs_that_are_new_enough_give_post_quantum_keys() {
+        let home = tempfile::tempdir().unwrap();
+        let strengths = strengths_of_the_defaults(&mut with_programs(&home, NEW_SSH, NEW_GPG));
+        assert!(
+            !strengths.contains(&"classical".to_owned()),
+            "{strengths:?}"
+        );
+    }
+
+    #[test]
+    fn programs_that_are_too_old_give_classical_keys() {
+        let home = tempfile::tempdir().unwrap();
+        let strengths = strengths_of_the_defaults(&mut with_programs(&home, OLD_SSH, OLD_GPG));
+        let classical = strengths.iter().filter(|strength| *strength == "classical");
+        assert_eq!(classical.count(), 2, "{strengths:?}");
+    }
+
+    #[test]
+    fn classical_key_for_an_old_openssh_is_explained() {
+        let home = tempfile::tempdir().unwrap();
+        let messages = new_ssh_key(&mut with_programs(&home, OLD_SSH, OLD_GPG));
+        assert!(
+            messages.contains("does not support post-quantum keys yet")
+                && messages.contains("--algorithm mldsa44-ed25519"),
+            "{messages}"
+        );
+        let key = std::fs::read_to_string(home.path().join("ssh/id_new.pub")).unwrap();
+        assert!(key.starts_with("ssh-ed25519 "), "{key}");
+    }
+
+    #[test]
+    fn post_quantum_key_names_the_choice_for_older_servers() {
+        let home = tempfile::tempdir().unwrap();
+        let messages = new_ssh_key(&mut with_programs(&home, NEW_SSH, OLD_GPG));
+        assert!(messages.contains("--algorithm ed25519"), "{messages}");
+        let key = std::fs::read_to_string(home.path().join("ssh/id_new.pub")).unwrap();
+        assert!(key.starts_with("ssh-mldsa44-ed25519"), "{key}");
+    }
+
+    #[test]
+    fn algorithm_from_the_settings_needs_no_explanation() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join("config");
+        std::fs::create_dir(&config).unwrap();
+        let settings = "[defaults]\nssh = \"mldsa44-ed25519\"\n";
+        std::fs::write(config.join("settings.toml"), settings).unwrap();
+        let messages = new_ssh_key(&mut with_programs(&home, OLD_SSH, OLD_GPG));
+        assert!(!messages.contains("--algorithm"), "{messages}");
+        let key = std::fs::read_to_string(home.path().join("ssh/id_new.pub")).unwrap();
+        assert!(key.starts_with("ssh-mldsa44-ed25519"), "{key}");
+    }
 }
 
 #[test]

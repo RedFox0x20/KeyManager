@@ -11,6 +11,7 @@ use crate::gui::widgets::{
     text_field,
 };
 use crate::gui::worker::Task;
+use crate::new_keys;
 use egui::{ComboBox, Event, Grid, Key, RichText, Slider, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm};
@@ -542,11 +543,48 @@ fn defaults(ui: &mut Ui, defaults: &mut Defaults) {
             $ui.end_row();
         };
     }
+    // The same with a first entry that leaves the choice to this program.
+    macro_rules! automatic {
+        ($ui:ident, $label:literal, $choices:expr, $value:expr, $usual:expr) => {
+            let caption = $ui.label($label);
+            let auto = format!("Automatic: {}", $usual.label());
+            ComboBox::from_id_salt($label)
+                .selected_text($value.map_or(&*auto, |value| value.label()))
+                .width(width)
+                .truncate()
+                .show_ui($ui, |ui| {
+                    ui.selectable_value(&mut $value, None, &*auto)
+                        .on_hover_text("The best that your other programs support.");
+                    for a in $choices {
+                        ui.selectable_value(&mut $value, Some(*a), a.label())
+                            .on_hover_text(a.note());
+                    }
+                })
+                .response
+                .labelled_by(caption.id);
+            strength_badge($ui, $value.unwrap_or($usual).strength());
+            $ui.end_row();
+        };
+    }
+    let usual = Defaults::default();
+    let (ssh, pgp) = (new_keys::ssh(&usual), new_keys::pgp(&usual));
     Grid::new("default-algorithms")
         .num_columns(3)
         .show(ui, |ui| {
-            choice!(ui, "SSH keys", SshAlgorithm::ALL, defaults.ssh);
-            choice!(ui, "OpenPGP keys", PgpProfile::ALL, defaults.pgp);
+            automatic!(
+                ui,
+                "SSH keys",
+                SshAlgorithm::ALL,
+                defaults.ssh,
+                ssh.algorithm
+            );
+            automatic!(
+                ui,
+                "OpenPGP keys",
+                PgpProfile::ALL,
+                defaults.pgp,
+                pgp.algorithm
+            );
             choice!(
                 ui,
                 "Certificates",

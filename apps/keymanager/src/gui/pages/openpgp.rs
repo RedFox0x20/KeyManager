@@ -12,6 +12,7 @@ use crate::gui::widgets::{
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
+use crate::new_keys::{self, Choice};
 use crate::outdated_pgp;
 use crate::pgp_import::{copies_note, old_passphrase_note, replaced_note, settle, unclaimed_note};
 use egui::{ComboBox, Grid, RichText, ScrollArea, Ui};
@@ -38,6 +39,7 @@ struct CreateForm {
     name: String,
     address: String,
     profile: PgpProfile,
+    suggested: Choice<PgpProfile>,
     expires: String,
     passphrase: NewPassphrase,
 }
@@ -507,10 +509,12 @@ fn change_buttons(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
 }
 
 fn create_dialog(shared: &Shared) -> Dialog {
+    let suggested = new_keys::pgp(&shared.settings.defaults);
     Dialog::Create(CreateForm {
         name: String::new(),
         address: String::new(),
-        profile: shared.settings.defaults.pgp,
+        profile: suggested.algorithm,
+        suggested,
         expires: dates::DEFAULT_LIFETIME.to_owned(),
         passphrase: NewPassphrase::default(),
     })
@@ -670,6 +674,11 @@ fn create(ui: &mut Ui, form: &mut CreateForm, places: &Places) -> Action {
         strength_badge(ui, form.profile.strength());
         ui.label(RichText::new(form.profile.note()).weak());
     });
+    // The note above already says what a post-quantum key needs.
+    let classical = !form.profile.strength().is_quantum_safe();
+    if let Some(why) = form.suggested.why(&form.profile).filter(|_| classical) {
+        ui.label(why);
+    }
     text_field(ui, "Expires", &mut form.expires, "3y, 90d, never or a date");
     form.passphrase.show(ui);
     let problem = form.problem();

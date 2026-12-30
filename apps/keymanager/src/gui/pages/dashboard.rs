@@ -205,9 +205,11 @@ impl Pages {
 
     fn defaults_overview(&mut self, ui: &mut Ui) {
         let defaults = &self.shared.settings.defaults;
+        let ssh = crate::new_keys::ssh(defaults).algorithm;
+        let pgp = crate::new_keys::pgp(defaults).algorithm;
         let rows: [(&str, &str, Strength); 3] = [
-            ("SSH", defaults.ssh.label(), defaults.ssh.strength()),
-            ("OpenPGP", defaults.pgp.label(), defaults.pgp.strength()),
+            ("SSH", ssh.label(), ssh.strength()),
+            ("OpenPGP", pgp.label(), pgp.strength()),
             (
                 "Certificates",
                 defaults.certificate.label(),

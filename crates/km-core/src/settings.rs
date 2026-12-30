@@ -125,14 +125,47 @@ impl Appearance {
     }
 }
 
+/// A choice that can be left to the program, which files call `auto`. Leaving it
+/// out would mean whatever the administrator has set.
+mod automatic {
+    use serde::de::IntoDeserializer as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    const AUTO: &str = "auto";
+
+    // The signature is that of serde.
+    #[expect(clippy::ref_option, reason = "serde passes a reference to the field")]
+    pub fn serialize<T: Serialize, S: Serializer>(
+        choice: &Option<T>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match choice {
+            Some(choice) => choice.serialize(serializer),
+            None => serializer.serialize_str(AUTO),
+        }
+    }
+
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<T>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text == AUTO {
+            return Ok(None);
+        }
+        T::deserialize(text.into_deserializer()).map(Some)
+    }
+}
+
 /// Algorithms used when none is chosen explicitly.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Defaults {
-    /// For new SSH keys.
-    pub ssh: SshAlgorithm,
-    /// For new OpenPGP keys.
-    pub pgp: PgpProfile,
+    /// For new SSH keys. `None` takes the best that the installed programs support.
+    #[serde(with = "automatic")]
+    pub ssh: Option<SshAlgorithm>,
+    /// For new OpenPGP keys, likewise.
+    #[serde(with = "automatic")]
+    pub pgp: Option<PgpProfile>,
     /// For new certificate keys.
     pub certificate: CertAlgorithm,
 }
@@ -642,7 +675,7 @@ mod tests {
     #[test]
     fn load_fills_in_missing_values() {
         let settings = load_text("[defaults]\nssh = \"ed25519\"\n").unwrap();
-        assert_eq!(settings.defaults.ssh, SshAlgorithm::Ed25519);
+        assert_eq!(settings.defaults.ssh, Some(SshAlgorithm::Ed25519));
         assert_eq!(settings.appearance, Appearance::default());
     }
 
@@ -674,7 +707,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::below(dir.path());
         let mut settings = Settings::default();
-        settings.defaults.pgp = PgpProfile::GnupgCompatible;
+        settings.defaults.pgp = Some(PgpProfile::GnupgCompatible);
         settings.appearance.accent = [1, 2, 3];
         replace(&settings, &paths);
         assert_eq!(Settings::load(&paths).unwrap(), settings);
@@ -719,7 +752,7 @@ mod tests {
         let own = "[agent]\nforget_after_minutes = 60\n";
         let settings = Settings::load(&prepare(&dir, defaults, own)).unwrap();
         assert_eq!(settings.terminal.as_deref(), Some("foot"));
-        assert_eq!(settings.defaults.ssh, SshAlgorithm::Ed25519);
+        assert_eq!(settings.defaults.ssh, Some(SshAlgorithm::Ed25519));
         assert_eq!(settings.agent.forget_after_minutes, 60);
         assert!(!settings.agent.forget_on_lock);
     }
@@ -849,6 +882,17 @@ mod tests {
         let paths = Paths::below(dir.path());
         Settings::update(&paths, |s| s.agent.gnupg = false).unwrap();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn user_can_leave_a_choice_to_the_program_against_the_administrator() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = prepare(&dir, "[defaults]\nssh = \"ed25519\"\n", "");
+        let changed = Settings::update(&paths, |settings| settings.defaults.ssh = None);
+        assert_eq!(changed.unwrap().defaults.ssh, None);
+        assert_eq!(Settings::load(&paths).unwrap().defaults.ssh, None);
+        let text = std::fs::read_to_string(paths.settings_file()).unwrap();
+        assert!(text.contains("ssh = \"auto\""), "{text}");
     }
 
     #[test]

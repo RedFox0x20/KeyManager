@@ -11,6 +11,7 @@ use crate::gui::widgets::{
 use crate::gui::worker::{Task, Work};
 use crate::health::{ALL_GOOD, Area, Finding, Severity, check};
 use crate::messages::printable;
+use crate::new_keys;
 use crate::rotation::{Successor, describe_step, free_name, start, usage};
 use egui::{ComboBox, RichText, Ui};
 use egui_phosphor::regular as icon;
@@ -387,7 +388,7 @@ fn step(ui: &mut Ui, done: bool, text: &str) {
 
 impl Form {
     fn new(old: &str, state: &State, shared: &Shared) -> Self {
-        let algorithm = shared.settings.defaults.ssh;
+        let algorithm = new_keys::ssh(&shared.settings.defaults).algorithm;
         Self {
             old: old.to_owned(),
             existing: None,

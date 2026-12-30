@@ -27,10 +27,11 @@ mod timestamp;
 mod tls;
 
 use crate::messages::{Outcome, printable, printable_lines};
+use crate::new_keys::Choice;
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
-use km_core::settings::Settings;
+use km_core::settings::{Defaults, Settings};
 use km_platform::paths::Paths;
 use output::Output;
 use serde::Serialize;
@@ -55,6 +56,22 @@ pub enum Exit {
     UnknownSigner = 4,
     /// A passphrase is missing or wrong.
     Passphrase = 5,
+}
+
+/// Takes the algorithm that the user named, or the usual one, and tells why.
+fn algorithm<T: Copy>(
+    named: Option<T>,
+    usual: impl FnOnce(&Defaults) -> Choice<T>,
+    cx: &Context,
+) -> Result<T> {
+    if let Some(algorithm) = named {
+        return Ok(algorithm);
+    }
+    let choice = usual(&Settings::load(&cx.paths)?.defaults);
+    if let Some(reason) = choice.reason {
+        cx.message(&format!("{} {}", reason.why, reason.instead));
+    }
+    Ok(choice.algorithm)
 }
 
 /// How sure a check has to be.

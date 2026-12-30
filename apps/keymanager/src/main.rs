@@ -16,6 +16,7 @@ mod gnupg_setup;
 mod gui;
 mod health;
 mod messages;
+mod new_keys;
 mod outdated_pgp;
 mod own;
 mod pgp_import;

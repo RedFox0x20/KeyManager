@@ -14,6 +14,7 @@ use crate::gui::widgets::{
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
+use crate::new_keys;
 use crate::ssh_keys;
 use egui::{ComboBox, Grid, RichText, ScrollArea, Ui};
 use egui_phosphor::regular as icon;
@@ -225,7 +226,7 @@ impl Dialog {
     fn create(shared: &Shared) -> Self {
         Self::Create {
             name: String::new(),
-            algorithm: shared.settings.defaults.ssh,
+            algorithm: new_keys::ssh(&shared.settings.defaults).algorithm,
             passphrase: NewPassphrase::default(),
         }
     }

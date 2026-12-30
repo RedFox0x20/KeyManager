@@ -275,7 +275,7 @@ fn setup_with_an_ssh_key_changes_nothing_before_it_is_saved() {
         return;
     }
     let home = Home::new();
-    home.ok("ssh generate id --no-passphrase");
+    home.ok("ssh generate id --no-passphrase --algorithm ed25519");
     let read = || std::fs::read_to_string(home.path().join("config/gitconfig")).unwrap();
     let before = read();
     let plan = home.json("git setup --ssh-key id");
@@ -290,7 +290,7 @@ fn setup_with_an_ssh_key_changes_nothing_before_it_is_saved() {
     home.ok("git setup --ssh-key id --save");
     home.ok("git test");
     let list = std::fs::read_to_string(&signers).unwrap();
-    assert!(list.starts_with("me@example.org namespaces=\"git\" ssh-mldsa44-ed25519 "));
+    assert!(list.starts_with("me@example.org namespaces=\"git\" ssh-ed25519 "));
     // Doing it again finds nothing to do.
     let plan = home.json("git setup --ssh-key id --save");
     assert_eq!(plan["changes"], Value::Array(Vec::new()));

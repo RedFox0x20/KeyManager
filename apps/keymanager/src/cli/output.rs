@@ -1,6 +1,7 @@
 //! Results for people and for scripts.
 
 use crate::messages::{clean_lines, write_stdout};
+use crate::new_keys;
 use anyhow::Result;
 use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm, Strength};
 use km_core::settings::{Defaults, Settings};
@@ -151,8 +152,8 @@ impl Output {
                 }));
             };
         }
-        add!("ssh", SshAlgorithm, defaults.ssh);
-        add!("openpgp", PgpProfile, defaults.pgp);
+        add!("ssh", SshAlgorithm, new_keys::ssh(defaults).algorithm);
+        add!("openpgp", PgpProfile, new_keys::pgp(defaults).algorithm);
         add!("certificate", CertAlgorithm, defaults.certificate);
 
         let text = lines(&rows, |text, row| {

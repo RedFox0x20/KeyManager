@@ -7,6 +7,7 @@ use super::{Context, Exit};
 use crate::activity::{INSTALLED_SSH_KEY, record};
 use crate::health::{self, Finding, Severity};
 use crate::messages::printable;
+use crate::new_keys;
 use crate::prompt::Subject;
 use crate::rotation::{
     self as shared, ConfigChange, Successor, describe_step, free_name, mentions, plan_additions,
@@ -15,7 +16,6 @@ use crate::rotation::{
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
 use km_core::algorithm::SshAlgorithm;
-use km_core::settings::Settings;
 use km_ssh::authorized_keys::{self, Restrictions};
 use km_ssh::login::{Commands, Login};
 use km_ssh::rotation::{
@@ -238,10 +238,7 @@ struct Work<'a> {
 /// Creates the successor, or finds it, and returns its passphrase if known.
 fn begin(args: &Rotate, cx: &Context) -> Result<(Rotation, Option<SecretString>)> {
     let keys = KeyStore::new(cx.paths.ssh());
-    let algorithm = match args.algorithm {
-        Some(algorithm) => algorithm,
-        None => Settings::load(&cx.paths)?.defaults.ssh,
-    };
+    let algorithm = super::algorithm(args.algorithm, new_keys::ssh, cx)?;
     keys.get(&args.name)?;
     let existing = keys.list()?;
     let name = match &args.to {

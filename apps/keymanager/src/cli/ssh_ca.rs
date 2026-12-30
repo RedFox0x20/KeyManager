@@ -6,10 +6,10 @@ use super::{Context, Exit};
 use crate::activity::record;
 use crate::dates;
 use crate::messages::{printable, write_file};
+use crate::new_keys;
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use km_core::algorithm::{SshAlgorithm, Strength};
-use km_core::settings::Settings;
 use km_platform::fs::Access;
 use km_platform::paths::Paths;
 use km_ssh::authority::{
@@ -610,10 +610,7 @@ pub fn setup_steps(authority: &Authority, hosts: &str) -> [(String, String); 4] 
 fn create(args: &Create, authorities: &Authorities, cx: &Context) -> Result<()> {
     // Checked before asking for a passphrase twice.
     check_name(&args.name)?;
-    let algorithm = match args.algorithm {
-        Some(algorithm) => algorithm,
-        None => Settings::load(&cx.paths)?.defaults.ssh,
-    };
+    let algorithm = super::algorithm(args.algorithm, new_keys::ssh, cx)?;
     let secret = if args.no_passphrase {
         None
     } else {

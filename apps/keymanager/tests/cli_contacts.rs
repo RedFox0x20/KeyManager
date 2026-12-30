@@ -19,7 +19,8 @@ impl Home {
     /// The public OpenPGP key of a new person with this name.
     fn key_of(name: &str) -> String {
         let home = Self::new();
-        home.ok(&["pgp", "generate", name, "--no-passphrase"]);
+        let modern = ["--algorithm", "mldsa65-mlkem768"];
+        home.ok(&[&["pgp", "generate", name, "--no-passphrase"], &modern[..]].concat());
         home.ok(&["pgp", "export", name])
     }
 

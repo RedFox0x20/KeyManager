@@ -25,6 +25,7 @@ pub fn run(paths: Paths) -> Result<()> {
         bail!("no graphical display is available; see `keymanager --help` for commands");
     }
     km_platform::fs::create_private_dir(paths.data())?;
+    crate::new_keys::prepare();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

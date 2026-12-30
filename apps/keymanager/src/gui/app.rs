@@ -522,12 +522,16 @@ mod tests {
     use super::*;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
-    use km_core::algorithm::SshAlgorithm;
+    use km_core::algorithm::{PgpProfile, SshAlgorithm};
 
     /// Runs the window with its files in a temporary directory.
     fn harness(dir: &tempfile::TempDir) -> Harness<'static, App> {
         let paths = Paths::below(dir.path());
-        window(App::new(paths, Settings::default(), None, None))
+        let mut settings = Settings::default();
+        // Otherwise they depend on the programs of this computer.
+        settings.defaults.ssh = Some(SshAlgorithm::default());
+        settings.defaults.pgp = Some(PgpProfile::default());
+        window(App::new(paths, settings, None, None))
     }
 
     fn window(mut app: App) -> Harness<'static, App> {
@@ -580,10 +584,10 @@ mod tests {
     fn changed_settings_are_written_to_disk() {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = harness(&dir);
-        harness.state_mut().content.shared.settings.defaults.ssh = SshAlgorithm::Ed25519;
+        harness.state_mut().content.shared.settings.defaults.ssh = Some(SshAlgorithm::Ed25519);
         harness.run_steps(2);
         let stored = Settings::load(&Paths::below(dir.path())).unwrap();
-        assert_eq!(stored.defaults.ssh, SshAlgorithm::Ed25519);
+        assert_eq!(stored.defaults.ssh, Some(SshAlgorithm::Ed25519));
     }
 
     #[test]
@@ -596,7 +600,7 @@ mod tests {
         let error = Settings::load(&paths).unwrap_err().to_string();
         let app = App::new(paths, Settings::default(), Some(error), None);
         let mut harness = window(app);
-        harness.state_mut().content.shared.settings.defaults.ssh = SshAlgorithm::Ed25519;
+        harness.state_mut().content.shared.settings.defaults.ssh = Some(SshAlgorithm::Ed25519);
         harness.run_steps(2);
         assert_eq!(std::fs::read(&file).unwrap(), b"terminal = kitty\n");
         assert!(
@@ -610,7 +614,7 @@ mod tests {
         assert!(harness.state().problem.is_none());
         let stored = Settings::load(&Paths::below(dir.path())).unwrap();
         assert_eq!(stored.terminal.as_deref(), Some("kitty"));
-        assert_eq!(stored.defaults.ssh, SshAlgorithm::Ed25519);
+        assert_eq!(stored.defaults.ssh, Some(SshAlgorithm::Ed25519));
         assert_eq!(harness.state().content.shared.settings, stored);
     }
 
@@ -659,11 +663,11 @@ mod tests {
             .unwrap()
         };
         join("/run/a");
-        harness.state_mut().content.shared.settings.defaults.ssh = SshAlgorithm::Ed25519;
+        harness.state_mut().content.shared.settings.defaults.ssh = Some(SshAlgorithm::Ed25519);
         harness.run_steps(2);
         let stored = Settings::load(&paths).unwrap();
         assert_eq!(stored.agent.join.len(), 1);
-        assert_eq!(stored.defaults.ssh, SshAlgorithm::Ed25519);
+        assert_eq!(stored.defaults.ssh, Some(SshAlgorithm::Ed25519));
         assert_eq!(harness.state().content.shared.settings, stored);
         let stored = join("/run/b");
         come_back(&mut harness);
@@ -1058,7 +1062,12 @@ mod tests {
 
     fn create_own_key(dir: &tempfile::TempDir) {
         km_pgp::store::KeyStore::new(Paths::below(dir.path()).openpgp())
-            .generate(Settings::default().defaults.pgp, "Me", None, None)
+            .generate(
+                crate::new_keys::pgp(&Settings::default().defaults).algorithm,
+                "Me",
+                None,
+                None,
+            )
             .unwrap();
     }
 

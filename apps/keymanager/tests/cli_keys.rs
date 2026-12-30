@@ -15,7 +15,11 @@ struct Home(tempfile::TempDir);
 
 impl Home {
     fn new() -> Self {
-        Self(tempfile::tempdir().unwrap())
+        let home = Self(tempfile::tempdir().unwrap());
+        // Otherwise the kind of new keys depends on the OpenSSH of this computer.
+        let settings = "[defaults]\nssh = \"mldsa44-ed25519\"\n";
+        home.write("config/settings.toml", settings);
+        home
     }
 
     fn file(&self, name: &str) -> PathBuf {

@@ -12,6 +12,7 @@ use crate::gui::widgets::{
     primary_button, search_field, strength_badge, text_field,
 };
 use crate::gui::worker::{Task, Work};
+use crate::new_keys::{self, Choice};
 use crate::own;
 use crate::rotation::free_name;
 use crate::ssh_keys;
@@ -30,17 +31,19 @@ struct CreateForm {
     name: String,
     comment: String,
     algorithm: SshAlgorithm,
+    suggested: Choice<SshAlgorithm>,
     passphrase: NewPassphrase,
     /// Also create an Ed25519 key for hosts without post-quantum support.
     fallback: bool,
 }
 
 impl CreateForm {
-    fn new(algorithm: SshAlgorithm, existing: &[KeyEntry]) -> Self {
+    fn new(suggested: Choice<SshAlgorithm>, existing: &[KeyEntry]) -> Self {
         Self {
-            name: free_name(algorithm, existing),
+            name: free_name(suggested.algorithm, existing),
             comment: String::new(),
-            algorithm,
+            algorithm: suggested.algorithm,
+            suggested,
             passphrase: NewPassphrase::default(),
             fallback: false,
         }
@@ -174,8 +177,8 @@ impl SshKeys {
     }
 
     fn open_create(&mut self, ui: &Ui, shared: &Shared) {
-        let algorithm = shared.settings.defaults.ssh;
-        let form = CreateForm::new(algorithm, self.loaded(ui, shared));
+        let suggested = new_keys::ssh(&shared.settings.defaults);
+        let form = CreateForm::new(suggested, self.loaded(ui, shared));
         self.dialog = Some(Dialog::Create(form));
     }
 
@@ -528,6 +531,11 @@ fn create(ui: &mut Ui, form: &mut CreateForm, paths: &Paths) -> Action {
         strength_badge(ui, form.algorithm.strength());
     });
     ui.label(RichText::new(form.algorithm.note()).weak());
+    // The note above already says what a post-quantum key needs.
+    let classical = !form.algorithm.strength().is_quantum_safe();
+    if let Some(why) = form.suggested.why(&form.algorithm).filter(|_| classical) {
+        ui.label(why);
+    }
     if form.algorithm.strength().is_quantum_safe() {
         ui.checkbox(
             &mut form.fallback,

@@ -63,11 +63,12 @@ impl Drop for Home {
 
 const ME: &str = "Me <me@example.org>";
 const FAST: [&str; 2] = ["--algorithm", "gnupg-compatible"];
+const MODERN: [&str; 2] = ["--algorithm", "mldsa65-mlkem768"];
 
 #[test]
 fn generate_creates_a_quantum_safe_key_that_expires() {
     let home = Home::new();
-    let key = home.json(&["generate", ME, "--no-passphrase"]);
+    let key = home.json(&[&["generate", ME, "--no-passphrase"], &MODERN[..]].concat());
     assert_eq!(key["strength"], "hybrid");
     assert_eq!(key["version"], 6);
     assert_eq!(key["names"][0]["name"], ME);
@@ -198,7 +199,7 @@ fn keys_go_to_gnupg_and_back() {
 #[test]
 fn post_quantum_key_is_not_sent_to_gnupg() {
     let home = Home::new();
-    home.ok(&["generate", ME, "--no-passphrase"]);
+    home.ok(&[&["generate", ME, "--no-passphrase"], &MODERN[..]].concat());
     let output = home.run(&["gnupg", "export", "me"]);
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(message.contains("GnuPG 2.4 cannot use"), "{message}");

@@ -6,6 +6,9 @@ use std::process::{Command, Stdio};
 
 /// SSH key type that OpenSSH needs to support for our default keys.
 const POST_QUANTUM_SSH_KEY: &str = "ssh-mldsa44-ed25519";
+/// Numbers of the algorithms in the OpenPGP standard that our default keys use:
+/// ML-DSA-65 with Ed25519, and ML-KEM-768 with X25519.
+const POST_QUANTUM_PGP_KEY: [&str; 2] = ["30", "35"];
 
 /// What is known about an external program.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,12 +58,38 @@ fn first_line(program: &str, argument: &str) -> Option<String> {
     })
 }
 
-fn ssh_supports_post_quantum_keys() -> bool {
-    background_command("ssh")
+/// Whether OpenSSH can use our default keys. `None` if it is not installed.
+#[must_use]
+pub fn ssh_supports_post_quantum_keys() -> Option<bool> {
+    let output = background_command("ssh")
         .args(["-Q", "key"])
         .stdin(Stdio::null())
         .output()
-        .is_ok_and(|output| lists(&output.stdout, POST_QUANTUM_SSH_KEY))
+        .ok()?;
+    Some(lists(&output.stdout, POST_QUANTUM_SSH_KEY))
+}
+
+/// Whether GnuPG can use our default keys. `None` if it is not installed.
+#[must_use]
+pub fn gnupg_supports_post_quantum_keys() -> Option<bool> {
+    let output = background_command("gpg")
+        // Without its options, it does not create a folder either.
+        .args(["--no-options", "--with-colons", "--list-config", "pubkey"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    Some(knows_algorithms(&output.stdout))
+}
+
+/// Reads a line such as `cfg:pubkey:1;16;17`.
+fn knows_algorithms(output: &[u8]) -> bool {
+    let output = String::from_utf8_lossy(output);
+    let mut lines = output.lines();
+    let numbers = lines.find_map(|line| line.trim().strip_prefix("cfg:pubkey:"));
+    numbers.is_some_and(|numbers| {
+        let known: Vec<_> = numbers.split(';').collect();
+        POST_QUANTUM_PGP_KEY.iter().all(|id| known.contains(id))
+    })
 }
 
 fn lists(output: &[u8], name: &str) -> bool {
@@ -72,18 +101,19 @@ fn lists(output: &[u8], name: &str) -> bool {
 /// Looks for the programs the application can work with.
 ///
 /// This starts several processes, so call it outside the user interface thread.
+#[must_use]
 pub fn detect() -> Vec<Tool> {
     let ssh = first_line("ssh", "-V");
     vec![
         Tool {
             name: "OpenSSH",
-            post_quantum: ssh.is_some().then(ssh_supports_post_quantum_keys),
+            post_quantum: ssh.as_ref().and_then(|_| ssh_supports_post_quantum_keys()),
             version: ssh,
         },
         Tool {
             name: "GnuPG",
             version: first_line("gpg", "--version"),
-            post_quantum: None,
+            post_quantum: gnupg_supports_post_quantum_keys(),
         },
         Tool {
             name: "Git",
@@ -100,6 +130,15 @@ mod tests {
     #[test]
     fn first_line_is_none_for_a_missing_program() {
         assert_eq!(first_line("km-no-such-program", "--version"), None);
+    }
+
+    #[test]
+    fn gnupg_needs_both_algorithms() {
+        assert!(knows_algorithms(b"cfg:pubkey:1;22;30;35\n"));
+        // GnuPG 2.4, and 2.5 with a format of its own.
+        assert!(!knows_algorithms(b"cfg:pubkey:1;16;17;18;19;22\n"));
+        assert!(!knows_algorithms(b"cfg:pubkey:1;8;16;17;18;19;22\n"));
+        assert!(!knows_algorithms(b""));
     }
 
     #[test]

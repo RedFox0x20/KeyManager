@@ -190,7 +190,8 @@ fn a_stored_key_moves_to_the_card() {
 #[test]
 fn a_modern_key_is_refused_by_name() {
     let home = Home::new();
-    home.ok(&["pgp", "generate", NAME, "--no-passphrase"]);
+    let modern = ["--algorithm", "mldsa65-mlkem768"];
+    home.ok(&[&["pgp", "generate", NAME, "--no-passphrase"], &modern[..]].concat());
     let output = home.run(&["--yes", "hardware", "pgp", "move", "Alice"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("older OpenPGP format"));
