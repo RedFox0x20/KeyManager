@@ -23,7 +23,6 @@ des.workspace = true
 md-5.workspace = true
 pkcs8 = { workspace = true, features = ["3des", "sha1-insecure"] }
 secrecy.workspace = true
-sec1.workspace = true
 sha1.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true

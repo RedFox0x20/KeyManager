@@ -5,14 +5,14 @@
 //! format, since the old ones protect the passphrase badly.
 #![deny(missing_docs)]
 
+mod curve;
 mod decrypt;
 mod pem;
 
-use der::asn1::{AnyRef, ObjectIdentifier, OctetStringRef};
-use der::{Decode, Encode};
+use der::asn1::{AnyRef, BitStringRef, ObjectIdentifier, OctetStringRef};
+use der::{Decode, Encode, Sequence, Tag, Tagged};
 use pkcs8::spki::AlgorithmIdentifierRef;
 use pkcs8::{EncryptedPrivateKeyInfoRef, PrivateKeyInfoRef};
-use sec1::{EcParameters, EcPrivateKey};
 use secrecy::SecretString;
 use zeroize::Zeroizing;
 
@@ -117,7 +117,7 @@ pub fn read_private_key(
     let pkcs8 = match block.label {
         "RSA PRIVATE KEY" => wrap_rsa(&contents),
         "EC PRIVATE KEY" => wrap_ec(&contents),
-        _ => check_pkcs8(&contents).map(|()| contents),
+        _ => check_pkcs8(contents),
     };
     // About one wrong passphrase in 256 still leaves correct padding.
     let pkcs8 = pkcs8.map_err(|error| match error {
@@ -127,12 +127,16 @@ pub fn read_private_key(
     Ok(OldKey { pkcs8, description })
 }
 
-fn check_pkcs8(der: &[u8]) -> Result<(), LegacyError> {
-    let info = PrivateKeyInfoRef::try_from(der).map_err(|_| LegacyError::Damaged)?;
-    if info.algorithm.oid == DSA {
-        return Err(LegacyError::Dsa);
+/// Accepts a key that is already in the current form, and names its curve.
+fn check_pkcs8(der: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>, LegacyError> {
+    let info = PrivateKeyInfoRef::try_from(der.as_slice()).map_err(|_| LegacyError::Damaged)?;
+    match (info.algorithm.oid, info.algorithm.parameters) {
+        (DSA, _) => Err(LegacyError::Dsa),
+        (EC, Some(parameters)) if parameters.tag() != Tag::ObjectIdentifier => {
+            name_curve(info.private_key.as_bytes(), Some(parameters))
+        }
+        _ => Ok(der),
     }
-    Ok(())
 }
 
 fn wrap(
@@ -158,19 +162,39 @@ fn wrap_rsa(key: &[u8]) -> Result<Zeroizing<Vec<u8>>, LegacyError> {
     wrap(algorithm, key).map_err(damaged)
 }
 
+/// A private key on a curve (RFC 5915). Other than in the library, the curve can
+/// be described in any way.
+#[derive(Sequence)]
+struct EcKey<'a> {
+    version: u8,
+    private: &'a OctetStringRef,
+    #[asn1(context_specific = "0", tag_mode = "EXPLICIT", optional = "true")]
+    curve: Option<AnyRef<'a>>,
+    #[asn1(context_specific = "1", tag_mode = "EXPLICIT", optional = "true")]
+    public: Option<BitStringRef<'a>>,
+}
+
 fn wrap_ec(key: &[u8]) -> Result<Zeroizing<Vec<u8>>, LegacyError> {
+    let curve = EcKey::from_der(key)
+        .map_err(|_| LegacyError::Damaged)?
+        .curve;
+    name_curve(key, curve)
+}
+
+/// Writes a key on a curve so that the curve is named, which other code relies on.
+fn name_curve(key: &[u8], curve: Option<AnyRef<'_>>) -> Result<Zeroizing<Vec<u8>>, LegacyError> {
     let damaged = |_| LegacyError::Damaged;
-    let parsed = EcPrivateKey::try_from(key).map_err(|_| LegacyError::Damaged)?;
-    let Some(EcParameters::NamedCurve(curve)) = parsed.parameters else {
-        return Err(LegacyError::Unsupported(
-            "a curve without a name".to_owned(),
-        ));
-    };
+    let mut key = EcKey::from_der(key).map_err(damaged)?;
+    let name = curve
+        .and_then(curve::name)
+        .ok_or_else(|| LegacyError::Unsupported("a curve that is not known here".to_owned()))?;
+    key.curve = Some(AnyRef::from(&name));
     let algorithm = AlgorithmIdentifierRef {
         oid: EC,
-        parameters: Some(AnyRef::from(&curve)),
+        parameters: Some(AnyRef::from(&name)),
     };
-    wrap(algorithm, key).map_err(damaged)
+    let key = Zeroizing::new(key.to_der().map_err(damaged)?);
+    wrap(algorithm, &key).map_err(damaged)
 }
 
 /// Reads encrypted PKCS#8 by means of the library, which knows the current ways.
