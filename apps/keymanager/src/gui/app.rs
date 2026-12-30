@@ -666,10 +666,12 @@ mod tests {
         let mut harness = harness(&dir);
         open(&mut harness, Page::Git);
         wait_for(&mut harness, |harness| {
-            harness.query_by_label("Save changes").is_some()
+            harness
+                .query_by_label("Save to global configuration")
+                .is_some()
         });
         assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
-        harness.get_by_label("Save changes").click();
+        harness.get_by_label("Save to global configuration").click();
         wait_for(&mut harness, move |_| {
             let text = std::fs::read_to_string(&file).unwrap_or_default();
             text.contains("format = ssh") && text.contains("allowedSignersFile")

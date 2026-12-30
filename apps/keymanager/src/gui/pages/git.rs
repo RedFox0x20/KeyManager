@@ -68,7 +68,7 @@ impl GitSigning {
         page_header(
             ui,
             "Git signing",
-            "Signed commits and tags let others check that they are yours.",
+            "Changes your global git configuration, for all repositories.",
         );
         if finish_work(&mut self.work, shared) {
             self.current = None;
@@ -209,7 +209,8 @@ impl GitSigning {
         }
         if let Some(file) = &preview.read_only {
             let text = format!(
-                "{} is read-only. Add these options to your home-manager configuration.",
+                "Your global git configuration {} is read-only, so it cannot be changed here. Add \
+                 these options to your home-manager configuration.",
                 file.display()
             );
             callout(ui, Tone::Info, &text);
@@ -225,11 +226,11 @@ impl GitSigning {
             }
             return;
         }
-        item_title(ui, "Changes to be made");
+        item_title(ui, "Changes to your global git configuration");
         let text = RichText::new(plan.to_string()).monospace();
         ui.add(egui::Label::new(text).wrap());
         ui.horizontal(|ui| {
-            if primary_button(ui, "Save changes", self.work.is_none()) {
+            if primary_button(ui, "Save to global configuration", self.work.is_none()) {
                 let plan = plan.clone();
                 let paths = shared.paths.clone();
                 self.work = Some(Task::spawn(ui.ctx(), move || {
