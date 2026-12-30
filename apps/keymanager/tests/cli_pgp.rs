@@ -152,7 +152,9 @@ fn secret_key_that_an_import_replaced_can_be_restored() {
     let expire = ["expire", "me", "never", "--passphrase-file", "pw"];
     assert_eq!(mine.run(&expire).status.code(), Some(5));
 
-    let folder = mine.0.path().join("data/openpgp/replaced");
+    // One by one, because the message has the separators of the system.
+    let mut folder = mine.0.path().to_owned();
+    folder.extend(["data", "openpgp", "replaced"]);
     let copy = std::fs::read_dir(&folder).unwrap().next().unwrap().unwrap();
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(message.contains(copy.path().to_str().unwrap()), "{message}");

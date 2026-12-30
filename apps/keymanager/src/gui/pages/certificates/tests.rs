@@ -455,6 +455,8 @@ fn dns_records_are_shown_and_awaited() {
     assert!(window.stored("shop").unwrap().order.is_some());
 }
 
+// Windows does not allow such a name, so no path there can contain one.
+#[cfg(unix)]
 #[test]
 fn errors_are_shown_without_control_characters() {
     let sandbox = Sandbox::new();
