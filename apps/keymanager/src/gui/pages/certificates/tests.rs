@@ -218,6 +218,8 @@ fn own_authority_issues_and_revokes_a_certificate() {
         w.harness.state().certificates.work.is_none()
     });
     assert!(window.stored("web").unwrap().revoked.is_none());
+    // The list is read again after the work.
+    window.wait_for_entry("web");
     window.press("Revoke");
     window.fill("Passphrase of the authority", "one");
     window.press("Revoke");
