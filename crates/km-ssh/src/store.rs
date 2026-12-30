@@ -161,20 +161,61 @@ pub(crate) fn algorithm_name(algorithm: &Algorithm) -> String {
     }
 }
 
-/// Checks a name for a new key file.
+/// Checks a name that must work everywhere without quotes, such as that of an
+/// authority.
 ///
 /// # Errors
 /// Explains what is wrong with the name.
 pub fn check_name(name: &str) -> Result<(), StoreError> {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "._-@+".contains(c);
+    let reason = "use only letters, digits and . _ - @ +";
+    check(name, |name| (!name.chars().all(is_plain)).then_some(reason))
+}
+
+/// Checks a name for a new key file, which may have spaces inside.
+///
+/// # Errors
+/// Explains what is wrong with the name.
+pub fn check_new_name(name: &str) -> Result<(), StoreError> {
+    let is_allowed = |c: char| c.is_ascii_alphanumeric() || "._-@+ ".contains(c);
+    check(name, |name| {
+        if name.trim() != name {
+            Some("it must not start or end with a space")
+        } else if name.chars().all(is_allowed) {
+            None
+        } else {
+            Some("use only letters, digits, spaces and . _ - @ +")
+        }
+    })
+}
+
+/// Checks the name of a key that is there already. Other programs allow more than
+/// this one does for new keys.
+///
+/// # Errors
+/// Explains what is wrong with the name.
+pub fn check_existing_name(name: &str) -> Result<(), StoreError> {
+    // On Windows, a colon names a drive or a hidden part of a file.
+    let leaves = |c: char| c == '/' || (cfg!(windows) && ['\\', ':'].contains(&c));
+    check(name, |name| {
+        if name.contains(leaves) {
+            Some("it must be the name of a file, not a path")
+        } else if name.contains(char::is_control) {
+            Some("it contains control characters")
+        } else {
+            None
+        }
+    })
+}
+
+/// What all names have in common. `letters` finds what is wrong with the rest.
+fn check(name: &str, letters: impl Fn(&str) -> Option<&'static str>) -> Result<(), StoreError> {
     let reason = if name.is_empty() {
         "it is empty"
     } else if name.starts_with(['.', '-']) {
         "it must not start with a dot or a dash"
-    } else if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || "._-@+".contains(c))
-    {
-        "use only letters, digits and . _ - @ +"
+    } else if let Some(reason) = letters(name) {
+        reason
     } else if name.to_ascii_lowercase().ends_with(".pub") {
         "the .pub file is created automatically"
     } else if RESERVED.contains(&name) {
@@ -234,7 +275,7 @@ impl KeyStore {
     /// # Errors
     /// Fails when there is no such key.
     pub fn get(&self, name: &str) -> Result<KeyEntry, StoreError> {
-        check_name(name)?;
+        check_existing_name(name)?;
         self.entry(name)
             .ok_or_else(|| StoreError::NotFound(name.to_owned()))
     }
@@ -286,8 +327,7 @@ impl KeyStore {
         comment: &str,
         passphrase: Option<&SecretString>,
     ) -> Result<KeyEntry, StoreError> {
-        check_name(name)?;
-        self.check_free(name)?;
+        self.check_new(name)?;
         self.save_new(
             name,
             &key::generate(algorithm, comment, passphrase)?,
@@ -315,7 +355,7 @@ impl KeyStore {
     /// # Errors
     /// Fails when the name is unusable or taken.
     pub fn check_new(&self, name: &str) -> Result<(), StoreError> {
-        check_name(name)?;
+        check_new_name(name)?;
         self.check_free(name)
     }
 
@@ -325,8 +365,7 @@ impl KeyStore {
     /// Fails when the file is not an OpenSSH private key, or the name is
     /// unusable or taken.
     pub fn import(&self, source: &Path, name: &str) -> Result<KeyEntry, StoreError> {
-        check_name(name)?;
-        self.check_free(name)?;
+        self.check_new(name)?;
         let text = std::fs::read(source).map_err(StoreError::io(source))?;
         let key = PrivateKey::from_openssh(&text).map_err(KeyError::from)?;
         // An encrypted key hides its comment; a public key next to it does not.
@@ -599,6 +638,22 @@ mod tests {
             "a b",
         ] {
             assert!(check_name(name).is_err(), "accepted {name:?}");
+        }
+    }
+
+    #[test]
+    fn existing_keys_may_have_more_names_than_new_ones() {
+        for name in ["my key", "schlüssel", "a'b"] {
+            assert!(check_existing_name(name).is_ok(), "refused {name:?}");
+        }
+        for name in [
+            "", "../x", "a/b", "-x key", ".x", "config", "a b.pub", "a\nb",
+        ] {
+            assert!(check_existing_name(name).is_err(), "accepted {name:?}");
+        }
+        assert!(check_new_name("my key").is_ok());
+        for name in [" a", "a ", "schlüssel", "a'b", "a/b"] {
+            assert!(check_new_name(name).is_err(), "accepted {name:?}");
         }
     }
 

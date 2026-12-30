@@ -18,7 +18,7 @@ use km_core::algorithm::SshAlgorithm;
 use km_platform::paths::Paths;
 use km_ssh::config::check_host_name;
 use km_ssh::rotation::{Rotation, Rotations, Step};
-use km_ssh::store::{KeyEntry, KeyStore, PrivatePart, check_name};
+use km_ssh::store::{KeyEntry, KeyStore, PrivatePart, check_new_name};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Everything that the page shows, read together.
@@ -401,7 +401,7 @@ impl Form {
         if self.existing.is_some() {
             return None;
         }
-        match check_name(&self.name) {
+        match check_new_name(&self.name) {
             Err(error) => Some(error.to_string()),
             Ok(()) => self.passphrase.problem().map(str::to_owned),
         }

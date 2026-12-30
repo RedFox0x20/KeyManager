@@ -3,6 +3,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
+use km_testkit::{Sandbox, have_tools};
 use std::path::PathBuf;
 use std::process::Output;
 
@@ -18,13 +19,19 @@ impl Home {
     }
 
     fn command(&self, arguments: &str) -> Command {
+        let words: Vec<_> = arguments.split_whitespace().collect();
+        self.command_words(&words)
+    }
+
+    fn command_words(&self, arguments: &[&str]) -> Command {
         let mut command = Command::cargo_bin("keymanager").unwrap();
         command
             .env("KEYMANAGER_HOME", self.0.path())
             .env_remove("SSH_AUTH_SOCK")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
-            .args(arguments.split_whitespace());
+            .current_dir(self.0.path())
+            .args(arguments);
         command
     }
 
@@ -193,29 +200,50 @@ fn restore_reads_only_backups() {
     assert_eq!(output.status.code(), Some(1));
 }
 
+/// An agent of OpenSSH, which ends with this value.
+#[cfg(unix)]
+struct Agent {
+    sandbox: Sandbox,
+    process: std::process::Child,
+}
+
+#[cfg(unix)]
+impl Agent {
+    fn start() -> Self {
+        let sandbox = Sandbox::new();
+        let socket = sandbox.path().join("agent");
+        let mut command = sandbox.command("ssh-agent");
+        let process = command.arg("-D").arg("-a").arg(&socket).spawn().unwrap();
+        for _ in 0..200 {
+            if socket.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Self { sandbox, process }
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.sandbox.path().join("agent")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Agent {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn agent_holds_a_key_until_it_is_removed() {
-    use km_testkit::{Sandbox, have_tools};
     if !have_tools(&["ssh-agent", "ssh-add"]) {
         return;
     }
-    let sandbox = Sandbox::new();
-    let socket = sandbox.path().join("agent");
-    let mut agent = sandbox
-        .command("ssh-agent")
-        .arg("-D")
-        .arg("-a")
-        .arg(&socket)
-        .spawn()
-        .unwrap();
-    for _ in 0..200 {
-        if socket.exists() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-
+    let agent = Agent::start();
+    let socket = agent.socket();
     let home = Home::new();
     home.ok("ssh generate id --no-passphrase --comment test");
     let list = || {
@@ -237,11 +265,79 @@ fn agent_holds_a_key_until_it_is_removed() {
     let with_key = list();
     let removed = run("ssh agent remove id");
     let without_key = list();
-    agent.kill().unwrap();
-    agent.wait().unwrap();
 
     assert!(added.status.success(), "{added:?}");
     assert!(with_key.starts_with("ssh-mldsa44-ed25519 "), "{with_key}");
     assert!(removed.status.success(), "{removed:?}");
     assert_eq!(without_key, "");
+}
+
+fn text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap()
+}
+
+/// Algorithm and key, without the comment.
+fn blob(line: &str) -> Vec<&str> {
+    line.split_whitespace().take(2).collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn key_names_may_have_spaces() {
+    if !have_tools(&["ssh-agent", "ssh"]) {
+        return;
+    }
+    let home = Home::new();
+    std::fs::write(home.file("pw"), "secret\n").unwrap();
+    let agent = Agent::start();
+    let ok = |arguments: &[&str]| {
+        let mut command = home.command_words(arguments);
+        let output = command.env("SSH_AUTH_SOCK", agent.socket()).output();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        text(output.stdout)
+    };
+    ok(&[
+        "ssh",
+        "generate",
+        "my key",
+        "--no-passphrase",
+        "--algorithm",
+        "ed25519",
+    ]);
+    let public = ok(&["ssh", "public", "my key"]);
+    assert!(public.starts_with("ssh-ed25519 "));
+    ok(&["ssh", "passwd", "my key", "--new-passphrase-file", "pw"]);
+    ok(&["ssh", "agent", "add", "my key", "--passphrase-file", "pw"]);
+    assert!(ok(&["ssh", "agent", "list"]).starts_with("ssh-ed25519 "));
+    ok(&["ssh", "agent", "remove", "my key"]);
+    assert_eq!(ok(&["ssh", "agent", "list"]), "");
+
+    let file = home.file("ssh/my key").display().to_string();
+    let option = format!("IdentityFile={file}");
+    ok(&["ssh", "config", "add-host", "web", &option, "--save"]);
+    let ssh = std::process::Command::new("ssh")
+        .args(["-G", "-F"])
+        .args([home.file("ssh/config"), "web".into()])
+        .output()
+        .unwrap();
+    let resolved = text(ssh.stdout);
+    assert!(
+        resolved.contains(&format!("identityfile {file}\n")),
+        "{resolved}"
+    );
+
+    ok(&["backup", "create", "-o", "b", "--passphrase-file", "pw"]);
+    ok(&["ssh", "delete", "my key", "--yes"]);
+    assert_eq!(ok(&["ssh", "list"]), "");
+    let restore = [
+        "backup",
+        "restore",
+        "b",
+        "--in-place",
+        "--passphrase-file",
+        "pw",
+    ];
+    ok(&[&restore[..], &["--item", "ssh/my key"]].concat());
+    assert_eq!(blob(&ok(&["ssh", "public", "my key"])), blob(&public));
 }

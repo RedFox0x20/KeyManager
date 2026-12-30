@@ -7,6 +7,7 @@ use km_platform::paths::Paths;
 use km_ssh::config::{Document, Scope, check_host_name};
 use km_ssh::config_file::ConfigFile;
 use km_ssh::config_tree::TreeFile;
+use km_ssh::rotation::identity_value;
 use km_ssh::store::KeyStore;
 use km_ssh::tailscale::Device;
 
@@ -138,7 +139,7 @@ pub fn plan(paths: &Paths, entry: &Entry) -> Result<Plan> {
     }
     if let Some(key) = entry.key {
         let key = KeyStore::new(paths.ssh()).get(key)?;
-        document.set(entry.name, "IdentityFile", &key.path.display().to_string())?;
+        document.set(entry.name, "IdentityFile", &identity_value(&key.path))?;
     }
     Ok(Plan {
         file,

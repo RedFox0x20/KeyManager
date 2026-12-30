@@ -3,7 +3,8 @@
 use crate::activity::BACKED_UP;
 use crate::dates;
 use crate::files::{age_keys, minisign_keys};
-use crate::messages::{printable, shell_quote};
+use crate::messages::printable;
+use crate::ssh_keys::word;
 use anyhow::Result;
 use km_core::activity::Log;
 use km_core::algorithm::Strength;
@@ -237,18 +238,6 @@ impl Findings<'_> {
             let problem = format!("{what} expires; its last day is {}.", last_day(end));
             self.add(Severity::Warning, "expires-soon", problem, solution);
         }
-    }
-}
-
-/// A name or path as one word of a command that the user copies into a shell.
-fn word(text: &str) -> String {
-    // Elsewhere, a shell would drop the backslash.
-    let is_plain =
-        |c: char| c.is_alphanumeric() || "/._-@+:".contains(c) || (cfg!(windows) && c == '\\');
-    if !text.is_empty() && text.chars().all(is_plain) {
-        text.to_owned()
-    } else {
-        shell_quote(text)
     }
 }
 

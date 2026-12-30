@@ -384,7 +384,7 @@ fn read(file: &Path) -> Result<String> {
 /// Finds a public key by its name in ~/.ssh or in a file. Returns also where
 /// its certificate belongs.
 pub fn find_key(paths: &Paths, key: &Path) -> Result<(String, PathBuf)> {
-    if let Some(name) = key.to_str().filter(|name| check_name(name).is_ok())
+    if let Some(name) = key.to_str()
         && let Ok(own) = KeyStore::new(paths.ssh()).get(name)
     {
         return Ok((own.public_key, certificate_path(&own.path)));

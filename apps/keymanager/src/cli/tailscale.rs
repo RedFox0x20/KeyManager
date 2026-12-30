@@ -141,7 +141,8 @@ fn add(arguments: &Add, cx: &Context) -> Result<()> {
     } else if let Some(key) = entry.key {
         let login = entry.login();
         cx.message(&format!(
-            "If the device does not accept the key yet: keymanager ssh host deploy-key {login} --key {key}"
+            "If the device does not accept the key yet: keymanager ssh host deploy-key {login} --key {}",
+            crate::ssh_keys::word(key)
         ));
     }
     Ok(())

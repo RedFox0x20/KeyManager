@@ -24,7 +24,7 @@ use km_hardware::card_key::TouchNow;
 use km_hardware::fido::{FidoAlgorithm, NewFidoKey};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::paths::Paths;
-use km_ssh::store::check_name;
+use km_ssh::store::check_new_name;
 use std::fmt::Write as _;
 
 const ASK_FOR_PIN: &str = "Ask for the PIN at each use";
@@ -477,7 +477,7 @@ fn create_fido(ui: &mut Ui, form: &mut FidoForm, paths: &Paths) -> Action {
         verify_required: form.verify_required,
         touch_required: !form.without_touch,
     };
-    let problem = check_name(&form.name)
+    let problem = check_new_name(&form.name)
         .map_err(|error| error.to_string())
         .and_then(|()| new.check().map_err(|error| error.to_string()))
         .err()

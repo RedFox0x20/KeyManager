@@ -17,7 +17,7 @@ use egui::{ComboBox, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::SshAlgorithm;
 use km_platform::paths::Paths;
-use km_ssh::store::{KeyEntry, KeyStore, PrivatePart, check_name};
+use km_ssh::store::{KeyEntry, KeyStore, PrivatePart, check_new_name};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -43,7 +43,7 @@ impl CreateForm {
 
     /// Explains why the form cannot be submitted yet.
     fn problem(&self) -> Option<String> {
-        match check_name(&self.name) {
+        match check_new_name(&self.name) {
             Err(error) => Some(error.to_string()),
             Ok(()) => self.passphrase.problem().map(str::to_owned),
         }
@@ -445,7 +445,7 @@ fn import(
     text_field(ui, "Private key file", path, "/path/to/key");
     text_field(ui, "Name of the new key", name, "id_imported");
     ui.checkbox(mine, "This is my own key");
-    let ready = !path.trim().is_empty() && check_name(name).is_ok();
+    let ready = !path.trim().is_empty() && check_new_name(name).is_ok();
     match buttons(ui, "Import", ready) {
         (true, _) => Action::Close,
         (_, true) => {

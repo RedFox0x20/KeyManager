@@ -22,6 +22,7 @@ mod prompt;
 mod rotation;
 mod signing_setup;
 mod smime;
+mod ssh_keys;
 mod tailnet;
 
 use std::process::ExitCode;

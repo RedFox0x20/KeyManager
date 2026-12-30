@@ -9,7 +9,7 @@ use crate::authorized_keys::blob;
 use crate::config::{Document, EditError, Scope};
 use crate::login::{Login, path_option, try_login};
 use crate::session::{Client, Outcome, SessionError, TestReport, is_complete};
-use crate::store::{KeyEntry, StoreError, check_name};
+use crate::store::{KeyEntry, StoreError, check_existing_name};
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
 use km_platform::tools::background_command;
 use serde::{Deserialize, Serialize};
@@ -248,7 +248,7 @@ impl Rotations {
     }
 
     fn path(&self, old: &str) -> Result<PathBuf, RotationError> {
-        check_name(old)?;
+        check_existing_name(old)?;
         Ok(self.dir.join(format!("{old}.json")))
     }
 
@@ -334,7 +334,7 @@ impl Rotations {
         let mut names: Vec<_> = entries
             .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
             .filter_map(|name| name.strip_suffix(".json").map(str::to_owned))
-            .filter(|name| check_name(name).is_ok())
+            .filter(|name| check_existing_name(name).is_ok())
             .collect();
         names.sort_unstable();
         names.iter().map(|name| self.get(name)).collect()
@@ -352,11 +352,26 @@ impl Rotations {
     }
 }
 
-/// Replaces `~` and `%d` like OpenSSH does.
+/// Replaces `~`, `%d` and `%%` like OpenSSH does.
 fn expand(value: &str) -> PathBuf {
     let home = std::env::home_dir().unwrap_or_default();
     let rest = value.strip_prefix("~/").or(value.strip_prefix("%d/"));
-    rest.map_or_else(|| PathBuf::from(value), |rest| home.join(rest))
+    let plain = |text: &str| text.replace("%%", "%");
+    rest.map_or_else(
+        || PathBuf::from(plain(value)),
+        |rest| home.join(plain(rest)),
+    )
+}
+
+/// A path as the value of `IdentityFile`, where a percent sign would start a
+/// placeholder.
+#[must_use]
+pub fn identity_value(key: &Path) -> String {
+    escape(&key.display().to_string())
+}
+
+fn escape(text: &str) -> String {
+    text.replace('%', "%%")
 }
 
 /// Whether the value of `IdentityFile` stands for this key. It may also name
@@ -442,11 +457,11 @@ pub(crate) fn replace_key(
         // Keeps the way in which the folder was written, unless the value is a
         // link with another name or in another folder.
         let new = old.path.with_file_name(new_name);
-        let similar = path.strip_suffix(old.name.as_str());
+        let similar = path.strip_suffix(escape(&old.name).as_str());
         let path = similar
-            .map(|folder| format!("{folder}{new_name}"))
+            .map(|folder| format!("{folder}{}", escape(new_name)))
             .filter(|path| means_key(path, &new))
-            .unwrap_or_else(|| new.display().to_string());
+            .unwrap_or_else(|| identity_value(&new));
         Some(format!("{path}{ending}"))
     })?;
     Ok(count)

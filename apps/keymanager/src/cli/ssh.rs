@@ -320,7 +320,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         }
         Command::Generate(args) => {
             // Checked before asking for a passphrase twice.
-            store::check_name(&args.name)?;
+            store::check_new_name(&args.name)?;
             let algorithm = match args.algorithm {
                 Some(algorithm) => algorithm,
                 None => Settings::load(&cx.paths)?.defaults.ssh,

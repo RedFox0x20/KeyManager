@@ -33,13 +33,18 @@ impl Home {
     }
 
     fn run(&self, arguments: &str) -> Output {
+        let words: Vec<_> = arguments.split_whitespace().collect();
+        self.run_words(&words)
+    }
+
+    fn run_words(&self, arguments: &[&str]) -> Output {
         Command::cargo_bin("keymanager")
             .unwrap()
             .env("KEYMANAGER_HOME", self.0.path())
             .env_remove("SSH_AUTH_SOCK")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
-            .args(arguments.split_whitespace())
+            .args(arguments)
             .output()
             .unwrap()
     }
@@ -654,4 +659,40 @@ fn keys_managed_by_nixos_are_left_to_the_user() {
     home.write("remote/etc/keys", &own);
     home.write("etc/keys", &theirs);
     home.ok(deploy);
+}
+
+#[test]
+fn key_with_a_space_in_its_name_is_replaced() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let (home, _server) = world("", &["id"]);
+    for ending in ["", ".pub"] {
+        let (from, to) = (format!("ssh/id{ending}"), format!("ssh/my 50% key{ending}"));
+        std::fs::rename(home.file(&from), home.file(&to)).unwrap();
+    }
+    let dir = home.0.path().display().to_string();
+    let plain = format!("IdentityFile {dir}/ssh/id\n");
+    // A percent sign alone would start a placeholder.
+    let quoted = format!("IdentityFile \"{dir}/ssh/my 50%% key\"\n");
+    let config = home.read("ssh/config").replace(&plain, &quoted);
+    home.write("ssh/config", &config);
+    let output = home.run_words(&[
+        "keys",
+        "rotate",
+        "my 50% key",
+        "--to",
+        "new key",
+        "--no-passphrase",
+        "--yes",
+        "--finish",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let config = home.read("ssh/config");
+    assert!(
+        config.contains(&format!("IdentityFile \"{dir}/ssh/new key\"\n")),
+        "{config}"
+    );
+    assert!(home.file("ssh/retired/my 50% key").exists());
+    home.ok("ssh host test test");
 }

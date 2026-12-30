@@ -366,6 +366,7 @@ impl Tree {
                     if setting.option.eq_ignore_ascii_case("IdentityFile") {
                         has_key |= means_key(&setting.value, &key.path);
                         let value = setting.value.trim_start_matches("%d");
+                        let value = value.replace("%%", "");
                         is_unclear |= value.contains(['%', '$']);
                     }
                 }
