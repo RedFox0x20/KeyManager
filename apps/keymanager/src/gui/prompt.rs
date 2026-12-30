@@ -361,6 +361,7 @@ mod tests {
             card: None,
             kind: Some(KeyKind::Ssh),
             file: Some("/home/somebody/.ssh/id_work".to_owned()),
+            sha1: true,
         }
     }
 

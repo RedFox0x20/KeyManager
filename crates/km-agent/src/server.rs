@@ -7,7 +7,8 @@ use crate::devices::{self, Devices};
 #[cfg(unix)]
 use crate::gnupg;
 use crate::keys::{
-    Held, LoadError, Secret, Source, id_of, key_pair, load, needs_device, on_card, sign_ssh,
+    Held, LoadError, Secret, Source, asks_for_sha1, id_of, key_pair, load, needs_device, on_card,
+    sign_ssh,
 };
 #[cfg(unix)]
 use crate::others::Reach;
@@ -31,7 +32,6 @@ use ssh_agent_lib::proto::extension::{
 use ssh_agent_lib::proto::{
     AddIdentity, AddIdentityConstrained, AddSmartcardKeyConstrained, Extension, KeyConstraint,
     PrivateCredential, RemoveIdentity, Request as Message, Response, SignRequest, SmartcardKey,
-    signature,
 };
 use ssh_agent_lib::ssh_encoding::{Decode, Decoder, Encode};
 use ssh_key::{Certificate, PrivateKey, PublicKey, Signature};
@@ -304,6 +304,17 @@ const fn program_name(_process: i32) -> Option<String> {
 impl Connection {
     /// Finds a key and asks the user if necessary.
     async fn authorize(&self, id: &[u8], purpose: Purpose, data: &[u8]) -> Result<Secret, String> {
+        self.authorize_as(id, purpose, data, false).await
+    }
+
+    /// The same, but `sha1` tells whether the signature will use SHA-1.
+    async fn authorize_as(
+        &self,
+        id: &[u8],
+        purpose: Purpose,
+        data: &[u8],
+        sha1: bool,
+    ) -> Result<Secret, String> {
         if self.peer.stranger {
             return Err("this is the agent of another user".to_owned());
         }
@@ -313,6 +324,7 @@ impl Connection {
             bindings: &self.bindings,
             data,
             remote: false,
+            sha1,
         };
         self.shared.authorize(id, purpose, from).await
     }
@@ -814,6 +826,65 @@ impl Connection {
         };
         help.unwrap_or(answer)
     }
+
+    /// Whether SHA-1 is acceptable here. It is broken, so that others could move a
+    /// signature to another text. For a login that would have to happen within
+    /// the seconds that it takes, and old servers accept nothing else. The agent
+    /// of OpenSSH does the same.
+    fn may_use_sha1(&self, id: &[u8], purpose: &Purpose, flags: u32) -> bool {
+        // Cards sign only with SHA-2 here, and the server would refuse that.
+        let is_on_card = |key: &mut Held| key.card().is_some();
+        let is_on_card = self.shared.state().find(id).is_some_and(is_on_card);
+        flags == 0 && matches!(purpose, Purpose::Login(_)) && !is_on_card
+    }
+
+    /// Remembers that a key signed with SHA-1, so that the user learns of it even
+    /// if there was no question.
+    async fn note_sha1(&self, id: &[u8], purpose: Purpose) {
+        let name = {
+            let mut state = self.shared.state();
+            let Some(key) = state.find(id) else { return };
+            key.used_sha1 = true;
+            key.name.clone()
+        };
+        let approver = Arc::clone(&self.shared.approver);
+        let work = move || approver.signed_with_sha1(&name, &purpose);
+        // A failure only means that the log lacks it.
+        let _ = tokio::task::spawn_blocking(work).await;
+    }
+
+    /// Signs with a key that may be used.
+    async fn sign_with(
+        &self,
+        secret: Secret,
+        id: Vec<u8>,
+        request: SignRequest,
+    ) -> Result<Signature, AgentError> {
+        let key = match secret {
+            Secret::Ssh(key) => key,
+            Secret::Pgp(key) => key.login(&id).ok_or(AgentError::Failure)?,
+            Secret::SecurityKey(key) => {
+                let devices = self.shared.devices.as_ref().ok_or(AgentError::Failure)?;
+                let prompts = self.shared.approver.device_prompts();
+                let signature = devices.sign_with_key(&key, &request, prompts).await;
+                return signature.map_err(AgentError::other);
+            }
+            Secret::Card(key) => {
+                let work = move || key.log_in(&id, &request);
+                let signature = tokio::task::spawn_blocking(work).await;
+                let signature = signature.map_err(AgentError::other)?;
+                return signature.map_err(|_| AgentError::Failure);
+            }
+            Secret::Token(key) => {
+                let devices = self.shared.devices.as_ref().ok_or(AgentError::Failure)?;
+                let signature = devices.sign_with_token(&key, &request).await;
+                return signature.map_err(AgentError::other);
+            }
+        };
+        tokio::task::spawn_blocking(move || sign_ssh(&key, &request))
+            .await
+            .map_err(AgentError::other)?
+    }
 }
 
 /// Adds an OpenPGP key from our own programs. Deriving a key from the passphrase
@@ -906,38 +977,18 @@ fn others_except(sockets: Vec<PathBuf>, own: &Path) -> Vec<PathBuf> {
 impl Session for Connection {
     async fn sign(&mut self, request: SignRequest) -> Result<Signature, AgentError> {
         let id = id_of(&request.credential)?;
-        let safe = signature::RSA_SHA2_256 | signature::RSA_SHA2_512;
-        let kind = wire::string(&mut &id[..]).unwrap_or_default();
-        if kind.starts_with(b"ssh-rsa") && request.flags & safe == 0 {
-            // Would mean SHA-1, which is broken.
+        let purpose = Purpose::of(&request.data);
+        let sha1 = asks_for_sha1(&id, request.flags);
+        if sha1 && !self.may_use_sha1(&id, &purpose, request.flags) {
             return Err(AgentError::Failure);
         }
-        let purpose = Purpose::of(&request.data);
-        let key = match self.authorize(&id, purpose, &request.data).await {
-            Ok(Secret::Ssh(key)) => key,
-            Ok(Secret::Pgp(key)) => key.login(&id).ok_or(AgentError::Failure)?,
-            Ok(Secret::SecurityKey(key)) => {
-                let devices = self.shared.devices.as_ref().ok_or(AgentError::Failure)?;
-                let prompts = self.shared.approver.device_prompts();
-                let signature = devices.sign_with_key(&key, &request, prompts).await;
-                return signature.map_err(AgentError::other);
-            }
-            Ok(Secret::Card(key)) => {
-                let work = move || key.log_in(&id, &request);
-                let signature = tokio::task::spawn_blocking(work).await;
-                let signature = signature.map_err(AgentError::other)?;
-                return signature.map_err(|_| AgentError::Failure);
-            }
-            Ok(Secret::Token(key)) => {
-                let devices = self.shared.devices.as_ref().ok_or(AgentError::Failure)?;
-                let signature = devices.sign_with_token(&key, &request).await;
-                return signature.map_err(AgentError::other);
-            }
-            Err(_) => return Err(AgentError::Failure),
-        };
-        tokio::task::spawn_blocking(move || sign_ssh(&key, &request))
-            .await
-            .map_err(AgentError::other)?
+        let secret = self.authorize_as(&id, purpose.clone(), &request.data, sha1);
+        let secret = secret.await.map_err(|_| AgentError::Failure)?;
+        let signature = self.sign_with(secret, id.clone(), request).await?;
+        if sha1 {
+            self.note_sha1(&id, purpose).await;
+        }
+        Ok(signature)
     }
 
     async fn add_identity(&mut self, identity: AddIdentity) -> Result<(), AgentError> {

@@ -13,7 +13,7 @@ use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
 use crate::prompt::Subject;
 use crate::signing_setup::{
-    CAN_BE_SWAPPED, CANNOT_ASK, MISSES_LOCK, describe_key, describe_other, refuses_keys,
+    CAN_BE_SWAPPED, CANNOT_ASK, MISSES_LOCK, describe_key, describe_other, outdated, refuses_keys,
 };
 use anyhow::Result;
 use egui::{ComboBox, RichText, Ui};
@@ -278,6 +278,10 @@ impl Agent {
                 }
                 for login in &key.logs_in_with {
                     ui.label(format!("Logs in over SSH as {login}"));
+                }
+                if let Some(outdated) = outdated(key) {
+                    let color = ui.visuals().warn_fg_color;
+                    ui.colored_label(color, outdated.to_string());
                 }
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(describe_key(key)).weak());

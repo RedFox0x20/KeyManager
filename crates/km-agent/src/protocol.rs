@@ -128,6 +128,9 @@ pub enum Command {
 
 /// A key held by the agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+// Each is shown on its own and any mix of them can occur, so there is no
+// combination that could be mistaken for another.
+#[expect(clippy::struct_excessive_bools, reason = "independent facts")]
 pub struct HeldKey {
     /// Comment or name.
     pub name: String,
@@ -160,6 +163,10 @@ pub struct HeldKey {
     /// The device that holds the secret, if one does.
     #[serde(default)]
     pub device: Option<String>,
+    /// Whether it made a signature with SHA-1, because an old server accepted
+    /// nothing else.
+    #[serde(default)]
+    pub sha1: bool,
 }
 
 impl HeldKey {

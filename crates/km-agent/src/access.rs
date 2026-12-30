@@ -315,6 +315,7 @@ impl Shared {
             approved.purpose == *purpose
                 && approved.host == host
                 && approved.program == from.program
+                && (approved.sha1 || !from.sha1)
                 && !approved.until.is_over()
         });
         Ok(Found {
@@ -391,6 +392,7 @@ impl Shared {
                 purpose,
                 host,
                 program: from.program.clone(),
+                sha1: from.sha1,
                 until,
             };
             self.state().remember(id, approved);
@@ -478,6 +480,8 @@ pub struct Origin<'a> {
     pub data: &'a [u8],
     /// Whether it came through a socket for other computers.
     pub remote: bool,
+    /// Whether the signature will use SHA-1.
+    pub sha1: bool,
 }
 
 impl Origin<'_> {
@@ -538,6 +542,7 @@ impl Found {
             card: None,
             kind: Some(self.kind),
             file,
+            sha1: from.sha1,
         }
     }
 }

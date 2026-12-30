@@ -249,6 +249,10 @@ pub struct Request {
     /// The file of an SSH key, if it is known.
     #[serde(default)]
     pub file: Option<String>,
+    /// Whether the signature will use SHA-1, because an old server accepts
+    /// nothing else.
+    #[serde(default)]
+    pub sha1: bool,
 }
 
 /// A card that wants its PIN.
@@ -303,6 +307,9 @@ pub trait Approver: Send + Sync {
 
     /// Learns whether the answer to [`Self::passphrase`] was right.
     fn unlocked(&self, _request: &Request, _success: bool) {}
+
+    /// Learns that a key made a signature with SHA-1 for an old server.
+    fn signed_with_sha1(&self, _key: &str, _purpose: &Purpose) {}
 
     /// Ends the open question without an answer, because nobody waits for it any
     /// more.

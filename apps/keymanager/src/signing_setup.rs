@@ -6,6 +6,7 @@ use anyhow::{Context as _, Result, bail};
 use km_agent::client::{HeldKey, OtherAgent, Status};
 use km_agent::git::{self, GPG_PROGRAM, GPGSM_PROGRAM, Git, Plan, Scope};
 use km_agent::policy::{Approval, Policy, is_until_forgotten};
+use km_core::outdated::Outdated;
 use km_pgp::store::KeyStore;
 use km_platform::fs::lock;
 use km_platform::paths::Paths;
@@ -142,6 +143,11 @@ pub const CANNOT_ASK: &str = "The agent has no terminal or display to ask in, so
 pub fn refuses_keys(status: &Status) -> bool {
     let needs_answer = |key: &HeldKey| key.waiting || key.policy.approval != Approval::Always;
     status.cannot_ask && status.keys.iter().any(needs_answer)
+}
+
+/// What the user should replace, as far as the agent has noticed it.
+pub fn outdated(key: &HeldKey) -> Option<Outdated> {
+    key.sha1.then(Outdated::sha1_login)
 }
 
 /// Describes a key in the agent: its limits, and whether it is ready.

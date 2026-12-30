@@ -785,3 +785,59 @@ fn passphrase_for_git_is_asked_once_in_a_window() {
         }
     }
 }
+
+/// Asks the agent directly, and returns its answer.
+fn ask_agent(home: &Home, message: &[u8]) -> Vec<u8> {
+    let socket = home.sandbox.path().join("run/agent.sock");
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    stream.write_all(&string(message)).unwrap();
+    let mut length = [0; 4];
+    stream.read_exact(&mut length).unwrap();
+    let mut answer = vec![0; usize::try_from(u32::from_be_bytes(length)).unwrap()];
+    stream.read_exact(&mut answer).unwrap();
+    answer
+}
+
+/// Bytes with their length in front, as in the SSH protocol.
+fn string(bytes: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(bytes.len()).unwrap().to_be_bytes();
+    [&length[..], bytes].concat()
+}
+
+#[test]
+fn login_with_sha1_leaves_a_warning() {
+    if !have_tools(&["dbus-daemon"]) {
+        return;
+    }
+    let home = Home::start("");
+    home.ok("ssh generate id --algorithm rsa4096 --no-passphrase");
+    home.ok("agent add id --approval always");
+    assert_eq!(home.status()["keys"][0]["outdated"], Value::Null);
+    // The list has the kind of message and the number of keys in front.
+    let listed = ask_agent(&home, &[11]);
+    let length = u32::from_be_bytes(listed[5..9].try_into().unwrap());
+    let key = &listed[9..][..usize::try_from(length).unwrap()];
+    let login = [
+        &string(&[1; 32])[..],
+        &[50],
+        &string(b"me"),
+        &string(b"ssh-connection"),
+        &string(b"publickey"),
+        &[1],
+        &string(b"ssh-rsa"),
+        &string(key),
+    ]
+    .concat();
+    // An old server accepts nothing else, which no flags stand for.
+    let request = [&[13][..], &string(key), &string(&login), &[0; 4]].concat();
+    assert_eq!(ask_agent(&home, &request)[0], 14);
+    assert_eq!(
+        home.status()["keys"][0]["outdated"]["urgency"],
+        Value::from("insecure")
+    );
+    let status = String::from_utf8(home.ok("agent status")).unwrap();
+    assert!(status.contains("WARNING: outdated"), "{status}");
+    let log = home.sandbox.path().join("data/activity.jsonl");
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(log.contains("SHA-1"), "{log}");
+}

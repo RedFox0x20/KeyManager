@@ -460,6 +460,7 @@ impl Client {
             bindings: &Bindings::default(),
             data,
             remote: self.extra,
+            sha1: false,
         };
         let input = &mut self.input;
         let gone = async {

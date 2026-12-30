@@ -10,6 +10,7 @@ use anyhow::bail;
 use anyhow::ensure;
 use anyhow::{Context as _, Result};
 use km_agent::policy::{Approver, CardPin, KeyKind, Purpose, Request, is_until_forgotten};
+use km_core::outdated::Outdated;
 use km_hardware::fido::ASKPASS_MARKER;
 use km_platform::paths::Paths;
 #[cfg(unix)]
@@ -349,6 +350,10 @@ impl Wording {
         printable(&name.unwrap_or_else(|| request.key.as_str().into()))
     }
 
+    fn warning(request: &Request) -> Option<String> {
+        request.sha1.then(|| Outdated::sha1_login().to_string())
+    }
+
     /// Asks whether a key may be used.
     pub fn approval(request: &Request) -> Self {
         let subject = Subject::of(request);
@@ -358,7 +363,7 @@ impl Wording {
             mistake: None,
             action: describe_action(request),
             facts: Self::facts(request),
-            warning: None,
+            warning: Self::warning(request),
             field: String::new(),
             button: format!("Allow {}", duration(request)),
             note: Some(
@@ -377,7 +382,7 @@ impl Wording {
         words.action = describe_action(request);
         // The card comes last.
         words.facts.splice(..0, Self::facts(request));
-        words.warning = None;
+        words.warning = Self::warning(request);
         if request.card.is_none() {
             words.note = Some(passphrase_note(words.subject, Some(&request.purpose)));
         }
@@ -678,6 +683,9 @@ const REFUSED: &str = "Refused the use of a key";
 /// The same when there was nowhere to ask.
 const UNASKED: &str = "Refused the use of a key, since nobody could be asked";
 
+/// What the log says when a server accepts no better signature.
+const SIGNED_WITH_SHA1: &str = "Used an outdated SHA-1 signature";
+
 impl Approver for User {
     fn approve(&self, request: &Request) -> bool {
         let allowed = self.ask_to_approve(request).unwrap_or(false);
@@ -776,6 +784,11 @@ impl Approver for User {
     fn leave_terminal(&self, terminal: &Path) {
         let is_same = |chosen: &mut Chosen| chosen.path() == terminal;
         drop(lock(&self.chosen).take_if(is_same));
+    }
+
+    fn signed_with_sha1(&self, key: &str, purpose: &Purpose) {
+        let subject = format!("{key}, to {purpose}");
+        crate::activity::record(&self.paths, SIGNED_WITH_SHA1, &subject);
     }
 
     fn withdraw(&self) {
@@ -878,6 +891,7 @@ mod wording_tests {
             card: None,
             kind: Some(KeyKind::Ssh),
             file: Some("/keys/id_work".to_owned()),
+            sha1: false,
         }
     }
 
@@ -947,6 +961,21 @@ mod wording_tests {
         assert_eq!(words.title, "OpenPGP key passphrase");
         assert!(words.mistake.is_some());
         assert_eq!(words.warning, None);
+    }
+
+    #[test]
+    fn question_for_an_old_server_warns() {
+        let request = Request {
+            sha1: true,
+            ..request(login())
+        };
+        for words in [
+            Wording::approval(&request),
+            Wording::unlocking(&request, false),
+        ] {
+            let text = words.in_terminal();
+            assert!(text.contains("WARNING: outdated and insecure"), "{text}");
+        }
     }
 }
 
