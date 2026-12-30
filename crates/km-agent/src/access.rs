@@ -10,6 +10,7 @@ use crate::policy::{Approval, Approver, KeyKind, Policy, Purpose, Request, is_un
 use crate::protocol::GnupgStatus;
 use crate::server::{ReadOffers, ReadPreferences};
 use km_pgp::store::{KeyEntry, KeyStore};
+use secrecy::SecretString;
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -399,6 +400,77 @@ impl Shared {
         }
     }
 
+    /// Finds a key for a program that forbids to ask the user, but can send the
+    /// passphrase itself. The right one shows that the user agrees, as typing it
+    /// does. For a card, `passphrase` never counts, since wrong ones would block
+    /// it.
+    pub async fn authorize_alone(
+        &self,
+        id: &[u8],
+        purpose: Purpose,
+        from: Origin<'_>,
+        passphrase: Option<SecretString>,
+    ) -> Result<Secret, Denied> {
+        let find = || {
+            let found = self.lookup(id, &purpose, &from);
+            found.map_err(|_| Denied::Refused)
+        };
+        let found = find()?;
+        if let (Some(secret), Question::None) = (&found.secret, found.ask) {
+            return Ok(secret.clone());
+        }
+        let source = found.source.clone().ok_or(Denied::Refused)?;
+        if matches!(source, Source::Card(_)) {
+            return Err(Denied::Refused);
+        }
+        // Without a passphrase, nothing shows that the user agrees.
+        let may_open_alone = !found.lapsed && found.ask == Question::None;
+        let request = found.request(&purpose, &from);
+        let (approver, known) = (Arc::clone(&self.approver), source.clone());
+        let store = KeyStore::new(self.openpgp.clone());
+        let absences = self.state().absences();
+        let work = move || {
+            let before = absences.load(Ordering::Relaxed);
+            let load = |passphrase: Option<&_>| {
+                keys::load(&source, &request.fingerprint, &store, None, passphrase)
+            };
+            // Any passphrase would open a key that has none.
+            let first = load(None);
+            let is_proof = first.is_err();
+            let loaded = match (first, &passphrase) {
+                (Ok(_), _) if !may_open_alone => return Err(Denied::Refused),
+                (Err(LoadError::Passphrase), Some(passphrase)) => {
+                    let loaded = load(Some(passphrase));
+                    approver.unlocked(&request, loaded.is_ok());
+                    loaded
+                }
+                (loaded, _) => loaded,
+            };
+            match loaded {
+                Ok(secret) => Ok((secret, before, is_proof)),
+                Err(LoadError::Passphrase) => Err(Denied::Passphrase),
+                Err(_) => Err(Denied::Refused),
+            }
+        };
+        let loaded = tokio::task::spawn_blocking(work).await;
+        let (secret, before, is_proof) = loaded.map_err(|_| Denied::Refused)??;
+        {
+            let mut state = self.state();
+            if state.absences().load(Ordering::Relaxed) != before {
+                return Err(Denied::Refused);
+            }
+            state.restore(&found.fingerprint, &known, &secret);
+        }
+        // Meanwhile, the agent may have been locked, or the key have new limits.
+        let found = find()?;
+        if found.ask != Question::None && !is_proof {
+            return Err(Denied::Refused);
+        }
+        let time = found.ask.time();
+        self.remember(id, purpose, found.host, &from, time);
+        found.secret.ok_or(Denied::Refused)
+    }
+
     /// Reads a forgotten key again, for which the user types the passphrase.
     /// Returns whether that was necessary.
     async fn unlock(&self, found: &Found, request: &Request) -> Result<bool, String> {
@@ -469,6 +541,15 @@ fn refusal(approver: &dyn Approver, usual: &str) -> String {
          terminal`, or add the key with `keymanager agent add --approval always`"
     };
     text.to_owned()
+}
+
+/// Why a program that forbids to ask the user gets no key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Denied {
+    /// The passphrase is missing or wrong.
+    Passphrase,
+    /// No passphrase would help.
+    Refused,
 }
 
 /// Where a request comes from.
