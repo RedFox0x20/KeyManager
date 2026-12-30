@@ -92,6 +92,16 @@ pub(crate) struct Real {
     process: tokio::sync::Mutex<Option<Child>>,
 }
 
+/// How often to try to reach the agent of `GnuPG`.
+const ATTEMPTS: u32 = 20;
+
+fn hung_up(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+    )
+}
+
 impl Real {
     fn socket(&self, door: Door) -> PathBuf {
         let name = match door {
@@ -150,6 +160,19 @@ impl Real {
     /// Connects, and returns the greeting too.
     async fn connect(&self, extra: bool) -> io::Result<(Vec<u8>, Upstream)> {
         let door = if extra { Door::Extra } else { Door::Main };
+        let mut attempt = 1;
+        loop {
+            match self.greet(door).await {
+                // An agent that was just told to end still accepts connections, but
+                // hangs up. Another one is started as soon as it is gone.
+                Err(error) if attempt < ATTEMPTS && hung_up(&error) => attempt += 1,
+                result => return result,
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn greet(&self, door: Door) -> io::Result<(Vec<u8>, Upstream)> {
         let stream = self.open(door).await?;
         let (input, output) = stream.into_split();
         let mut input = BufReader::new(input);
