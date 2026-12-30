@@ -6,6 +6,7 @@ There are no published packages yet. The files under `packaging/` build them.
 |---|---|---|
 | Nix | `nix build .` | `result/bin/keymanager` |
 | Nix, server | `nix build .#keymanager-cli` | without the graphical interface |
+| Nix, developers | `nix build .#keymanager-debug` | in debug mode, after running the tests of the program |
 | Debian, Ubuntu | `packaging/linux/packages.sh deb` | `.deb` |
 | Fedora, openSUSE | `packaging/linux/packages.sh rpm` | `.rpm` |
 | Arch | `cd packaging/arch && makepkg` | `.pkg.tar.zst` |

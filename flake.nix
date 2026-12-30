@@ -109,6 +109,8 @@
         default = keymanager;
         keymanager = pkgs.callPackage ./packaging/nix/package.nix { };
         keymanager-cli = keymanager.override { withGui = false; };
+        # For developers: in debug mode, and with the tests.
+        keymanager-debug = keymanager.override { debug = true; };
       });
       overlays.default = final: _: {
         keymanager = final.callPackage ./packaging/nix/package.nix { };

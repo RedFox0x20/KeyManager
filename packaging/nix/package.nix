@@ -15,6 +15,8 @@
   libxcb,
   pcsclite,
   withGui ? true,
+  # For developers: build in debug mode, keep the debug information and run the tests.
+  debug ? false,
 }:
 
 let
@@ -32,7 +34,7 @@ let
   canRun = stdenv.buildPlatform.canExecute stdenv.hostPlatform;
 in
 rustPlatform.buildRustPackage {
-  pname = if withGui then "keymanager" else "keymanager-cli";
+  pname = "keymanager" + lib.optionalString (!withGui) "-cli" + lib.optionalString debug "-debug";
   version = (lib.importTOML ../../Cargo.toml).workspace.package.version;
 
   src = lib.fileset.toSource {
@@ -56,9 +58,18 @@ rustPlatform.buildRustPackage {
     "--package"
     "keymanager"
   ];
-  # The tests would compile everything of ours again in release mode. They run in
-  # the dev shell instead, which also has the reference tools: `scripts/test.sh`.
-  doCheck = false;
+  buildType = if debug then "debug" else "release";
+  dontStrip = debug;
+
+  # The tests would compile everything of ours again in release mode. The dev shell
+  # also has the reference tools: `scripts/test.sh`. Here, checks that need a missing
+  # tool are skipped.
+  doCheck = debug;
+  checkNoDefaultFeatures = !withGui;
+  cargoTestFlags = [
+    "--package"
+    "keymanager"
+  ];
 
   nativeBuildInputs = [
     cmake
