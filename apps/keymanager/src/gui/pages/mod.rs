@@ -233,7 +233,7 @@ impl Page {
 
     /// Whether the page fills the window and scrolls its parts by itself.
     pub const fn scrolls_itself(self) -> bool {
-        matches!(self, Self::SshKeys | Self::Hosts)
+        matches!(self, Self::SshKeys | Self::Hosts | Self::OpenPgp | Self::Contacts)
     }
 
     pub const fn icon(self) -> &'static str {

@@ -2,7 +2,7 @@
 
 use super::keys::{Keys, Kind};
 use super::minisign::KeyChoice;
-use super::{FolderButton, Slow, next_card};
+use super::{FolderButton, Slow, two_cards};
 use crate::cards;
 use crate::files::{
     MinisignKeys, ReleaseOutcome, ReleaseReport, ReleaseSigner, Tolerance, sign_release,
@@ -12,10 +12,10 @@ use crate::gui::pages::Shared;
 use crate::gui::pages::parts::{
     FileField, KeyList, Keys as MessageKeys, SignerField, SigningKey, reports,
 };
-use crate::gui::theme;
-use crate::gui::widgets::{card, primary_button};
+use crate::gui::theme::Tone;
+use crate::gui::widgets::{callout, description, item_title, primary_button, section_gap};
 use crate::messages::{KnownKeys, printable};
-use egui::{RichText, Ui};
+use egui::Ui;
 use egui_phosphor::regular as icon;
 use km_files::release::{Checked, State};
 use std::path::{Path, PathBuf};
@@ -64,21 +64,21 @@ impl Default for Releases {
     }
 }
 
+/// Only a complete release with a trusted signature looks good.
+const fn tone_of(outcome: ReleaseOutcome) -> Tone {
+    match outcome {
+        ReleaseOutcome::Valid => Tone::Good,
+        ReleaseOutcome::InvalidSignature | ReleaseOutcome::FilesChanged => Tone::Error,
+        ReleaseOutcome::Unsigned
+        | ReleaseOutcome::FilesMissing
+        | ReleaseOutcome::AdditionalFiles
+        | ReleaseOutcome::Unconfirmed
+        | ReleaseOutcome::UnknownKey => Tone::Warning,
+    }
+}
+
 fn show_report(ui: &mut Ui, report: &ReleaseReport) {
-    let visuals = ui.visuals();
-    let (symbol, color) = match report.outcome {
-        ReleaseOutcome::Valid => (icon::SEAL_CHECK, visuals.strong_text_color()),
-        ReleaseOutcome::InvalidSignature | ReleaseOutcome::FilesChanged => {
-            (icon::X_CIRCLE, visuals.error_fg_color)
-        }
-        _ => (icon::WARNING, visuals.warn_fg_color),
-    };
-    let text = format!("{symbol}  {}", report.outcome.summary());
-    ui.label(
-        RichText::new(text)
-            .color(color)
-            .text_style(theme::item_style()),
-    );
+    callout(ui, tone_of(report.outcome), report.outcome.summary());
     let count = |state| report.files.iter().filter(|f| f.state == state).count();
     let counts = [
         (State::Intact, "intact"),
@@ -91,8 +91,8 @@ fn show_report(ui: &mut Ui, report: &ReleaseReport) {
         .map(|(state, label)| format!("{} {label}", count(*state)))
         .collect();
     ui.label(format!("Files: {}", counts.join(", ")));
-    ui.add_space(4.0);
     if !report.signatures.is_empty() {
+        item_title(ui, "Signatures of the list");
         reports(ui, &report.signatures);
     }
     let problems: Vec<_> = report
@@ -103,7 +103,7 @@ fn show_report(ui: &mut Ui, report: &ReleaseReport) {
     if problems.is_empty() {
         return;
     }
-    ui.add_space(4.0);
+    item_title(ui, "Files that do not fit");
     egui::ScrollArea::vertical()
         .id_salt("release-problems")
         .max_height(220.0)
@@ -154,8 +154,13 @@ impl Releases {
     }
 
     pub fn show(&mut self, ui: &mut Ui, shared: &Shared) {
-        card(ui, "Sign a release", |ui| self.sign_card(ui, shared));
-        next_card(ui, "Check a release", |ui| self.check_card(ui, shared));
+        two_cards(ui, ["Sign a release", "Check a release"], |ui, index| {
+            if index == 0 {
+                self.sign_card(ui, shared);
+            } else {
+                self.check_card(ui, shared);
+            }
+        });
     }
 
     /// Shows a choice for each kind of key. Returns whether at least one is
@@ -167,9 +172,9 @@ impl Releases {
         let Some(minisign) = self.minisign_keys.load(ui, &shared.paths) else {
             return false;
         };
-        ui.label(
-            "Choose one or several keys, so that people can check with the program they have.",
-        );
+        let text =
+            "Choose one or several keys, so that people can check with the program they have.";
+        description(ui, text);
         let mut complete = true;
         let ssh = MessageKeys {
             ssh: keys.ssh.clone(),
@@ -197,12 +202,10 @@ impl Releases {
         if let Some(folder) = self.folder_button.show(ui, shared) {
             self.folder.path = folder.display().to_string();
         }
-        ui.add_space(4.0);
         let ready = self.signers(ui, shared);
         let text = "Replace an existing list and its signatures";
         ui.checkbox(&mut self.replace, text);
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let ready = ready && !self.folder.is_empty() && !self.signing.is_running();
             if primary_button(ui, "Sign release", ready) {
                 self.start_signing(ui, shared);
@@ -212,7 +215,7 @@ impl Releases {
                 self.pgp.card.light.show(ui);
             }
             if !ready && !self.signing.is_running() {
-                ui.weak("Choose the files and at least one key.");
+                description(ui, "Choose the files and at least one key.");
             }
         });
     }
@@ -271,7 +274,6 @@ impl Releases {
             // The result would seem to be about the new choice.
             self.report = None;
         }
-        ui.add_space(4.0);
         ui.horizontal(|ui| {
             let ready = !self.download.is_empty() && !self.checking.is_running();
             if primary_button(ui, "Check release", ready) {
@@ -288,8 +290,33 @@ impl Releases {
             self.checking.show(ui);
         });
         if let Some(report) = &self.report {
-            ui.add_space(8.0);
+            section_gap(ui);
             show_report(ui, report);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_complete_release_by_a_trusted_key_looks_good() {
+        assert_eq!(tone_of(ReleaseOutcome::Valid), Tone::Good);
+        for outcome in [
+            ReleaseOutcome::Unsigned,
+            ReleaseOutcome::FilesMissing,
+            ReleaseOutcome::AdditionalFiles,
+            ReleaseOutcome::Unconfirmed,
+            ReleaseOutcome::UnknownKey,
+        ] {
+            assert_eq!(tone_of(outcome), Tone::Warning, "{outcome:?}");
+        }
+        for outcome in [
+            ReleaseOutcome::InvalidSignature,
+            ReleaseOutcome::FilesChanged,
+        ] {
+            assert_eq!(tone_of(outcome), Tone::Error, "{outcome:?}");
         }
     }
 }

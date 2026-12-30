@@ -1,7 +1,7 @@
 //! Encrypting and decrypting with age.
 
 use super::keys::{Key, Keys, Kind};
-use super::{FolderButton, Slow, next_card};
+use super::{FolderButton, Slow, two_cards};
 use crate::activity;
 use crate::contacts::{Advice, open_book};
 use crate::files::{
@@ -11,7 +11,11 @@ use crate::gui::pages::Shared;
 use crate::gui::pages::parts::{
     Input, Source, Subject, output_box, recipient_box, unverified_notes,
 };
-use crate::gui::widgets::{SecretInput, primary_button, strength_badge};
+use crate::gui::theme::Tone;
+use crate::gui::widgets::{
+    SecretInput, callout, description, field_width, labelled, primary_button, section_gap,
+    strength_badge,
+};
 use crate::gui::worker::Task;
 use crate::messages::{with_extension, write_file};
 use anyhow::{Context as _, Result, bail};
@@ -247,8 +251,14 @@ impl Age {
 
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
         self.keys.show(ui, shared);
-        next_card(ui, "Encrypt", |ui| self.encrypt_card(ui, shared));
-        next_card(ui, "Decrypt", |ui| self.decrypt_card(ui, shared));
+        section_gap(ui);
+        two_cards(ui, ["Encrypt", "Decrypt"], |ui, index| {
+            if index == 0 {
+                self.encrypt_card(ui, shared);
+            } else {
+                self.decrypt_card(ui, shared);
+            }
+        });
     }
 
     fn recipient_list(&mut self, ui: &mut Ui, keys: &[Key]) {
@@ -258,7 +268,8 @@ impl Age {
         });
         ui.label("Who can open it");
         if keys.is_empty() {
-            ui.weak("There is no key yet. Create or import one above, or use a password.");
+            let text = "There is no key yet. Create or import one above, or use a password.";
+            description(ui, text);
         }
         egui::ScrollArea::vertical()
             .id_salt("age-recipients")
@@ -315,8 +326,7 @@ impl Age {
         {
             self.input.choose(&folder);
         }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.radio_value(&mut self.with_password, false, "For chosen people");
             ui.radio_value(&mut self.with_password, true, "With a password");
         });
@@ -338,13 +348,12 @@ impl Age {
         if is_weak && problem.is_none() {
             let text = "Not post-quantum: the chosen keys are classical. Someone who records the \
                         file now could read it with a future quantum computer.";
-            ui.colored_label(ui.visuals().warn_fg_color, text);
+            callout(ui, Tone::Warning, text);
         }
         if self.input.is_file {
             let text = "Replace the encrypted file if there is one";
             ui.checkbox(&mut self.replace, text);
         }
-        ui.add_space(4.0);
         ui.horizontal(|ui| {
             let ready = problem.is_none() && !self.encrypting.is_running();
             if primary_button(ui, "Encrypt", ready) {
@@ -353,7 +362,7 @@ impl Age {
             self.encrypting.show(ui);
         });
         if let Some(problem) = problem.filter(|_| !self.encrypting.is_running()) {
-            ui.weak(problem);
+            description(ui, problem);
         }
         if let Some(text) = &self.encrypted {
             output_box(ui, "Encrypted", text, shared);
@@ -403,11 +412,11 @@ impl Age {
                 (None, false)
             }
             Some(Task::Failed) => {
-                ui.weak("The file could not be read.");
+                callout(ui, Tone::Error, "The file could not be read.");
                 (None, false)
             }
             Some(Task::Done(Err(problem))) => {
-                ui.colored_label(ui.visuals().warn_fg_color, problem);
+                callout(ui, Tone::Warning, problem);
                 (None, false)
             }
             Some(Task::Done(Ok(Need::Password))) => {
@@ -416,19 +425,20 @@ impl Age {
             }
             Some(Task::Done(Ok(Need::Keys(keys)))) => {
                 if keys.len() > 1 {
-                    let caption = ui
-                        .label("The file does not say which key opens it. Try one after another.");
+                    let text = "The file does not say which key opens it. Try one after another.";
+                    description(ui, text);
                     let name = |index: usize| keys.get(index).map_or("", |(name, _)| name);
-                    ComboBox::from_id_salt("age-key")
-                        .selected_text(name(self.candidate))
-                        .width(260.0)
-                        .show_ui(ui, |ui| {
+                    labelled(ui, "Decrypt with", |ui| {
+                        let field = ComboBox::from_id_salt("age-key");
+                        let field = field.selected_text(name(self.candidate));
+                        let field = field.width(field_width(ui)).truncate();
+                        let field = field.show_ui(ui, |ui| {
                             for (index, (name, _)) in keys.iter().enumerate() {
                                 ui.selectable_value(&mut self.candidate, index, name);
                             }
-                        })
-                        .response
-                        .labelled_by(caption.id);
+                        });
+                        field.response
+                    });
                 }
                 let Some((name, locked)) = keys.get(self.candidate) else {
                     return (None, false);
@@ -456,7 +466,6 @@ impl Age {
             };
             ui.checkbox(&mut self.replace_opened, text);
         }
-        ui.add_space(4.0);
         ui.horizontal(|ui| {
             let ready = ready && !self.decrypting.is_running();
             if primary_button(ui, "Decrypt", ready) {

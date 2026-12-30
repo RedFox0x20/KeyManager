@@ -1,16 +1,19 @@
 //! Other people, their keys, and whom to trust.
 
-use super::parts::FileField;
+use super::parts::{FileField, danger_button, danger_zone, identifier};
 use super::{Page, Shared, finish_work};
 use crate::contacts::{
     Candidate, Notice, Search, add, allow_signing, compare, export, grouped, is_allowed_signer,
     open_book, publish, read_candidates, remove, set_trust, warnings,
 };
 use crate::dates;
+use crate::gui::browser::{Badge, Browser, Entry, Group, view_switch};
 use crate::gui::commands::Intent;
+use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    buttons, card, dialog as dialog_window, item_text, item_title, page_header, primary_button,
-    search_field, strength_badge, text_field,
+    badge, buttons, callout, card, description, dialog as dialog_window, field_width, item_text,
+    item_title, labelled, loaded, page_header, primary_button, search_field, section_gap,
+    strength_badge, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
@@ -265,7 +268,7 @@ enum Step {
 pub struct Contacts {
     listing: Option<Task<Result<Listing, String>>>,
     search: String,
-    selected: Option<String>,
+    browser: Browser,
     dialog: Option<Dialog>,
     work: Option<Work>,
 }
@@ -277,14 +280,54 @@ fn run(ui: &Ui, work: impl FnOnce() -> Result<String> + Send + 'static) -> Step 
     }))
 }
 
-fn trust_label(ui: &mut Ui, trust: Trust) {
-    let visuals = ui.visuals();
-    let (symbol, color) = match trust {
-        Trust::Unknown => (icon::QUESTION, visuals.warn_fg_color),
-        Trust::Verified => (icon::SEAL_CHECK, visuals.strong_text_color()),
-        Trust::Rejected => (icon::PROHIBIT, visuals.error_fg_color),
+/// What the user decided about a key.
+fn trust_badge(trust: Trust) -> Badge {
+    let (tone, why) = match trust {
+        Trust::Unknown => (Tone::Warning, "Nobody has checked whose key this is"),
+        Trust::Verified => (Tone::Good, "You compared the fingerprint with the owner"),
+        Trust::Rejected => (Tone::Error, "This key must not be used"),
     };
-    ui.label(RichText::new(format!("{symbol}  {}", trust.label())).color(color));
+    Badge::new(tone, trust.label(), why)
+}
+
+/// What the user decided about all keys of a person.
+fn badges(keys: &[ContactKey]) -> Vec<Badge> {
+    let count = |trust| keys.iter().filter(|key| key.trust == trust).count();
+    let (verified, unknown) = (count(Trust::Verified), count(Trust::Unknown));
+    let mut badges = Vec::new();
+    if keys.is_empty() {
+        let why = "There are no keys of this person yet";
+        badges.push(Badge::new(Tone::Neutral, "No keys", why));
+    } else if verified == keys.len() {
+        badges.push(trust_badge(Trust::Verified));
+    } else if verified > 0 {
+        let text = format!("{verified} of {} verified", keys.len());
+        let why = "Nobody has checked whose the other keys are, or you rejected them";
+        badges.push(Badge::new(Tone::Warning, text, why));
+    } else if unknown > 0 {
+        badges.push(trust_badge(Trust::Unknown));
+    }
+    if count(Trust::Rejected) > 0 {
+        badges.push(trust_badge(Trust::Rejected));
+    }
+    badges
+}
+
+fn entry(person: &Person) -> Entry {
+    let contact = &person.contact;
+    let count = match contact.keys.len() {
+        0 => None,
+        1 => Some("1 key".to_owned()),
+        count => Some(format!("{count} keys")),
+    };
+    let addresses = contact.addresses.iter().map(|address| printable(address));
+    Entry {
+        id: contact.name.clone(),
+        title: printable(&contact.name),
+        subtitle: addresses.chain(count).collect::<Vec<_>>().join(" · "),
+        badges: badges(&contact.keys),
+        action: None,
+    }
 }
 
 fn matches_search(person: &Person, search: &str) -> bool {
@@ -304,42 +347,25 @@ impl Contacts {
         page_header(
             ui,
             "Contacts",
-            "Keys of other people. Trust a key only after you compared its fingerprint with the \
-             owner.",
+            "Trust a key only after you compared its fingerprint with the owner.",
         );
         if finish_work(&mut self.work, shared) {
             self.listing = None;
         }
         self.take_request(shared);
-        self.toolbar(ui);
-        ui.add_space(8.0);
+        self.toolbar(ui, shared);
         let paths = shared.paths.clone();
-        let task = self.listing.get_or_insert_with(|| {
+        // Taken out, so that the details can change the page.
+        let mut task = self.listing.take().unwrap_or_else(|| {
             Task::spawn(ui.ctx(), move || {
                 load(&paths).map_err(|error| format!("{error:#}"))
             })
         });
-        task.poll();
-        // Taken out, so that the rows can change the page.
-        let task = self.listing.take();
-        match &task {
-            None | Some(Task::Running(_)) => {
-                ui.spinner();
-            }
-            Some(Task::Failed) => {
-                ui.label("The contacts could not be read.");
-            }
-            Some(Task::Done(Err(error))) => {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            Some(Task::Done(Ok(listing))) => {
-                self.people(ui, listing, shared);
-                self.dialog(ui, listing, shared);
-            }
+        if let Some(listing) = loaded(ui, &mut task, "The contacts could not be read.") {
+            self.people(ui, listing, shared);
+            self.dialog(ui, listing, shared);
         }
-        if self.listing.is_none() {
-            self.listing = task;
-        }
+        self.listing = Some(task);
     }
 
     /// Opens the dialog for what was started elsewhere, or by dropping a file.
@@ -354,7 +380,7 @@ impl Contacts {
         });
     }
 
-    fn toolbar(&mut self, ui: &mut Ui) {
+    fn toolbar(&mut self, ui: &mut Ui, shared: &mut Shared) {
         ui.horizontal_wrapped(|ui| {
             if primary_button(ui, format!("{}  Find keys", icon::MAGNIFYING_GLASS), true) {
                 self.dialog = Some(Dialog::Find(FindForm::new()));
@@ -382,6 +408,7 @@ impl Contacts {
                 });
             }
             search_field(ui, &mut self.search);
+            view_switch(ui, &mut shared.settings.lists.view);
             if self.work.is_some() {
                 ui.spinner();
             }
@@ -396,67 +423,38 @@ impl Contacts {
             return;
         }
         let search = self.search.to_lowercase();
-        let mut found = false;
-        for person in &listing.people {
-            if matches_search(person, &search) {
-                found = true;
-                self.row(ui, person, shared);
-            }
+        let found = listing.people.iter();
+        let found = found.filter(|person| matches_search(person, &search));
+        let groups = [Group {
+            title: String::new(),
+            entries: found.map(entry).collect(),
+        }];
+        if groups.iter().all(|group| group.entries.is_empty()) {
+            description(ui, "Nobody matches the search.");
+            return;
         }
-        if !found {
-            ui.label("Nobody matches the search.");
-        }
-    }
-
-    fn row(&mut self, ui: &mut Ui, person: &Person, shared: &mut Shared) {
-        let contact = &person.contact;
-        let open = self.selected.as_ref() == Some(&contact.name);
-        let name = printable(&contact.name);
-        ui.horizontal_wrapped(|ui| {
-            let arrow = if open {
-                icon::CARET_DOWN
-            } else {
-                icon::CARET_RIGHT
-            };
-            let label = item_text(format!("{arrow}  {name}"));
-            if ui.selectable_label(open, label).clicked() {
-                self.selected = (!open).then(|| contact.name.clone());
-            }
-            ui.label(RichText::new(printable(&contact.addresses.join(", "))).weak());
-            let count = |trust| contact.keys.iter().filter(|k| k.trust == trust).count();
-            let summary = match (count(Trust::Verified), contact.keys.len()) {
-                (_, 0) => "No keys".to_owned(),
-                (0, 1) => "1 key, not verified".to_owned(),
-                (1, 1) => "1 key, verified".to_owned(),
-                (verified, all) => format!("{verified} of {all} keys verified"),
-            };
-            ui.label(summary);
-            if count(Trust::Rejected) > 0 {
-                trust_label(ui, Trust::Rejected);
+        let view = shared.settings.lists.view;
+        let mut browser = std::mem::take(&mut self.browser);
+        browser.show(ui, view, &groups, |ui, name| {
+            let mut people = listing.people.iter();
+            if let Some(person) = people.find(|person| person.contact.name == name) {
+                self.details(ui, person, shared);
             }
         });
-        if open {
-            card(ui, &name, |ui| self.details(ui, person, shared));
-        }
+        self.browser = browser;
     }
 
     fn details(&mut self, ui: &mut Ui, person: &Person, shared: &mut Shared) {
         let contact = &person.contact;
-        for row in &person.keys {
-            self.key(ui, contact, row, shared);
-            ui.separator();
-        }
-        if person.keys.is_empty() {
-            ui.label("There are no keys of this person yet.");
+        if !contact.addresses.is_empty() {
+            description(ui, printable(&contact.addresses.join(", ")));
         }
         ui.horizontal_wrapped(|ui| {
             if ui.button(format!("{}  Add key", icon::PLUS)).clicked() {
                 self.dialog = Some(Dialog::import(Some(contact.name.clone()), None));
             }
-            if ui
-                .button(format!("{}  Copy public keys", icon::COPY))
-                .clicked()
-            {
+            let copy = egui::Button::new(format!("{}  Copy public keys", icon::COPY));
+            if ui.add(copy).clicked() {
                 match export(&shared.paths, contact) {
                     Ok(text) => {
                         ui.ctx().copy_text(text);
@@ -465,16 +463,21 @@ impl Contacts {
                     Err(error) => shared.notices.error(format!("{error:#}")),
                 }
             }
-            if ui
-                .button(format!("{}  Remove person", icon::TRASH))
-                .clicked()
-            {
-                self.dialog = Some(Dialog::Remove {
-                    name: contact.name.clone(),
-                    key: None,
-                });
-            }
         });
+        if person.keys.is_empty() {
+            ui.label("There are no keys of this person yet.");
+        }
+        for row in &person.keys {
+            section_gap(ui);
+            ui.push_id(&row.key.id, |ui| self.key(ui, contact, row, shared));
+        }
+        let text = format!("{}  Remove person", icon::TRASH);
+        if danger_zone(ui, |ui| danger_button(ui, text).clicked()) {
+            self.dialog = Some(Dialog::Remove {
+                name: contact.name.clone(),
+                key: None,
+            });
+        }
     }
 
     fn key(&mut self, ui: &mut Ui, contact: &Contact, row: &KeyRow, shared: &Shared) {
@@ -484,10 +487,10 @@ impl Contacts {
             if let Some(strength) = row.strength {
                 strength_badge(ui, strength);
             }
-            trust_label(ui, key.trust);
+            let trust = trust_badge(key.trust);
+            badge(ui, trust.tone, &trust.text).on_hover_text(trust.explanation);
         });
-        let id = RichText::new(grouped(key)).monospace();
-        ui.add(egui::Label::new(id).wrap());
+        identifier(ui, grouped(key));
         let mut note = format!("Added on {}", dates::format(key.added));
         if !key.source.is_empty() {
             // Writing to a string cannot fail.
@@ -496,11 +499,11 @@ impl Contacts {
         if row.allowed {
             note += ". In the list of allowed signers";
         }
-        ui.label(RichText::new(note + ".").weak());
+        description(ui, note + ".");
         if row.deleted {
             let text = "The key itself was deleted from the OpenPGP keys. Import it again to use \
                         it.";
-            ui.colored_label(ui.visuals().warn_fg_color, text);
+            callout(ui, Tone::Warning, text);
         }
         if row.allowed && key.trust == Trust::Rejected {
             let file = crate::messages::allowed_signers_file(&shared.paths);
@@ -508,7 +511,7 @@ impl Contacts {
                 "Git still accepts this key. Remove its line from {}.",
                 file.display()
             );
-            ui.colored_label(ui.visuals().error_fg_color, text);
+            callout(ui, Tone::Error, &text);
         }
         ui.horizontal_wrapped(|ui| {
             let idle = self.work.is_none();
@@ -550,7 +553,7 @@ impl Contacts {
                     self.work = Some(work);
                 }
             }
-            if ui.button(format!("{}  Remove key", icon::TRASH)).clicked() {
+            if danger_button(ui, format!("{}  Remove key", icon::TRASH)).clicked() {
                 self.dialog = Some(Dialog::Remove {
                     name: contact.name.clone(),
                     key: Some(key.clone()),
@@ -622,7 +625,7 @@ fn add_person(
     let label = "Recipient for age (optional)";
     text_field(ui, label, recipient, "age1pq1…");
     if let Some(problem) = problem {
-        ui.colored_label(ui.visuals().error_fg_color, problem.as_str());
+        callout(ui, Tone::Error, problem);
     }
     match buttons(ui, "Save person", !name.trim().is_empty()) {
         (true, _) => Step::Close,
@@ -669,22 +672,22 @@ fn import(
         Some(name) => ui.heading(format!("Add a key of {}", printable(name))),
         None => ui.heading("Import keys"),
     };
-    ui.label("OpenPGP keys, SSH public keys, and recipients for age.");
+    description(ui, "OpenPGP keys, SSH public keys, and recipients for age.");
     file.show(ui, "Key file", "/path/to/key", shared);
-    let caption = ui.label("Or paste the keys");
-    egui::ScrollArea::vertical()
-        .max_height(140.0)
-        .show(ui, |ui| {
+    labelled(ui, "Or paste the keys", |ui| {
+        let area = egui::ScrollArea::vertical().max_height(140.0);
+        let area = area.show(ui, |ui| {
             ui.add(
                 egui::TextEdit::multiline(text)
                     .code_editor()
                     .desired_width(f32::INFINITY)
                     .desired_rows(5),
             )
-            .labelled_by(caption.id);
         });
+        area.inner
+    });
     if let Some(problem) = problem {
-        ui.colored_label(ui.visuals().error_fg_color, problem.as_str());
+        callout(ui, Tone::Error, problem);
     }
     match buttons(ui, "Continue", !file.is_empty() || !text.trim().is_empty()) {
         (true, _) => Step::Close,
@@ -728,11 +731,9 @@ fn find(ui: &mut Ui, form: &mut FindForm, paths: &Paths) -> Step {
         }
     }
     ui.heading("Find keys");
-    let caption = ui.label("What to look for");
-    ComboBox::from_id_salt("place")
-        .selected_text(form.place.label())
-        .width(320.0)
-        .show_ui(ui, |ui| {
+    labelled(ui, "What to look for", |ui| {
+        let field = ComboBox::from_id_salt("place").selected_text(form.place.label());
+        let field = field.width(field_width(ui)).show_ui(ui, |ui| {
             for place in Place::ALL {
                 if ui
                     .selectable_value(&mut form.place, place, place.label())
@@ -744,9 +745,9 @@ fn find(ui: &mut Ui, form: &mut FindForm, paths: &Paths) -> Step {
                     };
                 }
             }
-        })
-        .response
-        .labelled_by(caption.id);
+        });
+        field.response
+    });
     if matches!(form.place, Place::Keyserver | Place::Forge) {
         text_field(ui, "Server", &mut form.server, "git.example.org");
     }
@@ -757,15 +758,15 @@ fn find(ui: &mut Ui, form: &mut FindForm, paths: &Paths) -> Step {
     match &servers {
         Ok(Ok(servers)) => {
             let text = format!("This asks {servers}, which will see your internet address.");
-            ui.label(RichText::new(text).weak());
+            description(ui, text);
         }
         Err(problem) if !form.query.trim().is_empty() => {
-            ui.label(RichText::new(problem.to_string()).weak());
+            description(ui, problem.to_string());
         }
         _ => {}
     }
     if let Some(problem) = &form.problem {
-        ui.colored_label(ui.visuals().error_fg_color, problem.as_str());
+        callout(ui, Tone::Error, problem);
     }
     if form.running.is_some() {
         ui.spinner();
@@ -794,22 +795,18 @@ fn show_candidate(ui: &mut Ui, candidate: &Candidate, chosen: &mut bool, notice:
             strength_badge(ui, strength);
         }
     });
-    let id = RichText::new(grouped(&candidate.key)).monospace();
-    ui.add(egui::Label::new(id).wrap());
+    identifier(ui, grouped(&candidate.key));
     if let Some(problem) = &candidate.problem {
-        ui.colored_label(ui.visuals().warn_fg_color, problem);
+        callout(ui, Tone::Warning, problem);
     }
     match notice {
         Some(Notice::Known(text)) => {
-            ui.label(RichText::new(text).weak());
+            description(ui, text);
         }
-        Some(Notice::Warning(text)) => {
-            let text = format!("{}  {text}", icon::WARNING);
-            ui.colored_label(ui.visuals().error_fg_color, text);
-        }
+        Some(Notice::Warning(text)) => callout(ui, Tone::Error, text),
         None => {}
     }
-    ui.add_space(6.0);
+    section_gap(ui);
 }
 
 fn show_preview(ui: &mut Ui, preview: &mut Preview, paths: &Paths) -> Step {
@@ -829,7 +826,6 @@ fn show_preview(ui: &mut Ui, preview: &mut Preview, paths: &Paths) -> Step {
         .notices
         .as_ref()
         .map_or(&[][..], |(_, notices)| notices);
-    ui.add_space(4.0);
     egui::ScrollArea::vertical()
         .max_height(360.0)
         .show(ui, |ui| {
@@ -889,10 +885,10 @@ fn verify(
         "Compare every character with {shown}, in person or by phone. A mail is not enough, \
          because an attacker could have changed it."
     ));
-    ui.add_space(4.0);
+    section_gap(ui);
     let id = RichText::new(grouped(key)).monospace().size(16.0);
     ui.add(egui::Label::new(id).wrap());
-    ui.add_space(4.0);
+    section_gap(ui);
     if is_new {
         let text = format!("{shown} confirmed exactly this fingerprint to me");
         ui.checkbox(confirmed, text);
@@ -901,7 +897,7 @@ fn verify(
         let text = "Also accept its signatures in git and ssh-keygen (allowed_signers)";
         ui.add_enabled(has_address, egui::Checkbox::new(sign, text));
         if !has_address {
-            ui.label(RichText::new("This needs a mail address of the person.").weak());
+            description(ui, "This needs a mail address of the person.");
         }
     }
     let ready = *confirmed && (is_new || *sign && has_address);
@@ -928,8 +924,7 @@ fn confirm_removal(ui: &mut Ui, name: &str, key: Option<&ContactKey>, paths: &Pa
     match key {
         Some(key) => {
             ui.heading(format!("Remove this key of {shown}?"));
-            let id = RichText::new(grouped(key)).monospace();
-            ui.add(egui::Label::new(id).wrap());
+            identifier(ui, grouped(key));
         }
         None => {
             ui.heading(format!("Remove {shown}?"));
@@ -980,26 +975,24 @@ fn publish_key(
         )
     };
     let before = (*chosen, server.clone());
-    let caption = ui.label("Key");
-    ComboBox::from_id_salt("own-key")
-        .selected_text(label(key))
-        .width(420.0)
-        .show_ui(ui, |ui| {
+    labelled(ui, "Key", |ui| {
+        let field = ComboBox::from_id_salt("own-key").selected_text(label(key));
+        let field = field.width(field_width(ui)).truncate();
+        let field = field.show_ui(ui, |ui| {
             for (index, key) in own.iter().enumerate() {
                 ui.selectable_value(chosen, index, label(key));
             }
-        })
-        .response
-        .labelled_by(caption.id);
+        });
+        field.response
+    });
     text_field(ui, "Server", server, keyserver::DEFAULT);
     if before != (*chosen, server.clone()) {
         // The user agreed to something else.
         *confirmed = false;
     }
-    ui.label(
-        "Everyone can then see the names and addresses on the key. This cannot be undone; you can \
-         only revoke the key. Not every server accepts post-quantum keys yet.",
-    );
+    let text = "Everyone can then see the names and addresses on the key. This cannot be undone; \
+                you can only revoke the key. Not every server accepts post-quantum keys yet.";
+    callout(ui, Tone::Warning, text);
     let parsed = server.parse::<km_discovery::server::Server>();
     let name = parsed
         .as_ref()
@@ -1019,5 +1012,79 @@ fn publish_key(
             })
         }
         _ => Step::Stay,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::pages::testing::{open, wait};
+    use egui::Role;
+    use egui_kittest::kittest::Queryable;
+    use km_core::algorithm::SshAlgorithm;
+
+    /// Stores a person with an SSH key, and returns the fingerprint.
+    fn meet(paths: &Paths, name: &str, address: &str) -> String {
+        let key = km_ssh::key::generate(SshAlgorithm::Ed25519, name, None).unwrap();
+        let line = key.public_key().to_openssh().unwrap();
+        let found = read_candidates(line.as_bytes(), "file").unwrap();
+        add(paths, name, &[address.to_owned()], &found, &[]).unwrap();
+        found[0].key.id.clone()
+    }
+
+    fn keys(trust: &[Trust]) -> Vec<ContactKey> {
+        let key = km_ssh::key::generate(SshAlgorithm::Ed25519, "", None).unwrap();
+        let line = key.public_key().to_openssh().unwrap();
+        let found = read_candidates(line.as_bytes(), "file").unwrap();
+        let with = |trust: &Trust| {
+            let mut key = found[0].key.clone();
+            key.trust = *trust;
+            key
+        };
+        trust.iter().map(with).collect()
+    }
+
+    #[test]
+    fn only_a_person_whose_keys_are_all_verified_looks_good() {
+        use Trust::{Rejected, Unknown, Verified};
+        for (trust, texts) in [
+            (&[][..], &["No keys"][..]),
+            (&[Verified, Verified], &["Verified"]),
+            (&[Unknown], &["Not verified"]),
+            (&[Verified, Unknown], &["1 of 2 verified"]),
+            (&[Verified, Rejected], &["1 of 2 verified", "Rejected"]),
+            (&[Unknown, Rejected], &["Not verified", "Rejected"]),
+            (&[Rejected], &["Rejected"]),
+        ] {
+            let badges = badges(&keys(trust));
+            let found: Vec<_> = badges.iter().map(|badge| badge.text.as_str()).collect();
+            assert_eq!(found, texts);
+            let is_good = badges.iter().any(|badge| badge.tone == Tone::Good);
+            assert_eq!(is_good, texts == ["Verified"], "{texts:?}");
+        }
+    }
+
+    #[test]
+    fn details_show_the_keys_of_the_selected_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let anna = meet(&paths, "Anna", "anna@example.org");
+        let ben = meet(&paths, "Ben", "ben@example.org");
+        set_trust(&paths, "Ben", &ben, Trust::Verified).unwrap();
+        let mut harness = open(Page::Contacts, paths);
+        let button = Role::Button;
+        wait(&mut harness, |h| {
+            h.query_by_role_and_label(button, "Ben").is_some()
+        });
+        harness.get_by_role_and_label(button, "Anna").click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label(&anna).is_some());
+        assert!(harness.query_by_label(&ben).is_none());
+        assert!(harness.query_by_label_contains("  Verify").is_some());
+        harness.get_by_role_and_label(button, "Ben").click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label(&anna).is_none());
+        assert!(harness.query_by_label(&ben).is_some());
+        assert!(harness.query_by_label_contains("  Verify").is_none());
     }
 }

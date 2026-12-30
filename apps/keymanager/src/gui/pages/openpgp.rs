@@ -1,21 +1,24 @@
 //! OpenPGP keys: list, create, change, and exchange with others and GnuPG.
 
-use super::parts::outdated_notes;
+use super::parts::{danger_button, danger_zone, facts, identifier, outdated_notes};
 use super::{Page, Shared, finish_work};
 use crate::activity::record;
 use crate::contacts::in_groups;
 use crate::dates;
+use crate::gui::browser::{Badge, Browser, Entry, Group, view_switch};
 use crate::gui::commands::Intent;
+use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, buttons, card, dialog as dialog_window, item_text,
-    page_header, primary_button, search_field, secret_text, strength_badge, text_field,
+    Action, NewPassphrase, SecretInput, badge, buttons, callout, card, columns, description,
+    dialog as dialog_window, field_width, item_title, labelled, loaded, page_header,
+    primary_button, search_field, secret_text, section_gap, strength_badge, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
 use crate::new_keys::{self, Choice};
 use crate::outdated_pgp;
 use crate::pgp_import::{copies_note, old_passphrase_note, replaced_note, settle, unclaimed_note};
-use egui::{ComboBox, Grid, RichText, ScrollArea, Ui};
+use egui::{ComboBox, ScrollArea, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::PgpProfile;
 use km_pgp::edit::{self, Reason};
@@ -137,18 +140,14 @@ struct Places {
 pub struct OpenPgp {
     list: Option<Task<Result<Listing, String>>>,
     search: String,
-    selected: Option<String>,
+    browser: Browser,
     dialog: Option<Dialog>,
     work: Option<Work>,
 }
 
 impl OpenPgp {
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
-        page_header(
-            ui,
-            "OpenPGP keys",
-            "Your own keys, and the public keys of others.",
-        );
+        page_header(ui, "OpenPGP keys", "");
         if finish_work(&mut self.work, shared) {
             self.list = None;
         }
@@ -165,12 +164,11 @@ impl OpenPgp {
             });
         }
         self.toolbar(ui, shared, &places);
-        ui.add_space(4.0);
-        self.table(ui, shared, &places);
+        self.keys(ui, shared, &places);
         self.dialog(ui, &places);
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, shared: &Shared, places: &Places) {
+    fn toolbar(&mut self, ui: &mut Ui, shared: &mut Shared, places: &Places) {
         ui.horizontal_wrapped(|ui| {
             if primary_button(ui, format!("{}  New key", icon::PLUS), true) {
                 self.dialog = Some(create_dialog(shared));
@@ -201,36 +199,25 @@ impl OpenPgp {
                 self.list = None;
             }
             search_field(ui, &mut self.search);
+            view_switch(ui, &mut shared.settings.lists.view);
             if self.work.is_some() {
                 ui.spinner();
             }
         });
     }
 
-    fn table(&mut self, ui: &mut Ui, shared: &mut Shared, places: &Places) {
+    fn keys(&mut self, ui: &mut Ui, shared: &mut Shared, places: &Places) {
         let list = self.list.get_or_insert_with(|| {
             let store = places.store.clone();
             Task::spawn(ui.ctx(), move || store.list().map_err(|e| e.to_string()))
         });
-        list.poll();
-        let listing = match list {
-            Task::Running(_) => {
-                ui.spinner();
-                return;
-            }
-            Task::Failed => {
-                ui.label("The keys could not be read.");
-                return;
-            }
-            Task::Done(Err(error)) => {
-                ui.label(error.as_str());
-                return;
-            }
-            Task::Done(Ok(listing)) => listing.clone(),
+        let Some(listing) = loaded(ui, list, "The keys could not be read.").cloned() else {
+            return;
         };
-        for path in &listing.damaged {
-            let text = format!("Cannot read {}", path.display());
-            ui.colored_label(ui.visuals().warn_fg_color, text);
+        if !listing.damaged.is_empty() {
+            let line = |path: &PathBuf| format!("Cannot read {}", path.display());
+            let lines: Vec<_> = listing.damaged.iter().map(line).collect();
+            callout(ui, Tone::Warning, &lines.join("\n"));
         }
         if listing.keys.is_empty() {
             card(ui, "No OpenPGP keys yet", |ui| {
@@ -238,87 +225,33 @@ impl OpenPgp {
             });
             return;
         }
-        let search = self.search.to_lowercase();
-        let (own, others): (Vec<_>, Vec<_>) = listing
-            .keys
-            .iter()
-            .filter(|key| matches_search(key, &search))
-            .partition(|key| key.own);
-        for (title, keys) in [("Your keys", own), ("Other people", others)] {
-            if keys.is_empty() {
-                continue;
-            }
-            ui.add_space(4.0);
-            ui.label(RichText::new(title).weak());
-            for key in keys {
-                self.row(ui, key, shared, places);
-            }
+        let groups = groups(&listing.keys, &self.search.to_lowercase());
+        if groups.iter().all(|group| group.entries.is_empty()) {
+            description(ui, "No key matches the search.");
+            return;
         }
-    }
-
-    fn row(&mut self, ui: &mut Ui, key: &KeyEntry, shared: &mut Shared, places: &Places) {
-        let info = &key.info;
-        let open = self.selected.as_ref() == Some(&info.fingerprint);
-        ui.horizontal_wrapped(|ui| {
-            let arrow = if open {
-                icon::CARET_DOWN
-            } else {
-                icon::CARET_RIGHT
-            };
-            let label = format!("{arrow}  {}", name_of(key));
-            if ui.selectable_label(open, item_text(label)).clicked() {
-                self.selected = (!open).then(|| info.fingerprint.clone());
+        let view = shared.settings.lists.view;
+        let mut browser = std::mem::take(&mut self.browser);
+        browser.show(ui, view, &groups, |ui, id| {
+            if let Some(key) = listing.keys.iter().find(|key| key.info.fingerprint == id) {
+                self.details(ui, key, shared, places);
             }
-            if let Some(strength) = info.strength {
-                strength_badge(ui, strength);
-            }
-            match info.status(now()) {
-                Status::Valid => {}
-                Status::Expired => {
-                    ui.colored_label(ui.visuals().warn_fg_color, "Expired");
-                }
-                Status::Revoked => {
-                    ui.colored_label(ui.visuals().error_fg_color, "Revoked");
-                }
-            }
-            let (symbol, state) = match key.secret {
-                SecretPart::Encrypted if key.partly_open => {
-                    (icon::LOCK_KEY_OPEN, "Only partly protected by a passphrase")
-                }
-                SecretPart::Encrypted => (icon::LOCK_KEY, "Protected by a passphrase"),
-                SecretPart::Unencrypted => (icon::LOCK_KEY_OPEN, "No passphrase"),
-                SecretPart::Missing if !key.on_card.is_empty() => {
-                    (icon::USB, "The secret key is on a card")
-                }
-                SecretPart::Missing => (icon::USER, "Public key only"),
-            };
-            ui.label(symbol).on_hover_text(state);
         });
-        if open {
-            card(ui, &name_of(key), |ui| {
-                details(ui, key);
-                ui.add_space(4.0);
-                self.actions(ui, key, shared, places);
-            });
-        }
+        self.browser = browser;
     }
 
-    fn actions(&mut self, ui: &mut Ui, key: &KeyEntry, shared: &mut Shared, places: &Places) {
-        let mut next = share_buttons(ui, key, shared, places);
-        if key.has_secret() && !key.own {
-            ui.label("Its secret key is here, but nobody confirmed that it is yours.");
-            if ui
-                .button(format!("{}  This is my key", icon::USER_CHECK))
-                .clicked()
-            {
-                next = Some(Dialog::Claim(key.clone()));
-            }
-        }
-        if key.secret != SecretPart::Missing {
-            next = change_buttons(ui, key).or(next);
-        }
-        if next.is_some() {
-            self.dialog = next;
+    fn details(&mut self, ui: &mut Ui, key: &KeyEntry, shared: &mut Shared, places: &Places) {
+        about(ui, key);
+        let next = [
+            share_buttons(ui, key, shared, places),
+            names(ui, key),
+            dates_of(ui, key),
+            subkeys(ui, key),
+            secret_key(ui, key),
+            danger_buttons(ui, key),
+        ];
+        if let Some(dialog) = next.into_iter().flatten().next() {
+            self.dialog = Some(dialog);
         }
     }
 
@@ -365,7 +298,77 @@ impl OpenPgp {
     }
 }
 
-/// Buttons that pass a key on or remove it. Returns the dialog to open.
+/// The keys that match a search, as entries.
+fn groups(keys: &[KeyEntry], search: &str) -> [Group; 2] {
+    let (own, others): (Vec<_>, Vec<_>) = keys
+        .iter()
+        .filter(|key| matches_search(key, search))
+        .partition(|key| key.own);
+    [("Your keys", own), ("Other people", others)].map(|(title, keys)| Group {
+        title: title.to_owned(),
+        entries: keys.into_iter().map(entry).collect(),
+    })
+}
+
+fn entry(key: &KeyEntry) -> Entry {
+    let id = &key.info.fingerprint;
+    // Tells keys with the same name apart.
+    let start = in_groups(&id[..id.len().min(8)]);
+    Entry {
+        id: id.clone(),
+        title: name_of(key),
+        subtitle: format!("{} · {start}", key.info.algorithm),
+        badges: badges(key),
+        action: None,
+    }
+}
+
+fn badges(key: &KeyEntry) -> Vec<Badge> {
+    let mut badges: Vec<_> = key.info.strength.map(Badge::from).into_iter().collect();
+    match key.info.status(now()) {
+        Status::Valid => {}
+        Status::Expired => badges.push(Badge::new(
+            Tone::Warning,
+            "Expired",
+            "It must not be used after its last day",
+        )),
+        Status::Revoked => badges.push(Badge::new(
+            Tone::Error,
+            "Revoked",
+            "Its owner withdrew it, so nobody should use it",
+        )),
+    }
+    let state = match key.secret {
+        SecretPart::Encrypted if key.partly_open => Some((
+            Tone::Warning,
+            "Partly protected",
+            "Only some parts have a passphrase",
+        )),
+        SecretPart::Unencrypted => Some((
+            Tone::Warning,
+            "No passphrase",
+            "Anyone who copies the file can use it",
+        )),
+        SecretPart::Missing if !key.on_card.is_empty() => {
+            Some((Tone::Neutral, "On a card", "The secret key is on a card"))
+        }
+        SecretPart::Missing => Some((
+            Tone::Neutral,
+            "Public key only",
+            "The secret key is not here",
+        )),
+        SecretPart::Encrypted => None,
+    };
+    badges.extend(state.map(|(tone, text, why)| Badge::new(tone, text, why)));
+    let old = outdated_pgp::of_key(key);
+    if !old.is_empty() {
+        let text: Vec<_> = old.iter().map(|old| printable(&old.to_string())).collect();
+        badges.push(Badge::new(Tone::Warning, "Outdated", text.join("\n")));
+    }
+    badges
+}
+
+/// Buttons that pass a key on. Returns the dialog to open.
 fn share_buttons(
     ui: &mut Ui,
     key: &KeyEntry,
@@ -425,30 +428,163 @@ fn share_buttons(
                 secret: false,
             });
         }
-        if ui.button(format!("{}  Delete", icon::TRASH)).clicked() {
-            next = Some(Dialog::Delete {
-                key: key.clone(),
-                typed: String::new(),
+    });
+    next
+}
+
+fn change_dialog(key: &KeyEntry, change: Change) -> Dialog {
+    Dialog::Change {
+        key: key.clone(),
+        change,
+        passphrase: SecretInput::default(),
+    }
+}
+
+/// Whether names, dates and subkeys can be changed here.
+const fn can_change(key: &KeyEntry) -> bool {
+    !matches!(key.secret, SecretPart::Missing) && key.info.revoked.is_none() && !key.offline_primary
+}
+
+/// The names on a key, and what can be done with them. Returns the dialog to
+/// open.
+fn names(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
+    section_gap(ui);
+    item_title(ui, "Names");
+    let lines = key.info.user_ids.iter().map(|user| {
+        let title = if user.revoked {
+            "Withdrawn name"
+        } else {
+            "Name"
+        };
+        (title, printable(&user.name))
+    });
+    facts(ui, lines);
+    if !can_change(key) {
+        return None;
+    }
+    let mut next = None;
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button(format!("{}  Add name", icon::USER_PLUS))
+            .clicked()
+        {
+            next = Some(change_dialog(key, Change::AddName(String::new())));
+        }
+        let names = key.info.user_ids.iter().filter(|user| !user.revoked);
+        if names.clone().count() > 1 {
+            let title = format!("{}  Withdraw name", icon::USER_MINUS);
+            ui.menu_button(title, |ui| {
+                for user in names {
+                    if ui.button(printable(&user.name)).clicked() {
+                        next = Some(change_dialog(key, Change::RevokeName(user.name.clone())));
+                    }
+                }
             });
         }
     });
     next
 }
 
-/// Buttons that change a key whose secret is here. Returns the dialog to open.
-fn change_buttons(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
+/// When a key was made, and how long it lasts. Returns the dialog to open.
+fn dates_of(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
+    section_gap(ui);
+    item_title(ui, "Dates");
+    let info = &key.info;
+    let lines = [
+        ("Created", dates::format(info.created)),
+        ("Expires", dates::format_expiry(info.expires)),
+    ];
+    facts(ui, lines);
+    let clicked = can_change(key)
+        && ui
+            .button(format!("{}  Change expiry", icon::CALENDAR))
+            .clicked();
+    let usual = || Change::Expiry(dates::DEFAULT_LIFETIME.to_owned());
+    clicked.then(|| change_dialog(key, usual()))
+}
+
+/// The parts of a key and what they are for. Returns the dialog to open.
+fn subkeys(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
+    if key.info.subkeys.is_empty() && !can_change(key) {
+        return None;
+    }
+    section_gap(ui);
+    item_title(ui, "Subkeys");
+    let lines = key.info.subkeys.iter().map(|subkey| {
+        let title = match (subkey.encrypts, subkey.signs, subkey.authenticates) {
+            (true, false, false) => "Encryption",
+            (false, true, false) => "Signing",
+            (false, false, true) => "Login",
+            _ => "Subkey",
+        };
+        let state = if subkey.revoked { ", revoked" } else { "" };
+        let created = dates::format(subkey.created);
+        let mut parts = key.on_card.iter();
+        let place = parts
+            .find(|part| part.fingerprint == subkey.fingerprint)
+            .map(|part| format!(", on the card {}", part.card_name()))
+            .unwrap_or_default();
+        let text = format!("{}, created {created}{state}{place}", subkey.algorithm);
+        (title, text)
+    });
+    facts(ui, lines);
+    if !can_change(key) {
+        return None;
+    }
     let mut next = None;
-    let change = |change| {
-        Some(Dialog::Change {
-            key: key.clone(),
-            change,
-            passphrase: SecretInput::default(),
-        })
-    };
     ui.horizontal_wrapped(|ui| {
         if ui
-            .button(format!("{}  Change passphrase", icon::PASSWORD))
+            .button(format!("{}  New encryption subkey", icon::ARROWS_CLOCKWISE))
             .clicked()
+        {
+            next = Some(change_dialog(key, Change::RotateEncryption));
+        }
+        if ui
+            .button(format!("{}  Add login subkey", icon::SIGN_IN))
+            .clicked()
+        {
+            next = Some(change_dialog(key, Change::AddLogin));
+        }
+    });
+    next
+}
+
+/// Whose the secret key is, and its passphrase. Returns the dialog to open.
+fn secret_key(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
+    if !key.has_secret() {
+        return None;
+    }
+    section_gap(ui);
+    item_title(ui, "Secret key");
+    if !key.own {
+        let text = "Its secret key is here, but nobody confirmed that it is yours.";
+        callout(ui, Tone::Info, text);
+    }
+    if key.offline_primary {
+        description(
+            ui,
+            "Only the subkeys are here. You can sign and decrypt, but names, dates and subkeys can \
+             be changed only where the primary key is.",
+        );
+    }
+    let mut parts = key.on_card.iter();
+    if let Some(part) = parts.find(|part| part.fingerprint == key.info.fingerprint) {
+        facts(ui, [("Card", part.card_name())]);
+    }
+    let mut next = None;
+    ui.horizontal_wrapped(|ui| {
+        if !key.own
+            && ui
+                .button(format!("{}  This is my key", icon::USER_CHECK))
+                .on_hover_text("Signatures by your own keys count as trusted")
+                .clicked()
+        {
+            next = Some(Dialog::Claim(key.clone()));
+        }
+        if key.secret != SecretPart::Missing
+            && ui
+                .button(format!("{}  Change passphrase", icon::PASSWORD))
+                .clicked()
         {
             next = Some(Dialog::Passphrase {
                 key: key.clone(),
@@ -457,52 +593,27 @@ fn change_buttons(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
                 repeat: SecretInput::default(),
             });
         }
-        if key.info.revoked.is_some() || key.offline_primary {
-            return;
-        }
-        if ui
-            .button(format!("{}  Change expiry", icon::CALENDAR))
-            .clicked()
-        {
-            next = change(Change::Expiry(dates::DEFAULT_LIFETIME.to_owned()));
-        }
-        if ui
-            .button(format!("{}  Add name", icon::USER_PLUS))
-            .clicked()
-        {
-            next = change(Change::AddName(String::new()));
-        }
-        let names = key.info.user_ids.iter().filter(|user| !user.revoked);
-        if names.clone().count() > 1 {
-            let title = format!("{}  Withdraw name", icon::USER_MINUS);
-            ui.menu_button(title, |ui| {
-                for user in names {
-                    if ui.button(printable(&user.name)).clicked() {
-                        next = change(Change::RevokeName(user.name.clone()));
-                    }
-                }
-            });
-        }
-        if ui
-            .button(format!("{}  New encryption subkey", icon::ARROWS_CLOCKWISE))
-            .clicked()
-        {
-            next = change(Change::RotateEncryption);
-        }
-        if ui
-            .button(format!("{}  Add login subkey", icon::SIGN_IN))
-            .clicked()
-        {
-            next = change(Change::AddLogin);
-        }
-        if ui.button(format!("{}  Revoke", icon::PROHIBIT)).clicked() {
-            next = change(Change::Revoke {
-                reason: Reason::Unspecified,
-                message: String::new(),
-            });
-        }
     });
     next
+}
+
+/// Buttons for what cannot be undone. Returns the dialog to open.
+fn danger_buttons(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
+    danger_zone(ui, |ui| {
+        let revoke =
+            can_change(key) && danger_button(ui, format!("{}  Revoke", icon::PROHIBIT)).clicked();
+        if danger_button(ui, format!("{}  Delete", icon::TRASH)).clicked() {
+            return Some(Dialog::Delete {
+                key: key.clone(),
+                typed: String::new(),
+            });
+        }
+        let change = Change::Revoke {
+            reason: Reason::Unspecified,
+            message: String::new(),
+        };
+        revoke.then(|| change_dialog(key, change))
+    })
 }
 
 fn create_dialog(shared: &Shared) -> Dialog {
@@ -528,7 +639,7 @@ fn import_dialog(file: Option<PathBuf>) -> Dialog {
 fn claim(ui: &mut Ui, key: &KeyEntry, places: &Places) -> Action {
     ui.heading("Is this your own key?");
     ui.label(name_of(key));
-    ui.label(RichText::new(in_groups(&key.info.fingerprint)).monospace());
+    identifier(ui, in_groups(&key.info.fingerprint));
     ui.label(
         "Signatures by your own keys count as trusted. Say no if somebody sent you this key: they \
          have it too.",
@@ -561,77 +672,29 @@ fn matches_search(key: &KeyEntry, search: &str) -> bool {
         .any(|text| text.to_lowercase().contains(search))
 }
 
-fn details(ui: &mut Ui, key: &KeyEntry) {
+/// What identifies a key, and what is wrong with it.
+fn about(ui: &mut Ui, key: &KeyEntry) {
     let info = &key.info;
-    ui.label(RichText::new(in_groups(&info.fingerprint)).monospace());
+    ui.horizontal_wrapped(|ui| {
+        for about in badges(key) {
+            badge(ui, about.tone, &about.text).on_hover_text(about.explanation);
+        }
+        ui.label(&info.algorithm);
+    });
+    identifier(ui, in_groups(&info.fingerprint));
+    if let Some(reason) = &info.revoked {
+        callout(ui, Tone::Error, &format!("Revoked: {}", printable(reason)));
+    }
     if key.secret == SecretPart::Unencrypted {
-        ui.label("This key has no passphrase. Anyone who copies the file can use it.");
+        let text = "This key has no passphrase. Anyone who copies the file can use it.";
+        callout(ui, Tone::Warning, text);
     }
     if key.partly_open {
-        ui.label(
-            "Only some parts of this key have a passphrase. Anyone who copies the file can use \
-             the others. Change the passphrase to protect all of them.",
-        );
-    }
-    if key.offline_primary {
-        ui.label(
-            "Only the subkeys are here. You can sign and decrypt, but names, dates and subkeys can \
-             be changed only where the primary key is.",
-        );
+        let text = "Only some parts of this key have a passphrase. Anyone who copies the file can \
+                    use the others. Change the passphrase to protect all of them.";
+        callout(ui, Tone::Warning, text);
     }
     outdated_notes(ui, outdated_pgp::of_key(key));
-    if let Some(reason) = &info.revoked {
-        ui.colored_label(
-            ui.visuals().error_fg_color,
-            format!("Revoked: {}", printable(reason)),
-        );
-    }
-    Grid::new(("openpgp-details", &info.fingerprint))
-        .num_columns(2)
-        .show(ui, |ui| {
-            let mut line = |title: &str, value: &str| {
-                ui.label(RichText::new(title).weak());
-                ui.label(value);
-                ui.end_row();
-            };
-            for user in &info.user_ids {
-                if user.revoked {
-                    line("Withdrawn name", &printable(&user.name));
-                } else {
-                    line("Name", &printable(&user.name));
-                }
-            }
-            line("Algorithm", &info.algorithm);
-            if let Some(part) = key
-                .on_card
-                .iter()
-                .find(|p| p.fingerprint == info.fingerprint)
-            {
-                line("Card", &part.card_name());
-            }
-            line("Created", &dates::format(info.created));
-            line("Expires", &dates::format_expiry(info.expires));
-            for subkey in &info.subkeys {
-                let title = match (subkey.encrypts, subkey.signs, subkey.authenticates) {
-                    (true, false, false) => "Encryption",
-                    (false, true, false) => "Signing",
-                    (false, false, true) => "Login",
-                    _ => "Subkey",
-                };
-                let state = if subkey.revoked { ", revoked" } else { "" };
-                let created = dates::format(subkey.created);
-                let place = match key
-                    .on_card
-                    .iter()
-                    .find(|p| p.fingerprint == subkey.fingerprint)
-                {
-                    Some(part) => format!(", on the card {}", part.card_name()),
-                    None => String::new(),
-                };
-                let text = format!("{}, created {created}{state}{place}", subkey.algorithm);
-                line(title, &text);
-            }
-        });
 }
 
 /// Runs a change of the stored keys in the background. `entry` is what the
@@ -654,33 +717,37 @@ fn run<T: 'static>(
 
 fn create(ui: &mut Ui, form: &mut CreateForm, places: &Places) -> Action {
     ui.heading("New OpenPGP key");
-    text_field(ui, "Name", &mut form.name, "Your name");
-    text_field(ui, "Email address", &mut form.address, "you@example.org");
-    let caption = ui.label("Algorithms");
-    ComboBox::from_id_salt("openpgp-profile")
-        .selected_text(form.profile.label())
-        .width(360.0)
-        .show_ui(ui, |ui| {
+    columns(ui, 2, 160.0, |ui, index| {
+        if index == 0 {
+            text_field(ui, "Name", &mut form.name, "Your name");
+        } else {
+            text_field(ui, "Email address", &mut form.address, "you@example.org");
+        }
+    });
+    labelled(ui, "Algorithms", |ui| {
+        let field = ComboBox::from_id_salt("openpgp-profile");
+        let field = field.selected_text(form.profile.label());
+        let field = field.width(field_width(ui)).show_ui(ui, |ui| {
             for profile in PgpProfile::ALL {
                 ui.selectable_value(&mut form.profile, *profile, profile.label());
             }
-        })
-        .response
-        .labelled_by(caption.id);
+        });
+        field.response
+    });
     ui.horizontal_wrapped(|ui| {
         strength_badge(ui, form.profile.strength());
-        ui.label(RichText::new(form.profile.note()).weak());
+        description(ui, form.profile.note());
     });
     // The note above already says what a post-quantum key needs.
     let classical = !form.profile.strength().is_quantum_safe();
     if let Some(why) = form.suggested.why(&form.profile).filter(|_| classical) {
-        ui.label(why);
+        description(ui, why);
     }
     text_field(ui, "Expires", &mut form.expires, "3y, 90d, never or a date");
     form.passphrase.show(ui);
     let problem = form.problem();
     if let Some(problem) = &problem {
-        ui.label(RichText::new(problem).weak());
+        description(ui, problem);
     }
     match buttons(ui, "Create key", problem.is_none()) {
         (true, _) => Action::Close,
@@ -753,18 +820,19 @@ fn import(
     places: &Places,
 ) -> Action {
     ui.heading("Import OpenPGP keys");
-    ui.label(
-        RichText::new("Also reads revocations. You can drop a file on the window as well.").weak(),
-    );
+    let hint = "Also reads revocations. You can drop a file on the window as well.";
+    description(ui, hint);
     text_field(ui, "File", path, "/path/to/key.asc");
-    let caption = ui.label("Or paste the key here");
-    ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
-        let field = egui::TextEdit::multiline(&mut **text)
-            .code_editor()
-            .desired_rows(6)
-            .desired_width(f32::INFINITY);
-        // It can be a secret key.
-        secret_text(ui, field).labelled_by(caption.id);
+    labelled(ui, "Or paste the key here", |ui| {
+        let area = ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+            let field = egui::TextEdit::multiline(&mut **text)
+                .code_editor()
+                .desired_rows(6)
+                .desired_width(f32::INFINITY);
+            // It can be a secret key.
+            secret_text(ui, field)
+        });
+        area.inner
     });
     ui.checkbox(mine, "If there is a secret key in it, it is my own");
     let ready = !path.trim().is_empty() || !text.trim().is_empty();
@@ -818,7 +886,7 @@ fn change_key(
                 || "Give others the public key again afterwards.".to_owned(),
                 |error| expiry_problem(&error),
             );
-            ui.label(RichText::new(hint).weak());
+            description(ui, hint);
             ("Change expiry", ready)
         }
         Change::AddName(name) => {
@@ -853,22 +921,20 @@ fn change_key(
         }
         Change::Revoke { reason, message } => {
             ui.heading(format!("Revoke the key of {}?", name_of(key)));
-            ui.label(
-                "This cannot be undone. You can still read old messages, but nobody should use the \
-                 key any more.",
-            );
-            let caption = ui.label("Reason");
+            let text = "This cannot be undone. You can still read old messages, but nobody should \
+                        use the key any more.";
+            callout(ui, Tone::Warning, text);
             let current = REASONS.iter().find(|(value, _)| value == reason);
-            ComboBox::from_id_salt("revocation-reason")
-                .selected_text(current.map_or("", |(_, label)| label))
-                .width(260.0)
-                .show_ui(ui, |ui| {
+            labelled(ui, "Reason", |ui| {
+                let field = ComboBox::from_id_salt("revocation-reason");
+                let field = field.selected_text(current.map_or("", |(_, label)| label));
+                let field = field.width(field_width(ui)).show_ui(ui, |ui| {
                     for (value, label) in REASONS {
                         ui.selectable_value(reason, value, label);
                     }
-                })
-                .response
-                .labelled_by(caption.id);
+                });
+                field.response
+            });
             text_field(ui, "Explanation that everyone can read", message, "");
             ("Revoke permanently", true)
         }
@@ -1006,7 +1072,7 @@ fn export(
         } else {
             "Keep this file to yourself. Anyone who gets it can use the key."
         };
-        ui.colored_label(ui.visuals().warn_fg_color, warning);
+        callout(ui, Tone::Warning, warning);
     }
     text_field(ui, "File", path, "/path/to/key.asc");
     match buttons(ui, "Save", !path.trim().is_empty()) {
@@ -1073,24 +1139,15 @@ fn from_gnupg(
     places: &Places,
 ) -> Action {
     ui.heading("Copy key from GnuPG");
-    ui.label(RichText::new("The key in GnuPG stays as it is.").weak());
-    list.poll();
-    match list {
-        Task::Running(_) => {
-            ui.spinner();
-        }
-        Task::Failed => {
-            ui.label("The keys could not be read.");
-        }
-        Task::Done(Err(error)) => {
-            ui.label(error.as_str());
-        }
-        Task::Done(Ok(keys)) if keys.is_empty() => {
+    description(ui, "The key in GnuPG stays as it is.");
+    match loaded(ui, list, "The keys could not be read.") {
+        None => {}
+        Some(keys) if keys.is_empty() => {
             ui.label("GnuPG has no keys.");
         }
-        Task::Done(Ok(keys)) => {
+        Some(keys) => {
             ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                for key in keys.iter() {
+                for key in keys {
                     let name = key.user_ids.first().unwrap_or(&key.fingerprint);
                     let symbol = if key.secret { icon::KEY } else { icon::USER };
                     let current = selected.as_ref() == Some(key);
@@ -1138,10 +1195,9 @@ fn delete(ui: &mut Ui, key: &KeyEntry, typed: &mut String, places: &Places) -> A
         ui.label("You can import the public key again later.");
         true
     } else {
-        ui.label(
-            "This deletes the secret key permanently. You will not be able to read messages that \
-             were encrypted to it.",
-        );
+        let text = "This deletes the secret key permanently. You will not be able to read \
+                    messages that were encrypted to it.";
+        callout(ui, Tone::Warning, text);
         if let Some(copies) = copies {
             ui.label(copies);
         }
@@ -1169,7 +1225,7 @@ fn delete(ui: &mut Ui, key: &KeyEntry, typed: &mut String, places: &Places) -> A
 
 #[cfg(test)]
 mod tests {
-    use super::{Dialog, SecretInput};
+    use super::{Badge, Dialog, SecretInput, badges, groups};
     use crate::gui::pages::Page;
     use crate::gui::pages::testing::{open, wait};
     use egui::Role;
@@ -1219,5 +1275,66 @@ mod tests {
             h.query_by_label_contains("Changed the passphrase of Anna. This computer still has")
                 .is_some()
         });
+    }
+
+    #[test]
+    fn state_of_a_key_is_on_its_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyStore::new(Paths::below(dir.path()).openpgp());
+        let mut key = store
+            .generate(PgpProfile::GnupgCompatible, "Anna", None, None)
+            .unwrap();
+        let texts = |key: &_| {
+            let list = badges(key).into_iter();
+            list.map(|Badge { text, .. }| text).collect::<Vec<_>>()
+        };
+        assert_eq!(texts(&key), ["Classical", "No passphrase"]);
+        key.info.expires = Some(key.info.created);
+        assert!(texts(&key).contains(&"Expired".to_owned()));
+        key.info.revoked = Some("lost".to_owned());
+        assert!(texts(&key).contains(&"Revoked".to_owned()));
+    }
+
+    #[test]
+    fn keys_of_others_are_apart_and_cannot_hide_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyStore::new(Paths::below(dir.path()).openpgp());
+        let mut key = store
+            .generate(PgpProfile::GnupgCompatible, "Anna", None, None)
+            .unwrap();
+        key.own = false;
+        key.info.user_ids[0].name = "Anna\u{202e}gro".to_owned();
+        let id = key.info.fingerprint.clone();
+        let [own, others] = groups(&[key], "");
+        assert!(own.entries.is_empty());
+        assert_eq!(others.entries[0].title, "Anna\u{fffd}gro");
+        assert_eq!(others.entries[0].id, id);
+    }
+
+    #[test]
+    fn details_show_the_selected_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let store = KeyStore::new(paths.openpgp());
+        let ids = ["Anna", "Ben"].map(|name| {
+            let key = store.generate(PgpProfile::GnupgCompatible, name, None, None);
+            super::in_groups(&key.unwrap().info.fingerprint)
+        });
+        let mut harness = open(Page::OpenPgp, paths);
+        let button = Role::Button;
+        wait(&mut harness, |h| {
+            h.query_by_role_and_label(button, "Ben").is_some()
+        });
+        for (name, id) in ["Anna", "Ben"].into_iter().zip(&ids) {
+            harness.get_by_role_and_label(button, name).click();
+            harness.run_steps(3);
+            for id_shown in &ids {
+                let is_shown = harness.query_by_label(id_shown).is_some();
+                assert_eq!(is_shown, id_shown == id, "{name}");
+            }
+        }
+        for title in ["Names", "Dates", "Subkeys", "Secret key"] {
+            assert!(harness.query_by_label(title).is_some(), "{title}");
+        }
     }
 }

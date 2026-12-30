@@ -5,8 +5,10 @@ use crate::agent_keys::InAgent;
 use crate::cards::{self, OnCard};
 use crate::contacts::{Advice, open_book};
 use crate::gui::card_pin::{CardPin, Unlock};
-use crate::gui::theme;
-use crate::gui::widgets::{SecretInput, loaded, secret_text};
+use crate::gui::theme::Tone;
+use crate::gui::widgets::{
+    SecretInput, callout, description, field_width, labelled, loaded, secret_text, section_gap,
+};
 use crate::gui::worker::Task;
 use crate::messages::{Outcome, Report, can_sign, can_sign_somehow, printable};
 use crate::{ssh_keys, through_gnupg};
@@ -44,26 +46,27 @@ impl FileField {
                 Task::Failed => self.picker = None,
             }
         }
-        let caption = ui.label(label);
-        ui.horizontal(|ui| {
-            // Leaves space for the button in a narrow window.
-            let width = (ui.available_width() - 130.0).clamp(120.0, 420.0);
-            ui.add(
-                TextEdit::singleline(&mut self.path)
+        labelled(ui, label, |ui| {
+            let row = ui.horizontal(|ui| {
+                // Leaves space for the button in a narrow column.
+                let width = (ui.available_width() - 130.0).clamp(120.0, 480.0);
+                let field = TextEdit::singleline(&mut self.path)
                     .hint_text(hint)
-                    .desired_width(width),
-            )
-            .labelled_by(caption.id);
-            let button = egui::Button::new(format!("{}  Browse", icon::FOLDER_OPEN));
-            let ready = self.picker.is_none() && shared.may_open_windows;
-            if ui.add_enabled(ready, button).clicked() {
-                // Some systems insist on starting this in the main thread. The
-                // waiting must not happen there.
-                let choice = rfd::AsyncFileDialog::new().pick_file();
-                self.picker = Some(Task::spawn(ui.ctx(), move || {
-                    pollster::block_on(choice).map(|file| file.path().to_owned())
-                }));
-            }
+                    .desired_width(width);
+                let field = ui.add(field);
+                let button = egui::Button::new(format!("{}  Browse", icon::FOLDER_OPEN));
+                let ready = self.picker.is_none() && shared.may_open_windows;
+                if ui.add_enabled(ready, button).clicked() {
+                    // Some systems insist on starting this in the main thread. The
+                    // waiting must not happen there.
+                    let choice = rfd::AsyncFileDialog::new().pick_file();
+                    self.picker = Some(Task::spawn(ui.ctx(), move || {
+                        pollster::block_on(choice).map(|file| file.path().to_owned())
+                    }));
+                }
+                field
+            });
+            row.inner
         });
     }
 
@@ -114,12 +117,10 @@ impl Input {
             let hint = "Type a path, or drop a file here";
             self.file.show(ui, label, hint, shared);
         } else {
-            let caption = ui.label(label);
-            // Long texts scroll inside, so that the button stays near.
-            egui::ScrollArea::vertical()
-                .id_salt(label)
-                .max_height(220.0)
-                .show(ui, |ui| {
+            labelled(ui, label, |ui| {
+                // Long texts scroll inside, so that the button stays near.
+                let area = egui::ScrollArea::vertical().id_salt(label);
+                let area = area.max_height(220.0).show(ui, |ui| {
                     ui.add(
                         TextEdit::multiline(&mut *self.text)
                             .id_salt(label)
@@ -127,8 +128,9 @@ impl Input {
                             .desired_width(f32::INFINITY)
                             .desired_rows(6),
                     )
-                    .labelled_by(caption.id);
                 });
+                area.inner
+            });
         }
     }
 
@@ -267,7 +269,7 @@ pub fn recipient_box(
 pub fn unverified_notes<'a>(ui: &mut Ui, chosen: impl IntoIterator<Item = &'a Advice>) {
     for advice in chosen {
         if let Advice::Unverified(note) = advice {
-            ui.colored_label(ui.visuals().warn_fg_color, note);
+            callout(ui, Tone::Warning, note);
         }
     }
 }
@@ -275,13 +277,11 @@ pub fn unverified_notes<'a>(ui: &mut Ui, chosen: impl IntoIterator<Item = &'a Ad
 /// Tells what is outdated about a key.
 pub fn warnings<'a>(ui: &mut Ui, found: impl IntoIterator<Item = &'a Outdated>) {
     for warning in found {
-        let visuals = ui.visuals();
-        let color = match warning.urgency {
-            Urgency::Insecure => visuals.error_fg_color,
-            Urgency::Aging => visuals.warn_fg_color,
+        let tone = match warning.urgency {
+            Urgency::Insecure => Tone::Error,
+            Urgency::Aging => Tone::Warning,
         };
-        let text = printable(&warning.to_string());
-        ui.colored_label(color, format!("{}  {text}", icon::WARNING));
+        callout(ui, tone, &printable(&warning.to_string()));
     }
 }
 
@@ -373,10 +373,11 @@ fn gnupg_choice(key: &GnupgKey) -> Choice {
 
 /// Field for a passphrase that GnuPG may not need.
 pub fn gnupg_passphrase(ui: &mut Ui, key: &GnupgKey, passphrase: &mut SecretInput) {
-    ui.label(format!(
+    let text = format!(
         "Only GnuPG has the key of {}, so GnuPG does the work.",
         printable(key.name())
-    ));
+    );
+    description(ui, text);
     passphrase.show(ui, "Passphrase in GnuPG, if it has one");
 }
 
@@ -462,27 +463,27 @@ impl SignerField {
             self.chosen = first.map(|choice| choice.key.clone());
         }
         if choices.is_empty() && none.is_none() {
-            ui.label("You have no key that can sign yet. Create one on the page OpenPGP keys.");
+            let text = "You have no key that can sign yet. Create one on the page OpenPGP keys.";
+            callout(ui, Tone::Info, text);
             return false;
         }
-        let caption = ui.label(label);
         let current = choices
             .iter()
             .find(|c| Some(&c.key) == self.chosen.as_ref());
         let text = current.map_or(none.unwrap_or_default(), |choice| &choice.label);
-        ComboBox::from_id_salt("signer")
-            .selected_text(text)
-            .width(420.0)
-            .show_ui(ui, |ui| {
+        labelled(ui, label, |ui| {
+            let field = ComboBox::from_id_salt("signer").selected_text(text);
+            let field = field.width(field_width(ui)).truncate();
+            let field = field.show_ui(ui, |ui| {
                 if let Some(none) = none {
                     ui.selectable_value(&mut self.chosen, None, none);
                 }
                 for choice in &choices {
                     ui.selectable_value(&mut self.chosen, Some(choice.key.clone()), &choice.label);
                 }
-            })
-            .response
-            .labelled_by(caption.id);
+            });
+            field.response
+        });
         let chosen = choices
             .into_iter()
             .find(|c| Some(&c.key) == self.chosen.as_ref());
@@ -513,36 +514,32 @@ impl SignerField {
 pub fn reports(ui: &mut Ui, reports: &[Report]) {
     if reports.is_empty() {
         let text = "There is no signature, so anyone could have written this.";
-        ui.colored_label(ui.visuals().warn_fg_color, text);
+        callout(ui, Tone::Warning, text);
     }
     for report in reports {
-        let visuals = ui.visuals();
-        let (symbol, color) = match report.outcome {
-            Outcome::Valid => (icon::SEAL_CHECK, visuals.strong_text_color()),
-            Outcome::Unconfirmed | Outcome::UnknownKey => (icon::QUESTION, visuals.warn_fg_color),
-            Outcome::Invalid => (icon::X_CIRCLE, visuals.error_fg_color),
-        };
-        let text = format!("{symbol}  {}", report.summary);
-        ui.label(
-            RichText::new(text)
-                .color(color)
-                .text_style(theme::item_style()),
-        );
+        callout(ui, tone_of(report.outcome), &report.summary);
         for warning in &report.warnings {
-            ui.colored_label(ui.visuals().warn_fg_color, printable(&warning.to_string()));
+            callout(ui, Tone::Warning, &printable(&warning.to_string()));
         }
-        ui.label(RichText::new(report.details()).weak());
+        description(ui, report.details());
+    }
+}
+
+/// Only a genuine signature by a trusted key looks good.
+const fn tone_of(outcome: Outcome) -> Tone {
+    match outcome {
+        Outcome::Valid => Tone::Good,
+        Outcome::Unconfirmed | Outcome::UnknownKey => Tone::Warning,
+        Outcome::Invalid => Tone::Error,
     }
 }
 
 /// Shows text that can be selected and copied, but not changed.
 pub fn output_box(ui: &mut Ui, label: &str, text: &str, shared: &mut Shared) {
-    ui.add_space(8.0);
-    let caption = ui.label(label);
-    egui::ScrollArea::vertical()
-        .id_salt(label)
-        .max_height(280.0)
-        .show(ui, |ui| {
+    section_gap(ui);
+    labelled(ui, label, |ui| {
+        let area = egui::ScrollArea::vertical().id_salt(label);
+        let area = area.max_height(280.0).show(ui, |ui| {
             let mut text = text;
             let field = TextEdit::multiline(&mut text)
                 .id_salt(label)
@@ -550,12 +547,52 @@ pub fn output_box(ui: &mut Ui, label: &str, text: &str, shared: &mut Shared) {
                 .desired_width(f32::INFINITY)
                 .desired_rows(4);
             // Often a decrypted text.
-            secret_text(ui, field).labelled_by(caption.id);
+            secret_text(ui, field)
         });
+        area.inner
+    });
     if ui.button(format!("{}  Copy", icon::COPY)).clicked() {
         ui.ctx().copy_text(text.to_owned());
         shared.notices.success("Copied.");
     }
+}
+
+/// Lines with a name and a value each, below one another.
+pub fn facts<'a>(ui: &mut Ui, lines: impl IntoIterator<Item = (&'a str, String)>) {
+    /// Space for the longest name.
+    const NAME: f32 = 116.0;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y /= 3.0;
+        for (name, value) in lines {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().interact_size.y = 0.0;
+                ui.vertical(|ui| {
+                    ui.set_width(NAME);
+                    description(ui, name);
+                });
+                ui.add(egui::Label::new(value).wrap());
+            });
+        }
+    });
+}
+
+/// A long identifier, such as a fingerprint, that wraps where the space ends.
+pub fn identifier(ui: &mut Ui, text: impl Into<String>) {
+    let text = RichText::new(text).monospace();
+    ui.add(egui::Label::new(text).wrap());
+}
+
+/// Keeps actions that cannot be undone apart from the others.
+pub fn danger_zone<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    section_gap(ui);
+    ui.separator();
+    ui.horizontal_wrapped(contents).inner
+}
+
+/// Button for an action that cannot be undone.
+pub fn danger_button(ui: &mut Ui, text: String) -> Response {
+    let color = ui.visuals().error_fg_color;
+    ui.button(RichText::new(text).color(color))
 }
 
 /// Collects the result of background work. Errors go to the notices.
@@ -575,4 +612,17 @@ pub fn collect<T: Send + 'static>(
     result
         .map_err(|error| shared.notices.error(format!("{error:#}")))
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_trusted_signature_looks_good() {
+        assert_eq!(tone_of(Outcome::Valid), Tone::Good);
+        assert_eq!(tone_of(Outcome::Unconfirmed), Tone::Warning);
+        assert_eq!(tone_of(Outcome::UnknownKey), Tone::Warning);
+        assert_eq!(tone_of(Outcome::Invalid), Tone::Error);
+    }
 }

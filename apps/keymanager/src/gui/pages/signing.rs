@@ -10,7 +10,9 @@ use crate::activity::record;
 use crate::cards;
 use crate::gui::card_pin::Unlock;
 use crate::gui::commands::Intent;
-use crate::gui::widgets::{card, page_header, primary_button, scroll_to_card};
+use crate::gui::widgets::{
+    card, columns, page_header, primary_button, scroll_to_card, section_gap,
+};
 use crate::gui::worker::Task;
 use crate::messages::{
     DEFAULT_NAMESPACE, KnownKeys, Report, with_extension, without_extension, write_file,
@@ -214,7 +216,7 @@ impl Signing {
         page_header(
             ui,
             "Sign & verify",
-            "Prove that a text or file comes from you, or check where one comes from.",
+            "Prove where a text or file comes from.",
         );
         if let Some(request) = shared.take_request(Page::Signing) {
             let checks = request.intent == Intent::Verify;
@@ -239,9 +241,13 @@ impl Signing {
         if let Some(verified) = collect(&mut self.checking, shared) {
             self.verified = Some(verified);
         }
-        card(ui, SIGN, |ui| self.sign_card(ui, shared));
-        ui.add_space(8.0);
-        card(ui, CHECK, |ui| self.check_card(ui, shared));
+        columns(ui, 2, 380.0, |ui, index| {
+            if index == 0 {
+                card(ui, SIGN, |ui| self.sign_card(ui, shared));
+            } else {
+                card(ui, CHECK, |ui| self.check_card(ui, shared));
+            }
+        });
     }
 
     fn sign_card(&mut self, ui: &mut Ui, shared: &mut Shared) {
@@ -256,7 +262,6 @@ impl Signing {
             let text = "Replace the signature file if there is one";
             ui.checkbox(&mut self.replace, text);
         }
-        ui.add_space(4.0);
         let ready = ready && !self.input.is_empty() && self.work.is_none();
         ui.horizontal(|ui| {
             if primary_button(ui, "Sign", ready)
@@ -300,7 +305,6 @@ impl Signing {
             let hint = usual.unwrap_or_else(|| "Not needed if the signature is inside".to_owned());
             self.data.show(ui, "Signed file", &hint, shared);
         }
-        ui.add_space(4.0);
         if self.checking.is_some() || self.verified.is_some() {
             let current = (self.check.subject(), self.data.path.clone());
             if current != self.checked {
@@ -326,7 +330,7 @@ impl Signing {
             }
         });
         if let Some(verified) = &self.verified {
-            ui.add_space(8.0);
+            section_gap(ui);
             reports(ui, &verified.reports);
             if verified.reports.iter().any(|report| report.needs_sha1) {
                 self.weak.show(ui, Weak::SHA1);

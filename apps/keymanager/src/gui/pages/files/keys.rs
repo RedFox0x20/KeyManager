@@ -3,15 +3,16 @@
 use crate::activity;
 use crate::contacts::{Advice, open_book};
 use crate::files::{age_keys, minisign_keys};
-use crate::gui::pages::parts::FileField;
+use crate::gui::pages::parts::{FileField, danger_button};
 use crate::gui::pages::{Shared, finish_work};
+use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, buttons, card, dialog as dialog_window, item_title,
-    strength_badge, text_field,
+    Action, NewPassphrase, SecretInput, badge, buttons, callout, card, description,
+    dialog as dialog_window, item_title, labelled, loaded, strength_badge, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use anyhow::{Context as _, Result, ensure};
-use egui::{ComboBox, RichText, Ui};
+use egui::{Align, ComboBox, Layout, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::Strength;
 use km_files::{PrivatePart, age, check_name, identities, minisign};
@@ -280,22 +281,7 @@ impl Keys {
                 kind.list(&paths).map_err(|error| format!("{error:#}"))
             })
         });
-        task.poll();
-        match task {
-            Task::Running(_) => {
-                ui.spinner();
-                None
-            }
-            Task::Failed => {
-                ui.label("The keys could not be read.");
-                None
-            }
-            Task::Done(Err(error)) => {
-                ui.label(error.as_str());
-                None
-            }
-            Task::Done(Ok(keys)) => Some(keys.clone()),
-        }
+        loaded(ui, task, "The keys could not be read.").cloned()
     }
 
     /// Shows the card with all keys.
@@ -304,20 +290,15 @@ impl Keys {
         card(ui, &title, |ui| {
             if let Some(keys) = self.load(ui, &shared.paths) {
                 if keys.is_empty() {
-                    ui.label("Create a key, or import the public key of someone else.");
+                    let text = "Create a key, or import the public key of someone else.";
+                    description(ui, text);
                 }
-                egui::Grid::new("keys")
-                    .num_columns(6)
-                    .min_col_width(0.0)
-                    .show(ui, |ui| {
-                        for key in &keys {
-                            self.row(ui, key, shared);
-                            ui.end_row();
-                        }
-                    });
+                for key in &keys {
+                    self.row(ui, key, shared);
+                    ui.separator();
+                }
             }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let label = |text| format!("{text} {} key", self.kind.label());
                 if ui
                     .button(format!("{}  {}", icon::PLUS, label("New")))
@@ -344,27 +325,43 @@ impl Keys {
     }
 
     fn row(&mut self, ui: &mut Ui, key: &Key, shared: &mut Shared) {
-        let (symbol, state) = match key.private {
-            PrivatePart::Encrypted => (icon::LOCK_KEY, "Yours, protected by a passphrase"),
-            PrivatePart::Unencrypted => (icon::LOCK_KEY_OPEN, "Yours, without a passphrase"),
-            PrivatePart::Missing => (icon::USER, "Public key of someone else"),
-        };
-        ui.label(symbol).on_hover_text(state);
-        item_title(ui, &key.name);
-        strength_badge(ui, key.strength);
-        ui.label(RichText::new(&key.algorithm).weak());
-        if ui
-            .button(format!("{}  Copy public key", icon::COPY))
-            .clicked()
-        {
-            ui.ctx().copy_text(key.public.clone());
-            shared.notices.success("Public key copied.");
+        /// Least width for the buttons beside the name.
+        const WIDE: f32 = 620.0;
+        if ui.available_width() < WIDE {
+            ui.horizontal_wrapped(|ui| about(ui, key));
+            ui.horizontal_wrapped(|ui| self.row_buttons(ui, key, shared));
+            return;
         }
-        if ui.button(format!("{}  Delete", icon::TRASH)).clicked() {
-            self.dialog = Some(Dialog::Delete {
-                key: key.clone(),
-                typed: String::new(),
-            });
+        ui.horizontal(|ui| {
+            about(ui, key);
+            let end = Layout::right_to_left(Align::Center);
+            ui.with_layout(end, |ui| self.row_buttons(ui, key, shared));
+        });
+    }
+
+    /// Shows the buttons of a key, in the opposite order where a row starts at
+    /// its end.
+    fn row_buttons(&mut self, ui: &mut Ui, key: &Key, shared: &mut Shared) {
+        let deletes = if ui.layout().prefer_right_to_left() {
+            [true, false]
+        } else {
+            [false, true]
+        };
+        for deletes in deletes {
+            if deletes {
+                if danger_button(ui, format!("{}  Delete", icon::TRASH)).clicked() {
+                    self.dialog = Some(Dialog::Delete {
+                        key: key.clone(),
+                        typed: String::new(),
+                    });
+                }
+            } else if ui
+                .button(format!("{}  Copy public key", icon::COPY))
+                .clicked()
+            {
+                ui.ctx().copy_text(key.public.clone());
+                shared.notices.success("Public key copied.");
+            }
         }
     }
 
@@ -399,6 +396,24 @@ impl Keys {
     }
 }
 
+/// Name and state of a key.
+fn about(ui: &mut Ui, key: &Key) {
+    item_title(ui, &key.name);
+    strength_badge(ui, key.strength);
+    match key.private {
+        PrivatePart::Encrypted => {}
+        PrivatePart::Unencrypted => {
+            let why = "Anyone who copies the file can use it";
+            badge(ui, Tone::Warning, "No passphrase").on_hover_text(why);
+        }
+        PrivatePart::Missing => {
+            let why = "Public key of someone else";
+            badge(ui, Tone::Neutral, "Public key only").on_hover_text(why);
+        }
+    }
+    description(ui, &key.algorithm);
+}
+
 /// Runs a change in the background and reports it with `message`.
 fn run(ui: &Ui, message: String, change: impl FnOnce() -> Result<()> + Send + 'static) -> Action {
     Action::Run(Task::spawn(ui.ctx(), move || {
@@ -418,21 +433,21 @@ fn create(
 ) -> Action {
     ui.heading(format!("New {} key", kind.label()));
     text_field(ui, "Name", name, "For example work");
-    let caption = ui.label("Algorithm");
-    ui.horizontal(|ui| {
-        ComboBox::from_id_salt("algorithm")
-            .selected_text(algorithm.label())
-            .width(220.0)
-            .show_ui(ui, |ui| {
+    labelled(ui, "Algorithm", |ui| {
+        let row = ui.horizontal(|ui| {
+            let field = ComboBox::from_id_salt("algorithm");
+            let field = field.selected_text(algorithm.label()).width(220.0);
+            let field = field.show_ui(ui, |ui| {
                 for choice in kind.algorithms() {
                     ui.selectable_value(algorithm, choice, choice.label());
                 }
-            })
-            .response
-            .labelled_by(caption.id);
-        strength_badge(ui, algorithm.strength());
+            });
+            strength_badge(ui, algorithm.strength());
+            field.response
+        });
+        row.inner
     });
-    ui.label(RichText::new(algorithm.note()).weak());
+    description(ui, algorithm.note());
     passphrase.show(ui);
     let problem = match check_name(name) {
         Err(_) if name.is_empty() => Some("Enter a name.".to_owned()),
@@ -440,7 +455,7 @@ fn create(
         Ok(()) => passphrase.problem().map(str::to_owned),
     };
     if let Some(problem) = &problem {
-        ui.label(RichText::new(problem).weak());
+        description(ui, problem);
     }
     match buttons(ui, "Create key", problem.is_none()) {
         (true, _) => Action::Close,
@@ -488,7 +503,7 @@ fn import(
 
 fn delete(ui: &mut Ui, kind: Kind, key: &Key, typed: &mut String, shared: &Shared) -> Action {
     ui.heading(format!("Delete {}?", key.name));
-    ui.label(match (key.is_own(), kind) {
+    let text = match (key.is_own(), kind) {
         (false, _) => "This deletes the public key of someone else.",
         (true, Kind::Age) => {
             "This deletes your private key permanently. Files that were encrypted only for it can \
@@ -497,7 +512,12 @@ fn delete(ui: &mut Ui, kind: Kind, key: &Key, typed: &mut String, shared: &Share
         (true, Kind::Minisign) => {
             "This deletes your private key permanently. You cannot sign with it again."
         }
-    });
+    };
+    if key.is_own() {
+        callout(ui, Tone::Warning, text);
+    } else {
+        ui.label(text);
+    }
     text_field(ui, "Type the name of the key to confirm", typed, "");
     match buttons(ui, "Delete permanently", *typed == key.name) {
         (true, _) => Action::Close,

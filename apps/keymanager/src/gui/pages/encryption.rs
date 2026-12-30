@@ -11,8 +11,10 @@ use crate::cards::{self, OnCard};
 use crate::contacts::{Advice, open_book};
 use crate::gui::card_pin::{CardPin, Unlock};
 use crate::gui::commands::Intent;
+use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    SecretInput, card, page_header, primary_button, scroll_to_card, search_field, strength_badge,
+    SecretInput, callout, card, columns, description, field_width, labelled, page_header,
+    primary_button, scroll_to_card, search_field, section_gap, strength_badge,
 };
 use crate::gui::worker::Task;
 use crate::messages::{
@@ -337,17 +339,17 @@ fn choose_key(ui: &mut Ui, entries: &[Candidate], chosen: &mut usize) {
             &id[..id.len().min(8)]
         )
     };
-    let caption = ui.label("Decrypt with");
-    egui::ComboBox::from_id_salt("decryption-key")
-        .selected_text(entries.get(*chosen).map(label).unwrap_or_default())
-        .width(420.0)
-        .show_ui(ui, |ui| {
+    labelled(ui, "Decrypt with", |ui| {
+        let field = egui::ComboBox::from_id_salt("decryption-key")
+            .selected_text(entries.get(*chosen).map(label).unwrap_or_default());
+        let field = field.width(field_width(ui)).truncate();
+        let field = field.show_ui(ui, |ui| {
             for (index, entry) in entries.iter().enumerate() {
                 ui.selectable_value(chosen, index, label(entry));
             }
-        })
-        .response
-        .labelled_by(caption.id);
+        });
+        field.response
+    });
 }
 
 impl Encryption {
@@ -361,7 +363,7 @@ impl Encryption {
         page_header(
             ui,
             "Encrypt & decrypt",
-            "Make a text or file readable only for chosen people, or with a password.",
+            "Make a text or file readable only for chosen people or with a password.",
         );
         if let Some(request) = shared.take_request(Page::Encryption) {
             let decrypts = request.intent == Intent::Decrypt;
@@ -390,9 +392,13 @@ impl Encryption {
             }
             self.decrypted = Some(decrypted);
         }
-        card(ui, ENCRYPT, |ui| self.encrypt_card(ui, shared));
-        ui.add_space(8.0);
-        card(ui, DECRYPT, |ui| self.decrypt_card(ui, shared));
+        columns(ui, 2, 380.0, |ui, index| {
+            if index == 0 {
+                card(ui, ENCRYPT, |ui| self.encrypt_card(ui, shared));
+            } else {
+                card(ui, DECRYPT, |ui| self.decrypt_card(ui, shared));
+            }
+        });
     }
 
     fn recipient_list(&mut self, ui: &mut Ui, keys: &Keys) {
@@ -406,9 +412,9 @@ impl Encryption {
         });
         ui.label("Who can read it");
         if people.is_empty() {
-            ui.weak(
-                "There is no key yet. Import keys on the page OpenPGP keys, or use a password.",
-            );
+            let text =
+                "There is no key yet. Import keys on the page OpenPGP keys, or use a password.";
+            description(ui, text);
             return;
         }
         if people.len() > 6 {
@@ -457,7 +463,7 @@ impl Encryption {
         if weak {
             let text = "Not post-quantum: a chosen key is classical. Someone who records the \
                         message now could read it with a future quantum computer.";
-            ui.colored_label(ui.visuals().warn_fg_color, text);
+            callout(ui, Tone::Warning, text);
         }
     }
 
@@ -481,7 +487,6 @@ impl Encryption {
         let Some(keys) = self.keys.show(ui, &shared.paths) else {
             return;
         };
-        ui.add_space(4.0);
         self.recipient_list(ui, &keys);
         ui.checkbox(&mut self.with_password, "Can be opened with a password");
         if self.with_password {
@@ -499,9 +504,8 @@ impl Encryption {
             let text = "Replace the encrypted file if there is one";
             ui.checkbox(&mut self.replace, text);
         }
-        ui.add_space(4.0);
         let problem = self.problem();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let ready = ready && problem.is_none() && self.encrypting.is_none();
             if primary_button(ui, "Encrypt", ready) {
                 self.start_encrypting(ui, shared);
@@ -509,9 +513,9 @@ impl Encryption {
                 ui.spinner();
                 self.signer.card.light.show(ui);
             } else if let Some(problem) = problem {
-                ui.weak(problem);
+                description(ui, problem);
             } else if !ready {
-                ui.weak("Unlock the signing key.");
+                description(ui, "Unlock the signing key.");
             }
         });
         if self.encrypted.is_some() && self.asked != self.question() {
@@ -596,14 +600,16 @@ impl Encryption {
                 ui.spinner();
             }
             Some(Task::Failed) => {
-                ui.weak("The message could not be read.");
+                callout(ui, Tone::Error, "The message could not be read.");
             }
             Some(Task::Done(Err(problem))) => {
-                ui.colored_label(ui.visuals().warn_fg_color, problem);
+                callout(ui, Tone::Warning, problem);
             }
             Some(Task::Done(Ok(Need::Key(entries)))) => {
                 if entries.len() > 1 {
-                    ui.label("The message does not say which key opens it. Try one after another.");
+                    let text =
+                        "The message does not say which key opens it. Try one after another.";
+                    description(ui, text);
                     choose_key(ui, entries, &mut self.candidate);
                 }
                 let Some(Candidate {
@@ -644,7 +650,6 @@ impl Encryption {
             let text = "Replace the decrypted file if there is one";
             ui.checkbox(&mut self.replace_opened, text);
         }
-        ui.add_space(4.0);
         ui.horizontal(|ui| {
             if primary_button(ui, "Decrypt", ready && self.decrypting.is_none()) {
                 self.decrypted = None;
@@ -670,7 +675,7 @@ impl Encryption {
         let Some(decrypted) = &self.decrypted else {
             return;
         };
-        ui.add_space(8.0);
+        section_gap(ui);
         reports(ui, &decrypted.reports);
         match &decrypted.output {
             Output::Text(text) => output_box(ui, "Decrypted", text, shared),

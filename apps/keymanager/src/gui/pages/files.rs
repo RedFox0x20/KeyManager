@@ -9,7 +9,7 @@ use super::parts::collect;
 use super::{Page, Shared};
 use crate::gui::commands::Intent;
 use crate::gui::theme;
-use crate::gui::widgets::{card, page_header, scroll_to_card};
+use crate::gui::widgets::{card, columns, description, page_header, scroll_to_card, section_gap};
 use crate::gui::worker::Task;
 use anyhow::Result;
 use egui::{RichText, Ui};
@@ -112,29 +112,29 @@ impl FolderButton {
 }
 
 /// A part of the page that can be folded away.
-fn section(
-    ui: &mut Ui,
-    open: &mut bool,
-    title: &str,
-    description: &str,
-    contents: impl FnOnce(&mut Ui),
-) {
+fn section(ui: &mut Ui, open: &mut bool, title: &str, about: &str, contents: impl FnOnce(&mut Ui)) {
     let arrow = if *open {
         icon::CARET_DOWN
     } else {
         icon::CARET_RIGHT
     };
+    // Larger than the titles of the cards in it.
+    let size = egui::TextStyle::Heading.resolve(ui.style()).size * 0.85;
     let label = RichText::new(format!("{arrow}  {title}")).family(theme::heading_family());
-    if ui.selectable_label(false, label.size(17.0)).clicked() {
-        *open = !*open;
-    }
-    ui.label(RichText::new(description).weak());
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        // In line with the text and the cards below.
+        ui.spacing_mut().button_padding.x = 0.0;
+        if ui.selectable_label(false, label.size(size)).clicked() {
+            *open = !*open;
+        }
+        description(ui, about);
+    });
     if *open {
-        ui.add_space(4.0);
         // The sections show the same kinds of tables.
         ui.push_id(title, contents);
     }
-    ui.add_space(12.0);
+    section_gap(ui);
 }
 
 pub struct Files {
@@ -209,7 +209,7 @@ impl Files {
         page_header(
             ui,
             "Files & releases",
-            "Encrypt files and folders, and prove that downloads come from you.",
+            "Encrypt files and folders, and sign downloads.",
         );
         if let Some(request) = shared.take_request(Page::Files) {
             let title = self.start(request.intent, request.file.as_deref());
@@ -224,14 +224,14 @@ impl Files {
             ui,
             age,
             "Encryption with age",
-            "A simple format for files and whole folders, post-quantum by default.",
+            "For files and whole folders. Post-quantum by default.",
             |ui| self.age.show(ui, shared),
         );
         section(
             ui,
             minisign,
             "Signatures with minisign",
-            "Signatures for single files. SLH-DSA keys are post-quantum, Ed25519 keys are not.",
+            "For single files. SLH-DSA keys are post-quantum, Ed25519 keys are not.",
             |ui| self.minisign.show(ui, shared),
         );
         section(
@@ -244,8 +244,9 @@ impl Files {
     }
 }
 
-/// Cards below each other with the usual distance.
-fn next_card<R>(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.add_space(8.0);
-    card(ui, title, contents)
+/// Two cards, beside each other if there is space.
+fn two_cards(ui: &mut Ui, titles: [&str; 2], mut contents: impl FnMut(&mut Ui, usize)) {
+    columns(ui, 2, 380.0, |ui, index| {
+        card(ui, titles[index], |ui| contents(ui, index));
+    });
 }

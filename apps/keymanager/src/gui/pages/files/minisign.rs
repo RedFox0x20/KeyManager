@@ -1,12 +1,15 @@
 //! Signing and checking with minisign.
 
 use super::keys::{Key, Keys, Kind};
-use super::{Slow, next_card};
+use super::{Slow, two_cards};
 use crate::activity;
 use crate::files::{MinisignKeys, minisign_keys, open_counted};
 use crate::gui::pages::Shared;
 use crate::gui::pages::parts::{FileField, reports};
-use crate::gui::widgets::{SecretInput, primary_button, strength_badge, text_field};
+use crate::gui::theme::Tone;
+use crate::gui::widgets::{
+    SecretInput, callout, labelled, primary_button, section_gap, strength_badge, text_field,
+};
 use crate::messages::{Report, with_extension, write_file};
 use anyhow::{Context as _, Result};
 use egui::{ComboBox, Ui};
@@ -39,28 +42,30 @@ impl KeyChoice {
             self.chosen = first.map(|key| key.name.clone());
         }
         if own.is_empty() && none.is_none() {
-            ui.label("Create a key above first.");
+            callout(ui, Tone::Info, "Create a key above first.");
             return false;
         }
-        let caption = ui.label(label);
         let is_chosen = |key: &&&Key, chosen: &Option<String>| Some(&key.name) == chosen.as_ref();
-        ui.horizontal(|ui| {
-            ComboBox::from_id_salt(label)
-                .selected_text(self.chosen.as_deref().or(none).unwrap_or_default())
-                .width(420.0)
-                .show_ui(ui, |ui| {
+        labelled(ui, label, |ui| {
+            let row = ui.horizontal(|ui| {
+                let field = ComboBox::from_id_salt(label)
+                    .selected_text(self.chosen.as_deref().or(none).unwrap_or_default());
+                // Leaves space for the badge.
+                let width = (ui.available_width() - 110.0).clamp(120.0, 480.0);
+                let field = field.width(width).truncate().show_ui(ui, |ui| {
                     if let Some(none) = none {
                         ui.selectable_value(&mut self.chosen, None, none);
                     }
                     for key in &own {
                         ui.selectable_value(&mut self.chosen, Some(key.name.clone()), &key.name);
                     }
-                })
-                .response
-                .labelled_by(caption.id);
-            if let Some(key) = own.iter().find(|key| is_chosen(key, &self.chosen)) {
-                strength_badge(ui, key.strength);
-            }
+                });
+                if let Some(key) = own.iter().find(|key| is_chosen(key, &self.chosen)) {
+                    strength_badge(ui, key.strength);
+                }
+                field.response
+            });
+            row.inner
         });
         let chosen = own.iter().find(|key| is_chosen(key, &self.chosen));
         let Some(key) = chosen.filter(|key| key.is_locked()) else {
@@ -169,8 +174,14 @@ impl Minisign {
 
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
         self.keys.show(ui, shared);
-        next_card(ui, "Sign a file", |ui| self.sign_card(ui, shared));
-        next_card(ui, "Check a file", |ui| self.check_card(ui, shared));
+        section_gap(ui);
+        two_cards(ui, ["Sign a file", "Check a file"], |ui, index| {
+            if index == 0 {
+                self.sign_card(ui, shared);
+            } else {
+                self.check_card(ui, shared);
+            }
+        });
     }
 
     fn sign_card(&mut self, ui: &mut Ui, shared: &Shared) {
@@ -190,7 +201,6 @@ impl Minisign {
             &mut self.replace,
             "Replace the signature file if there is one",
         );
-        ui.add_space(4.0);
         ui.horizontal(|ui| {
             let ready = ready && !self.file.is_empty() && !self.signing.is_running();
             if primary_button(ui, "Sign", ready)
@@ -221,7 +231,6 @@ impl Minisign {
             // The result would seem to be about the new choice.
             self.report = None;
         }
-        ui.add_space(4.0);
         ui.horizontal(|ui| {
             let ready = !self.signature.is_empty() && !self.checking.is_running();
             if primary_button(ui, "Check", ready) {
@@ -240,7 +249,7 @@ impl Minisign {
             self.checking.show(ui);
         });
         if let Some(report) = &self.report {
-            ui.add_space(8.0);
+            section_gap(ui);
             reports(ui, std::slice::from_ref(report));
         }
     }
