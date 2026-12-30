@@ -7,6 +7,7 @@ use crate::activity::{INSTALLED_SSH_KEY, LET_HOST_IN, record};
 use crate::agent_keys;
 use crate::messages::printable;
 use crate::own;
+use crate::prompt::Subject;
 use crate::rotation::user_files;
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
@@ -365,7 +366,10 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             no_passphrase,
         } => {
             let old = match keys.get(name)?.private {
-                PrivatePart::Encrypted => Some(source.existing("Current passphrase: ", cx.batch)?),
+                PrivatePart::Encrypted => {
+                    let text = format!("Current passphrase of the SSH key {}: ", printable(name));
+                    Some(source.existing(&text, cx.batch)?)
+                }
                 _ => None,
             };
             let new = match new_passphrase_file {
@@ -434,7 +438,10 @@ fn agent(command: &Agent, keys: &KeyStore, cx: &Context) -> Result<()> {
             source,
         } => {
             let secret = match keys.get(name)?.private {
-                PrivatePart::Encrypted => Some(source.existing("Passphrase: ", cx.batch)?),
+                PrivatePart::Encrypted => {
+                    let text = Subject::Ssh.passphrase_question(name);
+                    Some(source.existing(&text, cx.batch)?)
+                }
                 _ => None,
             };
             let lifetime = lifetime.map(|minutes| Duration::from_secs(minutes * 60));

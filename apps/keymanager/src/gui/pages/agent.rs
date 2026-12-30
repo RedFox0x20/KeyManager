@@ -11,6 +11,7 @@ use crate::gnupg_setup;
 use crate::gui::widgets::{SecretInput, card, page_header, primary_button, sentence};
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
+use crate::prompt::Subject;
 use crate::signing_setup::{
     CAN_BE_SWAPPED, CANNOT_ASK, MISSES_LOCK, describe_key, describe_other, refuses_keys,
 };
@@ -432,7 +433,11 @@ impl Agent {
         if !form.key.show_choice(ui, label, &keys, None, true) {
             return;
         }
-        let ready = form.key.show_passphrase(ui, "Passphrase of the key");
+        let label = match &form.key.chosen {
+            Some(SigningKey::Ssh(name)) => Subject::Ssh.passphrase_label(name),
+            _ => "Passphrase of the OpenPGP key".to_owned(),
+        };
+        let ready = form.key.show_passphrase(ui, &label);
         choice(ui, "When a program uses it", &mut form.approval, &APPROVALS);
         let usual = shared.settings.agent.lifetime();
         let usual_text = format!("As usual ({})", describe_lifetime(usual).to_lowercase());

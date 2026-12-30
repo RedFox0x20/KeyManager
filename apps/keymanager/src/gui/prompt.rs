@@ -2,12 +2,11 @@
 
 use super::theme;
 use super::widgets::{SecretInput, buttons, primary_button};
-use crate::messages::printable;
-use crate::prompt::{Prompt, duration, question};
+use crate::prompt::{FINGERPRINT, Prompt, Subject, Wording};
 use anyhow::{Result, anyhow, bail};
-use egui::{Pos2, RawInput, Rect, RichText, ScrollArea, Ui, Vec2, vec2};
+use egui::{FontId, Pos2, RawInput, Rect, RichText, ScrollArea, TextStyle, Ui, Vec2, vec2};
+use egui_phosphor::regular as icon;
 use km_core::settings::{Appearance, Settings};
-use km_hardware::card::tries;
 use km_platform::paths::Paths;
 use secrecy::{ExposeSecret, SecretString};
 use std::path::PathBuf;
@@ -17,8 +16,9 @@ use std::time::{Duration, Instant};
 /// Time after which no answer means no.
 const PATIENCE: Duration = Duration::from_secs(120);
 
-/// Width of the window with the default text size, and the least it ever has.
-const WIDTH: f32 = 460.0;
+/// Width of the window with the default text size, and the least it ever has. A
+/// fingerprint fits in one line.
+const WIDTH: f32 = 540.0;
 
 /// Space around the contents, in points.
 const MARGIN: i8 = 20;
@@ -52,30 +52,147 @@ enum Decision {
     Allowed(Option<SecretString>),
 }
 
-/// Asks for a passphrase or PIN. The labels are the title, the explanation, the
-/// name of the field and the button.
+/// The kind of question, large enough to be recognised at first glance.
+fn badge(ui: &mut Ui, subject: Subject) {
+    let symbol = match subject {
+        Subject::Ssh => icon::TERMINAL_WINDOW,
+        Subject::OpenPgp => icon::ENVELOPE_SIMPLE,
+        Subject::Certificate => icon::CERTIFICATE,
+        Subject::Card => icon::CREDIT_CARD,
+        Subject::SecurityKey => icon::USB,
+    };
+    let fill = ui.visuals().selection.bg_fill;
+    let color = theme::readable_on(fill);
+    let size = ui.text_style_height(&TextStyle::Heading);
+    let text = |text: &str| {
+        let font = FontId::new(size, theme::heading_family());
+        RichText::new(text).font(font).color(color)
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(14, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(text(symbol));
+                ui.label(text(subject.badge()));
+            });
+        });
+}
+
+/// Two columns: names, and values that take as many lines as they need.
+fn facts(ui: &mut Ui, facts: &[(&'static str, String)]) {
+    let font = TextStyle::Body.resolve(ui.style());
+    let color = ui.visuals().weak_text_color();
+    let names: Vec<_> = facts
+        .iter()
+        .map(|(name, _)| {
+            let name = (*name).to_owned();
+            ui.painter().layout_no_wrap(name, font.clone(), color)
+        })
+        .collect();
+    let width = names.iter().map(|name| name.size().x).fold(0.0, f32::max);
+    ui.spacing_mut().item_spacing.y = 6.0;
+    for (name, (kind, value)) in names.into_iter().zip(facts) {
+        ui.horizontal_top(|ui| {
+            // Otherwise, each line is as high as a button.
+            ui.spacing_mut().interact_size.y = 0.0;
+            let gap = width - name.size().x;
+            ui.label(name);
+            ui.add_space(gap);
+            let mut value = RichText::new(value);
+            if *kind == FINGERPRINT {
+                value = value.monospace().small();
+            }
+            ui.add(egui::Label::new(value).wrap());
+        });
+    }
+}
+
+/// What the question is about, up to where the user answers.
+fn introduction(ui: &mut Ui, words: &Wording) {
+    badge(ui, words.subject);
+    ui.heading(&words.title);
+    if let Some(mistake) = words.mistake {
+        let color = ui.visuals().error_fg_color;
+        let text = format!("{}  {mistake}", icon::WARNING_CIRCLE);
+        ui.label(RichText::new(text).color(color).strong());
+    }
+    let size = ui.style().text_styles[&TextStyle::Body].size * 1.15;
+    let action = RichText::new(&words.action).family(theme::heading_family());
+    ui.label(action.size(size));
+    if !words.facts.is_empty() {
+        let frame = egui::Frame::new()
+            .fill(theme::card_fill(ui.visuals()))
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+            .corner_radius(8)
+            .inner_margin(12);
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            facts(ui, &words.facts);
+        });
+    }
+    if let Some(warning) = &words.warning {
+        ui.colored_label(ui.visuals().warn_fg_color, warning);
+    }
+}
+
+/// Asks for a passphrase or PIN.
 fn ask_secret(
     ui: &mut Ui,
     input: &mut SecretInput,
     focused: &mut bool,
-    [title, text, name, button]: [&str; 4],
+    words: &Wording,
 ) -> Option<Decision> {
-    ui.heading(title);
-    ui.label(text);
-    ui.add_space(8.0);
-    let field = input.show(ui, name);
+    introduction(ui, words);
+    ui.add_space(4.0);
+    let field = input.show(ui, &words.field);
     if !*focused {
         field.request_focus();
         *focused = true;
     }
     let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if let Some(note) = words.note {
+        ui.label(RichText::new(note).weak());
+    }
     let ready = !input.is_empty();
-    let (cancel, go_on) = buttons(ui, button, ready);
+    let (cancel, go_on) = buttons(ui, &words.button, ready);
     if cancel || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         Some(Decision::Refused)
     } else {
         ((go_on || entered) && ready).then(|| Decision::Allowed(Some(input.take())))
     }
+}
+
+/// Asks whether a key may be used.
+fn ask_approval(ui: &mut Ui, words: &Wording) -> Option<Decision> {
+    introduction(ui, words);
+    if let Some(note) = words.note {
+        ui.label(RichText::new(note).weak());
+    }
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        // No key press answers, since the window may appear while the user is
+        // typing.
+        if ui.button("Refuse").clicked() {
+            Some(Decision::Refused)
+        } else {
+            primary_button(ui, &words.button, true).then_some(Decision::Allowed(None))
+        }
+    })
+    .inner
+}
+
+/// Tells the user to touch a device.
+fn ask_touch(ui: &mut Ui, words: &Wording) -> Option<Decision> {
+    introduction(ui, words);
+    if let Some(note) = words.note {
+        ui.label(RichText::new(note).weak());
+    }
+    ui.add_space(8.0);
+    ui.button(&words.button)
+        .clicked()
+        .then_some(Decision::Refused)
 }
 
 impl Dialog {
@@ -132,89 +249,14 @@ impl Dialog {
     }
 
     fn question(&mut self, ui: &mut Ui) -> Option<Decision> {
+        let words = self.prompt.wording();
         match &self.prompt {
-            Prompt::Approve(request) => {
-                ui.heading("Allow the use of your key?");
-                ui.label(question(request));
-                ui.add_space(8.0);
-                ui.label(RichText::new(printable(&request.key)).strong());
-                let id = RichText::new(&request.fingerprint).monospace().weak();
-                ui.add(egui::Label::new(id).wrap());
-                ui.add_space(8.0);
-                let note = "Any program can choose its name. Refuse if you did not just start \
-                            something that signs.";
-                ui.label(RichText::new(note).weak());
-                let allow = format!("Allow {}", duration(request));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    // No key press answers, since the window may appear
-                    // while the user is typing.
-                    if ui.button("Refuse").clicked() {
-                        Some(Decision::Refused)
-                    } else {
-                        primary_button(ui, allow, true).then_some(Decision::Allowed(None))
-                    }
-                })
-                .inner
-            }
-            Prompt::Passphrase(name) => {
-                // To sign or to open a message.
-                let text = format!("The key of {name} is needed.");
-                let field = &mut self.passphrase;
-                let labels = ["Passphrase needed", &text, "Passphrase", "Continue"];
-                ask_secret(ui, field, &mut self.focused, labels)
-            }
-            Prompt::CardPin { key, card } => {
-                let text = format!(
-                    "The key of {key} is on the card {}. {}.",
-                    printable(&card.name),
-                    tries(card.tries)
-                );
-                let field = &mut self.passphrase;
-                let labels = ["PIN needed", &text, "PIN", "Continue"];
-                ask_secret(ui, field, &mut self.focused, labels)
-            }
-            Prompt::Unlock { request, wrong } => {
-                let key = printable(&request.key);
-                let (title, name, needs) = if let Some(card) = &request.card {
-                    let (card, left) = (printable(&card.name), tries(card.tries));
-                    let needs = format!("the PIN of the card {card} with the key of {key}. {left}");
-                    ("Unlock your card?", "PIN", needs)
-                } else {
-                    let needs = format!("the passphrase of {key}");
-                    ("Unlock your key?", "Passphrase", needs)
-                };
-                let mut text = format!("{} The agent needs {needs}.", question(request));
-                if *wrong && request.card.is_some() {
-                    text.insert_str(0, "That was not the right PIN. ");
-                } else if *wrong {
-                    text.insert_str(0, "That was not the right passphrase. ");
-                }
-                let field = &mut self.passphrase;
-                ask_secret(ui, field, &mut self.focused, [title, &text, name, "Unlock"])
-            }
-            Prompt::Pin(question) => {
-                let labels = ["PIN of the security key", question, "PIN", "Continue"];
-                let decision = ask_secret(ui, &mut self.passphrase, &mut self.focused, labels);
-                ui.add_space(8.0);
-                let note = "After 8 wrong PINs in total, a security key blocks itself.";
-                ui.label(RichText::new(note).weak());
-                decision
-            }
-            Prompt::Touch(_) | Prompt::TouchCard(_) => {
-                if let Prompt::Touch(question) = &self.prompt {
-                    ui.heading("Touch your security key");
-                    ui.label(question);
-                } else if let Prompt::TouchCard(key) = &self.prompt {
-                    ui.heading("Touch your card");
-                    ui.label(format!("The card with the key of {key} waits for a touch."));
-                }
-                ui.add_space(8.0);
-                let note = "This window closes by itself after the touch.";
-                ui.label(RichText::new(note).weak());
-                ui.add_space(8.0);
-                ui.button("Close").clicked().then_some(Decision::Refused)
-            }
+            Prompt::Approve(_) => ask_approval(ui, &words),
+            Prompt::Touch(_) | Prompt::TouchCard(_) => ask_touch(ui, &words),
+            Prompt::Passphrase { .. }
+            | Prompt::CardPin { .. }
+            | Prompt::Unlock { .. }
+            | Prompt::Pin(_) => ask_secret(ui, &mut self.passphrase, &mut self.focused, &words),
         }
     }
 }
@@ -261,10 +303,12 @@ pub fn run(paths: &Paths, prompt: Prompt) -> Result<Option<Answer>> {
         bail!("no graphical display is available");
     }
     let settings = Settings::load(paths).unwrap_or_default();
+    // Task bars and window lists show only this.
+    let title = format!("{} - Key Manager", prompt.wording().title);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("keymanager-prompt")
-            .with_title("Key Manager")
+            .with_title(title)
             .with_inner_size(Dialog::size(&prompt, &settings.appearance))
             // Tiling window managers let such windows float in the centre.
             .with_resizable(false)
@@ -302,7 +346,7 @@ pub fn run(paths: &Paths, prompt: Prompt) -> Result<Option<Answer>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use km_agent::policy::{CardPin, Purpose, Request};
+    use km_agent::policy::{CardPin, KeyKind, Purpose, Request};
     use km_core::settings::Density;
 
     fn request(key: &str) -> Request {
@@ -315,6 +359,8 @@ mod tests {
             forwarded: true,
             remember: Some(Duration::from_secs(3600)),
             card: None,
+            kind: Some(KeyKind::Ssh),
+            file: Some("/home/somebody/.ssh/id_work".to_owned()),
         }
     }
 
@@ -341,7 +387,10 @@ mod tests {
             Prompt::TouchCard(key.clone()),
             Prompt::CardPin { key, card },
             approval("somebody@example.org"),
-            Prompt::Passphrase("somebody@example.org".to_owned()),
+            Prompt::Passphrase {
+                subject: Subject::OpenPgp,
+                key: "somebody@example.org".to_owned(),
+            },
             Prompt::Unlock {
                 request: request("somebody@example.org"),
                 wrong: true,

@@ -9,7 +9,7 @@ use crate::agent_process::{self, Started};
 #[cfg(unix)]
 use crate::gnupg_setup;
 use crate::messages::{printable, shell_quote};
-use crate::prompt::{self, User};
+use crate::prompt::{self, Subject, User};
 use crate::signing_setup::{
     CAN_BE_SWAPPED, CANNOT_ASK, MISSES_LOCK, describe_key, describe_other, refuses_keys,
 };
@@ -374,7 +374,7 @@ fn add(args: &Add, client: &mut Client, cx: &Context) -> Result<()> {
             let entry = SshKeyStore::new(cx.paths.ssh()).get(name)?;
             let passphrase = match entry.private {
                 PrivatePart::Encrypted => {
-                    let text = format!("Passphrase of {name}: ");
+                    let text = Subject::Ssh.passphrase_question(name);
                     Some(args.source.existing(&text, cx.batch)?)
                 }
                 _ => None,

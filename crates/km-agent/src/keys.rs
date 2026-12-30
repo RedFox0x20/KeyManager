@@ -2,7 +2,7 @@
 
 use crate::cards::{CardKey, Cards};
 use crate::devices::{SecurityKey, TokenKey};
-use crate::policy::{Approval, CardPin, Policy, Purpose, is_until_forgotten};
+use crate::policy::{Approval, CardPin, KeyKind, Policy, Purpose, is_until_forgotten};
 use crate::protocol::{HeldKey, whole_seconds};
 use crate::server::Offer;
 use crate::wire::Identity;
@@ -448,6 +448,14 @@ impl Held {
         }
         self.token_provider()
             .map(|provider| format!("the token of {provider}"))
+    }
+
+    pub const fn kind(&self) -> KeyKind {
+        if self.openpgp || self.login.is_some() {
+            KeyKind::OpenPgp
+        } else {
+            KeyKind::Ssh
+        }
     }
 
     fn card(&self) -> Option<&str> {

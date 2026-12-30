@@ -6,7 +6,7 @@ use crate::destination::Bindings;
 use crate::devices::Devices;
 use crate::keys::{self, Approved, Deadline, Held, LoadError, Secret, Source, State};
 use crate::others::Behind;
-use crate::policy::{Approval, Approver, Policy, Purpose, Request, is_until_forgotten};
+use crate::policy::{Approval, Approver, KeyKind, Policy, Purpose, Request, is_until_forgotten};
 use crate::protocol::GnupgStatus;
 use crate::server::{ReadOffers, ReadPreferences};
 use km_pgp::store::{KeyEntry, KeyStore};
@@ -319,6 +319,7 @@ impl Shared {
         });
         Ok(Found {
             name: key.name.clone(),
+            kind: key.kind(),
             fingerprint: key.fingerprint.clone(),
             secret: key.secret.clone(),
             source: key.source.clone(),
@@ -351,16 +352,7 @@ impl Shared {
         let _turn = self.turn(from.caller).await?;
         // The answer to the question before may cover this one as well.
         let mut found = self.lookup(id, &purpose, &from)?;
-        let request = Request {
-            key: found.name.clone(),
-            fingerprint: found.fingerprint.clone(),
-            purpose: purpose.clone(),
-            host: found.host.clone(),
-            program: from.program.clone(),
-            forwarded: from.is_forwarded(),
-            remember: found.ask.time(),
-            card: None,
-        };
+        let request = found.request(&purpose, &from);
         let mut has_typed = false;
         if found.secret.is_none() {
             has_typed = self.unlock(&found, &request).await?;
@@ -378,19 +370,31 @@ impl Shared {
                 // Meanwhile, the agent may have been locked, or the time be over.
                 found = self.lookup(id, &purpose, &from)?;
             }
-            if let Some(until) = remember.and_then(Deadline::after) {
-                let approved = Approved {
-                    purpose,
-                    host: found.host,
-                    program: from.program,
-                    until,
-                };
-                self.state().remember(id, approved);
-            }
+            self.remember(id, purpose, found.host, &from, remember);
         }
         found
             .secret
             .ok_or_else(|| "the agent has just forgotten the key".to_owned())
+    }
+
+    /// Keeps a yes of the user for this long, if it holds for longer than once.
+    fn remember(
+        &self,
+        id: &[u8],
+        purpose: Purpose,
+        host: Option<String>,
+        from: &Origin<'_>,
+        time: Option<Duration>,
+    ) {
+        if let Some(until) = time.and_then(Deadline::after) {
+            let approved = Approved {
+                purpose,
+                host,
+                program: from.program.clone(),
+                until,
+            };
+            self.state().remember(id, approved);
+        }
     }
 
     /// Reads a forgotten key again, for which the user types the passphrase.
@@ -504,6 +508,7 @@ impl Question {
 
 pub struct Found {
     pub name: String,
+    pub kind: KeyKind,
     pub fingerprint: String,
     /// `None` if the passphrase is needed first.
     pub secret: Option<Secret>,
@@ -513,4 +518,26 @@ pub struct Found {
     /// Name of the host to log in to, if the key is limited to some hosts.
     pub host: Option<String>,
     pub ask: Question,
+}
+
+impl Found {
+    /// What to ask the user about this key.
+    fn request(&self, purpose: &Purpose, from: &Origin<'_>) -> Request {
+        let file = match &self.source {
+            Some(Source::File(file)) => Some(file.display().to_string()),
+            _ => None,
+        };
+        Request {
+            key: self.name.clone(),
+            fingerprint: self.fingerprint.clone(),
+            purpose: purpose.clone(),
+            host: self.host.clone(),
+            program: from.program.clone(),
+            forwarded: from.is_forwarded(),
+            remember: self.ask.time(),
+            card: None,
+            kind: Some(self.kind),
+            file,
+        }
+    }
 }

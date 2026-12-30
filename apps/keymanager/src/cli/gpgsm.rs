@@ -4,9 +4,10 @@
 //! `gpgsm`. Unlike that, this never fetches or trusts anything by itself.
 
 use super::gpg::{Action, BAD_SIGNATURE, FAILURE, Options, leave_to, read_input, report};
+use crate::activity;
 use crate::messages::printable;
+use crate::prompt::{self, Subject};
 use crate::smime::{check_signer, find_signing, now, signer, trusted};
-use crate::{activity, prompt};
 use anyhow::{Context as _, Result, bail};
 use km_platform::paths::Paths;
 use km_x509::cms::{Placement, Signature, Verdict, mail, sign as sign_message, to_armor, verify};
@@ -36,7 +37,7 @@ fn sign(options: &Options, paths: &Paths) -> Result<ExitCode> {
     let data = read_input()?;
     let passphrase = match own.private {
         PrivatePart::Encrypted if options.batch => bail!("the key needs a passphrase"),
-        PrivatePart::Encrypted => Some(prompt::passphrase(&own.name)?),
+        PrivatePart::Encrypted => Some(prompt::passphrase(Subject::Certificate, &own.name)?),
         PrivatePart::Missing | PrivatePart::Unencrypted => None,
     };
     let signer = signer(paths, &own.name, passphrase.as_ref())?;

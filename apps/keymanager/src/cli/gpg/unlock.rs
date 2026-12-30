@@ -2,8 +2,9 @@
 //! asking for the passphrase, which the agent then keeps.
 
 use crate::agent_keys::{self, Asking};
+use crate::agent_process;
 use crate::cards::{self, OnCard};
-use crate::{agent_process, prompt};
+use crate::prompt::{self, Subject};
 use anyhow::{Result, bail};
 use km_agent::client::{Client, ClientError, HeldKey};
 use km_agent::policy::{CardPin, Policy, Purpose};
@@ -132,7 +133,7 @@ fn unlock<T>(
             "the key needs a passphrase, and --batch forbids to ask for it; add the key to the \
              agent first with `keymanager agent add`"
         ),
-        SecretPart::Encrypted => Some(prompt::passphrase(key.info.name())?),
+        SecretPart::Encrypted => Some(prompt::passphrase(Subject::OpenPgp, key.info.name())?),
         SecretPart::Missing | SecretPart::Unencrypted => None,
     };
     let opened = open(secret, passphrase.as_ref())?;

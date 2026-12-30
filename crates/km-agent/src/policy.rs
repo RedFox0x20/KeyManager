@@ -209,6 +209,16 @@ impl Policy {
     }
 }
 
+/// The kind of key that the user is asked about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeyKind {
+    /// An SSH key.
+    Ssh,
+    /// An OpenPGP key, even if one of its subkeys logs in over SSH.
+    OpenPgp,
+}
+
 /// A question for the user: may this program use this key?
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
@@ -233,6 +243,12 @@ pub struct Request {
     /// The card whose PIN is needed instead of a passphrase.
     #[serde(default)]
     pub card: Option<CardPin>,
+    /// The kind of key. An older agent does not tell it.
+    #[serde(default)]
+    pub kind: Option<KeyKind>,
+    /// The file of an SSH key, if it is known.
+    #[serde(default)]
+    pub file: Option<String>,
 }
 
 /// A card that wants its PIN.

@@ -18,6 +18,8 @@ use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedFd, OwnedObjectPath, Value as Variant};
 
 const PATIENCE: Duration = Duration::from_secs(20);
+/// How the agent asks for the passphrase in a terminal.
+const QUESTION: &str = "Passphrase of the SSH key id: ";
 const OWN_SESSION: &str = "/org/freedesktop/login1/session/_31";
 const OTHER_SESSION: &str = "/org/freedesktop/login1/session/_32";
 const SESSION: &str = "org.freedesktop.login1.Session";
@@ -365,16 +367,16 @@ fn agent_asks_in_the_terminal_that_the_user_chose() {
     let home = home_with_forgotten_key();
     let sign = "ssh-keygen -Y sign -n git -f id.pub < pw > signature";
     // Nobody can be asked, and no terminal is taken without being told.
-    let (asked, _) = run_in_terminal(&home, &format!("! {sign}"), "Passphrase:");
+    let (asked, _) = run_in_terminal(&home, &format!("! {sign}"), QUESTION);
     assert!(!asked);
     let line = format!("$PROGRAM agent terminal && {sign}");
-    let (asked, shown) = run_in_terminal(&home, &line, "Passphrase:");
+    let (asked, shown) = run_in_terminal(&home, &line, QUESTION);
     assert!(asked, "{shown}");
     assert!(!shown.contains("secret"), "{shown}");
     assert_eq!(home.keys(), 1);
     // That terminal is gone by now.
     home.lock_and_wait();
-    let (asked, _) = run_in_terminal(&home, &format!("! {sign}"), "Passphrase:");
+    let (asked, _) = run_in_terminal(&home, &format!("! {sign}"), QUESTION);
     assert!(!asked);
 }
 
@@ -403,11 +405,11 @@ fn agent_does_not_ask_where_a_line_editor_reads() {
          ! KEYMANAGER_ASKPASS=1 KEYMANAGER_ASKPASS_TERMINAL=$(tty) $PROGRAM 'PIN of the key:' && \
          echo free && stty icanon && {sign}"
     );
-    let (asked, shown) = run_in_terminal(&home, &line, "Passphrase:");
+    let (asked, shown) = run_in_terminal(&home, &line, QUESTION);
     // The terminal is still the chosen one when the line editor has ended.
     assert!(asked, "{shown}");
     let (busy, _) = shown.split_once("free").unwrap();
-    assert!(!busy.contains("Passphrase:"), "{shown}");
+    assert!(!busy.contains(QUESTION), "{shown}");
     assert!(!busy.contains("PIN of the key:"), "{shown}");
 }
 
@@ -491,14 +493,14 @@ fn agent_asks_for_programs_elsewhere_in_a_terminal_that_waits() {
     let home = home_with_forgotten_key();
     let waiting = Waiting::start(&home);
     let program = sign(&home);
-    waiting.sees("Passphrase:");
+    waiting.sees(QUESTION);
     waiting.types("secret\n");
     assert!(signs(program));
 
     // Ctrl+C also ends a question that is still open.
     home.lock_and_wait();
     let program = sign(&home);
-    waiting.sees("Passphrase:");
+    waiting.sees(QUESTION);
     waiting.types("\x03");
     let shown = waiting.sees("no longer asks");
     assert!(!shown.contains("secret"), "{shown}");
@@ -524,7 +526,7 @@ fn terminal_that_waits_ends_only_its_own_choice() {
     first.types("\x03");
     first.sees("no longer asks");
     let program = sign(&home);
-    second.sees("Passphrase:");
+    second.sees(QUESTION);
     second.types("secret\n");
     assert!(signs(program));
 
@@ -545,18 +547,18 @@ fn question_ends_with_the_program_that_needs_the_key() {
     let home = home_with_forgotten_key();
     let waiting = Waiting::start(&home);
     let program = sign(&home);
-    waiting.sees("Passphrase:");
+    waiting.sees(QUESTION);
     // Waits for its turn behind the first one.
     let next = sign(&home);
     drop(program);
     let shown = waiting.sees("no longer needed");
     let (_, after) = shown.split_once("no longer needed").unwrap();
     // The next question may have come together with this.
-    if !after.contains("Passphrase:") {
-        waiting.sees("Passphrase:");
+    if !after.contains(QUESTION) {
+        waiting.sees(QUESTION);
     }
     waiting.types("guess\n");
-    waiting.sees("Wrong passphrase.");
+    waiting.sees("That was not the right passphrase.");
     waiting.types("secret\n");
     assert!(signs(next));
 
@@ -575,7 +577,7 @@ fn terminal_shows_what_is_typed_after_the_agent_ends_during_a_question() {
         return;
     }
     let ends_with_echo = |home: &Home, terminal: &Waiting| {
-        terminal.sees("Passphrase:");
+        terminal.sees(QUESTION);
         home.ok("agent stop");
         let modes = terminal.sees("end of modes");
         assert!(modes.contains(" echo "), "{modes}");
