@@ -5,6 +5,7 @@
 //! knows no others.
 
 use crate::edit::{SecretHalf as _, unlock};
+use crate::elgamal::{self, Public};
 use crate::message::MessageError;
 use crate::remote::RawSignature;
 use crate::{PublicKey, SecretKey};
@@ -145,6 +146,26 @@ pub enum Numbers {
         /// The point.
         q: Vec<u8>,
     },
+    /// The numbers of DSA.
+    Dsa {
+        /// The prime.
+        p: Vec<u8>,
+        /// Size of the group.
+        q: Vec<u8>,
+        /// The generator.
+        g: Vec<u8>,
+        /// The key.
+        y: Vec<u8>,
+    },
+    /// The numbers of `ElGamal`.
+    Elgamal {
+        /// The prime.
+        p: Vec<u8>,
+        /// The generator.
+        g: Vec<u8>,
+        /// The key.
+        y: Vec<u8>,
+    },
 }
 
 /// The primary key or a subkey.
@@ -185,7 +206,7 @@ fn unhex(text: &str) -> Vec<u8> {
 }
 
 /// A number with its length in bits, as packets contain it.
-fn read_mpi(data: &mut &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn read_mpi(data: &mut &[u8]) -> Option<Vec<u8>> {
     let (bits, rest) = data.split_first_chunk::<2>()?;
     let length = usize::from(u16::from_be_bytes(*bits)).div_ceil(8);
     let (number, rest) = rest.split_at_checked(length)?;
@@ -208,21 +229,40 @@ pub(crate) fn numbers(params: &PublicParams) -> Option<Numbers> {
             let q = read_mpi(&mut rest)?;
             Some(Numbers::Ecc { curve, q })
         }
+        PublicParams::DSA(_) => Some(Numbers::Dsa {
+            p: read_mpi(&mut data)?,
+            q: read_mpi(&mut data)?,
+            g: read_mpi(&mut data)?,
+            y: read_mpi(&mut data)?,
+        }),
+        PublicParams::Elgamal(_) => {
+            let Public { p, g, y } = Public::of(params)?;
+            Some(Numbers::Elgamal { p, g, y })
+        }
         _ => None,
     }
+}
+
+/// A number as `GnuPG` writes it where the first bit is the sign.
+#[must_use]
+pub fn with_sign(number: &[u8]) -> Vec<u8> {
+    let sign: &[u8] = match number.first() {
+        Some(byte) if byte & 0x80 != 0 => &[0],
+        _ => &[],
+    };
+    [sign, number].concat()
 }
 
 /// SHA-1 is only a name here, and protects nothing.
 fn keygrip(numbers: &Numbers) -> String {
     let mut hash = Sha1::new();
+    let mut add = |name: char, number: &[u8]| {
+        hash.update(format!("(1:{name}{}:", number.len()));
+        hash.update(number);
+        hash.update(")");
+    };
     match numbers {
-        Numbers::Rsa { n, .. } => {
-            // As a number with a sign.
-            if n.first().is_some_and(|byte| byte & 0x80 != 0) {
-                hash.update([0]);
-            }
-            hash.update(n);
-        }
+        Numbers::Rsa { n, .. } => hash.update(with_sign(n)),
         Numbers::Ecc { curve, q } => {
             let q = q.strip_prefix(&[0x40]).unwrap_or(q);
             let known = [
@@ -234,9 +274,17 @@ fn keygrip(numbers: &Numbers) -> String {
             ];
             let known = known.map(|(name, number)| (name, unhex(number)));
             for (name, number) in known.iter().map(|(n, v)| (*n, &v[..])).chain([('q', q)]) {
-                hash.update(format!("(1:{name}{}:", number.len()));
-                hash.update(number);
-                hash.update(")");
+                add(name, number);
+            }
+        }
+        Numbers::Dsa { p, q, g, y } => {
+            for (name, number) in [('p', p), ('q', q), ('g', g), ('y', y)] {
+                add(name, &with_sign(number));
+            }
+        }
+        Numbers::Elgamal { p, g, y } => {
+            for (name, number) in [('p', p), ('g', g), ('y', y)] {
+                add(name, &with_sign(number));
             }
         }
     }
@@ -250,8 +298,11 @@ fn describe(part: &impl KeyDetails) -> Option<Part> {
         fingerprint: format!("{:X}", part.fingerprint()),
         keygrip: keygrip(&numbers),
         numbers,
-        signs: !matches!(params, PublicParams::ECDH(_)),
-        decrypts: matches!(params, PublicParams::ECDH(_) | PublicParams::RSA(_)),
+        signs: !matches!(params, PublicParams::ECDH(_) | PublicParams::Elgamal(_)),
+        decrypts: matches!(
+            params,
+            PublicParams::ECDH(_) | PublicParams::RSA(_) | PublicParams::Elgamal(_)
+        ),
     })
 }
 
@@ -277,6 +328,13 @@ pub enum Encrypted {
     Rsa(Vec<u8>),
     /// The point of the sender, for a curve.
     Ecdh(Vec<u8>),
+    /// The two numbers of `ElGamal`.
+    Elgamal {
+        /// The key of the sender for this message.
+        a: Vec<u8>,
+        /// The hidden contents.
+        b: Vec<u8>,
+    },
 }
 
 fn shared_point<C>(secret: &elliptic_curve::SecretKey<C>, point: &[u8]) -> Option<Vec<u8>>
@@ -346,8 +404,9 @@ impl RawKey {
         Ok(sign(subkey.ok_or(MessageError::Unrecognized("key"))?)?.into())
     }
 
-    /// Decrypts a number. Returns the contents without padding for RSA, and the
-    /// shared point for a curve.
+    /// Decrypts a number. Returns the contents without padding for RSA, the
+    /// shared point for a curve, and the number with its padding for `ElGamal`,
+    /// where `gpg` removes it.
     ///
     /// # Errors
     /// Fails when the part is not here, or the number is not for it.
@@ -356,13 +415,23 @@ impl RawKey {
         part: &str,
         encrypted: &Encrypted,
     ) -> Result<Zeroizing<Vec<u8>>, MessageError> {
-        let work = |_: &PublicParams, secret: &PlainSecretParams| {
+        let work = |public: &PublicParams, secret: &PlainSecretParams| {
             Ok(match (secret, encrypted) {
                 (PlainSecretParams::RSA(key), Encrypted::Rsa(number)) => {
                     key.decrypt(&Mpi::from_slice(number)).ok()
                 }
                 (PlainSecretParams::ECDH(key), Encrypted::Ecdh(point)) => {
                     shared_secret(key, point).map(Zeroizing::new)
+                }
+                (PlainSecretParams::Elgamal(key), Encrypted::Elgamal { a, b }) => {
+                    let public = Public::of(public);
+                    let padded = public.and_then(|p| elgamal::decrypt(&p, key.as_bytes(), a, b));
+                    // A number does not begin with zeros.
+                    padded.map(|mut padded| {
+                        let zeros = padded.iter().take_while(|byte| **byte == 0).count();
+                        drop(padded.drain(..zeros));
+                        padded
+                    })
                 }
                 _ => None,
             })

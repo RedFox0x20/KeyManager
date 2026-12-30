@@ -12,7 +12,7 @@ use crate::protocol::GnupgStatus;
 use crate::server::{Peer, ServeError, peer};
 use crate::sexp::{Sexp, list};
 use crate::socket::Socket;
-use km_pgp::raw::{Encrypted, Numbers, Part};
+use km_pgp::raw::{Encrypted, Numbers, Part, with_sign};
 use km_pgp::remote::RawSignature;
 use km_platform::tools::background_command;
 use std::collections::HashSet;
@@ -226,6 +226,7 @@ fn read_digest(arguments: &[String]) -> Option<(u8, Vec<u8>)> {
 
 fn write_public(part: &Part) -> Sexp {
     let number = |name, value: &Vec<u8>| list(name, [value.clone().into()]);
+    let signed = |name, value: &Vec<u8>| number(name, &with_sign(value));
     let key = match &part.numbers {
         Numbers::Rsa { n, e } => {
             // As a number with a sign.
@@ -243,6 +244,18 @@ fn write_public(part: &Part) -> Sexp {
                 }
                 _ => list("ecc", [curve_name, q]),
             }
+        }
+        Numbers::Dsa { p, q, g, y } => {
+            let numbers = [
+                signed("p", p),
+                signed("q", q),
+                signed("g", g),
+                signed("y", y),
+            ];
+            list("dsa", numbers)
+        }
+        Numbers::Elgamal { p, g, y } => {
+            list("elg", [signed("p", p), signed("g", g), signed("y", y)])
         }
     };
     list("public-key", [key])
@@ -262,6 +275,7 @@ fn write_signature(part: &Part, signature: &RawSignature) -> Option<Sexp> {
             list("eddsa", [number("r", &whole(r)), number("s", &whole(s))])
         }
         (Numbers::Ecc { .. }, [r, s]) => list("ecdsa", [number("r", r), number("s", s)]),
+        (Numbers::Dsa { .. }, [r, s]) => list("dsa", [number("r", r), number("s", s)]),
         _ => return None,
     };
     Some(list("sig-val", [signature]))
@@ -272,9 +286,17 @@ fn read_encrypted(data: &[u8]) -> Option<Encrypted> {
     if !data.is_named("enc-val") {
         return None;
     }
-    if let Some(number) = data.find("rsa").and_then(|rsa| rsa.find("a")?.value()) {
+    let number = |list: &Sexp, name| {
+        let number = list.find(name)?.value()?;
         let zeros = number.iter().take_while(|byte| **byte == 0).count();
-        return Some(Encrypted::Rsa(number.get(zeros..)?.to_vec()));
+        Some(number.get(zeros..)?.to_vec())
+    };
+    if let Some(number) = data.find("rsa").and_then(|rsa| number(rsa, "a")) {
+        return Some(Encrypted::Rsa(number));
+    }
+    if let Some(elgamal) = data.find("elg") {
+        let (a, b) = (number(elgamal, "a")?, number(elgamal, "b")?);
+        return Some(Encrypted::Elgamal { a, b });
     }
     let point = data.find("ecdh")?.find("e")?.value()?;
     Some(Encrypted::Ecdh(if point.len() == 32 {

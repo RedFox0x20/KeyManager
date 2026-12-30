@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 km-core.workspace = true
 km-platform.workspace = true
+crypto-bigint.workspace = true
 pgp.workspace = true
 elliptic-curve.workspace = true
 rand.workspace = true

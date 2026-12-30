@@ -278,6 +278,35 @@ fn gpg_uses_our_key_after_one_question() {
 }
 
 #[test]
+fn gpg_uses_old_kinds_of_keys_through_us() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    // Made elsewhere, so that the agent of GnuPG has no secret here.
+    let origin = Sandbox::new();
+    let gpg = |arguments: &str| {
+        let common = "--batch --yes --pinentry-mode loopback --passphrase secret";
+        let arguments: Vec<_> = common.split(' ').chain(arguments.split(' ')).collect();
+        origin.run_ok("gpg", &arguments, b"")
+    };
+    gpg("--quick-gen-key Me dsa2048 sign never");
+    let listed = String::from_utf8(gpg("--with-colons -k")).unwrap();
+    let id = listed.lines().find(|line| line.starts_with("fpr")).unwrap();
+    let id = id.split(':').nth(9).unwrap();
+    gpg(&format!("--quick-add-key {id} elg2048 encr never"));
+
+    let agent = Agent::start();
+    let store = KeyStore::new(agent.sandbox.path().join("openpgp"));
+    store.import(&gpg("--export-secret-keys")).unwrap();
+    agent.gpg("--import", &gpg("--export"));
+    // The agent looks at the files again after two seconds.
+    std::thread::sleep(Duration::from_millis(2100));
+    agent.signs(id);
+    agent.decrypts(id);
+    assert_eq!(agent.unlocked(), 1);
+}
+
+#[test]
 fn new_subkeys_work_without_starting_the_agent_again() {
     if !have_tools(&TOOLS) {
         return;
