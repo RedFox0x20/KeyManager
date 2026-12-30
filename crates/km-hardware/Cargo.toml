@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+readme = "README.md"
 keywords = ["fido2", "smartcard", "openpgp", "security-key"]
 categories = ["authentication", "cryptography", "hardware-support"]
 

@@ -26,6 +26,11 @@ sign.
 - [Guide](https://github.com/RedFox0x20/KeyManager/blob/master/docs/README.md)
 - [What was tested, and what was not](https://github.com/RedFox0x20/KeyManager#status)
 
+## Tests
+
+The tests only run from the [repository](https://github.com/RedFox0x20/KeyManager). They use the crate
+`km-testkit`, which is not published, so `cargo test` cannot compile them from the published crate.
+
 ## Licence
 
 [MIT](https://github.com/RedFox0x20/KeyManager/blob/master/LICENSE). The font Inter, which is part
