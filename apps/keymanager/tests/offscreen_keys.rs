@@ -167,10 +167,7 @@ fn activity_is_cleared_only_after_a_question() {
 #[test]
 fn log_is_turned_off_in_the_settings() {
     let home = Home::new();
-    home.click(
-        "Settings",
-        &["click:Keep an activity log"],
-    );
+    home.click("Settings", &["click:Keep an activity log"]);
     home.run("ssh generate id --no-passphrase");
     assert_eq!(home.run("log show"), "");
 }
