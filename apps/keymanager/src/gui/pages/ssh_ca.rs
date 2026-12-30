@@ -1159,6 +1159,8 @@ mod tests {
         );
         assert!(harness.query_by_label("Serial number").is_some());
         assert!(harness.query_by_label_contains(revoke).is_none());
+        harness.get_by_label("Close details").click();
+        harness.run_steps(3);
         harness.get_by_role_and_label(Role::Button, "alice").click();
         harness.run_steps(3);
         assert!(harness.query_by_label_contains(revoke).is_some());

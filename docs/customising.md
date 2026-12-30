@@ -45,7 +45,7 @@ Each card of the dashboard has a button that hides it. *Show hidden cards* bring
 ## Lists
 
 Keys, hosts, contacts and certificates appear as a list with details beside it, or as cards.
-Switch with the two buttons next to the search. The choice applies to all of these sections.
+A click on a card opens its details. Switch with the two buttons next to the search. The choice applies to all of these sections.
 
 ## Shortcuts
 

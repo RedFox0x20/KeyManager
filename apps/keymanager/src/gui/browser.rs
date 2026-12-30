@@ -1,9 +1,10 @@
-//! A list of entries with the details of the selected one beside it. Pages with
-//! keys, hosts, people or certificates use it.
+//! Entries as a list with the details of the selected one beside it, or as cards
+//! that open their details in a dialog. Pages with keys, hosts, people or
+//! certificates use it.
 
 use super::theme::{self, Tone};
 use super::widgets::{
-    badge, card_frame, description, explain_strength, follow_focus, icon_button, item_text,
+    badge, card_frame, description, dialog, explain_strength, follow_focus, icon_button, item_text,
     section_title,
 };
 use egui::{
@@ -18,6 +19,8 @@ use km_core::settings::ListView;
 const WIDE: f32 = 700.0;
 /// Least width of a card in the grid.
 const CARD: f32 = 230.0;
+/// Width of the dialog with the details of a card, if the window has the space.
+const DIALOG: f32 = 640.0;
 
 /// A few words about an entry.
 #[derive(Debug, Clone)]
@@ -86,6 +89,8 @@ pub struct Browser {
     step: isize,
     /// Whether to scroll to the details, because they are below the list.
     find_details: bool,
+    /// Whether the dialog with the details of a card is open.
+    is_open: bool,
 }
 
 /// Lets the user choose between lines and cards.
@@ -132,11 +137,20 @@ impl Browser {
             return pane(ui, "entries", |ui| self.entries(ui, view, groups));
         };
         let entry = entry.clone();
+        if view == ListView::Grid {
+            // The cards keep the whole page, also while the details are open.
+            let clicked = pane(ui, "entries", |ui| self.entries(ui, view, groups));
+            if self.is_open {
+                self.open_details(ui, &entry, details);
+            }
+            return clicked;
+        }
+        self.is_open = false;
         if !is_wide {
             return pane(ui, "entries", |ui| {
                 let clicked = self.entries(ui, view, groups);
                 let top = ui.cursor().min;
-                self.details(ui, view, &entry, details);
+                show_details(ui, &entry, details);
                 if std::mem::take(&mut self.find_details) {
                     let area = egui::Rect::from_min_max(top, ui.min_rect().max);
                     ui.scroll_to_rect(area, Some(Align::Min));
@@ -145,10 +159,7 @@ impl Browser {
             });
         }
         let gap = ui.spacing().item_spacing.x * 1.5;
-        let beside = match view {
-            ListView::List => space.x - (space.x * 0.36).clamp(260.0, 420.0),
-            ListView::Grid => (space.x * 0.45).clamp(340.0, 600.0),
-        };
+        let beside = space.x - (space.x * 0.36).clamp(260.0, 420.0);
         let (area, _) = ui.allocate_exact_size(space, Sense::hover());
         let (left, right) = area.split_left_right_at_x(area.right() - beside);
         let left = left.with_max_x(left.right() - gap);
@@ -162,38 +173,35 @@ impl Browser {
         self.find_details = false;
         // Each entry keeps its own scroll position.
         pane(&mut ui_of(right), ("details", &entry.id), |ui| {
-            self.details(ui, view, &entry, details);
+            show_details(ui, &entry, details);
         });
         clicked
     }
 
-    fn details(
-        &mut self,
-        ui: &mut Ui,
-        view: ListView,
-        entry: &Entry,
-        details: impl FnOnce(&mut Ui, &str),
-    ) {
-        card_frame(ui, |ui| {
-            if view == ListView::Grid {
-                ui.horizontal(|ui| {
-                    let end = Layout::right_to_left(Align::Center);
-                    ui.with_layout(end, |ui| {
-                        if icon_button(ui, icon::X, "Close details", true).clicked() {
-                            self.selected = None;
-                        }
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let title = RichText::new(&entry.title);
-                            let title = title.text_style(theme::section_style());
-                            ui.add(egui::Label::new(title).truncate());
-                        });
+    /// Shows the details of a card above the page.
+    fn open_details(&mut self, ui: &Ui, entry: &Entry, details: impl FnOnce(&mut Ui, &str)) {
+        // Leaves space for the margin of the dialog and a part of the page.
+        let width = DIALOG.min(ui.ctx().content_rect().width() - 84.0);
+        let (dismissed, is_closed) = dialog(ui.ctx(), "entry-details", width, |ui| {
+            let is_closed = ui.horizontal(|ui| {
+                let end = Layout::right_to_left(Align::Center);
+                ui.with_layout(end, |ui| {
+                    let is_closed = icon_button(ui, icon::X, "Close details", true).clicked();
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let title = RichText::new(&entry.title);
+                        let title = title.text_style(theme::section_style());
+                        ui.add(egui::Label::new(title).truncate());
                     });
-                });
-            } else {
-                section_title(ui, &entry.title);
-            }
+                    is_closed
+                })
+                .inner
+            });
             ui.push_id(&entry.id, |ui| details(ui, &entry.id));
+            is_closed.inner
         });
+        if dismissed || is_closed {
+            self.is_open = false;
+        }
     }
 
     fn entries(&mut self, ui: &mut Ui, view: ListView, groups: &[Group]) -> Option<String> {
@@ -219,8 +227,7 @@ impl Browser {
                 for row in group.entries.chunks(columns) {
                     ui.columns(columns, |cells| {
                         for (cell, entry) in cells.iter_mut().zip(row) {
-                            let has_badges = has_badges && view == ListView::Grid;
-                            if self.entry(cell, entry, has_badges) {
+                            if self.entry(cell, entry, view, has_badges) {
                                 clicked = Some(entry.id.clone());
                             }
                         }
@@ -233,8 +240,11 @@ impl Browser {
     }
 
     /// Draws one entry. Returns whether its button was clicked.
-    fn entry(&mut self, ui: &mut Ui, entry: &Entry, has_badges: bool) -> bool {
-        let is_selected = self.selected.as_ref() == Some(&entry.id);
+    fn entry(&mut self, ui: &mut Ui, entry: &Entry, view: ListView, has_badges: bool) -> bool {
+        let is_current = self.selected.as_ref() == Some(&entry.id);
+        // A card only stands out while its details are open.
+        let is_selected = is_current && (view == ListView::List || self.is_open);
+        let has_badges = has_badges && view == ListView::Grid;
         let builder = UiBuilder::new()
             .id_salt(("entry", &entry.id))
             .sense(Sense::click());
@@ -275,16 +285,17 @@ impl Browser {
             .join(", ");
         ui.ctx()
             .accesskit_node_builder(response.id, |node| node.set_description(about));
-        self.react(ui, &response, entry, is_selected);
+        self.react(ui, &response, entry, is_current);
         was_clicked
     }
 
-    fn react(&mut self, ui: &Ui, response: &Response, entry: &Entry, is_selected: bool) {
+    fn react(&mut self, ui: &Ui, response: &Response, entry: &Entry, is_current: bool) {
         if response.clicked() {
             self.selected = Some(entry.id.clone());
             self.find_details = true;
+            self.is_open = true;
         }
-        if is_selected && std::mem::take(&mut self.moved) {
+        if is_current && std::mem::take(&mut self.moved) {
             response.request_focus();
             response.scroll_to_me(None);
         }
@@ -321,6 +332,14 @@ impl Browser {
             ui.ctx().request_repaint();
         }
     }
+}
+
+/// Draws the details beside or below a list.
+fn show_details(ui: &mut Ui, entry: &Entry, details: impl FnOnce(&mut Ui, &str)) {
+    card_frame(ui, |ui| {
+        section_title(ui, &entry.title);
+        ui.push_id(&entry.id, |ui| details(ui, &entry.id));
+    });
 }
 
 /// An area that scrolls by itself, and fills the space.
@@ -499,6 +518,36 @@ mod tests {
         harness.run_steps(3);
         assert!(harness.query_by_label("Details of b First").is_some());
         harness.get_by_label("Close details").click();
+        harness.run_steps(3);
+        assert!(details(&harness).is_none());
+    }
+
+    #[test]
+    fn cards_keep_their_place_when_details_open() {
+        let mut harness = harness(ListView::Grid, 800.0);
+        let places = |harness: &Harness<'_, State>| {
+            let titles = ["a First", "b First", "c First", "a Second"];
+            titles.map(|title| harness.get_by_role_and_label(Role::Button, title).rect())
+        };
+        let before = places(&harness);
+        // Three beside each other use the whole width.
+        assert!(before[2].right() > 750.0);
+        harness.get_by_label("b First").click();
+        harness.run_steps(3);
+        assert!(details(&harness).is_some());
+        assert_eq!(places(&harness), before);
+        harness.key_press(Key::Escape);
+        harness.run_steps(3);
+        assert!(details(&harness).is_none());
+    }
+
+    #[test]
+    fn switching_from_the_list_to_cards_opens_no_details() {
+        let mut harness = harness(ListView::List, 1000.0);
+        harness.get_by_label("b First").click();
+        harness.run_steps(3);
+        assert!(details(&harness).is_some());
+        harness.state_mut().view = ListView::Grid;
         harness.run_steps(3);
         assert!(details(&harness).is_none());
     }
