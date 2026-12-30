@@ -13,6 +13,7 @@ use crate::keys::{Held, Secret};
 use crate::policy::Purpose;
 use crate::protocol::GnupgStatus;
 use crate::server::{Peer, ServeError, peer};
+use crate::session::Wrapped;
 use crate::sexp::{Sexp, list};
 use crate::socket::Socket;
 use km_pgp::message::{SHA1, broken_hash};
@@ -39,11 +40,16 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const BREAK: Duration = Duration::from_millis(200);
 
 /// Hands the sockets over. The program expects them behind the usual three, and
-/// checks that they are meant for this process.
+/// checks that they are meant for this process. `GnuPG` 2.5.3 gave the option for
+/// this another name, and refuses the old one.
 const START: &str = r#"
 exec 3<&0 4<&1 5<&2 </dev/null >/dev/null 2>&1
+case $("$0" --dump-options) in
+  *--deprecated-supervised*) mode=--deprecated-supervised ;;
+  *) mode=--supervised ;;
+esac
 export LISTEN_PID=$$ LISTEN_FDS=3 LISTEN_FDNAMES=std:extra:ssh
-exec "$0" --supervised
+exec "$0" "$mode"
 "#;
 
 /// Where to stand in for the agent of `GnuPG`.
@@ -333,8 +339,14 @@ fn write_signature(part: &Part, signature: &RawSignature) -> Option<Sexp> {
     Some(list("sig-val", [signature]))
 }
 
-fn read_encrypted(data: &[u8]) -> Option<Encrypted> {
+/// Reads the data to decrypt, and the session key that the result shall open if
+/// the program wants that.
+fn read_encrypted(data: &[u8], unwrap: bool) -> Option<(Encrypted, Option<Wrapped>)> {
     let data = Sexp::parse(data)?;
+    if unwrap {
+        let data = data.is_named("enc-val").then(|| data.find("ecc"))??;
+        return Some((read_point(data)?, Some(Wrapped::read(data)?)));
+    }
     if !data.is_named("enc-val") {
         return None;
     }
@@ -344,13 +356,17 @@ fn read_encrypted(data: &[u8]) -> Option<Encrypted> {
         Some(number.get(zeros..)?.to_vec())
     };
     if let Some(number) = data.find("rsa").and_then(|rsa| number(rsa, "a")) {
-        return Some(Encrypted::Rsa(number));
+        return Some((Encrypted::Rsa(number), None));
     }
     if let Some(elgamal) = data.find("elg") {
         let (a, b) = (number(elgamal, "a")?, number(elgamal, "b")?);
-        return Some(Encrypted::Elgamal { a, b });
+        return Some((Encrypted::Elgamal { a, b }, None));
     }
-    let point = data.find("ecdh")?.find("e")?.value()?;
+    Some((read_point(data.find("ecdh")?)?, None))
+}
+
+fn read_point(data: &Sexp) -> Option<Encrypted> {
+    let point = data.find("e")?.value()?;
     Some(Encrypted::Ecdh(if point.len() == 32 {
         [&[0x40], point].concat()
     } else {
@@ -728,13 +744,15 @@ impl Client {
     }
 
     async fn decrypt(&mut self, arguments: &[String]) -> io::Result<()> {
-        if arguments.iter().any(|argument| argument.starts_with("--")) {
+        // Since version 2.5, `gpg` leaves more of the work to the agent.
+        let unwrap = arguments == ["--kem=PGP"];
+        if !unwrap && arguments.iter().any(|a| a.starts_with("--")) {
             return self.refuse(Refusal::NotSupported).await;
         }
         let Some(data) = self.inquire().await? else {
             return self.refuse(Refusal::Canceled).await;
         };
-        let Some(encrypted) = read_encrypted(&data) else {
+        let Some((encrypted, wrapped)) = read_encrypted(&data, unwrap) else {
             return self.refuse(Refusal::BadData).await;
         };
         let wish = Wish {
@@ -747,10 +765,16 @@ impl Client {
             Err(refusal) => return self.refuse(refusal).await,
         };
         let is_rsa = matches!(encrypted, Encrypted::Rsa(_));
-        let work = move || match &secret {
-            Secret::Pgp(key) => key.raw.decrypt(&part.fingerprint, &encrypted).ok(),
-            Secret::Card(key) => key.decrypt(&part.fingerprint, &encrypted).ok(),
-            _ => None,
+        let work = move || {
+            let opened = match &secret {
+                Secret::Pgp(key) => key.raw.decrypt(&part.fingerprint, &encrypted).ok(),
+                Secret::Card(key) => key.decrypt(&part.fingerprint, &encrypted).ok(),
+                _ => None,
+            }?;
+            match wrapped {
+                Some(wrapped) => wrapped.open(&opened),
+                None => Some(opened),
+            }
         };
         let Ok(Some(opened)) = tokio::task::spawn_blocking(work).await else {
             return self.refuse(Refusal::BadData).await;

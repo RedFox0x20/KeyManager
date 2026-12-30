@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+aes-kw.workspace = true
 km-hardware.workspace = true
 km-pgp.workspace = true
 km-platform.workspace = true
@@ -19,6 +20,7 @@ secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
+sha2.workspace = true
 signature.workspace = true
 ssh-agent-lib.workspace = true
 ssh-key.workspace = true

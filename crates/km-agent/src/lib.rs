@@ -19,6 +19,8 @@ pub mod policy;
 mod protocol;
 pub mod server;
 #[cfg(unix)]
+mod session;
+#[cfg(unix)]
 mod sexp;
 #[cfg(unix)]
 mod socket;
