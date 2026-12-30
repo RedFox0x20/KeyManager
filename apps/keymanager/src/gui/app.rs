@@ -761,13 +761,7 @@ mod tests {
         type_into(&mut harness, "Repeat the passphrase", "correct horse");
         harness.get_by_label("Create key").click();
         let store = km_ssh::store::KeyStore::new(dir.path().join("ssh"));
-        for _ in 0..500 {
-            harness.run_steps(1);
-            if !store.list().unwrap().is_empty() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        wait_for(&mut harness, |_| !store.list().unwrap().is_empty());
         let key = &store.list().unwrap()[0];
         assert_eq!(key.algorithm, "ML-DSA-44 + Ed25519");
         assert_eq!(key.private, km_ssh::store::PrivatePart::Encrypted);
@@ -857,13 +851,7 @@ mod tests {
         type_into(&mut harness, "Repeat the passphrase", "correct horse");
         harness.get_by_label("Create key").click();
         let store = km_pgp::store::KeyStore::new(Paths::below(dir.path()).openpgp());
-        for _ in 0..500 {
-            harness.run_steps(1);
-            if !store.list().unwrap().keys.is_empty() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        wait_for(&mut harness, |_| !store.list().unwrap().keys.is_empty());
         let key = &store.list().unwrap().keys[0];
         assert_eq!(key.info.name(), "Me <me@example.org>");
         assert!(key.info.strength.unwrap().is_quantum_safe());
@@ -1039,13 +1027,14 @@ mod tests {
         assert!(harness.query_by_label_contains("Remove alpha").is_some());
     }
 
-    /// Draws frames until `done`, while background work goes on.
+    /// Draws frames until `done`, while background work goes on. That can take long
+    /// if other tests keep the computer busy, so the limit is only for real mistakes.
     #[track_caller]
     fn wait_for(
         harness: &mut Harness<'static, App>,
         done: impl Fn(&Harness<'static, App>) -> bool,
     ) {
-        for _ in 0..1000 {
+        for _ in 0..6000 {
             harness.run_steps(1);
             if done(harness) {
                 return;
