@@ -10,6 +10,7 @@ use km_ssh::config_tree::TreeFile;
 use km_ssh::rotation::identity_value;
 use km_ssh::store::KeyStore;
 use km_ssh::tailscale::Device;
+use std::path::PathBuf;
 
 /// Why connections fail although a device is online.
 pub const NOT_DIRECT: &str = "Tailscale runs here without a network interface, so ssh cannot reach \
@@ -36,6 +37,30 @@ pub fn configured_as(files: &[TreeFile], device: &Device) -> Option<String> {
         })
 }
 
+/// A key to log in with, by its name.
+#[derive(Debug, Clone, Copy)]
+pub enum Key<'a> {
+    Existing(&'a str),
+    /// One that is created before the section is written.
+    #[cfg(feature = "gui")]
+    New(&'a str),
+}
+
+impl Key<'_> {
+    /// Where the private key is, or will be.
+    fn path(self, paths: &Paths) -> Result<PathBuf> {
+        let store = KeyStore::new(paths.ssh());
+        match self {
+            Self::Existing(name) => Ok(store.get(name)?.path),
+            #[cfg(feature = "gui")]
+            Self::New(name) => {
+                store.check_new(name)?;
+                Ok(paths.ssh().join(name))
+            }
+        }
+    }
+}
+
 /// A section to write for a host.
 pub struct Entry<'a> {
     /// Name in the configuration.
@@ -44,8 +69,7 @@ pub struct Entry<'a> {
     /// Account on the host, if not the one with the user's own name.
     pub user: Option<&'a str>,
     pub port: Option<u16>,
-    /// Name of the key to log in with.
-    pub key: Option<&'a str>,
+    pub key: Option<Key<'a>>,
 }
 
 impl Entry<'_> {
@@ -138,8 +162,8 @@ pub fn plan(paths: &Paths, entry: &Entry) -> Result<Plan> {
         document.set(entry.name, "Port", &port.to_string())?;
     }
     if let Some(key) = entry.key {
-        let key = KeyStore::new(paths.ssh()).get(key)?;
-        document.set(entry.name, "IdentityFile", &identity_value(&key.path))?;
+        let path = key.path(paths)?;
+        document.set(entry.name, "IdentityFile", &identity_value(&path))?;
     }
     Ok(Plan {
         file,
@@ -218,10 +242,33 @@ mod tests {
     fn missing_key_is_refused() {
         let (_dir, paths) = home("");
         let entry = Entry {
-            key: Some("missing"),
+            key: Some(Key::Existing("missing")),
             ..ENTRY
         };
         assert!(plan(&paths, &entry).is_err());
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn section_names_a_key_that_is_created_later() {
+        let (_dir, paths) = home("");
+        let entry = |key| Entry {
+            key: Some(key),
+            ..ENTRY
+        };
+        let before = plan(&paths, &entry(Key::New("later"))).unwrap().text;
+        let path = paths.ssh().join("later").display().to_string();
+        assert!(before.contains(&path), "{before}");
+        assert!(!paths.ssh().join("later").exists());
+
+        let algorithm = km_core::algorithm::SshAlgorithm::Ed25519;
+        KeyStore::new(paths.ssh())
+            .generate("later", algorithm, "", None)
+            .unwrap();
+        let after = plan(&paths, &entry(Key::Existing("later"))).unwrap().text;
+        assert_eq!(after, before);
+        // The name is taken now.
+        assert!(plan(&paths, &entry(Key::New("later"))).is_err());
     }
 
     #[cfg(unix)]

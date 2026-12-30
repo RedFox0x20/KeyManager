@@ -2,28 +2,89 @@
 //! entry yet.
 
 use super::setup::Setup;
-use super::{Hosts, connect};
+use super::{Hosts, connect_action};
+use crate::gui::browser::{Badge, Entry};
 use crate::gui::pages::Shared;
-use crate::gui::widgets::{card, item_title, search_field, sentence};
+use crate::gui::theme::Tone;
+use crate::gui::widgets::{badge, callout, description, sentence};
 use crate::gui::worker::Task;
+use crate::messages::printable;
 use crate::rotation::user_files;
 use crate::tailnet::{self, NOT_DIRECT, TAILSCALE_SSH};
-use egui::{RichText, Ui};
+use egui::Ui;
 use egui_phosphor::regular as icon;
 use km_platform::paths::Paths;
 use km_ssh::tailscale::{Device, Tailscale};
 
-/// Number of devices from which on the list can be filtered.
-const MANY: usize = 8;
-
-struct Row {
+pub(super) struct Row {
+    pub(super) id: String,
     device: Device,
     /// Name in the SSH configuration.
     host: Option<String>,
 }
 
-struct Listed {
-    rows: Vec<Row>,
+impl Row {
+    /// What to connect to. The configuration may know the user name and the key.
+    pub(super) fn target(&self) -> &str {
+        self.host.as_deref().unwrap_or(&self.device.address)
+    }
+
+    fn can_connect(&self) -> bool {
+        self.device.is_candidate()
+    }
+
+    fn badges(&self) -> Vec<Badge> {
+        let device = &self.device;
+        let mut badges = vec![if device.is_online {
+            Badge::new(
+                Tone::Good,
+                "● Online",
+                "Connected to your Tailscale network",
+            )
+        } else {
+            let why = "Not connected to your Tailscale network";
+            Badge::new(Tone::Neutral, "○ Offline", why)
+        }];
+        if !device.os.is_empty() {
+            badges.push(Badge::new(Tone::Neutral, system(&device.os), "System"));
+        }
+        if device.has_tailscale_ssh {
+            badges.push(Badge::new(Tone::Info, "Tailscale SSH", TAILSCALE_SSH));
+        }
+        badges
+    }
+
+    fn entry(&self) -> Entry {
+        let title = printable(&self.device.name);
+        Entry {
+            id: self.id.clone(),
+            subtitle: self.device.address.clone(),
+            badges: self.badges(),
+            action: (!self.device.is_mobile()).then(|| connect_action(&title, self.can_connect())),
+            title,
+        }
+    }
+
+    fn matches(&self, search: &str) -> bool {
+        let host = self.host.as_deref().unwrap_or_default();
+        [&self.device.name, &self.device.address, host]
+            .iter()
+            .any(|text| text.to_lowercase().contains(search))
+    }
+}
+
+/// The name of a system as people write it.
+fn system(os: &str) -> String {
+    match os {
+        "linux" => "Linux".to_owned(),
+        "windows" => "Windows".to_owned(),
+        "android" => "Android".to_owned(),
+        other => printable(other),
+    }
+}
+
+pub(super) struct Listed {
+    pub(super) rows: Vec<Row>,
     is_direct: bool,
 }
 
@@ -32,18 +93,18 @@ type Loading = Task<Result<Listed, String>>;
 #[derive(Default)]
 pub(super) struct Tailnet {
     /// What was found last, which stays visible while it is read again.
-    listed: Option<Result<Listed, String>>,
+    pub(super) listed: Option<Result<Listed, String>>,
     loading: Option<Loading>,
     is_outdated: bool,
     show_all: bool,
-    filter: String,
 }
 
 fn load(tailscale: &Tailscale, paths: &Paths) -> Result<Listed, String> {
     let network = tailscale.network().map_err(|e| sentence(&e.to_string()))?;
     // The page shows this error for the configured hosts already.
     let files = user_files(paths).unwrap_or_default();
-    let row = |device| Row {
+    let row = |device: Device| Row {
+        id: format!("device {}", device.address),
         host: tailnet::configured_as(&files, &device),
         device,
     };
@@ -59,10 +120,14 @@ impl Tailnet {
         self.is_outdated = true;
     }
 
-    fn poll(&mut self, ui: &Ui, tailscale: &Tailscale, paths: &Paths) {
+    /// Reads the devices in the background, if Tailscale is installed.
+    pub(super) fn poll(&mut self, ui: &Ui, shared: &Shared) {
+        let Some(tailscale) = &shared.tailscale else {
+            return;
+        };
         if self.loading.is_none() && (self.is_outdated || self.listed.is_none()) {
             self.is_outdated = false;
-            let (tailscale, paths) = (tailscale.clone(), paths.clone());
+            let (tailscale, paths) = (tailscale.clone(), shared.paths.clone());
             self.loading = Some(Task::spawn(ui.ctx(), move || load(&tailscale, &paths)));
         }
         let Some(mut task) = self.loading.take() else {
@@ -77,121 +142,78 @@ impl Tailnet {
             }
         }
     }
+
+    /// Shows progress, and the choice to see all devices if some are hidden.
+    pub(super) fn toolbar(&mut self, ui: &mut Ui) {
+        if self.loading.is_some() && self.listed.is_none() {
+            ui.spinner();
+            ui.label("Looking for devices");
+        }
+        if let Some(Ok(listed)) = &self.listed
+            && listed.rows.iter().any(|row| !row.device.is_candidate())
+        {
+            ui.checkbox(&mut self.show_all, "Show all devices")
+                .on_hover_text("Includes phones and offline devices");
+        }
+    }
+
+    /// Tells why devices are missing or cannot be reached.
+    pub(super) fn problems(&self, ui: &mut Ui) {
+        match &self.listed {
+            Some(Err(error)) => callout(ui, Tone::Warning, error),
+            Some(Ok(listed)) if !listed.is_direct => callout(ui, Tone::Warning, NOT_DIRECT),
+            _ => {}
+        }
+    }
+
+    /// The devices to show that match a search.
+    pub(super) fn entries(&self, search: &str) -> Vec<Entry> {
+        let Some(Ok(listed)) = &self.listed else {
+            return Vec::new();
+        };
+        let is_shown = |row: &&Row| self.show_all || row.device.is_candidate();
+        let rows = listed.rows.iter().filter(is_shown);
+        rows.filter(|row| row.matches(search))
+            .map(Row::entry)
+            .collect()
+    }
 }
 
 impl Hosts {
-    /// Shows the devices, if Tailscale is installed.
-    pub(super) fn tailnet(&mut self, ui: &mut Ui, shared: &mut Shared) {
-        let Some(tailscale) = shared.tailscale.clone() else {
-            return;
-        };
-        self.tailnet.poll(ui, &tailscale, &shared.paths);
-        card(ui, "Tailscale", |ui| {
-            // Taken out, since the buttons change the other parts of the page.
-            match self.tailnet.listed.take() {
-                None => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Looking for devices");
-                    });
-                }
-                Some(listed) => {
-                    match &listed {
-                        Ok(listed) => self.devices(ui, listed, shared),
-                        Err(error) => {
-                            ui.label(error);
-                        }
-                    }
-                    self.tailnet.listed = Some(listed);
-                }
-            }
-        });
-    }
-
-    fn devices(&mut self, ui: &mut Ui, listed: &Listed, shared: &mut Shared) {
-        ui.label(
-            RichText::new("Devices in your Tailscale network, reached with SSH like other hosts.")
-                .weak(),
-        );
-        if !listed.is_direct {
-            ui.label(NOT_DIRECT);
-        }
-        let hidden = listed.rows.iter().any(|row| !row.device.is_candidate());
-        if hidden {
-            let text = "Also show phones and devices that are offline";
-            ui.checkbox(&mut self.tailnet.show_all, text);
-        }
-        if listed.rows.len() > MANY {
-            search_field(ui, &mut self.tailnet.filter);
-        } else {
-            self.tailnet.filter.clear();
-        }
-        let filter = self.tailnet.filter.trim().to_lowercase();
-        let show_all = self.tailnet.show_all;
-        let rows: Vec<_> = listed
-            .rows
-            .iter()
-            .filter(|row| show_all || row.device.is_candidate())
-            .filter(|row| {
-                let host = row.host.as_deref().unwrap_or_default();
-                [&row.device.name, &row.device.address, host]
-                    .iter()
-                    .any(|text| text.to_lowercase().contains(&filter))
-            })
-            .collect();
-        if rows.is_empty() {
-            ui.label("There is no such device now.");
-        }
-        for row in rows {
-            ui.separator();
-            ui.push_id(&row.device.address, |ui| self.device(ui, row, shared));
-        }
-    }
-
-    fn device(&mut self, ui: &mut Ui, row: &Row, shared: &mut Shared) {
+    pub(super) fn device(&mut self, ui: &mut Ui, row: &Row, shared: &mut Shared) {
         let device = &row.device;
+        description(ui, &device.address);
         ui.horizontal_wrapped(|ui| {
-            item_title(ui, &device.name);
-            let mut details = vec![device.address.as_str(), device.os.as_str()];
-            if !device.is_online {
-                details.push("offline");
-            }
-            ui.label(RichText::new(details.join(" · ")).weak());
-            if device.has_tailscale_ssh {
-                ui.label("Tailscale SSH").on_hover_text(TAILSCALE_SSH);
+            for about in row.badges() {
+                badge(ui, about.tone, &about.text).on_hover_text(about.explanation);
             }
         });
         if let Some(host) = &row.host {
             ui.label(format!("In your SSH configuration as {host}"));
-            return;
         }
         if device.is_mobile() {
+            description(ui, "Phones and televisions run no SSH server.");
             return;
         }
+        if device.has_tailscale_ssh {
+            description(ui, TAILSCALE_SSH);
+        }
         ui.horizontal_wrapped(|ui| {
-            let connect_label = format!("{}  Connect", icon::TERMINAL_WINDOW);
-            if ui
-                .add_enabled(device.is_online, egui::Button::new(connect_label))
-                .on_hover_text("Log in with the same user name as here")
-                .clicked()
-            {
-                connect(shared, &device.address);
-            }
-            let test_label = format!("{}  Test", icon::PULSE);
-            if ui
-                .add_enabled(device.is_online, egui::Button::new(test_label))
-                .clicked()
-            {
-                self.start_test(ui, shared, device.address.clone());
-            }
-            if ui
-                .button(format!("{}  Set up", icon::PLUS))
-                .on_hover_text("Choose a user name and a key, and add it to your SSH configuration")
-                .clicked()
+            self.connect_buttons(ui, row.target(), row.can_connect(), shared);
+            if row.host.is_none()
+                && ui
+                    .button(format!("{}  Set up", icon::PLUS))
+                    .on_hover_text(
+                        "Choose a user name and a key, and add it to your SSH configuration",
+                    )
+                    .clicked()
             {
                 self.setup = Some(Setup::new(Some(device.clone()), &shared.paths));
             }
         });
-        self.test_result(ui, &device.address);
+        self.test_result(ui, row.target());
+        if row.host.is_some() && !device.has_tailscale_ssh {
+            self.key_section(ui, row.target(), shared);
+        }
     }
 }

@@ -837,6 +837,7 @@ mod tests {
                 .generate(name, SshAlgorithm::Ed25519, "", None)
                 .unwrap();
         }
+        std::fs::write(dir.path().join("ssh/config"), "Host web\n").unwrap();
         let mut harness = harness(&dir);
         open(&mut harness, Page::SshKeys);
         wait_for(&mut harness, |h| h.query_by_label("second").is_some());
@@ -850,6 +851,8 @@ mod tests {
                 .and_then(|node| node.value())
         };
         assert_eq!(chosen(&harness).as_deref(), Some("second"));
+        let hint = harness.query_by_label_contains("Choose a host to install second");
+        assert!(hint.is_some());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use super::Context;
 use super::ssh::{Save, finish};
 use crate::messages::printable;
 use crate::rotation::user_files;
-use crate::tailnet::{self, Entry};
+use crate::tailnet::{self, Entry, Key};
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
 use km_ssh::tailscale::{Device, Network, Tailscale};
@@ -129,7 +129,7 @@ fn add(arguments: &Add, cx: &Context) -> Result<()> {
         address: &device.address,
         user: arguments.user.as_deref(),
         port: None,
-        key: arguments.key.as_deref(),
+        key: arguments.key.as_deref().map(Key::Existing),
     };
     let mut plan = tailnet::plan(&cx.paths, &entry)?;
     finish(&mut plan.file, &plan.text, &arguments.save, &cx.out, cx)?;
@@ -138,7 +138,7 @@ fn add(arguments: &Add, cx: &Context) -> Result<()> {
     }
     if device.has_tailscale_ssh {
         cx.message(tailnet::TAILSCALE_SSH);
-    } else if let Some(key) = entry.key {
+    } else if let Some(key) = &arguments.key {
         let login = entry.login();
         cx.message(&format!(
             "If the device does not accept the key yet: keymanager ssh host deploy-key {login} --key {}",

@@ -1,5 +1,7 @@
 //! SSH keys: list, create, import, protect and delete.
 
+pub mod new_key;
+
 use super::parts::warnings;
 use super::{Page, Shared, finish_work};
 use crate::activity::record;
@@ -10,56 +12,22 @@ use crate::gui::browser::{Badge, Browser, Entry, Group, view_switch};
 use crate::gui::commands::Intent;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, buttons, callout, card, description,
-    dialog as dialog_window, loaded, page_header, primary_button, search_field, strength_badge,
-    text_field,
+    Action, SecretInput, buttons, callout, card, description, dialog as dialog_window, loaded,
+    page_header, primary_button, search_field, strength_badge, text_field,
 };
 use crate::gui::worker::{Task, Work};
-use crate::new_keys::{self, Choice};
 use crate::own;
-use crate::rotation::free_name;
 use crate::ssh_keys;
-use egui::{ComboBox, RichText, Ui};
+use egui::{RichText, Ui};
 use egui_phosphor::regular as icon;
-use km_core::algorithm::SshAlgorithm;
 use km_core::outdated::Outdated;
 use km_platform::paths::Paths;
 use km_ssh::health::{Unlisted, unlisted_keys};
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart, check_new_name};
+use new_key::NewKey;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-
-struct CreateForm {
-    name: String,
-    comment: String,
-    algorithm: SshAlgorithm,
-    suggested: Choice<SshAlgorithm>,
-    passphrase: NewPassphrase,
-    /// Also create an Ed25519 key for hosts without post-quantum support.
-    fallback: bool,
-}
-
-impl CreateForm {
-    fn new(suggested: Choice<SshAlgorithm>, existing: &[KeyEntry]) -> Self {
-        Self {
-            name: free_name(suggested.algorithm, existing),
-            comment: String::new(),
-            algorithm: suggested.algorithm,
-            suggested,
-            passphrase: NewPassphrase::default(),
-            fallback: false,
-        }
-    }
-
-    /// Explains why the form cannot be submitted yet.
-    fn problem(&self) -> Option<String> {
-        match check_new_name(&self.name) {
-            Err(error) => Some(error.to_string()),
-            Ok(()) => self.passphrase.problem().map(str::to_owned),
-        }
-    }
-}
 
 #[derive(Default)]
 struct ImportForm {
@@ -72,8 +40,10 @@ struct ImportForm {
     passphrase: SecretInput,
 }
 
+const UNREADABLE: &str = "The keys could not be read.";
+
 enum Dialog {
-    Create(CreateForm),
+    Create(NewKey),
     Import(ImportForm),
     Convert {
         name: String,
@@ -130,17 +100,32 @@ pub struct SshKeys {
 }
 
 impl SshKeys {
-    /// Names of the keys that can be offered for deployment.
-    pub fn loaded(&mut self, ui: &Ui, shared: &Shared) -> &[KeyEntry] {
+    /// The keys that can be offered for deployment, or why they cannot be read.
+    /// There is nothing yet while they are being read.
+    pub fn listed(&mut self, ui: &Ui, shared: &Shared) -> Option<Result<&[KeyEntry], &str>> {
         let list = self.list.get_or_insert_with(|| {
             let paths = shared.paths.clone();
             Task::spawn(ui.ctx(), move || load(&paths))
         });
         list.poll();
         match list {
-            Task::Done(Ok(list)) => &list.keys,
-            _ => &[],
+            Task::Running(_) => None,
+            Task::Done(Ok(list)) => Some(Ok(&list.keys)),
+            Task::Done(Err(error)) => Some(Err(error)),
+            Task::Failed => Some(Err(UNREADABLE)),
         }
+    }
+
+    /// The keys that are known by now.
+    fn loaded(&mut self, ui: &Ui, shared: &Shared) -> &[KeyEntry] {
+        self.listed(ui, shared)
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    }
+
+    /// Reads the keys again, after another page created one.
+    pub fn refresh(&mut self) {
+        self.list = None;
     }
 
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
@@ -180,8 +165,7 @@ impl SshKeys {
     }
 
     fn open_create(&mut self, ui: &Ui, shared: &Shared) {
-        let suggested = new_keys::ssh(&shared.settings.defaults);
-        let form = CreateForm::new(suggested, self.loaded(ui, shared));
+        let form = NewKey::new(&shared.settings.defaults, self.loaded(ui, shared));
         self.dialog = Some(Dialog::Create(form));
     }
 
@@ -202,7 +186,7 @@ impl SshKeys {
         let Some(list) = self.list.as_mut() else {
             return;
         };
-        let Some(list) = loaded(ui, list, "The keys could not be read.").cloned() else {
+        let Some(list) = loaded(ui, list, UNREADABLE).cloned() else {
             return;
         };
         if list.keys.is_empty() && list.unlisted.is_empty() {
@@ -533,78 +517,26 @@ fn file_needs_passphrase(path: &Path) -> bool {
     path.metadata().is_ok_and(is_small) && own::import_needs_passphrase(path).unwrap_or(false)
 }
 
-fn create(ui: &mut Ui, form: &mut CreateForm, paths: &Paths) -> Action {
+fn create(ui: &mut Ui, form: &mut NewKey, paths: &Paths) -> Action {
     ui.heading("New SSH key");
-    text_field(ui, "File name", &mut form.name, "id_mldsa44_ed25519");
-    text_field(
-        ui,
-        "Comment",
-        &mut form.comment,
-        "For example your email address",
-    );
-    let caption = ui.label("Algorithm");
-    ui.horizontal(|ui| {
-        ComboBox::from_id_salt("ssh-algorithm")
-            .selected_text(form.algorithm.label())
-            .width(220.0)
-            .show_ui(ui, |ui| {
-                for algorithm in SshAlgorithm::ALL {
-                    ui.selectable_value(&mut form.algorithm, *algorithm, algorithm.label());
-                }
-            })
-            .response
-            .labelled_by(caption.id);
-        strength_badge(ui, form.algorithm.strength());
-    });
-    ui.label(RichText::new(form.algorithm.note()).weak());
-    // The note above already says what a post-quantum key needs.
-    let classical = !form.algorithm.strength().is_quantum_safe();
-    if let Some(why) = form.suggested.why(&form.algorithm).filter(|_| classical) {
-        ui.label(why);
-    }
-    if form.algorithm.strength().is_quantum_safe() {
-        ui.checkbox(
-            &mut form.fallback,
-            "Also create an Ed25519 key for older servers",
-        );
-    }
-    form.passphrase.show(ui);
+    form.show(ui);
     let problem = form.problem();
     if let Some(problem) = &problem {
-        ui.label(RichText::new(problem).weak());
+        description(ui, problem);
     }
-    let (cancel, submit) = buttons(ui, "Create key", problem.is_none());
-    if cancel {
-        return Action::Close;
-    }
-    if !submit {
-        return Action::None;
-    }
-    let passphrase = form.passphrase.take();
-    let (name, comment, algorithm) = (form.name.clone(), form.comment.clone(), form.algorithm);
-    let (store, paths) = (KeyStore::new(paths.ssh()), paths.clone());
-    let fallback = form.fallback && algorithm.strength().is_quantum_safe();
-    Action::Run(Task::spawn(ui.ctx(), move || {
-        let create = |name: &str, algorithm| {
-            store
-                .generate(name, algorithm, &comment, passphrase.as_ref())
-                .inspect(|_| record(&paths, "Created an SSH key", name))
-                .map_err(|e| e.to_string())
-        };
-        create(&name, algorithm)?;
-        if !fallback {
-            return Ok(format!("Created {name}."));
+    match buttons(ui, "Create key", problem.is_none()) {
+        (true, _) => Action::Close,
+        (_, true) => {
+            let (request, paths) = (form.take(), paths.clone());
+            Action::Run(Task::spawn(ui.ctx(), move || request.run(&paths)))
         }
-        let second = format!("{name}_fallback");
-        create(&second, SshAlgorithm::Ed25519)
-            .map_err(|e| format!("Created {name}, but not the fallback key: {e}"))?;
-        Ok(format!("Created {name} and {second}."))
-    }))
+        _ => Action::None,
+    }
 }
 
 fn import(ui: &mut Ui, form: &mut ImportForm, paths: &Paths) -> Action {
     ui.heading("Import SSH key");
-    ui.label(RichText::new("You can also drop a key file on the window.").weak());
+    description(ui, "You can also drop a key file on the window.");
     text_field(ui, "Private key file", &mut form.path, "/path/to/key");
     if form.checked.0 != form.path {
         let is_locked = file_needs_passphrase(Path::new(form.path.trim()));
@@ -702,7 +634,7 @@ fn add_to_agent(
                 .suffix(" min"),
         )
         .labelled_by(caption.id);
-        ui.label(RichText::new("0 leaves that to the agent").weak());
+        description(ui, "0 leaves that to the agent");
     });
     match buttons(ui, "Add to agent", !(encrypted && passphrase.is_empty())) {
         (true, _) => Action::Close,
