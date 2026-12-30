@@ -3436,7 +3436,6 @@ dependencies = [
  "km-testkit",
  "md-5",
  "pkcs8",
- "sec1",
  "secrecy",
  "sha1",
  "thiserror 2.0.24",

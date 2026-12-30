@@ -59,6 +59,20 @@ impl Keys {
         self.same(&key.pkcs8, original);
     }
 
+    /// Checks that this is the key in `ec`, in whatever form its point is written,
+    /// and that its curve has a name.
+    fn same_key(&self, pkcs8: &[u8]) {
+        std::fs::write(self.0.path().join("ours.der"), pkcs8).unwrap();
+        let text = |arguments: &[&str]| {
+            let form = ["-conv_form", "uncompressed", "-text", "-noout"];
+            let arguments = [&["ec"], arguments, &form].concat();
+            self.0.run_ok("openssl", &arguments, b"")
+        };
+        let ours = text(&["-inform", "DER", "-in", "ours.der"]);
+        assert_eq!(ours, text(&["-in", "ec"]));
+        assert!(String::from_utf8(ours).unwrap().contains("ASN1 OID"));
+    }
+
     /// Compares through OpenSSL, since an EC key can be written in several ways.
     fn same(&self, pkcs8: &[u8], original: &str) {
         std::fs::write(self.0.path().join("ours.der"), pkcs8).unwrap();
@@ -91,6 +105,35 @@ fn traditional_keys_are_read() {
             keys.check("locked", name, Format::Traditional, true);
         }
     }
+}
+
+/// The `ssh-keygen` of macOS describes the curve by its numbers.
+#[test]
+fn curves_without_a_name_are_recognized() {
+    let Some(keys) = Keys::new() else { return };
+    for curve in ["prime256v1", "secp384r1", "secp521r1"] {
+        keys.openssl(&["ecparam", "-name", curve, "-genkey", "-noout", "-out", "ec"]);
+        for form in ["uncompressed", "compressed"] {
+            let options = ["-param_enc", "explicit", "-conv_form", form];
+            keys.openssl(&[&["ec", "-in", "ec", "-out", "numbers"], &options[..]].concat());
+            let text = keys.read("numbers");
+            assert!(text.contains("BEGIN EC PRIVATE KEY"));
+            keys.same_key(&read_private_key(&text, None).unwrap().pkcs8);
+            keys.openssl(&[
+                "pkcs8", "-topk8", "-nocrypt", "-in", "numbers", "-out", "current",
+            ]);
+            let text = keys.read("current");
+            assert!(text.contains("BEGIN PRIVATE KEY"));
+            keys.same_key(&read_private_key(&text, None).unwrap().pkcs8);
+        }
+    }
+    let other = ["-name", "brainpoolP256r1", "-param_enc", "explicit"];
+    keys.openssl(&[&["ecparam", "-genkey", "-noout", "-out", "ec"], &other[..]].concat());
+    let error = read_private_key(&keys.read("ec"), None).err();
+    assert!(
+        matches!(error, Some(LegacyError::Unsupported(_))),
+        "{error:?}"
+    );
 }
 
 #[test]
