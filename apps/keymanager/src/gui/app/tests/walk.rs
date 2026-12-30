@@ -46,11 +46,18 @@ fn fill(dir: &tempfile::TempDir) {
     std::fs::write(dir.path().join("ssh/config"), config).unwrap();
 }
 
-/// Gives background work the time to finish.
+/// Draws until nothing changes any more. Some work takes long, and some pages
+/// are never at rest, so there is a limit.
 fn settle(harness: &mut Harness<'static, App>) {
     for _ in 0..12 {
         harness.run_steps(1);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        // In this order, because work asks for a new frame before it ends.
+        let is_working = crate::gui::worker::is_working(&harness.ctx);
+        if is_working {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        } else if !harness.ctx.has_requested_repaint() {
+            return;
+        }
     }
 }
 

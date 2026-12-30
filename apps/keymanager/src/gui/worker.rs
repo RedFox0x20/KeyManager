@@ -15,7 +15,13 @@ impl<T: Send + 'static> Task<T> {
     pub fn spawn(ctx: &egui::Context, work: impl FnOnce() -> T + Send + 'static) -> Self {
         let (sender, receiver) = channel();
         let ctx = ctx.clone();
+        #[cfg(test)]
+        let running = Running::new(&ctx);
         std::thread::spawn(move || {
+            // Dropped after the repaint is requested, so that a test never sees
+            // that the work has ended without seeing the request.
+            #[cfg(test)]
+            let _running = running;
             // Dropped last, also when `work` panics, so the window notices.
             let _repaint = RepaintOnDrop(ctx);
             // Sending fails only when the result is no longer wanted.
@@ -46,6 +52,40 @@ impl Drop for RepaintOnDrop {
     fn drop(&mut self) {
         self.0.request_repaint();
     }
+}
+
+/// Counts the work in the background of one window while it exists.
+#[cfg(test)]
+struct Running(Counter);
+
+#[cfg(test)]
+type Counter = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+
+#[cfg(test)]
+impl Running {
+    fn counter(ctx: &egui::Context) -> Counter {
+        let id = egui::Id::unique("work in the background");
+        ctx.data_mut(|data| data.get_temp_mut_or_default::<Counter>(id).clone())
+    }
+
+    fn new(ctx: &egui::Context) -> Self {
+        let counter = Self::counter(ctx);
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+#[cfg(test)]
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Tells whether work that this window started is still running.
+#[cfg(test)]
+pub fn is_working(ctx: &egui::Context) -> bool {
+    Running::counter(ctx).load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
 #[cfg(test)]
