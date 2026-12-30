@@ -134,7 +134,13 @@ mod tests {
         );
         for colors in ALL {
             let file = format!("{folder}{}.svg", name(colors).to_lowercase());
-            let drawing = std::fs::read_to_string(&file).unwrap();
+            let drawing = std::fs::read_to_string(&file).unwrap_or_else(|error| {
+                panic!(
+                    "cannot read {file}: {error}. The drawings of the icon are not part of the \
+                     published crate. Run the tests from the repository: {}",
+                    env!("CARGO_PKG_REPOSITORY")
+                )
+            });
             for color in palette(colors) {
                 let [r, g, b, _] = color.to_array();
                 let hex = format!("\"#{r:02x}{g:02x}{b:02x}\"");
