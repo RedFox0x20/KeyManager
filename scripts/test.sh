@@ -3,9 +3,11 @@
 #
 #   scripts/test.sh [all-features|default|command-line|platform]...
 #
-# Without arguments it runs all suites. The first three cover every set of
-# features the program can have; a new feature needs a suite here and a line in
-# lint.sh. The last is what CI runs on each operating system.
+# The first suite runs every test. The next two are for the other sets of
+# features that the program can have, and leave out the tests for which these
+# make no difference; a new feature needs a suite here and a line in lint.sh.
+# Without arguments these three run. The last is what CI runs on each operating
+# system, and has nothing that the first one lacks.
 #
 # The suites share target/debug/keymanager, so do not run two at the same time
 # unless each has its own CARGO_TARGET_DIR.
@@ -38,12 +40,15 @@ run() {
   fi
 }
 
-[ $# -gt 0 ] || set -- all-features default command-line platform
+# The features change the window and how the program asks questions.
+by_features=(--bins --test cli --test cli_agent --test cli_agent_start --test cli_git --test cli_gpg)
+
+[ $# -gt 0 ] || set -- all-features default command-line
 for suite in "$@"; do
   case $suite in
     all-features) run --workspace --all-features ;;
-    default) run --package keymanager ;;
-    command-line) run --package keymanager --no-default-features ;;
+    default) run --package keymanager "${by_features[@]}" ;;
+    command-line) run --package keymanager --no-default-features "${by_features[@]}" ;;
     platform)
       # Most tools of Git for Windows expect other paths than our programs do.
       [ "${OS-}" != Windows_NT ] || export KM_REQUIRE_INTEROP=0
