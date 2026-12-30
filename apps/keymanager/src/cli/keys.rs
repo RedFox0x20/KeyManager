@@ -21,7 +21,7 @@ use km_ssh::rotation::{
     Identity, KeyTest, Rotation, RotationError, Rotations, Step, remove_old_key, retire,
 };
 use km_ssh::session::{Client, Outcome};
-use km_ssh::store::{KeyEntry, KeyStore, PrivatePart, check_new_name};
+use km_ssh::store::{KeyEntry, KeyStore, check_new_name};
 use secrecy::SecretString;
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -717,7 +717,7 @@ fn rotate(args: &Rotate, cx: &Context) -> Result<Exit> {
             work.update_config(true)?;
         }
     } else if !work.rotation.is_finished() {
-        let unlocked = if work.new.private == PrivatePart::Encrypted {
+        let unlocked = if work.new.private.is_encrypted() {
             if passphrase.is_none() {
                 let text = format!("Passphrase of the SSH key {}: ", work.new.name);
                 passphrase = Some(args.source.existing(&text, cx.batch)?);

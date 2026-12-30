@@ -685,6 +685,34 @@ fn key_added_for_ssh_asks_at_its_first_use_too() {
 }
 
 #[test]
+fn key_in_an_old_format_signs_through_the_agent() {
+    if !have_tools(&["dbus-daemon", "ssh-keygen"]) {
+        return;
+    }
+    let home = Home::start("");
+    std::fs::create_dir_all(home.sandbox.path().join("ssh")).unwrap();
+    let args = "-q -t ecdsa -b 521 -m PEM -N secret -f ssh/old".split(' ');
+    let args: Vec<_> = args.collect();
+    home.sandbox.run_ok("ssh-keygen", &args, b"");
+    let public = home.sandbox.path().join("ssh/old.pub");
+    std::fs::rename(&public, home.sandbox.path().join("elsewhere.pub")).unwrap();
+    let add = "agent add old --approval always --passphrase-file pw";
+    let output = home.command(add).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("keymanager ssh convert old"), "{error}");
+    home.sandbox.write("message", "hello");
+    let mut sign = home.sandbox.command("ssh-keygen");
+    let output = sign
+        .args(["-Y", "sign", "-n", "file", "-f", "elsewhere.pub", "message"])
+        .env("SSH_AUTH_SOCK", home.sandbox.path().join("run/agent.sock"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(home.sandbox.path().join("message.sig").exists());
+}
+
+#[test]
 fn passphrase_for_git_is_typed_once() {
     if !have_tools(&["dbus-daemon", "script"]) {
         return;

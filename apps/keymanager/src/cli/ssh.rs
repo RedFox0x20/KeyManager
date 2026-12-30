@@ -8,22 +8,26 @@ use crate::agent_keys;
 use crate::messages::printable;
 use crate::own;
 use crate::rotation::user_files;
+use crate::ssh_keys;
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use km_core::algorithm::SshAlgorithm;
+use km_core::outdated::Outdated;
 use km_core::settings::Settings;
 use km_platform::paths::Paths;
 use km_ssh::config::{Document, Scope, to_home_manager};
 use km_ssh::config_file::{self, ConfigFile};
+use km_ssh::health::{Unlisted, unlisted_keys};
 use km_ssh::login::Login;
 use km_ssh::server::Account;
 use km_ssh::session::{Client, Outcome};
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart};
 use km_ssh::{agent_client, store, way_back};
+use secrecy::SecretString;
 use serde::Serialize;
 use std::fmt::Write as _;
 use std::io::{IsTerminal, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Debug, Subcommand)]
@@ -33,6 +37,9 @@ pub enum Command {
     /// Create a key pair, post-quantum by default
     Generate(Generate),
     /// Copy a private key into ~/.ssh
+    ///
+    /// A key in an older format, such as `BEGIN RSA PRIVATE KEY`, is stored in the
+    /// current one with the same passphrase. Only this needs the passphrase.
     Import {
         /// The private key to copy
         file: PathBuf,
@@ -42,6 +49,18 @@ pub enum Command {
         /// The key is your own. Otherwise signatures by it count as not verified
         #[arg(long)]
         mine: bool,
+        #[command(flatten)]
+        source: Source,
+    },
+    /// Give a key in an older format the current one, with the same passphrase
+    ///
+    /// Formats such as `BEGIN RSA PRIVATE KEY` protect the passphrase badly. The key
+    /// itself stays the same, so nothing changes for the servers. The original is
+    /// kept in ~/.ssh/backups. A missing public key file is written too.
+    Convert {
+        name: String,
+        #[command(flatten)]
+        source: Source,
     },
     /// Confirm that an imported key is your own, so that its signatures are trusted
     Claim { name: String },
@@ -228,6 +247,10 @@ struct KeyRow<'a> {
     fingerprint: &'a str,
     comment: &'a str,
     private_key: &'static str,
+    /// Whether `ssh convert` has something to do.
+    old_format: bool,
+    /// What should be replaced or converted.
+    outdated: Vec<Outdated>,
     public_key: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     security_key: Option<SecurityKeyRow<'a>>,
@@ -244,8 +267,8 @@ struct SecurityKeyRow<'a> {
 const fn private_state(private: PrivatePart) -> &'static str {
     match private {
         PrivatePart::Missing => "missing",
-        PrivatePart::Encrypted => "encrypted",
-        PrivatePart::Unencrypted => "unencrypted",
+        PrivatePart::Encrypted | PrivatePart::OldFormat { encrypted: true } => "encrypted",
+        PrivatePart::Unencrypted | PrivatePart::OldFormat { encrypted: false } => "unencrypted",
         PrivatePart::Unsupported => "unsupported",
     }
 }
@@ -259,6 +282,8 @@ impl<'a> From<&'a KeyEntry> for KeyRow<'a> {
             fingerprint: &key.fingerprint,
             comment: &key.comment,
             private_key: private_state(key.private),
+            old_format: key.private.is_old(),
+            outdated: ssh_keys::warnings(key),
             public_key: &key.public_key,
             security_key: key.security_key.as_ref().map(|device| SecurityKeyRow {
                 application: &device.application,
@@ -276,6 +301,67 @@ pub fn print_key(key: &KeyEntry, out: &Output) -> Result<()> {
 pub fn print_keys(keys: &[KeyEntry], out: &Output) -> Result<()> {
     let rows: Vec<_> = keys.iter().map(KeyRow::from).collect();
     out.print(rows, &keys.iter().map(describe).collect::<String>())
+}
+
+/// Lists the keys, and those about which only the name is known.
+fn list(keys: &[KeyEntry], unlisted: &[Unlisted], cx: &Context) -> Result<()> {
+    let rows: Vec<_> = keys.iter().map(KeyRow::from).collect();
+    let mut text: String = keys.iter().map(describe).collect();
+    let locked: Vec<_> = unlisted.iter().filter(|k| k.problem.is_none()).collect();
+    if !locked.is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text += "Encrypted in an old format, which has to be converted to show more:\n";
+        text += &lines(&locked, |text, key| {
+            let command = ssh_keys::convert_command(&key.name);
+            writeln!(text, "{:<20} {command}", printable(&key.name))
+        });
+    }
+    cx.out.print(rows, &text)?;
+    for key in keys {
+        warn_about(&key.name, ssh_keys::warnings(key), cx);
+    }
+    for key in unlisted {
+        match &key.problem {
+            None => warn_about(&key.name, [ssh_keys::locked(&key.name)], cx),
+            Some(problem) => cx.message(&format!("{}: {problem}", key.name)),
+        }
+    }
+    Ok(())
+}
+
+fn warn_about(name: &str, warnings: impl IntoIterator<Item = Outdated>, cx: &Context) {
+    for warning in warnings {
+        cx.message(&format!("{name}: {warning}"));
+    }
+}
+
+/// Tells what is outdated about a key that is about to be used.
+pub fn warn(keys: &KeyStore, name: &str, cx: &Context) {
+    warn_about(name, ssh_keys::warnings_for(keys, name), cx);
+}
+
+/// Asks for the passphrase of a key if it has one, after telling what is outdated
+/// about the key.
+pub fn key_passphrase(name: &str, source: &Source, cx: &Context) -> Result<Option<SecretString>> {
+    let keys = KeyStore::new(cx.paths.ssh());
+    let private = keys.private_part(name)?;
+    warn(&keys, name, cx);
+    ask_for(name, private, source, cx)
+}
+
+fn ask_for(
+    name: &str,
+    private: PrivatePart,
+    source: &Source,
+    cx: &Context,
+) -> Result<Option<SecretString>> {
+    if !private.is_encrypted() {
+        return Ok(None);
+    }
+    let question = format!("Passphrase of the SSH key {}: ", printable(name));
+    source.existing(&question, cx.batch).map(Some)
 }
 
 fn describe(key: &KeyEntry) -> String {
@@ -314,10 +400,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
     let keys = KeyStore::new(cx.paths.ssh());
     let out = &cx.out;
     match command {
-        Command::List => {
-            let list = keys.list()?;
-            print_keys(&list, out)?;
-        }
+        Command::List => list(&keys.list()?, &unlisted_keys(cx.paths.ssh())?, cx)?,
         Command::Generate(args) => {
             // Checked before asking for a passphrase twice.
             store::check_new_name(&args.name)?;
@@ -334,17 +417,13 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             record(&cx.paths, "Created an SSH key", &key.name);
             print_key(&key, out)?;
         }
-        Command::Import { file, name, mine } => {
-            let key = own::import_ssh(&cx.paths, file, name)?;
-            record(&cx.paths, "Imported an SSH key", &key.name);
-            let known = own::is_own_ssh(&cx.paths, &key.fingerprint);
-            if !known && (*mine || cx.is_mine(&key.name)?) {
-                own::claim_ssh(&cx.paths, &key.fingerprint)?;
-            } else if !known {
-                cx.message(&format!("{} is not verified. {}", key.name, own::SSH_HINT));
-            }
-            print_key(&key, out)?;
-        }
+        Command::Import {
+            file,
+            name,
+            mine,
+            source,
+        } => import(file, name, *mine, source, cx)?,
+        Command::Convert { name, source } => convert(name, source, &keys, cx)?,
         Command::Claim { name } => {
             let key = keys.get(name)?;
             if key.private == PrivatePart::Missing {
@@ -364,18 +443,22 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             new_passphrase_file,
             no_passphrase,
         } => {
-            let old = match keys.get(name)?.private {
-                PrivatePart::Encrypted => Some(source.existing("Current passphrase: ", cx.batch)?),
-                _ => None,
+            let old = if keys.private_part(name)?.is_encrypted() {
+                let name = printable(name);
+                let question = format!("Current passphrase of the SSH key {name}: ");
+                Some(source.existing(&question, cx.batch)?)
+            } else {
+                None
             };
             let new = match new_passphrase_file {
                 _ if *no_passphrase => None,
                 Some(file) => Some(passphrase::read_file(file)?),
                 None => Some(passphrase::ask_new(cx.batch)?),
             };
-            keys.change_passphrase(name, old.as_ref(), new.as_ref())?;
+            let original = keys.change_passphrase(name, old.as_ref(), new.as_ref())?;
             record(&cx.paths, "Changed a passphrase", name);
-            cx.message("Passphrase changed.");
+            cx.message(&ssh_keys::changed_passphrase(name, original.as_deref()));
+            warn(&keys, name, cx);
         }
         Command::Delete { name } => {
             let key = keys.get(name)?;
@@ -403,6 +486,54 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Config(command) => config(command, cx)?,
     }
     Ok(Exit::Success)
+}
+
+/// Copies a key into the folder of SSH.
+fn import(file: &Path, name: &str, mine: bool, source: &Source, cx: &Context) -> Result<()> {
+    let is_locked = own::import_needs_passphrase(file)?;
+    let secret = if is_locked {
+        // Checked before asking.
+        KeyStore::new(cx.paths.ssh()).check_new(name)?;
+        let question = format!("Passphrase of the SSH key in {}: ", file.display());
+        Some(source.existing(&question, cx.batch)?)
+    } else {
+        None
+    };
+    let key = own::import_ssh(&cx.paths, file, name, secret.as_ref())?;
+    record(&cx.paths, "Imported an SSH key", &key.name);
+    let known = own::is_own_ssh(&cx.paths, &key.fingerprint);
+    if !known && (mine || cx.is_mine(&key.name)?) {
+        own::claim_ssh(&cx.paths, &key.fingerprint)?;
+    } else if !known {
+        cx.message(&format!("{} is not verified. {}", key.name, own::SSH_HINT));
+    }
+    print_key(&key, &cx.out)?;
+    if is_locked {
+        cx.message(&format!(
+            "The copy has the current format. {} still has the old protection, so delete it when \
+             you no longer need it.",
+            file.display()
+        ));
+    }
+    warn_about(&key.name, ssh_keys::warnings(&key), cx);
+    Ok(())
+}
+
+/// Gives a key the current format, and shows it.
+fn convert(name: &str, source: &Source, keys: &KeyStore, cx: &Context) -> Result<()> {
+    let private = keys.private_part(name)?;
+    let secret = if private.is_old() {
+        ask_for(name, private, source, cx)?
+    } else {
+        None
+    };
+    match ssh_keys::convert(&cx.paths, name, secret.as_ref())? {
+        Some(message) => cx.message(&message),
+        None => cx.message(&format!("{name} has the current format already.")),
+    }
+    print_key(&keys.get(name)?, &cx.out)?;
+    warn(keys, name, cx);
+    Ok(())
 }
 
 fn agent(command: &Agent, keys: &KeyStore, cx: &Context) -> Result<()> {
@@ -433,10 +564,7 @@ fn agent(command: &Agent, keys: &KeyStore, cx: &Context) -> Result<()> {
             lifetime,
             source,
         } => {
-            let secret = match keys.get(name)?.private {
-                PrivatePart::Encrypted => Some(source.existing("Passphrase: ", cx.batch)?),
-                _ => None,
-            };
+            let secret = key_passphrase(name, source, cx)?;
             let lifetime = lifetime.map(|minutes| Duration::from_secs(minutes * 60));
             let warning = agent_keys::add_ssh_in_use(&cx.paths, name, secret.as_ref(), lifetime)?;
             record(&cx.paths, "Added a key to the SSH agent", name);
@@ -576,6 +704,7 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
         } => {
             let client = client.with_port(*port);
             let key = keys.get(key)?;
+            warn_about(&key.name, ssh_keys::warnings(&key), cx);
             let result = deploy(&client, host, &key, *both_ways, cx);
             if let Err(error) = &result
                 && *wait
@@ -703,11 +832,21 @@ fn let_in(login: &Login, host: &str, cx: &Context) -> Result<bool> {
 /// Deletes a key, and returns a message about what is left.
 pub fn delete_key(paths: &Paths, key: &KeyEntry) -> Result<String> {
     let name = &key.name;
-    let Some(target) = KeyStore::new(paths.ssh()).delete(name)? else {
+    let store = KeyStore::new(paths.ssh());
+    let Some(target) = store.delete(name)? else {
         // First, so that it is noted even if the rest fails.
         record(paths, "Deleted an SSH key", name);
         own::forget_ssh(paths, &key.fingerprint)?;
-        return Ok(format!("Deleted {name}."));
+        let mut text = format!("Deleted {name}.");
+        for original in store.originals(name) {
+            // Writing to a string cannot fail.
+            let _ = write!(
+                text,
+                " A copy from before its conversion is still in {}.",
+                original.display()
+            );
+        }
+        return Ok(text);
     };
     // Whether the key is confirmed stays known, because it still exists.
     record(paths, "Deleted a link to an SSH key", name);

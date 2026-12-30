@@ -696,3 +696,45 @@ fn key_with_a_space_in_its_name_is_replaced() {
     assert!(home.file("ssh/retired/my 50% key").exists());
     home.ok("ssh host test test");
 }
+
+#[test]
+fn health_names_the_command_for_an_old_file() {
+    if !have_tools(&["ssh-keygen"]) {
+        return;
+    }
+    let home = Home::new();
+    std::fs::create_dir(home.file("ssh")).unwrap();
+    let sandbox = km_testkit::Sandbox::new();
+    let args = "-q -t rsa -b 1024 -m PEM -N secret -f made".split(' ');
+    sandbox.run_ok("ssh-keygen", &args.collect::<Vec<_>>(), b"");
+    for (from, to) in [
+        ("made", "ssh/my key"),
+        ("made", "ssh/other"),
+        ("made.pub", "ssh/other.pub"),
+    ] {
+        std::fs::copy(sandbox.path().join(from), home.file(to)).unwrap();
+    }
+    let output = home.run("--json keys health");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let findings = json["data"].as_array().unwrap();
+    let command = |subject: &str, check: &str| {
+        let mut all = findings.iter();
+        let found = all
+            .find(|f| f["subject"] == subject && f["check"] == check)
+            .unwrap();
+        assert_eq!(found["severity"], "serious");
+        found["command"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(
+        command("my key", "old-format"),
+        "keymanager ssh convert 'my key'"
+    );
+    assert_eq!(
+        command("other", "old-format"),
+        "keymanager ssh convert other"
+    );
+    assert_eq!(
+        command("other", "weak-algorithm"),
+        "keymanager keys rotate other"
+    );
+}

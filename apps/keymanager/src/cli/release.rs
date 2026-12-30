@@ -23,7 +23,6 @@ use km_files::release::State;
 use km_hardware::fido::Prompts;
 use km_pgp::message::Signer;
 use km_pgp::store::{KeyStore, SecretPart};
-use km_ssh::store::PrivatePart as SshPrivatePart;
 use secrecy::SecretString;
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -146,9 +145,11 @@ fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
     }
     if let Some(name) = &args.ssh_key {
         let keys = km_ssh::store::KeyStore::new(cx.paths.ssh());
-        let secret = match keys.get(name)?.private {
-            SshPrivatePart::Encrypted => passphrase(name)?,
-            _ => None,
+        super::ssh::warn(&keys, name, cx);
+        let secret = if keys.private_part(name)?.is_encrypted() {
+            passphrase(&format!("the SSH key {name}"))?
+        } else {
+            None
         };
         signers.push(ReleaseSigner::ssh(
             keys.load(name, secret.as_ref())?,

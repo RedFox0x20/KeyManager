@@ -276,9 +276,117 @@ fn text(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
+/// A home with the encrypted RSA key `old` in the format of older versions of
+/// OpenSSH, and its public key.
+fn home_with_old_key() -> (Home, String) {
+    let home = Home::new();
+    std::fs::create_dir(home.file("ssh")).unwrap();
+    std::fs::write(home.file("pw"), "secret\n").unwrap();
+    let sandbox = Sandbox::new();
+    let args = "-q -t rsa -b 2048 -m PEM -N secret -C me -f made".split(' ');
+    sandbox.run_ok("ssh-keygen", &args.collect::<Vec<_>>(), b"");
+    std::fs::copy(sandbox.path().join("made"), home.file("ssh/old")).unwrap();
+    let public = std::fs::read_to_string(sandbox.path().join("made.pub")).unwrap();
+    (home, public)
+}
+
 /// Algorithm and key, without the comment.
 fn blob(line: &str) -> Vec<&str> {
     line.split_whitespace().take(2).collect()
+}
+
+#[test]
+fn old_key_without_public_file_is_shown_and_converted() {
+    if !have_tools(&["ssh-keygen"]) {
+        return;
+    }
+    let (home, public) = home_with_old_key();
+    let original = std::fs::read(home.file("ssh/old")).unwrap();
+    let list = home.run("ssh list");
+    assert!(list.status.success(), "{list:?}");
+    let (shown, messages) = (text(list.stdout), text(list.stderr));
+    assert!(shown.contains("keymanager ssh convert old"), "{shown}");
+    assert!(
+        messages.contains("WARNING: outdated and insecure"),
+        "{messages}"
+    );
+    // What needs the public key says how to get it.
+    let output = home.run("ssh public old");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(home.run("--batch ssh convert old").status.code(), Some(5));
+
+    let output = home.run("--json ssh convert old --passphrase-file pw");
+    assert!(output.status.success(), "{output:?}");
+    let messages = text(output.stderr);
+    assert!(messages.contains("ssh/backups/old."), "{messages}");
+    assert!(
+        messages.contains("keymanager keys rotate old"),
+        "{messages}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let key = &json["data"];
+    assert_eq!(key["private_key"], "encrypted");
+    assert_eq!(key["old_format"], false);
+    assert_eq!(key["outdated"][0]["urgency"], "aging");
+    assert_eq!(blob(&home.ok("ssh public old")), blob(&public));
+    let kept: Vec<_> = std::fs::read_dir(home.file("ssh/backups"))
+        .unwrap()
+        .collect();
+    assert_eq!(kept.len(), 1);
+    let kept = kept[0].as_ref().unwrap().path();
+    assert_eq!(std::fs::read(kept).unwrap(), original);
+    // Again, there is nothing to do, which is no failure.
+    home.ok("ssh convert old");
+    let output = home.run("ssh delete old --yes");
+    assert!(text(output.stderr).contains("ssh/backups/old."));
+}
+
+#[cfg(unix)]
+#[test]
+fn old_key_is_used_without_converting_it() {
+    if !have_tools(&["ssh-keygen", "ssh-agent"]) {
+        return;
+    }
+    let (home, public) = home_with_old_key();
+    let before = std::fs::read(home.file("ssh/old")).unwrap();
+    std::fs::write(home.file("note"), "hello").unwrap();
+    let agent = Agent::start();
+    for has_public in [false, true] {
+        if has_public {
+            std::fs::write(home.file("ssh/old.pub"), &public).unwrap();
+        }
+        let output = home.run("sign note --ssh-key old --passphrase-file pw --force");
+        assert!(output.status.success(), "{output:?}");
+        assert!(text(output.stderr).contains("keymanager ssh convert old"));
+        let sandbox = Sandbox::new();
+        sandbox.write("allowed", format!("me {public}"));
+        std::fs::copy(home.file("note.sig"), sandbox.path().join("note.sig")).unwrap();
+        let args = "-Y verify -n file -f allowed -I me -s note.sig".split(' ');
+        sandbox.run_ok("ssh-keygen", &args.collect::<Vec<_>>(), b"hello");
+
+        let mut add = home.command("ssh agent add old --passphrase-file pw");
+        let output = add.env("SSH_AUTH_SOCK", agent.socket()).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let mut list = home.command("ssh agent list");
+        let output = list.env("SSH_AUTH_SOCK", agent.socket()).output().unwrap();
+        assert!(text(output.stdout).starts_with("ssh-rsa "));
+    }
+    home.ok("release sign note --ssh-key old --passphrase-file pw --force");
+    assert_eq!(std::fs::read(home.file("ssh/old")).unwrap(), before);
+}
+
+#[test]
+fn old_key_is_imported_in_the_current_format() {
+    if !have_tools(&["ssh-keygen"]) {
+        return;
+    }
+    let (home, public) = home_with_old_key();
+    let output = home.run("--batch ssh import ssh/old --name copy");
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    home.ok("ssh import ssh/old --name copy --passphrase-file pw");
+    assert_eq!(blob(&home.ok("ssh public copy")), blob(&public));
+    let copy = std::fs::read_to_string(home.file("ssh/copy")).unwrap();
+    assert!(copy.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
 }
 
 #[cfg(unix)]

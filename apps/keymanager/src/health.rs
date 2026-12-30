@@ -4,17 +4,20 @@ use crate::activity::BACKED_UP;
 use crate::dates;
 use crate::files::{age_keys, minisign_keys};
 use crate::messages::printable;
-use crate::ssh_keys::word;
+use crate::ssh_keys::{convert_command, word};
 use anyhow::Result;
 use km_core::activity::Log;
 use km_core::algorithm::Strength;
+use km_core::outdated::{Outdated, Urgency};
 use km_files::{Damaged, PrivatePart as FileKey};
 use km_pgp::info::{Status, rsa_bits};
 use km_pgp::store::{KeyEntry as PgpKey, KeyStore as PgpStore, SecretPart};
 use km_platform::fs::{is_exposed, make_private};
 use km_platform::paths::Paths;
 use km_ssh::authority::{Authorities, Certificate as SshCertificate};
-use km_ssh::health::{Files, PublicFile, examine, restore_public_file, unlisted_keys};
+use km_ssh::health::{
+    Files, PublicFile, examine, old_algorithm, old_file, restore_public_file, unlisted_keys,
+};
 use km_ssh::store::{KeyEntry as SshKey, KeyStore as SshStore, PrivatePart};
 use km_x509::manage::request_of;
 use km_x509::store::{Entry as CertificateEntry, PrivatePart as CertificateKey, Store};
@@ -207,6 +210,15 @@ impl Findings<'_> {
         self.add(Severity::Serious, "damaged", problem, solution);
     }
 
+    /// Mentions something old, with its own words.
+    fn outdated(&mut self, check: &'static str, old: &Outdated) {
+        let solution = Solution {
+            text: old.advice.clone(),
+            command: old.command.clone(),
+        };
+        self.add(severity(old), check, &old.what, solution);
+    }
+
     fn rsa(&mut self, bits: usize, solution: impl Into<Solution>) {
         let (severity, text) = if bits < BROKEN_RSA {
             (Severity::Serious, "can be broken")
@@ -275,8 +287,9 @@ fn ssh_keys(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> {
             format!("keymanager keys rotate {}", word(&key.name)),
         );
         let files = examine(&key);
-        ssh_key(&key, &files, &replace, &mut findings);
-        if key.private == PrivatePart::Unencrypted {
+        let convert = convert_command(&key.name);
+        ssh_key(&key, &files, &replace, convert, &mut findings);
+        if key.private.is_usable() && !key.private.is_encrypted() {
             let problem = "It has no passphrase. Anyone who copies the file can use it.";
             let solution = Solution::command(
                 "Add a passphrase.",
@@ -289,19 +302,20 @@ fn ssh_keys(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> {
             ssh_certificate(certificate, &key, now, &mut findings);
         }
     }
-    for name in unlisted_keys(paths.ssh())? {
+    for key in unlisted_keys(paths.ssh())? {
+        let name = key.name;
         let mut findings = Findings {
             list,
             area: Area::Ssh,
             subject: name.clone(),
         };
-        let problem = "It is in an older format and its public key file is missing, so it cannot \
-                       be checked.";
-        let solution = Solution::command(
-            "Convert it, in the folder of the key.",
-            format!("ssh-keygen -p -f {}", word(&name)),
-        );
-        findings.add(Severity::Warning, "old-format", problem, solution);
+        if let Some(problem) = key.problem {
+            let problem = format!("It cannot be read: {problem}.");
+            let solution = "Restore it from a backup. If it is a DSA key, replace it.";
+            findings.add(Severity::Warning, "unreadable", problem, solution);
+        } else {
+            findings.outdated("old-format", &crate::ssh_keys::locked(&name));
+        }
         let path = paths.ssh().join(&name);
         if is_exposed(&path).unwrap_or(false) {
             findings.exposed(path);
@@ -311,19 +325,24 @@ fn ssh_keys(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> {
 }
 
 /// What concerns user keys and authorities alike.
-fn ssh_key(key: &SshKey, files: &Files, replace: &Solution, findings: &mut Findings<'_>) {
+fn ssh_key(
+    key: &SshKey,
+    files: &Files,
+    replace: &Solution,
+    convert: String,
+    findings: &mut Findings<'_>,
+) {
     if files.exposed {
         findings.exposed(key.path.clone());
     }
-    if files.obsolete {
-        let problem = "DSA is broken, and OpenSSH no longer supports it.";
-        findings.add(
-            Severity::Serious,
-            "weak-algorithm",
-            problem,
-            replace.clone(),
-        );
-    } else if key.strength == Some(Strength::Classical) {
+    let old = old_algorithm(key);
+    if let Some(old) = &old {
+        // How to replace it depends on what it is used for.
+        findings.add(severity(old), "weak-algorithm", &old.what, replace.clone());
+    }
+    // Whoever has to replace the key today needs no word about the future.
+    let is_broken = old.is_some_and(|old| old.urgency == Urgency::Insecure);
+    if !is_broken && key.strength == Some(Strength::Classical) {
         let problem = "Not post-quantum. A future quantum computer could imitate you, but what you \
                        do today stays safe.";
         findings.add(
@@ -333,16 +352,15 @@ fn ssh_key(key: &SshKey, files: &Files, replace: &Solution, findings: &mut Findi
             replace.clone(),
         );
     }
-    if let Some(bits) = files.rsa_bits {
-        findings.rsa(bits as usize, replace.clone());
+    if key.private.is_old() {
+        findings.outdated("old-format", &old_file(&key.path).with_command(convert));
     }
-    if key.private == PrivatePart::Unsupported {
-        let problem = "It is in an older format with weak protection of the passphrase.";
-        let solution = Solution::command(
-            "Convert it.",
-            format!("ssh-keygen -p -f {}", word(&key.path.display().to_string())),
-        );
-        findings.add(Severity::Warning, "old-format", problem, solution);
+}
+
+const fn severity(old: &Outdated) -> Severity {
+    match old.urgency {
+        Urgency::Insecure => Severity::Serious,
+        Urgency::Aging => Severity::Warning,
     }
 }
 
@@ -392,9 +410,10 @@ fn ssh_authorities(paths: &Paths, list: &mut Vec<Finding>) -> Result<()> {
             &authority.key,
             &examine(&authority.key),
             &replace,
+            format!("keymanager ssh-ca passwd {}", authority.name),
             &mut findings,
         );
-        if authority.key.private == PrivatePart::Unencrypted {
+        if authority.key.private.is_usable() && !authority.key.private.is_encrypted() {
             let problem = "It has no passphrase. Anyone who copies the file can log in to every \
                            server that trusts it.";
             let solution = Solution::command(

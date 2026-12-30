@@ -1,9 +1,19 @@
-//! Creating SSH key pairs.
+//! Creating SSH key pairs, and reading private keys.
 
 use crate::store::{algorithm_name, strength};
 use km_core::algorithm::{SshAlgorithm, Strength};
+use km_legacy::LegacyError;
+use pkcs8::{DecodePrivateKey, ObjectIdentifier, PrivateKeyInfoRef};
 use secrecy::{ExposeSecret, SecretString};
+use ssh_key::private::{EcdsaKeypair, Ed25519Keypair, KeypairData, RsaKeypair};
 use ssh_key::{Algorithm, EcdsaCurve, HashAlg, PrivateKey, PublicKey};
+
+const RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+const EC: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+const ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+const P256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+const P384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
+const P521: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
 
 /// An SSH key operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -20,6 +30,19 @@ pub enum KeyError {
     /// The key is malformed, or the operation is not possible with it.
     #[error("SSH key error: {0}")]
     Key(#[from] ssh_key::Error),
+    /// The key is in an older format, and SSH cannot use it.
+    #[error("SSH key error: {0}")]
+    Old(LegacyError),
+}
+
+impl From<LegacyError> for KeyError {
+    fn from(error: LegacyError) -> Self {
+        match error {
+            LegacyError::PassphraseNeeded => Self::PassphraseNeeded,
+            LegacyError::WrongPassphrase => Self::WrongPassphrase,
+            error => Self::Old(error),
+        }
+    }
 }
 
 const fn wire_algorithm(algorithm: SshAlgorithm) -> Algorithm {
@@ -63,13 +86,18 @@ pub fn protect(key: PrivateKey, passphrase: Option<&SecretString>) -> Result<Pri
     }
 }
 
-/// Reads a private key and decrypts it if necessary.
+/// Reads a private key and decrypts it if necessary. It may also have one of the
+/// formats that OpenSSH wrote before its own, and that OpenSSL writes.
 ///
 /// # Errors
-/// Fails when the text is not an OpenSSH private key, or the passphrase is
+/// Fails when the text is not a private key for SSH, or the passphrase is
 /// missing or wrong.
 pub fn unlock(text: &[u8], passphrase: Option<&SecretString>) -> Result<PrivateKey, KeyError> {
-    let key = PrivateKey::from_openssh(text)?;
+    let key = match PrivateKey::from_openssh(text) {
+        Ok(key) => key,
+        Err(_) if is_old(text) => return read_old(text, passphrase),
+        Err(error) => return Err(error.into()),
+    };
     if !key.is_encrypted() {
         return Ok(key);
     }
@@ -80,13 +108,99 @@ pub fn unlock(text: &[u8], passphrase: Option<&SecretString>) -> Result<PrivateK
         .map_err(|_| KeyError::WrongPassphrase)
 }
 
-/// Fingerprint of a private key, as the list of keys shows it. The passphrase
-/// is not needed.
+/// Reads a private key as it is to be stored: one in an older format gets the
+/// current one, protected by the same passphrase.
 ///
 /// # Errors
-/// Fails when the text is not an OpenSSH private key.
-pub fn fingerprint(text: &[u8]) -> Result<String, KeyError> {
-    let key = PrivateKey::from_openssh(text)?;
+/// Fails when the text is not a private key for SSH. For older formats also when a
+/// passphrase that is needed is missing or wrong.
+pub fn current(text: &[u8], passphrase: Option<&SecretString>) -> Result<PrivateKey, KeyError> {
+    match PrivateKey::from_openssh(text) {
+        Ok(key) => Ok(key),
+        Err(_) if needs_passphrase(text) => protect(unlock(text, passphrase)?, passphrase),
+        Err(_) => unlock(text, None),
+    }
+}
+
+/// Whether nothing can be told about a private key before it is unlocked, since it
+/// is encrypted in an older format.
+#[must_use]
+pub fn needs_passphrase(text: &[u8]) -> bool {
+    std::str::from_utf8(text)
+        .ok()
+        .and_then(km_legacy::describe)
+        .is_some_and(|key| key.encrypted)
+}
+
+/// Whether the text is a private key in an older format than that of OpenSSH.
+#[must_use]
+pub fn is_old(text: &[u8]) -> bool {
+    std::str::from_utf8(text).is_ok_and(|text| km_legacy::describe(text).is_some())
+}
+
+/// Reads a private key in an older format.
+fn read_old(text: &[u8], passphrase: Option<&SecretString>) -> Result<PrivateKey, KeyError> {
+    let text = std::str::from_utf8(text).map_err(|_| LegacyError::NotFound)?;
+    let old = km_legacy::read_private_key(text, passphrase)?;
+    let damaged = |_: pkcs8::Error| KeyError::Old(LegacyError::Damaged);
+    let der = old.pkcs8.as_slice();
+    let algorithm = PrivateKeyInfoRef::try_from(der)
+        .map_err(|_| LegacyError::Damaged)?
+        .algorithm;
+    let curve = || algorithm.parameters_oid().map_err(|_| LegacyError::Damaged);
+    let data = match algorithm.oid {
+        RSA => {
+            let key = rsa::PrivateKey::from_pkcs8_der(der).map_err(damaged)?;
+            KeypairData::Rsa(RsaKeypair::try_from(&key)?)
+        }
+        ED25519 => {
+            let key = ed25519_dalek::SigningKey::from_pkcs8_der(der).map_err(damaged)?;
+            KeypairData::Ed25519(Ed25519Keypair::from(&key))
+        }
+        EC => KeypairData::Ecdsa(match curve()? {
+            P256 => {
+                let key = p256::SecretKey::from_pkcs8_der(der).map_err(damaged)?;
+                EcdsaKeypair::NistP256 {
+                    public: key.public_key().into(),
+                    private: key.into(),
+                }
+            }
+            P384 => {
+                let key = p384::SecretKey::from_pkcs8_der(der).map_err(damaged)?;
+                EcdsaKeypair::NistP384 {
+                    public: key.public_key().into(),
+                    private: key.into(),
+                }
+            }
+            P521 => {
+                let key = p521::SecretKey::from_pkcs8_der(der).map_err(damaged)?;
+                EcdsaKeypair::NistP521 {
+                    public: key.public_key().into(),
+                    private: key.into(),
+                }
+            }
+            _ => return Err(unsupported("a curve that SSH does not know")),
+        }),
+        _ => return Err(unsupported("an algorithm that SSH does not know")),
+    };
+    Ok(PrivateKey::new(data, "")?)
+}
+
+fn unsupported(what: &str) -> KeyError {
+    KeyError::Old(LegacyError::Unsupported(what.to_owned()))
+}
+
+/// Fingerprint of a private key, as the list of keys shows it. The passphrase is
+/// needed only for older formats, which say nothing without it.
+///
+/// # Errors
+/// Fails when the text is not a private key for SSH, or when a passphrase that is
+/// needed is missing or wrong.
+pub fn fingerprint(text: &[u8], passphrase: Option<&SecretString>) -> Result<String, KeyError> {
+    let key = match PrivateKey::from_openssh(text) {
+        Ok(key) => key,
+        Err(_) => unlock(text, passphrase)?,
+    };
     Ok(key.fingerprint(HashAlg::Sha256).to_string())
 }
 

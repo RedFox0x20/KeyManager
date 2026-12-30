@@ -12,7 +12,7 @@ use km_ssh::rotation::{
     HostsWithKey, Identity, RotationError, Rotations, Step, hosts_with_key, remove_old_key, retire,
 };
 use km_ssh::session::{Client, Outcome, TestReport};
-use km_ssh::store::{KeyEntry, KeyStore};
+use km_ssh::store::{KeyEntry, KeyStore, PrivatePart};
 use km_testkit::{Sandbox, find_tool, have_tools};
 use secrecy::SecretString;
 use std::io::Write as _;
@@ -462,4 +462,29 @@ fn a_key_is_replaced_without_losing_access() {
 
     let retired = retire(&old).unwrap();
     assert!(retired.exists() && !old.path.exists());
+}
+
+#[test]
+fn authority_with_a_key_in_an_old_format_works() {
+    if !have_tools(&["ssh-keygen"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let authorities = Authorities::new(sandbox.path().join("ca"));
+    authorities
+        .create("work", SshAlgorithm::Ed25519, None)
+        .unwrap();
+    let key = authorities.get("work").unwrap().key;
+    let made = "-q -t ecdsa -b 384 -m PEM -N secret -f made".split(' ');
+    sandbox.run_ok("ssh-keygen", &made.collect::<Vec<_>>(), b"");
+    for (from, to) in [("made", ""), ("made.pub", ".pub")] {
+        let to = format!("{}{to}", key.path.display());
+        std::fs::copy(sandbox.path().join(from), to).unwrap();
+    }
+    assert!(authorities.get("work").unwrap().key.private.is_old());
+    let secret = SecretString::from("secret");
+    let kept = authorities.change_passphrase("work", Some(&secret), Some(&secret));
+    assert!(kept.unwrap().is_some());
+    let key = authorities.get("work").unwrap().key;
+    assert_eq!(key.private, PrivatePart::Encrypted);
 }

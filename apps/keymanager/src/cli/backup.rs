@@ -73,6 +73,9 @@ pub enum Command {
         /// Replace the file if it exists
         #[arg(long)]
         force: bool,
+        // Only for an SSH key in an older format that goes to ~/.ssh.
+        #[command(flatten)]
+        source: Source,
     },
     /// Explain how to open a backup without this program
     Explain,
@@ -490,11 +493,20 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             file,
             output,
             force,
+            source,
         } => {
             let typed = read(file)?;
             if let Some(path) = output.as_deref().filter(|path| *path != Path::new("-")) {
                 refuse_same(file, path)?;
-                if backups::type_in(&cx.paths, &typed, path, *force)? {
+                let save = |secret| backups::type_in(&cx.paths, &typed, path, *force, secret);
+                let is_doubtful = match save(None) {
+                    Err(error) if backups::needs_passphrase(&error) => {
+                        let question = "Passphrase of the SSH key on the page: ";
+                        save(Some(&source.existing(question, cx.batch)?))
+                    }
+                    result => result,
+                }?;
+                if is_doubtful {
                     cx.message(&format!("The key is not verified. {SSH_HINT}"));
                 }
                 cx.out.path(path)?;

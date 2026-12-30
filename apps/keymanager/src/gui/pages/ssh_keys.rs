@@ -1,5 +1,6 @@
 //! SSH keys: list, create, import, protect and delete.
 
+use super::parts::warnings;
 use super::{Page, Shared, finish_work};
 use crate::activity::record;
 use crate::agent_keys::add_ssh_in_use;
@@ -13,11 +14,15 @@ use crate::gui::widgets::{
 use crate::gui::worker::{Task, Work};
 use crate::own;
 use crate::rotation::free_name;
+use crate::ssh_keys;
 use egui::{ComboBox, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::SshAlgorithm;
+use km_core::outdated::Outdated;
 use km_platform::paths::Paths;
+use km_ssh::health::{Unlisted, unlisted_keys};
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart, check_new_name};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -50,12 +55,24 @@ impl CreateForm {
     }
 }
 
+#[derive(Default)]
+struct ImportForm {
+    path: String,
+    name: String,
+    mine: bool,
+    /// The path that was looked at last, and whether the key there needs its
+    /// passphrase.
+    checked: (String, bool),
+    passphrase: SecretInput,
+}
+
 enum Dialog {
     Create(CreateForm),
-    Import {
-        path: String,
+    Import(ImportForm),
+    Convert {
         name: String,
-        mine: bool,
+        encrypted: bool,
+        passphrase: SecretInput,
     },
     Claim(KeyEntry),
     Passphrase {
@@ -77,9 +94,29 @@ enum Dialog {
     },
 }
 
+/// What is in the folder of SSH.
+#[derive(Clone, Default)]
+struct Listing {
+    keys: Vec<KeyEntry>,
+    /// What is outdated about the keys, by name.
+    warnings: HashMap<String, Vec<Outdated>>,
+    unlisted: Vec<Unlisted>,
+}
+
+fn load(paths: &Paths) -> Result<Listing, String> {
+    let message = |error: km_ssh::store::StoreError| error.to_string();
+    let keys = KeyStore::new(paths.ssh()).list().map_err(message)?;
+    let warnings = |key: &KeyEntry| (key.name.clone(), ssh_keys::warnings(key));
+    Ok(Listing {
+        warnings: keys.iter().map(warnings).collect(),
+        unlisted: unlisted_keys(paths.ssh()).map_err(message)?,
+        keys,
+    })
+}
+
 #[derive(Default)]
 pub struct SshKeys {
-    list: Option<Task<Result<Vec<KeyEntry>, String>>>,
+    list: Option<Task<Result<Listing, String>>>,
     search: String,
     selected: Option<String>,
     dialog: Option<Dialog>,
@@ -90,12 +127,12 @@ impl SshKeys {
     /// Names of the keys that can be offered for deployment.
     pub fn loaded(&mut self, ui: &Ui, shared: &Shared) -> &[KeyEntry] {
         let list = self.list.get_or_insert_with(|| {
-            let store = KeyStore::new(shared.paths.ssh());
-            Task::spawn(ui.ctx(), move || store.list().map_err(|e| e.to_string()))
+            let paths = shared.paths.clone();
+            Task::spawn(ui.ctx(), move || load(&paths))
         });
         list.poll();
         match list {
-            Task::Done(Ok(keys)) => keys,
+            Task::Done(Ok(list)) => &list.keys,
             _ => &[],
         }
     }
@@ -156,8 +193,8 @@ impl SshKeys {
 
     fn table(&mut self, ui: &mut Ui, shared: &mut Shared) {
         self.loaded(ui, shared);
-        let keys = match &self.list {
-            Some(Task::Done(Ok(keys))) => keys.clone(),
+        let list = match &self.list {
+            Some(Task::Done(Ok(list))) => list.clone(),
             Some(Task::Done(Err(error))) => {
                 ui.label(error);
                 return;
@@ -171,22 +208,55 @@ impl SshKeys {
                 return;
             }
         };
-        if keys.is_empty() {
+        self.unlisted(ui, &list.unlisted);
+        if list.keys.is_empty() && list.unlisted.is_empty() {
             card(ui, "No SSH keys yet", |ui| {
                 ui.label("Create a key to log in to servers and sign Git commits.");
             });
             return;
         }
         let search = self.search.to_lowercase();
-        for key in &keys {
+        for key in &list.keys {
             let text = format!("{} {} {}", key.name, key.comment, key.fingerprint);
             if text.to_lowercase().contains(&search) {
-                self.row(ui, key, shared);
+                let old = list.warnings.get(&key.name).map_or(&[][..], Vec::as_slice);
+                self.row(ui, key, old, shared);
             }
         }
     }
 
-    fn row(&mut self, ui: &mut Ui, key: &KeyEntry, shared: &mut Shared) {
+    /// Keys about which only the name is known.
+    fn unlisted(&mut self, ui: &mut Ui, keys: &[Unlisted]) {
+        if keys.iter().any(|key| key.problem.is_none()) {
+            card(ui, "Keys in an old format", |ui| {
+                ui.label(
+                    "These keys are encrypted in an old format, and their public key files are \
+                     missing. Convert them to see and use them here.",
+                );
+                warnings(ui, [&Outdated::key_file()]);
+                for key in keys.iter().filter(|key| key.problem.is_none()) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&key.name).strong());
+                        if convert_button(ui, &key.name) {
+                            self.dialog = Some(convert_dialog(&key.name, true));
+                        }
+                    });
+                }
+            });
+        }
+        if keys.iter().any(|key| key.problem.is_some()) {
+            card(ui, "Keys that cannot be read", |ui| {
+                for key in keys {
+                    if let Some(problem) = &key.problem {
+                        ui.label(RichText::new(&key.name).strong());
+                        ui.label(problem);
+                    }
+                }
+            });
+        }
+    }
+
+    fn row(&mut self, ui: &mut Ui, key: &KeyEntry, old: &[Outdated], shared: &mut Shared) {
         let open = self.selected.as_ref() == Some(&key.name);
         ui.horizontal_wrapped(|ui| {
             let arrow = if open {
@@ -206,12 +276,18 @@ impl SshKeys {
             }
             ui.label(&key.algorithm);
             let (symbol, state) = match key.private {
-                PrivatePart::Encrypted => (icon::LOCK_KEY, "Protected by a passphrase"),
-                PrivatePart::Unencrypted => (icon::LOCK_KEY_OPEN, "No passphrase"),
                 PrivatePart::Missing => (icon::USER, "Public key only"),
-                PrivatePart::Unsupported => (icon::FILE, "Older file format"),
+                PrivatePart::Unsupported => (icon::FILE_X, "The private key cannot be read"),
+                private if private.is_encrypted() => (icon::LOCK_KEY, "Protected by a passphrase"),
+                _ => (icon::LOCK_KEY_OPEN, "No passphrase"),
             };
             ui.label(symbol).on_hover_text(state);
+            if !old.is_empty() {
+                let text: Vec<_> = old.iter().map(ToString::to_string).collect();
+                let color = ui.visuals().warn_fg_color;
+                ui.colored_label(color, format!("{} Outdated", icon::WARNING))
+                    .on_hover_text(text.join("\n"));
+            }
             if let Some(device) = &key.security_key {
                 ui.label(icon::USB)
                     .on_hover_text(describe_security_key(device));
@@ -219,28 +295,26 @@ impl SshKeys {
             ui.label(RichText::new(&key.comment).weak());
         });
         if open {
-            card(ui, &key.name, |ui| self.details(ui, key, shared));
+            card(ui, &key.name, |ui| self.details(ui, key, old, shared));
         }
     }
 
-    fn details(&mut self, ui: &mut Ui, key: &KeyEntry, shared: &mut Shared) {
+    fn details(&mut self, ui: &mut Ui, key: &KeyEntry, old: &[Outdated], shared: &mut Shared) {
         ui.label(RichText::new(&key.fingerprint).monospace());
+        warnings(ui, old);
         if let Some(device) = &key.security_key {
             ui.label(describe_security_key(device));
         }
         match key.private {
             // The file alone is useless.
             PrivatePart::Unencrypted if key.security_key.is_some() => {}
-            PrivatePart::Unencrypted => {
+            PrivatePart::Unencrypted | PrivatePart::OldFormat { encrypted: false } => {
                 ui.label("This key has no passphrase. Anyone who copies the file can use it.");
             }
             PrivatePart::Unsupported => {
-                ui.label(
-                    "This key is in an older format. Convert it with `ssh-keygen -p` to manage it \
-                     here.",
-                );
+                ui.label("The file of the private key cannot be read. It may be damaged.");
             }
-            PrivatePart::Missing | PrivatePart::Encrypted => {}
+            PrivatePart::Missing | PrivatePart::Encrypted | PrivatePart::OldFormat { .. } => {}
         }
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -250,10 +324,10 @@ impl SshKeys {
                 ui.ctx().copy_text(key.public_key.clone());
                 shared.notices.success("Public key copied.");
             }
-            if matches!(
-                key.private,
-                PrivatePart::Encrypted | PrivatePart::Unencrypted
-            ) {
+            if key.private.is_old() && convert_button(ui, &key.name) {
+                self.dialog = Some(convert_dialog(&key.name, key.private.is_encrypted()));
+            }
+            if key.private.is_usable() {
                 if ui.button(format!("{}  Add to agent", icon::KEY)).clicked() {
                     self.dialog = Some(Dialog::AddToAgent {
                         key: key.clone(),
@@ -307,7 +381,12 @@ impl SshKeys {
         let (dismissed, action) =
             dialog_window(ui.ctx(), "ssh-key-dialog", 420.0, |ui| match dialog {
                 Dialog::Create(form) => create(ui, form, paths),
-                Dialog::Import { path, name, mine } => import(ui, path, name, mine, paths),
+                Dialog::Import(form) => import(ui, form, paths),
+                Dialog::Convert {
+                    name,
+                    encrypted,
+                    passphrase,
+                } => convert(ui, name, *encrypted, passphrase, paths),
                 Dialog::Claim(key) => claim(ui, key, paths),
                 Dialog::Passphrase {
                     key,
@@ -337,13 +416,62 @@ impl SshKeys {
 }
 
 fn import_dialog(path: &Path) -> Dialog {
-    Dialog::Import {
+    Dialog::Import(ImportForm {
         name: path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
         path: path.display().to_string(),
-        mine: false,
+        ..ImportForm::default()
+    })
+}
+
+fn convert_dialog(name: &str, encrypted: bool) -> Dialog {
+    Dialog::Convert {
+        name: name.to_owned(),
+        encrypted,
+        passphrase: SecretInput::default(),
+    }
+}
+
+fn convert_button(ui: &mut Ui, name: &str) -> bool {
+    let text = format!("{}  Convert", icon::ARROWS_CLOCKWISE);
+    ui.button(text)
+        .on_hover_text(format!("Give {name} the current format"))
+        .clicked()
+}
+
+fn convert(
+    ui: &mut Ui,
+    name: &str,
+    encrypted: bool,
+    passphrase: &mut SecretInput,
+    paths: &Paths,
+) -> Action {
+    ui.heading(format!("Convert {name}"));
+    ui.label(
+        "The key gets the current format of OpenSSH. It stays the same key with the same \
+         passphrase, so nothing changes for your servers.",
+    );
+    ui.label(
+        "The original is kept in the folder backups in your .ssh folder. It still has the old \
+         protection, so delete it as soon as you have tested the key.",
+    );
+    if encrypted {
+        passphrase.show(ui, &format!("Passphrase of the SSH key {name}"));
+    }
+    match buttons(ui, "Convert key", !(encrypted && passphrase.is_empty())) {
+        (true, _) => Action::Close,
+        (_, true) => {
+            let (name, paths) = (name.to_owned(), paths.clone());
+            let passphrase = encrypted.then(|| passphrase.take());
+            Action::Run(Task::spawn(ui.ctx(), move || {
+                let done = ssh_keys::convert(&paths, &name, passphrase.as_ref())
+                    .map_err(|error| format!("{error:#}"))?;
+                Ok(done.unwrap_or_else(|| format!("{name} has the current format already.")))
+            }))
+        }
+        _ => Action::None,
     }
 }
 
@@ -367,6 +495,13 @@ fn claim(ui: &mut Ui, key: &KeyEntry, paths: &Paths) -> Action {
         }
         _ => Action::None,
     }
+}
+
+/// Whether a file is a key that needs its passphrase to be imported. Called once for
+/// each letter of the path, so it reads only small files.
+fn file_needs_passphrase(path: &Path) -> bool {
+    let is_small = |file: std::fs::Metadata| file.is_file() && file.len() <= 64 * 1024;
+    path.metadata().is_ok_and(is_small) && own::import_needs_passphrase(path).unwrap_or(false)
 }
 
 fn create(ui: &mut Ui, form: &mut CreateForm, paths: &Paths) -> Action {
@@ -433,26 +568,36 @@ fn create(ui: &mut Ui, form: &mut CreateForm, paths: &Paths) -> Action {
     }))
 }
 
-fn import(
-    ui: &mut Ui,
-    path: &mut String,
-    name: &mut String,
-    mine: &mut bool,
-    paths: &Paths,
-) -> Action {
+fn import(ui: &mut Ui, form: &mut ImportForm, paths: &Paths) -> Action {
     ui.heading("Import SSH key");
     ui.label(RichText::new("You can also drop a key file on the window.").weak());
-    text_field(ui, "Private key file", path, "/path/to/key");
-    text_field(ui, "Name of the new key", name, "id_imported");
-    ui.checkbox(mine, "This is my own key");
-    let ready = !path.trim().is_empty() && check_new_name(name).is_ok();
+    text_field(ui, "Private key file", &mut form.path, "/path/to/key");
+    if form.checked.0 != form.path {
+        let is_locked = file_needs_passphrase(Path::new(form.path.trim()));
+        form.checked = (form.path.clone(), is_locked);
+    }
+    let is_locked = form.checked.1;
+    text_field(ui, "Name of the new key", &mut form.name, "id_imported");
+    if is_locked {
+        ui.label(
+            "This key has an old format. The copy gets the current one, which needs the \
+             passphrase once.",
+        );
+        form.passphrase.show(ui, "Passphrase of the SSH key");
+    }
+    ui.checkbox(&mut form.mine, "This is my own key");
+    let is_named = !form.path.trim().is_empty() && check_new_name(&form.name).is_ok();
+    let ready = is_named && !(is_locked && form.passphrase.is_empty());
     match buttons(ui, "Import", ready) {
         (true, _) => Action::Close,
         (_, true) => {
-            let (path, name, mine) = (PathBuf::from(path.trim()), name.clone(), *mine);
+            let path = PathBuf::from(form.path.trim());
+            let (name, mine) = (form.name.clone(), form.mine);
+            let passphrase = is_locked.then(|| form.passphrase.take());
             let paths = paths.clone();
             Action::Run(Task::spawn(ui.ctx(), move || {
-                let key = own::import_ssh(&paths, &path, &name).map_err(|e| format!("{e:#}"))?;
+                let key = own::import_ssh(&paths, &path, &name, passphrase.as_ref())
+                    .map_err(|e| format!("{e:#}"))?;
                 record(&paths, "Imported an SSH key", &name);
                 if mine {
                     own::claim_ssh(&paths, &key.fingerprint).map_err(|e| format!("{e:#}"))?;
@@ -473,9 +618,12 @@ fn change_passphrase(
     paths: &Paths,
 ) -> Action {
     ui.heading(format!("Change the passphrase of {}", key.name));
-    let encrypted = key.private == PrivatePart::Encrypted;
+    let encrypted = key.private.is_encrypted();
     if encrypted {
-        old.show(ui, "Current passphrase");
+        old.show(
+            ui,
+            &format!("Current passphrase of the SSH key {}", key.name),
+        );
     }
     new.show(ui, "New passphrase");
     repeat.show(ui, "Repeat the new passphrase");
@@ -490,8 +638,8 @@ fn change_passphrase(
             Action::Run(Task::spawn(ui.ctx(), move || {
                 store
                     .change_passphrase(&name, old.as_ref(), Some(&new))
-                    .inspect(|()| record(&paths, "Changed a passphrase", &name))
-                    .map(|()| format!("Changed the passphrase of {name}."))
+                    .inspect(|_| record(&paths, "Changed a passphrase", &name))
+                    .map(|original| ssh_keys::changed_passphrase(&name, original.as_deref()))
                     .map_err(|e| e.to_string())
             }))
         }
@@ -508,9 +656,9 @@ fn add_to_agent(
 ) -> Action {
     ui.heading(format!("Add {} to the agent", key.name));
     ui.label("The agent keeps the key unlocked, so you do not need to type the passphrase again.");
-    let encrypted = key.private == PrivatePart::Encrypted;
+    let encrypted = key.private.is_encrypted();
     if encrypted {
-        passphrase.show(ui, "Passphrase");
+        passphrase.show(ui, &format!("Passphrase of the SSH key {}", key.name));
     }
     ui.horizontal(|ui| {
         let caption = ui.label("Remove it after");
@@ -571,5 +719,49 @@ fn delete(
             }))
         }
         _ => Action::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::pages::testing::{open, wait};
+    use egui_kittest::kittest::Queryable;
+    use km_testkit::{Sandbox, have_tools};
+
+    #[test]
+    fn encrypted_key_in_an_old_format_is_converted() {
+        if !have_tools(&["ssh-keygen"]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        std::fs::create_dir(paths.ssh()).unwrap();
+        let sandbox = Sandbox::new();
+        let args = "-q -t rsa -b 2048 -m PEM -N secret -f made".split(' ');
+        sandbox.run_ok("ssh-keygen", &args.collect::<Vec<_>>(), b"");
+        std::fs::copy(sandbox.path().join("made"), paths.ssh().join("my key")).unwrap();
+        let store = KeyStore::new(paths.ssh());
+        assert!(store.get("my key").is_err());
+
+        let mut harness = open(Page::SshKeys, paths);
+        wait(&mut harness, |h| h.query_by_label("my key").is_some());
+        harness.get_by_label_contains("  Convert").click();
+        harness.run_steps(3);
+        let field = "Passphrase of the SSH key my key";
+        harness.get_by_label(field).focus();
+        harness.run_steps(2);
+        harness.get_by_label(field).type_text("secret");
+        harness.run_steps(2);
+        harness.get_by_label("Convert key").click();
+        wait(&mut harness, |_| {
+            let private = store.private_part("my key");
+            private.unwrap() == PrivatePart::Encrypted
+        });
+        assert!(store.get("my key").is_ok());
+        // The list is read again, and warns about the length of the key.
+        wait(&mut harness, |h| {
+            h.query_by_label_contains("Outdated").is_some()
+        });
     }
 }

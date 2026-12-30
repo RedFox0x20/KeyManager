@@ -3,6 +3,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
+use km_testkit::{Sandbox, have_tools};
 use serde_json::Value;
 use std::process::Output;
 
@@ -411,30 +412,50 @@ fn ssh_key_from_paper_is_not_saved_when_the_doubt_cannot_be_recorded() {
     assert_eq!(std::fs::read_dir(records).map_or(0, Iterator::count), 0);
 }
 
-/// Such a file does not tell which key it is, so no doubt can be recorded.
+/// Among the keys of ssh, it gets the current format, which also tells which key it
+/// is, so that the doubt can be recorded.
 #[test]
-fn older_ssh_key_from_paper_is_not_saved_among_those_of_ssh() {
+fn older_ssh_key_from_paper_gets_the_current_format_among_those_of_ssh() {
+    if !have_tools(&["ssh-keygen"]) {
+        return;
+    }
     let home = Home::empty();
-    let text = "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----\n";
-    home.write("old", text);
+    let sandbox = Sandbox::new();
+    let mut args: Vec<_> = "-q -t ecdsa -b 256 -m PEM -f made -N".split(' ').collect();
+    args.push("correct horse");
+    sandbox.run_ok("ssh-keygen", &args, b"");
+    let old = std::fs::read(sandbox.path().join("made")).unwrap();
+    home.write("old", &old);
     home.ok(&["backup", "paper", "--file", "old", "-o", "page.html"]);
     let html = String::from_utf8(home.read("page.html")).unwrap();
     let (_, typed) = html.split_once("<pre>").unwrap();
     home.write("typed", typed.split_once("</pre>").unwrap().0);
     std::fs::create_dir(home.0.path().join("ssh")).unwrap();
-    let output = home.run(&["backup", "from-paper", "typed", "-o", "ssh/old"]);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    // Nothing is known about it without the passphrase.
+    let restore = ["backup", "from-paper", "typed", "-o", "ssh/old"];
+    assert_eq!(home.code(&restore), 5);
+    assert_eq!(
+        home.code(&[&restore[..], &["--passphrase-file", "bad"]].concat()),
+        5
+    );
     assert!(!home.exists("ssh/old"));
+    let output = home.run(&with_passphrase(&restore));
+    assert!(output.status.success(), "{output:?}");
     let message = String::from_utf8(output.stderr).unwrap();
-    assert!(message.contains("ssh-keygen -p"), "{message}");
+    assert!(message.contains("not verified"), "{message}");
+    let restored = home.read("ssh/old");
+    assert!(restored.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----"));
+    let public = std::fs::read_to_string(sandbox.path().join("made.pub")).unwrap();
+    let key = home.ok(&["ssh", "public", "old"]);
+    assert!(public.starts_with(key.trim()), "{key}");
     // A link in the folder of ssh leads to the file.
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink("../linked", home.0.path().join("ssh/link")).unwrap();
         home.write("linked", "");
         let onto = ["backup", "from-paper", "typed", "--force", "-o", "linked"];
-        assert_eq!(home.code(&onto), 1);
+        assert_eq!(home.code(&onto), 5);
     }
     home.ok(&["backup", "from-paper", "typed", "-o", "elsewhere"]);
-    assert_eq!(home.read("elsewhere"), text.as_bytes());
+    assert_eq!(home.read("elsewhere"), old);
 }

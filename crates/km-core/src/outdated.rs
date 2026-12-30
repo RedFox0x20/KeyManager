@@ -123,6 +123,16 @@ impl Outdated {
             "Ask for a new one with SHA-256.",
         )
     }
+
+    /// A key file in an old format that is not dangerous by itself.
+    #[must_use]
+    pub fn key_format() -> Self {
+        Self::new(
+            Urgency::Aging,
+            "The file of this key has a format that OpenSSH no longer writes.",
+            "Convert the file.",
+        )
+    }
 }
 
 impl fmt::Display for Outdated {
