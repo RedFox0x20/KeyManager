@@ -28,7 +28,7 @@ macOS and Windows have not been tested yet. Their programs are not signed by a k
 publisher, so the system warns when you open them.
 
 The crates have what crates.io asks for, but `publish = false` in the main `Cargo.toml` keeps
-them from being uploaded by accident. After you remove that line, this checks them without
+them from being uploaded by accident. After you change it to `true`, this checks them without
 uploading anything:
 
     cargo package --workspace --exclude km-testkit --exclude keymanager-window

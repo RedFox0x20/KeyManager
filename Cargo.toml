@@ -9,7 +9,7 @@ rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/RedFox0x20/KeyManager"
 # Everything is ready for crates.io. This keeps `cargo publish` from uploading it by
-# accident; remove it to publish.
+# accident; change it to `true` to publish. The crates inherit it, so it has to stay here.
 publish = false
 
 [workspace.dependencies]
