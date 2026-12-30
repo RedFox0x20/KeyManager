@@ -240,17 +240,35 @@ fn similar_address_never_stands_in_for_the_right_one() {
     assert!(list.contains(":ann@example.org:"), "{list}");
 }
 
+/// A key called `Old` that `gpg` 2.4 made and exported for this test only.
+///
+/// It is not a new one each time, because `sq` refuses one of some hundred keys
+/// that `gpg` exports without a passphrase: those that begin with a zero byte.
+const CLASSICAL_KEY: &str = "-----BEGIN PGP PRIVATE KEY BLOCK-----
+
+lFgEazUEJxYJKwYBBAHaRw8BAQdAYPTi+NDH4H1xKHR2pBxdyMEaywsseN1kq5zq
+0NacI7UAAP49QFWmvZdLPbhIKE7mLx41V+9Dlcpp9oOa0cCVv33QFhDctANPbGSI
+kAQTFgoAOBYhBO42sgO5R3tK4nw6TrAMfaTOua74BQJrNQQnAhsDBQsJCAcCBhUK
+CQgLAgQWAgMBAh4BAheAAAoJELAMfaTOua74VREA+wYeZglthh0YguuqeodKqNsX
++RiNaW6kQeaM/pdIynAjAP4tv3MWnzOXh331/hN80GlEVXtQjRCCAJKcNNU1A4vt
+B5xdBGs1BCcSCisGAQQBl1UBBQEBB0ATBJfuVJz/kmjOCZzHuTR6YYoT4S5uvUrD
+bA+tgBQsJwMBCAcAAP9qL8ctI1ElFotEjPpsu9L+5CESg8rGl+J/ARBGeP/e+BFN
+iHgEGBYKACAWIQTuNrIDuUd7SuJ8Ok6wDH2kzrmu+AUCazUEJwIbDAAKCRCwDH2k
+zrmu+AdvAQDUI6umQ3HIvLyMM4VU7+NhKh/2kOUj7oxo0qcpHYHy/gEAixfltH/A
+zuGg3lhsV/ZUQEeOtccx+q9Esh1N+cHr0wk=
+=M+Kj
+-----END PGP PRIVATE KEY BLOCK-----
+";
+
 #[test]
 fn real_programs_read_messages_for_a_classical_key() {
     if !have_tools(&["gpg", "sq"]) {
         return;
     }
     let home = Home::empty();
-    let make = "--batch --passphrase= --quick-generate-key Old default default";
-    let created = home.start("gpg", make, None);
-    assert!(created.status.success(), "{created:?}");
-    let secret = home.start("gpg", "--batch --armor --export-secret-keys Old", None);
-    home.0.write("old.asc", text(&secret.stdout));
+    home.0.write("old.asc", CLASSICAL_KEY);
+    let known = home.start("gpg", "--batch --import old.asc", None);
+    assert!(known.status.success(), "{known:?}");
     home.ok("pgp import old.asc");
     home.ok("pgp claim Old --yes");
 
