@@ -24,6 +24,7 @@ mod rotation;
 mod signing_setup;
 mod smime;
 mod tailnet;
+mod through_gnupg;
 
 use std::process::ExitCode;
 

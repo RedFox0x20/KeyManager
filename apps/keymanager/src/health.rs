@@ -4,7 +4,7 @@ use crate::activity::BACKED_UP;
 use crate::dates;
 use crate::files::{age_keys, minisign_keys};
 use crate::messages::{printable, shell_quote};
-use crate::outdated_pgp;
+use crate::{outdated_pgp, through_gnupg};
 use anyhow::Result;
 use km_core::activity::Log;
 use km_core::algorithm::Strength;
@@ -468,6 +468,19 @@ fn openpgp_keys(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> 
             let solution = "Keep a backup of the key, so that you can still revoke it.";
             findings.add(Severity::Warning, "no-revocation", problem, solution);
         }
+    }
+    // A problem of GnuPG says nothing about the keys that are here.
+    for key in through_gnupg::own_keys(paths).unwrap_or_default() {
+        let mut here = listing.keys.iter().filter(|here| here.has_secret());
+        if key.unusable || here.any(|here| here.info.fingerprint == key.fingerprint) {
+            continue;
+        }
+        let mut findings = Findings {
+            list,
+            area: Area::Openpgp,
+            subject: format!("{} (in GnuPG)", printable(key.name())),
+        };
+        findings.outdated(through_gnupg::outdated(&key));
     }
     Ok(())
 }

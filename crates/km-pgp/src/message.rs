@@ -5,6 +5,7 @@
 //! successfully**, because an attacker may have changed it.
 
 use crate::edit::{SecretHalf, unlock};
+use crate::gnupg::GnupgError;
 use crate::info::{self, KeyInfo, Seconds, hex, inspect, is_elgamal, now};
 use crate::key::KeyError;
 use crate::remote::{RawSignature, SessionKey};
@@ -24,8 +25,8 @@ use pgp::packet::{
 };
 
 use pgp::types::{
-    DecryptionKey, EskType, KeyDetails, KeyId, KeyVersion, Password, PkeskBytes, PkeskVersion,
-    Seipdv1ReadMode, SigningKey, StringToKey, VerifyingKey,
+    DecryptionKey, EcdsaPublicParams, EskType, KeyDetails, KeyId, KeyVersion, Password, PkeskBytes,
+    PkeskVersion, PublicParams, Seipdv1ReadMode, SigningKey, StringToKey, VerifyingKey,
 };
 use secrecy::{ExposeSecret, SecretString};
 use std::fmt::Debug;
@@ -71,6 +72,9 @@ pub enum MessageError {
     /// The key itself is at fault.
     #[error(transparent)]
     Key(#[from] KeyError),
+    /// GnuPG, which did the work, failed.
+    #[error(transparent)]
+    Gnupg(#[from] GnupgError),
     /// The recipient has only a key that is no longer secure.
     #[error(
         "the key of {0} can only receive messages that are encrypted with ElGamal, which is \
@@ -560,6 +564,16 @@ fn is_proven(key: &SignedPublicKey, candidate: &Candidate<'_>) -> bool {
     })
 }
 
+/// Whether the library refuses half of the genuine signatures by such a key. For
+/// secp256k1 it accepts only the smaller of two equal forms, and `GnuPG` writes
+/// both.
+fn is_refused_without_reason(key: &PublicParams) -> bool {
+    matches!(
+        key,
+        PublicParams::ECDSA(EcdsaPublicParams::Secp256k1 { .. })
+    )
+}
+
 /// Judges a signature. `matches` tells whether it fits the data and the key.
 fn judge(
     signature: &Signature,
@@ -586,6 +600,8 @@ fn judge(
     };
     let verdict = if matches(&candidate)? {
         verdict(signature, key, &info, &candidate, checked.details.created)
+    } else if is_refused_without_reason(candidate.key().public_params()) {
+        return Ok(checked);
     } else {
         Verdict::Invalid
     };

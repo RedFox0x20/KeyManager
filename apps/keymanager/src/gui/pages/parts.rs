@@ -8,9 +8,11 @@ use crate::gui::card_pin::{CardPin, Unlock};
 use crate::gui::widgets::{SecretInput, loaded, secret_text};
 use crate::gui::worker::Task;
 use crate::messages::{Outcome, Report, can_sign, can_sign_somehow, printable};
+use crate::through_gnupg;
 use egui::{Checkbox, ComboBox, Response, RichText, TextEdit, Ui};
 use egui_phosphor::regular as icon;
 use km_core::outdated::Outdated;
+use km_pgp::gnupg::GnupgKey;
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::paths::Paths;
 use km_ssh::store::{KeyEntry as SshKeyEntry, KeyStore as SshKeyStore, PrivatePart};
@@ -173,6 +175,8 @@ pub struct Keys {
     pub signing_cards: HashMap<String, OnCard>,
     /// Keys that the agent uses without their passphrase or PIN.
     pub in_agent: InAgent,
+    /// Keys that can sign, and whose secret only GnuPG has.
+    pub in_gnupg: Vec<GnupgKey>,
 }
 
 fn load_keys(paths: &Paths) -> anyhow::Result<Keys> {
@@ -193,7 +197,15 @@ fn load_keys(paths: &Paths) -> anyhow::Result<Keys> {
             signing_cards.insert(key.info.fingerprint.clone(), place);
         }
     }
+    let is_here = |id: &str| {
+        let mut keys = keys.iter().filter(|key| can_sign_somehow(key));
+        keys.any(|key| key.info.fingerprint == id)
+    };
+    // The keys that are here work even if GnuPG has a problem.
+    let mut in_gnupg = through_gnupg::own_keys(paths).unwrap_or_default();
+    in_gnupg.retain(|key| key.can_sign() && !is_here(&key.fingerprint));
     Ok(Keys {
+        in_gnupg,
         pgp: keys,
         ssh: ssh.list()?,
         advice,
@@ -271,10 +283,15 @@ pub struct SignerField {
     /// The card that holds the chosen key.
     place: Option<OnCard>,
     pub card: CardPin,
+    /// Whether to offer keys that only GnuPG has.
+    pub with_gnupg: bool,
+    /// The chosen key, if only GnuPG has it.
+    pub in_gnupg: Option<GnupgKey>,
 }
 
 struct Choice {
     key: SigningKey,
+    in_gnupg: Option<GnupgKey>,
     label: String,
     locked: bool,
     place: Option<OnCard>,
@@ -296,6 +313,7 @@ fn choices(keys: &Keys, with_ssh: bool, with_cards: bool) -> Vec<Choice> {
         let place = place.filter(|_| with_cards && !is_ready).cloned();
         Choice {
             key: SigningKey::Pgp(id.clone()),
+            in_gnupg: None,
             label: format!(
                 "{}  {}  ({})",
                 icon::IDENTIFICATION_CARD,
@@ -315,11 +333,37 @@ fn choices(keys: &Keys, with_ssh: bool, with_cards: bool) -> Vec<Choice> {
     });
     let ssh = ssh.map(|key| Choice {
         key: SigningKey::Ssh(key.name.clone()),
+        in_gnupg: None,
         label: format!("{}  SSH key {}", icon::KEY, key.name),
         locked: key.private == PrivatePart::Encrypted,
         place: None,
     });
     pgp.chain(ssh).collect()
+}
+
+fn gnupg_choice(key: &GnupgKey) -> Choice {
+    let id = &key.fingerprint;
+    Choice {
+        key: SigningKey::Pgp(id.clone()),
+        in_gnupg: Some(key.clone()),
+        label: format!(
+            "{}  {}  ({}, in GnuPG)",
+            icon::IDENTIFICATION_CARD,
+            printable(key.name()),
+            &id[..id.len().min(8)]
+        ),
+        locked: false,
+        place: None,
+    }
+}
+
+/// Field for a passphrase that GnuPG may not need.
+pub fn gnupg_passphrase(ui: &mut Ui, key: &GnupgKey, passphrase: &mut SecretInput) {
+    ui.label(format!(
+        "Only GnuPG has the key of {}, so GnuPG does the work.",
+        printable(key.name())
+    ));
+    passphrase.show(ui, "Passphrase in GnuPG, if it has one");
 }
 
 /// Shows warnings about old algorithms, without the commands that solve them. The
@@ -348,8 +392,16 @@ impl SignerField {
         none: Option<&str>,
         with_ssh: bool,
     ) -> bool {
-        if !self.choose(ui, label, choices(keys, with_ssh, true), none) {
+        let mut choices = choices(keys, with_ssh, true);
+        if self.with_gnupg {
+            choices.extend(keys.in_gnupg.iter().map(gnupg_choice));
+        }
+        if !self.choose(ui, label, choices, none) {
             return false;
+        }
+        if let Some(key) = &self.in_gnupg {
+            gnupg_passphrase(ui, key, &mut self.passphrase);
+            return true;
         }
         match &self.place {
             Some(place) => self.card.show(ui, &place.card),
@@ -417,7 +469,8 @@ impl SignerField {
             .into_iter()
             .find(|c| Some(&c.key) == self.chosen.as_ref());
         self.locked = chosen.as_ref().is_some_and(|choice| choice.locked);
-        self.place = chosen.and_then(|choice| choice.place);
+        (self.place, self.in_gnupg) =
+            chosen.map_or((None, None), |choice| (choice.place, choice.in_gnupg));
         true
     }
 

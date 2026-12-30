@@ -1,8 +1,8 @@
 //! Making and checking signatures.
 
 use super::parts::{
-    FileField, Input, KeyList, SignerField, SigningKey, Source, Subject, collect, output_box,
-    reports,
+    FileField, Input, KeyList, Keys, SignerField, SigningKey, Source, Subject, collect,
+    outdated_notes, output_box, reports,
 };
 use super::{Page, Shared};
 use crate::activity::record;
@@ -14,14 +14,17 @@ use crate::gui::worker::Task;
 use crate::messages::{
     DEFAULT_NAMESPACE, KnownKeys, Report, with_extension, without_extension, write_file,
 };
+use crate::{outdated_pgp, through_gnupg};
 use anyhow::{Context as _, Result, bail};
 use egui::Ui;
+use km_core::outdated::Outdated;
+use km_pgp::gnupg::{Form, GnupgKey};
 use km_pgp::message::{self, Kind, Sealed, detect};
 use km_platform::fs::Access;
 use km_platform::paths::Paths;
 use km_ssh::signature as ssh_signature;
 use std::fs::File;
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 enum Signed {
@@ -97,6 +100,36 @@ fn sign(
     }
 }
 
+/// Like [`sign`], with a key that only GnuPG has.
+fn sign_with_gnupg(
+    paths: &Paths,
+    key: &GnupgKey,
+    unlock: &Unlock,
+    source: &Source,
+    replace: bool,
+) -> Result<Signed> {
+    let gnupg = through_gnupg::required(paths)?;
+    let passphrase = unlock.passphrase.as_ref();
+    let sign =
+        |form, data: &mut (dyn Read + Send)| gnupg.sign(&key.fingerprint, form, passphrase, data);
+    match source {
+        Source::Text(text) => {
+            let signed = sign(Form::ClearText, &mut text.as_bytes())?;
+            Ok(Signed::Text(signed))
+        }
+        Source::File(file) => {
+            let mut data =
+                File::open(file).with_context(|| format!("cannot read {}", file.display()))?;
+            let signature = sign(Form::Separate, &mut data)?;
+            let path = with_extension(file, "asc");
+            write_file(&path, replace, Access::Default, |output| {
+                Ok(output.write_all(signature.as_bytes())?)
+            })?;
+            Ok(Signed::File(path))
+        }
+    }
+}
+
 /// Checks a text or file that contains its signature.
 fn verify_enveloped(known: &KnownKeys, data: &[u8]) -> Result<Verified> {
     match detect(data) {
@@ -108,12 +141,11 @@ fn verify_enveloped(known: &KnownKeys, data: &[u8]) -> Result<Verified> {
             })
         }
         Some(Kind::Message) => {
-            let sealed = Sealed::read(data)?;
-            if sealed.is_encrypted() {
+            if Sealed::read(data)?.is_encrypted() {
                 bail!("This message is encrypted. Open it on the page Encrypt & decrypt.");
             }
             let mut text = Vec::new();
-            let reports = known.open(sealed, &[], &[], &mut text)?;
+            let reports = known.open_signed(data, &mut text)?;
             Ok(Verified {
                 reports,
                 text: String::from_utf8(text).ok(),
@@ -155,6 +187,18 @@ fn verify(paths: &Paths, source: &Source, data: Option<PathBuf>) -> Result<Verif
         reports,
         text: None,
     })
+}
+
+/// What is outdated about the chosen key.
+fn outdated(keys: &Keys, signer: &SignerField) -> Vec<Outdated> {
+    if let Some(key) = &signer.in_gnupg {
+        return through_gnupg::outdated(key);
+    }
+    let Some(SigningKey::Pgp(id)) = &signer.chosen else {
+        return Vec::new();
+    };
+    let key = keys.pgp.iter().find(|key| key.info.fingerprint == *id);
+    key.map(outdated_pgp::of_key).unwrap_or_default()
 }
 
 impl Signing {
@@ -202,7 +246,9 @@ impl Signing {
         let Some(keys) = self.keys.show(ui, &shared.paths) else {
             return;
         };
+        self.signer.with_gnupg = true;
         let ready = self.signer.show(ui, &keys, None, true);
+        outdated_notes(ui, outdated(&keys, &self.signer));
         if self.input.is_file {
             let text = "Replace the signature file if there is one";
             ui.checkbox(&mut self.replace, text);
@@ -218,8 +264,12 @@ impl Signing {
                 let paths = shared.paths.clone();
                 let unlock = self.signer.take_unlock(ui.ctx());
                 let (source, replace) = (self.input.source(), self.replace);
+                let in_gnupg = self.signer.in_gnupg.clone();
                 self.work = Some(Task::spawn(ui.ctx(), move || {
-                    let signed = sign(&paths, &key, unlock, &source, replace)?;
+                    let signed = match in_gnupg {
+                        Some(key) => sign_with_gnupg(&paths, &key, &unlock, &source, replace)?,
+                        None => sign(&paths, &key, unlock, &source, replace)?,
+                    };
                     record(&paths, "Signed", &source.describe());
                     Ok(signed)
                 }));

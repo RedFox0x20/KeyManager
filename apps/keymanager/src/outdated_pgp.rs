@@ -32,3 +32,8 @@ pub fn of_key(key: &KeyEntry) -> Vec<Outdated> {
         list
     }
 }
+
+/// What is outdated about the parts that the user is using now.
+pub fn of_parts(key: &KeyEntry, parts: &[String]) -> Vec<Outdated> {
+    with_command(&key.info, key.info.outdated_parts(parts))
+}
