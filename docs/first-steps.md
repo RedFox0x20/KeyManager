@@ -7,12 +7,13 @@ lists what to do first. If you already have keys, read
 1. **Create an SSH key.** Keep the suggested algorithm, choose a passphrase, and
    save. The key goes into the folder `.ssh`, where every SSH program finds it.
 2. **Install it on a server.** Choose the server under *Hosts*, then *Install key*.
-   *Test* shows whether you can log in.
+   *Test* shows whether you can log in. *Add host* sets up a new server, and can create
+   the key as well.
 3. **Create an OpenPGP key**, if you want to sign or encrypt files and messages.
 4. **Set up git**, if you want others to see that your commits are yours.
 5. **Back up your keys.** A lost key cannot be made again.
 
-You can hide a card of the dashboard. The settings bring it back.
+You can hide a card of the dashboard. *Show hidden cards* brings it back.
 
 ## Find your way
 

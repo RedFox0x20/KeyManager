@@ -28,7 +28,8 @@ Keys in an older format, such as `BEGIN RSA PRIVATE KEY`, work with a warning.
 *Hosts* lists the servers in your SSH configuration. You can open a session in your
 terminal, test the login, and install a key.
 
-*Add host* sets up a server for the first time. Enter its address, choose a key, and decide
+*Add host* sets up a server for the first time. Enter its address, choose a key or create a
+[new one](#keys) in the same form, and decide
 whether to install the key there, to set up [both ways](#both-ways), and to add the server to
 your SSH configuration. None of these needs an entry in the configuration beforehand. On the
 command line, use the address, and `--port` if it is not the usual one:

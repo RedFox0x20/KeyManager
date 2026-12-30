@@ -1,11 +1,12 @@
 # Customising
 
-All of this is in the section *Settings*. Changes apply and are saved at once.
+Appearance, algorithms and the agent are in the section *Settings*. The sidebar and the dashboard
+change where they are. Everything applies and is saved at once.
 
 ## Appearance
 
 Light, dark or as the desktop; accent colour, colours of the icon, spacing, text size and
-corners. The program tells you when the accent colour is hard to see, and suggests a similar one.
+corners. The program warns you when the accent colour is hard to see, and suggests a similar one.
 
 Save an appearance under a name to come back to it. *Export* writes it to a file that others
 can import:
@@ -32,15 +33,21 @@ icon, such as `Icon=keymanager-pink`.
 
 ## Sidebar and dashboard
 
-Hide sections that you do not need, and move the others within their group. A hidden section
-still opens through `Ctrl+K`. The settings themselves are always visible.
+Drag a section of the sidebar to move it within its group. A right click opens a menu with
+*Move up*, *Move down* and *Hide*. With the keyboard, press `Shift+F10` or the menu key.
+*Restore usual sidebar* undoes all changes.
+
+Hidden sections are below *Hidden* at the end of the sidebar. They still open from there and
+through `Ctrl+K`, and *Show* in their menu brings them back. The settings are always visible.
+
+Each card of the dashboard has a button that hides it. *Show hidden cards* brings all of them back.
+
+## Lists
+
+Keys, hosts, contacts and certificates appear as a list with details beside it, or as cards.
+Switch with the two buttons next to the search. The choice applies to all of these sections.
 
 ## Shortcuts
-
-Choose a shortcut in the list, then press the new keys. `Escape` cancels. A shortcut needs
-`Ctrl`, `Alt` or a function key. The list shows when two actions share one.
-
-The usual ones:
 
 | Keys | Action |
 |---|---|
@@ -50,6 +57,7 @@ The usual ones:
 | `Ctrl+1` to `Ctrl+8` | important sections |
 | `Ctrl+N` | new SSH key |
 | `Ctrl+,` | settings |
+| `Shift+F10` | menu of a section in the sidebar |
 
 On macOS, use the command key instead of `Ctrl`.
 
@@ -81,9 +89,8 @@ hidden = ["hardware-keys"]
 [dashboard]
 hidden = ["first-steps"]
 
-[shortcuts]
-sign = "Ctrl+Shift+S"
-help = ""                # no shortcut
+[lists]
+view = "grid"              # list, grid
 ```
 
 `keymanager settings` prints all settings in use. If the file has a mistake, the program says
@@ -108,7 +115,7 @@ format. The program never writes to them:
 1. `/etc/keymanager/defaults.toml`, for all users, on Linux and macOS
 2. `defaults.toml` next to the settings file, which takes precedence over the first
 
-The buttons that restore settings go back to these values. The lists of shortcuts and themes
-each count as one setting: once you change a shortcut, all of them come from your own file.
+The buttons that restore settings go back to these values. The themes count as
+one setting: once you change one, all of them come from your own file.
 
 With Nix, set them [in the configuration](packages.md#default-settings).
