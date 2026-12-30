@@ -8,6 +8,11 @@ The [guide](docs/README.md) explains each area. If you already have keys, start 
 [Coming from OpenSSH, GnuPG or OpenSSL](docs/migration.md). See [Status](#status) for what was tested
 and what was not.
 
+> **AI disclosure:** This project was developed with extensive assistance from AI. Claude, a
+> model by Anthropic, was used for the code, the tests and the documentation. No independent party has
+> reviewed the program. Consider this before you trust it with important keys, and see
+> [Security](docs/security.md#limits).
+
 ## Run
 
     nix run .              # graphical interface
