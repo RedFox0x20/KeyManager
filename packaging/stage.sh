@@ -57,8 +57,18 @@ if [ "$(uname -s)" = Linux ]; then
   done
 fi
 
+licenses=$share/licenses/keymanager
+mkdir -p "$licenses"
+install -m644 "$source_dir/../LICENSE" "$licenses/"
+
 # A program without the graphical interface has no such command.
-if [ "$(uname -s)" = Linux ] && "$program" gui --help > /dev/null 2>&1; then
+has_gui=
+if "$program" gui --help > /dev/null 2>&1; then
+  has_gui=1
+  # The font is inside the program.
+  install -m644 "$source_dir/../apps/keymanager/assets/fonts/Inter-LICENSE.txt" "$licenses/"
+fi
+if [ "$(uname -s)" = Linux ] && [ -n "$has_gui" ]; then
   install -Dm644 "$source_dir/linux/keymanager.desktop" -t "$share/applications"
   install -Dm644 "$source_dir/icons/keymanager.svg" -t "$share/icons/hicolor/scalable/apps"
   # For menu entries in other colours.

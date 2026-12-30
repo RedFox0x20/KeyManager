@@ -4,6 +4,7 @@ description = "Keys on security keys and smart cards"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lints]

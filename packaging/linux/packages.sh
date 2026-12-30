@@ -52,13 +52,8 @@ deb() {
 }
 
 rpm() {
-  local options=()
-  # The format demands a licence, and the project has not chosen one yet.
-  if ! grep -q "^license" "$root/apps/keymanager/Cargo.toml"; then
-    options=(--set-metadata 'license = "LicenseRef-Not-Chosen-Yet"')
-  fi
   (cd "$root" && cargo generate-rpm --package apps/keymanager --target-dir "$target" \
-    --output "$output/" "${options[@]}")
+    --output "$output/")
 }
 
 appimage() {

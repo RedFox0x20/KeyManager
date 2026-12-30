@@ -167,8 +167,6 @@ Not tested yet:
 Not post-quantum, because the formats or servers do not allow it: ACME certificates, security
 keys and smart cards, and minisign keys unless you choose SLH-DSA, which needs minisign 2.
 
-The project has no licence yet, so nobody else may use or distribute it.
-
 ## Development
 
     nix develop
@@ -200,3 +198,9 @@ post-quantum keys. `scripts/test.sh` lists what was skipped. `KM_REQUIRE_INTEROP
 all of these checks. All tests use temporary directories instead of your own keys. One test
 of agent forwarding makes `sshd` create a socket in `~/.ssh/agent` for a moment, because
 its place cannot be changed.
+
+## Licence
+
+Key Manager is available under the [MIT licence](LICENSE). The font Inter, which is part of the
+graphical interface, has [its own licence](apps/keymanager/assets/fonts/Inter-LICENSE.txt), the
+SIL Open Font License 1.1.

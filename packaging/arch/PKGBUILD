@@ -2,13 +2,15 @@
 #
 #   cd packaging/arch && makepkg
 #
-# There is no public source archive and no licence yet. Before this goes to a
-# repository, add `source` with a checksum, and `license`.
+# There is no public source archive yet. Before this goes to a repository, add
+# `source` with a checksum.
 pkgname=keymanager
 pkgver=0.1.0
 pkgrel=1
 pkgdesc='Manage SSH and OpenPGP keys, certificates, signing and encryption'
 arch=(x86_64 aarch64)
+# The second one is for the font of the graphical interface.
+license=(MIT OFL-1.1)
 depends=(gcc-libs glibc pcsclite)
 makedepends=(cargo clang cmake pkgconf)
 optdepends=(

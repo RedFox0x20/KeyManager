@@ -4,6 +4,7 @@ description = "Manage SSH and OpenPGP keys, certificates, signing and encryption
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 default-run = "keymanager"
 
@@ -65,6 +66,8 @@ workspace = true
 [package.metadata.deb]
 name = "keymanager"
 maintainer = "Key Manager <keymanager@localhost>"
+copyright = "2026, RedFox0x20"
+license-file = ["../../LICENSE", "0"]
 section = "utils"
 priority = "optional"
 depends = "$auto"
@@ -83,6 +86,8 @@ assets = [
     ["../../target/stage/share/fish/vendor_completions.d/*", "usr/share/fish/vendor_completions.d/", "644"],
     ["../../target/stage/share/icons/**/*", "usr/share/icons/", "644"],
     ["../../target/stage/share/keymanager/**/*", "usr/share/keymanager/", "644"],
+    # Debian wants our own licence in the file `copyright`, which cargo-deb writes.
+    ["assets/fonts/Inter-LICENSE.txt", "usr/share/doc/keymanager/", "644"],
     ["../../target/stage/share/man/man1/*", "usr/share/man/man1/", "644"],
     # Debian has a place of its own for this one.
     ["../../target/stage/share/zsh/site-functions/*", "usr/share/zsh/vendor-completions/", "644"],

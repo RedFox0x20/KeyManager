@@ -4,6 +4,7 @@ description = "An agent that signs for other programs, and the setup of git"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lints]

@@ -41,6 +41,7 @@ rustPlatform.buildRustPackage {
       ../../Cargo.toml
       ../../Cargo.lock
       ../../clippy.toml
+      ../../LICENSE
       ../../apps
       ../../crates
       ../../packaging/icons
@@ -86,6 +87,8 @@ rustPlatform.buildRustPackage {
 
   meta = {
     description = "Manage SSH and OpenPGP keys, certificates, signing and encryption";
+    # The second one is for the font of the graphical interface.
+    license = [ lib.licenses.mit ] ++ lib.optional withGui lib.licenses.ofl;
     mainProgram = "keymanager";
     platforms = lib.platforms.unix;
   };

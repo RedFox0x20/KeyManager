@@ -23,6 +23,9 @@ Remove-Item $stage -Recurse -Force -ErrorAction Ignore
 New-Item $stage, $output -ItemType Directory -Force | Out-Null
 Copy-Item "$target\release\keymanager.exe", "$target\release\keymanager-window.exe", "$target\release\km-*.exe" $stage
 Copy-Item "$PSScriptRoot\start-agent.vbs" $stage
+Copy-Item "$root\LICENSE" "$stage\LICENSE.txt"
+# The font is inside the program.
+Copy-Item "$root\apps\keymanager\assets\fonts\Inter-LICENSE.txt" $stage
 & "$stage\keymanager.exe" completions powershell |
     Set-Content "$stage\keymanager-completions.ps1" -Encoding utf8
 
