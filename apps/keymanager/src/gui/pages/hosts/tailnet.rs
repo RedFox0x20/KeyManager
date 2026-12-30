@@ -3,7 +3,7 @@
 
 use super::setup::Setup;
 use super::{Hosts, connect_action};
-use crate::gui::browser::{Badge, Entry, Place, line};
+use crate::gui::browser::{Badge, Entry, Place, card_actions, line};
 use crate::gui::pages::Shared;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{badge, callout, description, description_text, sentence};
@@ -220,7 +220,7 @@ impl Hosts {
         if row.device.is_mobile() {
             return;
         }
-        ui.horizontal_wrapped(|ui| {
+        card_actions(ui, |ui| {
             self.device_buttons(ui, row, shared);
             if row.takes_keys() {
                 self.key_menus(ui, row.target(), shared);

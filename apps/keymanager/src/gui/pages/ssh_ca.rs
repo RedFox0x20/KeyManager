@@ -7,7 +7,7 @@ use crate::cli::ssh_ca::{
     Order, describe_damaged, details, end, find_key, look_up, setup_steps, state, usual_id,
     validity, withdraw,
 };
-use crate::gui::browser::{Badge, Browser, Entry, Group, Place, view_switch};
+use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, view_switch};
 use crate::gui::commands::{Intent, Request as Started};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
@@ -425,7 +425,7 @@ impl SshCa {
                 if let Some(issued) = issued.find(|issued| id == issued_id(name, issued)) {
                     match place {
                         Place::Card => {
-                            ui.horizontal_wrapped(|ui| {
+                            card_actions(ui, |ui| {
                                 copy_button(ui, &issued.certificate, shared);
                                 self.revoke_button(ui, name, issued);
                             });
@@ -476,7 +476,7 @@ impl SshCa {
     }
 
     fn actions(&mut self, ui: &mut Ui, authority: &Authority, keys: &[String]) {
-        ui.horizontal_wrapped(|ui| {
+        card_actions(ui, |ui| {
             let kinds = [
                 (Kind::User, icon::USER, "Certificate for a person"),
                 (Kind::Host, icon::DESKTOP_TOWER, "Certificate for a server"),

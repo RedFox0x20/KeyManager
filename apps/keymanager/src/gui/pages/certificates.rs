@@ -10,7 +10,7 @@ use super::smime::{TrustQuestion, WeakChoice, stop_trusting, warning};
 use super::{Page, Shared, finish_work, parts};
 use crate::activity;
 use crate::certificates::{certificate_parts, is_due, report_lines, request_parts, sentence};
-use crate::gui::browser::{Browser, Place, line, view_switch};
+use crate::gui::browser::{Browser, Place, card_actions, line, view_switch};
 use crate::gui::commands::{Intent, Request};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
@@ -347,7 +347,7 @@ impl Certificates {
             let text = format!("Issued by {}", printable(&info.issuer));
             line(ui, description_text(text));
         }
-        ui.horizontal_wrapped(|ui| {
+        card_actions(ui, |ui| {
             self.actions(ui, stored, places, Place::Card);
             self.removal(ui, stored, all, shared, places);
         });

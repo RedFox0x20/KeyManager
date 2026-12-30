@@ -17,8 +17,8 @@ use km_core::settings::ListView;
 
 /// From this width on, the details are beside the list and not below it.
 const WIDE: f32 = 700.0;
-/// Least width of a card in the grid.
-const CARD: f32 = 420.0;
+/// Space between cards.
+const CARD_GAP: f32 = 14.0;
 /// Width of the dialog with the details of a card, if the window has the space.
 const DIALOG: f32 = 640.0;
 
@@ -243,15 +243,17 @@ impl Browser {
             }
             let columns = match view {
                 ListView::List => 1,
-                ListView::Grid => cards_in(ui.available_width(), ui.spacing().item_spacing.x),
+                ListView::Grid => cards_in(ui.available_width(), card_width(ui)),
             };
             ui.scope(|ui| {
                 if view == ListView::List {
                     ui.spacing_mut().item_spacing.y = 6.0;
+                } else {
+                    ui.spacing_mut().item_spacing.y = CARD_GAP;
                 }
                 for row in group.entries.chunks(columns) {
                     if view == ListView::Grid {
-                        self.cards(ui, columns, row, draw);
+                        self.cards(ui, row, draw);
                         continue;
                     }
                     for entry in row {
@@ -269,21 +271,28 @@ impl Browser {
     }
 
     /// Draws cards beside each other, which have the same height.
-    fn cards(&mut self, ui: &mut Ui, columns: usize, row: &[Entry], draw: Draw<'_>) {
+    fn cards(&mut self, ui: &mut Ui, row: &[Entry], draw: Draw<'_>) {
+        let width = card_width(ui);
         let first = row.first().map(|entry| &entry.id);
         // What the highest one needed the last time.
-        let id = ui.scope_id().with(("height of cards", first, columns));
+        let id = ui.scope_id().with(("height of cards", first, row.len()));
         let height = ui.data(|data| data.get_temp::<f32>(id)).unwrap_or_default();
         let mut needed = 0.0_f32;
-        ui.columns(columns, |cells| {
-            for (cell, entry) in cells.iter_mut().zip(row) {
-                self.entry(cell, entry, ListView::Grid, |ui| {
-                    card_contents(ui, entry, draw);
-                    let used = ui.min_rect();
-                    needed = needed.max(used.height());
-                    // `set_min_height` would count from the end of the contents.
-                    let size = egui::vec2(used.width(), height);
-                    ui.expand_to_include_rect(egui::Rect::from_min_size(used.min, size));
+        let spacing = ui.spacing().item_spacing;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = CARD_GAP;
+            for entry in row {
+                let layout = Layout::top_down(Align::Min);
+                ui.allocate_ui_with_layout(egui::vec2(width, 0.0), layout, |ui| {
+                    ui.spacing_mut().item_spacing = spacing;
+                    self.entry(ui, entry, ListView::Grid, |ui| {
+                        card_contents(ui, entry, draw);
+                        let used = ui.min_rect();
+                        needed = needed.max(used.height());
+                        // `set_min_height` would count from the end of the contents.
+                        let size = egui::vec2(used.width(), height);
+                        ui.expand_to_include_rect(egui::Rect::from_min_size(used.min, size));
+                    });
                 });
             }
         });
@@ -323,11 +332,15 @@ impl Browser {
             } else {
                 visuals.widgets.noninteractive.bg_stroke.color
             };
+            let margin = match view {
+                ListView::List => Margin::symmetric(12, 10),
+                ListView::Grid => Margin::symmetric(14, 14),
+            };
             Frame::new()
                 .fill(fill)
                 .stroke(Stroke::new(1.0, border))
                 .corner_radius(visuals.window_corner_radius)
-                .inner_margin(Margin::symmetric(12, 10))
+                .inner_margin(margin)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     contents(ui);
@@ -417,15 +430,29 @@ fn pane<R>(
         .inner
 }
 
-/// How many cards fit beside each other.
-fn cards_in(width: f32, gap: f32) -> usize {
+/// Width of a card. It depends only on the size of the text, so that cards do not
+/// change with the window, unless not even one fits.
+fn card_width(ui: &Ui) -> f32 {
+    // Space for four short buttons, whose padding does not grow with the text.
+    let text = TextStyle::Body.resolve(ui.style()).size;
+    text.mul_add(22.0, 151.0).min(ui.available_width())
+}
+
+/// How many cards of this width fit beside each other, but at least one.
+fn cards_in(space: f32, width: f32) -> usize {
     let mut number = 1;
-    let mut used = CARD;
-    while used + gap + CARD <= width {
-        used += gap + CARD;
+    let mut used = width;
+    while used + CARD_GAP + width <= space {
+        used += CARD_GAP + width;
         number += 1;
     }
     number
+}
+
+/// Sets the actions on a card apart from the facts above them.
+pub fn card_actions<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(contents).inner
 }
 
 /// Text on one line, cut off where the space ends. Screen readers get it from
@@ -473,11 +500,14 @@ fn card_contents(ui: &mut Ui, entry: &Entry, draw: Draw<'_>) {
     // A click on a text should open the details, and not select the text.
     ui.style_mut().interaction.selectable_labels = false;
     ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.spacing_mut().item_spacing.y = 6.0;
         titles(ui, entry);
+        if !entry.badges.is_empty() {
+            ui.add_space(4.0);
+        }
         badges(ui, entry);
     });
-    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
     draw(ui, &entry.id, Place::Card);
 }
 
@@ -608,7 +638,7 @@ mod tests {
 
     #[test]
     fn cards_open_and_close_their_details() {
-        let mut harness = harness(ListView::Grid, 1400.0);
+        let mut harness = harness(ListView::Grid, 1500.0);
         assert!(details(&harness).is_none());
         harness.get_by_label("b First").click();
         harness.run_steps(3);
@@ -620,14 +650,13 @@ mod tests {
 
     #[test]
     fn cards_keep_their_place_when_details_open() {
-        let mut harness = harness(ListView::Grid, 1400.0);
+        let mut harness = harness(ListView::Grid, 1500.0);
         let places = |harness: &Harness<'_, State>| {
             let titles = ["a First", "b First", "c First", "a Second"];
             titles.map(|title| harness.get_by_role_and_label(Role::Button, title).rect())
         };
         let before = places(&harness);
-        // Three beside each other use the whole width.
-        assert!(before[2].right() > 1350.0);
+        assert!((before[2].top() - before[0].top()).abs() < 1.0);
         harness.get_by_label("b First").click();
         harness.run_steps(3);
         assert!(details(&harness).is_some());
@@ -638,8 +667,22 @@ mod tests {
     }
 
     #[test]
+    fn cards_have_the_same_width_in_every_window() {
+        let widths = [600.0, 1000.0, 1300.0, 2000.0].map(|window| {
+            let harness = harness(ListView::Grid, window);
+            let card = harness.get_by_role_and_label(Role::Button, "a First");
+            card.rect().width()
+        });
+        assert!(widths.iter().all(|width| (width - widths[0]).abs() < 1.0));
+        // Unless there is less space.
+        let harness = harness(ListView::Grid, 380.0);
+        let card = harness.get_by_role_and_label(Role::Button, "a First");
+        assert!(card.rect().right() <= 380.0);
+    }
+
+    #[test]
     fn cards_beside_each_other_have_the_same_height() {
-        let harness = harness(ListView::Grid, 1400.0);
+        let harness = harness(ListView::Grid, 1500.0);
         let height = |title| {
             let card = harness.get_by_role_and_label(Role::Button, title);
             card.rect().height()
@@ -650,7 +693,7 @@ mod tests {
 
     #[test]
     fn button_on_a_card_works_without_opening_the_details() {
-        let mut harness = harness(ListView::Grid, 1400.0);
+        let mut harness = harness(ListView::Grid, 1500.0);
         harness.get_by_label("Act on c Second").click();
         harness.run_steps(3);
         assert_eq!(harness.state().acted, ["c Second"]);
@@ -659,7 +702,7 @@ mod tests {
 
     #[test]
     fn click_on_a_text_of_a_card_opens_the_details() {
-        let mut harness = harness(ListView::Grid, 1400.0);
+        let mut harness = harness(ListView::Grid, 1500.0);
         let texts = harness.get_all_by_label_contains("More");
         texts.into_iter().next().unwrap().click();
         harness.run_steps(3);

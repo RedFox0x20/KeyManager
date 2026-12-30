@@ -8,7 +8,7 @@ use crate::activity::record;
 use crate::agent_keys::add_ssh_in_use;
 use crate::cards::describe_security_key;
 use crate::cli::ssh::delete_key;
-use crate::gui::browser::{Badge, Browser, Entry, Group, Place, line, view_switch};
+use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, line, view_switch};
 use crate::gui::commands::Intent;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
@@ -269,7 +269,7 @@ impl SshKeys {
 
     fn actions(&mut self, ui: &mut Ui, key: &KeyEntry, shared: &mut Shared) {
         let mut next = None;
-        ui.horizontal_wrapped(|ui| {
+        card_actions(ui, |ui| {
             if ui
                 .button(format!("{}  Copy public key", icon::COPY))
                 .clicked()

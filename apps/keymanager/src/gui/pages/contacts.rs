@@ -7,7 +7,7 @@ use crate::contacts::{
     open_book, publish, read_candidates, remove, set_trust, warnings,
 };
 use crate::dates;
-use crate::gui::browser::{Badge, Browser, Entry, Group, Place, line, view_switch};
+use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, line, view_switch};
 use crate::gui::commands::Intent;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
@@ -487,7 +487,7 @@ impl Contacts {
         if more > 0 {
             description(ui, format!("and {more} more"));
         }
-        ui.horizontal_wrapped(|ui| {
+        card_actions(ui, |ui| {
             self.buttons(ui, contact, shared);
             self.removal(ui, contact);
         });

@@ -7,7 +7,7 @@ use super::parts::facts;
 use super::ssh_keys::SshKeys;
 use super::{Page, Shared};
 use crate::cli::ssh::{client, explain};
-use crate::gui::browser::{Action, Browser, Entry, Group, Place, line, view_switch};
+use crate::gui::browser::{Action, Browser, Entry, Group, Place, card_actions, line, view_switch};
 use crate::gui::commands::Intent;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
@@ -318,7 +318,7 @@ impl Hosts {
         for (title, value) in &row.about {
             line(ui, description_text(format!("{title}: {value}")));
         }
-        ui.horizontal_wrapped(|ui| {
+        card_actions(ui, |ui| {
             self.connect_buttons(ui, &row.name, true, shared);
             self.key_menus(ui, &row.name, shared);
         });
@@ -336,7 +336,7 @@ impl Hosts {
         let is_known = self.wants_host || names.len() == 1;
         let mut chosen = None;
         let install = format!("{}  Install key", icon::KEY);
-        let both_ways = format!("{}  Set up both ways", icon::ARROWS_LEFT_RIGHT);
+        let both_ways = format!("{}  Both ways", icon::ARROWS_LEFT_RIGHT);
         for (label, both_ways) in [(install, false), (both_ways, true)] {
             let mut key = None;
             if is_known {

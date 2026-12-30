@@ -679,6 +679,29 @@ mod tests {
     }
 
     #[test]
+    fn buttons_of_a_host_fit_beside_each_other_on_its_card() {
+        for size in [12.0, 15.0, 18.0, 22.0] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = Paths::below(dir.path());
+            km_ssh::store::KeyStore::new(paths.ssh())
+                .generate("id", SshAlgorithm::Ed25519, "", None)
+                .unwrap();
+            std::fs::write(paths.ssh_config(), "Host web\n").unwrap();
+            let mut harness = harness(&dir);
+            let settings = &mut harness.state_mut().content.shared.settings;
+            settings.appearance.font_size = size;
+            settings.lists.view = km_core::settings::ListView::Grid;
+            open(&mut harness, Page::Hosts);
+            wait_for(&mut harness, |harness| {
+                harness.query_by_label_contains("  Both ways").is_some()
+            });
+            let last = harness.get_by_label_contains("  Both ways").rect();
+            let install = harness.get_by_label_contains("  Install key").rect();
+            assert!((last.top() - install.top()).abs() < 1.0, "at {size}");
+        }
+    }
+
+    #[test]
     fn long_passphrases_are_not_cut_off() {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = harness(&dir);

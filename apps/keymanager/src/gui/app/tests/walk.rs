@@ -101,6 +101,7 @@ fn is_safe(label: &str, has_card: bool) -> bool {
         "Make page",
         "Save key",
         "Install key",
+        "Both ways",
         "Set up both ways",
         "Check again",
     ]

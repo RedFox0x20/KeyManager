@@ -5,7 +5,7 @@ use super::{Page, Shared, finish_work};
 use crate::activity::record;
 use crate::contacts::in_groups;
 use crate::dates;
-use crate::gui::browser::{Badge, Browser, Entry, Group, Place, view_switch};
+use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, view_switch};
 use crate::gui::commands::Intent;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
@@ -265,7 +265,7 @@ impl OpenPgp {
     fn card(&mut self, ui: &mut Ui, key: &KeyEntry, shared: &mut Shared, places: &Places) {
         let end = dates::format_expiry(key.info.expires);
         description(ui, format!("Expires: {end}"));
-        ui.horizontal_wrapped(|ui| {
+        card_actions(ui, |ui| {
             let next = [
                 share_buttons(ui, key, shared, places),
                 expiry_button(ui, key),
