@@ -28,6 +28,7 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
 
 /// Reports whether every tool is available for a cross-check.
 ///
+/// An `openssl` before version 3 counts as missing, since it lacks many options.
 /// `KM_REQUIRE_INTEROP=0` skips all cross-checks. Each skipped one is reported,
 /// see [`skip`].
 ///
@@ -37,7 +38,7 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
 #[must_use]
 pub fn have_tools(names: &[&str]) -> bool {
     have(names, |name| {
-        find_tool(name).is_some() && !is_libressl(name)
+        find_tool(name).is_some() && !is_other_openssl(name)
     })
 }
 
@@ -103,11 +104,19 @@ fn output_of(tool: &str, arguments: &[&str]) -> String {
     )
 }
 
-/// The `openssl` of macOS is another program with other options.
-fn is_libressl(name: &str) -> bool {
+/// Whether this is an `openssl` that lacks the options of version 3, as on macOS:
+/// the system has `LibreSSL`, and some computers also have version 1.1.
+fn is_other_openssl(name: &str) -> bool {
     static FOUND: LazyLock<bool> =
-        LazyLock::new(|| output_of("openssl", &["version"]).contains("LibreSSL"));
+        LazyLock::new(|| !is_openssl_3(&output_of("openssl", &["version"])));
     name == "openssl" && *FOUND
+}
+
+/// Reads the answer to `openssl version`.
+fn is_openssl_3(answer: &str) -> bool {
+    let version = answer.strip_prefix("OpenSSL ");
+    let major = version.and_then(|version| version.split('.').next());
+    major.is_some_and(|major| major.parse::<u32>().is_ok_and(|major| major >= 3))
 }
 
 fn is_recent(name: &str) -> bool {
@@ -309,6 +318,23 @@ mod tests {
             ("", false),
         ] {
             assert_eq!(is_recent_gnupg(answer), expected, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn openssl_is_told_apart_by_name_and_version() {
+        for (answer, expected) in [
+            (
+                "OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10)\n",
+                true,
+            ),
+            ("OpenSSL 3.0.13 30 Jan 2024\n", true),
+            ("OpenSSL 10.0.0\n", true),
+            ("OpenSSL 1.1.1w  11 Sep 2023\n", false),
+            ("LibreSSL 3.3.6\n", false),
+            ("", false),
+        ] {
+            assert_eq!(is_openssl_3(answer), expected, "{answer:?}");
         }
     }
 
