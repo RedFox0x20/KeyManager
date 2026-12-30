@@ -5,7 +5,7 @@
 //! successfully**, because an attacker may have changed it.
 
 use crate::edit::{SecretHalf, unlock};
-use crate::info::{self, KeyInfo, Seconds, hex, inspect, now};
+use crate::info::{self, KeyInfo, Seconds, hex, inspect, is_elgamal, now};
 use crate::key::KeyError;
 use crate::remote::{RawSignature, SessionKey};
 use km_core::algorithm::Strength;
@@ -71,6 +71,12 @@ pub enum MessageError {
     /// The key itself is at fault.
     #[error(transparent)]
     Key(#[from] KeyError),
+    /// The recipient has only a key that is no longer secure.
+    #[error(
+        "the key of {0} can only receive messages that are encrypted with ElGamal, which is \
+         outdated and insecure; ask for a new key"
+    )]
+    OutdatedRecipient(String),
     /// Reading or writing failed.
     #[error("cannot read or write: {0}")]
     Io(#[from] io::Error),
@@ -134,7 +140,13 @@ impl Recipient {
     pub fn new(key: &SignedPublicKey) -> Result<Self, MessageError> {
         let info = describe_valid(key)?;
         let cannot = || MessageError::CannotEncrypt(info.name().to_owned());
-        let chosen = current_subkey(&info, |subkey| subkey.encrypts).ok_or_else(cannot)?;
+        let chosen = current_subkey(&info, |s| s.encrypts && !is_elgamal(s.algorithm_number));
+        let Some(chosen) = chosen else {
+            return Err(match current_subkey(&info, |s| s.encrypts) {
+                Some(_) => MessageError::OutdatedRecipient(info.name().to_owned()),
+                None => cannot(),
+            });
+        };
         let subkey = key
             .public_subkeys
             .iter()

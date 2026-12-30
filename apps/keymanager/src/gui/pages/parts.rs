@@ -10,6 +10,7 @@ use crate::gui::worker::Task;
 use crate::messages::{Outcome, Report, can_sign, can_sign_somehow, printable};
 use egui::{Checkbox, ComboBox, Response, RichText, TextEdit, Ui};
 use egui_phosphor::regular as icon;
+use km_core::outdated::Outdated;
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::paths::Paths;
 use km_ssh::store::{KeyEntry as SshKeyEntry, KeyStore as SshKeyStore, PrivatePart};
@@ -319,6 +320,16 @@ fn choices(keys: &Keys, with_ssh: bool, with_cards: bool) -> Vec<Choice> {
         place: None,
     });
     pgp.chain(ssh).collect()
+}
+
+/// Shows warnings about old algorithms, without the commands that solve them. The
+/// window has buttons for that.
+pub fn outdated_notes(ui: &mut Ui, list: Vec<Outdated>) {
+    for mut outdated in list {
+        outdated.command = None;
+        let text = format!("{}  {}", icon::WARNING, printable(&outdated.to_string()));
+        ui.colored_label(ui.visuals().warn_fg_color, text);
+    }
 }
 
 impl SignerField {

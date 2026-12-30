@@ -1,16 +1,18 @@
 //! `keymanager pgp`: OpenPGP keys and their exchange with GnuPG.
 
-use super::message::open;
+use super::message::{open, warn};
 use super::output::{Output, lines};
 use super::passphrase::{self, Source};
 use super::{Context, Exit};
 use crate::activity::record;
 use crate::dates;
 use crate::messages::{printable, read_secret};
+use crate::outdated_pgp;
 use crate::pgp_import::{copies_note, old_passphrase_note, replaced_note, settle, unclaimed_note};
 use anyhow::{Context as _, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use km_core::algorithm::PgpProfile;
+use km_core::outdated::Outdated;
 use km_core::settings::Settings;
 use km_pgp::edit;
 use km_pgp::gnupg::Gnupg;
@@ -242,6 +244,9 @@ struct KeyRow<'a> {
     card: Option<String>,
     names: Vec<NameRow<'a>>,
     subkeys: Vec<SubkeyRow<'a>>,
+    /// What is no longer secure about it, or will not be for long.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    outdated: Vec<Outdated>,
 }
 
 /// The card that holds the secret of a primary key or subkey.
@@ -287,6 +292,7 @@ impl<'a> From<&'a KeyEntry> for KeyRow<'a> {
             secret_key: secret_state(key),
             own: key.own,
             card: card_of(key, &info.fingerprint),
+            outdated: outdated_pgp::of_key(key),
             names: info
                 .user_ids
                 .iter()
@@ -416,6 +422,13 @@ fn list(keys: &KeyStore, cx: &Context) -> Result<()> {
     for path in &listing.damaged {
         cx.message(&format!("warning: cannot read {}", path.display()));
     }
+    // Those of others are only in the data for scripts.
+    for key in listing.keys.iter().filter(|key| key.has_secret()) {
+        for outdated in outdated_pgp::of_key(key) {
+            let name = printable(key.info.name());
+            cx.message(&format!("{name}: {}", printable(&outdated.to_string())));
+        }
+    }
     let rows: Vec<_> = listing.keys.iter().map(KeyRow::from).collect();
     let text: String = listing.keys.iter().map(line).collect();
     cx.out.print(&rows, &text)
@@ -498,7 +511,10 @@ fn revoke(
 
 pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
     let keys = KeyStore::new(cx.paths.openpgp());
-    let show = |key: &KeyEntry| print_key(key, &cx.out);
+    let show = |key: &KeyEntry| {
+        warn(&outdated_pgp::of_key(key), cx);
+        print_key(key, &cx.out)
+    };
     let change = |query: &str, source: &Source, action: &str, change: Change| -> Result<()> {
         let key = keys.find(query)?;
         let passphrase = current_passphrase(&key, source, cx)?;
@@ -623,6 +639,9 @@ fn report_import(
     })?;
     for note in import.keys.iter().filter_map(unclaimed_note) {
         cx.message(&note);
+    }
+    for imported in &import.keys {
+        warn(&outdated_pgp::of_key(&imported.key), cx);
     }
     Ok(import.keys)
 }

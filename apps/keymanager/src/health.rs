@@ -4,11 +4,13 @@ use crate::activity::BACKED_UP;
 use crate::dates;
 use crate::files::{age_keys, minisign_keys};
 use crate::messages::{printable, shell_quote};
+use crate::outdated_pgp;
 use anyhow::Result;
 use km_core::activity::Log;
 use km_core::algorithm::Strength;
+use km_core::outdated::{Outdated, Urgency};
 use km_files::{Damaged, PrivatePart as FileKey};
-use km_pgp::info::{Status, rsa_bits};
+use km_pgp::info::Status;
 use km_pgp::store::{KeyEntry as PgpKey, KeyStore as PgpStore, SecretPart};
 use km_platform::fs::{is_exposed, make_private};
 use km_platform::paths::Paths;
@@ -216,6 +218,20 @@ impl Findings<'_> {
         };
         let problem = format!("An RSA key with {bits} bits {text}.");
         self.add(severity, "weak-algorithm", problem, solution);
+    }
+
+    fn outdated(&mut self, list: Vec<Outdated>) {
+        for outdated in list {
+            let severity = match outdated.urgency {
+                Urgency::Insecure => Severity::Serious,
+                Urgency::Aging => Severity::Warning,
+            };
+            let solution = Solution {
+                text: outdated.advice,
+                command: outdated.command,
+            };
+            self.add(severity, "weak-algorithm", outdated.what, solution);
+        }
     }
 
     /// Mentions an end that has passed or is near. Something that never lasts
@@ -444,8 +460,7 @@ fn openpgp_keys(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> 
             area: Area::Openpgp,
             subject: printable(key.info.name()),
         };
-        let bits = rsa_bits(&store.public_key(&key.info.fingerprint)?);
-        openpgp_key(key, bits, now, &mut findings);
+        openpgp_key(key, now, &mut findings);
         let revocation = store.revocation_path(&key.info.fingerprint);
         if !key.offline_primary && !revocation.exists() {
             let problem = "There is no prepared revocation. If you lose the key, you cannot tell \
@@ -457,7 +472,7 @@ fn openpgp_keys(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> 
     Ok(())
 }
 
-fn openpgp_key(key: &PgpKey, rsa_bits: Option<u32>, now: u64, findings: &mut Findings<'_>) {
+fn openpgp_key(key: &PgpKey, now: u64, findings: &mut Findings<'_>) {
     let info = &key.info;
     let id = &info.fingerprint;
     let replace = "Create a new key, then revoke this one.";
@@ -475,22 +490,12 @@ fn openpgp_key(key: &PgpKey, rsa_bits: Option<u32>, now: u64, findings: &mut Fin
         );
         findings.add(Severity::Serious, "expired", problem, solution);
     }
-    if let Some(bits) = rsa_bits {
-        findings.rsa(bits as usize, replace);
-    }
+    findings.outdated(outdated_pgp::of_key(key));
     // Others no longer encrypt for one that has expired. It stays for old messages.
     let used = || {
         let in_use = subkeys.iter().filter(|s| in_use(s.expires));
         in_use.copied()
     };
-    let algorithms = used().map(|subkey| subkey.algorithm.as_str());
-    let old = algorithms
-        .chain([info.algorithm.as_str()])
-        .find(|name| *name == "DSA" || *name == "Elgamal");
-    if let Some(name) = old {
-        let problem = format!("{name} is outdated, and other programs drop it.");
-        findings.add(Severity::Serious, "weak-algorithm", problem, replace);
-    }
     let classical = Some(Strength::Classical);
     if used().any(|s| s.encrypts && s.strength == classical) {
         let problem = "Encryption is not post-quantum. Someone who records your messages now could \
@@ -812,7 +817,7 @@ mod tests {
         let store = PgpStore::new(home.paths.openpgp());
         let secret = Some(&home.secret);
         let end = Some(now() + 5 * DAY);
-        let key = store
+        let mut key = store
             .generate(PgpProfile::default(), "Me", end, secret)
             .unwrap();
         // It was meant to last only five days.
@@ -823,8 +828,9 @@ mod tests {
             area: Area::Openpgp,
             subject: String::new(),
         };
-        openpgp_key(&key, None, now() + 4 * DAY, &mut findings);
-        openpgp_key(&key, Some(1024), now() + 6 * DAY, &mut findings);
+        openpgp_key(&key, now() + 4 * DAY, &mut findings);
+        (key.info.algorithm_number, key.info.bits) = (1, Some(1024));
+        openpgp_key(&key, now() + 6 * DAY, &mut findings);
         let checks: Vec<_> = list.iter().map(|f| (f.severity, f.check)).collect();
         let expected = [
             (Severity::Warning, "expires-soon"),
@@ -861,7 +867,7 @@ mod tests {
             .unwrap()
             .clone();
         old.strength = Some(Strength::Classical);
-        old.algorithm = "Elgamal".to_owned();
+        old.algorithm_number = 16;
         key.info.subkeys.push(old);
         let checks = |key: &PgpKey| {
             let mut list = Vec::new();
@@ -870,7 +876,7 @@ mod tests {
                 area: Area::Openpgp,
                 subject: String::new(),
             };
-            openpgp_key(key, None, now(), &mut findings);
+            openpgp_key(key, now(), &mut findings);
             list.iter().map(|f| f.check).collect::<Vec<_>>()
         };
         assert_eq!(checks(&key), ["weak-algorithm", "not-post-quantum"]);

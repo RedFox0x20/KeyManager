@@ -4,12 +4,16 @@
 //! valid signature by the key itself are reported.
 
 use km_core::algorithm::Strength;
+use km_core::outdated::Outdated;
 use pgp::composed::{SignedPublicKey, SignedPublicSubKey};
 use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::crypto::public_key::PublicKeyAlgorithm;
 use pgp::packet::{PublicKey, RevocationCode, Signature, SignatureType};
 use pgp::ser::Serialize;
 use pgp::types::{KeyDetails, KeyVersion, PublicParams, SignedUser, Tag, Timestamp};
+
+/// Curves that few OpenPGP programs know.
+const RARE_CURVES: [&str; 2] = ["secp256k1", "brainpoolP512r1"];
 
 /// Seconds since 1970.
 pub type Seconds = u64;
@@ -107,11 +111,90 @@ impl KeyInfo {
         }
     }
 
+    /// What is outdated about the parts that are in use. Subkeys that only open
+    /// old messages do not count.
+    #[must_use]
+    pub fn outdated(&self, now: Seconds) -> Vec<Outdated> {
+        let subkeys = self.subkeys.iter();
+        let subkeys = subkeys.filter(|s| !s.revoked && s.expires.is_none_or(|end| end > now));
+        let primary = outdated(self.algorithm_number, self.bits, curve(&self.algorithm));
+        let subkeys = subkeys.filter_map(SubkeyInfo::outdated);
+        distinct(primary.into_iter().chain(subkeys))
+    }
+
+    /// What is outdated about the parts with these fingerprints.
+    #[must_use]
+    pub fn outdated_parts(&self, parts: &[String]) -> Vec<Outdated> {
+        let primary = parts.contains(&self.fingerprint);
+        let primary = primary
+            .then(|| outdated(self.algorithm_number, self.bits, curve(&self.algorithm)))
+            .flatten();
+        let subkeys = self.subkeys.iter();
+        let subkeys = subkeys.filter(|subkey| parts.contains(&subkey.fingerprint));
+        distinct(
+            primary
+                .into_iter()
+                .chain(subkeys.filter_map(SubkeyInfo::outdated)),
+        )
+    }
+
+    /// Whether the primary key itself should be replaced, and not only a subkey.
+    #[must_use]
+    pub fn has_outdated_primary(&self) -> bool {
+        outdated(self.algorithm_number, self.bits, curve(&self.algorithm)).is_some()
+    }
+
     /// The main name on the key.
     #[must_use]
     pub fn name(&self) -> &str {
         self.user_ids.first().map_or("(no name)", |user| &user.name)
     }
+}
+
+impl SubkeyInfo {
+    fn outdated(&self) -> Option<Outdated> {
+        outdated(self.algorithm_number, self.bits, curve(&self.algorithm))
+    }
+}
+
+/// The curve in the name of an algorithm.
+fn curve(algorithm: &str) -> Option<&str> {
+    algorithm.rsplit(' ').next()
+}
+
+/// Tells whether an algorithm is outdated. `algorithm` is its number in the
+/// OpenPGP standard.
+pub(crate) fn outdated(algorithm: u8, bits: Option<u32>, curve: Option<&str>) -> Option<Outdated> {
+    use PublicKeyAlgorithm as A;
+    match algorithm.into() {
+        A::RSA | A::RSAEncrypt | A::RSASign => Outdated::rsa(bits?.try_into().ok()?),
+        A::DSA => Some(Outdated::dsa()),
+        A::Elgamal | A::ElgamalEncrypt => Some(Outdated::elgamal()),
+        A::ECDSA | A::ECDH => {
+            let is_rare = |name: &&str| RARE_CURVES.contains(name);
+            curve.filter(is_rare).map(Outdated::rare_curve)
+        }
+        _ => None,
+    }
+}
+
+/// Each warning once.
+pub(crate) fn distinct(found: impl Iterator<Item = Outdated>) -> Vec<Outdated> {
+    let mut list = Vec::new();
+    for outdated in found {
+        if !list.contains(&outdated) {
+            list.push(outdated);
+        }
+    }
+    list
+}
+
+/// Whether messages for a key with this algorithm would be encrypted in a way
+/// that is no longer secure.
+#[must_use]
+pub fn is_elgamal(algorithm: u8) -> bool {
+    use PublicKeyAlgorithm as A;
+    matches!(algorithm.into(), A::Elgamal | A::ElgamalEncrypt)
 }
 
 /// The current time.
@@ -144,18 +227,6 @@ fn rsa_size(params: &PublicParams) -> Option<u32> {
         },
         _ => None,
     }
-}
-
-/// Size of the smallest RSA key among the primary key and the subkeys.
-pub fn rsa_bits(key: &SignedPublicKey) -> Option<u32> {
-    let subkeys = key
-        .public_subkeys
-        .iter()
-        .map(|subkey| subkey.key.public_params());
-    subkeys
-        .chain([key.primary_key.public_params()])
-        .filter_map(rsa_size)
-        .min()
 }
 
 fn bits(key: &impl KeyDetails) -> Option<u32> {

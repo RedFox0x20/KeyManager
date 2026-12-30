@@ -15,6 +15,7 @@ use crate::messages::{
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
 use km_agent::policy::Purpose;
+use km_core::outdated::Outdated;
 use km_hardware::fido::Prompts;
 use km_pgp::key::KeyError;
 use km_pgp::message::{
@@ -221,6 +222,13 @@ pub(super) fn say_where(
     let Some(output) = file else { return Ok(()) };
     let text = format!("{}\n", output.display());
     cx.out.print(Written { output, signatures }, &text)
+}
+
+/// Shows warnings about old algorithms.
+pub(super) fn warn(list: &[Outdated], cx: &Context) {
+    for outdated in list {
+        cx.message(&printable(&outdated.to_string()));
+    }
 }
 
 /// The key to sign with: the one asked for, or the only one there is.

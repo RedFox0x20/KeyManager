@@ -1,5 +1,6 @@
 //! OpenPGP keys: list, create, change, and exchange with others and GnuPG.
 
+use super::parts::outdated_notes;
 use super::{Page, Shared, finish_work};
 use crate::activity::record;
 use crate::contacts::in_groups;
@@ -11,6 +12,7 @@ use crate::gui::widgets::{
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
+use crate::outdated_pgp;
 use crate::pgp_import::{copies_note, old_passphrase_note, replaced_note, settle, unclaimed_note};
 use egui::{ComboBox, Grid, RichText, ScrollArea, Ui};
 use egui_phosphor::regular as icon;
@@ -576,6 +578,7 @@ fn details(ui: &mut Ui, key: &KeyEntry) {
              be changed only where the primary key is.",
         );
     }
+    outdated_notes(ui, outdated_pgp::of_key(key));
     if let Some(reason) = &info.revoked {
         ui.colored_label(
             ui.visuals().error_fg_color,
@@ -724,6 +727,13 @@ fn describe_import(import: &Import) -> String {
     let lines: Vec<_> = lines
         .chain(import.keys.iter().filter_map(replaced_note))
         .chain(import.keys.iter().filter_map(unclaimed_note))
+        .chain(import.keys.iter().flat_map(|item| {
+            let list = outdated_pgp::of_key(&item.key).into_iter();
+            list.map(|mut outdated| {
+                outdated.command = None;
+                printable(&outdated.to_string())
+            })
+        }))
         .chain(skipped)
         .collect();
     lines.join("\n")
