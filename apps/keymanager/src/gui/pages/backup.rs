@@ -9,13 +9,14 @@ use crate::backups::{
 use crate::dates;
 use crate::gui::commands::Intent;
 use crate::gui::widgets::{
-    SecretInput, card, page_header, primary_button, scroll_to_card, secret_text, text_field,
+    SecretInput, card, item_title, page_header, primary_button, scroll_to_card, secret_text,
+    text_field,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
 use crate::own::SSH_HINT;
 use anyhow::{Context as _, Result};
-use egui::{ComboBox, RichText, TextEdit, Ui};
+use egui::{ComboBox, TextEdit, Ui};
 use egui_phosphor::regular as icon;
 use km_backup::archive::{Backup as Archive, Comparison, Places, State, default_name};
 use km_backup::shares::{MAX_SHARES, split};
@@ -350,7 +351,7 @@ impl Backup {
                 made.files,
                 made.file.display()
             );
-            ui.label(RichText::new(text).strong());
+            item_title(ui, text);
             for note in &made.notes {
                 ui.label(note);
             }
@@ -452,7 +453,7 @@ impl Backup {
             dates::format(opened.archive.created()),
             files.len()
         );
-        ui.label(RichText::new(text).strong());
+        item_title(ui, text);
         ui.label(format!(
             "{} files are the same here, {} differ, and {} are missing here.",
             count(State::Same),

@@ -5,7 +5,9 @@ use super::forms::{choose_algorithm, read_names};
 use crate::activity;
 use crate::certificates::client;
 use crate::gui::pages::{Shared, parts::FileField};
-use crate::gui::widgets::{NewPassphrase, SecretInput, card, primary_button, text_field};
+use crate::gui::widgets::{
+    NewPassphrase, SecretInput, card, item_title, primary_button, text_field,
+};
 use crate::gui::worker::Task;
 use crate::messages::printable;
 use anyhow::{Context as _, Result};
@@ -449,7 +451,7 @@ impl Running {
 
     fn show_records(&mut self, ui: &mut Ui, shared: &mut Shared) {
         ui.add_space(4.0);
-        ui.label(RichText::new("Add these TXT records to your DNS zone").strong());
+        item_title(ui, "Add these TXT records to your DNS zone");
         for record in &self.records {
             for (label, value) in [("Name", &record.name), ("Value", &record.value)] {
                 ui.horizontal(|ui| {

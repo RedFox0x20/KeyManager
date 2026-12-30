@@ -3,7 +3,7 @@
 use super::fields::warning;
 use crate::gui::pages::parts::FileField;
 use crate::gui::pages::{Shared, finish_work};
-use crate::gui::widgets::{buttons, dialog};
+use crate::gui::widgets::{buttons, dialog, item_title};
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable, printable_lines};
 use crate::smime::{
@@ -226,7 +226,7 @@ fn section(ui: &mut Ui, id: &str, title: &str, contents: impl FnOnce(&mut Ui)) {
 fn row(ui: &mut Ui, certificate: &Certificate, action: &str, is_idle: bool) -> bool {
     let is_pressed = ui
         .horizontal_wrapped(|ui| {
-            ui.label(RichText::new(printable(&certificate.name)).strong());
+            item_title(ui, printable(&certificate.name));
             let about = format!("{}, {}", certificate.algorithm, validity(certificate));
             ui.label(RichText::new(about).weak());
             ui.add_enabled(is_idle, egui::Button::new(action)).clicked()

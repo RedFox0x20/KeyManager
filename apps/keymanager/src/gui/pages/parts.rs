@@ -5,6 +5,7 @@ use crate::agent_keys::InAgent;
 use crate::cards::{self, OnCard};
 use crate::contacts::{Advice, open_book};
 use crate::gui::card_pin::{CardPin, Unlock};
+use crate::gui::theme;
 use crate::gui::widgets::{SecretInput, loaded, secret_text};
 use crate::gui::worker::Task;
 use crate::messages::{Outcome, Report, can_sign, can_sign_somehow, printable};
@@ -522,7 +523,11 @@ pub fn reports(ui: &mut Ui, reports: &[Report]) {
             Outcome::Invalid => (icon::X_CIRCLE, visuals.error_fg_color),
         };
         let text = format!("{symbol}  {}", report.summary);
-        ui.label(RichText::new(text).color(color).strong());
+        ui.label(
+            RichText::new(text)
+                .color(color)
+                .text_style(theme::item_style()),
+        );
         for warning in &report.warnings {
             ui.colored_label(ui.visuals().warn_fg_color, printable(&warning.to_string()));
         }

@@ -143,7 +143,11 @@ fn ask_secret(
     if let Some(mistake) = words.mistake {
         let color = ui.visuals().error_fg_color;
         let text = format!("{}  {mistake}", icon::WARNING_CIRCLE);
-        ui.label(RichText::new(text).color(color).strong());
+        ui.label(
+            RichText::new(text)
+                .color(color)
+                .text_style(theme::item_style()),
+        );
     }
     let field = input.show_sized(ui, &words.field, f32::INFINITY);
     if !*focused {

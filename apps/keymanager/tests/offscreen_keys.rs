@@ -65,7 +65,7 @@ fn certificate_is_issued_and_revoked_in_the_window() {
             "click:New authority",
             "click:Name",
             "type:work",
-            "click:Store without a passphrase (less secure)",
+            "click:No passphrase (less secure)",
             "click:Create authority",
         ],
     );
@@ -120,7 +120,7 @@ fn replacing_a_key_starts_and_stops_in_the_window() {
         "Key health",
         &[
             "click:Replace key",
-            "click:Store without a passphrase (less secure)",
+            "click:No passphrase (less secure)",
             "click:Start",
         ],
     );

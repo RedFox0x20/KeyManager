@@ -6,7 +6,7 @@ use super::logo;
 use super::pages::{Group, Page, Pages};
 use super::palette::{Choice, Palette};
 use super::theme;
-use super::widgets::{dialog, follow_focus};
+use super::widgets::{dialog, follow_focus, item_title};
 use egui::{Align, Event, FontId, Key, Layout, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_core::settings::{Appearance, Settings, SettingsError, Sidebar};
@@ -162,7 +162,7 @@ fn help_table(ui: &mut Ui, shortcuts: &BTreeMap<String, String>) {
     let grid = egui::Grid::new("help").num_columns(2).spacing([24.0, 6.0]);
     grid.show(ui, |ui| {
         let mut row = |keys: &str, title: &str| {
-            ui.label(RichText::new(keys).strong());
+            item_title(ui, keys);
             ui.label(title);
             ui.end_row();
         };
@@ -473,6 +473,10 @@ impl App {
 
         let frame = egui::Frame::central_panel(ui.style()).inner_margin(20);
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            if self.page.scrolls_itself() {
+                self.content.show(ui, self.page);
+                return;
+            }
             // Every page keeps its own scroll position.
             egui::ScrollArea::vertical()
                 .id_salt(self.page)
@@ -835,10 +839,8 @@ mod tests {
         }
         let mut harness = harness(&dir);
         open(&mut harness, Page::SshKeys);
-        wait_for(&mut harness, |h| {
-            h.query_by_label_contains("  second").is_some()
-        });
-        harness.get_by_label_contains("  second").click();
+        wait_for(&mut harness, |h| h.query_by_label("second").is_some());
+        harness.get_by_label("second").click();
         harness.run_steps(3);
         harness.get_by_label_contains("Use for a host").click();
         harness.run_steps(3);

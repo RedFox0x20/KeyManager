@@ -297,6 +297,25 @@ pub struct Sidebar {
     pub hidden: BTreeSet<String>,
 }
 
+/// How pages with lists show their entries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ListView {
+    /// Lines, with the details of the selected one beside them.
+    #[default]
+    List,
+    /// Cards beside each other.
+    Grid,
+}
+
+/// Pages with lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Lists {
+    /// How they show their entries.
+    pub view: ListView,
+}
+
 /// Cards on the first page.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -381,6 +400,8 @@ pub struct Settings {
     pub sidebar: Sidebar,
     /// Cards on the first page.
     pub dashboard: Dashboard,
+    /// Pages with lists.
+    pub lists: Lists,
     /// Keyboard shortcuts that differ from the usual ones, such as `Ctrl+K`.
     /// An empty text turns a shortcut off.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -758,6 +779,7 @@ mod tests {
         settings.sidebar.order.push("hosts".to_owned());
         settings.sidebar.hidden.insert("backup".to_owned());
         settings.dashboard.hidden.insert("system".to_owned());
+        settings.lists.view = ListView::Grid;
         settings.shortcuts.insert("help".into(), String::new());
         assert!(settings.agent.add(Path::new("/run/other agent")));
         assert!(!settings.agent.add(Path::new("/run/other agent")));

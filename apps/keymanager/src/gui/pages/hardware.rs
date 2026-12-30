@@ -7,8 +7,8 @@ use super::{Page, Shared, finish_work};
 use crate::cards::{self, Movable, NOT_QUANTUM_SAFE, PRIMARY_MOVES, describe_security_key};
 use crate::gui::card_pin::{PinField, TouchLight};
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, buttons, card, dialog, page_header, primary_button,
-    text_field,
+    Action, NewPassphrase, SecretInput, buttons, card, dialog, item_title, page_header,
+    primary_button, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
@@ -207,7 +207,7 @@ impl Hardware {
                 continue;
             };
             any = true;
-            ui.label(RichText::new(printable(&key.name)).strong());
+            item_title(ui, printable(&key.name));
             ui.label(RichText::new(describe_security_key(device)).weak());
         }
         if !any {
@@ -256,7 +256,7 @@ impl Hardware {
                 for info in &cards {
                     ui.separator();
                     let title = format!("{}  {}", printable(&info.manufacturer), info.name());
-                    ui.label(RichText::new(title).strong());
+                    item_title(ui, title);
                     ui.add_enabled_ui(ready, |ui| self.card_actions(ui, info, keys, shared));
                     ui.add_space(4.0);
                     card_details(ui, info, keys);

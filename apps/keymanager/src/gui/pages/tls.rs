@@ -3,7 +3,9 @@
 use super::parts::{FileField, collect};
 use super::{Page, Shared};
 use crate::certificates::check_server;
-use crate::gui::widgets::{card, page_header, primary_button, strength_badge, text_field};
+use crate::gui::widgets::{
+    card, item_title, page_header, primary_button, strength_badge, text_field,
+};
 use crate::gui::worker::Task;
 use crate::messages::printable;
 use crate::smime::{describe_revocation, validity};
@@ -76,7 +78,7 @@ fn show_report(ui: &mut Ui, report: &Report) {
     card(ui, &format!("Result for {}", report.address), |ui| {
         if report.problems.is_empty() {
             let text = format!("{}  No problems found.", icon::CHECK_CIRCLE);
-            ui.label(RichText::new(text).strong());
+            item_title(ui, text);
         }
         for problem in &report.problems {
             let text = format!("{}  {}", icon::X_CIRCLE, printable(problem));

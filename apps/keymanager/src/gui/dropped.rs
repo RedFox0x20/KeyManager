@@ -5,6 +5,7 @@ use super::detect::FileKind;
 use super::pages::{Page, Shared};
 use super::widgets::dialog;
 use super::worker::Task;
+use crate::gui::widgets::item_title;
 use egui::{Align2, FontId, RichText, Ui};
 use egui_phosphor::regular as icon;
 use std::io;
@@ -108,7 +109,7 @@ fn ask(ui: &Ui, offer: &Offer, kind: FileKind, intents: &[Intent]) -> (bool, Opt
     let (dismissed, (cancel, chosen)) = dialog(ui.ctx(), "dropped-file", 420.0, |ui| {
         ui.heading("What do you want to do?");
         let name = offer.path.file_name().unwrap_or(offer.path.as_os_str());
-        ui.label(RichText::new(crate::messages::printable(&name.to_string_lossy())).strong());
+        item_title(ui, crate::messages::printable(&name.to_string_lossy()));
         ui.label(format!("This is {}.", kind.description()));
         if offer.others > 0 {
             let text = "Several files were dropped. Only the first one is used.";

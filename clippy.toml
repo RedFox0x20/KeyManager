@@ -2,3 +2,8 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 # Names in documentation that are no code. `..` keeps those that Clippy knows.
 doc-valid-idents = ["GnuPG", "OpenPGP", "KeePassXC", "AppImage", "YubiKey", "SoftHSM", "NixOS", ".."]
+# Our theme shows it like any other text, so nobody would see a difference.
+disallowed-methods = [
+    { path = "egui::RichText::strong", reason = "use `item_text` from `gui::widgets`" },
+    { path = "egui::Ui::strong", reason = "use `item_title` from `gui::widgets`" },
+]

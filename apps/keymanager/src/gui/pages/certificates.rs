@@ -10,8 +10,9 @@ use crate::certificates::{
     Severity, certificate_parts, is_due, report_lines, request_parts, sentence, state,
 };
 use crate::gui::commands::{Intent, Request};
+use crate::gui::theme;
 use crate::gui::widgets::{
-    Action, card, dialog as dialog_window, page_header, primary_button, scroll_to_card,
+    Action, card, dialog as dialog_window, item_text, page_header, primary_button, scroll_to_card,
     strength_badge,
 };
 use crate::gui::worker::{Task, Work};
@@ -332,7 +333,7 @@ impl Certificates {
             } else {
                 icon::CARET_RIGHT
             };
-            let label = RichText::new(format!("{arrow}  {name}")).strong();
+            let label = item_text(format!("{arrow}  {name}"));
             if ui.selectable_label(open, label).clicked() {
                 self.selected = (!open).then(|| name.clone());
             }
@@ -611,7 +612,7 @@ fn show_report(ui: &mut Ui, report: &Report) -> Option<Certificate> {
     ui.label(
         RichText::new(format!("{symbol}  {verdict}"))
             .color(color)
-            .strong(),
+            .text_style(theme::item_style()),
     );
     for line in lines {
         ui.label(RichText::new(line.trim()).weak());

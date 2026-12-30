@@ -1,6 +1,7 @@
 //! The graphical interface.
 
 mod app;
+mod browser;
 mod card_pin;
 mod commands;
 mod detect;

@@ -54,7 +54,23 @@ pub fn heading_family() -> FontFamily {
     FontFamily::Name("heading".into())
 }
 
-/// Installs the fonts. Call this once, before the first frame.
+/// Title of a card or a pane.
+pub fn section_style() -> TextStyle {
+    TextStyle::Name("section".into())
+}
+
+/// Title of an entry, or of a part of a card.
+pub fn item_style() -> TextStyle {
+    TextStyle::Name("item".into())
+}
+
+/// Explanations and hints, which are also muted.
+pub fn description_style() -> TextStyle {
+    TextStyle::Name("description".into())
+}
+
+/// Installs the fonts and the levels of text. Call this once, before the first
+/// frame: that one would not know the levels otherwise.
 ///
 /// The toolkit's own font is thin and hard to read at small sizes. It stays as
 /// a fallback for characters that Inter lacks.
@@ -76,6 +92,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         fonts.families.insert(family, order);
     }
     ctx.set_fonts(fonts);
+    apply(ctx, &Appearance::default());
 }
 
 /// Applies the appearance settings to the whole window.
@@ -95,15 +112,18 @@ pub fn apply(ctx: &egui::Context, appearance: &Appearance) {
             spacing.button_padding,
             spacing.interact_size.y,
         ) = match appearance.density {
-            Density::Comfortable => (egui::vec2(10.0, 10.0), egui::vec2(12.0, 7.0), 30.0),
-            Density::Compact => (egui::vec2(8.0, 5.0), egui::vec2(8.0, 3.0), 22.0),
+            Density::Comfortable => (egui::vec2(10.0, 12.0), egui::vec2(12.0, 7.0), 30.0),
+            Density::Compact => (egui::vec2(8.0, 6.0), egui::vec2(8.0, 3.0), 22.0),
         };
         let size = appearance.font_size;
         style.text_styles = [
             (TextStyle::Small, size * 0.86, FontFamily::Proportional),
             (TextStyle::Body, size, FontFamily::Proportional),
             (TextStyle::Button, size, FontFamily::Proportional),
-            (TextStyle::Heading, size * 1.5, heading_family()),
+            (TextStyle::Heading, size * 1.7, heading_family()),
+            (section_style(), size * 1.25, heading_family()),
+            (item_style(), size, heading_family()),
+            (description_style(), size * 0.92, FontFamily::Proportional),
             (TextStyle::Monospace, size * 0.95, FontFamily::Monospace),
         ]
         .into_iter()
@@ -247,16 +267,52 @@ pub fn card_fill(visuals: &Visuals) -> Color32 {
     palette(visuals.dark_mode).card
 }
 
-/// Text and background colour of the badge for an algorithm.
-pub fn strength_colors(strength: Strength, visuals: &Visuals) -> (Color32, Color32) {
-    let (dark, light) = match strength {
-        Strength::PostQuantum => ((94, 224, 160), (14, 104, 62)),
-        Strength::Hybrid => ((120, 200, 255), (10, 88, 146)),
-        Strength::Classical => ((245, 190, 100), (124, 62, 0)),
+/// What a colour tells the user. Text or a symbol always says the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Neutral,
+    Good,
+    Info,
+    Warning,
+    Error,
+}
+
+impl From<Strength> for Tone {
+    fn from(strength: Strength) -> Self {
+        match strength {
+            Strength::PostQuantum => Self::Good,
+            Strength::Hybrid => Self::Info,
+            Strength::Classical => Self::Warning,
+        }
+    }
+}
+
+/// Colours of text and background for a badge or a message.
+pub fn tone_colors(tone: Tone, visuals: &Visuals) -> (Color32, Color32) {
+    let colors = palette(visuals.dark_mode);
+    let pick = |dark: [u8; 3], light: [u8; 3]| {
+        let [r, g, b] = if visuals.dark_mode { dark } else { light };
+        Color32::from_rgb(r, g, b)
     };
-    let (r, g, b) = if visuals.dark_mode { dark } else { light };
-    let text = Color32::from_rgb(r, g, b);
+    let text = match tone {
+        Tone::Neutral => colors.muted,
+        Tone::Good => pick([94, 224, 160], [14, 104, 62]),
+        Tone::Info => pick([120, 200, 255], [10, 88, 146]),
+        Tone::Warning => colors.warning,
+        Tone::Error => colors.error,
+    };
     (text, text.gamma_multiply(0.14))
+}
+
+/// Background of the selected entry of a list.
+pub fn selected_fill(visuals: &Visuals) -> Color32 {
+    let share = if visuals.dark_mode { 0.22 } else { 0.14 };
+    card_fill(visuals).lerp_to_gamma(visuals.selection.bg_fill, share)
+}
+
+/// Background of an entry below the pointer.
+pub fn hover_fill(visuals: &Visuals) -> Color32 {
+    palette(visuals.dark_mode).hover
 }
 
 #[cfg(test)]
@@ -328,13 +384,53 @@ mod tests {
     fn badges_are_readable_in_both_themes() {
         for visuals in [Visuals::dark(), Visuals::light()] {
             let colors = palette(visuals.dark_mode);
-            for strength in [Strength::PostQuantum, Strength::Hybrid, Strength::Classical] {
-                let (text, fill) = strength_colors(strength, &visuals);
+            for tone in [
+                Tone::Neutral,
+                Tone::Good,
+                Tone::Info,
+                Tone::Warning,
+                Tone::Error,
+            ] {
+                let (text, fill) = tone_colors(tone, &visuals);
                 for background in [colors.window, colors.panel, colors.card] {
                     let contrast = contrast(text, background.blend(fill));
-                    assert!(contrast >= 4.5, "{strength:?}: {contrast}");
+                    assert!(contrast >= 4.5, "{tone:?}: {contrast}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn text_on_the_selected_entry_is_readable() {
+        for dark in [true, false] {
+            let visuals = visuals(dark, &Appearance::default());
+            let colors = palette(dark);
+            for fill in [selected_fill(&visuals), hover_fill(&visuals)] {
+                assert!(contrast(colors.text, fill) >= 7.0);
+                assert!(contrast(colors.muted, fill) >= 4.5);
+            }
+        }
+    }
+
+    #[test]
+    fn every_level_of_text_looks_different() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        apply(&ctx, &Appearance::default());
+        for theme in [Theme::Dark, Theme::Light] {
+            let style = ctx.style_of(theme);
+            let levels = [
+                TextStyle::Heading,
+                section_style(),
+                item_style(),
+                TextStyle::Body,
+                description_style(),
+            ];
+            let fonts = levels.map(|level| level.resolve(&style));
+            for (index, font) in fonts.iter().enumerate() {
+                assert!(!fonts[..index].contains(font), "{theme:?}: {font:?}");
+            }
+            assert_ne!(style.visuals.weak_text_color(), style.visuals.text_color());
         }
     }
 

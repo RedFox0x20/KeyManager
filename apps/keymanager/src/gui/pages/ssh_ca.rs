@@ -8,9 +8,10 @@ use crate::cli::ssh_ca::{
     validity, withdraw,
 };
 use crate::gui::commands::{Intent, Request as Started};
+use crate::gui::theme;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, buttons, card, dialog as dialog_window, page_header,
-    primary_button, scroll_to_card, strength_badge, text_field,
+    Action, NewPassphrase, SecretInput, buttons, card, dialog as dialog_window, item_title,
+    page_header, primary_button, scroll_to_card, strength_badge, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
@@ -447,7 +448,7 @@ impl SshCa {
             }
         });
         ui.add_space(4.0);
-        ui.label(RichText::new("Issued certificates").strong());
+        item_title(ui, "Issued certificates");
         match &loaded.issued {
             Ok(issued) => {
                 if let Some(problem) = describe_damaged(&issued.damaged) {
@@ -695,7 +696,7 @@ fn show_certificate(ui: &mut Ui, found: &Inspected) {
     ui.label(
         RichText::new(format!("{symbol}  {text}"))
             .color(color)
-            .strong(),
+            .text_style(theme::item_style()),
     );
     Grid::new("ssh-certificate").num_columns(2).show(ui, |ui| {
         for (name, value) in details(&found.certificate, found.authority.as_deref()) {

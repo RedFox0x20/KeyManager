@@ -1,6 +1,6 @@
 //! Small building blocks shared by the pages.
 
-use super::theme;
+use super::theme::{self, Tone};
 use super::worker::{Task, Work};
 use egui::{CornerRadius, Frame, Margin, Response, RichText, Role, Stroke, Ui, WidgetInfo};
 use egui_phosphor::regular as icon;
@@ -9,18 +9,118 @@ use secrecy::SecretString;
 use zeroize::Zeroizing;
 
 /// Title and introduction at the top of a page.
-pub fn page_header(ui: &mut Ui, title: &str, description: &str) {
-    ui.heading(title);
-    ui.label(RichText::new(description).weak());
-    ui.add_space(8.0);
+pub fn page_header(ui: &mut Ui, title: &str, text: &str) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.heading(title);
+        if !text.is_empty() {
+            description(ui, text);
+        }
+    });
+    ui.add_space(4.0);
+}
+
+/// Title of an entry, or of a part of a card, as text for other widgets.
+pub fn item_text(text: impl Into<String>) -> RichText {
+    RichText::new(text).text_style(theme::item_style())
+}
+
+/// Title of an entry, or of a part of a card.
+pub fn item_title(ui: &mut Ui, text: impl Into<String>) -> Response {
+    ui.label(item_text(text))
+}
+
+/// Explanation or hint, which nobody has to read to use the page.
+pub fn description(ui: &mut Ui, text: impl Into<String>) -> Response {
+    let text = RichText::new(text).text_style(theme::description_style());
+    ui.label(text.weak())
+}
+
+/// Space between two sections, in addition to the usual one.
+pub fn section_gap(ui: &mut Ui) {
+    ui.add_space(ui.spacing().item_spacing.y * 0.66);
+}
+
+/// A message that stands out, such as a problem and what to do about it.
+pub fn callout(ui: &mut Ui, tone: Tone, text: &str) {
+    let (color, fill) = theme::tone_colors(tone, ui.visuals());
+    let symbol = match tone {
+        Tone::Neutral | Tone::Info => icon::INFO,
+        Tone::Good => icon::CHECK_CIRCLE,
+        Tone::Warning => icon::WARNING,
+        Tone::Error => icon::WARNING_CIRCLE,
+    };
+    Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.4)))
+        .corner_radius(ui.visuals().widgets.inactive.corner_radius)
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                ui.label(RichText::new(symbol).color(color));
+                ui.add(egui::Label::new(text).wrap());
+            });
+        });
+}
+
+/// Draws parts beside each other, as many as fit when each one gets at least
+/// this width. The others follow below.
+pub fn columns(ui: &mut Ui, count: usize, min_width: f32, mut part: impl FnMut(&mut Ui, usize)) {
+    let gap = ui.spacing().item_spacing.x;
+    let fits = |columns: usize| {
+        // Never more than a few columns, which an `f32` holds exactly.
+        #[expect(clippy::cast_precision_loss, reason = "small numbers")]
+        let columns = columns as f32;
+        columns * min_width + (columns - 1.0) * gap <= ui.available_width()
+    };
+    let number = (1..=count).rev().find(|&n| fits(n)).unwrap_or(1);
+    if number == 1 {
+        for index in 0..count {
+            if index > 0 {
+                section_gap(ui);
+            }
+            part(ui, index);
+        }
+        return;
+    }
+    ui.columns(number, |columns| {
+        for index in 0..count {
+            // The usual layout of columns would stretch every button.
+            let column = &mut columns[index % number];
+            column.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                if index >= number {
+                    section_gap(ui);
+                }
+                part(ui, index);
+            });
+        }
+    });
+}
+
+/// Widest that a field gets, however much space there is.
+const WIDEST_FIELD: f32 = 480.0;
+
+/// Width for a field that uses the space of its column.
+pub fn field_width(ui: &Ui) -> f32 {
+    ui.available_width().min(WIDEST_FIELD)
+}
+
+/// A control below its label, close enough to belong together.
+pub fn labelled(ui: &mut Ui, label: &str, control: impl FnOnce(&mut Ui) -> Response) -> Response {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y /= 3.0;
+        let caption = ui.label(label);
+        control(ui).labelled_by(caption.id)
+    })
+    .inner
 }
 
 /// A framed group with a title.
 pub fn card<R>(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui) -> R) -> R {
     let shown = ui.scope(|ui| {
         card_frame(ui, |ui| {
-            card_title(ui, title);
-            ui.add_space(4.0);
+            section_title(ui, title);
             contents(ui)
         })
     });
@@ -45,7 +145,7 @@ pub fn loaded<'a, T: Send + 'static>(
         Task::Done(Err(error)) => error.as_str(),
         Task::Failed => failed,
     };
-    ui.colored_label(ui.visuals().error_fg_color, error);
+    callout(ui, Tone::Error, error);
     None
 }
 
@@ -88,7 +188,7 @@ fn keep_in_view(ui: &Ui, title: &str, area: egui::Rect) {
 pub fn hideable_card(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui)) -> bool {
     card_frame(ui, |ui| {
         let hide = ui.horizontal(|ui| {
-            card_title(ui, title);
+            section_title(ui, title);
             let end = egui::Layout::right_to_left(egui::Align::Center);
             ui.with_layout(end, |ui| {
                 icon_button(ui, icon::EYE_SLASH, &format!("Hide {title}"), true).clicked()
@@ -100,15 +200,12 @@ pub fn hideable_card(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui)) -
     })
 }
 
-fn card_title(ui: &mut Ui, title: &str) {
-    ui.label(
-        RichText::new(title)
-            .family(theme::heading_family())
-            .strong(),
-    );
+/// Title of a card or a pane.
+pub fn section_title(ui: &mut Ui, title: &str) {
+    ui.label(RichText::new(title).text_style(theme::section_style()));
 }
 
-fn card_frame<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
+pub fn card_frame<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
     let visuals = ui.visuals();
     Frame::new()
         .fill(theme::card_fill(visuals))
@@ -125,10 +222,9 @@ fn card_frame<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
-/// Shows how an algorithm stands up to quantum computers.
-pub fn strength_badge(ui: &mut Ui, strength: Strength) -> Response {
-    let (text, fill) = theme::strength_colors(strength, ui.visuals());
-    let explanation = match strength {
+/// How an algorithm stands up to quantum computers.
+pub const fn explain_strength(strength: Strength) -> &'static str {
+    match strength {
         Strength::PostQuantum => "Uses only post-quantum algorithms.",
         Strength::Hybrid => {
             "Combines a post-quantum and a classical algorithm. An attacker must break both."
@@ -137,16 +233,27 @@ pub fn strength_badge(ui: &mut Ui, strength: Strength) -> Response {
             "Secure today, but a large quantum computer could break it. Data recorded now could \
              be decrypted later."
         }
-    };
-    Frame::new()
-        .fill(fill)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(strength.label()).small().color(text))
-        })
-        .inner
-        .on_hover_text(explanation)
+    }
+}
+
+/// A few words on a coloured background.
+pub fn badge(ui: &mut Ui, tone: Tone, text: &str) -> Response {
+    let (color, fill) = theme::tone_colors(tone, ui.visuals());
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+    // Drawn here, because a frame would be as high as the buttons beside it.
+    let margin = egui::vec2(8.0, 3.0);
+    let size = galley.size() + 2.0 * margin;
+    let (area, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect_filled(area, CornerRadius::same(10), fill);
+    ui.painter().galley(area.min + margin, galley, color);
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
+    response
+}
+
+/// Shows how an algorithm stands up to quantum computers.
+pub fn strength_badge(ui: &mut Ui, strength: Strength) -> Response {
+    badge(ui, strength.into(), strength.label()).on_hover_text(explain_strength(strength))
 }
 
 /// Text field for a passphrase.
@@ -165,16 +272,18 @@ impl Default for SecretInput {
 
 impl SecretInput {
     pub fn show(&mut self, ui: &mut Ui, label: &str) -> Response {
-        self.show_sized(ui, label, 260.0)
+        let width = field_width(ui);
+        self.show_sized(ui, label, width)
     }
 
     /// The same with a field of this width, or as wide as there is space.
     pub fn show_sized(&mut self, ui: &mut Ui, label: &str, width: f32) -> Response {
-        let caption = ui.label(label);
-        let field = egui::TextEdit::singleline(&mut *self.0)
-            .password(true)
-            .desired_width(width);
-        secret_text(ui, field).labelled_by(caption.id)
+        labelled(ui, label, |ui| {
+            let field = egui::TextEdit::singleline(&mut *self.0)
+                .password(true)
+                .desired_width(width);
+            secret_text(ui, field)
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -202,13 +311,11 @@ pub fn secret_text(ui: &mut Ui, field: egui::TextEdit<'_>) -> Response {
 
 /// Text field with a label that assistive technology can read.
 pub fn text_field(ui: &mut Ui, label: &str, text: &mut String, hint: &'static str) -> Response {
-    let caption = ui.label(label);
-    ui.add(
-        egui::TextEdit::singleline(text)
-            .hint_text(hint)
-            .desired_width(260.0),
-    )
-    .labelled_by(caption.id)
+    let width = field_width(ui);
+    let field = egui::TextEdit::singleline(text)
+        .hint_text(hint)
+        .desired_width(width);
+    labelled(ui, label, |ui| ui.add(field))
 }
 
 /// Button that shows only a symbol. The name appears when the pointer rests on
@@ -346,7 +453,7 @@ pub struct NewPassphrase {
 
 impl NewPassphrase {
     pub fn show(&mut self, ui: &mut Ui) {
-        let text = "Store without a passphrase (less secure)";
+        let text = "No passphrase (less secure)";
         ui.checkbox(&mut self.unprotected, text);
         if !self.unprotected {
             self.passphrase.show(ui, "Passphrase");

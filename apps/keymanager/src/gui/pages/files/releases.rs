@@ -12,6 +12,7 @@ use crate::gui::pages::Shared;
 use crate::gui::pages::parts::{
     FileField, KeyList, Keys as MessageKeys, SignerField, SigningKey, reports,
 };
+use crate::gui::theme;
 use crate::gui::widgets::{card, primary_button};
 use crate::messages::{KnownKeys, printable};
 use egui::{RichText, Ui};
@@ -73,7 +74,11 @@ fn show_report(ui: &mut Ui, report: &ReleaseReport) {
         _ => (icon::WARNING, visuals.warn_fg_color),
     };
     let text = format!("{symbol}  {}", report.outcome.summary());
-    ui.label(RichText::new(text).color(color).strong());
+    ui.label(
+        RichText::new(text)
+            .color(color)
+            .text_style(theme::item_style()),
+    );
     let count = |state| report.files.iter().filter(|f| f.state == state).count();
     let counts = [
         (State::Intact, "intact"),

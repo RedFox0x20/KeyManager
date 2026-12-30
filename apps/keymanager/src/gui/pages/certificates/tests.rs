@@ -364,7 +364,7 @@ fn order(sandbox: &Sandbox, window: &mut Window, name: &str) -> Option<Pebble> {
     window.fill("Root certificate", root.to_str().unwrap());
     window.fill("Name in this list", name);
     window.fill("Valid for", "a.example.org");
-    window.choose("Store without a passphrase (less secure)");
+    window.choose("No passphrase (less secure)");
     assert!(window.shows("The next step contacts 127.0.0.1"));
     Some(pebble)
 }

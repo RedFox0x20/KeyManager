@@ -7,8 +7,8 @@ use crate::contacts::in_groups;
 use crate::dates;
 use crate::gui::commands::Intent;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, buttons, card, dialog as dialog_window, page_header,
-    primary_button, search_field, secret_text, strength_badge, text_field,
+    Action, NewPassphrase, SecretInput, buttons, card, dialog as dialog_window, item_text,
+    page_header, primary_button, search_field, secret_text, strength_badge, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
@@ -266,10 +266,7 @@ impl OpenPgp {
                 icon::CARET_RIGHT
             };
             let label = format!("{arrow}  {}", name_of(key));
-            if ui
-                .selectable_label(open, RichText::new(label).strong())
-                .clicked()
-            {
+            if ui.selectable_label(open, item_text(label)).clicked() {
                 self.selected = (!open).then(|| info.fingerprint.clone());
             }
             if let Some(strength) = info.strength {

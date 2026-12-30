@@ -1,5 +1,6 @@
 //! Reference of all algorithms, to help the user choose.
 
+use crate::gui::theme;
 use crate::gui::widgets::{card, page_header, strength_badge};
 use crate::new_keys;
 use egui::{RichText, Ui};
@@ -37,7 +38,11 @@ fn row(ui: &mut Ui, name: &str, strength: Strength, note: &str, default: bool) {
         ui.label(name);
         strength_badge(ui, strength);
         if default {
-            ui.label(RichText::new("Default").small().strong());
+            ui.label(
+                RichText::new("Default")
+                    .small()
+                    .text_style(theme::item_style()),
+            );
         }
     });
     ui.label(RichText::new(note).weak());

@@ -9,8 +9,8 @@ use crate::contacts::{
 use crate::dates;
 use crate::gui::commands::Intent;
 use crate::gui::widgets::{
-    buttons, card, dialog as dialog_window, page_header, primary_button, search_field,
-    strength_badge, text_field,
+    buttons, card, dialog as dialog_window, item_text, item_title, page_header, primary_button,
+    search_field, strength_badge, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
@@ -418,7 +418,7 @@ impl Contacts {
             } else {
                 icon::CARET_RIGHT
             };
-            let label = RichText::new(format!("{arrow}  {name}")).strong();
+            let label = item_text(format!("{arrow}  {name}"));
             if ui.selectable_label(open, label).clicked() {
                 self.selected = (!open).then(|| contact.name.clone());
             }
@@ -480,7 +480,7 @@ impl Contacts {
     fn key(&mut self, ui: &mut Ui, contact: &Contact, row: &KeyRow, shared: &Shared) {
         let key = &row.key;
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(key.kind.label()).strong());
+            item_title(ui, key.kind.label());
             if let Some(strength) = row.strength {
                 strength_badge(ui, strength);
             }
@@ -789,7 +789,7 @@ fn show_candidate(ui: &mut Ui, candidate: &Candidate, chosen: &mut bool, notice:
     ui.horizontal_wrapped(|ui| {
         let name = candidate.name.as_deref().unwrap_or("Key without a name");
         let label = format!("{}: {}", candidate.key.kind.label(), printable(name));
-        ui.checkbox(chosen, RichText::new(label).strong());
+        ui.checkbox(chosen, item_text(label));
         if let Some(strength) = candidate.strength {
             strength_badge(ui, strength);
         }

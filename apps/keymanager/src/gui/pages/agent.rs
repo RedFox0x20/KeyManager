@@ -8,7 +8,7 @@ use crate::agent_process;
 use crate::dates;
 #[cfg(unix)]
 use crate::gnupg_setup;
-use crate::gui::widgets::{SecretInput, card, page_header, primary_button, sentence};
+use crate::gui::widgets::{SecretInput, card, item_title, page_header, primary_button, sentence};
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
 use crate::prompt::Subject;
@@ -271,7 +271,7 @@ impl Agent {
             }
             for key in &status.keys {
                 ui.separator();
-                ui.label(RichText::new(printable(&key.name)).strong());
+                item_title(ui, printable(&key.name));
                 ui.add(egui::Label::new(RichText::new(&key.fingerprint).monospace()).wrap());
                 if let Some(certificate) = &key.certificate {
                     ui.label(format!("With the certificate {}", printable(certificate)));
@@ -335,7 +335,7 @@ impl Agent {
 
     /// Other agents whose keys ours offers as well.
     fn others(&mut self, ui: &mut Ui, shared: &mut Shared, status: &Status) {
-        ui.label(RichText::new("Keys of other agents").strong());
+        item_title(ui, "Keys of other agents");
         ui.label(
             "Programs that use this agent can find the keys of your other SSH agents through it, \
              for example those of GnuPG. The other agents decide about the use of their keys.",
@@ -378,7 +378,7 @@ impl Agent {
     /// Whether ours stands in for the agent of GnuPG.
     #[cfg(unix)]
     fn gnupg(&mut self, ui: &mut Ui, shared: &mut Shared, status: &Status) {
-        ui.label(RichText::new("GnuPG").strong());
+        item_title(ui, "GnuPG");
         ui.label(
             "Programs that use `gpg`, such as pass and some mail programs, can use your OpenPGP \
              keys through this agent. The keys that GnuPG has itself keep working.",
@@ -428,7 +428,7 @@ impl Agent {
     }
 
     fn add_form(&mut self, ui: &mut Ui, shared: &Shared) {
-        ui.label(RichText::new("Add a key").strong());
+        item_title(ui, "Add a key");
         let form = &mut self.new_key;
         let Some(keys) = form.keys.show(ui, &shared.paths) else {
             return;

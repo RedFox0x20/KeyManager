@@ -4,7 +4,7 @@
 use super::setup::Setup;
 use super::{Hosts, connect};
 use crate::gui::pages::Shared;
-use crate::gui::widgets::{card, search_field, sentence};
+use crate::gui::widgets::{card, item_title, search_field, sentence};
 use crate::gui::worker::Task;
 use crate::rotation::user_files;
 use crate::tailnet::{self, NOT_DIRECT, TAILSCALE_SSH};
@@ -151,7 +151,7 @@ impl Hosts {
     fn device(&mut self, ui: &mut Ui, row: &Row, shared: &mut Shared) {
         let device = &row.device;
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(&device.name).strong());
+            item_title(ui, &device.name);
             let mut details = vec![device.address.as_str(), device.os.as_str()];
             if !device.is_online {
                 details.push("offline");

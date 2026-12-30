@@ -4,7 +4,7 @@ use super::parts::{KeyList, SignerField, SigningKey, output_box};
 use super::smime::{CertificateField, CertificateList};
 use super::{Page, Shared, finish_work};
 use crate::activity::record;
-use crate::gui::widgets::{card, page_header, primary_button};
+use crate::gui::widgets::{card, columns, page_header, primary_button};
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
 use crate::signing_setup::{git, plan_certificate, plan_pgp, plan_ssh, program_warning};
@@ -71,9 +71,13 @@ impl GitSigning {
             self.current = None;
             self.preview = None;
         }
-        card(ui, "How git signs now", |ui| self.current(ui, shared));
-        ui.add_space(4.0);
-        card(ui, "Sign with another key", |ui| self.setup(ui, shared));
+        columns(ui, 2, 380.0, |ui, part| {
+            if part == 0 {
+                card(ui, "How git signs now", |ui| self.current(ui, shared));
+            } else {
+                card(ui, "Sign with another key", |ui| self.setup(ui, shared));
+            }
+        });
     }
 
     fn current(&mut self, ui: &mut Ui, shared: &Shared) {

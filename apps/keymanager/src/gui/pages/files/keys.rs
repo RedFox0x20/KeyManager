@@ -6,8 +6,8 @@ use crate::files::{age_keys, minisign_keys};
 use crate::gui::pages::parts::FileField;
 use crate::gui::pages::{Shared, finish_work};
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, buttons, card, dialog as dialog_window, strength_badge,
-    text_field,
+    Action, NewPassphrase, SecretInput, buttons, card, dialog as dialog_window, item_title,
+    strength_badge, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use anyhow::{Context as _, Result, ensure};
@@ -350,7 +350,7 @@ impl Keys {
             PrivatePart::Missing => (icon::USER, "Public key of someone else"),
         };
         ui.label(symbol).on_hover_text(state);
-        ui.label(RichText::new(&key.name).strong());
+        item_title(ui, &key.name);
         strength_badge(ui, key.strength);
         ui.label(RichText::new(&key.algorithm).weak());
         if ui

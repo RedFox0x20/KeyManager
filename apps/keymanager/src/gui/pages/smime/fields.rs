@@ -1,5 +1,6 @@
 //! Choice of a stored certificate, and results of checking.
 
+use crate::gui::theme;
 use crate::gui::widgets::SecretInput;
 use crate::gui::worker::Task;
 use crate::messages::{printable, printable_lines};
@@ -174,7 +175,11 @@ pub fn reports(ui: &mut Ui, reports: &[Report]) {
             Outcome::Invalid => (icon::X_CIRCLE, visuals.error_fg_color),
         };
         let text = format!("{symbol}  {}", report.summary);
-        ui.label(RichText::new(text).color(color).strong());
+        ui.label(
+            RichText::new(text)
+                .color(color)
+                .text_style(theme::item_style()),
+        );
         if let Some(warning) = &report.warning {
             self::warning(ui, &format!("Warning: {warning}"));
         }

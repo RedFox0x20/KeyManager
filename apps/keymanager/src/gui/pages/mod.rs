@@ -214,6 +214,11 @@ impl Page {
         self == Self::Settings || !sidebar.hidden.contains(self.id())
     }
 
+    /// Whether the page fills the window and scrolls its parts by itself.
+    pub const fn scrolls_itself(self) -> bool {
+        matches!(self, Self::SshKeys)
+    }
+
     pub const fn icon(self) -> &'static str {
         match self {
             Self::Dashboard => icon::SQUARES_FOUR,

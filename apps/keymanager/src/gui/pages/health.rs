@@ -5,8 +5,8 @@ use super::{Page, Shared, finish_work};
 use crate::activity::record;
 use crate::gui::commands::Intent;
 use crate::gui::widgets::{
-    NewPassphrase, buttons, card, dialog, loaded, page_header, primary_button, strength_badge,
-    text_field,
+    NewPassphrase, buttons, card, dialog, item_text, item_title, loaded, page_header,
+    primary_button, strength_badge, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::health::{ALL_GOOD, Area, Finding, Severity, check};
@@ -169,7 +169,7 @@ impl Health {
             Severity::Notice => ui.visuals().strong_text_color(),
         };
         let title = format!("{} {}", finding.area.label(), printable(&finding.subject));
-        ui.label(RichText::new(title).strong().color(color));
+        ui.label(item_text(title).color(color));
         ui.label(&finding.problem);
         ui.label(RichText::new(&finding.solution).weak());
         // Our own commands are for those who are not here.
@@ -246,7 +246,7 @@ impl Health {
         shared: &mut Shared,
     ) {
         let title = format!("{}  {}  {}", rotation.old, icon::ARROW_RIGHT, rotation.new);
-        ui.label(RichText::new(title).strong());
+        item_title(ui, title);
         step(ui, true, &format!("The new key {} exists.", rotation.new));
         if rotation.hosts.is_empty() {
             let text = "No host in your configuration is known to use the old key. Add the \

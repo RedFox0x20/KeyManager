@@ -5,7 +5,7 @@ use crate::certificates::{certificate_parts, list_parts, request_parts};
 use crate::dates;
 use crate::gui::pages::smime::{WeakChoice, warning};
 use crate::gui::pages::{Shared, parts};
-use crate::gui::widgets::{card, primary_button, strength_badge, text_field};
+use crate::gui::widgets::{card, item_title, primary_button, strength_badge, text_field};
 use crate::gui::worker::Task;
 use crate::messages::printable;
 use crate::smime::certificate_check;
@@ -185,7 +185,7 @@ fn show_findings(ui: &mut Ui, findings: &Findings) -> Option<Certificate> {
             Item::PrivateKey => ("Private key, not shown", None),
         };
         ui.horizontal(|ui| {
-            ui.label(RichText::new(title).strong());
+            item_title(ui, title);
             if let Some(strength) = key.and_then(|key| key.strength) {
                 strength_badge(ui, strength);
             }

@@ -3,7 +3,7 @@
 use super::{Page, Pages, Shared};
 use crate::activity::{BACKED_UP, INSTALLED_SSH_KEY};
 use crate::gui::commands::{Command, Intent};
-use crate::gui::widgets::{hideable_card, page_header, strength_badge};
+use crate::gui::widgets::{hideable_card, item_title, page_header, strength_badge};
 use crate::gui::worker::Task;
 use egui::{Grid, RichText, Ui};
 use egui_phosphor::regular as icon;
@@ -167,7 +167,7 @@ impl Pages {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(step.title).strong());
+                        item_title(ui, step.title);
                         if step.done == Some(true) {
                             ui.label(format!("{}  Done", icon::CHECK_CIRCLE));
                         }
@@ -275,7 +275,7 @@ fn tool_row(ui: &mut Ui, tool: &Tool) {
     };
     ui.horizontal_wrapped(|ui| {
         ui.label(symbol);
-        ui.label(RichText::new(tool.name).strong());
+        item_title(ui, tool.name);
         if let Some(version) = &tool.version {
             ui.label(RichText::new(version).weak());
         }

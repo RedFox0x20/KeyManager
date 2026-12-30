@@ -6,10 +6,13 @@ use crate::activity::record;
 use crate::agent_keys::add_ssh_in_use;
 use crate::cards::describe_security_key;
 use crate::cli::ssh::delete_key;
+use crate::gui::browser::{Badge, Browser, Entry, Group, view_switch};
 use crate::gui::commands::Intent;
+use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, buttons, card, dialog as dialog_window, page_header,
-    primary_button, search_field, strength_badge, text_field,
+    Action, NewPassphrase, SecretInput, buttons, callout, card, description,
+    dialog as dialog_window, loaded, page_header, primary_button, search_field, strength_badge,
+    text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::new_keys::{self, Choice};
@@ -121,7 +124,7 @@ fn load(paths: &Paths) -> Result<Listing, String> {
 pub struct SshKeys {
     list: Option<Task<Result<Listing, String>>>,
     search: String,
-    selected: Option<String>,
+    browser: Browser,
     dialog: Option<Dialog>,
     work: Option<Work>,
 }
@@ -141,18 +144,17 @@ impl SshKeys {
     }
 
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
-        page_header(ui, "SSH keys", "The keys in your .ssh folder.");
+        page_header(ui, "SSH keys", "The keys in ~/.ssh.");
         if finish_work(&mut self.work, shared) {
             self.list = None;
         }
         self.take_request(ui, shared);
         self.toolbar(ui, shared);
-        ui.add_space(4.0);
-        self.table(ui, shared);
+        self.keys(ui, shared);
         self.dialog(ui, shared);
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, shared: &Shared) {
+    fn toolbar(&mut self, ui: &mut Ui, shared: &mut Shared) {
         ui.horizontal_wrapped(|ui| {
             if primary_button(ui, format!("{}  New key", icon::PLUS), true) {
                 self.open_create(ui, shared);
@@ -170,6 +172,7 @@ impl SshKeys {
                 self.list = None;
             }
             search_field(ui, &mut self.search);
+            view_switch(ui, &mut shared.settings.lists.view);
             if self.work.is_some() {
                 ui.spinner();
             }
@@ -194,116 +197,65 @@ impl SshKeys {
         }
     }
 
-    fn table(&mut self, ui: &mut Ui, shared: &mut Shared) {
+    fn keys(&mut self, ui: &mut Ui, shared: &mut Shared) {
         self.loaded(ui, shared);
-        let list = match &self.list {
-            Some(Task::Done(Ok(list))) => list.clone(),
-            Some(Task::Done(Err(error))) => {
-                ui.label(error);
-                return;
-            }
-            Some(Task::Failed) => {
-                ui.label("The keys could not be read.");
-                return;
-            }
-            _ => {
-                ui.spinner();
-                return;
-            }
+        let Some(list) = self.list.as_mut() else {
+            return;
         };
-        self.unlisted(ui, &list.unlisted);
+        let Some(list) = loaded(ui, list, "The keys could not be read.").cloned() else {
+            return;
+        };
         if list.keys.is_empty() && list.unlisted.is_empty() {
             card(ui, "No SSH keys yet", |ui| {
                 ui.label("Create a key to log in to servers and sign Git commits.");
             });
             return;
         }
-        let search = self.search.to_lowercase();
-        for key in &list.keys {
-            let text = format!("{} {} {}", key.name, key.comment, key.fingerprint);
-            if text.to_lowercase().contains(&search) {
-                let old = list.warnings.get(&key.name).map_or(&[][..], Vec::as_slice);
-                self.row(ui, key, old, shared);
-            }
+        let groups = groups(&list, &self.search.to_lowercase());
+        if groups.iter().all(|group| group.entries.is_empty()) {
+            description(ui, "No key matches the search.");
+            return;
         }
-    }
-
-    /// Keys about which only the name is known.
-    fn unlisted(&mut self, ui: &mut Ui, keys: &[Unlisted]) {
-        if keys.iter().any(|key| key.problem.is_none()) {
-            card(ui, "Keys in an old format", |ui| {
-                ui.label(
-                    "These keys are encrypted in an old format, and their public key files are \
-                     missing. Convert them to see and use them here.",
-                );
-                warnings(ui, [&Outdated::key_file()]);
-                for key in keys.iter().filter(|key| key.problem.is_none()) {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&key.name).strong());
-                        if convert_button(ui, &key.name) {
-                            self.dialog = Some(convert_dialog(&key.name, true));
-                        }
-                    });
-                }
-            });
-        }
-        if keys.iter().any(|key| key.problem.is_some()) {
-            card(ui, "Keys that cannot be read", |ui| {
-                for key in keys {
-                    if let Some(problem) = &key.problem {
-                        ui.label(RichText::new(&key.name).strong());
-                        ui.label(problem);
-                    }
-                }
-            });
-        }
-    }
-
-    fn row(&mut self, ui: &mut Ui, key: &KeyEntry, old: &[Outdated], shared: &mut Shared) {
-        let open = self.selected.as_ref() == Some(&key.name);
-        ui.horizontal_wrapped(|ui| {
-            let arrow = if open {
-                icon::CARET_DOWN
-            } else {
-                icon::CARET_RIGHT
-            };
-            let label = format!("{arrow}  {}", key.name);
-            if ui
-                .selectable_label(open, RichText::new(label).strong())
-                .clicked()
-            {
-                self.selected = (!open).then(|| key.name.clone());
+        let view = shared.settings.lists.view;
+        let mut browser = std::mem::take(&mut self.browser);
+        browser.show(ui, view, &groups, |ui, name| {
+            if let Some(key) = list.keys.iter().find(|key| key.name == name) {
+                let old = list.warnings.get(name).map_or(&[][..], Vec::as_slice);
+                self.details(ui, key, old, shared);
+            } else if let Some(key) = list.unlisted.iter().find(|key| key.name == name) {
+                self.unlisted(ui, key);
             }
-            if let Some(strength) = key.strength {
-                strength_badge(ui, strength);
-            }
-            ui.label(&key.algorithm);
-            let (symbol, state) = match key.private {
-                PrivatePart::Missing => (icon::USER, "Public key only"),
-                PrivatePart::Unsupported => (icon::FILE_X, "The private key cannot be read"),
-                private if private.is_encrypted() => (icon::LOCK_KEY, "Protected by a passphrase"),
-                _ => (icon::LOCK_KEY_OPEN, "No passphrase"),
-            };
-            ui.label(symbol).on_hover_text(state);
-            if !old.is_empty() {
-                let text: Vec<_> = old.iter().map(ToString::to_string).collect();
-                let color = ui.visuals().warn_fg_color;
-                ui.colored_label(color, format!("{} Outdated", icon::WARNING))
-                    .on_hover_text(text.join("\n"));
-            }
-            if let Some(device) = &key.security_key {
-                ui.label(icon::USB)
-                    .on_hover_text(describe_security_key(device));
-            }
-            ui.label(RichText::new(&key.comment).weak());
         });
-        if open {
-            card(ui, &key.name, |ui| self.details(ui, key, old, shared));
+        self.browser = browser;
+    }
+
+    /// A key about which only the name is known.
+    fn unlisted(&mut self, ui: &mut Ui, key: &Unlisted) {
+        if let Some(problem) = &key.problem {
+            callout(ui, Tone::Error, problem);
+            return;
+        }
+        ui.label(
+            "This key is encrypted in an old format, and its public key file is missing. Convert \
+             it to use it here.",
+        );
+        warnings(ui, [&Outdated::key_file()]);
+        if convert_button(ui, &key.name) {
+            self.dialog = Some(convert_dialog(&key.name, true));
         }
     }
 
     fn details(&mut self, ui: &mut Ui, key: &KeyEntry, old: &[Outdated], shared: &mut Shared) {
-        ui.label(RichText::new(&key.fingerprint).monospace());
+        if !key.comment.is_empty() {
+            description(ui, &key.comment);
+        }
+        ui.horizontal_wrapped(|ui| {
+            if let Some(strength) = key.strength {
+                strength_badge(ui, strength);
+            }
+            ui.label(&key.algorithm);
+        });
+        ui.add(egui::Label::new(RichText::new(&key.fingerprint).monospace()).wrap());
         warnings(ui, old);
         if let Some(device) = &key.security_key {
             ui.label(describe_security_key(device));
@@ -312,10 +264,12 @@ impl SshKeys {
             // The file alone is useless.
             PrivatePart::Unencrypted if key.security_key.is_some() => {}
             PrivatePart::Unencrypted | PrivatePart::OldFormat { encrypted: false } => {
-                ui.label("This key has no passphrase. Anyone who copies the file can use it.");
+                let text = "This key has no passphrase. Anyone who copies the file can use it.";
+                callout(ui, Tone::Warning, text);
             }
             PrivatePart::Unsupported => {
-                ui.label("The file of the private key cannot be read. It may be damaged.");
+                let text = "The private key cannot be read. The file may be damaged.";
+                callout(ui, Tone::Error, text);
             }
             PrivatePart::Missing | PrivatePart::Encrypted | PrivatePart::OldFormat { .. } => {}
         }
@@ -416,6 +370,78 @@ impl SshKeys {
             Action::None => {}
         }
     }
+}
+
+/// The keys that match a search, as entries.
+fn groups(list: &Listing, search: &str) -> [Group; 2] {
+    let matches = |text: String| text.to_lowercase().contains(search);
+    let keys = list
+        .keys
+        .iter()
+        .filter(|key| matches(format!("{} {} {}", key.name, key.comment, key.fingerprint)));
+    let entry = |key: &KeyEntry| {
+        let subtitle = [&key.algorithm, &key.comment];
+        let subtitle = subtitle.into_iter().filter(|text| !text.is_empty());
+        let old = list.warnings.get(&key.name).map_or(&[][..], Vec::as_slice);
+        Entry {
+            id: key.name.clone(),
+            title: key.name.clone(),
+            subtitle: subtitle.cloned().collect::<Vec<_>>().join(" · "),
+            badges: badges(key, old),
+            action: None,
+        }
+    };
+    let unlisted = list.unlisted.iter().filter(|key| matches(key.name.clone()));
+    let unlisted = unlisted.map(|key| Entry {
+        id: key.name.clone(),
+        title: key.name.clone(),
+        subtitle: if key.problem.is_some() {
+            "Cannot be read".to_owned()
+        } else {
+            "Old format".to_owned()
+        },
+        ..Entry::default()
+    });
+    [
+        Group {
+            title: String::new(),
+            entries: keys.map(entry).collect(),
+        },
+        Group {
+            title: "Needs attention".to_owned(),
+            entries: unlisted.collect(),
+        },
+    ]
+}
+
+fn badges(key: &KeyEntry, old: &[Outdated]) -> Vec<Badge> {
+    let mut badges: Vec<_> = key.strength.map(Badge::from).into_iter().collect();
+    let state = match key.private {
+        PrivatePart::Missing => Some((
+            Tone::Neutral,
+            "Public key only",
+            "The private key is not here",
+        )),
+        PrivatePart::Unsupported => {
+            Some((Tone::Error, "Unreadable", "The private key cannot be read"))
+        }
+        private if private.is_encrypted() || key.security_key.is_some() => None,
+        _ => Some((
+            Tone::Warning,
+            "No passphrase",
+            "Anyone who copies the file can use it",
+        )),
+    };
+    badges.extend(state.map(|(tone, text, why)| Badge::new(tone, text, why)));
+    if !old.is_empty() {
+        let text: Vec<_> = old.iter().map(ToString::to_string).collect();
+        badges.push(Badge::new(Tone::Warning, "Outdated", text.join("\n")));
+    }
+    if let Some(device) = &key.security_key {
+        let text = describe_security_key(device);
+        badges.push(Badge::new(Tone::Neutral, "Security key", text));
+    }
+    badges
 }
 
 fn import_dialog(path: &Path) -> Dialog {
@@ -753,7 +779,9 @@ mod tests {
         assert!(store.get("my key").is_err());
 
         let mut harness = open(Page::SshKeys, paths);
-        wait(&mut harness, |h| h.query_by_label("my key").is_some());
+        wait(&mut harness, |h| {
+            h.query_all_by_label("my key").next().is_some()
+        });
         harness.get_by_label_contains("  Convert").click();
         harness.run_steps(3);
         let field = "Passphrase of the SSH key my key";
