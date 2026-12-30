@@ -40,8 +40,17 @@ program reminds you of them.
     keymanager verify report.pdf.asc
 
 The result says more than right or wrong: a signature can be valid but made with a key
-that you do not know. Scripts see the difference in the exit code: 0 for a known key,
-3 for a wrong signature, 4 for an unknown key.
+that nobody confirmed. In scripts:
+
+| Exit code | Meaning |
+|---|---|
+| 0 | the signature is genuine; a warning says if nobody confirmed whose key it is |
+| 3 | the signature is wrong |
+| 4 | the key is not here, so nothing could be checked |
+
+With `--require-trusted`, it also ends with 4 if nobody confirmed whose key it is. Use that
+whenever a script relies on the signer. If you name people with `--allowed-signers`, a
+signature by anyone else ends with 4 too.
 
 ## Encrypt and decrypt
 
@@ -74,7 +83,12 @@ subkeys are not post-quantum, because SSH and OpenPGP have different algorithms 
     keymanager encrypt report.pdf --password --for-gnupg
 
 GnuPG 2.4 can neither read post-quantum messages nor use post-quantum keys. For people who
-use it, create a second key with the GnuPG-compatible profile.
+use it, create a second key with the GnuPG-compatible profile. If GnuPG 2.4 is installed here,
+new keys have that profile, unless you choose another.
+
+Keys on the curves secp256k1 and brainpoolP512 stay in GnuPG. `sign`, `verify` and `decrypt`
+let GnuPG do the work with them. Older kinds, such as DSA and ElGamal, can be imported and used,
+with a warning to replace them.
 
 ### Use your keys in programs that need gpg
 
@@ -93,6 +107,8 @@ commands for your situation. `keymanager agent status` says whether it worked, a
 - The agent asks for the passphrase at the first use. The first time that it opens a message
   after a signature, or the other way round, it asks for your approval. It forgets keys as
   described in [When it forgets keys](git-signing.md#when-it-forgets-keys).
+- Scripts can send the passphrase themselves, with `gpg --batch --pinentry-mode loopback`. That
+  counts as your approval.
 - Keys that GnuPG has itself keep working. The agent of Key Manager starts that of GnuPG
   behind it and passes on what concerns those keys and new ones.
 - Do you log in with SSH keys from GnuPG? Then run `keymanager agent join` with the socket that

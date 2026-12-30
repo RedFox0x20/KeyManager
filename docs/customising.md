@@ -58,7 +58,10 @@ or on the command line, when you come back to it:
 terminal = "kitty"
 
 [defaults]
-ssh = "ed25519"
+ssh = "ed25519"            # or "auto", see below
+
+[certificates]
+trust_system = true        # false: only authorities that you chose
 
 [agent]
 forget_after_minutes = 60  # see "Signing in git"
@@ -83,6 +86,12 @@ When you change a setting in the program, it writes only that one, and removes i
 if it is the default again. The rest of the text stays as you wrote it, with its order, empty
 lines and entries that the program does not know. Comments always stay, also those above or
 beside a setting that is removed.
+
+### Algorithms of new keys
+
+`ssh` and `pgp` below `[defaults]` are `"auto"` unless you change them: new keys are post-quantum
+if the installed OpenSSH and GnuPG can use them, and otherwise classical. An algorithm from
+`keymanager algorithms` always counts, whatever is installed.
 
 ### Defaults for others
 

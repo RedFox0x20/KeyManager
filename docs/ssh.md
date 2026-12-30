@@ -13,8 +13,15 @@ git and other programs use them without Key Manager.
 `keymanager ssh public id_work` prints what a server or website needs. To replace a key
 everywhere, see [Key care](key-care.md#replace-an-ssh-key).
 
-The usual key type, `ssh-mldsa44-ed25519`, needs OpenSSH 10.6 or compatible software
-on both sides. For older servers, create an Ed25519 key as well.
+If your OpenSSH supports it, a new key has the post-quantum type `ssh-mldsa44-ed25519`. It needs
+OpenSSH 10.6 or compatible software on both sides. For older servers, create an Ed25519 key as
+well. With an older OpenSSH here, new keys are of the type Ed25519.
+
+A name can contain spaces. Put it in quotes: `keymanager ssh public "my key"`.
+
+Keys in an older format, such as `BEGIN RSA PRIVATE KEY`, work with a warning.
+`keymanager ssh convert id_old` gives them the current format, see
+[Coming from OpenSSH](migration.md#ssh-keys-in-an-older-format).
 
 ## Hosts
 

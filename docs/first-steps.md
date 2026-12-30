@@ -1,7 +1,8 @@
 # First steps
 
 Start Key Manager from your application menu, or with `keymanager`. The dashboard
-lists what to do first:
+lists what to do first. If you already have keys, read
+[Coming from OpenSSH, GnuPG or OpenSSL](migration.md) as well.
 
 1. **Create an SSH key.** Keep the suggested algorithm, choose a passphrase, and
    save. The key goes into the folder `.ssh`, where every SSH program finds it.
@@ -23,8 +24,9 @@ You can hide a card of the dashboard. The settings bring it back.
 
 ## Which algorithm?
 
-New keys use a post-quantum algorithm, in most cases together with a classical one
-(*Hybrid*). An attacker must break both.
+New keys use a post-quantum algorithm if your OpenSSH and GnuPG support that, in most cases
+together with a classical one (*Hybrid*). An attacker must break both. If your programs are too
+old, new keys are classical, and the program says so.
 
 Choose a classical algorithm when the other side cannot handle the new ones yet:
 

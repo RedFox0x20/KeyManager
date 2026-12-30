@@ -1,10 +1,11 @@
 # Key Manager
 
 Manages SSH and OpenPGP keys, certificates, signatures and encryption, with a graphical
-interface and a command line for scripts. New keys use post-quantum algorithms by default
-wherever the format allows it.
+interface and a command line for scripts. It works with the keys that OpenSSH, GnuPG and OpenSSL
+already have. New keys use post-quantum algorithms if your other programs support them.
 
-The [guide](docs/README.md) explains each area. See [Status](#status) for what was tested
+The [guide](docs/README.md) explains each area. If you already have keys, start with
+[Coming from OpenSSH, GnuPG or OpenSSL](docs/migration.md). See [Status](#status) for what was tested
 and what was not.
 
 ## Run
@@ -17,7 +18,7 @@ Without Nix, use `cargo run --release`. On a server, build with
 
 ## Examples
 
-    keymanager ssh generate id_work                   # post-quantum hybrid key
+    keymanager ssh generate id_work                   # post-quantum, if your OpenSSH supports it
     keymanager ssh generate id_old --algorithm ed25519
     keymanager ssh host test server                   # login and key exchange
     keymanager ssh host deploy-key server --key id_work   # lets the key log in there
@@ -25,7 +26,7 @@ Without Nix, use `cargo run --release`. On a server, build with
     keymanager ssh tailscale list                     # devices in your Tailscale network
     keymanager ssh config set server User me          # only shows the change
     keymanager ssh config set server User me --save   # makes a backup, then saves
-    keymanager pgp generate "Me <me@example.org>"     # post-quantum, expires in 3 years
+    keymanager pgp generate "Me <me@example.org>"     # expires in 3 years
     keymanager pgp gnupg import FINGERPRINT --secret  # copy a key from GnuPG
     keymanager sign report.pdf                        # writes report.pdf.asc
     keymanager sign report.pdf --ssh-key id_work      # writes report.pdf.sig
@@ -63,15 +64,16 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
 | 1 | Failure |
 | 2 | Wrong usage |
 | 3 | Signature wrong, or missing |
-| 4 | Signature valid, but nobody confirmed whose key made it |
+| 4 | Signer or authority not known, so nothing is certain |
 | 5 | Passphrase missing or wrong |
 
 ## Good to know
 
-- A signature counts as good only if the key is yours or you confirmed whose it is, for
-  example with `keymanager contacts trust`. Otherwise `verify` ends with 4.
+- `verify` ends with 0 if a signature is genuine, and warns if nobody confirmed whose key it is.
+  In scripts that rely on the signer, add `--require-trusted`. Confirm a key with
+  `keymanager contacts trust`.
 - The program contacts a server only when you ask for it, and names the server first.
-- The default SSH key type, `ssh-mldsa44-ed25519`, needs OpenSSH 10.6 or
+- The post-quantum SSH key type, `ssh-mldsa44-ed25519`, needs OpenSSH 10.6 or
   compatible software on both ends. GnuPG 2.4 cannot use post-quantum keys.
 - OpenPGP keys are kept in the data folder of the application, apart from GnuPG. A
   revocation for emergencies is stored with every new key. Anyone who has that

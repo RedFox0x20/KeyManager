@@ -33,12 +33,17 @@ Each has `--help` and a manual page, such as `man keymanager-ssh-generate`.
 
 | Exit code | Meaning |
 |---|---|
-| 0 | success |
+| 0 | success; for a signature: it is genuine |
 | 1 | failure |
 | 2 | wrong usage |
 | 3 | signature or certificate wrong |
-| 4 | signer or authority not known |
+| 4 | signer or authority not known, so nothing is certain |
 | 5 | passphrase missing or wrong |
+
+A genuine signature by a key that nobody confirmed ends with 0 and a warning. `verify`,
+`release verify`, `minisign verify` and `ssh-ca inspect` have `--require-trusted`, which makes
+that a 4. Certificates, S/MIME and timestamps always need an authority that is trusted, as
+with OpenSSL. In JSON, `verified` and `trusted` say the same.
 
 ## Completions
 

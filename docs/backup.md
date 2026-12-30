@@ -33,9 +33,8 @@ The page has a QR code and lines with check characters, so typing mistakes are f
 it like the key to your house. Post-quantum SSH and OpenPGP keys are too long for paper;
 print the shares of a backup instead.
 
-An SSH key in an older format (`BEGIN RSA PRIVATE KEY` and similar) is not written into
-`~/.ssh` directly. Write it elsewhere, run `ssh-keygen -p -f FILE`, which converts it, and
-then use `keymanager ssh import`.
+If you typed an SSH key in an older format (`BEGIN RSA PRIVATE KEY` and similar), convert it
+with `keymanager ssh convert NAME`.
 
 ## Restore
 

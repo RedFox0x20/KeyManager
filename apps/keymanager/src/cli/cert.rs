@@ -138,7 +138,7 @@ pub enum Command {
     ///
     /// Ends with 0 if it is trusted, 3 if something is wrong, and 4 if nothing
     /// is wrong but its authority is not known or not trusted. Trusted are
-    /// roots whose private key is here, and those of `cert trust`.
+    /// roots whose private key is here, those of `cert trust`, and those of this system.
     Verify(Verify),
     /// Store a certificate from elsewhere, or the answer to a request
     Import {

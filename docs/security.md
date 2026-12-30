@@ -37,6 +37,22 @@ The badge next to an algorithm says where you stand:
 | Hybrid | a new and a classical one together |
 | Classical | secure today, not against a quantum computer |
 
+## Outdated algorithms
+
+Old keys, files and messages can still be opened, always with a warning, so that you can move
+to something better. The program does not create them. These are the limits:
+
+- **SHA-1** in signatures is refused, since others can forge such signatures. `--allow-sha1`
+  accepts it for one check of a certificate, S/MIME message or timestamp. MD5 is always refused.
+- **`ssh-rsa` with SHA-1** is signed by the agent only if a program asks for exactly that, for
+  logging in to an old server. The agent says so in its question, status and log.
+- **3DES** is used only to open old messages and keys.
+- **Weak keys**, such as RSA below 3072 bits or DSA, are listed in [Key health](key-care.md).
+
+The program trusts the authorities that your system trusts. Whoever can change that list, such
+as an administrator, can thereby vouch for certificates here too. You can
+[turn this off](certificates.md#whom-the-program-trusts).
+
 ## Limits
 
 - **A program that runs as you can do what you can.** It can read your files, record

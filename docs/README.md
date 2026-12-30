@@ -1,6 +1,7 @@
 # Documentation of Key Manager
 
 - [First steps](first-steps.md): install, open, create the first keys
+- [Coming from OpenSSH, GnuPG or OpenSSL](migration.md): existing keys, agents and scripts
 - [SSH](ssh.md): keys, hosts, configuration
 - [OpenPGP](openpgp.md): keys, signing, encryption, exchange with GnuPG
 - [Contacts](contacts.md): find keys of other people, and whom to trust
@@ -21,7 +22,7 @@
 
 - GnuPG 2.4 cannot read the post-quantum output, nor use the post-quantum keys.
 - Certificates from public authorities (ACME) and hardware keys are classical.
-- The default SSH key needs OpenSSH 10.6 or compatible software on both sides.
+- Post-quantum SSH keys need OpenSSH 10.6 or compatible software on both sides.
 - macOS and Windows are not tested yet.
 
 [Security](security.md#limits) lists what the program cannot protect against.
