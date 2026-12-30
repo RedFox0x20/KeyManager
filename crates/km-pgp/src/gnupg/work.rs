@@ -6,7 +6,7 @@
 use super::{Gnupg, GnupgError, unescape_percent};
 use crate::info::Seconds;
 use crate::key::KeyError;
-use crate::message::{MessageError, Verdict};
+use crate::message::{MessageError, Verdict, broken_hash};
 use secrecy::{ExposeSecret, SecretString};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -15,9 +15,6 @@ use zeroize::Zeroizing;
 
 /// Start of each line in the file.
 const STATUS: &str = "[GNUPG:] ";
-/// Hash algorithms in which others can find a second text for a signature: MD5,
-/// SHA-1 and RIPEMD-160.
-const BROKEN_HASHES: [&str; 3] = ["1", "2", "3"];
 /// Otherwise, GnuPG signs with SHA-1 for old DSA keys.
 const HASHES: &str = "SHA512 SHA384 SHA256";
 /// The agent was not allowed to ask for the passphrase.
@@ -51,6 +48,9 @@ pub struct Judged {
     pub name: String,
     /// When the signature was made, according to the signer.
     pub created: Option<Seconds>,
+    /// Number of the hash algorithm in the OpenPGP standard, if the signature is
+    /// genuine.
+    pub hash: Option<u8>,
 }
 
 /// How to sign.
@@ -81,8 +81,21 @@ impl Answer {
         })
     }
 
+    /// Whether GnuPG signed, with a hash algorithm that is worth something.
+    fn check_signed(&self) -> Result<(), MessageError> {
+        let hash = self.find("SIG_CREATED").next();
+        let hash = hash.and_then(|rest| rest.split(' ').nth(2)?.parse().ok());
+        match hash {
+            Some(hash) if self.success && broken_hash(hash).is_some() => {
+                Err(GnupgError::BrokenHash.into())
+            }
+            Some(_) if self.success => Ok(()),
+            _ => Err(self.error()),
+        }
+    }
+
     /// Why GnuPG could not use a secret key.
-    fn error(self) -> MessageError {
+    fn error(&self) -> MessageError {
         let codes = self
             .find("FAILURE")
             .chain(self.find("ERROR"))
@@ -95,7 +108,7 @@ impl Answer {
         } else if codes.contains(&BAD_PASSPHRASE) {
             KeyError::WrongPassphrase.into()
         } else {
-            GnupgError::Failed(self.problem).into()
+            GnupgError::Failed(self.problem.clone()).into()
         }
     }
 }
@@ -117,6 +130,7 @@ fn judge(status: &[String]) -> Vec<Judged> {
                 signed_with: String::new(),
                 name: String::new(),
                 created: None,
+                hash: None,
             });
             proven.push(false);
             verdicts.push(Vec::new());
@@ -157,10 +171,7 @@ fn judge(status: &[String]) -> Vec<Judged> {
             }
             "VALIDSIG" => {
                 *proven = true;
-                if BROKEN_HASHES.contains(&field(7)) {
-                    // GnuPG still accepts these, but others can make them too.
-                    verdicts.push(Verdict::Invalid);
-                }
+                judged.hash = field(7).parse().ok();
                 field(0).clone_into(&mut judged.signed_with);
                 field(9).clone_into(&mut judged.key);
                 judged.created = field(2).parse().ok();
@@ -177,6 +188,10 @@ fn judge(status: &[String]) -> Vec<Judged> {
         judged.verdict = match &verdicts[..] {
             [] => Verdict::UnknownKey,
             [verdict @ (Verdict::Invalid | Verdict::UnknownKey)] => verdict.clone(),
+            // GnuPG still accepts these, but others can make them too.
+            [Verdict::Valid] if proven && judged.hash.and_then(broken_hash).is_some() => {
+                Verdict::Weak
+            }
             [verdict] if proven => verdict.clone(),
             // This is never written, so nothing of it can be relied on.
             _ => Verdict::Invalid,
@@ -337,19 +352,8 @@ impl Gnupg {
         ];
         let mut signature = Vec::new();
         let answer = self.work(&arguments, None, passphrase, input, &mut signature)?;
-        let hash = answer
-            .find("SIG_CREATED")
-            .next()
-            .and_then(|rest| rest.split(' ').nth(2));
-        match hash {
-            Some(hash) if answer.success && BROKEN_HASHES.contains(&hash) => {
-                Err(GnupgError::BrokenHash.into())
-            }
-            Some(_) if answer.success => {
-                String::from_utf8(signature).map_err(|_| MessageError::Unrecognized("signature"))
-            }
-            _ => Err(answer.error()),
-        }
+        answer.check_signed()?;
+        String::from_utf8(signature).map_err(|_| MessageError::Unrecognized("signature"))
     }
 
     /// Checks separate signatures over data.
@@ -443,6 +447,7 @@ mod tests {
             signed_with: "1234".to_owned(),
             name: "Me % <me@example.org>".to_owned(),
             created: Some(1_798_591_794),
+            hash: Some(8),
         };
         assert_eq!(judge(&lines), [expected]);
     }
@@ -454,8 +459,13 @@ mod tests {
         let valid = "VALIDSIG 1234 2026-12-30 1 0 4 0 19 8 00 1234";
         let trusted = "TRUST_ULTIMATE 0 pgp";
         let sha1 = "VALIDSIG 1234 2026-12-30 1 0 4 0 17 2 00 1234";
-        let cases: [(&[&str], _); 13] = [
-            (&[good, sha1], (Verdict::Invalid, Unconfirmed)),
+        let cases: [(&[&str], _); 15] = [
+            (&[good, sha1], (Verdict::Weak, Unconfirmed)),
+            (&[good, sha1, trusted], (Verdict::Weak, Confirmed)),
+            (
+                &["REVKEYSIG 4EF7 Me", sha1],
+                (Verdict::Revoked, Unconfirmed),
+            ),
             (&[good, valid], (Verdict::Valid, Unconfirmed)),
             (&[good, valid, trusted], (Verdict::Valid, Confirmed)),
             (

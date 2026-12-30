@@ -480,8 +480,26 @@ pub enum Verdict {
     Revoked,
     /// The signature, or the key at that time, had expired.
     Expired,
+    /// Everything fits, but the hash algorithm is broken, so that others can make
+    /// such a signature too. [`Details::hash_algorithm`] names it.
+    Weak,
     /// The data or the signature was changed, or the key must not sign.
     Invalid,
+}
+
+/// Number of SHA-1 in the OpenPGP standard.
+pub const SHA1: u8 = 2;
+
+/// Name of a hash algorithm in which others can find a second text for a
+/// signature. `None` for all others.
+#[must_use]
+pub const fn broken_hash(number: u8) -> Option<&'static str> {
+    match number {
+        1 => Some("MD5"),
+        SHA1 => Some("SHA-1"),
+        3 => Some("RIPEMD-160"),
+        _ => None,
+    }
 }
 
 /// Result of checking one signature.
@@ -599,7 +617,13 @@ fn judge(
         return Ok(checked);
     };
     let verdict = if matches(&candidate)? {
-        verdict(signature, key, &info, &candidate, checked.details.created)
+        match verdict(signature, key, &info, &candidate, checked.details.created) {
+            // The library accepts these.
+            Verdict::Valid if broken_hash(checked.details.hash_algorithm).is_some() => {
+                Verdict::Weak
+            }
+            verdict => verdict,
+        }
     } else if is_refused_without_reason(candidate.key().public_params()) {
         return Ok(checked);
     } else {

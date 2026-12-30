@@ -523,6 +523,9 @@ pub fn reports(ui: &mut Ui, reports: &[Report]) {
         };
         let text = format!("{symbol}  {}", report.summary);
         ui.label(RichText::new(text).color(color).strong());
+        for warning in &report.warnings {
+            ui.colored_label(ui.visuals().warn_fg_color, printable(&warning.to_string()));
+        }
         ui.label(RichText::new(report.details()).weak());
     }
 }

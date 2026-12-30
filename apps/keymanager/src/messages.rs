@@ -6,11 +6,12 @@ use crate::own::{PGP_HINT, SSH_HINT, is_own_ssh};
 use crate::{cards, dates, through_gnupg};
 use anyhow::{Context as _, Result};
 use km_core::algorithm::Strength;
+use km_core::outdated::Outdated;
 use km_discovery::contacts::{Book, Kind, Trust};
 use km_pgp::PublicKey;
 use km_pgp::gnupg::{Belief, Gnupg, Judged};
 use km_pgp::info::{Status, key_id, now};
-use km_pgp::message::{self, Opener, Recipient, Verdict};
+use km_pgp::message::{self, Opener, Recipient, SHA1, Verdict, broken_hash};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::fs::{Access, Existing, Staged};
 use km_platform::paths::Paths;
@@ -165,6 +166,12 @@ pub struct Report {
     /// Whether GnuPG checked it, and not this program.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub by_gnupg: bool,
+    /// Whether it was refused only because of SHA-1, which the user can accept.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub needs_sha1: bool,
+    /// What the result relies on although it is outdated.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Outdated>,
 }
 
 impl Report {
@@ -233,6 +240,16 @@ fn describe_valid(trust: Standing, name: &str) -> (Outcome, String) {
     }
 }
 
+/// Describes a signature with a broken hash algorithm that the user did not accept.
+fn describe_weak(hash: u8, name: &str) -> (Outcome, String) {
+    let hash = broken_hash(hash).unwrap_or("a broken hash algorithm");
+    let text = format!(
+        "REFUSED: the signature seems to be by {name}, but it uses {hash}. Others can forge such \
+         signatures. Ask for a new one with SHA-256."
+    );
+    (Outcome::Invalid, text)
+}
+
 /// Describes a signature that is worth nothing.
 fn describe_worthless(verdict: &Verdict, name: &str) -> (Outcome, String) {
     let text = match verdict {
@@ -247,10 +264,16 @@ fn describe_worthless(verdict: &Verdict, name: &str) -> (Outcome, String) {
     (Outcome::Invalid, text)
 }
 
+/// The warning for a signature that counts only because the user accepts SHA-1.
+fn sha1_warning(accepted: bool) -> Vec<Outdated> {
+    let warning = accepted.then(|| Outdated::sha1("this file or message"));
+    warning.into_iter().collect()
+}
+
 fn is_intact(verdict: &Verdict) -> bool {
     matches!(
         verdict,
-        Verdict::Valid | Verdict::Revoked | Verdict::Expired
+        Verdict::Valid | Verdict::Revoked | Verdict::Expired | Verdict::Weak
     )
 }
 
@@ -288,6 +311,8 @@ pub struct KnownKeys {
     ssh: km_ssh::store::KeyStore,
     /// People allowed to sign, with the file that says so.
     allowed: AllowedSigners,
+    /// Whether the user accepts OpenPGP signatures with SHA-1 this time.
+    accept_sha1: bool,
 }
 
 /// The usual place of the list for SSH signatures.
@@ -329,7 +354,21 @@ impl KnownKeys {
             contacts_sign: allowed_signers.is_none(),
             ssh: km_ssh::store::KeyStore::new(paths.ssh()),
             allowed,
+            accept_sha1: false,
         })
+    }
+
+    /// Accepts OpenPGP signatures with SHA-1. Only for one check that the user
+    /// started, because somebody has to say so each time.
+    #[must_use]
+    pub const fn accept_sha1(mut self, accept: bool) -> Self {
+        self.accept_sha1 = accept;
+        self
+    }
+
+    /// Whether a refused signature counts because the user said so.
+    fn accepts(&self, verdict: &Verdict, hash: u8) -> bool {
+        self.accept_sha1 && *verdict == Verdict::Weak && hash == SHA1
     }
 
     /// Whom a key belongs to according to the contacts, and its trust.
@@ -386,8 +425,12 @@ impl KnownKeys {
             Some((name, _)) => name,
             None => printable(&judged.name),
         };
+        let hash = judged.hash.unwrap_or_default();
+        let accepted = self.accepts(&judged.verdict, hash);
         let (outcome, summary) = match judged.verdict {
             Verdict::Valid => describe_valid(trust, &name),
+            Verdict::Weak if accepted => describe_valid(trust, &name),
+            Verdict::Weak => describe_weak(hash, &name),
             Verdict::UnknownKey => {
                 let text = "Cannot be checked: GnuPG does not have the key of the signer.";
                 (Outcome::UnknownKey, text.to_owned())
@@ -402,6 +445,8 @@ impl KnownKeys {
             created: judged.created,
             intact: is_intact(&judged.verdict),
             by_gnupg: true,
+            needs_sha1: judged.verdict == Verdict::Weak && hash == SHA1 && !accepted,
+            warnings: sha1_warning(accepted),
         }
     }
 
@@ -421,8 +466,11 @@ impl KnownKeys {
             Some((name, _)) => name,
             None => info.map_or_else(String::new, |info| printable(info.name())),
         };
+        let hash = checked.details.hash_algorithm;
+        let accepted = self.accepts(&checked.verdict, hash);
         let (outcome, summary) = match checked.verdict {
-            Verdict::Valid => {
+            Verdict::Weak if !accepted => describe_weak(hash, &name),
+            Verdict::Valid | Verdict::Weak => {
                 let expired = info.is_some_and(|i| i.status(now()) == Status::Expired);
                 let note = if expired {
                     " The key has expired since."
@@ -457,6 +505,8 @@ impl KnownKeys {
             created: checked.details.created,
             intact: is_intact(&checked.verdict),
             by_gnupg: false,
+            needs_sha1: checked.verdict == Verdict::Weak && hash == SHA1 && !accepted,
+            warnings: sha1_warning(accepted),
         }
     }
 
@@ -521,6 +571,8 @@ impl KnownKeys {
             created: None,
             intact: checked.valid,
             by_gnupg: false,
+            needs_sha1: false,
+            warnings: Vec::new(),
         })
     }
 
@@ -757,6 +809,8 @@ mod tests {
             created: None,
             intact: outcome != Outcome::Invalid,
             by_gnupg: false,
+            needs_sha1: false,
+            warnings: Vec::new(),
         }
     }
 

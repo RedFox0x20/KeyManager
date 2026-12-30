@@ -51,6 +51,26 @@ pub struct Target {
     pub(super) force: bool,
 }
 
+/// Lets the user accept what is refused otherwise.
+#[derive(Debug, Clone, Copy, Args)]
+struct AllowSha1 {
+    /// Accept OpenPGP signatures with SHA-1 this time. Others can forge them, so
+    /// use this only if you know in another way that they are genuine
+    #[arg(long)]
+    allow_sha1: bool,
+}
+
+/// Shows what the results rely on, and how to accept a signature that was refused
+/// because of SHA-1.
+fn explain(reports: &[Report], cx: &Context) {
+    for report in reports {
+        warn(&report.warnings, cx);
+    }
+    if reports.iter().any(|report| report.needs_sha1) {
+        cx.message("To accept SHA-1 for this check only, add --allow-sha1.");
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct Sign {
     /// The file, or `-` for standard input
@@ -89,6 +109,8 @@ pub struct Verify {
     namespace: String,
     #[command(flatten)]
     demand: Demand,
+    #[command(flatten)]
+    old: AllowSha1,
     /// Also write the signed contents, if they are in the same file
     #[command(flatten)]
     target: Target,
@@ -134,6 +156,8 @@ pub struct Decrypt {
     /// Read the password of the message from the first line of a file
     #[arg(long, value_name = "FILE", conflicts_with = "key")]
     password_file: Option<PathBuf>,
+    #[command(flatten)]
+    old: AllowSha1,
     #[command(flatten)]
     target: Target,
     /// Passphrase of the key, or PIN of the card that holds it
@@ -450,7 +474,8 @@ pub(super) fn describe(reports: &[Report]) -> String {
 }
 
 pub fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
-    let known = KnownKeys::load(&cx.paths, args.allowed_signers.as_deref())?;
+    let known = KnownKeys::load(&cx.paths, args.allowed_signers.as_deref())?
+        .accept_sha1(args.old.allow_sha1);
     let mut input = open(&args.signature)?;
     let start = input.fill_buf()?;
     let is_ssh = ssh_signature::is_signature(start);
@@ -477,6 +502,7 @@ pub fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
             };
             if let Some(output) = &args.target.output {
                 if overall(&reports) == Outcome::Invalid {
+                    explain(&reports, cx);
                     return Err(bad_signature(&reports).into());
                 }
                 let file = (!is_stream(output)).then_some(output.as_path());
@@ -506,6 +532,7 @@ pub fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
     } else {
         cx.out.print(data, &text)?;
     }
+    explain(&reports, cx);
     Ok(args.demand.exit(outcome, cx))
 }
 
@@ -764,7 +791,7 @@ pub fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
         .target
         .file(&args.file, without_extension(&args.file), cx)?;
     let file = target.as_deref();
-    let known = KnownKeys::load(&cx.paths, None)?;
+    let known = KnownKeys::load(&cx.paths, None)?.accept_sha1(args.old.allow_sha1);
     let input = if through_gnupg::gnupg(&cx.paths).is_some() {
         // It may have to read the message as well.
         Again::new(&args.file)?
@@ -816,6 +843,7 @@ pub fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
         cx.message("The message is not signed, so anyone could have written it.");
     } else {
         cx.message(describe(&reports).trim_end());
+        explain(&reports, cx);
     }
     finish(file, Some(&reports), used, cx)?;
     let is_invalid = |report: &Report| report.outcome == Outcome::Invalid;

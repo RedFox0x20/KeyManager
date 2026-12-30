@@ -165,6 +165,8 @@ impl MinisignKeys {
             created: signature.created().filter(|_| known),
             intact: known,
             by_gnupg: false,
+            needs_sha1: false,
+            warnings: Vec::new(),
         })
     }
 }

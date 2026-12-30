@@ -20,7 +20,7 @@ use anyhow::{Context as _, Result, bail};
 use km_discovery::contacts::{Book, Kind, Trust};
 use km_pgp::PublicKey;
 use km_pgp::info::{Status, key_id, now};
-use km_pgp::message::{Checked, Details, Verdict};
+use km_pgp::message::{Checked, Details, Verdict, broken_hash};
 use km_pgp::store::{KeyEntry, KeyStore};
 use km_platform::paths::Paths;
 use std::ffi::OsString;
@@ -159,13 +159,22 @@ fn status_lines(checked: &Checked, trust: &str) -> String {
         );
         return lines;
     };
+    if checked.verdict == Verdict::Weak {
+        // With code 5, `gpg` refuses a hash algorithm.
+        let _ = writeln!(
+            lines,
+            "ERRSIG {id} {} {} 00 {created} 5 {signing_key}",
+            details.key_algorithm, details.hash_algorithm
+        );
+        return lines;
+    }
     let expired = signer.status(now()) == Status::Expired;
     let word = match checked.verdict {
         Verdict::Valid | Verdict::Expired if expired => "EXPKEYSIG",
         Verdict::Valid => "GOODSIG",
         Verdict::Revoked => "REVKEYSIG",
         Verdict::Expired => "EXPSIG",
-        Verdict::Invalid | Verdict::UnknownKey => "BADSIG",
+        Verdict::Invalid | Verdict::Weak | Verdict::UnknownKey => "BADSIG",
     };
     let _ = writeln!(lines, "{word} {id} {}", printable(signer.name()));
     if word == "BADSIG" {
@@ -230,10 +239,14 @@ impl Known {
                 Verdict::Revoked => ("The key was revoked:", BAD_SIGNATURE),
                 Verdict::Expired => ("The signature or key had expired:", BAD_SIGNATURE),
                 Verdict::Invalid => ("BAD signature from", BAD_SIGNATURE),
+                Verdict::Weak => ("Refused, since others can forge it. Signed by", FAILURE),
                 Verdict::UnknownKey => ("Cannot check the signature, key:", FAILURE),
             };
             let key = checked.details.issuer.as_deref().unwrap_or("unknown");
             eprintln!("km-gpg: {text} \"{name}\"\nkm-gpg: key {key}");
+            if let Some(hash) = broken_hash(checked.details.hash_algorithm) {
+                eprintln!("km-gpg: the signature uses the hash algorithm {hash}, which is broken");
+            }
             code = code.max(result);
         }
         Ok(code)

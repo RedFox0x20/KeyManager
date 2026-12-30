@@ -4,6 +4,7 @@ use super::parts::{
     FileField, Input, KeyList, Keys, SignerField, SigningKey, Source, Subject, collect,
     outdated_notes, output_box, reports,
 };
+use super::smime::Sha1Choice;
 use super::{Page, Shared};
 use crate::activity::record;
 use crate::cards;
@@ -57,6 +58,7 @@ pub struct Signing {
     /// What is or was checked: the signature, and the path of the signed file.
     checked: (Subject, String),
     verified: Option<Verified>,
+    sha1: Sha1Choice,
 }
 
 /// Signs text or a file. The signature of a file goes to a file next to it.
@@ -161,8 +163,8 @@ fn verify_enveloped(known: &KnownKeys, data: &[u8]) -> Result<Verified> {
     }
 }
 
-fn verify(paths: &Paths, source: &Source, data: Option<PathBuf>) -> Result<Verified> {
-    let known = KnownKeys::load(paths, None)?;
+fn verify(paths: &Paths, source: &Source, data: Option<PathBuf>, sha1: bool) -> Result<Verified> {
+    let known = KnownKeys::load(paths, None)?.accept_sha1(sha1);
     let file = match source {
         Source::Text(text) => return verify_enveloped(&known, text.trim_start().as_bytes()),
         Source::File(file) => file,
@@ -314,7 +316,9 @@ impl Signing {
                 let paths = shared.paths.clone();
                 let source = self.check.source();
                 let data = (!self.data.is_empty()).then(|| self.data.path());
-                self.checking = Some(Task::spawn(ui.ctx(), move || verify(&paths, &source, data)));
+                let sha1 = self.sha1.take().is_allowed();
+                let work = move || verify(&paths, &source, data, sha1);
+                self.checking = Some(Task::spawn(ui.ctx(), work));
             }
             if self.checking.is_some() {
                 ui.spinner();
@@ -323,6 +327,9 @@ impl Signing {
         if let Some(verified) = &self.verified {
             ui.add_space(8.0);
             reports(ui, &verified.reports);
+            if verified.reports.iter().any(|report| report.needs_sha1) {
+                self.sha1.show(ui);
+            }
             if let Some(text) = &verified.text {
                 output_box(ui, "This is what was signed", text, shared);
             }

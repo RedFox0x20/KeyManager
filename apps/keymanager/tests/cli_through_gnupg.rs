@@ -226,3 +226,72 @@ fn old_keys_still_work_here_with_a_warning() {
     assert_eq!(refused.status.code(), Some(1));
     assert!(messages(&refused).contains("ElGamal"), "{refused:?}");
 }
+
+#[test]
+fn signature_that_others_can_forge_counts_only_if_the_user_says_so() {
+    if !have_tools(&["gpg", "gpgconf"]) {
+        return;
+    }
+    let home = Home::new();
+    home.gpg(&["--quick-gen-key", "Ann", "rsa3072", "sign", "never"], b"");
+    home.0.write("key.asc", home.gpg(&["--export"], b""));
+    home.ok(&["pgp", "import", "key.asc"]);
+    let sign = |hash: &str, form: &str| {
+        let options = ["--allow-weak-digest-algos", "--digest-algo", hash, form];
+        home.gpg(&options, b"hello\n")
+    };
+    for hash in ["MD5", "RIPEMD160", "SHA1"] {
+        home.0.write("note.sig", sign(hash, "-b"));
+        let refused = home.run(&["verify", "note.sig"]);
+        assert_eq!(refused.status.code(), Some(3), "{hash}: {refused:?}");
+        assert!(String::from_utf8_lossy(&refused.stdout).contains("REFUSED"));
+        let can_accept = hash == "SHA1";
+        let hint = messages(&refused).contains("--allow-sha1");
+        assert_eq!(hint, can_accept, "{refused:?}");
+        let accepted = home.run(&["verify", "note.sig", "--allow-sha1"]);
+        assert_eq!(accepted.status.success(), can_accept, "{accepted:?}");
+        let warned = messages(&accepted).contains("uses SHA-1");
+        assert_eq!(warned, can_accept, "{accepted:?}");
+    }
+    // Programs that call `km-gpg` get the answer that `gpg` gives for MD5.
+    let program = Command::new(env!("CARGO_BIN_EXE_km-gpg"));
+    let arguments = ["--status-fd", "1", "--verify", "note.sig", "note"];
+    let answer = home.start(program, &arguments, b"");
+    assert_eq!(answer.status.code(), Some(2), "{answer:?}");
+    let status = String::from_utf8_lossy(&answer.stdout).into_owned();
+    assert!(status.contains("ERRSIG") && !status.contains("GOODSIG"));
+    // The option helps nobody who changed the file.
+    home.0.write("other", "changed\n");
+    let wrong = home.run(&["verify", "note.sig", "other", "--allow-sha1"]);
+    assert_eq!(wrong.status.code(), Some(3), "{wrong:?}");
+
+    for form in ["--clear-sign", "--sign"] {
+        home.0.write("text.asc", sign("SHA1", form));
+        assert_eq!(home.run(&["verify", "text.asc"]).status.code(), Some(3));
+        home.ok(&["verify", "text.asc", "--allow-sha1"]);
+    }
+}
+
+#[test]
+fn old_message_stays_readable_although_its_signature_is_refused() {
+    if !have_tools(&["gpg", "gpgconf"]) {
+        return;
+    }
+    let home = Home::new();
+    let id = home.generate("rsa3072", "rsa3072");
+    home.0
+        .write("key.asc", home.gpg(&["--export-secret-keys"], b""));
+    let sealed = home.gpg(&["--digest-algo", "SHA1", "-r", &id, "-es"], b"old mail");
+    home.0.write("mail.pgp", &sealed);
+    home.ok(&["pgp", "import", "key.asc", "--mine"]);
+    let opened = home.run(&with_passphrase(&["decrypt", "mail.pgp"]));
+    assert_eq!(opened.status.code(), Some(3), "{opened:?}");
+    assert!(messages(&opened).contains("REFUSED"), "{opened:?}");
+    assert_eq!(home.read("mail"), "old mail");
+    home.ok(&with_passphrase(&[
+        "decrypt",
+        "mail.pgp",
+        "--force",
+        "--allow-sha1",
+    ]));
+}
