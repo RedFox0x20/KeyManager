@@ -10,8 +10,8 @@ use crate::keys::{
     Held, LoadError, Secret, Source, id_of, key_pair, load, needs_device, on_card, sign_ssh,
 };
 #[cfg(unix)]
-use crate::others::Reach;
-use crate::others::{Behind, Others, new_id};
+use crate::others::{Behind, Reach};
+use crate::others::{Others, new_id};
 use crate::policy::{Approval, Approver, Policy, Purpose};
 use crate::protocol::{self, Command, Reply, SecretBytes, SecretText, Status, pack, unpack};
 #[cfg(unix)]
@@ -1178,6 +1178,11 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
         });
         #[cfg(unix)]
         let gnupg = open_gnupg(gnupg, &shared).await;
+        #[cfg(unix)]
+        let for_gnupg = serve_gnupg(gnupg.as_ref(), &shared);
+        // GnuPG is only served through Unix sockets.
+        #[cfg(windows)]
+        let for_gnupg = std::future::pending::<()>();
         ready();
         let clean = async {
             loop {
@@ -1191,7 +1196,7 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
             () = interrupted() => Ok(()),
             () = clean => Ok(()),
             () = shared.forget_on_lock(owner) => Ok(()),
-            () = serve_gnupg(gnupg.as_ref(), &shared) => Ok(()),
+            () = for_gnupg => Ok(()),
             () = shared.stop.notified() => {
                 // Time for the answer to the program that asked for this.
                 tokio::time::sleep(Duration::from_millis(100)).await;
