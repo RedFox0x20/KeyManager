@@ -15,10 +15,11 @@ There are no published packages yet. The files under `packaging/` build them.
 | Windows | `packaging\windows\build.ps1` | `.msi` and portable `.zip` |
 
 The results are in `target/packages`. Build on the oldest system that you support. On Linux
-you need the header files of PC/SC, for example `libpcsclite-dev`.
+you need the header files of PC/SC, for example `libpcsclite-dev`. Some formats need another tool: `cargo-deb`,
+`cargo-generate-rpm`, `appimagetool`, or WiX 5 for the `.msi`.
 
-`packaging/checksums.sh DIRECTORY` adds `SHA256SUMS` and a list of all components
-(SBOM, in the format of CycloneDX).
+`packaging/checksums.sh DIRECTORY` adds `SHA256SUMS` and, if `cargo-cyclonedx` is
+installed, a list of all components (SBOM, in the format of CycloneDX).
 
 On Windows, the start menu opens `keymanager-window.exe`, which starts `keymanager.exe`
 without a console. Use `keymanager.exe` on the command line.

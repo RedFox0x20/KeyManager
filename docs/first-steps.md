@@ -32,8 +32,8 @@ Choose a classical algorithm when the other side cannot handle the new ones yet:
 
 | Situation | Choice |
 |---|---|
-| The server has an OpenSSH older than 10.6 | Ed25519, or also create the fallback key |
-| Someone uses GnuPG 2.4 | the GnuPG-compatible OpenPGP profile |
+| The server has an OpenSSH older than 10.6 | Ed25519, or *Also create an Ed25519 key for older servers* |
+| Someone uses GnuPG 2.4 | the OpenPGP algorithm `gnupg-compatible` |
 
 ## On the command line
 

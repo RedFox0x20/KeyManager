@@ -36,7 +36,7 @@ Each has `--help` and a manual page, such as `man keymanager-ssh-generate`.
 | 0 | success; for a signature: it is genuine |
 | 1 | failure |
 | 2 | wrong usage |
-| 3 | signature or certificate wrong |
+| 3 | signature or certificate wrong, or missing; or `keys health` or `tls check` found a problem |
 | 4 | signer or authority not known, so nothing is certain |
 | 5 | passphrase missing or wrong |
 

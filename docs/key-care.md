@@ -11,6 +11,8 @@ and keys for age and minisign. `--fix` corrects file permissions and missing pub
 section *Key health* shows the same. `keymanager health` is something else: it checks which
 programs, such as OpenSSH, are installed.
 
+In scripts, `keys health` ends with 3 if it finds something serious. Lesser findings end with 0.
+
 ## Replace an SSH key
 
     keymanager keys rotate id_old

@@ -68,7 +68,7 @@ need both. RSA keys below 1024 bits and MD5 are never accepted, and neither opti
 revocation lists or `tls check`.
 
 `tls check` connects to that server only. It shows the certificates, how long they last, and
-whether the key exchange is post-quantum.
+whether the key exchange is post-quantum. If it finds a problem, it ends with 3.
 
 ## S/MIME
 
@@ -82,8 +82,10 @@ Signs and encrypts files with certificates, as many mail programs do.
     keymanager smime export me -o me.p12                        # for other programs
     keymanager smime import me.p12 --name copy
 
-Encryption needs a recipient whose certificate can receive it: RSA, ECDSA or ML-KEM. It is
-post-quantum only with ML-KEM, which few programs know. Old messages with 3DES, or for
+Encryption needs a recipient whose certificate can receive it: RSA, ECDSA or ML-KEM. The usual
+keys of `cert issue` only sign, so to receive files, issue another certificate with
+`--algorithm ml-kem-768` or `ecdsa-p256`. Encryption is post-quantum only with ML-KEM, which few
+programs know. Old messages with 3DES, or for
 an RSA key of 1024 to 2047 bits, can still be opened, with a warning. Such a key can be imported,
 but it signs and encrypts nothing new. If nobody you trust vouches for a
 recipient's certificate, the command line says so when it encrypts, and the window as soon as you

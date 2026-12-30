@@ -50,7 +50,7 @@ and has the options for NixOS and home-manager.
     keymanager tls check www.example.org
     keymanager smime sign report.pdf --certificate me@example.org
     keymanager age generate mine
-    keymanager age encrypt folder -r mine             # writes folder.age
+    keymanager age encrypt folder -r mine             # writes folder.tar.age
     keymanager release sign dist --key Me --ssh-key id_work
     keymanager release verify dist
     keymanager hardware fido create id_token          # SSH key on a security key
@@ -69,7 +69,7 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
 | 0 | Success |
 | 1 | Failure |
 | 2 | Wrong usage |
-| 3 | Signature wrong, or missing |
+| 3 | Signature or certificate wrong, or missing; or `keys health` or `tls check` found a problem |
 | 4 | Signer or authority not known, so nothing is certain |
 | 5 | Passphrase missing or wrong |
 
