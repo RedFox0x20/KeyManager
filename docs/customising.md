@@ -4,8 +4,8 @@ All of this is in the section *Settings*. Changes apply and are saved at once.
 
 ## Appearance
 
-Light, dark or as the desktop; accent colour, spacing, text size and corners. The program
-tells you when the accent colour is hard to see, and suggests a similar one.
+Light, dark or as the desktop; accent colour, colours of the icon, spacing, text size and
+corners. The program tells you when the accent colour is hard to see, and suggests a similar one.
 
 Save an appearance under a name to come back to it. *Export* writes it to a file that others
 can import:
@@ -16,12 +16,19 @@ name = "Sea"
 [appearance]
 theme = "dark"          # system, light, dark
 accent = [0, 140, 160]  # red, green, blue
+icon = "green"          # blue, pink, green, amber, violet, light, gray
 density = "compact"     # comfortable, compact
 corner_radius = 4       # 0 to 20
 font_size = 15.0        # 10 to 24
 ```
 
 Values that are missing have their usual setting.
+
+The colours of the icon apply inside the program and, on Windows and X11, to its window.
+Application menus, and task bars on Wayland, take the icon from the menu entry instead. To change
+it there on Linux, copy `keymanager.desktop` from the `applications` folder of the installation to
+`~/.local/share/applications/` and replace `Icon=keymanager` in the copy with the name of another
+icon, such as `Icon=keymanager-pink`.
 
 ## Sidebar and dashboard
 

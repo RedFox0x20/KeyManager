@@ -79,6 +79,27 @@ pub enum Density {
     Compact,
 }
 
+/// Colours of the application icon.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IconColors {
+    /// White and blue on navy.
+    #[default]
+    Blue,
+    /// Pale grey and pink on charcoal.
+    Pink,
+    /// White and green on dark green.
+    Green,
+    /// White and amber on dark brown.
+    Amber,
+    /// White and violet on dark violet.
+    Violet,
+    /// Black and blue on a light background.
+    Light,
+    /// Without colours.
+    Gray,
+}
+
 /// Appearance of the GUI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -87,6 +108,8 @@ pub struct Appearance {
     pub theme: ThemeMode,
     /// Accent colour as red, green and blue.
     pub accent: [u8; 3],
+    /// Colours of the application icon.
+    pub icon: IconColors,
     /// Spacing.
     pub density: Density,
     /// Corner radius of cards and buttons, in points.
@@ -100,6 +123,7 @@ impl Default for Appearance {
         Self {
             theme: ThemeMode::default(),
             accent: [94, 129, 244],
+            icon: IconColors::default(),
             density: Density::default(),
             corner_radius: 8,
             font_size: 14.0,

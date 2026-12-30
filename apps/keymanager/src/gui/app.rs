@@ -2,6 +2,7 @@
 
 use super::commands::Command;
 use super::dropped::Dropped;
+use super::logo;
 use super::pages::{Group, Page, Pages};
 use super::palette::{Choice, Palette};
 use super::theme;
@@ -67,8 +68,9 @@ fn name_font(appearance: &Appearance) -> FontId {
     FontId::new(appearance.font_size * 1.15, theme::heading_family())
 }
 
-fn symbol_font(appearance: &Appearance) -> FontId {
-    FontId::proportional(appearance.font_size * 1.7)
+/// Width and height of the icon in the sidebar.
+fn icon_size(appearance: &Appearance) -> f32 {
+    appearance.font_size * 2.0
 }
 
 /// Width at which every line of the sidebar fits, in the current text size.
@@ -87,7 +89,7 @@ fn sidebar_width(ui: &Ui, appearance: &Appearance) -> f32 {
         .iter()
         .map(|&group| width(group.title().to_owned(), small.clone()))
         .fold(0.0, f32::max);
-    let logo = width(icon::SHIELD_CHECK.to_owned(), symbol_font(appearance))
+    let logo = icon_size(appearance)
         + appearance.font_size * 0.5
         + width(NAME.to_owned(), name_font(appearance));
     let margin = egui::Frame::side_top_panel(ui.style())
@@ -101,26 +103,21 @@ fn sidebar_width(ui: &Ui, appearance: &Appearance) -> f32 {
     (sections + bar).max(logo).ceil() + margin + 1.0
 }
 
-/// Symbol and name of the application, centred on the widest section below.
-fn logo(ui: &mut Ui, appearance: &Appearance) {
+/// Icon and name of the application, centred on the widest section below.
+fn title(ui: &mut Ui, appearance: &Appearance) {
     let painter = ui.painter().clone();
     let layout = |text: String, font, color| painter.layout_no_wrap(text, font, color);
     let color = ui.visuals().strong_text_color();
     let name_font = name_font(appearance);
-    let symbol = layout(
-        icon::SHIELD_CHECK.to_owned(),
-        symbol_font(appearance),
-        theme::accent(appearance),
-    );
     let name = layout(NAME.to_owned(), name_font.clone(), color);
     // Line boxes include empty space, so go by what is visible. Capitals decide
     // about the middle of the text; the tails of `y` and `g` would lower it.
-    let shield = symbol.mesh_bounds;
     let capital = layout("K".to_owned(), name_font, color).mesh_bounds;
 
     let gap = appearance.font_size * 0.5;
-    let width = shield.width() + gap + name.size().x;
-    let height = shield.height().max(name.size().y);
+    let icon_size = icon_size(appearance);
+    let width = icon_size + gap + name.size().x;
+    let height = icon_size.max(name.size().y);
     let (area, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
         egui::Sense::hover(),
@@ -135,9 +132,10 @@ fn logo(ui: &mut Ui, appearance: &Appearance) {
     let middle = area.left() + ui.spacing().button_padding.x + widest / 2.0;
     let left = (middle - width / 2.0).max(area.left());
     let centre = area.center().y;
-    let symbol_pos = egui::pos2(left - shield.left(), centre - shield.center().y);
-    let name_pos = egui::pos2(left + shield.width() + gap, centre - capital.center().y);
-    ui.painter().galley(symbol_pos, symbol, color);
+    let icon_centre = egui::pos2(left + icon_size / 2.0, centre);
+    let icon_area = egui::Rect::from_center_size(icon_centre, egui::Vec2::splat(icon_size));
+    let name_pos = egui::pos2(left + icon_size + gap, centre - capital.center().y);
+    logo::paint(ui.painter(), icon_area, appearance.icon);
     ui.painter().galley(name_pos, name, color);
 }
 
@@ -279,7 +277,7 @@ impl App {
 
     fn sidebar(&mut self, ui: &mut Ui) {
         ui.add_space(16.0);
-        logo(ui, &self.content.shared.settings.appearance);
+        title(ui, &self.content.shared.settings.appearance);
         ui.add_space(16.0);
 
         egui::ScrollArea::vertical()
@@ -451,7 +449,16 @@ impl App {
     /// Draws the whole window.
     pub fn draw(&mut self, ui: &mut Ui) {
         if self.applied.as_ref() != Some(&self.content.shared.settings) {
-            theme::apply(ui.ctx(), &self.content.shared.settings.appearance);
+            let appearance = &self.content.shared.settings.appearance;
+            theme::apply(ui.ctx(), appearance);
+            // The window opens with the icon from the settings.
+            if let Some(before) = &self.applied
+                && before.appearance.icon != appearance.icon
+            {
+                let picture = logo::window_icon(appearance.icon);
+                let command = egui::ViewportCommand::Icon(Some(picture.into()));
+                ui.ctx().send_viewport_cmd(command);
+            }
             self.applied = Some(self.content.shared.settings.clone());
         }
         self.react_to_keys(ui);
@@ -523,6 +530,7 @@ mod tests {
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
     use km_core::algorithm::{PgpProfile, SshAlgorithm};
+    use km_core::settings::IconColors;
 
     /// Runs the window with its files in a temporary directory.
     fn harness(dir: &tempfile::TempDir) -> Harness<'static, App> {
@@ -1335,6 +1343,17 @@ mod tests {
         harness.get_by_label("Use Usual").click_accesskit();
         harness.run_steps(3);
         assert_eq!(appearance(&harness), usual);
+    }
+
+    #[test]
+    fn icon_can_have_other_colors() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        open(&mut harness, Page::Settings);
+        harness.get_by_label("Pink icon").click_accesskit();
+        harness.run_steps(3);
+        let stored = Settings::load(&Paths::below(dir.path())).unwrap();
+        assert_eq!(stored.appearance.icon, IconColors::Pink);
     }
 
     #[test]

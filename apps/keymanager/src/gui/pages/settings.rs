@@ -5,6 +5,7 @@ use super::dashboard::CARDS;
 use super::parts::FileField;
 use super::{Group, Page, Shared};
 use crate::gui::commands::{Command, Shortcut, conflict, is_modifier};
+use crate::gui::logo;
 use crate::gui::theme;
 use crate::gui::widgets::{
     card, icon_button, name_for_screen_readers, page_header, search_field, strength_badge,
@@ -16,7 +17,8 @@ use egui::{ComboBox, Event, Grid, Key, RichText, Slider, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm};
 use km_core::settings::{
-    Agent, Appearance, Defaults, Density, NamedTheme, Settings, SettingsError, Sidebar, ThemeMode,
+    Agent, Appearance, Defaults, Density, IconColors, NamedTheme, Settings, SettingsError, Sidebar,
+    ThemeMode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -448,6 +450,10 @@ fn appearance(ui: &mut Ui, appearance: &mut Appearance, usual: &Appearance) {
             .labelled_by(caption.id);
         ui.end_row();
 
+        ui.label("Icon");
+        icon_colors(ui, &mut appearance.icon);
+        ui.end_row();
+
         ui.label("Spacing");
         ui.horizontal(|ui| {
             ui.selectable_value(&mut appearance.density, Density::Comfortable, "Comfortable");
@@ -469,6 +475,27 @@ fn appearance(ui: &mut Ui, appearance: &mut Appearance, usual: &Appearance) {
     if ui.button("Restore default appearance").clicked() {
         appearance.clone_from(usual);
     }
+}
+
+/// The icon in all its colours, to choose from.
+fn icon_colors(ui: &mut Ui, chosen: &mut IconColors) {
+    let size = egui::Vec2::splat(ui.text_style_height(&egui::TextStyle::Body) * 2.0);
+    ui.horizontal(|ui| {
+        for colors in logo::ALL {
+            let name = logo::name(colors);
+            let is_chosen = *chosen == colors;
+            let button = egui::Button::new("").selected(is_chosen);
+            let response = ui.add_sized(size, button).on_hover_text(name);
+            logo::paint(ui.painter(), response.rect.shrink(4.0), colors);
+            response.widget_info(|| {
+                let label = format!("{name} icon");
+                egui::WidgetInfo::selected(egui::Role::Button, true, is_chosen, label)
+            });
+            if response.clicked() {
+                *chosen = colors;
+            }
+        }
+    });
 }
 
 /// Tells whether symbols in the accent colour are easy to see.
