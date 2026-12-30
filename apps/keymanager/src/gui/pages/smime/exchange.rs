@@ -4,7 +4,7 @@ use super::fields::CertificateField;
 use crate::activity;
 use crate::gui::pages::parts::FileField;
 use crate::gui::pages::{Shared, finish_work};
-use crate::gui::widgets::{NewPassphrase, SecretInput, primary_button, text_field};
+use crate::gui::widgets::{NewPassphrase, SecretInput, description, primary_button, text_field};
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable, write_file};
 use crate::smime::{Stored, store};
@@ -82,9 +82,9 @@ impl Exchange {
     /// Returns whether the stored certificates changed.
     pub fn show(&mut self, ui: &mut Ui, certificates: &[Stored], shared: &mut Shared) -> bool {
         let changed = finish_work(&mut self.work, shared);
-        ui.label(
-            "PKCS#12 files hold a certificate and its private key. Their names end in .p12 \
-                  or .pfx.",
+        description(
+            ui,
+            "PKCS#12 files (.p12, .pfx) hold a certificate and its private key.",
         );
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.exports, false, "Import");
@@ -118,7 +118,7 @@ impl Exchange {
         let problem = self.passphrase.problem();
         let is_filled = !self.source.is_empty() && !self.name.trim().is_empty();
         if let (true, Some(problem)) = (is_filled, problem) {
-            ui.label(problem);
+            description(ui, problem);
         }
         let ready = is_filled && problem.is_none() && self.work.is_none();
         if !primary_button(ui, "Import certificate", ready) {
@@ -154,7 +154,7 @@ impl Exchange {
         text_field(ui, "Save as", &mut self.target, "/home/me/work.p12");
         let is_equal = self.new_password.matches(&self.repeat);
         if !is_equal {
-            ui.label("The passwords do not match.");
+            description(ui, "The passwords do not match.");
         }
         let ready = unlocked
             && is_equal

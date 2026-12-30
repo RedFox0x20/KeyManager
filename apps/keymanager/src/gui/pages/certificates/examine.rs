@@ -1,11 +1,14 @@
 //! Shows what is in a certificate from elsewhere, and whether it is good.
 
-use super::{Places, forms::read_names, load, show_outdated, show_parts, show_report};
+use super::{Places, forms::read_names, load, show_parts, show_report};
 use crate::certificates::{certificate_parts, list_parts, request_parts};
 use crate::dates;
 use crate::gui::pages::smime::{WeakChoice, warning};
 use crate::gui::pages::{Shared, parts};
-use crate::gui::widgets::{card, item_title, primary_button, strength_badge, text_field};
+use crate::gui::widgets::{
+    columns, description, dialog, field_width, item_title, labelled, primary_button, section_gap,
+    strength_badge, text_field,
+};
 use crate::gui::worker::Task;
 use crate::messages::printable;
 use crate::smime::certificate_check;
@@ -34,10 +37,10 @@ struct Question {
     usage: Option<Usage>,
 }
 
-pub const TITLE: &str = "Inspect and check";
-
 #[derive(Default)]
 pub struct Examine {
+    /// Whether the dialog is there. What was entered stays when it closes.
+    pub is_open: bool,
     input: parts::Input,
     name: String,
     usage: Option<Usage>,
@@ -75,67 +78,88 @@ impl Examine {
         Ok(names.pop())
     }
 
-    /// Returns a root if the user wants to trust it.
-    pub fn show(
+    /// Shows the dialog if it is open. Returns a root if the user wants to trust
+    /// it.
+    pub fn show(&mut self, ui: &Ui, shared: &mut Shared, places: &Places) -> Option<Certificate> {
+        if !self.is_open {
+            return None;
+        }
+        let width = (ui.ctx().content_rect().width() - 60.0).min(680.0);
+        let (dismissed, (is_closed, root)) = dialog(ui.ctx(), "inspect-dialog", width, |ui| {
+            self.contents(ui, shared, places)
+        });
+        self.is_open = !(dismissed || is_closed);
+        root
+    }
+
+    /// Returns whether to close the dialog, and a root to trust.
+    fn contents(
         &mut self,
         ui: &mut Ui,
         shared: &mut Shared,
         places: &Places,
-    ) -> Option<Certificate> {
-        let mut wanted_root = None;
-        card(ui, TITLE, |ui| {
-            let text = "Shows any certificate, request or revocation list. Certificates are \
-                        checked against your own authorities, and those that you or this \
-                        system trust.";
-            ui.label(RichText::new(text).weak());
-            self.input.show(ui, "Certificate to inspect", shared);
-            text_field(ui, "Has to be valid for", &mut self.name, "Any name");
-            self.show_usage(ui);
-            let wanted = self.wanted();
-            if let Err(problem) = &wanted {
-                ui.label(RichText::new(printable(problem)).weak());
-            }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let ready = !self.input.is_empty() && self.work.is_none() && wanted.is_ok();
-                if primary_button(ui, "Inspect", ready) {
-                    self.start(ui, wanted.ok().flatten(), places);
-                }
-                if self.work.is_some() {
-                    ui.spinner();
-                }
-            });
-            if let Some(findings) = parts::collect(&mut self.work, shared) {
-                self.findings = Some(findings);
-            }
-            // The findings are about the text before, not about a changed one.
-            if self.asked.as_ref() == Some(&self.question())
-                && let Some(findings) = &self.findings
-            {
-                wanted_root = show_findings(ui, findings);
-                if let Some(report) = &findings.report {
-                    self.weak.show(ui, report.needs);
-                }
-            } else if self.work.is_none() {
-                self.weak = WeakChoice::default();
+    ) -> (bool, Option<Certificate>) {
+        ui.heading("Inspect certificate");
+        description(
+            ui,
+            "Certificates are checked against your own authorities, and those that you or this \
+             system trust.",
+        );
+        self.input.show(ui, "Certificate to inspect", shared);
+        columns(ui, 2, 200.0, |ui, index| {
+            if index == 0 {
+                text_field(ui, "Has to be valid for", &mut self.name, "Any name");
+            } else {
+                self.show_usage(ui);
             }
         });
-        wanted_root
+        let wanted = self.wanted();
+        if let Err(problem) = &wanted {
+            description(ui, printable(problem));
+        }
+        let mut is_closed = false;
+        ui.horizontal(|ui| {
+            is_closed = ui.button("Close").clicked();
+            let ready = !self.input.is_empty() && self.work.is_none() && wanted.is_ok();
+            if primary_button(ui, "Inspect", ready) {
+                self.start(ui, wanted.ok().flatten(), places);
+            }
+            if self.work.is_some() {
+                ui.spinner();
+            }
+        });
+        if let Some(findings) = parts::collect(&mut self.work, shared) {
+            self.findings = Some(findings);
+        }
+        let mut wanted_root = None;
+        // The findings are about the text before, not about a changed one.
+        if self.asked.as_ref() == Some(&self.question())
+            && let Some(findings) = &self.findings
+        {
+            section_gap(ui);
+            wanted_root = show_findings(ui, findings);
+            if let Some(report) = &findings.report {
+                self.weak.show(ui, report.needs);
+            }
+        } else if self.work.is_none() {
+            self.weak = WeakChoice::default();
+        }
+        (is_closed, wanted_root)
     }
 
     fn show_usage(&mut self, ui: &mut Ui) {
         let label = |usage: Option<Usage>| usage.map_or("Any use", Usage::label);
-        let caption = ui.label("Has to be good for");
-        ComboBox::from_id_salt("examine-usage")
-            .selected_text(label(self.usage))
-            .width(260.0)
-            .show_ui(ui, |ui| {
-                for usage in std::iter::once(None).chain(Usage::ALL.map(Some)) {
-                    ui.selectable_value(&mut self.usage, usage, label(usage));
-                }
-            })
-            .response
-            .labelled_by(caption.id);
+        labelled(ui, "Has to be good for", |ui| {
+            ComboBox::from_id_salt("examine-usage")
+                .selected_text(label(self.usage))
+                .width(field_width(ui))
+                .show_ui(ui, |ui| {
+                    for usage in std::iter::once(None).chain(Usage::ALL.map(Some)) {
+                        ui.selectable_value(&mut self.usage, usage, label(usage));
+                    }
+                })
+                .response
+        });
     }
 
     fn start(&mut self, ui: &Ui, name: Option<Name>, places: &Places) {
@@ -170,14 +194,13 @@ impl Examine {
 }
 
 fn show_findings(ui: &mut Ui, findings: &Findings) -> Option<Certificate> {
-    ui.add_space(8.0);
     if let Some(problem) = &findings.problem {
         warning(ui, problem);
     }
     let report = findings.report.as_ref();
     let wanted_root = report.and_then(|report| show_report(ui, report));
     for (index, item) in findings.items.iter().enumerate() {
-        ui.add_space(8.0);
+        section_gap(ui);
         let (title, key) = match item {
             Item::Certificate(info) => ("Certificate", Some(&info.key)),
             Item::Request(info) => ("Certificate request", Some(&info.key)),
@@ -200,7 +223,7 @@ fn show_findings(ui: &mut Ui, findings: &Findings) -> Option<Certificate> {
         if let Item::Certificate(info) = item
             && report.is_none_or(|report| report.outdated.is_empty())
         {
-            show_outdated(ui, &info.outdated);
+            parts::warnings(ui, &info.outdated);
         }
         if let Item::RevocationList(info) = item {
             show_revoked(ui, info);

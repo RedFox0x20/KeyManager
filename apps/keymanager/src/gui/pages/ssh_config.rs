@@ -2,10 +2,12 @@
 
 use super::Shared;
 use crate::activity::record;
+use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    card, dialog, diff_lines, icon_button, name_for_screen_readers, page_header, primary_button,
-    text_field,
+    callout, card, columns, description, dialog, diff_lines, field_width, icon_button, labelled,
+    name_for_screen_readers, page_header, primary_button, section_gap, text_field,
 };
+use crate::messages::printable_lines;
 use egui::{RichText, TextEdit, Ui};
 use egui_phosphor::regular as icon;
 use km_ssh::config::{Document, Scope, to_home_manager};
@@ -36,6 +38,8 @@ pub struct Editor {
     typing: Option<usize>,
     new_host: String,
     reviewing: bool,
+    /// Why the last attempt to save failed, until the text changes.
+    problem: Option<String>,
 }
 
 impl Editor {
@@ -51,6 +55,7 @@ impl Editor {
             typing: None,
             new_host: String::new(),
             reviewing: false,
+            problem: None,
         })
     }
 
@@ -84,6 +89,7 @@ impl Editor {
     }
 
     fn remember(&mut self, previous: String) {
+        self.problem = None;
         self.undo.push(previous);
         if self.undo.len() > HISTORY {
             self.undo.remove(0);
@@ -93,6 +99,7 @@ impl Editor {
 
     fn step_back(&mut self) {
         if let Some(text) = self.undo.pop() {
+            self.problem = None;
             self.redo.push(std::mem::replace(&mut self.text, text));
             self.load_fields();
         }
@@ -100,6 +107,7 @@ impl Editor {
 
     fn step_forward(&mut self) {
         if let Some(text) = self.redo.pop() {
+            self.problem = None;
             self.undo.push(std::mem::replace(&mut self.text, text));
             self.load_fields();
         }
@@ -195,7 +203,7 @@ impl SshConfig {
         page_header(
             ui,
             "SSH config",
-            "Changes stay in this window until you save them. Every save makes a dated backup.",
+            "Nothing changes until you save, and every save makes a backup.",
         );
         if std::mem::take(&mut shared.ssh_config_changed) {
             // Edits stay; saving them reports that the file has changed.
@@ -216,7 +224,7 @@ impl SshConfig {
         let reload = match slot.get_or_insert_with(|| Editor::open(path.clone())) {
             Ok(editor) => editor_ui(ui, editor, shared),
             Err(error) => {
-                ui.label(error.as_str());
+                callout(ui, Tone::Error, error);
                 ui.button("Try again").clicked()
             }
         };
@@ -229,28 +237,35 @@ impl SshConfig {
 /// Draws the editor. Returns whether the file should be read again.
 fn editor_ui(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) -> bool {
     let managed = editor.file.is_managed();
-    ui.label(RichText::new(editor.file.path().display().to_string()).monospace());
+    let path = editor.file.path().display().to_string();
+    ui.add(egui::Label::new(RichText::new(path).monospace().weak()).wrap());
     if managed {
-        card(ui, "This file is read-only", |ui| {
-            ui.label(
-                "Another program, such as home-manager, creates it. Copy the options into your Nix \
-                 configuration, or keep hosts in the separate hosts file and include it once.",
-            );
-            copy_nix_button(ui, editor, shared);
-        });
+        callout(
+            ui,
+            Tone::Warning,
+            "This file is read-only. Another program, such as home-manager, creates it. Copy the \
+             options into your Nix configuration, or keep hosts in the separate hosts file and \
+             include it once.",
+        );
+        copy_nix_button(ui, editor, shared);
     }
     if editor.file.path() == shared.paths.ssh_hosts() {
-        ui.label("OpenSSH reads this file only if the main file includes it:");
-        ui.label(RichText::new("Include keymanager.conf").monospace());
-        ui.label(
-            RichText::new("In home-manager: programs.ssh.includes = [ \"keymanager.conf\" ];")
-                .weak(),
+        callout(
+            ui,
+            Tone::Info,
+            "OpenSSH reads this file only if the main file includes it:\n\
+             Include keymanager.conf\n\
+             In home-manager: programs.ssh.includes = [ \"keymanager.conf\" ];",
         );
     }
     let mut reload = false;
     if !managed {
         reload = toolbar(ui, editor, shared);
+        if let Some(problem) = &editor.problem {
+            callout(ui, Tone::Error, problem);
+        }
         host_form(ui, editor, shared);
+        section_gap(ui);
     }
     card(ui, "File contents", |ui| {
         let previous = editor.text.clone();
@@ -266,8 +281,10 @@ fn editor_ui(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) -> bool {
             editor.load_fields();
         }
     });
+    section_gap(ui);
     nix_options(ui, editor);
     if !managed {
+        section_gap(ui);
         history(ui, editor, shared);
     }
     review(ui, editor, shared);
@@ -278,8 +295,7 @@ fn editor_ui(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) -> bool {
 /// edited.
 fn nix_options(ui: &mut Ui, editor: &Editor) {
     card(ui, "home-manager options", |ui| {
-        let caption =
-            ui.label(RichText::new("The file contents above for your Nix configuration.").weak());
+        let caption = description(ui, "The file contents above for your Nix configuration.");
         let options = to_home_manager(&Document::parse(&editor.text));
         ui.add(
             TextEdit::multiline(&mut options.as_str())
@@ -373,27 +389,25 @@ fn host_form(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) {
                 }
             });
         }
-        ui.horizontal(|ui| {
-            text_field(ui, "New host", &mut editor.new_host, "server");
-            if ui.button(format!("{}  Add", icon::PLUS)).clicked() {
-                let name = editor.new_host.trim().to_owned();
-                let added = editor
-                    .apply_fields()
-                    .and_then(|()| editor.edit(|d| d.add_host(&name).map_err(|e| e.to_string())));
-                match added {
-                    Ok(()) => {
-                        editor.select(Some(name));
-                        editor.new_host.clear();
-                    }
-                    Err(error) => shared.notices.error(error),
+        if new_host(ui, editor) {
+            let name = editor.new_host.trim().to_owned();
+            let added = editor
+                .apply_fields()
+                .and_then(|()| editor.edit(|d| d.add_host(&name).map_err(|e| e.to_string())));
+            match added {
+                Ok(()) => {
+                    editor.select(Some(name));
+                    editor.new_host.clear();
                 }
+                Err(error) => shared.notices.error(error),
             }
-        });
+        }
         let Some(host) = editor.host.clone() else {
             return;
         };
         ui.separator();
-        for (index, (_, label, hint)) in FIELDS.into_iter().enumerate() {
+        columns(ui, FIELDS.len(), 250.0, |ui, index| {
+            let (_, label, hint) = FIELDS[index];
             let response = text_field(ui, label, &mut editor.fields[index], hint);
             // `lost_focus` would miss that the user left the page or the file.
             if response.has_focus() {
@@ -404,7 +418,7 @@ fn host_form(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) {
                     shared.notices.error(error);
                 }
             }
-        }
+        });
         if ui
             .button(format!("{}  Remove {host}", icon::TRASH))
             .clicked()
@@ -415,11 +429,30 @@ fn host_form(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) {
     });
 }
 
+/// Field for the name of a new host. Returns whether its button was clicked.
+fn new_host(ui: &mut Ui, editor: &mut Editor) -> bool {
+    let mut is_clicked = false;
+    labelled(ui, "New host", |ui| {
+        ui.horizontal(|ui| {
+            let width = (field_width(ui) - 100.0).clamp(120.0, 260.0);
+            let field = TextEdit::singleline(&mut editor.new_host).hint_text("server");
+            let field = ui.add(field.desired_width(width));
+            is_clicked = ui.button(format!("{}  Add", icon::PLUS)).clicked();
+            field
+        })
+        .inner
+    });
+    is_clicked
+}
+
 fn history(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) {
     ui.collapsing("Backups", |ui| {
         let backups = editor.file.backups();
         if backups.is_empty() {
-            ui.label("There are no backups yet. Saving creates the first one.");
+            description(
+                ui,
+                "There are no backups yet. Saving creates the first one.",
+            );
         }
         for path in backups {
             ui.horizontal(|ui| {
@@ -453,7 +486,10 @@ fn review(ui: &Ui, editor: &mut Editor, shared: &mut Shared) {
     }
     let (dismissed, (cancel, save)) = dialog(ui.ctx(), "review-config", 620.0, |ui| {
         ui.heading("Save these changes?");
-        ui.label("The current file is copied to the backups folder first.");
+        description(
+            ui,
+            "The current file is copied to the backups folder first.",
+        );
         egui::ScrollArea::vertical()
             .max_height(360.0)
             .show(ui, |ui| {
@@ -472,23 +508,29 @@ fn review(ui: &Ui, editor: &mut Editor, shared: &mut Shared) {
     if save {
         editor.reviewing = false;
         let text = editor.text.clone();
-        shared.notices.result(match editor.file.save(&text) {
+        match editor.file.save(&text) {
             Ok(saved) => {
                 let path = editor.file.path().display().to_string();
                 record(&shared.paths, "Changed the SSH configuration", &path);
-                Ok(saved.backup.map_or_else(
+                shared.notices.success(saved.backup.map_or_else(
                     || "Saved.".to_owned(),
                     |path| format!("Saved. Backup: {}", file_name(&path)),
-                ))
+                ));
             }
-            Err(error) => Err(error.to_string()),
-        });
+            // It names the line, which takes longer to correct than a notice
+            // stays.
+            Err(error) => editor.problem = Some(printable_lines(&error.to_string())),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::pages::testing::open;
+    use crate::gui::pages::{Page, Pages};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
 
     const TEXT: &str = "Host a\n  User old\n";
 
@@ -547,6 +589,37 @@ mod tests {
         assert_eq!(editor.text, "Host a\n  User new\n  Port 2222\n");
         assert_eq!(editor.fields[0], "a\"b");
         assert!(editor.has_typed());
+    }
+
+    #[test]
+    fn rejected_text_names_its_line_until_it_changes() {
+        if !km_testkit::have_tools(&["ssh"]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let paths = km_platform::paths::Paths::below(dir.path());
+        std::fs::create_dir(paths.ssh()).unwrap();
+        std::fs::write(paths.ssh_config(), TEXT).unwrap();
+        let mut harness = open(Page::SshConfig, paths.clone());
+        harness.run_steps(3);
+        let editor = |harness: &mut Harness<'static, Pages>, act: &dyn Fn(&mut Editor)| {
+            let Some(Ok(editor)) = &mut harness.state_mut().ssh_config.main else {
+                panic!("the file was not opened");
+            };
+            act(editor);
+        };
+        let wrong = format!("{TEXT}  Nonsense yes\n");
+        editor(&mut harness, &|editor| editor.change(wrong.clone()));
+        harness.run_steps(3);
+        harness.get_by_label_contains("Review and save").click();
+        harness.run_steps(3);
+        harness.get_by_label("Back up and save").click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label_contains("line 3").is_some());
+        assert_eq!(std::fs::read_to_string(paths.ssh_config()).unwrap(), TEXT);
+        editor(&mut harness, &|editor| editor.change(TEXT.to_owned()));
+        harness.run_steps(3);
+        assert!(harness.query_by_label_contains("line 3").is_none());
     }
 
     #[test]

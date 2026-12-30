@@ -6,7 +6,7 @@ use egui::{Key, Modifiers, OutputCommand, Role};
 use egui_kittest::kittest::{NodeT, Queryable};
 use egui_kittest::{Harness, HarnessBuilder};
 use km_core::algorithm::CertAlgorithm;
-use km_core::settings::Settings;
+use km_core::settings::{ListView, Settings};
 use km_platform::paths::Paths;
 use km_testkit::pebble::Pebble;
 use km_testkit::{Sandbox, have_tools};
@@ -39,7 +39,7 @@ impl Window {
                 Pages::new(paths, Settings::default()),
             );
         let mut window = Self { harness, store };
-        window.wait_for_label("Certificate to inspect");
+        window.wait_for_label("  New certificate");
         window
     }
 
@@ -69,6 +69,16 @@ impl Window {
             .query_all_by_label_contains(text)
             .next()
             .is_some()
+    }
+
+    fn has_entry(&self, name: &str) -> bool {
+        let entry = self.harness.query_by_role_and_label(Role::Button, name);
+        entry.is_some()
+    }
+
+    #[track_caller]
+    fn wait_for_entry(&mut self, name: &str) {
+        self.wait(name, |window| window.has_entry(name));
     }
 
     /// Presses the button whose text ends like this, after its symbol.
@@ -112,6 +122,12 @@ impl Window {
         self.harness.run_steps(6);
     }
 
+    /// Opens the dialog that inspects a certificate.
+    fn inspect(&mut self) {
+        self.press("Inspect");
+        self.wait_for_label("Certificate to inspect");
+    }
+
     fn choose(&mut self, label: &str) {
         self.harness.get_by_label(label).click();
         self.harness.run_steps(3);
@@ -130,7 +146,7 @@ impl Window {
         }
         self.press(submit);
         self.wait(name, |window| {
-            window.shows(&format!("  {name}")) && window.stored(name).is_some()
+            window.has_entry(name) && window.stored(name).is_some()
         });
     }
 }
@@ -202,12 +218,14 @@ fn own_authority_issues_and_revokes_a_certificate() {
         w.harness.state().certificates.work.is_none()
     });
     assert!(window.stored("web").unwrap().revoked.is_none());
-    window.wait_for_label("  Revoke");
     window.press("Revoke");
     window.fill("Passphrase of the authority", "one");
     window.press("Revoke");
     window.wait("revoked", |w| w.stored("web").unwrap().revoked.is_some());
     window.wait_for_label("Revoked: ");
+    let entry = window.harness.get_by_role_and_label(Role::Button, "web");
+    let about = entry.accesskit_node().description().unwrap();
+    assert!(about.contains("Revoked"), "{about}");
     window.press("Check");
     window.wait_for_label("NOT valid.");
 }
@@ -220,7 +238,7 @@ fn authorities_of_the_same_name_are_told_apart() {
     let issuer = named_authority(&store, "second");
     manage::create_certificate(&store, &key("web"), Some(&issuer), &template("b.org")).unwrap();
     let mut window = Window::new(&sandbox);
-    window.wait_for_label("  web");
+    window.wait_for_entry("web");
     window.press("web");
     window.press("Revoke");
     window.press("Revoke");
@@ -235,7 +253,7 @@ fn time_until_the_next_list_is_limited() {
     let sandbox = Sandbox::new();
     authority(&Store::new(Paths::below(sandbox.path()).certificates()));
     let mut window = Window::new(&sandbox);
-    window.wait_for_label("  root");
+    window.wait_for_entry("root");
     window.press("root");
     window.press("New revocation list");
     window.fill("Days until the next revocation list", "4294967295");
@@ -249,7 +267,7 @@ fn deleting_a_key_needs_its_name() {
     let sandbox = Sandbox::new();
     authority(&Store::new(Paths::below(sandbox.path()).certificates()));
     let mut window = Window::new(&sandbox);
-    window.wait_for_label("  root");
+    window.wait_for_entry("root");
     window.press("root");
     window.press("Delete");
     window.press("Delete permanently");
@@ -268,7 +286,7 @@ fn request_is_signed_and_its_certificate_added() {
     let request = manage::create_request(&theirs, &key("web"), &asked).unwrap();
     authority(&Store::new(Paths::below(sandbox.path()).certificates()));
     let mut window = Window::new(&sandbox);
-    window.wait_for_label("  root");
+    window.wait_for_entry("root");
     window.press("root");
     window.press("Sign request");
     window.fill("Request", &request);
@@ -294,6 +312,7 @@ fn pasted_certificate_is_shown_and_checked() {
     let issuer = authority(&store);
     let made = manage::create_certificate(&store, &key("web"), Some(&issuer), &template("b.org"));
     let mut window = Window::new(&sandbox);
+    window.inspect();
     window.fill("Certificate to inspect", &made.unwrap().chain);
     window.fill("Has to be valid for", "b.org");
     window.press("Inspect");
@@ -327,6 +346,7 @@ fn sha1_is_accepted_only_for_the_next_check() {
     );
     let old = std::fs::read_to_string(sandbox.path().join("old.pem")).unwrap();
     let mut window = Window::new(&sandbox);
+    window.inspect();
     window.fill("Certificate to inspect", &old);
     let choice = "Accept SHA-1 in the next check, because I know that this is genuine";
     for _ in 0..2 {
@@ -356,7 +376,7 @@ fn order(sandbox: &Sandbox, window: &mut Window, name: &str) -> Option<Pebble> {
     let pair = km_x509::ca::generate_key(CertAlgorithm::EcdsaP256).unwrap();
     let server = issuer.issue(&template("127.0.0.1"), &pair).unwrap();
     let pebble = Pebble::start(sandbox, &server.chain, &pair.serialize_pem());
-    window.press("Order from public authority");
+    window.press("Order");
     // Nobody is contacted before the user names a certificate.
     assert!(window.shows("Let's Encrypt staging"));
     window.choose("Another server");
@@ -486,8 +506,9 @@ fn imported_root_is_trusted_only_after_a_question() {
     window.fill("Certificate", &store.get("root").unwrap().chain);
     window.press("Import");
     window.wait_for_label("it is not trusted yet");
-    window.wait_for_label("  root");
+    window.wait_for_entry("root");
 
+    window.inspect();
     window.fill("Certificate to inspect", &web);
     window.press("Inspect");
     window.wait_for_label("Not trusted.");
@@ -503,16 +524,93 @@ fn imported_root_is_trusted_only_after_a_question() {
     window.press("Trust");
     window.wait_for_label("is trusted now.");
     // The list is read again. The page moves when it is there.
-    window.wait_for_label("  root");
+    window.wait_for_entry("root");
     window.press("Inspect");
     window.wait_for_label("Trusted by you.");
     assert!(!window.shows("Not trusted."));
 
-    let row = window.harness.query_all_by_label_contains("  root").next();
-    row.unwrap().click();
+    window.press("Close");
+    window.press("root");
     window.wait_for_label("You chose to trust it.");
     window.press("Stop trusting it");
     window.wait_for_label("is not trusted any more.");
     window.wait_for_label("you did not choose to trust it");
     assert_eq!(trusted.list().unwrap().len(), 0);
+}
+
+/// Ended on 2025-01-01. Nothing here issues a certificate that has ended already.
+const EXPIRED: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBnzCCAUWgAwIBAgIUGHZu7oVoSfU03Grozm9jiQ+YKK8wCgYIKoZIzj0EAwIw
+GjEYMBYGA1UEAwwPb2xkLmV4YW1wbGUub3JnMB4XDTI0MDEwMTAwMDAwMFoXDTI1
+MDEwMTAwMDAwMFowGjEYMBYGA1UEAwwPb2xkLmV4YW1wbGUub3JnMFkwEwYHKoZI
+zj0CAQYIKoZIzj0DAQcDQgAEKaCnD2WMNWnSXze7pRReVYlVVfrgQljsV/I+6xTu
+WEabnsG2uj5+A+8TQK7bW0kqd1rxQJYfNo9sioKSOInrGKNpMGcwHQYDVR0OBBYE
+FPAyiRFrl/+izMnuI93mCg7vJQSpMB8GA1UdIwQYMBaAFPAyiRFrl/+izMnuI93m
+Cg7vJQSpMBoGA1UdEQQTMBGCD29sZC5leGFtcGxlLm9yZzAJBgNVHRMEAjAAMAoG
+CCqGSM49BAMCA0gAMEUCIQDciVRPeUTBa98JQkDIVJj55AY0/6iNyEkSgHTSdnOO
+kAIgYMYSVj1njMtABZxyMqJPUWBR/osJPXMO+UAy0oQzLiA=
+-----END CERTIFICATE-----
+";
+
+/// Lists of the page, with an authority, a request and a certificate that ended.
+fn listed(view: ListView) -> (Sandbox, Window) {
+    let sandbox = Sandbox::new();
+    let paths = Paths::below(sandbox.path());
+    let store = Store::new(paths.certificates());
+    let issuer = authority(&store);
+    store.add("old", EXPIRED, None, None).unwrap();
+    let mut soon = template("soon.example.org");
+    soon.not_after = now() + 3600;
+    manage::create_certificate(&store, &key("soon"), Some(&issuer), &soon).unwrap();
+    manage::create_request(&store, &key("asked"), &template("c.example.org")).unwrap();
+    let mut window = Window::new(&sandbox);
+    window.harness.state_mut().shared.settings.lists.view = view;
+    window.wait_for_entry("old");
+    (sandbox, window)
+}
+
+#[test]
+fn entries_say_what_needs_attention() {
+    for view in [ListView::List, ListView::Grid] {
+        let (_sandbox, window) = listed(view);
+        let about = |name: &str| {
+            let entry = window.harness.get_by_role_and_label(Role::Button, name);
+            entry.accesskit_node().description().unwrap()
+        };
+        assert!(about("root").contains("Root"), "{}", about("root"));
+        assert!(!about("root").contains("Expire"), "{}", about("root"));
+        assert!(about("old").contains("Expired"), "{}", about("old"));
+        assert!(about("old").contains("No private key"));
+        assert!(about("soon").contains("soon.example.org"));
+        assert!(about("asked").contains("c.example.org"));
+        for title in [
+            "Authorities (1)",
+            "Certificates (2)",
+            "Waiting requests (1)",
+        ] {
+            assert!(window.shows(title), "{title}");
+        }
+    }
+}
+
+#[test]
+fn details_of_an_entry_tell_that_it_expired() {
+    let (_sandbox, mut window) = listed(ListView::Grid);
+    assert!(!window.shows("Its last day was"));
+    window.press("old");
+    window.wait_for_label("Expired. Its last day was");
+    assert!(window.shows("Key and signature"));
+    assert!(window.shows("SHA-256"));
+    window.press("Close details");
+    assert!(!window.shows("SHA-256"));
+}
+
+#[test]
+fn search_leaves_only_what_matches() {
+    let (_sandbox, mut window) = listed(ListView::List);
+    window.fill("Search", "soon.example");
+    assert!(window.has_entry("soon") && !window.has_entry("old"));
+    window.fill("Search", "nothing like this");
+    assert!(window.shows("No certificate matches the search."));
 }

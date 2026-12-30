@@ -5,8 +5,10 @@ use super::forms::{choose_algorithm, read_names};
 use crate::activity;
 use crate::certificates::client;
 use crate::gui::pages::{Shared, parts::FileField};
+use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    NewPassphrase, SecretInput, card, item_title, primary_button, text_field,
+    NewPassphrase, SecretInput, callout, card, columns, description, field_width, item_title,
+    labelled, primary_button, section_gap, text_field,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
@@ -264,32 +266,37 @@ impl Form {
     }
 
     fn show(&mut self, ui: &mut Ui, shared: &Shared) {
+        columns(ui, 2, 340.0, |ui, index| {
+            if index == 0 {
+                self.show_certificate(ui);
+            } else {
+                self.show_server(ui, shared);
+                section_gap(ui);
+                self.show_method(ui);
+            }
+        });
+    }
+
+    fn show_certificate(&mut self, ui: &mut Ui) {
+        item_title(ui, "Certificate");
         text_field(ui, "Name in this list", &mut self.name, "web-server");
         text_field(ui, "Valid for", &mut self.names, "www.example.org");
-        ui.add_space(8.0);
-        self.show_server(ui, shared);
-        ui.add_space(8.0);
-        self.show_method(ui);
-        ui.add_space(8.0);
-        text_field(
-            ui,
-            "Email address for the account",
-            &mut self.contact,
-            "Optional",
-        );
+        let label = "Email address for the account";
+        text_field(ui, label, &mut self.contact, "Optional");
+        section_gap(ui);
+        item_title(ui, "Key");
         let choices = [CertAlgorithm::EcdsaP256, CertAlgorithm::EcdsaP384];
         choose_algorithm(ui, &mut self.algorithm, &choices);
-        ui.label(RichText::new(acme::NOT_POST_QUANTUM).weak());
-        ui.add_space(8.0);
+        description(ui, acme::NOT_POST_QUANTUM);
         self.passphrase.show(ui);
-        ui.label(
-            RichText::new("A timer can renew the certificate only if the key has no passphrase.")
-                .weak(),
+        description(
+            ui,
+            "A timer can renew the certificate only if the key has no passphrase.",
         );
     }
 
     fn show_server(&mut self, ui: &mut Ui, shared: &Shared) {
-        ui.label("Server");
+        item_title(ui, "Server");
         for choice in [
             ServerChoice::Staging,
             ServerChoice::Production,
@@ -306,53 +313,55 @@ impl Form {
     }
 
     fn show_method(&mut self, ui: &mut Ui) {
-        let caption = ui.label("How to prove that the names are yours");
-        ComboBox::from_id_salt("order-method")
-            .selected_text(self.method.label())
-            .width(320.0)
-            .show_ui(ui, |ui| {
-                for choice in [
-                    MethodChoice::Listen,
-                    MethodChoice::Webroot,
-                    MethodChoice::DnsManual,
-                    MethodChoice::DnsHook,
-                ] {
-                    ui.selectable_value(&mut self.method, choice, choice.label());
-                }
-            })
-            .response
-            .labelled_by(caption.id);
+        item_title(ui, "Proof");
+        labelled(ui, "How to prove that the names are yours", |ui| {
+            ComboBox::from_id_salt("order-method")
+                .selected_text(self.method.label())
+                .width(field_width(ui))
+                .show_ui(ui, |ui| {
+                    for choice in [
+                        MethodChoice::Listen,
+                        MethodChoice::Webroot,
+                        MethodChoice::DnsManual,
+                        MethodChoice::DnsHook,
+                    ] {
+                        ui.selectable_value(&mut self.method, choice, choice.label());
+                    }
+                })
+                .response
+        });
         match self.method {
             MethodChoice::Listen => {
-                ui.label(
-                    RichText::new(
-                        "The server connects to port 80 of the name. If you choose another port, \
-                         forward port 80 to it.",
-                    )
-                    .weak(),
+                description(
+                    ui,
+                    "The server connects to port 80 of the name. If you choose another port, \
+                     forward port 80 to it.",
                 );
-                text_field(ui, "Port", &mut self.port, "80");
-                let hint = "All addresses";
-                text_field(ui, "Listen only at", &mut self.listen_at, hint);
+                columns(ui, 2, 160.0, |ui, index| {
+                    if index == 0 {
+                        text_field(ui, "Port", &mut self.port, "80");
+                    } else {
+                        let hint = "All addresses";
+                        text_field(ui, "Listen only at", &mut self.listen_at, hint);
+                    }
+                });
             }
             MethodChoice::Webroot => {
                 let label = "Directory that the web server publishes";
                 text_field(ui, label, &mut self.directory, "/var/www/html");
             }
             MethodChoice::DnsManual => {
-                ui.label(RichText::new("You will see the records in a later step.").weak());
+                description(ui, "You will see the records in a later step.");
             }
             MethodChoice::DnsHook => {
                 let label = "Program";
                 text_field(ui, label, &mut self.program, "/usr/local/bin/dns-hook");
-                let caption = ui.label("Arguments, one per line");
-                ui.add(
-                    TextEdit::multiline(&mut self.arguments)
-                        .desired_rows(2)
-                        .desired_width(320.0),
-                )
-                .labelled_by(caption.id);
-                ui.label(RichText::new("`add` or `remove`, the name and the value follow.").weak());
+                labelled(ui, "Arguments, one per line", |ui| {
+                    let width = field_width(ui);
+                    let field = TextEdit::multiline(&mut self.arguments);
+                    ui.add(field.desired_rows(2).desired_width(width))
+                });
+                description(ui, "`add` or `remove`, the name and the value follow.");
                 let label = "Seconds until all name servers know the records";
                 text_field(ui, label, &mut self.wait, "30");
             }
@@ -450,7 +459,7 @@ impl Running {
     }
 
     fn show_records(&mut self, ui: &mut Ui, shared: &mut Shared) {
-        ui.add_space(4.0);
+        section_gap(ui);
         item_title(ui, "Add these TXT records to your DNS zone");
         for record in &self.records {
             for (label, value) in [("Name", &record.name), ("Value", &record.value)] {
@@ -467,7 +476,10 @@ impl Running {
             }
             ui.add_space(4.0);
         }
-        ui.label("It can take some minutes until all name servers know them.");
+        description(
+            ui,
+            "It can take some minutes until all name servers know them.",
+        );
         ui.horizontal(|ui| {
             let give_up = ui.button("Give up").clicked();
             let ready = primary_button(ui, "The records are in place", true);
@@ -506,8 +518,7 @@ impl Order {
         };
         card(ui, &title, |ui| {
             if let Some(failure) = &self.failure {
-                ui.colored_label(ui.visuals().error_fg_color, printable(failure));
-                ui.add_space(4.0);
+                callout(ui, Tone::Error, &printable(failure));
             }
             match &self.step {
                 Step::Start | Step::Asking(_) => self.show_start(ui, shared, places),
@@ -539,17 +550,16 @@ impl Order {
                 Purpose::Renew(stored, passphrase) => show_renewal(ui, stored, passphrase),
             })
             .inner;
+        section_gap(ui);
         if let Some(server) = &host {
-            ui.add_space(4.0);
             ui.label(format!(
                 "The next step contacts {}.",
                 printable(&server.description())
             ));
         }
         if let Some(problem) = &problem {
-            ui.label(RichText::new(printable(problem)).weak());
+            description(ui, printable(problem));
         }
-        ui.add_space(8.0);
         let mut progress = Progress::Open;
         ui.horizontal(|ui| {
             if ui.button("Cancel").clicked() {
@@ -642,12 +652,10 @@ impl Order {
         } else {
             ui.label(format!("{server} names no terms of service."));
         }
-        ui.add_space(4.0);
         ui.checkbox(accepted, "I accept the terms of service");
         ui.label(format!(
             "The next step creates an account at {server} and orders the certificate."
         ));
-        ui.add_space(8.0);
         let (back, go) = ui
             .horizontal(|ui| {
                 let back = ui.button("Back").clicked();

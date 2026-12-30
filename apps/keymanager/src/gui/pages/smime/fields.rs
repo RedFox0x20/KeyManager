@@ -1,12 +1,12 @@
 //! Choice of a stored certificate, and results of checking.
 
-use crate::gui::theme;
-use crate::gui::widgets::SecretInput;
+use crate::gui::pages::parts::warnings;
+use crate::gui::theme::Tone;
+use crate::gui::widgets::{SecretInput, callout, description, field_width, labelled, loaded};
 use crate::gui::worker::Task;
 use crate::messages::{printable, printable_lines};
 use crate::smime::{Outcome, Report, SHA1_ADVICE, SHORT_RSA_ADVICE, Stored, stored, validity};
-use egui::{ComboBox, RichText, Ui};
-use egui_phosphor::regular as icon;
+use egui::{ComboBox, Ui};
 use km_platform::paths::Paths;
 use km_x509::store::PrivatePart;
 use km_x509::weak::Weak;
@@ -28,25 +28,10 @@ impl CertificateList {
         let task = self.0.get_or_insert_with(|| {
             let paths = paths.clone();
             Task::spawn(ui.ctx(), move || {
-                stored(&paths).map_err(|error| format!("{error:#}"))
+                stored(&paths).map_err(|error| printable_lines(&format!("{error:#}")))
             })
         });
-        task.poll();
-        match task {
-            Task::Running(_) => {
-                ui.spinner();
-                None
-            }
-            Task::Failed => {
-                ui.label("The certificates could not be read.");
-                None
-            }
-            Task::Done(Err(error)) => {
-                ui.label(printable_lines(error));
-                None
-            }
-            Task::Done(Ok(certificates)) => Some(certificates.clone()),
-        }
+        loaded(ui, task, "The certificates could not be read.").cloned()
     }
 }
 
@@ -91,28 +76,31 @@ impl CertificateField {
             self.chosen = first.map(|choice| choice.name.clone());
         }
         if choices.is_empty() && none.is_none() {
-            ui.label("You have no suitable certificate yet. Create one on the page Certificates, or import one.");
+            let text = "You have no suitable certificate yet. Create one on the page \
+                        Certificates, or import one.";
+            callout(ui, Tone::Info, text);
             return false;
         }
-        let caption = ui.label(title);
         let text = find(&self.chosen).map_or_else(
             || none.unwrap_or_default().to_owned(),
             |choice| label(choice),
         );
-        ComboBox::from_id_salt(title)
-            .selected_text(text)
-            .width(420.0)
-            .show_ui(ui, |ui| {
-                if let Some(none) = none {
-                    ui.selectable_value(&mut self.chosen, None, none);
-                }
-                for choice in choices {
-                    let name = Some(choice.name.clone());
-                    ui.selectable_value(&mut self.chosen, name, label(choice));
-                }
-            })
-            .response
-            .labelled_by(caption.id);
+        labelled(ui, title, |ui| {
+            ComboBox::from_id_salt(title)
+                .selected_text(text)
+                .width(field_width(ui))
+                .truncate()
+                .show_ui(ui, |ui| {
+                    if let Some(none) = none {
+                        ui.selectable_value(&mut self.chosen, None, none);
+                    }
+                    for choice in choices {
+                        let name = Some(choice.name.clone());
+                        ui.selectable_value(&mut self.chosen, name, label(choice));
+                    }
+                })
+                .response
+        });
         self.locked =
             find(&self.chosen).is_some_and(|choice| choice.private == PrivatePart::Encrypted);
         true
@@ -164,36 +152,26 @@ impl WeakChoice {
 pub fn reports(ui: &mut Ui, reports: &[Report]) {
     if reports.is_empty() {
         let text = "There is no signature, so anyone could have written this.";
-        ui.colored_label(ui.visuals().warn_fg_color, text);
+        warning(ui, text);
     }
     for report in reports {
-        let visuals = ui.visuals();
-        let (symbol, color) = match report.outcome {
-            Outcome::Trusted => (icon::SEAL_CHECK, visuals.strong_text_color()),
-            Outcome::UnknownSigner => (icon::QUESTION, visuals.warn_fg_color),
-            Outcome::Expired => (icon::CLOCK_COUNTDOWN, visuals.warn_fg_color),
-            Outcome::Invalid => (icon::X_CIRCLE, visuals.error_fg_color),
+        let tone = match report.outcome {
+            Outcome::Trusted => Tone::Good,
+            Outcome::UnknownSigner | Outcome::Expired => Tone::Warning,
+            Outcome::Invalid => Tone::Error,
         };
-        let text = format!("{symbol}  {}", report.summary);
-        ui.label(
-            RichText::new(text)
-                .color(color)
-                .text_style(theme::item_style()),
-        );
+        callout(ui, tone, &report.summary);
         if let Some(warning) = &report.warning {
             self::warning(ui, &format!("Warning: {warning}"));
         }
-        for outdated in &report.outdated {
-            self::warning(ui, &printable(&outdated.to_string()));
-        }
+        warnings(ui, &report.outdated);
         for line in report.facts().lines() {
-            ui.label(RichText::new(line).weak());
+            description(ui, line);
         }
     }
 }
 
 /// Shows a warning that needs attention but stops nothing.
 pub fn warning(ui: &mut Ui, text: &str) {
-    let text = format!("{}  {text}", icon::WARNING);
-    ui.colored_label(ui.visuals().warn_fg_color, text);
+    callout(ui, Tone::Warning, text);
 }

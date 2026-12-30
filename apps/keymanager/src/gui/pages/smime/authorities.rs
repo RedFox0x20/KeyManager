@@ -3,7 +3,10 @@
 use super::fields::warning;
 use crate::gui::pages::parts::FileField;
 use crate::gui::pages::{Shared, finish_work};
-use crate::gui::widgets::{buttons, dialog, item_title};
+use crate::gui::theme::Tone;
+use crate::gui::widgets::{
+    buttons, callout, description, dialog, item_title, loaded, primary_button, section_gap,
+};
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable, printable_lines};
 use crate::smime::{
@@ -66,8 +69,7 @@ impl TrustQuestion {
         let certificate = self.candidate.as_ref()?;
         let (dismissed, (cancel, agreed)) = dialog(ui.ctx(), "trust-authority", 460.0, |ui| {
             ui.heading("Trust this authority?");
-            ui.label(trust_warning(certificate));
-            ui.add_space(4.0);
+            callout(ui, Tone::Warning, &trust_warning(certificate));
             ui.label(format!(
                 "{}, {}",
                 certificate.algorithm,
@@ -120,10 +122,11 @@ impl Trusted {
         if changed {
             self.refresh();
         }
-        let text = "They can vouch for certificates, signers and time servers. Your own \
-                    certificates are trusted without being listed here.";
-        ui.label(RichText::new(text).weak());
+        let text = "They vouch for certificates, signers and time servers. Your own certificates \
+                    need no entry here.";
+        description(ui, text);
         self.show_list(ui, shared);
+        section_gap(ui);
         self.file.show(
             ui,
             "Certificate file of an authority",
@@ -131,10 +134,7 @@ impl Trusted {
             shared,
         );
         let ready = !self.file.is_empty() && self.reading.is_none() && self.work.is_none();
-        if ui
-            .add_enabled(ready, egui::Button::new("Add authority"))
-            .clicked()
-        {
+        if primary_button(ui, "Add authority", ready) {
             let file = self.file.path();
             self.reading = Some(Task::spawn(ui.ctx(), move || read_authority(&file)));
         }
@@ -152,24 +152,11 @@ impl Trusted {
         let task = self.lists.get_or_insert_with(|| {
             let paths = shared.paths.clone();
             Task::spawn(ui.ctx(), move || {
-                read_lists(&paths).map_err(|error| format!("{error:#}"))
+                read_lists(&paths).map_err(|error| printable_lines(&format!("{error:#}")))
             })
         });
-        task.poll();
-        let lists = match task {
-            Task::Done(Ok(lists)) => lists,
-            Task::Done(Err(error)) => {
-                ui.colored_label(ui.visuals().error_fg_color, printable_lines(error));
-                return;
-            }
-            Task::Failed => {
-                ui.label("The list could not be read.");
-                return;
-            }
-            Task::Running(_) => {
-                ui.spinner();
-                return;
-            }
+        let Some(lists) = loaded(ui, task, "The list could not be read.") else {
+            return;
         };
         if let Some(problem) = &lists.problem {
             warning(ui, problem);
@@ -224,14 +211,14 @@ fn section(ui: &mut Ui, id: &str, title: &str, contents: impl FnOnce(&mut Ui)) {
 
 /// Shows an authority with a button. Returns whether that was pressed.
 fn row(ui: &mut Ui, certificate: &Certificate, action: &str, is_idle: bool) -> bool {
-    let is_pressed = ui
-        .horizontal_wrapped(|ui| {
-            item_title(ui, printable(&certificate.name));
-            let about = format!("{}, {}", certificate.algorithm, validity(certificate));
-            ui.label(RichText::new(about).weak());
-            ui.add_enabled(is_idle, egui::Button::new(action)).clicked()
-        })
-        .inner;
-    ui.label(RichText::new(certificate.fingerprint()).weak().monospace());
-    is_pressed
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        item_title(ui, printable(&certificate.name));
+        let about = format!("{}, {}", certificate.algorithm, validity(certificate));
+        description(ui, about);
+        let text = RichText::new(certificate.fingerprint()).weak().monospace();
+        ui.add(egui::Label::new(text).wrap());
+        ui.add_enabled(is_idle, egui::Button::new(action)).clicked()
+    })
+    .inner
 }

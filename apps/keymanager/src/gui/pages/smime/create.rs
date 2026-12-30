@@ -3,7 +3,7 @@
 use super::fields::{CertificateField, label, warning};
 use crate::gui::pages::Shared;
 use crate::gui::pages::parts::{FileField, Input, Source, Subject, collect, output_box};
-use crate::gui::widgets::primary_button;
+use crate::gui::widgets::{item_title, primary_button};
 use crate::gui::worker::Task;
 use crate::messages::{printable_lines, with_extension, write_file};
 use crate::smime::{
@@ -171,7 +171,6 @@ impl Create {
             let text = "Replace the result file if there is one";
             ui.checkbox(&mut self.replace, text);
         }
-        ui.add_space(4.0);
         let signs = self.signer.chosen.is_some();
         let action = match (signs, encrypts) {
             (true, true) => "Sign and encrypt",
@@ -203,7 +202,7 @@ impl Create {
             .retain(|name| certificates.iter().any(|c| c.name == *name));
         let suitable: Vec<_> = certificates.iter().filter(|c| can_receive(c)).collect();
         if !suitable.is_empty() {
-            ui.label("Encrypt for");
+            item_title(ui, "Encrypt for");
         }
         for stored in &suitable {
             let mut chosen = self.recipients.contains(&stored.name);

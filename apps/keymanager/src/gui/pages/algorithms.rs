@@ -1,9 +1,11 @@
 //! Reference of all algorithms, to help the user choose.
 
-use crate::gui::theme;
-use crate::gui::widgets::{card, page_header, strength_badge};
+use crate::gui::theme::{self, Tone};
+use crate::gui::widgets::{
+    badge, card, columns, description, item_title, page_header, strength_badge,
+};
 use crate::new_keys;
-use egui::{RichText, Ui};
+use egui::{Frame, Margin, Ui};
 use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm, Strength};
 use km_core::settings::Defaults;
 
@@ -12,38 +14,57 @@ pub fn show(ui: &mut Ui, defaults: &Defaults) {
         ui,
         "Algorithms",
         "New keys are post-quantum if your other programs support that. Choose a classical \
-             algorithm when the other side does not.",
+         algorithm when the other side does not.",
     );
     macro_rules! section {
-        ($title:literal, $catalogue:ident, $default:expr) => {
-            card(ui, $title, |ui| {
+        ($ui:ident, $title:literal, $catalogue:ident, $default:expr) => {
+            card($ui, $title, |ui| {
+                let default = $default;
                 for a in $catalogue::ALL {
-                    row(ui, a.label(), a.strength(), a.note(), *a == $default);
+                    row(ui, a.label(), a.strength(), a.note(), *a == default);
                 }
-            });
-            ui.add_space(4.0);
+            })
         };
     }
-    section!("SSH keys", SshAlgorithm, new_keys::ssh(defaults).algorithm);
-    section!(
-        "OpenPGP keys",
-        PgpProfile,
-        new_keys::pgp(defaults).algorithm
-    );
-    section!("Certificates", CertAlgorithm, defaults.certificate);
+    columns(ui, 3, 380.0, |ui, index| match index {
+        0 => section!(
+            ui,
+            "SSH keys",
+            SshAlgorithm,
+            new_keys::ssh(defaults).algorithm
+        ),
+        1 => section!(ui, "Certificates", CertAlgorithm, defaults.certificate),
+        _ => section!(
+            ui,
+            "OpenPGP keys",
+            PgpProfile,
+            new_keys::pgp(defaults).algorithm
+        ),
+    });
 }
 
-fn row(ui: &mut Ui, name: &str, strength: Strength, note: &str, default: bool) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(name);
-        strength_badge(ui, strength);
-        if default {
-            ui.label(
-                RichText::new("Default")
-                    .small()
-                    .text_style(theme::item_style()),
-            );
-        }
+/// One algorithm. The one for new keys has a background of its own.
+fn row(ui: &mut Ui, name: &str, strength: Strength, note: &str, is_default: bool) {
+    let mut frame = Frame::new()
+        .inner_margin(Margin::symmetric(12, 8))
+        .corner_radius(ui.visuals().widgets.inactive.corner_radius);
+    if is_default {
+        frame = frame.fill(theme::selected_fill(ui.visuals()));
+    }
+    frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 6.0;
+        item_title(ui, name);
+        // Only the badges decide how high their line is.
+        ui.scope(|ui| {
+            ui.spacing_mut().interact_size.y = 0.0;
+            ui.horizontal_wrapped(|ui| {
+                strength_badge(ui, strength);
+                if is_default {
+                    badge(ui, Tone::Neutral, "Default").on_hover_text("For new keys");
+                }
+            });
+        });
+        description(ui, note);
     });
-    ui.label(RichText::new(note).weak());
 }

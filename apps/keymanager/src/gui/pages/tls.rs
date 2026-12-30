@@ -3,15 +3,16 @@
 use super::parts::{FileField, collect};
 use super::{Page, Shared};
 use crate::certificates::check_server;
+use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    card, item_title, page_header, primary_button, strength_badge, text_field,
+    callout, card, columns, field_width, labelled, page_header, primary_button, section_gap,
+    strength_badge, text_field,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
 use crate::smime::{describe_revocation, validity};
 use anyhow::Result;
 use egui::{ComboBox, Grid, RichText, Ui};
-use egui_phosphor::regular as icon;
 use km_x509::chain::Certificate;
 use km_x509::tls::{Report, Start, Target, WARN_DAYS};
 
@@ -36,17 +37,22 @@ const fn describe(start: Start) -> &'static str {
 fn rows(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, rows: &[(&str, String)]) {
     // The rest of the width, so that long names wrap instead of growing the
     // page.
-    let width = ui.available_width() - 140.0;
-    Grid::new(id).num_columns(2).show(ui, |ui| {
-        for (name, value) in rows {
-            ui.label(RichText::new(*name).weak());
-            ui.scope(|ui| {
-                ui.set_max_width(width);
-                ui.add(egui::Label::new(value.as_str()).wrap());
-            });
-            ui.end_row();
-        }
-    });
+    let labels = 90.0;
+    let gap = ui.spacing().item_spacing.x;
+    let width = (ui.available_width() - labels - gap).max(120.0);
+    let grid = Grid::new(id).num_columns(2).min_col_width(labels);
+    grid.min_row_height(20.0)
+        .spacing([gap, 6.0])
+        .show(ui, |ui| {
+            for (name, value) in rows {
+                ui.label(RichText::new(*name).weak());
+                ui.scope(|ui| {
+                    ui.set_max_width(width);
+                    ui.add(egui::Label::new(value.as_str()).wrap());
+                });
+                ui.end_row();
+            }
+        });
 }
 
 fn show_certificate(ui: &mut Ui, index: usize, certificate: &Certificate) {
@@ -71,23 +77,35 @@ fn show_certificate(ui: &mut Ui, index: usize, certificate: &Certificate) {
         ];
         rows(ui, ("certificate", index), &values);
     });
-    ui.add_space(8.0);
 }
 
 fn show_report(ui: &mut Ui, report: &Report) {
     card(ui, &format!("Result for {}", report.address), |ui| {
         if report.problems.is_empty() {
-            let text = format!("{}  No problems found.", icon::CHECK_CIRCLE);
-            item_title(ui, text);
+            callout(ui, Tone::Good, "No problems found.");
         }
         for problem in &report.problems {
-            let text = format!("{}  {}", icon::X_CIRCLE, printable(problem));
-            ui.colored_label(ui.visuals().error_fg_color, text);
+            callout(ui, Tone::Error, &printable(problem));
         }
         for note in &report.notes {
-            ui.label(format!("{}  {note}", icon::INFO));
+            callout(ui, Tone::Info, note);
         }
-        ui.add_space(4.0);
+    });
+    section_gap(ui);
+    columns(ui, report.chain.len() + 1, 380.0, |ui, index| {
+        match index
+            .checked_sub(1)
+            .and_then(|i| report.chain.get(i).map(|c| (i, c)))
+        {
+            Some((index, certificate)) => show_certificate(ui, index, certificate),
+            None => show_connection(ui, report),
+        }
+    });
+}
+
+fn show_connection(ui: &mut Ui, report: &Report) {
+    card(ui, "Connection", |ui| {
+        strength_badge(ui, report.strength);
         let mut values = vec![
             ("Protocol", report.protocol.clone()),
             ("Cipher", report.cipher.clone()),
@@ -96,12 +114,7 @@ fn show_report(ui: &mut Ui, report: &Report) {
         let revocation = describe_revocation(&report.revocation);
         values.extend(revocation.map(|text| ("Revocation", text)));
         rows(ui, "connection", &values);
-        strength_badge(ui, report.strength);
     });
-    ui.add_space(8.0);
-    for (index, certificate) in report.chain.iter().enumerate() {
-        show_certificate(ui, index, certificate);
-    }
 }
 
 impl Tls {
@@ -116,48 +129,41 @@ impl Tls {
         page_header(
             ui,
             "TLS check",
-            "Look at the certificate and encryption of a server, also when something is wrong.",
+            "Shows the certificate and encryption of a server.",
         );
         if let Some(report) = collect(&mut self.work, shared) {
             self.report = Some(report);
         }
         card(ui, "Server", |ui| self.form(ui, shared, is_requested));
-        ui.add_space(8.0);
         if let Some(report) = &self.report {
+            section_gap(ui);
             show_report(ui, report);
         }
     }
 
     fn form(&mut self, ui: &mut Ui, shared: &Shared, is_requested: bool) {
-        let field = text_field(ui, "Host name", &mut self.server, "example.org:443");
-        if is_requested {
-            field.request_focus();
-        }
-        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let caption = ui.label("Kind of server");
-        ComboBox::from_id_salt("start")
-            .selected_text(describe(self.start))
-            .width(420.0)
-            .show_ui(ui, |ui| {
-                for start in [Start::Direct, Start::Smtp, Start::Imap] {
-                    ui.selectable_value(&mut self.start, start, describe(start));
+        let mut enter = false;
+        columns(ui, 2, 300.0, |ui, index| {
+            if index == 0 {
+                let field = text_field(ui, "Host name", &mut self.server, "example.org:443");
+                if is_requested {
+                    field.request_focus();
                 }
-            })
-            .response
-            .labelled_by(caption.id);
-        self.authority.show(
-            ui,
-            "Trust only this authority",
-            "Empty for the authorities of your system",
-            shared,
-        );
-        self.list.show(
-            ui,
-            "Revocation list",
-            "Optional. Your own authorities need none",
-            shared,
-        );
-        ui.add_space(4.0);
+                enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            } else {
+                self.kind(ui);
+            }
+        });
+        columns(ui, 2, 300.0, |ui, index| {
+            if index == 0 {
+                let hint = "The authorities of your system";
+                self.authority
+                    .show(ui, "Trust only this authority", hint, shared);
+            } else {
+                let hint = "Optional";
+                self.list.show(ui, "Revocation list", hint, shared);
+            }
+        });
         let ready = !self.server.trim().is_empty() && self.work.is_none();
         ui.horizontal(|ui| {
             if primary_button(ui, "Check", ready) || (enter && ready) {
@@ -180,5 +186,90 @@ impl Tls {
                 ui.spinner();
             }
         });
+    }
+
+    fn kind(&mut self, ui: &mut Ui) {
+        labelled(ui, "Kind of server", |ui| {
+            ComboBox::from_id_salt("start")
+                .selected_text(describe(self.start))
+                .width(field_width(ui))
+                .truncate()
+                .show_ui(ui, |ui| {
+                    for start in [Start::Direct, Start::Smtp, Start::Imap] {
+                        ui.selectable_value(&mut self.start, start, describe(start));
+                    }
+                })
+                .response
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::theme::{install_fonts, tone_colors};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use km_core::algorithm::Strength;
+    use km_x509::trust::Revocation;
+
+    /// What the check found, without contacting anyone.
+    fn report(problems: &[&str]) -> Report {
+        Report {
+            address: "example.org:443".to_owned(),
+            protocol: "TLS 1.3".to_owned(),
+            cipher: "AES".to_owned(),
+            key_exchange: "X25519".to_owned(),
+            strength: Strength::Classical,
+            chain: Vec::new(),
+            is_trusted: problems.is_empty(),
+            revocation: Revocation::Unknown,
+            days_left: 90,
+            problems: problems.iter().map(|&text| text.to_owned()).collect(),
+            notes: vec!["The server does not offer TLS 1.3.".to_owned()],
+        }
+    }
+
+    /// Draws a report. Returns the page, and how many messages are good and bad.
+    fn draw(report: Report) -> (Harness<'static>, usize, usize) {
+        let mut harness = Harness::builder()
+            .with_size([900.0, 700.0])
+            .with_context_setup(install_fonts)
+            .build_ui(move |ui| show_report(ui, &report));
+        harness.run_steps(3);
+        let visuals = harness.ctx.global_style().visuals.clone();
+        let count = |tone| {
+            let (_, fill) = tone_colors(tone, &visuals);
+            let shapes = &harness.output().shapes;
+            let is_message = |shape: &&egui::epaint::ClippedShape| {
+                matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == fill
+                    && rect.rect.width() > 400.0)
+            };
+            shapes.iter().filter(is_message).count()
+        };
+        let (good, bad) = (count(Tone::Good), count(Tone::Error));
+        (harness, good, bad)
+    }
+
+    #[test]
+    fn only_a_server_without_problems_is_green() {
+        let (harness, good, bad) = draw(report(&[]));
+        assert!(harness.query_by_label("No problems found.").is_some());
+        assert_eq!((good, bad), (1, 0));
+    }
+
+    #[test]
+    fn every_problem_of_a_server_is_told() {
+        let problems = [
+            "The certificate expired 3 days ago.",
+            "The certificate is not for example.org. It is for other.org.",
+            "The key of the server is too short (1024 bits).",
+        ];
+        let (harness, good, bad) = draw(report(&problems));
+        for problem in problems {
+            assert!(harness.query_by_label(problem).is_some(), "{problem}");
+        }
+        assert!(harness.query_by_label("No problems found.").is_none());
+        assert_eq!((good, bad), (0, 3));
     }
 }

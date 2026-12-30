@@ -7,14 +7,16 @@ use crate::certificates::{
 };
 use crate::dates;
 use crate::gui::pages::{Shared, parts};
+use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, buttons, strength_badge, text_field,
+    Action, NewPassphrase, SecretInput, buttons, callout, columns, description, field_width,
+    item_title, labelled, section_gap, strength_badge, text_field,
 };
 use crate::gui::worker::Task;
 use crate::messages::{printable, write_file};
 use crate::smime::is_untrusted_import;
 use anyhow::{Context as _, Result, bail};
-use egui::{ComboBox, RichText, Ui};
+use egui::{ComboBox, Ui};
 use km_core::algorithm::CertAlgorithm;
 use km_platform::fs::Access;
 use km_x509::inspect::{self, RequestInfo};
@@ -389,22 +391,22 @@ pub fn read_names(text: &str) -> Result<Vec<Name>, String> {
 
 /// A choice of the kind of key, with its strength and a note.
 pub fn choose_algorithm(ui: &mut Ui, chosen: &mut CertAlgorithm, choices: &[CertAlgorithm]) {
-    let caption = ui.label("Algorithm");
-    ComboBox::from_id_salt("certificate-algorithm")
-        .selected_text(chosen.label())
-        .width(260.0)
-        // Enough for all of them, since hardly anyone would scroll here.
-        .height(400.0)
-        .show_ui(ui, |ui| {
-            for algorithm in choices {
-                ui.selectable_value(chosen, *algorithm, algorithm.label());
-            }
-        })
-        .response
-        .labelled_by(caption.id);
+    labelled(ui, "Algorithm", |ui| {
+        ComboBox::from_id_salt("certificate-algorithm")
+            .selected_text(chosen.label())
+            .width(field_width(ui))
+            // Enough for all of them, since hardly anyone would scroll here.
+            .height(400.0)
+            .show_ui(ui, |ui| {
+                for algorithm in choices {
+                    ui.selectable_value(chosen, *algorithm, algorithm.label());
+                }
+            })
+            .response
+    });
     ui.horizontal_wrapped(|ui| {
         strength_badge(ui, chosen.strength());
-        ui.label(RichText::new(chosen.note()).weak());
+        description(ui, chosen.note());
     });
 }
 
@@ -519,7 +521,7 @@ impl Form {
         scrolling(ui, |ui| self.show_fields(ui, all));
         let problem = self.problem(all);
         if let Some(problem) = &problem {
-            ui.label(RichText::new(printable(problem)).weak());
+            description(ui, printable(problem));
         }
         match buttons(ui, self.button(), problem.is_none()) {
             (true, _) => Action::Close,
@@ -532,7 +534,7 @@ impl Form {
         if let Purpose::Sign(_, info) = &self.purpose {
             ui.label("The request holds this. Only the key is taken over as it is.");
             show_parts(ui, "request", &request_parts(info));
-            ui.add_space(8.0);
+            section_gap(ui);
         }
         let hint = match self.purpose {
             Purpose::Authority => "home-authority",
@@ -543,15 +545,26 @@ impl Form {
             Purpose::Authority => {}
             _ => self.show_names(ui),
         }
-        if !matches!(self.purpose, Purpose::Request) {
-            self.show_issuer(ui, all);
-        }
-        if matches!(self.purpose, Purpose::Authority) {
-            self.show_levels(ui);
-        }
-        if !matches!(self.purpose, Purpose::Request) {
-            let hint = "1y, 90d or a date";
-            text_field(ui, "Expires", &mut self.expires, hint);
+        let hint = "1y, 90d or a date";
+        match self.purpose {
+            Purpose::Request => {}
+            Purpose::Authority => {
+                self.show_issuer(ui, all);
+                columns(ui, 2, 200.0, |ui, index| {
+                    if index == 0 {
+                        text_field(ui, "Expires", &mut self.expires, hint);
+                    } else {
+                        self.show_levels(ui);
+                    }
+                });
+            }
+            _ => columns(ui, 2, 200.0, |ui, index| {
+                if index == 0 {
+                    self.show_issuer(ui, all);
+                } else {
+                    text_field(ui, "Expires", &mut self.expires, hint);
+                }
+            }),
         }
         if !matches!(self.purpose, Purpose::Sign(..)) {
             self.show_algorithm(ui);
@@ -588,7 +601,7 @@ impl Form {
             let hint = "The first of the names above";
             text_field(ui, "Name of the owner", &mut self.main_name, hint);
         }
-        ui.label("Used for");
+        item_title(ui, "Used for");
         ui.horizontal_wrapped(|ui| {
             for usage in Usage::ALL {
                 let mut chosen = self.usages.contains(&usage);
@@ -608,23 +621,24 @@ impl Form {
             Purpose::Certificate => Some("Itself, so nobody vouches for it"),
             _ => None,
         };
-        let caption = ui.label("Signed by");
         let before = self.issuer.clone();
         let current = self.issuer.as_deref().or(none).unwrap_or_default();
-        ComboBox::from_id_salt("certificate-issuer")
-            .selected_text(current)
-            .width(260.0)
-            .show_ui(ui, |ui| {
-                if let Some(none) = none {
-                    ui.selectable_value(&mut self.issuer, None, none);
-                }
-                for stored in all.iter().filter(|stored| is_issuer(stored)) {
-                    let name = &stored.entry.name;
-                    ui.selectable_value(&mut self.issuer, Some(name.clone()), name);
-                }
-            })
-            .response
-            .labelled_by(caption.id);
+        let current = current.to_owned();
+        labelled(ui, "Signed by", |ui| {
+            ComboBox::from_id_salt("certificate-issuer")
+                .selected_text(current)
+                .width(field_width(ui))
+                .show_ui(ui, |ui| {
+                    if let Some(none) = none {
+                        ui.selectable_value(&mut self.issuer, None, none);
+                    }
+                    for stored in all.iter().filter(|stored| is_issuer(stored)) {
+                        let name = &stored.entry.name;
+                        ui.selectable_value(&mut self.issuer, Some(name.clone()), name);
+                    }
+                })
+                .response
+        });
         if self.issuer != before {
             self.unlock = SecretInput::default();
             if matches!(self.purpose, Purpose::Authority) {
@@ -656,29 +670,33 @@ impl Form {
             Some(1) => "One level".to_owned(),
             Some(levels) => format!("Up to {levels} levels"),
         };
-        let caption = ui.label("Authorities below it");
         let is_root = self.issuer.is_none();
-        ComboBox::from_id_salt("certificate-levels")
-            .selected_text(label(self.levels))
-            .width(260.0)
-            .show_ui(ui, |ui| {
-                let limits = is_root.then_some(None).into_iter();
-                for levels in limits.chain((0..=3).map(Some)) {
-                    ui.selectable_value(&mut self.levels, levels, label(levels));
-                }
-            })
-            .response
-            .labelled_by(caption.id);
+        labelled(ui, "Authorities below it", |ui| {
+            ComboBox::from_id_salt("certificate-levels")
+                .selected_text(label(self.levels))
+                .width(field_width(ui))
+                .show_ui(ui, |ui| {
+                    let limits = is_root.then_some(None).into_iter();
+                    for levels in limits.chain((0..=3).map(Some)) {
+                        ui.selectable_value(&mut self.levels, levels, label(levels));
+                    }
+                })
+                .response
+        });
     }
 
     fn show_more(&mut self, ui: &mut Ui) {
-        ui.add_space(4.0);
         ui.collapsing("More details", |ui| {
             if !matches!(self.purpose, Purpose::Sign(..)) {
                 text_field(ui, "Name of the owner", &mut self.main_name, "Optional");
             }
-            text_field(ui, "Organization", &mut self.organization, "Optional");
-            text_field(ui, "Country", &mut self.country, "Two letters, optional");
+            columns(ui, 2, 200.0, |ui, index| {
+                if index == 0 {
+                    text_field(ui, "Organization", &mut self.organization, "Optional");
+                } else {
+                    text_field(ui, "Country", &mut self.country, "Two letters, optional");
+                }
+            });
             if self.issuer.is_some() && !matches!(self.purpose, Purpose::Authority) {
                 text_field(
                     ui,
@@ -780,10 +798,10 @@ fn read_request(
                 return Ok((std::mem::take(&mut found.0), found.1.clone()));
             }
             Task::Done(Err(error)) => {
-                ui.colored_label(ui.visuals().error_fg_color, printable(error));
+                callout(ui, Tone::Error, &printable(error));
             }
             Task::Failed => {
-                ui.colored_label(ui.visuals().error_fg_color, "The request cannot be read.");
+                callout(ui, Tone::Error, "The request cannot be read.");
             }
         }
     }
@@ -838,7 +856,7 @@ impl ImportForm {
         scrolling(ui, |ui| self.show_files(ui, shared));
         let problem = self.problem();
         if let Some(problem) = &problem {
-            ui.label(RichText::new(printable(problem)).weak());
+            description(ui, printable(problem));
         }
         match buttons(ui, "Import", problem.is_none()) {
             (true, _) => Action::Close,
@@ -855,7 +873,7 @@ impl ImportForm {
             if !self.key.is_empty() {
                 self.old_passphrase
                     .show(ui, "Passphrase of the key file, if it has one");
-                ui.label(RichText::new("How to store the key here").weak());
+                item_title(ui, "Passphrase for the key here");
                 self.new_passphrase.show(ui);
             }
         }
@@ -920,26 +938,27 @@ fn revoke(
 ) -> Action {
     let [name, chain, authority] = parts;
     ui.heading(format!("Revoke {name}?"));
-    ui.label(format!(
+    let text = format!(
         "This cannot be undone. Others notice it when you publish the new revocation list of \
          {authority}."
-    ));
-    let caption = ui.label("Reason");
-    ComboBox::from_id_salt("certificate-reason")
-        .selected_text(super::sentence(reason.label()))
-        .width(320.0)
-        .show_ui(ui, |ui| {
-            for choice in Reason::ALL {
-                ui.selectable_value(reason, choice, super::sentence(choice.label()));
-            }
-        })
-        .response
-        .labelled_by(caption.id);
+    );
+    callout(ui, Tone::Warning, &text);
+    labelled(ui, "Reason", |ui| {
+        ComboBox::from_id_salt("certificate-reason")
+            .selected_text(super::sentence(reason.label()))
+            .width(field_width(ui))
+            .show_ui(ui, |ui| {
+                for choice in Reason::ALL {
+                    ui.selectable_value(reason, choice, super::sentence(choice.label()));
+                }
+            })
+            .response
+    });
     days_field(ui, days);
     unlock.show(ui);
     let problem = read_days(days).err().or_else(|| unlock.problem());
     if let Some(problem) = &problem {
-        ui.label(RichText::new(problem).weak());
+        description(ui, problem);
     }
     match (buttons(ui, "Revoke", problem.is_none()), read_days(days)) {
         ((true, _), _) => Action::Close,
@@ -974,7 +993,7 @@ fn new_list(
     unlock.show(ui);
     let problem = read_days(days).err().or_else(|| unlock.problem());
     if let Some(problem) = &problem {
-        ui.label(RichText::new(problem).weak());
+        description(ui, problem);
     }
     match (buttons(ui, "Sign list", problem.is_none()), read_days(days)) {
         ((true, _), _) => Action::Close,
@@ -1009,7 +1028,7 @@ fn show_export_choice(
         } else {
             "Keep this file to yourself. Anyone who gets it can use the key."
         };
-        ui.colored_label(ui.visuals().warn_fg_color, warning);
+        callout(ui, Tone::Warning, warning);
     }
 }
 
@@ -1061,7 +1080,7 @@ fn delete(
     places: &Places,
 ) -> Action {
     ui.heading(format!("Delete {name}?"));
-    ui.label(deletion(kind, has_key));
+    callout(ui, Tone::Warning, deletion(kind, has_key));
     let confirmed = !has_key || {
         text_field(ui, "Type the name to confirm", typed, "");
         typed.trim() == name

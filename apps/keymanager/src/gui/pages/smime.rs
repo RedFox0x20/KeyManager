@@ -9,7 +9,7 @@ mod timestamps;
 
 use super::{Page, Shared};
 use crate::gui::commands::{Intent, Request};
-use crate::gui::widgets::{card, page_header, scroll_to_card};
+use crate::gui::widgets::{card, columns, page_header, scroll_to_card};
 pub use authorities::{TrustQuestion, stop_trusting};
 use egui::Ui;
 pub use fields::{CertificateField, CertificateList, WeakChoice, warning};
@@ -63,37 +63,35 @@ impl Smime {
         page_header(
             ui,
             "S/MIME",
-            "Sign and encrypt with certificates, as many companies and mail programs do.",
+            "Signs and encrypts with certificates, for mail and companies.",
         );
         if let Some(request) = shared.take_request(Page::Smime) {
             self.start(ui, &request);
         }
-        let certificates = self.certificates.show(ui, &shared.paths);
-        if let Some(certificates) = &certificates {
-            card(ui, "Sign or encrypt", |ui| {
-                self.create.show(ui, certificates, shared);
-            });
-            ui.add_space(8.0);
-        }
-        card(ui, OPEN, |ui| self.open.show(ui, shared));
-        ui.add_space(8.0);
-        card(ui, TIMESTAMPS, |ui| {
-            self.timestamps.show(ui, shared);
-        });
-        ui.add_space(8.0);
-        card(ui, "Authorities that you trust", |ui| {
-            if self.authorities.show(ui, shared) {
-                self.create.refresh();
-                self.open.refresh();
-            }
-        });
-        ui.add_space(8.0);
-        card(ui, EXCHANGE, |ui| {
-            let certificates = certificates.as_deref().unwrap_or_default();
-            if self.exchange.show(ui, certificates, shared) {
-                self.certificates.refresh();
-                self.open.refresh();
-            }
+        let mut certificates = None;
+        columns(ui, 5, 380.0, |ui, index| match index {
+            0 => card(ui, "Sign or encrypt", |ui| {
+                certificates = self.certificates.show(ui, &shared.paths);
+                // Without them, everything that was chosen would be dropped.
+                if let Some(certificates) = &certificates {
+                    self.create.show(ui, certificates, shared);
+                }
+            }),
+            1 => card(ui, OPEN, |ui| self.open.show(ui, shared)),
+            2 => card(ui, TIMESTAMPS, |ui| self.timestamps.show(ui, shared)),
+            3 => card(ui, EXCHANGE, |ui| {
+                let known = certificates.as_deref().unwrap_or_default();
+                if self.exchange.show(ui, known, shared) {
+                    self.certificates.refresh();
+                    self.open.refresh();
+                }
+            }),
+            _ => card(ui, "Authorities that you trust", |ui| {
+                if self.authorities.show(ui, shared) {
+                    self.create.refresh();
+                    self.open.refresh();
+                }
+            }),
         });
     }
 }

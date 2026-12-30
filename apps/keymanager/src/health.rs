@@ -41,6 +41,13 @@ const NIST_SIGNATURES: &str = "2.16.840.1.101.3.4.3.";
 const NIST_KEY_EXCHANGE: &str = "2.16.840.1.101.3.4.4.";
 const FIRST_PQ_SIGNATURE: u32 = 17;
 
+/// Whether an end is near, but not reached. Something that never lasts long is
+/// near its end only in the last quarter of its time.
+pub fn ends_soon(start: u64, end: u64, now: u64) -> bool {
+    let soon = SOON.min(end.saturating_sub(start) / 4);
+    end > now && end - now <= soon
+}
+
 /// What to say when there is no finding.
 pub const ALL_GOOD: &str = "All keys that were found are in good shape.";
 
@@ -232,8 +239,7 @@ impl Findings<'_> {
         self.add(severity, "weak-algorithm", problem, solution);
     }
 
-    /// Mentions an end that has passed or is near. Something that never lasts
-    /// long is near its end only in the last quarter of its time.
+    /// Mentions an end that has passed or is near.
     fn end(
         &mut self,
         what: &str,
@@ -243,11 +249,10 @@ impl Findings<'_> {
         solution: impl Into<Solution>,
     ) {
         let Some(end) = end else { return };
-        let soon = SOON.min(end.saturating_sub(start) / 4);
         if end <= now {
             let problem = format!("{what} expired; its last day was {}.", last_day(end));
             self.add(Severity::Serious, "expired", problem, solution);
-        } else if end - now <= soon {
+        } else if ends_soon(start, end, now) {
             let problem = format!("{what} expires; its last day is {}.", last_day(end));
             self.add(Severity::Warning, "expires-soon", problem, solution);
         }
@@ -1120,5 +1125,16 @@ mod tests {
         for name in ["2.16.840.1.101.3.4.3.10", "1.2.840.10045.2.1"] {
             assert!(!is_post_quantum(name), "{name}");
         }
+    }
+
+    #[test]
+    fn end_is_near_in_the_last_quarter_or_month() {
+        let year = 365 * DAY;
+        assert!(ends_soon(0, year, year - 30 * DAY));
+        assert!(!ends_soon(0, year, year - 31 * DAY));
+        assert!(ends_soon(0, 8 * DAY, 6 * DAY));
+        assert!(!ends_soon(0, 8 * DAY, 5 * DAY));
+        // What is over is not near its end.
+        assert!(!ends_soon(0, year, year + 1));
     }
 }

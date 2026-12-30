@@ -2,29 +2,28 @@
 
 mod examine;
 mod forms;
+mod list;
 mod order;
 
 use super::smime::{TrustQuestion, WeakChoice, stop_trusting, warning};
 use super::{Page, Shared, finish_work, parts};
-use crate::certificates::{
-    Severity, certificate_parts, is_due, report_lines, request_parts, sentence, state,
-};
+use crate::activity;
+use crate::certificates::{certificate_parts, is_due, report_lines, request_parts, sentence};
+use crate::gui::browser::{Browser, view_switch};
 use crate::gui::commands::{Intent, Request};
-use crate::gui::theme;
+use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, card, dialog as dialog_window, item_text, page_header, primary_button, scroll_to_card,
-    strength_badge,
+    Action, callout, card, description, dialog as dialog_window, follow_focus, item_title, loaded,
+    page_header, primary_button, search_field, section_gap, strength_badge,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable, printable_lines};
 use crate::smime::{authorities, certificate_check, needs_trust, system_authorities};
-use crate::{activity, dates};
 use anyhow::{Context as _, Result};
 use egui::{Grid, RichText, Ui};
 use egui_phosphor::regular as icon;
 use examine::Examine;
 use forms::{Dialog, Purpose};
-use km_core::outdated::Outdated;
 use km_platform::paths::Paths;
 use km_x509::chain::Certificate;
 use km_x509::inspect;
@@ -113,7 +112,8 @@ pub struct Certificates {
     trusted: Vec<Certificate>,
     system: Vec<Certificate>,
     question: TrustQuestion,
-    selected: Option<String>,
+    search: String,
+    browser: Browser,
     checked: Option<Checked>,
     dialog: Option<Dialog>,
     work: Option<Work>,
@@ -135,7 +135,7 @@ impl Certificates {
         page_header(
             ui,
             "Certificates",
-            "Your own authorities, the certificates they issued, and those from public authorities.",
+            "For servers, people and devices, from your own or public authorities.",
         );
         if finish_work(&mut self.work, shared) {
             self.refresh();
@@ -153,7 +153,15 @@ impl Certificates {
             }
         }
         if let Some(order) = &mut self.order {
-            match order.show(ui, shared, &places) {
+            let progress = egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    let progress = order.show(ui, shared, &places);
+                    follow_focus(ui);
+                    progress
+                })
+                .inner;
+            match progress {
                 Progress::Open => {}
                 Progress::Closed => {
                     self.order = None;
@@ -163,7 +171,7 @@ impl Certificates {
                 Progress::Finished(name) => {
                     shared.notices.success(format!("{name} is ready."));
                     self.order = None;
-                    self.selected = Some(name);
+                    self.browser.selected = Some(name);
                     self.refresh();
                 }
             }
@@ -173,25 +181,27 @@ impl Certificates {
         if let Some(all) = &all
             && let Some(request) = self.request.take()
         {
-            self.start(ui, &request, all, shared);
+            self.start(&request, all, shared);
         }
-        self.toolbar(ui, shared, all.as_deref().unwrap_or_default());
-        ui.add_space(4.0);
-        if let Some(all) = &all {
-            self.table(ui, all, shared, &places);
+        let is_there = all.is_some();
+        let all = all.unwrap_or_default();
+        self.toolbar(ui, shared, &all);
+        if is_there {
+            self.entries(ui, &all, shared, &places);
+        } else if let Some(list) = &mut self.list {
+            loaded(ui, list, "The certificates could not be read.");
         }
-        ui.add_space(12.0);
         if let Some(root) = self.examine.show(ui, shared, &places) {
             self.question.ask(root);
         }
         if let Some(work) = self.question.show(ui, &places.paths) {
             self.work = Some(work);
         }
-        self.dialog(ui, all.as_deref().unwrap_or_default(), shared, &places);
+        self.dialog(ui, &all, shared, &places);
     }
 
     /// Does what was started elsewhere, or by dropping a file on the window.
-    fn start(&mut self, ui: &Ui, request: &Request, all: &[Stored], shared: &Shared) {
+    fn start(&mut self, request: &Request, all: &[Stored], shared: &Shared) {
         let algorithm = shared.settings.defaults.certificate;
         match request.intent {
             Intent::NewCertificate => {
@@ -208,17 +218,18 @@ impl Certificates {
                 if let Some(path) = &request.file {
                     self.examine.choose(path);
                 }
-                scroll_to_card(ui, examine::TITLE);
+                self.examine.is_open = true;
             }
         }
     }
 
     /// Returns the stored certificates once they are there.
-    fn load_list(&mut self, ui: &mut Ui, places: &Places) -> Option<Vec<Stored>> {
+    fn load_list(&mut self, ui: &Ui, places: &Places) -> Option<Vec<Stored>> {
         let list = self.list.get_or_insert_with(|| {
             let places = places.clone();
             Task::spawn(ui.ctx(), move || {
-                let all = manage::list(&places.store).map_err(|e| e.to_string())?;
+                let all = manage::list(&places.store)
+                    .map_err(|error| printable_lines(&error.to_string()))?;
                 // A check reports a damaged list. It should not hide everything.
                 let lists = authorities(&places.paths);
                 let trusted = lists.list().unwrap_or_default();
@@ -233,28 +244,15 @@ impl Certificates {
             })
         });
         list.poll();
-        match list {
-            Task::Running(_) => {
-                ui.spinner();
-                None
-            }
-            Task::Failed => {
-                ui.label("The certificates could not be read.");
-                None
-            }
-            Task::Done(Err(error)) => {
-                ui.label(printable_lines(error));
-                None
-            }
-            Task::Done(Ok(listing)) => {
-                self.trusted.clone_from(&listing.trusted);
-                self.system.clone_from(&listing.system);
-                Some(listing.all.clone())
-            }
-        }
+        let Task::Done(Ok(listing)) = list else {
+            return None;
+        };
+        self.trusted.clone_from(&listing.trusted);
+        self.system.clone_from(&listing.system);
+        Some(listing.all.clone())
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, shared: &Shared, all: &[Stored]) {
+    fn toolbar(&mut self, ui: &mut Ui, shared: &mut Shared, all: &[Stored]) {
         let algorithm = shared.settings.defaults.certificate;
         ui.horizontal_wrapped(|ui| {
             if primary_button(ui, format!("{}  New certificate", icon::PLUS), true) {
@@ -267,22 +265,31 @@ impl Certificates {
             if button(icon::PAPER_PLANE_TILT, "New request") {
                 self.dialog = Some(Dialog::create(Purpose::Request, algorithm, all));
             }
-            if button(icon::GLOBE, "Order from public authority") {
-                self.order = Some(Order::new());
-            }
             if button(icon::DOWNLOAD_SIMPLE, "Import") {
                 self.dialog = Some(Dialog::import(None, None));
             }
+            if button(icon::MAGNIFYING_GLASS, "Inspect") {
+                self.examine.is_open = true;
+            }
+            let order = ui
+                .button(format!("{}  Order", icon::GLOBE))
+                .on_hover_text("From a public authority, such as Let's Encrypt");
+            if order.clicked() {
+                self.order = Some(Order::new());
+            }
+            let mut button = |symbol, label| ui.button(format!("{symbol}  {label}")).clicked();
             if button(icon::ARROWS_CLOCKWISE, "Refresh") {
                 self.refresh();
             }
+            search_field(ui, &mut self.search);
+            view_switch(ui, &mut shared.settings.lists.view);
             if self.work.is_some() {
                 ui.spinner();
             }
         });
     }
 
-    fn table(&mut self, ui: &mut Ui, all: &[Stored], shared: &mut Shared, places: &Places) {
+    fn entries(&mut self, ui: &mut Ui, all: &[Stored], shared: &mut Shared, places: &Places) {
         if all.is_empty() {
             card(ui, "No certificates yet", |ui| {
                 ui.label(
@@ -298,26 +305,24 @@ impl Certificates {
                 1 => "One certificate should be renewed now.".to_owned(),
                 _ => format!("{due} certificates should be renewed now."),
             };
-            ui.colored_label(ui.visuals().warn_fg_color, text);
+            callout(ui, Tone::Warning, &text);
         }
-        for (title, kind) in [
-            ("Authorities", Kind::Authority),
-            ("Certificates", Kind::Certificate),
-            ("Requests that wait for a certificate", Kind::Request),
-            ("Damaged", Kind::Unreadable),
-        ] {
-            if all.iter().all(|stored| stored.kind != kind) {
-                continue;
-            }
-            ui.add_space(4.0);
-            ui.label(RichText::new(title).weak());
-            for stored in all.iter().filter(|stored| stored.kind == kind) {
-                self.row(ui, stored, all, shared, places);
-            }
+        let groups = list::groups(all, &self.search.to_lowercase());
+        if groups.iter().all(|group| group.entries.is_empty()) {
+            description(ui, "No certificate matches the search.");
+            return;
         }
+        let view = shared.settings.lists.view;
+        let mut browser = std::mem::take(&mut self.browser);
+        browser.show(ui, view, &groups, |ui, name| {
+            if let Some(stored) = all.iter().find(|stored| stored.entry.name == name) {
+                self.details(ui, stored, all, shared, places);
+            }
+        });
+        self.browser = browser;
     }
 
-    fn row(
+    fn details(
         &mut self,
         ui: &mut Ui,
         stored: &Stored,
@@ -325,29 +330,36 @@ impl Certificates {
         shared: &mut Shared,
         places: &Places,
     ) {
-        let name = &stored.entry.name;
-        let open = self.selected.as_ref() == Some(name);
-        ui.horizontal_wrapped(|ui| {
-            let arrow = if open {
-                icon::CARET_DOWN
-            } else {
-                icon::CARET_RIGHT
-            };
-            let label = item_text(format!("{arrow}  {name}"));
-            if ui.selectable_label(open, label).clicked() {
-                self.selected = (!open).then(|| name.clone());
-            }
-            summary(ui, stored, all);
-        });
-        if open {
-            card(ui, name, |ui| {
-                details(ui, stored);
-                self.show_trust(ui, stored, places);
-                self.show_check(ui, name, shared);
-                ui.add_space(4.0);
-                self.actions(ui, stored, all, shared, places);
+        if let Some(key) = list::key(stored) {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(strength) = key.strength {
+                    strength_badge(ui, strength);
+                }
+                ui.label(&key.name);
             });
         }
+        show_problems(ui, stored, all);
+        self.actions(ui, stored, places);
+        self.show_check(ui, &stored.entry.name, shared);
+        if let Some(info) = &stored.certificate {
+            let mut rest = certificate_parts(info);
+            for (title, labels) in PARTS {
+                let is_part =
+                    |(label, _): &(&str, String)| labels.is_empty() || labels.contains(label);
+                let (parts, others) = rest.into_iter().partition::<Vec<_>, _>(is_part);
+                rest = others;
+                section_gap(ui);
+                item_title(ui, title);
+                show_parts(ui, title, &parts);
+            }
+        } else if let Some(info) = &stored.request {
+            section_gap(ui);
+            item_title(ui, "Request");
+            show_parts(ui, "request", &request_parts(info));
+        }
+        show_order(ui, stored);
+        self.show_trust(ui, stored, places);
+        self.removal(ui, stored, all, shared, places);
     }
 
     fn show_check(&mut self, ui: &mut Ui, name: &str, shared: &mut Shared) {
@@ -361,7 +373,6 @@ impl Certificates {
             ui.spinner();
         }
         if let Some((report, problem)) = &checked.report {
-            ui.add_space(4.0);
             if let Some(problem) = problem {
                 warning(ui, problem);
             }
@@ -378,9 +389,14 @@ impl Certificates {
             return;
         }
         let is_idle = self.work.is_none();
+        let title = |ui: &mut Ui| {
+            section_gap(ui);
+            item_title(ui, "Trust");
+        };
         let button = |ui: &mut Ui, label| ui.add_enabled(is_idle, egui::Button::new(label));
         let counts = |list: &[Certificate]| needs_trust(&stored.entry, list);
         if let Some(certificate) = counts(&self.trusted).and_then(|_| counts(&self.system)) {
+            title(ui);
             ui.label("It signed itself, and you did not choose to trust it.");
             if button(ui, "Trust it").clicked() {
                 self.question.ask(certificate);
@@ -388,11 +404,13 @@ impl Certificates {
         } else if let Some(certificate) = listed(stored, &self.system)
             && listed(stored, &self.trusted).is_none()
         {
+            title(ui);
             ui.label("This system trusts it.");
             if button(ui, "Stop trusting it").clicked() {
                 self.work = Some(stop_trusting(ui, &places.paths, certificate));
             }
         } else if let Some(certificate) = listed(stored, &self.trusted) {
+            title(ui);
             ui.label("You chose to trust it.");
             if button(ui, "Stop trusting it").clicked() {
                 self.work = Some(stop_trusting(ui, &places.paths, certificate));
@@ -400,14 +418,7 @@ impl Certificates {
         }
     }
 
-    fn actions(
-        &mut self,
-        ui: &mut Ui,
-        stored: &Stored,
-        all: &[Stored],
-        shared: &mut Shared,
-        places: &Places,
-    ) {
+    fn actions(&mut self, ui: &mut Ui, stored: &Stored, places: &Places) {
         let mut next = None;
         let ctx = ui.ctx().clone();
         ui.horizontal_wrapped(|ui| {
@@ -435,17 +446,8 @@ impl Certificates {
                     next = Some(Dialog::revocation_list(stored));
                 }
             }
-            if is_revocable(stored, all) && button(icon::PROHIBIT, "Revoke") {
-                match revoke(stored, all, &places.store) {
-                    Ok(dialog) => next = Some(dialog),
-                    Err(error) => shared.notices.error(format!("{error:#}")),
-                }
-            }
             if stored.kind != Kind::Unreadable && button(icon::FLOPPY_DISK, "Export") {
                 next = Some(Dialog::export(stored));
-            }
-            if button(icon::TRASH, "Delete") {
-                next = Some(Dialog::delete(stored));
             }
         });
         if next.is_some() {
@@ -453,11 +455,36 @@ impl Certificates {
         }
     }
 
+    /// The actions that cannot be undone, apart from the others.
+    fn removal(
+        &mut self,
+        ui: &mut Ui,
+        stored: &Stored,
+        all: &[Stored],
+        shared: &mut Shared,
+        places: &Places,
+    ) {
+        section_gap(ui);
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            let mut button = |symbol, label| ui.button(format!("{symbol}  {label}")).clicked();
+            if is_revocable(stored, all) && button(icon::PROHIBIT, "Revoke") {
+                match revoke(stored, all, &places.store) {
+                    Ok(dialog) => self.dialog = Some(dialog),
+                    Err(error) => shared.notices.error(format!("{error:#}")),
+                }
+            }
+            if button(icon::TRASH, "Delete") {
+                self.dialog = Some(Dialog::delete(stored));
+            }
+        });
+    }
+
     fn dialog(&mut self, ui: &Ui, all: &[Stored], shared: &mut Shared, places: &Places) {
         let Some(dialog) = &mut self.dialog else {
             return;
         };
-        let (dismissed, action) = dialog_window(ui.ctx(), "certificate-dialog", 540.0, |ui| {
+        let (dismissed, action) = dialog_window(ui.ctx(), "certificate-dialog", 480.0, |ui| {
             dialog.show(ui, all, shared, places)
         });
         match action {
@@ -503,60 +530,50 @@ fn revoke(stored: &Stored, all: &[Stored], store: &Store) -> Result<Dialog> {
     Ok(Dialog::revoke(stored, authority))
 }
 
-/// What matters most, beside the name.
-fn summary(ui: &mut Ui, stored: &Stored, all: &[Stored]) {
-    let key = match (&stored.certificate, &stored.request) {
-        (Some(info), _) => Some(&info.key),
-        (None, Some(info)) => Some(&info.key),
-        _ => None,
-    };
-    if let Some(strength) = key.and_then(|key| key.strength) {
-        strength_badge(ui, strength);
+/// What a certificate says, by topic. The last one gets everything else.
+const PARTS: [(&str, &[&str]); 3] = [
+    (
+        "Identity",
+        &["Owner", "Valid for", "Issuer", "Authority", "Used for"],
+    ),
+    ("Validity", &["Valid from", "Valid until", "Revocations"]),
+    ("Key and signature", &[]),
+];
+
+/// Everything about a certificate that the user should do something about.
+fn show_problems(ui: &mut Ui, stored: &Stored, all: &[Stored]) {
+    if stored.certificate.is_none() && stored.request.is_none() {
+        let text = "The files of this certificate are damaged or incomplete.";
+        callout(ui, Tone::Error, text);
+    } else if let Some(problem) = list::problem(stored, all) {
+        callout(ui, problem.tone, &printable(&problem.explanation));
     }
-    let (symbol, hint) = match stored.entry.private {
-        PrivatePart::Encrypted => (icon::LOCK_KEY, "The key is protected by a passphrase"),
-        PrivatePart::Unencrypted => (icon::LOCK_KEY_OPEN, "The key has no passphrase"),
-        PrivatePart::Missing => (icon::USER, "The private key is not here"),
-    };
-    ui.label(symbol).on_hover_text(hint);
     if let Some(info) = &stored.certificate {
-        let state = state(stored, all);
-        let color = match state.severity {
-            Severity::Fine => {
-                let text = format!("until {}", dates::format(info.not_after));
-                ui.label(RichText::new(text).weak());
-                return;
-            }
-            Severity::Attention => ui.visuals().warn_fg_color,
-            Severity::Bad => ui.visuals().error_fg_color,
-        };
-        ui.colored_label(color, sentence(&state.text));
+        parts::warnings(ui, &info.outdated);
+    }
+    if stored.entry.private == PrivatePart::Unencrypted {
+        let text = "The key has no passphrase. Anyone who copies the file can use it.";
+        callout(ui, Tone::Warning, text);
     }
 }
 
-fn details(ui: &mut Ui, stored: &Stored) {
-    if let Some(info) = &stored.certificate {
-        show_parts(ui, &stored.entry.name, &certificate_parts(info));
-        show_outdated(ui, &info.outdated);
-    } else if let Some(info) = &stored.request {
-        show_parts(ui, &stored.entry.name, &request_parts(info));
+/// Where a certificate was ordered, and whether it can be renewed by itself.
+fn show_order(ui: &mut Ui, stored: &Stored) {
+    let Some(order) = &stored.order else {
+        return;
+    };
+    section_gap(ui);
+    item_title(ui, "Renewal");
+    ui.label(format!(
+        "Ordered from {}.",
+        printable(&order.server.description())
+    ));
+    let text = if stored.entry.private == PrivatePart::Unencrypted {
+        "A timer can renew it with `keymanager cert acme renew --batch`."
     } else {
-        ui.label("The files of this certificate are damaged or incomplete.");
-    }
-    if stored.entry.private == PrivatePart::Unencrypted {
-        ui.label("The key has no passphrase. Anyone who copies the file can use it.");
-    }
-    if let Some(order) = &stored.order {
-        ui.label(format!(
-            "Ordered from {}.",
-            printable(&order.server.description())
-        ));
-        ui.label(if stored.entry.private == PrivatePart::Unencrypted {
-            "A timer can renew it with `keymanager cert acme renew --batch`."
-        } else {
-            "The key has a passphrase, so a timer cannot renew the certificate."
-        });
-    }
+        "The key has a passphrase, so a timer cannot renew the certificate."
+    };
+    description(ui, text);
 }
 
 /// Shows the fields of a long form. They scroll if the window is too small, so
@@ -573,10 +590,15 @@ fn scrolling(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
 
 /// Shows labels and values, without the empty ones.
 fn show_parts(ui: &mut Ui, id: &str, parts: &[(&str, String)]) {
-    let width = (ui.available_width() - 130.0).max(200.0);
+    // The same for every part, so that the values are below each other.
+    let labels = 90.0;
+    let gap = ui.spacing().item_spacing.x;
+    let width = (ui.available_width() - labels - gap).max(120.0);
     Grid::new(("certificate-parts", id))
         .num_columns(2)
         .min_row_height(20.0)
+        .min_col_width(labels)
+        .spacing([gap, 6.0])
         .max_col_width(width)
         .show(ui, |ui| {
             for (label, value) in parts.iter().filter(|(_, value)| !value.is_empty()) {
@@ -591,33 +613,20 @@ fn show_parts(ui: &mut Ui, id: &str, parts: &[(&str, String)]) {
         });
 }
 
-/// Warns about what should be replaced.
-fn show_outdated(ui: &mut Ui, found: &[Outdated]) {
-    for outdated in found {
-        warning(ui, &printable(&outdated.to_string()));
-    }
-}
-
 /// Shows the result of a check, and every certificate on the way. Returns the
 /// root if the user wants to trust it.
 fn show_report(ui: &mut Ui, report: &Report) -> Option<Certificate> {
-    let visuals = ui.visuals();
-    let (symbol, color) = match report.outcome() {
-        Outcome::Trusted => (icon::SEAL_CHECK, visuals.strong_text_color()),
-        Outcome::UnknownAuthority => (icon::QUESTION, visuals.warn_fg_color),
-        Outcome::Invalid => (icon::X_CIRCLE, visuals.error_fg_color),
+    let tone = match report.outcome() {
+        Outcome::Trusted => Tone::Good,
+        Outcome::UnknownAuthority => Tone::Warning,
+        Outcome::Invalid => Tone::Error,
     };
     let mut lines = report_lines(report).into_iter();
-    let verdict = lines.next().unwrap_or_default();
-    ui.label(
-        RichText::new(format!("{symbol}  {verdict}"))
-            .color(color)
-            .text_style(theme::item_style()),
-    );
+    callout(ui, tone, &lines.next().unwrap_or_default());
     for line in lines {
-        ui.label(RichText::new(line.trim()).weak());
+        description(ui, line.trim());
     }
-    show_outdated(ui, &report.outdated);
+    parts::warnings(ui, &report.outdated);
     if report.distrusted.is_some() {
         ui.label("You can trust it again on the page S/MIME.");
     }

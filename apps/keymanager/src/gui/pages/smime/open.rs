@@ -3,10 +3,11 @@
 use super::fields::{WeakChoice, reports, warning};
 use crate::activity;
 use crate::gui::pages::Shared;
-use crate::gui::pages::parts::{FileField, Input, Source, Subject, collect, output_box};
-use crate::gui::widgets::{SecretInput, primary_button};
+use crate::gui::pages::parts::{FileField, Input, Source, Subject, collect, output_box, warnings};
+use crate::gui::theme::Tone;
+use crate::gui::widgets::{SecretInput, callout, primary_button, section_gap};
 use crate::gui::worker::Task;
-use crate::messages::{printable, printable_lines, write_file};
+use crate::messages::{printable_lines, write_file};
 use crate::smime::{
     Checked, NO_PROTECTION, Report, Sealed, Stored, forged, trusted, verify, verify_or_read,
     without_extension,
@@ -208,11 +209,11 @@ impl Open {
         let need = match &self.need {
             Some((_, Task::Done(Ok(need)))) => need,
             Some((_, Task::Done(Err(error)))) => {
-                ui.colored_label(ui.visuals().warn_fg_color, printable_lines(error));
+                warning(ui, &printable_lines(error));
                 return;
             }
             Some((_, Task::Failed)) => {
-                ui.label("The message could not be read.");
+                callout(ui, Tone::Error, "The message could not be read.");
                 return;
             }
             _ => {
@@ -230,7 +231,6 @@ impl Open {
                     self.data
                         .show(ui, "Signed file, if it is separate", &hint, shared);
                 }
-                ui.add_space(4.0);
                 self.weak.show(ui, needs(self.opened.as_ref()));
                 primary_button(ui, "Check", idle)
             }
@@ -245,7 +245,6 @@ impl Open {
                     let text = "Replace the decrypted file if there is one";
                     ui.checkbox(&mut self.replace, text);
                 }
-                ui.add_space(4.0);
                 self.weak.show(ui, needs(self.opened.as_ref()));
                 let ready = idle && (!locked || !self.passphrase.is_empty());
                 primary_button(ui, "Decrypt", ready)
@@ -308,14 +307,12 @@ impl Open {
 
     fn show_result(&self, ui: &mut Ui, shared: &mut Shared) {
         let Some(opened) = &self.opened else { return };
-        ui.add_space(8.0);
+        section_gap(ui);
         reports(ui, opened.reports.as_deref().unwrap_or_default());
         if let Some(problem) = &opened.system_problem {
             warning(ui, problem);
         }
-        for outdated in &opened.outdated {
-            warning(ui, &printable(&outdated.to_string()));
-        }
+        warnings(ui, &opened.outdated);
         if opened.is_unprotected {
             warning(ui, NO_PROTECTION);
         }

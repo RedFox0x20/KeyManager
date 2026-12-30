@@ -5,7 +5,7 @@ use crate::activity;
 use crate::gui::detect::FileKind;
 use crate::gui::pages::Shared;
 use crate::gui::pages::parts::{FileField, collect};
-use crate::gui::widgets::{primary_button, text_field};
+use crate::gui::widgets::{description, primary_button, section_gap, text_field};
 use crate::gui::worker::Task;
 use crate::messages::{with_extension, write_file};
 use crate::smime::{
@@ -30,6 +30,8 @@ struct Done {
 
 #[derive(Default)]
 pub struct Timestamps {
+    /// Whether to check a timestamp and not to get one.
+    checks: bool,
     file: FileField,
     server: String,
     timestamp: FileField,
@@ -86,6 +88,7 @@ impl Timestamps {
     /// Takes a timestamp, or a file that needs one.
     pub fn choose(&mut self, path: &Path) {
         let is_timestamp = FileKind::of_file(path).is_ok_and(|kind| kind == FileKind::Timestamp);
+        self.checks = is_timestamp;
         if !is_timestamp {
             self.file.path = path.display().to_string();
             self.timestamp.path.clear();
@@ -109,49 +112,16 @@ impl Timestamps {
         if let Some(done) = collect(&mut self.work, shared) {
             self.done = Some(done);
         }
-        let hint = "Type a path, or choose a file";
-        self.file.show(ui, "File to prove", hint, shared);
-        let hint = "http://timestamp.example.org";
-        text_field(ui, "Time server", &mut self.server, hint);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Suggestions:");
-            for (name, address) in SERVERS {
-                if ui.button(*name).on_hover_text(*address).clicked() {
-                    (*address).clone_into(&mut self.server);
-                }
-            }
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.checks, false, "New timestamp");
+            ui.selectable_value(&mut self.checks, true, "Existing timestamp");
         });
-        ui.label(
-            egui::RichText::new(
-                "The server receives only a hash of the file, and signs it with the time.",
-            )
-            .weak(),
-        );
-        let idle = self.work.is_none();
-        let ready = idle && !self.file.is_empty() && !self.server.trim().is_empty();
-        if primary_button(ui, "Get a timestamp", ready) {
-            let (paths, file) = (shared.paths.clone(), self.file.path());
-            let server = self.server.trim().to_owned();
-            self.start(Task::spawn(ui.ctx(), move || {
-                obtain(&paths, &file, &server)
-            }));
+        if self.checks {
+            self.show_check(ui, shared);
+        } else {
+            self.show_request(ui, shared);
         }
-        ui.add_space(8.0);
-        let hint = "A file that ends in .tsr";
-        self.timestamp.show(ui, "Timestamp to check", hint, shared);
-        if let Some(done) = &self.done {
-            self.weak.show(ui, done.report.needs);
-        }
-        let ready = idle && !self.timestamp.is_empty();
-        if primary_button(ui, "Check the timestamp", ready) {
-            let (paths, timestamp) = (shared.paths.clone(), self.timestamp.path());
-            let file = (!self.file.is_empty()).then(|| self.file.path());
-            let accepted = self.weak.take();
-            self.start(Task::spawn(ui.ctx(), move || {
-                check(&paths, &timestamp, file, accepted)
-            }));
-        }
-        if !idle {
+        if self.work.is_some() {
             ui.spinner();
         }
         if self.subject != self.subject() {
@@ -160,7 +130,7 @@ impl Timestamps {
             self.weak = WeakChoice::default();
         }
         if let Some(done) = &self.done {
-            ui.add_space(8.0);
+            section_gap(ui);
             reports(ui, std::slice::from_ref(&done.report));
             if let Some(problem) = &done.system_problem {
                 warning(ui, problem);
@@ -171,6 +141,54 @@ impl Timestamps {
                     file.display()
                 ));
             }
+        }
+    }
+
+    fn show_request(&mut self, ui: &mut Ui, shared: &Shared) {
+        let hint = "Type a path, or choose a file";
+        self.file.show(ui, "File to prove", hint, shared);
+        let hint = "http://timestamp.example.org";
+        text_field(ui, "Time server", &mut self.server, hint);
+        ui.horizontal_wrapped(|ui| {
+            for (name, address) in SERVERS {
+                if ui.button(*name).on_hover_text(*address).clicked() {
+                    (*address).clone_into(&mut self.server);
+                }
+            }
+        });
+        description(
+            ui,
+            "The server receives only a hash of the file, and signs it with the time.",
+        );
+        let ready = self.work.is_none() && !self.file.is_empty() && !self.server.trim().is_empty();
+        if primary_button(ui, "Get a timestamp", ready) {
+            let (paths, file) = (shared.paths.clone(), self.file.path());
+            let server = self.server.trim().to_owned();
+            self.start(Task::spawn(ui.ctx(), move || {
+                obtain(&paths, &file, &server)
+            }));
+        }
+    }
+
+    fn show_check(&mut self, ui: &mut Ui, shared: &Shared) {
+        let hint = "A file that ends in .tsr";
+        self.timestamp.show(ui, "Timestamp to check", hint, shared);
+        // Without a choice, it is found by its name.
+        let usual = without_extension(&self.timestamp.path());
+        let usual = usual.map(|path| path.display().to_string());
+        let hint = usual.unwrap_or_default();
+        self.file.show(ui, "File to prove", &hint, shared);
+        if let Some(done) = &self.done {
+            self.weak.show(ui, done.report.needs);
+        }
+        let ready = self.work.is_none() && !self.timestamp.is_empty();
+        if primary_button(ui, "Check the timestamp", ready) {
+            let (paths, timestamp) = (shared.paths.clone(), self.timestamp.path());
+            let file = (!self.file.is_empty()).then(|| self.file.path());
+            let accepted = self.weak.take();
+            self.start(Task::spawn(ui.ctx(), move || {
+                check(&paths, &timestamp, file, accepted)
+            }));
         }
     }
 

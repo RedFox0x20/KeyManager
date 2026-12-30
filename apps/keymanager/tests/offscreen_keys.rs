@@ -84,7 +84,7 @@ fn certificate_is_issued_and_revoked_in_the_window() {
     assert!(home.run("ssh-ca issued work").contains("alice"));
     home.click(
         page,
-        &["click:work", "click:Revoke", "click:Revoke permanently"],
+        &["click:alice", "click:Revoke", "click:Revoke permanently"],
     );
     assert!(home.run("ssh-ca issued work").contains("revoked"));
 
@@ -95,6 +95,7 @@ fn certificate_is_issued_and_revoked_in_the_window() {
     home.click(
         page,
         &[
+            "click:Inspect",
             "click:Certificate",
             &format!("type:{}", text.trim()),
             "click:Revoke",
@@ -168,7 +169,7 @@ fn log_is_turned_off_in_the_settings() {
     let home = Home::new();
     home.click(
         "Settings",
-        &["click:Remember what this program did, on this computer only"],
+        &["click:Keep an activity log"],
     );
     home.run("ssh generate id --no-passphrase");
     assert_eq!(home.run("log show"), "");
