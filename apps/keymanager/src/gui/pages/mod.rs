@@ -86,6 +86,23 @@ impl Group {
     }
 }
 
+/// Moves a section to a place among the visible ones of its group, from 0 for
+/// the first.
+pub fn move_page(sidebar: &mut Sidebar, page: Page, place: usize) {
+    let mut order = Vec::new();
+    for &group in Group::ALL {
+        let mut pages = group.pages(sidebar);
+        if group == page.group() {
+            pages.retain(|other| *other != page);
+            let mut visible = (0..pages.len()).filter(|&at| pages[at].is_visible(sidebar));
+            let at = visible.nth(place).unwrap_or(pages.len());
+            pages.insert(at, page);
+        }
+        order.extend(pages.into_iter().map(|page| page.id().to_owned()));
+    }
+    sidebar.order = order;
+}
+
 /// Identifies a page. The name of the last one is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Page {
@@ -208,8 +225,8 @@ impl Page {
         }
     }
 
-    /// Whether the sidebar shows it. The settings are always reachable, since
-    /// hidden sections come back there.
+    /// Whether the sidebar shows it in its group. The settings always are, so
+    /// that nobody has to look for them.
     pub fn is_visible(self, sidebar: &Sidebar) -> bool {
         self == Self::Settings || !sidebar.hidden.contains(self.id())
     }
@@ -416,5 +433,42 @@ impl Pages {
             Page::Algorithms => algorithms::show(ui, &shared.settings.defaults),
             Page::Settings => self.settings.show(ui, shared),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moved_sections_keep_their_new_place() {
+        let mut order = Sidebar::default();
+        let before = Group::Ssh.pages(&order);
+        move_page(&mut order, before[0], 1);
+        let after = Group::Ssh.pages(&order);
+        assert_eq!((after[0], after[1]), (before[1], before[0]));
+        assert_eq!(after[2..], before[2..]);
+        move_page(&mut order, before[0], 0);
+        assert_eq!(Group::Ssh.pages(&order), before);
+    }
+
+    #[test]
+    fn hidden_sections_do_not_count_as_places() {
+        let mut order = Sidebar::default();
+        order.hidden.insert(Page::Hosts.id().to_owned());
+        move_page(&mut order, Page::SshKeys, 1);
+        let pages = Group::Ssh.pages(&order);
+        assert_eq!(pages[..3], [Page::Hosts, Page::SshConfig, Page::SshKeys]);
+    }
+
+    #[test]
+    fn unknown_sections_in_the_settings_are_ignored() {
+        let order = Sidebar {
+            order: vec!["from-the-future".to_owned(), "backup".to_owned()],
+            ..Sidebar::default()
+        };
+        let pages = Group::Care.pages(&order);
+        assert_eq!(pages[0], Page::Backup);
+        assert_eq!(pages.len(), 4);
     }
 }

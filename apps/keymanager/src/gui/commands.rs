@@ -3,7 +3,6 @@
 
 use super::pages::Page;
 use egui::{Event, InputState, Key, Modifiers};
-use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -97,53 +96,6 @@ impl Intent {
         Self::PrintKey,
         Self::TypeInKey,
     ];
-
-    /// Identifies the action in the settings file.
-    const fn id(self) -> &'static str {
-        match self {
-            Self::NewSshKey => "new-ssh-key",
-            Self::ImportSshKey => "import-ssh-key",
-            Self::AddHost => "add-host",
-            Self::TestHost => "test-host",
-            Self::IssueSshCertificate => "issue-ssh-certificate",
-            Self::InspectSshCertificate => "inspect-ssh-certificate",
-            Self::NewSshAuthority => "new-ssh-authority",
-            Self::ReplaceSshKey => "replace-ssh-key",
-            Self::NewHardwareKey => "new-hardware-key",
-            Self::NewPgpKey => "new-openpgp-key",
-            Self::ImportPgpKey => "import-openpgp-key",
-            Self::Sign => "sign",
-            Self::Verify => "verify",
-            Self::Encrypt => "encrypt",
-            Self::Decrypt => "decrypt",
-            Self::NewCertificate => "new-certificate",
-            Self::NewAuthority => "new-authority",
-            Self::OrderCertificate => "order-certificate",
-            Self::InspectCertificate => "inspect-certificate",
-            Self::ImportCertificate => "import-certificate",
-            Self::OpenPkcs12 => "open-pkcs12",
-            Self::SmimeCreate => "create-smime",
-            Self::SmimeOpen => "read-smime",
-            Self::Timestamp => "timestamp",
-            Self::CheckServer => "check-server",
-            Self::EncryptForAge => "encrypt-age",
-            Self::DecryptAge => "decrypt-age",
-            Self::ImportAgeKey => "import-age-key",
-            Self::SignMinisign => "sign-minisign",
-            Self::VerifyMinisign => "verify-minisign",
-            Self::ImportMinisignKey => "import-minisign-key",
-            Self::SignRelease => "sign-release",
-            Self::VerifyRelease => "verify-release",
-            Self::CheckKeys => "check-keys",
-            Self::FindKey => "find-key",
-            Self::AddContact => "add-contact",
-            Self::ImportContactKey => "import-contact-key",
-            Self::BackUp => "back-up",
-            Self::Restore => "restore-backup",
-            Self::PrintKey => "print-key",
-            Self::TypeInKey => "type-in-key",
-        }
-    }
 
     pub const fn title(self) -> &'static str {
         match self {
@@ -290,18 +242,6 @@ impl Command {
         .chain(Page::ALL.iter().copied().map(Self::Open))
     }
 
-    /// Identifies the command in the settings file.
-    pub fn id(self) -> String {
-        match self {
-            Self::Palette => "command-palette".to_owned(),
-            Self::Help => "help".to_owned(),
-            Self::NextPage => "next-section".to_owned(),
-            Self::PreviousPage => "previous-section".to_owned(),
-            Self::Open(page) => format!("open-{}", page.id()),
-            Self::Start(intent) => intent.id().to_owned(),
-        }
-    }
-
     pub fn title(self) -> String {
         match self {
             Self::Palette => "Search for anything".to_owned(),
@@ -313,7 +253,7 @@ impl Command {
         }
     }
 
-    const fn usual_shortcut(self) -> Option<Shortcut> {
+    pub const fn shortcut(self) -> Option<Shortcut> {
         let (modifiers, key) = match self {
             Self::Palette => (Modifiers::COMMAND, Key::K),
             Self::Help => (Modifiers::NONE, Key::F1),
@@ -334,35 +274,15 @@ impl Command {
         Some(Shortcut { modifiers, key })
     }
 
-    /// The shortcut in use: the one from the settings, or the usual one.
-    pub fn shortcut(self, chosen: &BTreeMap<String, String>) -> Option<Shortcut> {
-        match chosen.get(&self.id()) {
-            Some(text) if text.is_empty() => None,
-            // A mistake in the settings file must not take the shortcut away.
-            Some(text) => Shortcut::parse(text).or_else(|| self.usual_shortcut()),
-            None => self.usual_shortcut(),
-        }
-    }
-
-    /// Changes the shortcut. Only what differs from the usual one is stored.
-    pub fn set_shortcut(self, chosen: &mut BTreeMap<String, String>, shortcut: Option<Shortcut>) {
-        if shortcut == self.usual_shortcut() {
-            chosen.remove(&self.id());
-        } else {
-            let text = shortcut.map(|s| s.to_string()).unwrap_or_default();
-            chosen.insert(self.id(), text);
-        }
-    }
-
     /// The command whose shortcut was just pressed. Removes the key press, so
     /// that nothing else reacts to it.
-    pub fn pressed(input: &mut InputState, chosen: &BTreeMap<String, String>) -> Option<Self> {
+    pub fn pressed(input: &mut InputState) -> Option<Self> {
         let has_key = |event: &Event| matches!(event, Event::Key { pressed: true, .. });
         if !input.events.iter().any(has_key) {
             return None;
         }
         Self::all().find(|command| {
-            let shortcut = command.shortcut(chosen);
+            let shortcut = command.shortcut();
             shortcut.is_some_and(|shortcut| shortcut.consume(input))
         })
     }
@@ -376,102 +296,25 @@ pub struct Shortcut {
 }
 
 impl Shortcut {
-    /// Reads a text such as `Ctrl+Shift+N`.
-    pub fn parse(text: &str) -> Option<Self> {
-        let mut parts: Vec<&str> = text.split('+').map(str::trim).collect();
-        let key = Key::from_name(parts.pop()?)?;
-        let mut modifiers = Modifiers::NONE;
-        for part in parts {
-            match part.to_lowercase().as_str() {
-                "ctrl" | "cmd" => modifiers.command = true,
-                "alt" => modifiers.alt = true,
-                "shift" => modifiers.shift = true,
-                _ => return None,
-            }
-        }
-        Self::new(modifiers, key)
-    }
-
-    /// Refuses keys that are needed to type or to move around.
-    fn new(modifiers: Modifiers, key: Key) -> Option<Self> {
-        let function = key.name().strip_prefix('F').is_some_and(|number| {
-            !number.is_empty() && number.bytes().all(|digit| digit.is_ascii_digit())
-        });
-        let modifiers = Modifiers {
-            alt: modifiers.alt,
-            shift: modifiers.shift,
-            command: modifiers.command,
-            ..Modifiers::NONE
+    fn is_pressed(self, event: &Event) -> bool {
+        let Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } = event
+        else {
+            return false;
         };
-        let allowed = modifiers.command || modifiers.alt || function;
-        (allowed && !is_modifier(key)).then_some(Self { modifiers, key })
-    }
-
-    /// The combination in a key press. `None` for one that cannot be used.
-    pub fn from_event(event: &Event) -> Option<Self> {
-        match event {
-            Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } => Self::new(*modifiers, *key),
-            // The toolkit turns these combinations into events of their own.
-            Event::Copy => Self::parse("Ctrl+C"),
-            Event::Cut => Self::parse("Ctrl+X"),
-            Event::Paste(_) => Self::parse("Ctrl+V"),
-            _ => None,
-        }
-    }
-
-    /// What the toolkit itself needs this combination for.
-    fn reserved(self) -> Option<&'static str> {
-        let editing = [Key::A, Key::C, Key::V, Key::X, Key::Y, Key::Z];
-        let zoom = [Key::Plus, Key::Equals, Key::Minus, Key::Num0];
-        let moves = [
-            Key::ArrowLeft,
-            Key::ArrowRight,
-            Key::ArrowUp,
-            Key::ArrowDown,
-            Key::Home,
-            Key::End,
-            Key::Backspace,
-            Key::Delete,
-        ];
-        let command = self.modifiers.command && !self.modifiers.alt;
-        if command && editing.contains(&self.key) || moves.contains(&self.key) {
-            Some("editing text")
-        } else if command && zoom.contains(&self.key) {
-            Some("the zoom")
-        } else {
-            None
-        }
+        let used = |modifiers: &Modifiers| (modifiers.command, modifiers.alt, modifiers.shift);
+        *key == self.key && used(modifiers) == used(&self.modifiers)
     }
 
     fn consume(self, input: &mut InputState) -> bool {
         let before = input.events.len();
-        input
-            .events
-            .retain(|event| Self::from_event(event) != Some(self));
+        input.events.retain(|event| !self.is_pressed(event));
         input.events.len() != before
     }
-}
-
-/// Whether the key only changes the meaning of others.
-pub const fn is_modifier(key: Key) -> bool {
-    matches!(
-        key,
-        Key::ShiftLeft
-            | Key::ShiftRight
-            | Key::ControlLeft
-            | Key::ControlRight
-            | Key::AltLeft
-            | Key::AltRight
-            | Key::SuperLeft
-            | Key::SuperRight
-            | Key::CapsLock
-            | Key::Fn
-    )
 }
 
 impl fmt::Display for Shortcut {
@@ -490,24 +333,8 @@ impl fmt::Display for Shortcut {
                 f.write_str(name)?;
             }
         }
-        f.write_str(match self.key {
-            // A plus sign separates the parts.
-            Key::Plus => "Plus",
-            key => key.name(),
-        })
+        f.write_str(self.key.name())
     }
-}
-
-/// What is wrong with the shortcut of a command.
-pub fn conflict(command: Command, chosen: &BTreeMap<String, String>) -> Option<String> {
-    let shortcut = command.shortcut(chosen)?;
-    if let Some(purpose) = shortcut.reserved() {
-        return Some(format!("{shortcut} is needed for {purpose}."));
-    }
-    let other = Command::all()
-        .filter(|other| *other != command)
-        .find(|other| other.shortcut(chosen) == Some(shortcut))?;
-    Some(format!("{shortcut} is also used for: {}.", other.title()))
 }
 
 /// How well a text fits what the user typed, or `None` if it does not. The
@@ -549,74 +376,11 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn identifiers_are_unique() {
+    fn shortcuts_are_unique() {
         let mut seen = HashSet::new();
-        for command in Command::all() {
-            assert!(seen.insert(command.id()), "{command:?}");
+        for shortcut in Command::all().filter_map(Command::shortcut) {
+            assert!(seen.insert(shortcut.to_string()), "{shortcut}");
         }
-    }
-
-    #[test]
-    fn usual_shortcuts_do_not_conflict() {
-        for command in Command::all() {
-            assert_eq!(conflict(command, &BTreeMap::new()), None, "{command:?}");
-        }
-    }
-
-    #[test]
-    fn shortcuts_survive_being_written_down() {
-        for text in ["Ctrl+K", "Ctrl+Alt+Shift+N", "F1", "Alt+Plus", "Ctrl+Comma"] {
-            let shortcut = Shortcut::parse(text).unwrap();
-            assert_eq!(Shortcut::parse(&shortcut.to_string()), Some(shortcut));
-        }
-    }
-
-    #[test]
-    fn keys_for_typing_cannot_be_shortcuts() {
-        for text in [
-            "K", "Shift+K", "Tab", "Enter", "Space", "Ctrl+", "Hyper+K", "",
-        ] {
-            assert_eq!(Shortcut::parse(text), None, "{text}");
-        }
-    }
-
-    #[test]
-    fn same_shortcut_twice_is_a_conflict() {
-        let mut chosen = BTreeMap::new();
-        let sign = Command::Start(Intent::Sign);
-        sign.set_shortcut(&mut chosen, Shortcut::parse("Ctrl+K"));
-        assert!(conflict(sign, &chosen).unwrap().contains("Search"));
-        assert!(
-            conflict(Command::Palette, &chosen)
-                .unwrap()
-                .contains("Sign")
-        );
-    }
-
-    #[test]
-    fn shortcut_for_copying_is_a_conflict() {
-        let mut chosen = BTreeMap::new();
-        Command::Help.set_shortcut(&mut chosen, Shortcut::parse("Ctrl+C"));
-        assert!(
-            conflict(Command::Help, &chosen)
-                .unwrap()
-                .contains("editing")
-        );
-    }
-
-    #[test]
-    fn shortcut_can_be_turned_off_and_restored() {
-        let mut chosen = BTreeMap::new();
-        Command::Help.set_shortcut(&mut chosen, None);
-        assert_eq!(Command::Help.shortcut(&chosen), None);
-        Command::Help.set_shortcut(&mut chosen, Shortcut::parse("F1"));
-        assert!(chosen.is_empty());
-    }
-
-    #[test]
-    fn unreadable_shortcut_falls_back_to_the_usual_one() {
-        let chosen = BTreeMap::from([("help".to_owned(), "nonsense".to_owned())]);
-        assert_eq!(Command::Help.shortcut(&chosen), Shortcut::parse("F1"));
     }
 
     #[test]

@@ -257,7 +257,7 @@ fn file_dropped_on_a_dialog_does_not_replace_it() {
 fn first_steps_show_what_the_activity_log_remembers() {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::below(dir.path());
-    let done = |h: &Harness<'static, App>| h.query_all_by_label_contains("  Done").count();
+    let done = |h: &Harness<'static, App>| h.query_all_by_label("Done").count();
     let mut window = harness(&dir);
     window.run_steps(20);
     assert_eq!(done(&window), 0);

@@ -3,9 +3,13 @@
 use super::{Page, Pages, Shared};
 use crate::activity::{BACKED_UP, INSTALLED_SSH_KEY};
 use crate::gui::commands::{Command, Intent};
-use crate::gui::widgets::{hideable_card, item_title, page_header, strength_badge};
+use crate::gui::theme::{self, Tone};
+use crate::gui::widgets::{
+    badge, callout, columns, description, hideable_card, item_title, page_header, section_gap,
+    strength_badge,
+};
 use crate::gui::worker::Task;
-use egui::{Grid, RichText, Ui};
+use egui::{Align, Grid, Layout, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_agent::git::Scope;
 use km_core::activity::Log;
@@ -15,7 +19,7 @@ use km_platform::tools::{self, Tool};
 use km_ssh::store::PrivatePart;
 
 /// Cards of the dashboard: the identifier in the settings, and the title.
-pub const CARDS: [(&str, &str); 4] = [
+const CARDS: [(&str, &str); 4] = [
     ("first-steps", "First steps"),
     ("actions", "Often used"),
     ("defaults", "Defaults for new keys"),
@@ -116,16 +120,13 @@ fn run(command: Command, shared: &mut Shared) {
 
 impl Pages {
     pub(super) fn dashboard(&mut self, ui: &mut Ui) {
-        page_header(
-            ui,
-            "Dashboard",
-            "Start here. You can also drop a file on the window to see what can be done with it.",
-        );
+        let text = "Drop a file on the window to see what can be done with it.";
+        page_header(ui, "Dashboard", text);
         let hidden = self.shared.settings.dashboard.hidden.clone();
-        for (id, title) in CARDS {
-            if hidden.contains(id) {
-                continue;
-            }
+        let (hidden, visible): (Vec<_>, Vec<_>) =
+            CARDS.into_iter().partition(|(id, _)| hidden.contains(*id));
+        columns(ui, visible.len(), 380.0, |ui, index| {
+            let (id, title) = visible[index];
             let hide = hideable_card(ui, title, |ui| match id {
                 "first-steps" => self.first_steps(ui),
                 "actions" => self.actions(ui),
@@ -135,14 +136,15 @@ impl Pages {
             if hide {
                 let cards = &mut self.shared.settings.dashboard.hidden;
                 cards.insert(id.to_owned());
-                let text = format!("{title} is hidden. The settings bring it back.");
+                let text = format!("{title} is hidden. The button below the cards brings it back.");
                 self.shared.notices.success(text);
             }
-            ui.add_space(4.0);
-        }
-        if CARDS.iter().all(|(id, _)| hidden.contains(*id)) {
-            ui.label("All cards are hidden.");
-            if ui.button("Show all cards").clicked() {
+        });
+        if !hidden.is_empty() {
+            section_gap(ui);
+            let titles: Vec<_> = hidden.iter().map(|(_, title)| *title).collect();
+            let button = ui.button("Show hidden cards");
+            if button.on_hover_text(titles.join(", ")).clicked() {
                 self.shared.settings.dashboard.hidden.clear();
             }
         }
@@ -159,24 +161,23 @@ impl Pages {
             _ => None,
         };
         let shared = &mut self.shared;
-        Grid::new("first-steps").num_columns(2).show(ui, |ui| {
-            for step in steps(progress) {
+        for step in steps(progress) {
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 if ui.button(step.button).clicked() {
                     run(step.command, shared);
                 }
-                ui.vertical(|ui| {
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.horizontal_wrapped(|ui| {
                         item_title(ui, step.title);
                         if step.done == Some(true) {
-                            ui.label(format!("{}  Done", icon::CHECK_CIRCLE));
+                            badge(ui, Tone::Good, "Done");
                         }
                     });
-                    ui.label(RichText::new(step.explanation).weak());
+                    description(ui, step.explanation);
                 });
-                ui.end_row();
-            }
-        });
+            });
+        }
     }
 
     fn actions(&mut self, ui: &mut Ui) {
@@ -196,10 +197,8 @@ impl Pages {
                 }
             }
         });
-        let search = Command::Palette.shortcut(&self.shared.settings.shortcuts);
-        if let Some(shortcut) = search {
-            let text = format!("{shortcut} finds everything else.");
-            ui.label(RichText::new(text).weak());
+        if let Some(shortcut) = Command::Palette.shortcut() {
+            description(ui, format!("{shortcut} finds everything else."));
         }
     }
 
@@ -220,7 +219,7 @@ impl Pages {
         Grid::new("defaults").num_columns(3).show(ui, |ui| {
             for (purpose, algorithm, strength) in rows {
                 let start = ui.cursor().left();
-                ui.label(RichText::new(purpose).weak());
+                ui.label(purpose);
                 strength_badge(ui, strength);
                 // A grid does not limit its last column by itself.
                 let used = ui.cursor().left() - start;
@@ -249,7 +248,7 @@ impl Pages {
                 });
             }
             Task::Failed => {
-                ui.label("The system check failed.");
+                callout(ui, Tone::Error, "The system check failed.");
             }
             Task::Done(tools) => {
                 for tool in tools {
@@ -264,23 +263,43 @@ impl Pages {
 }
 
 fn tool_row(ui: &mut Ui, tool: &Tool) {
-    let (symbol, explanation) = match (&tool.version, tool.post_quantum) {
-        (None, _) => (icon::X_CIRCLE, Some("Not installed.")),
-        (Some(_), Some(false)) => (
-            icon::WARNING,
-            Some("Too old for post-quantum SSH keys. Version 10.6 or later is needed."),
-        ),
-        (Some(_), Some(true)) => (icon::CHECK_CIRCLE, Some("Supports post-quantum SSH keys.")),
-        (Some(_), None) => (icon::CHECK_CIRCLE, None),
-    };
-    ui.horizontal_wrapped(|ui| {
-        ui.label(symbol);
-        item_title(ui, tool.name);
-        if let Some(version) = &tool.version {
-            ui.label(RichText::new(version).weak());
+    let is_ssh = tool.name == "OpenSSH";
+    let (symbol, tone, explanation) = match (&tool.version, tool.post_quantum) {
+        (None, _) => (icon::X_CIRCLE, Tone::Neutral, Some("Not installed.")),
+        (Some(_), Some(false)) => {
+            let text = if is_ssh {
+                "Too old for post-quantum SSH keys. Version 10.6 or later is needed."
+            } else {
+                "Too old for post-quantum OpenPGP keys."
+            };
+            (icon::WARNING, Tone::Warning, Some(text))
         }
+        (Some(_), Some(true)) => {
+            let text = if is_ssh {
+                "Supports post-quantum SSH keys."
+            } else {
+                "Supports post-quantum OpenPGP keys."
+            };
+            (icon::CHECK_CIRCLE, Tone::Good, Some(text))
+        }
+        (Some(_), None) => (icon::CHECK_CIRCLE, Tone::Good, None),
+    };
+    let (color, _) = theme::tone_colors(tone, ui.visuals());
+    ui.horizontal_top(|ui| {
+        // Nothing here is clicked, so the lines can be as high as their text.
+        ui.spacing_mut().interact_size.y = 0.0;
+        ui.label(RichText::new(symbol).color(color));
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.horizontal_wrapped(|ui| {
+                item_title(ui, tool.name);
+                if let Some(version) = &tool.version {
+                    description(ui, version);
+                }
+            });
+            if let Some(explanation) = explanation {
+                description(ui, explanation);
+            }
+        });
     });
-    if let Some(explanation) = explanation {
-        ui.label(explanation);
-    }
 }

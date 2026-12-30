@@ -1,38 +1,32 @@
-//! Appearance, sections, shortcuts and default algorithms.
+//! Appearance, default algorithms, the agent, and what fits nowhere else.
 
+use super::Shared;
 use super::agent::{choice, describe_lifetime};
-use super::dashboard::CARDS;
 use super::parts::FileField;
-use super::{Group, Page, Shared};
-use crate::gui::commands::{Command, Shortcut, conflict, is_modifier};
 use crate::gui::logo;
-use crate::gui::theme;
+use crate::gui::theme::{self, Tone};
 use crate::gui::widgets::{
-    card, icon_button, name_for_screen_readers, page_header, search_field, strength_badge,
-    text_field,
+    callout, card, columns, description, field_width, icon_button, item_title, labelled,
+    page_header, section_gap, strength_badge, text_field,
 };
 use crate::gui::worker::Task;
 use crate::new_keys;
-use egui::{ComboBox, Event, Grid, Key, RichText, Slider, Ui};
+use egui::{ComboBox, Grid, Slider, TextEdit, Ui};
 use egui_phosphor::regular as icon;
-use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm};
+use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm, Strength};
 use km_core::settings::{
-    Agent, Appearance, Defaults, Density, IconColors, NamedTheme, Settings, SettingsError, Sidebar,
-    ThemeMode,
+    Agent, Appearance, Defaults, Density, IconColors, ListView, NamedTheme, Settings,
+    SettingsError, ThemeMode,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+
+/// Width in which every line of a card fits, for the usual text size.
+const COLUMN: f32 = 430.0;
 
 #[derive(Default)]
 pub struct SettingsPage {
-    /// The command that gets the next key combination as its shortcut.
-    recording: Option<Command>,
-    /// Why the last combination was refused.
-    refused: bool,
-    /// Whether to scroll to the shortcuts.
-    find_shortcuts: bool,
     /// Whether the user is typing a value that is not complete yet.
     is_typing: bool,
-    search: String,
     theme_name: String,
     theme_file: FileField,
     importing: Option<Task<Result<NamedTheme, SettingsError>>>,
@@ -45,77 +39,27 @@ impl SettingsPage {
         self.is_typing
     }
 
-    /// Whether the next key press is for a new shortcut.
-    pub const fn is_recording(&self) -> bool {
-        self.recording.is_some()
-    }
-
-    pub const fn stop_recording(&mut self) {
-        self.recording = None;
-    }
-
-    /// Scrolls to the shortcuts when the page is drawn next.
-    pub const fn show_shortcuts(&mut self) {
-        self.find_shortcuts = true;
-    }
-
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
-        page_header(
-            ui,
-            "Settings",
-            "Changes take effect and are saved immediately.",
-        );
-        card(ui, "Appearance", |ui| {
-            let usual = &shared.usual_settings.appearance;
-            appearance(ui, &mut shared.settings.appearance, usual);
-        });
-        ui.add_space(4.0);
-        card(ui, "Themes", |ui| self.themes(ui, shared));
-        ui.add_space(4.0);
-        let settings = &mut shared.settings;
-        let usual = &shared.usual_settings;
-        card(ui, "Default algorithms", |ui| {
-            defaults(ui, &mut settings.defaults);
-        });
-        ui.add_space(4.0);
-        card(ui, "Agent", |ui| agent(ui, &mut settings.agent));
-        ui.add_space(4.0);
-        card(ui, "Certificates", |ui| {
-            let text = "Trust the authorities that this system trusts";
-            ui.checkbox(&mut settings.certificates.trust_system, text);
-            let text = "They can vouch for certificates, signers and time servers, in addition \
-                        to those that you choose. You can exclude single ones on the page S/MIME.";
-            ui.label(RichText::new(text).weak());
-        });
-        ui.add_space(4.0);
-        card(ui, "Terminal", |ui| {
-            self.is_typing = terminal(ui, &mut settings.terminal);
-        });
-        ui.add_space(4.0);
-        card(ui, "Activity log", |ui| {
-            let text = "Remember what this program did, on this computer only";
-            ui.checkbox(&mut settings.activity.enabled, text);
-        });
-        ui.add_space(4.0);
-        card(ui, "Sidebar", |ui| {
-            sidebar(ui, &mut settings.sidebar, &usual.sidebar);
-        });
-        ui.add_space(4.0);
-        card(ui, "Dashboard", |ui| {
-            ui.label("Cards on the dashboard");
-            for (id, title) in CARDS {
-                visibility(ui, &mut settings.dashboard.hidden, id, title);
+        page_header(ui, "Settings", "Changes are saved immediately.");
+        let scale = shared.settings.appearance.font_size / Appearance::default().font_size;
+        columns(ui, 2, COLUMN * scale, |ui, index| {
+            if index == 0 {
+                card(ui, "Appearance", |ui| {
+                    let usual = &shared.usual_settings.appearance;
+                    appearance(ui, &mut shared.settings.appearance, usual);
+                    section_gap(ui);
+                    self.themes(ui, shared);
+                });
+                return;
             }
-        });
-        ui.add_space(4.0);
-        if std::mem::take(&mut self.find_shortcuts) {
-            ui.scroll_to_cursor_animation(
-                Some(egui::Align::TOP),
-                egui::style::ScrollAnimation::none(),
-            );
-        }
-        card(ui, "Keyboard shortcuts", |ui| {
-            self.shortcuts(ui, &mut settings.shortcuts, &usual.shortcuts);
+            let settings = &mut shared.settings;
+            card(ui, "Default algorithms", |ui| {
+                defaults(ui, &mut settings.defaults);
+            });
+            section_gap(ui);
+            card(ui, "Agent", |ui| agent(ui, &mut settings.agent));
+            section_gap(ui);
+            card(ui, "Other", |ui| self.is_typing = other(ui, settings));
         });
     }
 
@@ -124,40 +68,57 @@ impl SettingsPage {
         let Settings {
             appearance, themes, ..
         } = &mut shared.settings;
-        if themes.is_empty() {
-            ui.label("Save the current appearance under a name to come back to it later.");
-        }
+        item_title(ui, "Saved themes");
         let mut deleted = None;
-        Grid::new("themes").num_columns(3).show(ui, |ui| {
-            for (name, theme) in themes.iter() {
-                if ui.button(format!("Use {name}")).clicked() {
-                    *appearance = theme.clone();
+        // Without lines, a grid would still take space.
+        if !themes.is_empty() {
+            Grid::new("themes").num_columns(3).show(ui, |ui| {
+                for (name, theme) in themes.iter() {
+                    if ui.button(format!("Use {name}")).clicked() {
+                        *appearance = theme.clone();
+                    }
+                    if icon_button(ui, icon::TRASH, &format!("Delete {name}"), true).clicked() {
+                        deleted = Some(name.clone());
+                    }
+                    if theme == appearance {
+                        ui.label(format!("{}  In use", icon::CHECK));
+                    }
+                    ui.end_row();
                 }
-                if icon_button(ui, icon::TRASH, &format!("Delete {name}"), true).clicked() {
-                    deleted = Some(name.clone());
-                }
-                if theme == appearance {
-                    ui.label(format!("{}  In use", icon::CHECK));
-                }
-                ui.end_row();
-            }
-        });
+            });
+        }
         if let Some(name) = deleted {
             themes.remove(&name);
         }
-        text_field(ui, "Name", &mut self.theme_name, "My theme");
-        let name = self.theme_name.trim();
-        let label = if themes.contains_key(name) {
-            "Replace this theme"
-        } else {
-            "Save as theme"
-        };
-        let save = ui.add_enabled(NamedTheme::is_valid_name(name), egui::Button::new(label));
-        if save.clicked() {
-            themes.insert(name.to_owned(), appearance.clone());
+        let mut save = false;
+        labelled(ui, "Name", |ui| {
+            let line = ui.horizontal(|ui| {
+                // Leaves space for the button.
+                let width = (ui.available_width() - 180.0).clamp(120.0, 260.0);
+                let field = TextEdit::singleline(&mut self.theme_name)
+                    .hint_text("My theme")
+                    .desired_width(width);
+                let field = ui.add(field);
+                let name = self.theme_name.trim();
+                let label = if themes.contains_key(name) {
+                    "Replace this theme"
+                } else {
+                    "Save as theme"
+                };
+                let button = egui::Button::new(label);
+                let button = ui.add_enabled(NamedTheme::is_valid_name(name), button);
+                save = button
+                    .on_hover_text("Keeps the current appearance under this name")
+                    .clicked();
+                field
+            });
+            line.inner
+        });
+        if save {
+            let name = self.theme_name.trim().to_owned();
+            themes.insert(name, appearance.clone());
             self.theme_name.clear();
         }
-        ui.add_space(4.0);
         self.theme_files(ui, shared);
     }
 
@@ -209,104 +170,6 @@ impl SettingsPage {
             running => self.importing = running,
         }
     }
-
-    fn shortcuts(
-        &mut self,
-        ui: &mut Ui,
-        chosen: &mut BTreeMap<String, String>,
-        usual: &BTreeMap<String, String>,
-    ) {
-        self.record(ui, chosen);
-        ui.label("Choose a shortcut to change it, then press the new keys.");
-        if self.refused {
-            warning(ui, "Use Ctrl, Alt or a function key. Escape cancels.");
-        }
-        for command in Command::all() {
-            if let Some(problem) = conflict(command, chosen) {
-                warning(ui, &format!("{}: {problem}", command.title()));
-            }
-        }
-        ui.horizontal(|ui| search_field(ui, &mut self.search));
-        let search = self.search.to_lowercase();
-        Grid::new("shortcuts").num_columns(4).show(ui, |ui| {
-            for command in Command::all() {
-                let title = command.title();
-                if title.to_lowercase().contains(&search) {
-                    ui.label(&title);
-                    self.shortcut_row(ui, command, chosen);
-                    ui.end_row();
-                }
-            }
-        });
-        let restore = egui::Button::new("Restore usual shortcuts");
-        if ui.add_enabled(chosen != usual, restore).clicked() {
-            chosen.clone_from(usual);
-        }
-    }
-
-    fn shortcut_row(
-        &mut self,
-        ui: &mut Ui,
-        command: Command,
-        chosen: &mut BTreeMap<String, String>,
-    ) {
-        let title = command.title();
-        let recording = self.recording == Some(command);
-        let current = command.shortcut(chosen);
-        let text = match current {
-            _ if recording => "Press the new keys".to_owned(),
-            Some(shortcut) => shortcut.to_string(),
-            None => "None".to_owned(),
-        };
-        let button = egui::Button::new(&text).selected(recording);
-        let button = ui.add(button.min_size(egui::vec2(150.0, 0.0)));
-        name_for_screen_readers(&button, &format!("Shortcut for {title}: {text}"));
-        if button.clicked() {
-            self.recording = (!recording).then_some(command);
-            self.refused = false;
-        }
-        let name = format!("Remove the shortcut for {title}");
-        if icon_button(ui, icon::X, &name, current.is_some()).clicked() {
-            command.set_shortcut(chosen, None);
-        }
-        if conflict(command, chosen).is_some() {
-            ui.label(icon::WARNING)
-                .on_hover_text("This shortcut has a conflict, see above.");
-        }
-    }
-
-    /// Takes the next key combination as the new shortcut.
-    fn record(&mut self, ui: &Ui, chosen: &mut BTreeMap<String, String>) {
-        let Some(command) = self.recording else {
-            self.refused = false;
-            return;
-        };
-        let events = ui.input(|input| input.events.clone());
-        for event in events {
-            if let Some(shortcut) = Shortcut::from_event(&event) {
-                command.set_shortcut(chosen, Some(shortcut));
-                self.recording = None;
-                return;
-            }
-            match event {
-                Event::Key {
-                    key: Key::Escape, ..
-                } => {
-                    self.recording = None;
-                    return;
-                }
-                Event::Key {
-                    key, pressed: true, ..
-                } if !is_modifier(key) => self.refused = true,
-                _ => {}
-            }
-        }
-    }
-}
-
-fn warning(ui: &mut Ui, text: &str) {
-    let text = format!("{}  {text}", icon::WARNING);
-    ui.colored_label(ui.visuals().warn_fg_color, text);
 }
 
 /// The name of the theme in use, or else the name of the file.
@@ -332,71 +195,7 @@ fn free_name(name: &str, themes: &BTreeMap<String, Appearance>) -> String {
         .unwrap_or_default()
 }
 
-/// Checkbox that shows or hides something.
-fn visibility(ui: &mut Ui, hidden: &mut BTreeSet<String>, id: &str, title: &str) {
-    let mut visible = !hidden.contains(id);
-    if ui.checkbox(&mut visible, title).changed() {
-        if visible {
-            hidden.remove(id);
-        } else {
-            hidden.insert(id.to_owned());
-        }
-    }
-}
-
-fn sidebar(ui: &mut Ui, sidebar: &mut Sidebar, usual: &Sidebar) {
-    ui.label("Choose which sections are visible, and their order.");
-    let mut moved = None;
-    Grid::new("sidebar").num_columns(3).show(ui, |ui| {
-        for &group in Group::ALL {
-            ui.label(RichText::new(group.title()).weak());
-            ui.end_row();
-            let pages = group.pages(sidebar);
-            for (index, &page) in pages.iter().enumerate() {
-                if page == Page::Settings {
-                    ui.add_enabled(false, egui::Checkbox::new(&mut true, page.title()))
-                        .on_disabled_hover_text("Always visible, so that you can come back here.");
-                } else {
-                    visibility(ui, &mut sidebar.hidden, page.id(), page.title());
-                }
-                let title = page.title();
-                let up = icon_button(ui, icon::ARROW_UP, &format!("Move {title} up"), index > 0);
-                if up.clicked() {
-                    moved = Some((group, index, index - 1));
-                }
-                let below = index + 1 < pages.len();
-                let name = format!("Move {title} down");
-                if icon_button(ui, icon::ARROW_DOWN, &name, below).clicked() {
-                    moved = Some((group, index, index + 1));
-                }
-                ui.end_row();
-            }
-        }
-    });
-    if let Some((group, from, to)) = moved {
-        swap(sidebar, group, from, to);
-    }
-    let restore = egui::Button::new("Restore usual sidebar");
-    let changed = sidebar != usual;
-    if ui.add_enabled(changed, restore).clicked() {
-        sidebar.clone_from(usual);
-    }
-}
-
-/// Exchanges two sections of a group.
-fn swap(sidebar: &mut Sidebar, moved: Group, from: usize, to: usize) {
-    let mut order = Vec::new();
-    for &group in Group::ALL {
-        let mut pages = group.pages(sidebar);
-        if group == moved {
-            pages.swap(from, to);
-        }
-        order.extend(pages.into_iter().map(|page| page.id().to_owned()));
-    }
-    sidebar.order = order;
-}
-
-/// How long the agent keeps keys.
+/// How long the agent keeps keys, and which ones.
 fn agent(ui: &mut Ui, agent: &mut Agent) {
     let mut minutes = vec![15, 60, 4 * 60, 8 * 60, 24 * 60, 0];
     // From a file that was edited by hand.
@@ -412,30 +211,66 @@ fn agent(ui: &mut Ui, agent: &mut Agent) {
     });
     let texts: Vec<_> = texts.collect();
     let options: Vec<_> = texts.iter().map(|(m, text)| (*m, text.as_str())).collect();
-    let label = "Keep unlocked keys, unless you choose a time for a key";
-    choice(ui, label, &mut agent.forget_after_minutes, &options);
-    ui.label(RichText::new("A new time applies to keys that are added from now on.").weak());
-    let text = "Forget all keys when the screen is locked or the computer sleeps";
-    ui.checkbox(&mut agent.forget_on_lock, text);
-    let text = "Keep an OpenPGP key after I type its passphrase to sign in git";
-    ui.checkbox(&mut agent.keep_openpgp, text);
-    let text = "Offer all my keys, and ask for the passphrase at the first use";
-    ui.checkbox(&mut agent.offer_keys, text);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y /= 3.0;
+        choice(
+            ui,
+            "Keep keys for",
+            &mut agent.forget_after_minutes,
+            &options,
+        );
+        let text = "For keys added later, unless you choose another time.";
+        description(ui, text);
+    });
+    for (value, label, explanation) in [
+        (
+            &mut agent.forget_on_lock,
+            "Forget keys on lock or sleep",
+            "Forgets all keys when the screen is locked or the computer sleeps.",
+        ),
+        (
+            &mut agent.keep_openpgp,
+            "Keep OpenPGP keys after signing in git",
+            "You type the passphrase once, and the agent then keeps the key.",
+        ),
+        (
+            &mut agent.offer_keys,
+            "Offer all keys",
+            "Offers all your keys, and asks for the passphrase at the first use.",
+        ),
+    ] {
+        ui.checkbox(value, label).on_hover_text(explanation);
+    }
 }
 
-/// Returns whether the user is typing the command.
-fn terminal(ui: &mut Ui, terminal: &mut Option<String>) -> bool {
-    let mut text = terminal.clone().unwrap_or_default();
-    let label = "Command that opens a terminal and runs the program after it";
-    let field = text_field(ui, label, &mut text, "Found automatically");
+/// Returns whether the user is typing the terminal command.
+fn other(ui: &mut Ui, settings: &mut Settings) -> bool {
+    ui.horizontal(|ui| {
+        ui.label("Show lists as");
+        for (value, name) in [(ListView::List, "Lines"), (ListView::Grid, "Cards")] {
+            ui.selectable_value(&mut settings.lists.view, value, name);
+        }
+    });
+    let trust = &mut settings.certificates.trust_system;
+    ui.checkbox(trust, "Trust the authorities of this system")
+        .on_hover_text(
+            "They can vouch for certificates, signers and time servers, in addition to those \
+             that you choose. You can exclude single ones on the page S/MIME.",
+        );
+    ui.checkbox(&mut settings.activity.enabled, "Keep an activity log")
+        .on_hover_text("Remembers what this program did, on this computer only.");
+    let mut text = settings.terminal.clone().unwrap_or_default();
+    let field = text_field(ui, "Terminal command", &mut text, "Found automatically")
+        .on_hover_text("Opens a terminal and runs the program after it.");
     if field.changed() {
-        *terminal = (!text.trim().is_empty()).then_some(text);
+        settings.terminal = (!text.trim().is_empty()).then_some(text);
     }
-    ui.label(egui::RichText::new("For example: kitty, foot, or alacritty -e").weak());
+    description(ui, "For example: kitty, foot, or alacritty -e");
     field.has_focus()
 }
 
 fn appearance(ui: &mut Ui, appearance: &mut Appearance, usual: &Appearance) {
+    let space = ui.available_width();
     Grid::new("appearance").num_columns(2).show(ui, |ui| {
         ui.label("Theme");
         ui.horizontal(|ui| {
@@ -450,8 +285,14 @@ fn appearance(ui: &mut Ui, appearance: &mut Appearance, usual: &Appearance) {
             .labelled_by(caption.id);
         ui.end_row();
 
+        let start = ui.cursor().left();
         ui.label("Icon");
-        icon_colors(ui, &mut appearance.icon);
+        // A grid does not limit its last column by itself.
+        let used = ui.cursor().left() - start;
+        ui.vertical(|ui| {
+            ui.set_max_width((space - used).max(80.0));
+            icon_colors(ui, &mut appearance.icon);
+        });
         ui.end_row();
 
         ui.label("Spacing");
@@ -480,7 +321,8 @@ fn appearance(ui: &mut Ui, appearance: &mut Appearance, usual: &Appearance) {
 /// The icon in all its colours, to choose from.
 fn icon_colors(ui: &mut Ui, chosen: &mut IconColors) {
     let size = egui::Vec2::splat(ui.text_style_height(&egui::TextStyle::Body) * 2.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::Vec2::splat(4.0);
         for colors in logo::ALL {
             let name = logo::name(colors);
             let is_chosen = *chosen == colors;
@@ -512,16 +354,13 @@ fn accent_check(ui: &mut Ui, appearance: &mut Appearance) {
         }
     }
     if weak.is_empty() {
-        let text = format!("{}  The accent colour is easy to see.", icon::CHECK);
-        ui.label(RichText::new(text).weak());
         return;
     }
     let text = format!(
-        "{}  The accent colour is hard to see on a {}",
-        icon::WARNING,
+        "The accent colour is hard to see on a {}.",
         weak.join(" and a ")
     );
-    ui.label(text);
+    callout(ui, Tone::Warning, &text);
     if ui.button("Use a similar colour").clicked() {
         let [r, g, b, _] = theme::readable_shade(accent).to_array();
         appearance.accent = [r, g, b];
@@ -549,104 +388,78 @@ fn text_size(ui: &mut Ui, size: &mut f32, caption: egui::Id) {
     }
 }
 
-fn defaults(ui: &mut Ui, defaults: &mut Defaults) {
-    let width = (ui.available_width() - 260.0).clamp(140.0, 320.0);
-    macro_rules! choice {
-        ($ui:ident, $label:literal, $choices:expr, $value:expr) => {
-            let caption = $ui.label($label);
-            ComboBox::from_id_salt($label)
-                .selected_text($value.label())
-                .width(width)
-                .truncate()
-                .show_ui($ui, |ui| {
-                    for a in $choices {
-                        ui.selectable_value(&mut $value, *a, a.label())
-                            .on_hover_text(a.note());
-                    }
-                })
-                .response
-                .labelled_by(caption.id);
-            strength_badge($ui, $value.strength());
-            $ui.end_row();
-        };
-    }
-    // The same with a first entry that leaves the choice to this program.
-    macro_rules! automatic {
-        ($ui:ident, $label:literal, $choices:expr, $value:expr, $usual:expr) => {
-            let caption = $ui.label($label);
-            let auto = format!("Automatic: {}", $usual.label());
-            ComboBox::from_id_salt($label)
-                .selected_text($value.map_or(&*auto, |value| value.label()))
-                .width(width)
-                .truncate()
-                .show_ui($ui, |ui| {
-                    ui.selectable_value(&mut $value, None, &*auto)
-                        .on_hover_text("The best that your other programs support.");
-                    for a in $choices {
-                        ui.selectable_value(&mut $value, Some(*a), a.label())
-                            .on_hover_text(a.note());
-                    }
-                })
-                .response
-                .labelled_by(caption.id);
-            strength_badge($ui, $value.unwrap_or($usual).strength());
-            $ui.end_row();
-        };
-    }
-    let usual = Defaults::default();
-    let (ssh, pgp) = (new_keys::ssh(&usual), new_keys::pgp(&usual));
-    Grid::new("default-algorithms")
-        .num_columns(3)
-        .show(ui, |ui| {
-            automatic!(
-                ui,
-                "SSH keys",
-                SshAlgorithm::ALL,
-                defaults.ssh,
-                ssh.algorithm
-            );
-            automatic!(
-                ui,
-                "OpenPGP keys",
-                PgpProfile::ALL,
-                defaults.pgp,
-                pgp.algorithm
-            );
-            choice!(
-                ui,
-                "Certificates",
-                CertAlgorithm::SIGNING,
-                defaults.certificate
-            );
+/// Choice of an algorithm, with how strong the chosen one is.
+fn algorithm(
+    ui: &mut Ui,
+    label: &str,
+    chosen: &str,
+    strength: Strength,
+    options: impl FnOnce(&mut Ui),
+) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y /= 3.0;
+        let caption = ui.horizontal(|ui| {
+            // Only as high as the badge.
+            ui.spacing_mut().interact_size.y = 0.0;
+            let caption = ui.label(label);
+            strength_badge(ui, strength);
+            caption
         });
+        ComboBox::from_id_salt(label)
+            .selected_text(chosen)
+            .width(field_width(ui))
+            .truncate()
+            .show_ui(ui, options)
+            .response
+            .labelled_by(caption.inner.id);
+    });
+}
+
+fn defaults(ui: &mut Ui, defaults: &mut Defaults) {
+    const AUTOMATIC: &str = "The best that your other programs support.";
+    let usual = Defaults::default();
+
+    let best = new_keys::ssh(&usual).algorithm;
+    let automatic = format!("Automatic: {}", best.label());
+    let value = &mut defaults.ssh;
+    let chosen = value.map_or(&*automatic, |algorithm| algorithm.label());
+    let strength = value.unwrap_or(best).strength();
+    algorithm(ui, "SSH keys", chosen, strength, |ui| {
+        ui.selectable_value(value, None, &*automatic)
+            .on_hover_text(AUTOMATIC);
+        for a in SshAlgorithm::ALL {
+            ui.selectable_value(value, Some(*a), a.label())
+                .on_hover_text(a.note());
+        }
+    });
+
+    let best = new_keys::pgp(&usual).algorithm;
+    let automatic = format!("Automatic: {}", best.label());
+    let value = &mut defaults.pgp;
+    let chosen = value.map_or(&*automatic, |profile| profile.label());
+    let strength = value.unwrap_or(best).strength();
+    algorithm(ui, "OpenPGP keys", chosen, strength, |ui| {
+        ui.selectable_value(value, None, &*automatic)
+            .on_hover_text(AUTOMATIC);
+        for a in PgpProfile::ALL {
+            ui.selectable_value(value, Some(*a), a.label())
+                .on_hover_text(a.note());
+        }
+    });
+
+    let value = &mut defaults.certificate;
+    let (chosen, strength) = (value.label(), value.strength());
+    algorithm(ui, "Certificates", chosen, strength, |ui| {
+        for a in CertAlgorithm::SIGNING {
+            ui.selectable_value(value, *a, a.label())
+                .on_hover_text(a.note());
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn moved_sections_keep_their_new_place() {
-        let mut order = Sidebar::default();
-        let before = Group::Ssh.pages(&order);
-        swap(&mut order, Group::Ssh, 0, 1);
-        let after = Group::Ssh.pages(&order);
-        assert_eq!((after[0], after[1]), (before[1], before[0]));
-        assert_eq!(after[2..], before[2..]);
-        swap(&mut order, Group::Ssh, 0, 1);
-        assert_eq!(Group::Ssh.pages(&order), before);
-    }
-
-    #[test]
-    fn unknown_sections_in_the_settings_are_ignored() {
-        let order = Sidebar {
-            order: vec!["from-the-future".to_owned(), "backup".to_owned()],
-            ..Sidebar::default()
-        };
-        let pages = Group::Care.pages(&order);
-        assert_eq!(pages[0], Page::Backup);
-        assert_eq!(pages.len(), 4);
-    }
 
     #[test]
     fn imported_theme_does_not_replace_another() {

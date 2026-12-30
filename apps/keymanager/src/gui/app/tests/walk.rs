@@ -213,7 +213,7 @@ fn every_control_of_a_filled_home_has_a_name() {
     let has_card = cfg!(feature = "offscreen");
     let clicked = walk_all(&dir, has_card);
     let count = clicked.len();
-    assert!(count > 200, "only {count} controls were tried");
+    assert!(count > 150, "only {count} controls were tried");
     // These are only there when a card was found.
     for name in ["New key on the card", "PINs", "Touch", "Factory reset"] {
         let found = clicked.iter().any(|label| label.ends_with(name));

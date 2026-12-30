@@ -3,8 +3,8 @@
 use super::commands::{Command, fuzzy_score};
 use super::pages::Page;
 use super::theme;
+use super::widgets::description;
 use egui::{Align2, Key, Modifiers, RichText, Ui};
-use std::collections::BTreeMap;
 
 /// How many results fit without scrolling far.
 const HEIGHT: f32 = 380.0;
@@ -64,7 +64,7 @@ fn icon(command: Command) -> &'static str {
 }
 
 impl Palette {
-    pub fn show(&mut self, ctx: &egui::Context, shortcuts: &BTreeMap<String, String>) -> Choice {
+    pub fn show(&mut self, ctx: &egui::Context) -> Choice {
         // Before the text field can react to these keys.
         let (down, up, enter) = ctx.input_mut(|input| {
             (
@@ -103,7 +103,7 @@ impl Palette {
                     self.current = self.current.checked_sub(1).unwrap_or(last);
                 }
                 self.current = self.current.min(last);
-                let (clicked, current) = self.results(ui, &found, shortcuts, down || up);
+                let (clicked, current) = self.results(ui, &found, down || up);
                 // The keyboard stays in the field, so say which result is chosen.
                 if let Some(row) = current {
                     ui.ctx().accesskit_node_builder(field.id, |node| {
@@ -112,7 +112,7 @@ impl Palette {
                 }
                 ui.add_space(4.0);
                 let help = "Up and Down choose, Enter opens, Escape closes.";
-                ui.label(RichText::new(help).weak().small());
+                description(ui, help);
                 clicked.or_else(|| enter.then(|| found.get(self.current).copied()).flatten())
             });
         match response.inner {
@@ -128,7 +128,6 @@ impl Palette {
         &self,
         ui: &mut Ui,
         found: &[Command],
-        shortcuts: &BTreeMap<String, String>,
         moved: bool,
     ) -> (Option<Command>, Option<egui::Id>) {
         if found.is_empty() {
@@ -147,7 +146,7 @@ impl Palette {
                     let mut button = egui::Button::selectable(current, text)
                         .min_size(egui::vec2(ui.available_width(), 0.0))
                         .wrap_mode(egui::TextWrapMode::Truncate);
-                    if let Some(shortcut) = command.shortcut(shortcuts) {
+                    if let Some(shortcut) = command.shortcut() {
                         let mut text = RichText::new(shortcut.to_string());
                         if current {
                             let fill = ui.visuals().selection.bg_fill;

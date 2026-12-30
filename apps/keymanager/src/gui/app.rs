@@ -1,19 +1,21 @@
 //! The main window: a sidebar for navigation, and the current page.
 
+mod sidebar;
+
 use super::commands::Command;
 use super::dropped::Dropped;
 use super::logo;
-use super::pages::{Group, Page, Pages};
+use super::pages::{Page, Pages};
 use super::palette::{Choice, Palette};
 use super::theme;
 use super::widgets::{dialog, follow_focus, item_title};
-use egui::{Align, Event, FontId, Key, Layout, RichText, Ui};
+use egui::{Event, Key, RichText, Ui};
 use egui_phosphor::regular as icon;
-use km_core::settings::{Appearance, Settings, SettingsError, Sidebar};
+use km_core::settings::{Settings, SettingsError};
 use km_platform::paths::Paths;
 #[cfg(feature = "offscreen")]
 use km_ssh::tailscale::Tailscale;
-use std::collections::BTreeMap;
+use sidebar::{MenuFocus, sidebar_width, visible_pages};
 
 const PAGE_KEY: &str = "page";
 
@@ -26,6 +28,7 @@ pub struct App {
     page: Page,
     /// The page whose name the sidebar has already scrolled to.
     shown_in_sidebar: Option<Page>,
+    menu_focus: MenuFocus,
     content: Pages,
     /// Settings that the window currently shows.
     applied: Option<Settings>,
@@ -46,99 +49,6 @@ pub struct App {
     dropped: Dropped,
 }
 
-/// The sections of the sidebar from top to bottom.
-fn visible_pages(sidebar: &Sidebar) -> Vec<Page> {
-    let pages = Group::ALL.iter().flat_map(|group| group.pages(sidebar));
-    pages.filter(|page| page.is_visible(sidebar)).collect()
-}
-
-fn group_label(group: Group) -> RichText {
-    RichText::new(group.title()).small().weak()
-}
-
-fn section_label(page: Page) -> String {
-    format!("{}  {}", page.icon(), page.title())
-}
-
-const NAME: &str = "Key Manager";
-/// Follows the name of a section with unsaved changes.
-const UNSAVED: &str = " *";
-
-fn name_font(appearance: &Appearance) -> FontId {
-    FontId::new(appearance.font_size * 1.15, theme::heading_family())
-}
-
-/// Width and height of the icon in the sidebar.
-fn icon_size(appearance: &Appearance) -> f32 {
-    appearance.font_size * 2.0
-}
-
-/// Width at which every line of the sidebar fits, in the current text size.
-fn sidebar_width(ui: &Ui, appearance: &Appearance) -> f32 {
-    let width = |text: String, font| {
-        let color = egui::Color32::PLACEHOLDER;
-        ui.painter().layout_no_wrap(text, font, color).size().x
-    };
-    let body = egui::TextStyle::Button.resolve(ui.style());
-    let sections = Page::ALL
-        .iter()
-        .map(|&page| width(section_label(page) + UNSAVED, body.clone()))
-        .fold(0.0, f32::max);
-    let small = egui::TextStyle::Small.resolve(ui.style());
-    let groups = Group::ALL
-        .iter()
-        .map(|&group| width(group.title().to_owned(), small.clone()))
-        .fold(0.0, f32::max);
-    let logo = icon_size(appearance)
-        + appearance.font_size * 0.5
-        + width(NAME.to_owned(), name_font(appearance));
-    let margin = egui::Frame::side_top_panel(ui.style())
-        .total_margin()
-        .sum()
-        .x;
-    // One point more, so that rounding cannot break a line.
-    let sections = sections.max(groups) + 2.0 * ui.spacing().button_padding.x;
-    // The scroll bar must not cover the names either.
-    let bar = ui.spacing().scroll.bar_width + ui.spacing().scroll.bar_outer_margin;
-    (sections + bar).max(logo).ceil() + margin + 1.0
-}
-
-/// Icon and name of the application, centred on the widest section below.
-fn title(ui: &mut Ui, appearance: &Appearance) {
-    let painter = ui.painter().clone();
-    let layout = |text: String, font, color| painter.layout_no_wrap(text, font, color);
-    let color = ui.visuals().strong_text_color();
-    let name_font = name_font(appearance);
-    let name = layout(NAME.to_owned(), name_font.clone(), color);
-    // Line boxes include empty space, so go by what is visible. Capitals decide
-    // about the middle of the text; the tails of `y` and `g` would lower it.
-    let capital = layout("K".to_owned(), name_font, color).mesh_bounds;
-
-    let gap = appearance.font_size * 0.5;
-    let icon_size = icon_size(appearance);
-    let width = icon_size + gap + name.size().x;
-    let height = icon_size.max(name.size().y);
-    let (area, response) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), height),
-        egui::Sense::hover(),
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, NAME));
-
-    let body = egui::TextStyle::Button.resolve(ui.style());
-    let widest = Page::ALL
-        .iter()
-        .map(|&page| layout(section_label(page), body.clone(), color).size().x)
-        .fold(0.0, f32::max);
-    let middle = area.left() + ui.spacing().button_padding.x + widest / 2.0;
-    let left = (middle - width / 2.0).max(area.left());
-    let centre = area.center().y;
-    let icon_centre = egui::pos2(left + icon_size / 2.0, centre);
-    let icon_area = egui::Rect::from_center_size(icon_centre, egui::Vec2::splat(icon_size));
-    let name_pos = egui::pos2(left + icon_size + gap, centre - capital.center().y);
-    logo::paint(ui.painter(), icon_area, appearance.icon);
-    ui.painter().galley(name_pos, name, color);
-}
-
 /// Removes a typed question mark, and tells whether there was one. Its key
 /// differs between keyboards, so the text counts.
 fn take_question_mark(input: &mut egui::InputState) -> bool {
@@ -149,12 +59,13 @@ fn take_question_mark(input: &mut egui::InputState) -> bool {
     input.events.len() != before
 }
 
-fn help_table(ui: &mut Ui, shortcuts: &BTreeMap<String, String>) {
+fn help_table(ui: &mut Ui) {
     let general = [
         ("Tab".to_owned(), "Next control"),
         ("Shift+Tab".to_owned(), "Previous control"),
         (Key::Space.name().to_owned(), "Use the control"),
         (Key::Escape.name().to_owned(), "Close a dialog"),
+        ("Shift+F10".to_owned(), "Move or hide a section"),
         ("?".to_owned(), "Show the shortcuts"),
     ];
     // Nothing here is clicked, so the lines can be close to each other.
@@ -167,7 +78,7 @@ fn help_table(ui: &mut Ui, shortcuts: &BTreeMap<String, String>) {
             ui.end_row();
         };
         for command in Command::all() {
-            if let Some(shortcut) = command.shortcut(shortcuts) {
+            if let Some(shortcut) = command.shortcut() {
                 row(&shortcut.to_string(), &command.title());
             }
         }
@@ -188,6 +99,7 @@ impl App {
         Self {
             page: page.unwrap_or(Page::Dashboard),
             shown_in_sidebar: None,
+            menu_focus: MenuFocus::default(),
             content: Pages::new(paths, settings.clone()),
             applied: None,
             saved: settings,
@@ -213,7 +125,6 @@ impl App {
 
     fn show_page(&mut self, page: Page) {
         self.content.opened(page);
-        self.content.settings.stop_recording();
         self.page = page;
     }
 
@@ -275,60 +186,14 @@ impl App {
         }
     }
 
-    fn sidebar(&mut self, ui: &mut Ui) {
-        ui.add_space(16.0);
-        title(ui, &self.content.shared.settings.appearance);
-        ui.add_space(16.0);
-
-        egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
-                    for &group in Group::ALL {
-                        self.group(ui, group);
-                    }
-                    follow_focus(ui);
-                });
-            });
-    }
-
-    fn group(&mut self, ui: &mut Ui, group: Group) {
-        let sidebar = &self.content.shared.settings.sidebar;
-        let mut pages = group.pages(sidebar);
-        pages.retain(|page| page.is_visible(sidebar));
-        if pages.is_empty() {
-            return;
-        }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            // In line with the names of the sections.
-            ui.add_space(ui.spacing().button_padding.x);
-            ui.label(group_label(group));
-        });
-        for page in pages {
-            let unsaved = self.content.has_unsaved_changes(page);
-            let marker = if unsaved { UNSAVED } else { "" };
-            let text = section_label(page) + marker;
-            let entry = ui.selectable_label(self.page == page, text);
-            if self.page == page && self.shown_in_sidebar.replace(page) != Some(page) {
-                entry.scroll_to_me(None);
-            }
-            if entry.clicked() {
-                self.show_page(page);
-            }
-        }
-    }
-
     /// Carries out the command whose shortcut was pressed.
     fn react_to_keys(&mut self, ui: &Ui) {
         // A dialog may hold input that would be lost.
         let dialog_open = !ui.memory(|memory| memory.allows_interaction(ui.layer_id()));
-        if dialog_open || self.content.settings.is_recording() {
+        if dialog_open {
             return;
         }
-        let shortcuts = &self.content.shared.settings.shortcuts;
-        let command = ui.input_mut(|input| Command::pressed(input, shortcuts));
+        let command = ui.input_mut(Command::pressed);
         if let Some(command) = command {
             self.run(command);
         } else if !ui.ctx().text_edit_focused() && ui.input_mut(take_question_mark) {
@@ -366,7 +231,7 @@ impl App {
         let Some(palette) = &mut self.palette else {
             return;
         };
-        match palette.show(ui.ctx(), &self.content.shared.settings.shortcuts) {
+        match palette.show(ui.ctx()) {
             Choice::None => {}
             Choice::Close => self.palette = None,
             Choice::Run(command) => {
@@ -380,24 +245,15 @@ impl App {
         if !self.help {
             return;
         }
-        let shortcuts = &self.content.shared.settings.shortcuts;
-        let (dismissed, (close, change)) = dialog(ui.ctx(), "help", 460.0, |ui| {
+        let (dismissed, close) = dialog(ui.ctx(), "help", 460.0, |ui| {
             ui.heading("Keyboard shortcuts");
             egui::ScrollArea::vertical()
                 .max_height(ui.ctx().content_rect().height() * 0.6)
-                .show(ui, |ui| help_table(ui, shortcuts));
+                .show(ui, help_table);
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let close = ui.button("Close").clicked();
-                (close, ui.button("Change shortcuts").clicked())
-            })
-            .inner
+            ui.button("Close").clicked()
         });
-        if change {
-            self.show_page(Page::Settings);
-            self.content.settings.show_shortcuts();
-        }
-        self.help = !(dismissed || close || change);
+        self.help = !(dismissed || close);
     }
 
     /// Keeps the window open while the SSH configuration has unsaved changes.
@@ -523,18 +379,19 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    mod sidebar;
     mod ssh_ca;
     #[cfg(unix)]
     mod tailnet;
     mod walk;
     mod wiring;
 
-    use super::super::commands::Shortcut;
+    use super::sidebar::section_label;
     use super::*;
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
     use km_core::algorithm::{PgpProfile, SshAlgorithm};
-    use km_core::settings::IconColors;
+    use km_core::settings::{IconColors, Sidebar};
 
     /// Runs the window with its files in a temporary directory.
     fn harness(dir: &tempfile::TempDir) -> Harness<'static, App> {
@@ -632,7 +489,7 @@ mod tests {
 
     #[test]
     fn typed_setting_is_saved_when_it_is_complete() {
-        let field = "Command that opens a terminal and runs the program after it";
+        let field = "Terminal command";
         for way in ["enter", "other page", "other window", "close"] {
             let dir = tempfile::tempdir().unwrap();
             let mut harness = harness(&dir);
@@ -1239,31 +1096,6 @@ mod tests {
     }
 
     #[test]
-    fn new_shortcut_is_recorded_and_its_conflict_shown() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut harness = harness(&dir);
-        open(&mut harness, Page::Settings);
-        harness
-            .get_by_label("Shortcut for Encrypt a file or text: None")
-            .click_accesskit();
-        harness.run_steps(3);
-        press_key(&mut harness, egui::Modifiers::NONE, Key::J);
-        assert!(harness.query_by_label_contains("function key").is_some());
-        press_key(&mut harness, egui::Modifiers::COMMAND, Key::K);
-        let state = harness.state();
-        assert!(state.palette.is_none(), "the old shortcut reacted");
-        let chosen = &state.content.shared.settings.shortcuts;
-        // The text names the command key on macOS, so compare its meaning.
-        let recorded = chosen.get("encrypt").and_then(|text| Shortcut::parse(text));
-        assert_eq!(recorded, Shortcut::parse("Ctrl+K"));
-        assert!(
-            harness
-                .query_by_label_contains("also used for: Encrypt")
-                .is_some()
-        );
-    }
-
-    #[test]
     fn dropped_ssh_key_can_be_imported() {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = harness(&dir);
@@ -1318,17 +1150,19 @@ mod tests {
     }
 
     #[test]
-    fn hidden_card_comes_back_through_the_settings() {
+    fn hidden_card_comes_back() {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = harness(&dir);
         harness.get_by_label("Hide Often used").click();
         harness.run_steps(3);
         assert!(harness.query_by_label("Often used").is_none());
-        open(&mut harness, Page::Settings);
-        harness.get_by_label("Often used").click_accesskit();
-        harness.run_steps(3);
-        open(&mut harness, Page::Dashboard);
+        assert!(harness.query_by_label("First steps").is_some());
+        harness.get_by_label("Show hidden cards").click();
+        // The tooltip of the button names the card, too, and goes first.
+        harness.hover_at(egui::Pos2::ZERO);
+        harness.run_steps(5);
         assert!(harness.query_by_label("Often used").is_some());
+        assert!(harness.query_by_label("Show hidden cards").is_none());
     }
 
     #[test]

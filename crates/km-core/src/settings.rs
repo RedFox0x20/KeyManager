@@ -402,10 +402,6 @@ pub struct Settings {
     pub dashboard: Dashboard,
     /// Pages with lists.
     pub lists: Lists,
-    /// Keyboard shortcuts that differ from the usual ones, such as `Ctrl+K`.
-    /// An empty text turns a shortcut off.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub shortcuts: BTreeMap<String, String>,
     /// Appearances that the user saved, by their names.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub themes: BTreeMap<String, Appearance>,
@@ -561,17 +557,15 @@ fn read(path: &Path) -> Result<(String, Table), SettingsError> {
     Ok((text, table))
 }
 
-/// Sections whose names the user chooses. They count as one value, or an entry
+/// The section whose names the user chooses. It counts as one value, or an entry
 /// from the defaults could never be removed.
-const WHOLE: [&str; 2] = ["shortcuts", "themes"];
+const WHOLE: &str = "themes";
 
 /// Replaces values in `settings` with those that `file` contains.
 fn overlay(settings: &mut Table, file: Table) {
     for (name, value) in file {
         match (settings.get_mut(&name), value) {
-            (Some(Value::Table(section)), Value::Table(values))
-                if !WHOLE.contains(&name.as_str()) =>
-            {
+            (Some(Value::Table(section)), Value::Table(values)) if name != WHOLE => {
                 section.extend(values);
             }
             (_, value) => {
@@ -595,7 +589,7 @@ fn edit(file: &mut Table, before: &Table, after: &Table, usual: &Table) {
     for name in differences(before, after) {
         let sections = (before.get(name), after.get(name));
         if let (Some(Value::Table(before)), Some(Value::Table(after))) = sections
-            && !WHOLE.contains(&name.as_str())
+            && name != WHOLE
         {
             let usual = usual.get(name).and_then(Value::as_table).unwrap_or(&none);
             let mut section = match file.remove(name) {
@@ -780,7 +774,6 @@ mod tests {
         settings.sidebar.hidden.insert("backup".to_owned());
         settings.dashboard.hidden.insert("system".to_owned());
         settings.lists.view = ListView::Grid;
-        settings.shortcuts.insert("help".into(), String::new());
         assert!(settings.agent.add(Path::new("/run/other agent")));
         assert!(!settings.agent.add(Path::new("/run/other agent")));
         settings
@@ -822,12 +815,10 @@ mod tests {
     fn provided_defaults_can_be_removed() {
         let dir = tempfile::tempdir().unwrap();
         let defaults = "terminal = \"foot\"\n[agent]\njoin = [\"/run/a\"]\n\
-                        [sidebar]\nhidden = [\"backup\"]\n[shortcuts]\nhelp = \"\"\n\
-                        sign = \"Ctrl+S\"\n[themes.Sea]\ntheme = \"dark\"\n\
+                        [sidebar]\nhidden = [\"backup\"]\n[themes.Sea]\ntheme = \"dark\"\n\
                         [themes.Sun]\ntheme = \"light\"\n";
         let paths = prepare(&dir, defaults, "");
         let mut one_less = Settings::load(&paths).unwrap();
-        one_less.shortcuts.remove("help").unwrap();
         one_less.themes.remove("Sea").unwrap();
         for settings in [one_less, Settings::default()] {
             replace(&settings, &paths);
@@ -896,18 +887,31 @@ mod tests {
     }
 
     #[test]
+    fn shortcuts_of_an_earlier_version_survive_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = "[shortcuts]\nsign = \"Ctrl+Shift+S\"\nhelp = \"\" # none\n";
+        let paths = prepare(&dir, "", own);
+        Settings::update(&paths, |settings| settings.agent.gnupg = true).unwrap();
+        let text = std::fs::read_to_string(paths.settings_file()).unwrap();
+        assert!(
+            text.contains(own) && text.contains("gnupg = true"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn text_of_the_user_survives_saving() {
         let dir = tempfile::tempdir().unwrap();
-        let own = "# Mine\r\n[shortcuts]\r\nhelp = \"F1\" # easy\r\nsign = \"Ctrl+S\"\r\n\r\n\
+        let own = "# Mine\r\n[defaults]\r\npgp = \"auto\" # easy\r\nssh = \"ed25519\"\r\n\r\n\
                    [themes.Sun]\r\ntheme = \"light\" # bright\r\nnovelty = 1\r\n";
         let paths = prepare(&dir, "", own);
         Settings::update(&paths, |settings| {
-            settings.shortcuts.insert("sign".into(), "Ctrl+T".into());
+            settings.defaults.ssh = Some(SshAlgorithm::MlDsa44Ed25519);
             settings.themes.get_mut("Sun").unwrap().corner_radius = 3;
         })
         .unwrap();
         let text = std::fs::read_to_string(paths.settings_file()).unwrap();
-        let expected = own.replace("Ctrl+S", "Ctrl+T") + "corner_radius = 3\r\n";
+        let expected = own.replace("\"ed25519\"", "\"mldsa44-ed25519\"") + "corner_radius = 3\r\n";
         assert_eq!(text, expected);
     }
 
