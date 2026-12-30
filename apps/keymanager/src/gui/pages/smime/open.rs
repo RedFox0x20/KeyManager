@@ -13,6 +13,7 @@ use crate::smime::{
 };
 use anyhow::{Context as _, Result, bail};
 use egui::Ui;
+use km_core::outdated::Outdated;
 use km_platform::fs::Access;
 use km_platform::paths::Paths;
 use km_x509::cms::{CmsError, Kind, kind, mail};
@@ -39,6 +40,8 @@ struct Opened {
     text: Option<Zeroizing<String>>,
     file: Option<PathBuf>,
     is_unprotected: bool,
+    /// Set if the encryption is no longer secure.
+    outdated: Option<Outdated>,
 }
 
 #[derive(Default)]
@@ -104,6 +107,7 @@ fn check(paths: &Paths, source: &Source, file: Option<PathBuf>) -> Result<Opened
         text,
         file: None,
         is_unprotected: false,
+        outdated: None,
     })
 }
 
@@ -141,6 +145,7 @@ fn decrypt(
         text,
         file,
         is_unprotected: !sealed.is_authenticated(),
+        outdated: sealed.outdated(),
     })
 }
 
@@ -267,6 +272,9 @@ impl Open {
         let Some(opened) = &self.opened else { return };
         ui.add_space(8.0);
         reports(ui, opened.reports.as_deref().unwrap_or_default());
+        if let Some(outdated) = &opened.outdated {
+            warning(ui, &outdated.to_string());
+        }
         if opened.is_unprotected {
             warning(ui, NO_PROTECTION);
         }

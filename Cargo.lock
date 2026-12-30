@@ -3502,8 +3502,10 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "base64ct",
+ "cbc",
  "cms",
  "der",
+ "des",
  "instant-acme",
  "jiff",
  "km-core",

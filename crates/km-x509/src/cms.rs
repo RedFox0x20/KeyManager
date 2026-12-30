@@ -8,6 +8,7 @@ mod envelope;
 mod key;
 pub mod mail;
 mod signed;
+mod triple_des;
 
 pub(crate) use envelope::ml_kem_public;
 pub use envelope::{Cipher, Envelope, Recipient, encrypt};

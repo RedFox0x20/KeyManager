@@ -11,6 +11,7 @@ use crate::smime::{
 };
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
+use km_core::outdated::Outdated;
 use km_platform::fs::Access;
 use km_x509::chain::Certificate;
 use km_x509::cms::{Cipher, Placement, Signer, mail::Format};
@@ -198,6 +199,8 @@ struct Written<'a> {
     output: &'a Path,
     #[serde(skip_serializing_if = "Option::is_none")]
     signatures: Option<&'a [Report]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outdated: Option<&'a Outdated>,
 }
 
 #[derive(Serialize)]
@@ -255,13 +258,16 @@ fn write(
     file: Option<&Path>,
     access: Access,
     data: &[u8],
-    signatures: Option<&[Report]>,
     cx: &Context,
 ) -> Result<()> {
     target.write(file, access, cx, |output| Ok(output.write_all(data)?))?;
     let Some(output) = file else { return Ok(()) };
-    let text = format!("{}\n", output.display());
-    cx.out.print(Written { output, signatures }, &text)
+    let written = Written {
+        output,
+        signatures: None,
+        outdated: None,
+    };
+    cx.out.print(written, &format!("{}\n", output.display()))
 }
 
 /// Asks for the passphrase of a stored key if it has one.
@@ -297,7 +303,6 @@ fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
         target.as_deref(),
         Access::Default,
         &message,
-        None,
         cx,
     )?;
     shared::record_protected(&cx.paths, Some(&own.name), &[]);
@@ -386,7 +391,6 @@ fn encrypt(args: &Encrypt, cx: &Context) -> Result<Exit> {
         target.as_deref(),
         Access::Default,
         &message,
-        None,
         cx,
     )?;
     let own = own.as_ref().map(|own| own.name.as_str());
@@ -405,6 +409,10 @@ fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
     if let Some(report) = opened.reports.as_deref().and_then(forged) {
         return Err(BadSignature(report.summary.clone()).into());
     }
+    let outdated = sealed.outdated();
+    if let Some(outdated) = &outdated {
+        cx.message(&outdated.to_string());
+    }
     if !sealed.is_authenticated() {
         cx.message(&format!("warning: {NO_PROTECTION}"));
     }
@@ -413,14 +421,18 @@ fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
         None if args.raw => {}
         None => cx.message("The message is not signed, so anyone could have written it."),
     }
-    write(
-        &args.target,
-        target.as_deref(),
-        Access::Private,
-        &opened.contents,
-        opened.reports.as_deref(),
-        cx,
-    )?;
+    let file = target.as_deref();
+    args.target.write(file, Access::Private, cx, |output| {
+        Ok(output.write_all(&opened.contents)?)
+    })?;
+    if let Some(output) = file {
+        let written = Written {
+            output,
+            signatures: opened.reports.as_deref(),
+            outdated: outdated.as_ref(),
+        };
+        cx.out.print(written, &format!("{}\n", output.display()))?;
+    }
     activity::record(&cx.paths, "Decrypted with a certificate", &own.name);
     let outcome = opened.reports.as_deref().map(overall);
     Ok(match outcome.map(exit) {
@@ -513,14 +525,7 @@ fn export(args: &Export, cx: &Context) -> Result<()> {
     };
     let store = shared::store(&cx.paths);
     let data = pkcs12::export(&store, &own.name, passphrase.as_ref(), &password)?;
-    write(
-        &args.target,
-        target.as_deref(),
-        Access::Private,
-        &data,
-        None,
-        cx,
-    )?;
+    write(&args.target, target.as_deref(), Access::Private, &data, cx)?;
     activity::record(&cx.paths, "Exported a certificate and its key", &own.name);
     Ok(())
 }

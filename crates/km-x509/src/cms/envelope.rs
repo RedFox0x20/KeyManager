@@ -1,7 +1,9 @@
 //! Encrypting for the owners of certificates, and decrypting.
 
 use super::key::{self, EC, Hash, P256, P384, RSA};
-use super::{CmsError, ID_AUTH_ENVELOPED, ID_DATA, ID_ENVELOPED, read_info, write_info};
+use super::{
+    CmsError, ID_AUTH_ENVELOPED, ID_DATA, ID_ENVELOPED, read_info, triple_des, write_info,
+};
 use crate::chain::{Certificate, ChainError};
 use crate::text::one_line;
 use aws_lc_rs::aead::{AES_128_GCM, AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
@@ -32,6 +34,7 @@ use cms::kemri::{CmsOriForKemOtherInfo, ID_ORI_KEM, KemRecipientInfo};
 use der::asn1::{BitString, ContextSpecific, Null, ObjectIdentifier, OctetString};
 use der::{Any, Decode, Encode, Sequence, SliceReader, TagNumber};
 use km_core::algorithm::Strength;
+use km_core::outdated::Outdated;
 use ml_kem::{DecapsulationKey512, DecapsulationKey768, DecapsulationKey1024, Seed};
 use pkcs8::PrivateKeyInfoRef;
 use x509_cert::ext::pkix::SubjectKeyIdentifier;
@@ -51,6 +54,8 @@ const AES128_GCM: ObjectIdentifier = oid("2.16.840.1.101.3.4.1.6");
 const AES256_CBC: ObjectIdentifier = oid("2.16.840.1.101.3.4.1.42");
 const AES256_WRAP: ObjectIdentifier = oid("2.16.840.1.101.3.4.1.45");
 const AES256_GCM: ObjectIdentifier = oid("2.16.840.1.101.3.4.1.46");
+const DES3_CBC: ObjectIdentifier = oid("1.2.840.113549.3.7");
+const DES3_WRAP: ObjectIdentifier = oid("1.2.840.113549.1.9.16.3.6");
 const HKDF_WITH_SHA256: ObjectIdentifier = oid("1.2.840.113549.1.9.16.3.28");
 const RSA_OAEP: ObjectIdentifier = oid("1.2.840.113549.1.1.7");
 const MGF1: ObjectIdentifier = oid("1.2.840.113549.1.1.8");
@@ -374,7 +379,14 @@ fn wrap_key(wrapping: &[u8], key: &[u8]) -> Result<Vec<u8>, CmsError> {
     Ok(output)
 }
 
-fn unwrap_key(wrapping: &[u8], key: &[u8]) -> Result<Secret, CmsError> {
+fn unwrap_key(
+    wrap: &AlgorithmIdentifierOwned,
+    wrapping: &[u8],
+    key: &[u8],
+) -> Result<Secret, CmsError> {
+    if wrap.oid == DES3_WRAP {
+        return triple_des::unwrap(wrapping, key);
+    }
     let mut output = Zeroizing::new(vec![0; key.len()]);
     let length = kek(wrapping)?
         .unwrap(key, &mut output)
@@ -388,6 +400,8 @@ fn unwrap_key(wrapping: &[u8], key: &[u8]) -> Result<Secret, CmsError> {
 fn wrap_length(wrap: &AlgorithmIdentifierOwned) -> Result<u16, CmsError> {
     match wrap.oid {
         AES128_WRAP => Ok(16),
+        // Only old messages use it. We always wrap with AES.
+        DES3_WRAP => Ok(24),
         AES256_WRAP => Ok(32),
         other => Err(CmsError::Unsupported(format!("the key wrapping {other}"))),
     }
@@ -690,7 +704,7 @@ fn unwrap_ecdh(
     let length = wrap_length(&wrap)?;
     let extra = shared_info(&wrap, info.ukm.clone(), length)?;
     let kek = shared_key(&own, other.public_key.raw_bytes(), hash, &extra, length)?;
-    unwrap_key(&kek, wrapped)
+    unwrap_key(&wrap, &kek, wrapped)
 }
 
 fn oaep(parameters: Option<&Any>) -> Result<&'static OaepAlgorithm, CmsError> {
@@ -766,7 +780,7 @@ fn unwrap_ml_kem(info: &KemRecipientInfo, key: &[u8]) -> Result<Secret, CmsError
         .decapsulate(info.kem_ct.as_bytes().into())
         .map_err(|_| CmsError::CannotOpen)?;
     let kek = kem_key(secret.as_ref(), &info.wrap, length, info.ukm.clone())?;
-    unwrap_key(&kek, info.encrypted_key.as_bytes())
+    unwrap_key(&info.wrap, &kek, info.encrypted_key.as_bytes())
 }
 
 impl Envelope {
@@ -806,6 +820,12 @@ impl Envelope {
     #[must_use]
     pub const fn is_authenticated(&self) -> bool {
         self.authentication.is_some()
+    }
+
+    /// Warns about a message whose encryption is no longer secure.
+    #[must_use]
+    pub fn outdated(&self) -> Option<Outdated> {
+        (self.content.content_enc_alg.oid == DES3_CBC).then(Outdated::triple_des)
     }
 
     /// Whether the owner of a certificate can open it.
@@ -858,6 +878,7 @@ impl Envelope {
         let expected = match algorithm.oid {
             AES128_CBC | AES128_GCM => 16,
             AES256_CBC | AES256_GCM => 32,
+            DES3_CBC => triple_des::KEY,
             other => return Err(CmsError::Unsupported(format!("the cipher {other}"))),
         };
         if key.len() != expected {
@@ -891,6 +912,13 @@ impl Envelope {
                     .and_then(PaddedBlockDecryptingKey::cbc_pkcs7)
                     .and_then(|key| Ok(key.decrypt(&mut data, context)?.len()))
                     .map_err(|_| CmsError::CannotOpen)?
+            }
+            (DES3_CBC, None) => {
+                let iv: OctetString = parameters.decode_as().map_err(|_| CmsError::Unreadable)?;
+                if iv.as_bytes().len() != triple_des::BLOCK {
+                    return Err(CmsError::Unreadable);
+                }
+                triple_des::open(key, iv.as_bytes(), &mut data)?
             }
             // Contents without the protection that the cipher is for.
             _ => return Err(CmsError::Unreadable),

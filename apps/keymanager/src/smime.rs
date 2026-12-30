@@ -4,6 +4,7 @@
 use crate::messages::printable;
 use crate::{activity, dates};
 use anyhow::{Context as _, Result, bail};
+use km_core::outdated::Outdated;
 use km_platform::paths::Paths;
 use km_x509::chain::{Authorities, Certificate, Purpose, Trust, check as check_trust};
 use km_x509::cms::{
@@ -763,6 +764,11 @@ impl Sealed {
 
     pub const fn is_authenticated(&self) -> bool {
         self.envelope.is_authenticated()
+    }
+
+    /// Warns if the encryption is no longer secure.
+    pub fn outdated(&self) -> Option<Outdated> {
+        self.envelope.outdated()
     }
 
     /// Finds one's own certificate that opens the message.

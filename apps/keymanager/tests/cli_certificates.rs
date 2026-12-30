@@ -246,6 +246,24 @@ fn messages_are_encrypted_signed_and_opened_again() {
 }
 
 #[test]
+fn messages_with_triple_des_are_opened_with_a_warning() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.import("carol", "RSA", ENCRYPTION);
+    home.openssl("cms -encrypt -binary -in letter -des3 -outform DER -out old.p7m carol.pem");
+    let output = home.run("--json smime decrypt old.p7m --passphrase-file pw");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(home.read("old"), "Dear Bob\n");
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(messages.contains("WARNING: outdated"), "{messages}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let what = result["data"]["outdated"]["what"].as_str().unwrap();
+    assert!(what.contains("3DES"), "{result}");
+}
+
+#[test]
 fn contents_with_a_forged_signature_are_withheld() {
     if !have_tools(&["openssl"]) {
         return;
