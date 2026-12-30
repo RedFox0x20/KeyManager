@@ -101,7 +101,7 @@ jobs:
         run: |
           useradd --create-home builder
           chown -R builder .
-          runuser -u builder -- bash -c 'cd packaging/arch && makepkg --nocheck'
+          runuser -u builder -- bash -c 'cd packaging/arch && makepkg'
           pacman -U --noconfirm packaging/arch/*.pkg.tar.zst
           keymanager --version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

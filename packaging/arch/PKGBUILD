@@ -40,11 +40,6 @@ build() {
   cargo build --package keymanager --release --frozen --target-dir "$srcdir/target"
 }
 
-check() {
-  cd "$_root"
-  cargo test --package keymanager --release --frozen --target-dir "$srcdir/target"
-}
-
 package() {
   "$_root/packaging/stage.sh" "$srcdir/target/release" "$pkgdir/usr"
 }

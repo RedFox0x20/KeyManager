@@ -56,11 +56,9 @@ rustPlatform.buildRustPackage {
     "--package"
     "keymanager"
   ];
-  # The reference tools for the full test suite come from the dev shell.
-  cargoTestFlags = [
-    "--package"
-    "keymanager"
-  ];
+  # The tests would compile everything of ours again in release mode. They run in
+  # the dev shell instead, which also has the reference tools: `scripts/test.sh`.
+  doCheck = false;
 
   nativeBuildInputs = [
     cmake
