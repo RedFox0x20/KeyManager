@@ -88,6 +88,9 @@ fn help_table(ui: &mut Ui) {
     });
 }
 
+/// Part of the margin of a page that its scroll bar uses.
+const SCROLL_BAR_SPACE: i8 = 14;
+
 impl App {
     /// `problem` tells why the settings are not the ones from the file.
     pub fn new(
@@ -327,7 +330,12 @@ impl App {
             .show(ui, |ui| self.sidebar(ui));
         self.problem_bar(ui);
 
-        let frame = egui::Frame::central_panel(ui.style()).inner_margin(20);
+        let mut margin = egui::Margin::same(20);
+        if !self.page.scrolls_itself() {
+            // The scroll bar goes there, or it would cover the edges of the cards.
+            margin.right -= SCROLL_BAR_SPACE;
+        }
+        let frame = egui::Frame::central_panel(ui.style()).inner_margin(margin);
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             if self.page.scrolls_itself() {
                 self.content.show(ui, self.page);
@@ -338,6 +346,7 @@ impl App {
                 .id_salt(self.page)
                 .auto_shrink(false)
                 .show(ui, |ui| {
+                    ui.set_max_width(ui.available_width() - f32::from(SCROLL_BAR_SPACE));
                     self.content.show(ui, self.page);
                     follow_focus(ui);
                 });
