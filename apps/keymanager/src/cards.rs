@@ -35,6 +35,11 @@ mod simulated {
     /// Set while the interface is drawn into a file.
     static NO_DEVICES: AtomicBool = AtomicBool::new(false);
 
+    /// Contents of the card that the tests in this process use, since they
+    /// cannot change the environment while others run.
+    #[cfg(test)]
+    pub static CARD_FOR_TESTS: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
     /// Keeps this process away from the devices of the user.
     pub fn forbid_devices() {
         NO_DEVICES.store(true, Ordering::Relaxed);
@@ -46,6 +51,13 @@ mod simulated {
 }
 #[cfg(feature = "offscreen")]
 pub use simulated::forbid_devices;
+
+/// Lets all tests in this process find a simulated card.
+#[cfg(all(test, feature = "offscreen"))]
+pub fn simulate_for_tests(file: std::path::PathBuf) {
+    let is_first = simulated::CARD_FOR_TESTS.set(file).is_ok();
+    assert!(is_first, "another test already has a card");
+}
 
 /// The cards that are plugged in.
 ///
@@ -60,8 +72,11 @@ pub use simulated::forbid_devices;
 pub fn source() -> Result<Box<dyn CardSource>, CardError> {
     #[cfg(feature = "offscreen")]
     {
-        if let Some(file) = std::env::var_os("KEYMANAGER_SIMULATED_CARD") {
-            let cards = km_hardware::simulation::SimulatedCards::in_file(file.into());
+        let file = std::env::var_os("KEYMANAGER_SIMULATED_CARD").map(Into::into);
+        #[cfg(test)]
+        let file = simulated::CARD_FOR_TESTS.get().cloned().or(file);
+        if let Some(file) = file {
+            let cards = km_hardware::simulation::SimulatedCards::in_file(file);
             return Ok(Box::new(cards));
         }
         if simulated::devices_are_forbidden() {

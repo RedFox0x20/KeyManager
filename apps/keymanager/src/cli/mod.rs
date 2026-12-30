@@ -506,6 +506,7 @@ pub fn run_for_test(paths: &Paths, arguments: &[&str]) -> Result<()> {
     match &cli.command {
         Some(Command::Ssh(command)) => ssh::run(command, &cx),
         Some(Command::Pgp(command)) => pgp::run(command, &cx),
+        Some(Command::Hardware(command)) => hardware::run(command, &cx),
         Some(Command::Cert(command)) => cert::run(command, &cx),
         Some(Command::Smime(command)) => smime::run(command, &cx),
         Some(Command::Age(command)) => age::run(command, &cx),

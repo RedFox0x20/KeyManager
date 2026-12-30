@@ -42,6 +42,13 @@ fn fill(dir: &tempfile::TempDir) {
     ] {
         run(line);
     }
+    #[cfg(feature = "offscreen")]
+    {
+        std::fs::write(work.join("pin"), "123456\n").unwrap();
+        std::fs::write(work.join("admin"), "12345678\n").unwrap();
+        crate::cards::simulate_for_tests(work.join("card.json"));
+        run("hardware pgp generate Carol --pin-file @pin --admin-pin-file @admin");
+    }
     let config = "Host server\n  HostName 127.0.0.1\n";
     std::fs::write(dir.path().join("ssh/config"), config).unwrap();
 }
@@ -63,11 +70,9 @@ fn settle(harness: &mut Harness<'static, App>) {
 
 /// Things to click that lead further. Left out is what would talk to a device,
 /// a server or another program, or write a file.
-fn is_safe(label: &str) -> bool {
+fn is_safe(label: &str, has_card: bool) -> bool {
     if label.ends_with("Look for cards") {
-        // Never a real one. Set this to include the pages of a card.
-        return cfg!(feature = "offscreen")
-            && std::env::var_os("KEYMANAGER_SIMULATED_CARD").is_some();
+        return has_card;
     }
     ![
         "Connect",
@@ -88,7 +93,7 @@ fn is_safe(label: &str) -> bool {
 }
 
 /// The names of what can be clicked on the page, or in the dialog above it.
-fn choices(harness: &Harness<'static, App>) -> Vec<(Role, String)> {
+fn choices(harness: &Harness<'static, App>, has_card: bool) -> Vec<(Role, String)> {
     harness
         .root()
         .children_recursive()
@@ -103,7 +108,7 @@ fn choices(harness: &Harness<'static, App>) -> Vec<(Role, String)> {
                 .flatten()
                 .map(|l| (role, l))
         })
-        .filter(|(_, label)| is_safe(label))
+        .filter(|(_, label)| is_safe(label, has_card))
         .collect()
 }
 
@@ -119,8 +124,9 @@ fn has_dialog(harness: &Harness<'static, App>) -> bool {
     !harness.ctx.memory(|memory| memory.allows_interaction(page))
 }
 
-/// Clicks everything on a page once, also what appears on the way.
-fn walk(dir: &tempfile::TempDir, page: Page) -> (Vec<String>, usize) {
+/// Clicks everything on a page once, also what appears on the way. Returns the
+/// problems, and the names of what was clicked.
+fn walk(dir: &tempfile::TempDir, page: Page, has_card: bool) -> (Vec<String>, BTreeSet<String>) {
     let mut harness = harness(dir);
     let mut problems = BTreeSet::new();
     let mut seen = BTreeSet::new();
@@ -134,7 +140,7 @@ fn walk(dir: &tempfile::TempDir, page: Page) -> (Vec<String>, usize) {
             }
         };
         check(&harness, "opening");
-        let next = choices(&harness)
+        let next = choices(&harness, has_card)
             .into_iter()
             .find(|(_, label)| !seen.contains(label));
         let Some((role, label)) = next else { break };
@@ -144,9 +150,14 @@ fn walk(dir: &tempfile::TempDir, page: Page) -> (Vec<String>, usize) {
         if has_dialog(&harness) {
             // Only what changes the form: its buttons would carry it out.
             let mut tried = BTreeSet::new();
-            while let Some((role, option)) = choices(&harness).into_iter().find(|(role, option)| {
-                matches!(role, Role::RadioButton | Role::CheckBox) && !tried.contains(option)
-            }) {
+            while let Some((role, option)) =
+                choices(&harness, has_card)
+                    .into_iter()
+                    .find(|(role, option)| {
+                        matches!(role, Role::RadioButton | Role::CheckBox)
+                            && !tried.contains(option)
+                    })
+            {
                 click(&mut harness, role, &option);
                 check(&harness, &format!("{label} > {option}"));
                 tried.insert(option);
@@ -163,16 +174,18 @@ fn walk(dir: &tempfile::TempDir, page: Page) -> (Vec<String>, usize) {
             settle(&mut harness);
         }
     }
-    (problems.into_iter().collect(), seen.len())
+    (problems.into_iter().collect(), seen)
 }
 
-fn walk_all(dir: &tempfile::TempDir) -> usize {
+/// Walks through all pages. `has_card` tells that a simulated card is there, so
+/// that looking for cards cannot find a real one.
+fn walk_all(dir: &tempfile::TempDir, has_card: bool) -> Vec<String> {
     let mut problems = Vec::new();
-    let mut clicked = 0;
+    let mut clicked = Vec::new();
     for &page in Page::ALL {
-        let (found, count) = walk(dir, page);
+        let (found, names) = walk(dir, page, has_card);
         problems.extend(found);
-        clicked += count;
+        clicked.extend(names);
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     clicked
@@ -181,13 +194,20 @@ fn walk_all(dir: &tempfile::TempDir) -> usize {
 #[test]
 fn every_control_of_an_empty_home_has_a_name() {
     let dir = tempfile::tempdir().unwrap();
-    walk_all(&dir);
+    walk_all(&dir, false);
 }
 
 #[test]
 fn every_control_of_a_filled_home_has_a_name() {
     let dir = tempfile::tempdir().unwrap();
     fill(&dir);
-    let clicked = walk_all(&dir);
-    assert!(clicked > 200, "only {clicked} controls were tried");
+    let has_card = cfg!(feature = "offscreen");
+    let clicked = walk_all(&dir, has_card);
+    let count = clicked.len();
+    assert!(count > 200, "only {count} controls were tried");
+    // These are only there when a card was found.
+    for name in ["New key on the card", "PINs", "Touch", "Factory reset"] {
+        let found = clicked.iter().any(|label| label.ends_with(name));
+        assert_eq!(found, has_card, "{name}");
+    }
 }
