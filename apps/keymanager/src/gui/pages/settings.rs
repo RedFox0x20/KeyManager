@@ -77,6 +77,14 @@ impl SettingsPage {
         ui.add_space(4.0);
         card(ui, "Agent", |ui| agent(ui, &mut settings.agent));
         ui.add_space(4.0);
+        card(ui, "Certificates", |ui| {
+            let text = "Trust the authorities that this system trusts";
+            ui.checkbox(&mut settings.certificates.trust_system, text);
+            let text = "They can vouch for certificates, signers and time servers, in addition \
+                        to those that you choose. You can exclude single ones on the page S/MIME.";
+            ui.label(RichText::new(text).weak());
+        });
+        ui.add_space(4.0);
         card(ui, "Terminal", |ui| {
             self.is_typing = terminal(ui, &mut settings.terminal);
         });

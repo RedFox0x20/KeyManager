@@ -1,6 +1,7 @@
 use crate::authority::{Authority, ENCRYPTION, SIGNING, TIMESTAMP, now};
 use km_testkit::have_tools;
 use km_x509::cms::{Placement, Verdict, mail, sign, verify};
+use km_x509::sha1::Sha1;
 use km_x509::trust::Trusted;
 
 const MESSAGE: &[u8] = b"Pay 10 euros\nto Bob\n";
@@ -15,7 +16,7 @@ const ALGORITHMS: &[&str] = &[
 
 fn verdict(authority: &Authority, message: &[u8], content: Option<&[u8]>) -> Verdict {
     let trusted = authority.trusted();
-    let mut signed = verify(message, content, &trusted, now()).unwrap();
+    let mut signed = verify(message, content, &trusted, now(), Sha1::Refused).unwrap();
     assert_eq!(signed.signatures.len(), 1);
     signed.signatures.remove(0).verdict
 }
@@ -93,7 +94,7 @@ fn signatures_of_openssl_are_accepted_and_changes_noticed() {
             "{label}"
         );
         if is_attached {
-            let signed = verify(&message, None, &Trusted::default(), now()).unwrap();
+            let signed = verify(&message, None, &Trusted::default(), now(), Sha1::Refused).unwrap();
             assert_eq!(signed.content.as_deref(), Some(MESSAGE), "{label}");
             assert_eq!(signed.signatures[0].verdict, Verdict::UnknownSigner);
         }
@@ -123,7 +124,7 @@ fn no_single_changed_byte_is_accepted() {
     for position in 0..good.len() {
         let mut bad = good.clone();
         bad[position] ^= 1;
-        let Ok(signed) = verify(&bad, None, &trusted, now()) else {
+        let Ok(signed) = verify(&bad, None, &trusted, now(), Sha1::Refused) else {
             continue;
         };
         let is_accepted = signed
@@ -222,8 +223,14 @@ fn signed_mail_is_exchanged_with_openssl() {
                  {options}"
             ));
             let found = mail::read(&mail).unwrap();
-            let verified =
-                verify(&found.message, found.content.as_deref(), &trusted, now()).unwrap();
+            let verified = verify(
+                &found.message,
+                found.content.as_deref(),
+                &trusted,
+                now(),
+                Sha1::Refused,
+            )
+            .unwrap();
             assert_eq!(
                 verified.signatures[0].verdict,
                 Verdict::Trusted,
@@ -306,7 +313,7 @@ fn trusting_a_certificate_does_not_extend_its_purpose() {
         authorities: vec![authority.certificate("server")],
         ..Trusted::default()
     };
-    let verified = verify(&message, None, &trusted, now()).unwrap();
+    let verified = verify(&message, None, &trusted, now(), Sha1::Refused).unwrap();
     let Verdict::Invalid(reason) = &verified.signatures[0].verdict else {
         panic!("{verified:?}");
     };

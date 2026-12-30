@@ -5,13 +5,15 @@ use super::output::lines;
 use super::passphrase::{self, Source};
 use super::{Context, Exit};
 use crate::certificates::{
-    BELOW_ROOT_LIFETIME, LIFETIME, ROOT_LIFETIME, deletion, is_due, last_second, state,
+    BELOW_ROOT_LIFETIME, LIFETIME, ROOT_LIFETIME, deletion, is_due, last_second, outdated_key_file,
+    state,
 };
 use crate::messages::{printable, read_secret_text};
 use crate::{activity, dates, smime};
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use km_core::algorithm::CertAlgorithm;
+use km_core::outdated::Outdated;
 use km_core::settings::Settings;
 use km_x509::acme::{self, AcmeError, Client, DnsRecord, Method, Observer, Server};
 use km_x509::ca::CertError;
@@ -22,7 +24,8 @@ use km_x509::kem;
 use km_x509::manage::{self, Kind, NewKey, Stored};
 use km_x509::name::Name;
 use km_x509::revocation::{self, DEFAULT_LIST_DAYS, MAX_LIST_DAYS, Revoked};
-use km_x509::store::{KEY, PrivatePart, Store, StoreError};
+use km_x509::store::{KEY, PrivatePart, Store, StoreError, describe_key};
+use km_x509::trust::TrustedBy;
 use km_x509::verify::{Outcome, Report, Revocation};
 use secrecy::SecretString;
 use serde::Serialize;
@@ -143,7 +146,7 @@ pub enum Command {
         name: String,
         /// The certificate, if possible with those of its issuers
         file: PathBuf,
-        /// Its private key, in PKCS#8 form
+        /// Its private key in PEM format, as OpenSSL writes it
         #[arg(long, value_name = "FILE")]
         key: Option<PathBuf>,
         #[command(flatten)]
@@ -153,20 +156,24 @@ pub enum Command {
         no_passphrase: bool,
     },
     /// List the certificates that you chose to trust
-    Trusted,
+    Trusted(super::smime::Which),
     /// Trust a certificate that signed itself, or another authority
     ///
     /// It can vouch for certificates, for the signers of files and messages, and
     /// for time servers.
     Trust {
-        /// A stored certificate, or a file in PEM or DER format
+        /// A stored certificate, a file in PEM or DER format, or the name or
+        /// fingerprint of an authority that you stopped trusting
         #[arg(value_name = "NAME|FILE")]
         certificate: String,
     },
     /// Stop trusting a certificate
+    ///
+    /// This also works for the authorities that this system trusts. Only Key
+    /// Manager stops trusting them. `keymanager cert trust` takes it back.
     Distrust {
-        /// A stored certificate, or a fingerprint of which the first 8 digits
-        /// are enough
+        /// A stored certificate, the name of an authority, or a fingerprint of
+        /// which the first 8 digits are enough
         #[arg(value_name = "NAME|FINGERPRINT")]
         certificate: String,
     },
@@ -397,6 +404,8 @@ pub struct Verify {
     /// What it has to be good for
     #[arg(long, value_enum)]
     usage: Option<Usage>,
+    #[command(flatten)]
+    old: super::smime::AllowSha1,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -666,9 +675,18 @@ impl Session<'_> {
     fn show(&self, name: &str) -> Result<()> {
         let stored = manage::find(&self.store, name)?;
         let all = manage::list(&self.store)?;
+        if let Some(info) = &stored.certificate {
+            self.warn(&info.outdated);
+        }
         self.cx
             .out
             .print(Row::from(&stored), &details(&stored, &all))
+    }
+
+    fn warn(&self, found: &[Outdated]) {
+        for outdated in found {
+            self.cx.message(&printable(&outdated.to_string()));
+        }
     }
 
     fn record(&self, action: &str, name: &str) {
@@ -800,10 +818,15 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Inspect { file } => {
             let items = inspect::inspect(&read(file)?)?;
             let text: Vec<_> = items.iter().map(item_text).collect();
+            for item in &items {
+                if let Item::Certificate(info) = item {
+                    session.warn(&info.outdated);
+                }
+            }
             cx.out.print(&items, &text.join("\n"))?;
         }
         Command::Verify(arguments) => return session.verify(arguments),
-        Command::Trusted => super::smime::list_trusted(cx)?,
+        Command::Trusted(which) => super::smime::list_trusted(*which, cx)?,
         Command::Trust { certificate } => session.trust(certificate)?,
         Command::Distrust { certificate } => session.distrust(certificate)?,
         Command::Import {
@@ -842,7 +865,11 @@ struct LinkRow<'a> {
 #[derive(Serialize)]
 struct ReportRow<'a> {
     result: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trusted_by: Option<TrustedBy>,
     missing_issuer: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[Outdated]>::is_empty")]
+    outdated: &'a [Outdated],
     certificates: Vec<LinkRow<'a>>,
 }
 
@@ -862,7 +889,11 @@ fn report_row(report: &Report) -> ReportRow<'_> {
             Outcome::UnknownAuthority => "unknown-authority",
             Outcome::Invalid => "invalid",
         },
+        trusted_by: report
+            .trusted_by
+            .filter(|_| report.outcome() == Outcome::Trusted),
         missing_issuer: report.missing_issuer.as_deref(),
+        outdated: &report.outdated,
         certificates: report
             .links
             .iter()
@@ -1045,13 +1076,9 @@ impl Session<'_> {
             .file
             .as_deref()
             .filter(|_| certificates.len() == 1);
-        let list = smime::authorities(&self.cx.paths);
-        let mut check = manage::check(&self.store, &list, certificates)?;
-        for file in &arguments.ca {
-            check
-                .trusted
-                .extend(inspect::read_certificates(&read(file)?)?);
-        }
+        let (mut check, problem) =
+            smime::certificate_check(&self.cx.paths, certificates, &arguments.ca)?;
+        super::smime::warn_system(problem.as_ref(), self.cx);
         for file in &arguments.crl {
             check
                 .lists
@@ -1059,9 +1086,20 @@ impl Session<'_> {
         }
         check.name.clone_from(&arguments.name);
         check.usage = arguments.usage.map(Into::into);
+        check.sha1 = arguments.old.choice();
         let report = check.run()?;
+        self.warn(&report.outdated);
+        if report.needs_sha1() {
+            super::smime::explain_sha1(self.cx);
+        }
         let text = crate::certificates::report_lines(&report).join("\n") + "\n";
         self.cx.out.print(report_row(&report), &text)?;
+        if let Some(authority) = report.distrusted.as_ref() {
+            self.cx.message(&format!(
+                "To trust it again, use `keymanager cert trust {}`.",
+                authority.fingerprint()
+            ));
+        }
         if let Some(root) = report.root_to_trust() {
             let is_checked = check.chain.first().is_some_and(|first| first == root);
             self.explain_trust(root, alone.filter(|_| is_checked))?;
@@ -1110,8 +1148,7 @@ impl Session<'_> {
     /// Shows what was imported, and says so if it is not trusted.
     fn show_imported(&self, name: &str) -> Result<()> {
         self.show(name)?;
-        let listed = smime::authorities(&self.cx.paths).list()?;
-        if smime::needs_trust(&self.store.get(name)?, &listed).is_some() {
+        if smime::is_untrusted_import(&self.cx.paths, name)? {
             self.cx.message(&format!(
                 "{name} signed itself, so it is not trusted yet. If you know that it is genuine, \
                  trust it with `keymanager cert trust {name}`."
@@ -1140,7 +1177,7 @@ impl Session<'_> {
         };
         self.store.check_free(name)?;
         let text = read_text(key)?;
-        let encrypted = text.contains("ENCRYPTED PRIVATE KEY");
+        let encrypted = describe_key(&text).is_some_and(|key| key.encrypted);
         let old = encrypted
             .then(|| source.existing("Passphrase of the key file: ", self.cx.batch))
             .transpose()?;
@@ -1152,6 +1189,9 @@ impl Session<'_> {
         };
         manage::import(&self.store, name, certificates, Some(&der), new.as_ref())?;
         self.record("Imported a certificate and its key", name);
+        if let Some(outdated) = outdated_key_file(&text, key) {
+            self.cx.message(&outdated.to_string());
+        }
         self.show(name)
     }
 

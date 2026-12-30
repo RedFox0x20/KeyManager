@@ -1,15 +1,22 @@
 //! Checks certificates against the authorities that the user trusts.
 
 use crate::ca::CertError;
-use crate::inspect::{self, addresses, comparable_names, parse, seconds, serial};
+use crate::chain::Certificate;
+use crate::inspect::{
+    self, SHORTEST_RSA, addresses, comparable_names, parse, rsa_bits, seconds, serial,
+};
 use crate::issue::Usage;
 use crate::name::Name;
 use crate::revocation::{Reason, Record};
+use crate::sha1::{self, Sha1, is_sha1};
+use crate::text::one_line;
+use crate::trust::TrustedBy;
 use aws_lc_rs::signature::{
     ECDSA_P256_SHA512_ASN1, ECDSA_P384_SHA512_ASN1, ECDSA_P521_SHA256_ASN1, ECDSA_P521_SHA384_ASN1,
     ECDSA_P521_SHA512_ASN1, ML_DSA_44, ML_DSA_65, ML_DSA_87, UnparsedPublicKey,
     VerificationAlgorithm,
 };
+use km_core::outdated::Outdated;
 use std::net::IpAddr;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::{GeneralName, IssuingDistributionPoint, ParsedExtension};
@@ -29,12 +36,38 @@ pub enum SignatureError {
     /// It cannot be checked here.
     #[error("the signature uses an algorithm that cannot be checked here")]
     Unsupported,
-    /// It proves nothing any more.
-    #[error("the signature uses SHA-1, which is no longer secure")]
+    /// It fits, but proves nothing any more.
+    #[error("the signature uses SHA-1, which is no longer secure, because others can forge it")]
     Weak,
+    /// Anyone can forge it, so it is never accepted.
+    #[error("the signature uses {0}, which anyone can forge")]
+    Broken(&'static str),
+    /// The RSA key of the signer has this many bits.
+    #[error("the signature was made with an RSA key of only {0} bits, which can be broken")]
+    ShortKey(usize),
 }
 
-/// Checks a signature over `data`, including ML-DSA.
+/// Checks a signature with SHA-1. It has to fit in any case, so that the user is
+/// asked to accept only what would be accepted then.
+fn check_sha1(
+    key: &SubjectPublicKeyInfo,
+    algorithm: &AlgorithmIdentifier,
+    signature: &[u8],
+    data: &[u8],
+    sha1: Sha1,
+) -> Result<(), SignatureError> {
+    let ours = sha1::find(key, algorithm).ok_or(SignatureError::Unsupported)?;
+    ours.verify_signature(&key.subject_public_key.data, data, signature)
+        .map_err(|_| SignatureError::Wrong)?;
+    if sha1.is_allowed() {
+        Ok(())
+    } else {
+        Err(SignatureError::Weak)
+    }
+}
+
+/// Checks a signature over `data`, including ML-DSA. `sha1` says whether the
+/// user accepts SHA-1.
 ///
 /// # Errors
 /// Fails when it is wrong, weak or of an unknown kind.
@@ -43,15 +76,22 @@ pub fn check_signature(
     algorithm: &AlgorithmIdentifier,
     signature: &[u8],
     data: &[u8],
+    sha1: Sha1,
 ) -> Result<(), SignatureError> {
     let id = algorithm.algorithm.to_id_string();
+    if let Some(bits) = rsa_bits(key).filter(|bits| *bits < SHORTEST_RSA) {
+        return Err(SignatureError::ShortKey(bits));
+    }
+    if is_sha1(&id) {
+        return check_sha1(key, algorithm, signature, data, sha1);
+    }
     let own: Option<&'static dyn VerificationAlgorithm> = match id.as_str() {
         "2.16.840.1.101.3.4.3.17" => Some(&ML_DSA_44),
         "2.16.840.1.101.3.4.3.18" => Some(&ML_DSA_65),
         "2.16.840.1.101.3.4.3.19" => Some(&ML_DSA_87),
-        "1.2.840.113549.1.1.5" | "1.3.14.3.2.29" | "1.2.840.10045.4.1" => {
-            return Err(SignatureError::Weak);
-        }
+        "1.2.840.113549.1.1.2" => return Err(SignatureError::Broken("MD2")),
+        "1.2.840.113549.1.1.3" => return Err(SignatureError::Broken("MD4")),
+        "1.2.840.113549.1.1.4" => return Err(SignatureError::Broken("MD5")),
         _ => None,
     };
     if own.is_some() && key.algorithm.algorithm != algorithm.algorithm {
@@ -156,7 +196,7 @@ pub struct Link {
 /// Result of a check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
-    /// It is valid, and its authority is one of those the user trusts.
+    /// It is valid, and the user or this system trusts its authority.
     Trusted,
     /// Nothing is wrong, but the authority is not known.
     UnknownAuthority,
@@ -169,13 +209,17 @@ pub enum Outcome {
 pub struct Report {
     /// The certificate first, and the authority at the top last.
     pub links: Vec<Link>,
-    /// Whether the last one is trusted.
-    pub trusted: bool,
+    /// Who trusts the last one.
+    pub trusted_by: Option<TrustedBy>,
+    /// The authority that the user chose not to trust, if the way leads to one.
+    pub distrusted: Option<Certificate>,
     /// The issuer that was not found, if the way ends early.
     pub missing_issuer: Option<String>,
     /// The certificate (DER) at the end, if it signed itself and nobody chose to
     /// trust it.
     pub untrusted_root: Option<Vec<u8>>,
+    /// What still works, but should be replaced.
+    pub outdated: Vec<Outdated>,
 }
 
 impl Report {
@@ -187,12 +231,19 @@ impl Report {
         self.untrusted_root.as_deref().filter(|_| is_reason)
     }
 
+    /// Whether a signature was refused only because of SHA-1.
+    #[must_use]
+    pub fn needs_sha1(&self) -> bool {
+        let weak = Problem::Signature(SignatureError::Weak);
+        self.links.iter().any(|link| link.problems.contains(&weak))
+    }
+
     /// Sums up the report.
     #[must_use]
     pub fn outcome(&self) -> Outcome {
         if self.links.iter().any(|link| !link.problems.is_empty()) {
             Outcome::Invalid
-        } else if self.trusted {
+        } else if self.trusted_by.is_some() {
             Outcome::Trusted
         } else {
             Outcome::UnknownAuthority
@@ -207,6 +258,10 @@ pub struct Check {
     pub chain: Vec<Vec<u8>>,
     /// Certificates that the user trusts.
     pub trusted: Vec<Vec<u8>>,
+    /// Certificates that this system trusts. Unreadable ones are ignored.
+    pub system: Vec<Vec<u8>>,
+    /// Authorities that the user does not trust, no matter who else does.
+    pub distrusted: Vec<Certificate>,
     /// Revocation lists. Those with a wrong signature are ignored.
     pub lists: Vec<Vec<u8>>,
     /// Our own authorities (DER) and what they revoked.
@@ -217,11 +272,15 @@ pub struct Check {
     pub usage: Option<Usage>,
     /// The name it should be valid for.
     pub name: Option<Name>,
+    /// Whether the user accepts signatures with SHA-1 in this check. They never
+    /// count for revocation lists.
+    pub sha1: Sha1,
 }
 
 struct Path<'a> {
     certificates: Vec<&'a X509Certificate<'a>>,
-    trusted: bool,
+    trusted_by: Option<TrustedBy>,
+    distrusted: Option<Certificate>,
     /// What is wrong with the signature of the last one.
     signature: Option<SignatureError>,
     missing_issuer: Option<String>,
@@ -248,6 +307,7 @@ fn names_other_key(certificate: &X509Certificate, issuer: &X509Certificate) -> b
 pub(crate) fn check_issuer(
     certificate: &X509Certificate,
     issuer: &X509Certificate,
+    sha1: Sha1,
 ) -> Result<(), SignatureError> {
     // The algorithm is written twice, and only one of them is signed.
     if certificate.signature_algorithm != certificate.tbs_certificate.signature {
@@ -258,6 +318,7 @@ pub(crate) fn check_issuer(
         &certificate.signature_algorithm,
         &certificate.signature_value.data,
         certificate.tbs_certificate.as_ref(),
+        sha1,
     )
 }
 
@@ -265,7 +326,7 @@ pub(crate) fn check_issuer(
 pub(crate) fn issued_by(certificate: &X509Certificate, authority: &X509Certificate) -> bool {
     certificate.issuer().as_raw() == authority.subject().as_raw()
         && certificate.as_raw() != authority.as_raw()
-        && check_issuer(certificate, authority).is_ok()
+        && check_issuer(certificate, authority, Sha1::Refused).is_ok()
 }
 
 fn is_valid_at(certificate: &X509Certificate, time: u64) -> bool {
@@ -273,25 +334,58 @@ fn is_valid_at(certificate: &X509Certificate, time: u64) -> bool {
     (seconds(validity.not_before)..=seconds(validity.not_after)).contains(&time)
 }
 
+/// Whom to trust and whom not.
+struct Known<'a> {
+    trusted: Vec<X509Certificate<'a>>,
+    system: Vec<X509Certificate<'a>>,
+    distrusted: &'a [Certificate],
+}
+
+impl Known<'_> {
+    fn trusted_by(&self, certificate: &X509Certificate) -> Option<TrustedBy> {
+        let has = |list: &[X509Certificate]| {
+            list.iter()
+                .any(|root| root.as_raw() == certificate.as_raw())
+        };
+        if has(&self.trusted) {
+            Some(TrustedBy::You)
+        } else {
+            has(&self.system).then_some(TrustedBy::System)
+        }
+    }
+
+    fn distrusted(&self, certificate: &X509Certificate) -> Option<&Certificate> {
+        self.distrusted
+            .iter()
+            .find(|other| is_same_authority(other.der(), certificate))
+    }
+}
+
 /// Follows the issuers until a trusted certificate or the end.
 fn find_path<'a>(
     chain: &'a [X509Certificate<'a>],
-    trusted: &'a [X509Certificate<'a>],
+    known: &'a Known<'a>,
     time: u64,
+    sha1: Sha1,
 ) -> Path<'a> {
     let mut path = Path {
         certificates: vec![&chain[0]],
-        trusted: false,
+        trusted_by: None,
+        distrusted: None,
         signature: None,
         missing_issuer: None,
     };
     while let Some(&last) = path.certificates.last() {
-        if trusted.iter().any(|root| root.as_raw() == last.as_raw()) {
-            path.trusted = true;
+        path.distrusted = known.distrusted(last).cloned();
+        if path.distrusted.is_some() {
+            break;
+        }
+        path.trusted_by = known.trusted_by(last);
+        if path.trusted_by.is_some() {
             break;
         }
         if last.subject().as_raw() == last.issuer().as_raw() {
-            path.signature = check_issuer(last, last).err();
+            path.signature = check_issuer(last, last, sha1).err();
             break;
         }
         let used = |found: &X509Certificate| {
@@ -299,18 +393,22 @@ fn find_path<'a>(
                 .iter()
                 .any(|c| c.as_raw() == found.as_raw())
         };
-        let mut candidates: Vec<_> = trusted
+        let mut candidates: Vec<_> = known
+            .trusted
             .iter()
+            .chain(&known.system)
             .chain(&chain[1..])
             .filter(|found| found.subject().as_raw() == last.issuer().as_raw())
             .filter(|found| !used(found) && !names_other_key(last, found))
             .collect();
         // Authorities renew their certificates, so prefer one that is valid.
-        // One that signed itself leads no further, unless it is trusted.
+        // One that signed itself leads no further, unless it is trusted. One that
+        // the user does not trust is the last resort, to name it.
         candidates.sort_by_key(|found| {
             let is_end = found.subject().as_raw() == found.issuer().as_raw()
-                && !trusted.iter().any(|root| root.as_raw() == found.as_raw());
-            (!is_valid_at(found, time), is_end)
+                && known.trusted_by(found).is_none();
+            let is_distrusted = known.distrusted(found).is_some();
+            (is_distrusted, !is_valid_at(found, time), is_end)
         });
         if candidates.is_empty() || path.certificates.len() >= LONGEST {
             path.missing_issuer = Some(last.issuer().to_string());
@@ -318,9 +416,15 @@ fn find_path<'a>(
         }
         let good = candidates
             .iter()
-            .find(|found| check_issuer(last, found).is_ok());
+            .find(|found| check_issuer(last, found, sha1).is_ok());
         let Some(issuer) = good else {
-            path.signature = check_issuer(last, candidates[0]).err();
+            // An issuer whose signature is only weak says more than a wrong one.
+            let mut errors: Vec<_> = candidates
+                .iter()
+                .filter_map(|found| check_issuer(last, found, sha1).err())
+                .collect();
+            errors.sort_by_key(|error| *error == SignatureError::Wrong);
+            path.signature = errors.first().copied();
             break;
         };
         path.certificates.push(issuer);
@@ -565,7 +669,7 @@ fn revoked(reason: &str) -> (Revocation, Option<Problem>) {
 
 /// Whether two certificates belong to the same authority and the same key. An
 /// authority that renews its certificate still answers for the older ones.
-fn is_same_authority(der: &[u8], issuer: &X509Certificate) -> bool {
+pub(crate) fn is_same_authority(der: &[u8], issuer: &X509Certificate) -> bool {
     der == issuer.as_raw()
         || parse(der).is_ok_and(|other| {
             other.subject().as_raw() == issuer.subject().as_raw()
@@ -603,6 +707,7 @@ pub(crate) fn check_revocation(
             &list.signature_algorithm,
             &list.signature_value.data,
             list.tbs_cert_list.as_ref(),
+            Sha1::Refused,
         );
         let scope = scope(&list, certificate);
         if !may_sign
@@ -629,6 +734,28 @@ pub(crate) fn check_revocation(
     (state, None)
 }
 
+/// Finds what the result relies on although it should be replaced.
+fn find_outdated(path: &Path<'_>) -> Vec<Outdated> {
+    let mut outdated = Vec::new();
+    let last = path.certificates.len() - 1;
+    for (index, certificate) in path.certificates.iter().enumerate() {
+        let name = one_line(&certificate.subject().to_string());
+        let bits = rsa_bits(certificate.public_key());
+        outdated.extend(bits.and_then(|bits| Outdated::rsa_certificate(&name, bits)));
+        // Nothing depends on the signature of the last one, or it is a problem.
+        let id = certificate.signature_algorithm.algorithm.to_id_string();
+        if index < last && is_sha1(&id) {
+            outdated.push(Outdated::sha1(&format!("the certificate of {name}")));
+        }
+    }
+    outdated
+}
+
+/// Reads the certificates that can be read.
+fn read_all(list: &[Vec<u8>]) -> Vec<X509Certificate<'_>> {
+    list.iter().filter_map(|der| parse(der).ok()).collect()
+}
+
 impl Check {
     /// Follows the certificate to its root and checks everything on the way.
     ///
@@ -646,15 +773,15 @@ impl Check {
             .iter()
             .filter_map(|der| parse(der).ok())
             .collect();
-        let trusted: Vec<_> = self
-            .trusted
-            .iter()
-            .filter_map(|der| parse(der).ok())
-            .collect();
+        let known = Known {
+            trusted: read_all(&self.trusted),
+            system: read_all(&self.system),
+            distrusted: &self.distrusted,
+        };
         if chain.is_empty() {
             return Err(CertError::Missing("certificate"));
         }
-        let path = find_path(&chain, &trusted, self.time);
+        let path = find_path(&chain, &known, self.time, self.sha1);
         let names = own_names(&chain[0]);
         let last = path.certificates.len() - 1;
         let mut links = Vec::new();
@@ -695,13 +822,17 @@ impl Check {
                 revocation,
             });
         }
-        let has_untrusted_root = !path.trusted && path.missing_issuer.is_none();
+        let outdated = find_outdated(&path);
+        let is_open = path.trusted_by.is_none() && path.distrusted.is_none();
+        let has_untrusted_root = is_open && path.missing_issuer.is_none();
         let root = path.certificates.last().filter(|_| has_untrusted_root);
         Ok(Report {
             untrusted_root: root.map(|root| root.as_raw().to_vec()),
             links,
-            trusted: path.trusted,
+            trusted_by: path.trusted_by,
+            distrusted: path.distrusted,
             missing_issuer: path.missing_issuer,
+            outdated,
         })
     }
 }

@@ -1,19 +1,19 @@
 //! Shows what is in a certificate from elsewhere, and whether it is good.
 
-use super::{Places, forms::read_names, load, show_parts, show_report};
+use super::{Places, forms::read_names, load, show_outdated, show_parts, show_report};
 use crate::certificates::{certificate_parts, list_parts, request_parts};
 use crate::dates;
+use crate::gui::pages::smime::{Sha1Choice, warning};
 use crate::gui::pages::{Shared, parts};
 use crate::gui::widgets::{card, primary_button, strength_badge, text_field};
 use crate::gui::worker::Task;
 use crate::messages::printable;
-use crate::smime::authorities;
+use crate::smime::certificate_check;
 use anyhow::Result;
 use egui::{ComboBox, RichText, Ui};
 use km_x509::chain::Certificate;
 use km_x509::inspect::{self, Item};
 use km_x509::issue::Usage;
-use km_x509::manage;
 use km_x509::name::Name;
 use km_x509::verify::Report;
 use std::path::Path;
@@ -22,6 +22,8 @@ use std::path::Path;
 struct Findings {
     items: Vec<Item>,
     report: Option<Report>,
+    /// Why authorities of the system are missing.
+    problem: Option<String>,
 }
 
 /// What the findings are about.
@@ -42,6 +44,7 @@ pub struct Examine {
     work: Option<Task<Result<Findings>>>,
     asked: Option<Question>,
     findings: Option<Findings>,
+    sha1: Sha1Choice,
 }
 
 impl Examine {
@@ -82,7 +85,8 @@ impl Examine {
         let mut wanted_root = None;
         card(ui, TITLE, |ui| {
             let text = "Shows any certificate, request or revocation list. Certificates are \
-                        checked against your own authorities and those that you trust.";
+                        checked against your own authorities, and those that you or this \
+                        system trust.";
             ui.label(RichText::new(text).weak());
             self.input.show(ui, "Certificate to inspect", shared);
             text_field(ui, "Has to be valid for", &mut self.name, "Any name");
@@ -109,6 +113,11 @@ impl Examine {
                 && let Some(findings) = &self.findings
             {
                 wanted_root = show_findings(ui, findings);
+                if findings.report.as_ref().is_some_and(Report::needs_sha1) {
+                    self.sha1.show(ui);
+                }
+            } else if self.work.is_none() {
+                self.sha1 = Sha1Choice::default();
             }
         });
         wanted_root
@@ -131,6 +140,7 @@ impl Examine {
 
     fn start(&mut self, ui: &Ui, name: Option<Name>, places: &Places) {
         let (source, usage, places) = (self.input.source(), self.usage, places.clone());
+        let sha1 = self.sha1.take();
         self.findings = None;
         self.asked = Some(self.question());
         self.work = Some(Task::spawn(ui.ctx(), move || {
@@ -139,23 +149,31 @@ impl Examine {
             let has_certificate = items
                 .iter()
                 .any(|item| matches!(item, Item::Certificate(_)));
-            let report = has_certificate
+            let checked = has_certificate
                 .then(|| -> Result<_> {
                     let chain = inspect::read_certificates(&data)?;
-                    let mut check =
-                        manage::check(&places.store, &authorities(&places.paths), chain)?;
+                    let (mut check, problem) = certificate_check(&places.paths, chain, &[])?;
                     check.name = name;
                     check.usage = usage;
-                    Ok(check.run()?)
+                    check.sha1 = sha1;
+                    Ok((check.run()?, problem))
                 })
                 .transpose()?;
-            Ok(Findings { items, report })
+            let (report, problem) = checked.unzip();
+            Ok(Findings {
+                items,
+                report,
+                problem: problem.flatten(),
+            })
         }));
     }
 }
 
 fn show_findings(ui: &mut Ui, findings: &Findings) -> Option<Certificate> {
     ui.add_space(8.0);
+    if let Some(problem) = &findings.problem {
+        warning(ui, problem);
+    }
     let report = findings.report.as_ref();
     let wanted_root = report.and_then(|report| show_report(ui, report));
     for (index, item) in findings.items.iter().enumerate() {
@@ -179,6 +197,11 @@ fn show_findings(ui: &mut Ui, findings: &Findings) -> Option<Certificate> {
             Item::PrivateKey => continue,
         };
         show_parts(ui, &format!("found-{index}"), &parts);
+        if let Item::Certificate(info) = item
+            && report.is_none_or(|report| report.outdated.is_empty())
+        {
+            show_outdated(ui, &info.outdated);
+        }
         if let Item::RevocationList(info) = item {
             show_revoked(ui, info);
         }

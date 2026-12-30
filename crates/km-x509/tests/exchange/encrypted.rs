@@ -102,6 +102,58 @@ fn we_open_what_openssl_encrypts() {
 }
 
 #[test]
+fn messages_with_triple_des_are_opened_with_a_warning() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let authority = Authority::new();
+    authority.sandbox.write("message", MESSAGE);
+    for (name, command) in [
+        ("RSA", "cms"),
+        ("P-256", "cms"),
+        ("P-384", "cms"),
+        ("RSA", "smime"),
+    ] {
+        authority.issue(name, name, ENCRYPTION);
+        // The older command wants the certificate at the end.
+        let recipient = match command {
+            "cms" => format!("-recip {name}.pem"),
+            _ => format!("{name}.pem"),
+        };
+        let message = authority.openssl(&format!(
+            "{command} -encrypt -binary -in message -outform DER -des3 {recipient}"
+        ));
+        let label = format!("{name} {command}");
+        let (certificate, key) = (authority.certificate(name), authority.key(name));
+        let envelope = Envelope::read(&message).unwrap();
+        assert!(!envelope.is_authenticated(), "{label}");
+        let warning = envelope.outdated().expect(&label).to_string();
+        assert!(warning.contains("3DES"), "{warning}");
+        let opened = envelope.open(&certificate, &key).expect(&label);
+        assert_eq!(opened.as_slice(), MESSAGE, "{label}");
+
+        // Wrong padding and a wrong key must look alike.
+        let mut errors = Vec::new();
+        for last in 0..=u8::MAX {
+            let mut bad = message.clone();
+            *bad.last_mut().unwrap() = last;
+            let opened = Envelope::read(&bad).unwrap().open(&certificate, &key);
+            errors.extend(opened.err().map(|error| error.to_string()));
+        }
+        authority.issue("other", name, ENCRYPTION);
+        let opened = envelope.open(&certificate, &authority.key("other"));
+        errors.push(opened.unwrap_err().to_string());
+        errors.dedup();
+        assert_eq!(errors, [CmsError::CannotOpen.to_string()], "{label}");
+    }
+    // What we write never needs the warning.
+    for cipher in [Cipher::Authenticated, Cipher::Older] {
+        let message = encrypt(&[recipient(&authority, "RSA")], MESSAGE, cipher).unwrap();
+        assert!(Envelope::read(&message).unwrap().outdated().is_none());
+    }
+}
+
+#[test]
 fn the_example_of_the_standard_for_ml_kem_can_be_opened() {
     if !have_tools(&["openssl"]) {
         return;

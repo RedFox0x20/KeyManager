@@ -2,7 +2,8 @@
 
 use super::{Places, load, scrolling, show_parts};
 use crate::certificates::{
-    BELOW_ROOT_LIFETIME, LIFETIME, ROOT_LIFETIME, deletion, last_second, request_parts,
+    BELOW_ROOT_LIFETIME, LIFETIME, ROOT_LIFETIME, deletion, last_second, outdated_key_file,
+    request_parts,
 };
 use crate::dates;
 use crate::gui::pages::{Shared, parts};
@@ -11,7 +12,7 @@ use crate::gui::widgets::{
 };
 use crate::gui::worker::Task;
 use crate::messages::{printable, write_file};
-use crate::smime::{authorities, needs_trust};
+use crate::smime::is_untrusted_import;
 use anyhow::{Context as _, Result, bail};
 use egui::{ComboBox, RichText, Ui};
 use km_core::algorithm::CertAlgorithm;
@@ -849,7 +850,7 @@ impl ImportForm {
     fn show_files(&mut self, ui: &mut Ui, shared: &Shared) {
         self.certificate.show(ui, "Certificate", shared);
         if !self.answers {
-            let hint = "Optional, in PKCS#8 form";
+            let hint = "Optional, a file in PEM format";
             self.key.show(ui, "Private key", hint, shared);
             if !self.key.is_empty() {
                 self.old_passphrase
@@ -867,7 +868,7 @@ impl ImportForm {
         let subject = name.clone();
         if self.answers || self.key.is_empty() {
             let answers = self.answers;
-            let trusted = authorities(&places.paths);
+            let paths = places.paths.clone();
             return places.run(ui, "Imported a certificate", subject, move |store| {
                 let certificates = inspect::read_certificates(&load(source)?)?;
                 if answers {
@@ -875,7 +876,7 @@ impl ImportForm {
                 } else {
                     manage::import(store, &name, certificates, None, None)?;
                 }
-                if needs_trust(&store.get(&name)?, &trusted.list()?).is_some() {
+                if is_untrusted_import(&paths, &name)? {
                     return Ok(format!(
                         "{done} It signed itself, so it is not trusted yet. Open it in the list \
                          to trust it."
@@ -890,11 +891,14 @@ impl ImportForm {
         let action = "Imported a certificate and its key";
         places.run(ui, action, subject, move |store| {
             let certificates = inspect::read_certificates(&load(source)?)?;
-            let text = Zeroizing::new(load(parts::Source::File(path))?);
+            let text = Zeroizing::new(load(parts::Source::File(path.clone()))?);
             let text = std::str::from_utf8(&text).context("the key is not a text file")?;
             let key = manage::read_key(text, old.as_ref())?;
             manage::import(store, &name, certificates, Some(&key), new.as_ref())?;
-            Ok(done)
+            Ok(match outdated_key_file(text, &path) {
+                Some(outdated) => format!("{done} {outdated}"),
+                None => done,
+            })
         })
     }
 }

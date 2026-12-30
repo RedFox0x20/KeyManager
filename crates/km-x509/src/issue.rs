@@ -4,6 +4,7 @@ use crate::ca::CertError;
 use crate::inspect::{self, CertificateInfo, parse, parse_request};
 use crate::kem;
 use crate::name::Name;
+use crate::sha1::Sha1;
 use crate::verify::check_signature;
 use rcgen::{
     BasicConstraints, CertificateParams, CrlDistributionPoint, DistinguishedName, DnType, DnValue,
@@ -422,6 +423,7 @@ impl Issuer {
             &request.signature_algorithm,
             signature,
             info.raw,
+            Sha1::Refused,
         )
         .map_err(|_| CertError::RequestSignature)?;
         let key = RequestKey::new(&info.subject_pki)?;

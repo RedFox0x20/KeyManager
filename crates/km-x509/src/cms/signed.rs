@@ -3,7 +3,10 @@
 use super::key::{self, Hash, Signer};
 use super::{CmsError, ID_DATA, ID_SIGNED, read_info, write_info};
 use crate::chain::{Certificate, Purpose, Trust, check, check_path};
-use crate::trust::{Revocation, Trusted};
+use crate::inspect::SHORTEST_RSA;
+use crate::sha1::Sha1;
+use crate::text::one_line;
+use crate::trust::{Revocation, Trusted, Voucher};
 use cms::cert::{CertificateChoices, IssuerAndSerialNumber};
 use cms::content_info::CmsVersion;
 use cms::signed_data::{
@@ -11,6 +14,7 @@ use cms::signed_data::{
 };
 use der::asn1::{ObjectIdentifier, OctetString, SetOfVec, UtcTime};
 use der::{Any, DateTime, Decode, Encode};
+use km_core::outdated::Outdated;
 use std::time::Duration;
 use x509_cert::attr::{Attribute, Attributes};
 use x509_cert::ext::pkix::SubjectKeyIdentifier;
@@ -65,6 +69,12 @@ pub struct Signature {
     pub intact: bool,
     /// What is known about the revocation of the certificate.
     pub revocation: Revocation,
+    /// The authority that vouches for the signer, if one does.
+    pub voucher: Option<Voucher>,
+    /// Whether it was refused only because of SHA-1.
+    pub needs_sha1: bool,
+    /// What the result relies on although it should be replaced.
+    pub outdated: Vec<Outdated>,
     pub(crate) attributes: Vec<Attribute>,
 }
 
@@ -190,16 +200,23 @@ fn looks_like_attributes(content: &[u8]) -> bool {
             .is_ok_and(|list| list.iter().any(|a| a.oid == MESSAGE_DIGEST))
 }
 
-/// Checks that the signature fits the contents.
+/// Checks that the signature fits the contents. Returns whether it uses SHA-1,
+/// so that the caller can refuse it.
 fn check_contents(
     info: &SignerInfo,
     certificate: &Certificate,
     content_type: ObjectIdentifier,
     content: &[u8],
-) -> Result<(), String> {
+) -> Result<bool, String> {
     const CHANGED: &str = "the contents or the signature were changed";
     let text = |error: CmsError| error.to_string();
-    let hash = Hash::from_oid(info.digest_alg.oid).map_err(text)?;
+    if let Some(bits) = certificate.rsa_bits().filter(|bits| *bits < SHORTEST_RSA) {
+        return Err(format!(
+            "it was made with the RSA key of {}, which has only {bits} bits and can be broken",
+            one_line(&certificate.name)
+        ));
+    }
+    let hash = Hash::from_old_oid(info.digest_alg.oid).map_err(text)?;
     let signed = match &info.signed_attrs {
         Some(attributes) => {
             let list = attributes.as_slice();
@@ -221,8 +238,14 @@ fn check_contents(
     };
     let algorithm = &info.signature_algorithm;
     let signature = info.signature.as_bytes();
-    match key::verify(certificate, algorithm, hash, &signed, signature) {
-        Ok(true) => Ok(()),
+    let weak = hash == Hash::Sha1 || key::uses_sha1(algorithm);
+    let sha1 = if weak {
+        Sha1::AllowedOnce
+    } else {
+        Sha1::Refused
+    };
+    match key::verify(certificate, algorithm, hash, &signed, signature, sha1) {
+        Ok(true) => Ok(weak),
         Ok(false) => Err(CHANGED.to_owned()),
         Err(error) => Err(text(error)),
     }
@@ -234,7 +257,13 @@ pub(crate) struct Judge<'a> {
     pub purpose: Purpose,
     /// Seconds since 1970.
     pub now: u64,
+    /// Whether the user accepts signatures with SHA-1.
+    pub sha1: Sha1,
 }
+
+/// Why a signature with SHA-1 is refused.
+const WEAK: &str =
+    "the signature uses SHA-1, which is no longer secure, because others can forge it";
 
 fn check_signature(
     info: &SignerInfo,
@@ -265,25 +294,41 @@ fn check_signature(
             ),
             intact: false,
             revocation: Revocation::Unknown,
+            voucher: None,
+            needs_sha1: false,
+            outdated: Vec::new(),
             attributes,
         };
     };
     let contents = check_contents(info, signer, content_type, content);
+    let is_weak = contents == Ok(true);
+    let contents = match contents {
+        Ok(true) if !judge.sha1.is_allowed() => Err(WEAK.to_owned()),
+        contents => contents,
+    };
     let intact = contents.is_ok();
-    let (trust, revocation) = check(
+    let judgement = check(
         signer,
         certificates,
         judge.trusted,
         judge.purpose,
         judge.now,
+        judge.sha1,
     );
     let was_trusted = |time| {
-        let trust = check_path(signer, certificates, judge.trusted, judge.purpose, time);
-        trust == Trust::Trusted
+        let path = check_path(
+            signer,
+            certificates,
+            judge.trusted,
+            judge.purpose,
+            time,
+            judge.sha1,
+        );
+        path.trust == Trust::Trusted
     };
     let verdict = match contents {
         Err(reason) => Verdict::Invalid(reason),
-        Ok(()) => match trust {
+        Ok(_) => match judgement.trust {
             Trust::Trusted => Verdict::Trusted,
             Trust::Unknown => Verdict::UnknownSigner,
             Trust::Expired => Verdict::Expired {
@@ -300,8 +345,15 @@ fn check_signature(
         certificate,
         time,
         verdict,
+        voucher: judgement.voucher.filter(|_| intact),
+        needs_sha1: is_weak && !intact || intact && judgement.needs_sha1,
+        outdated: is_weak
+            .then(|| Outdated::sha1("these contents"))
+            .into_iter()
+            .chain(judgement.outdated)
+            .collect(),
         intact,
-        revocation,
+        revocation: judgement.revocation,
         attributes,
     }
 }
@@ -354,7 +406,8 @@ pub(crate) fn verify_for(
 ///
 /// `detached` are the signed contents if they are not in the message.
 /// `trusted` says who can vouch for signers, and `now` is the current
-/// time in seconds since 1970. A message without any signature gives an empty
+/// time in seconds since 1970. `sha1` says whether the user accepts signatures
+/// with SHA-1. A message without any signature gives an empty
 /// list, which proves nothing.
 ///
 /// # Errors
@@ -365,11 +418,13 @@ pub fn verify(
     detached: Option<&[u8]>,
     trusted: &Trusted,
     now: u64,
+    sha1: Sha1,
 ) -> Result<Signed, CmsError> {
     let judge = Judge {
         trusted,
         purpose: Purpose::Message,
         now,
+        sha1,
     };
     verify_for(message, detached, &judge)
 }

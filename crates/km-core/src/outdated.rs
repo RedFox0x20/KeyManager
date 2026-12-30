@@ -143,6 +143,29 @@ impl Outdated {
             "Update the server, or log in with an Ed25519 key.",
         )
     }
+
+    /// The old file of a key that was imported. Our own copy is well protected.
+    #[must_use]
+    pub fn imported_key_file(file: &str) -> Self {
+        Self::new(
+            Urgency::Insecure,
+            format!("The passphrase in {file} is easy to guess, because of its old format."),
+            "The key is stored safely here now, so delete that file when everything works.",
+        )
+    }
+
+    /// The RSA key in a certificate, if it is too short. Public authorities still
+    /// issue certificates for 2048 bits, so those are not mentioned.
+    #[must_use]
+    pub fn rsa_certificate(name: &str, bits: usize) -> Option<Self> {
+        (bits < WEAK_RSA).then(|| {
+            Self::new(
+                Urgency::Insecure,
+                format!("The RSA key of {name} has only {bits} bits and can be broken."),
+                "Replace the certificate by one with a new key.",
+            )
+        })
+    }
 }
 
 impl fmt::Display for Outdated {

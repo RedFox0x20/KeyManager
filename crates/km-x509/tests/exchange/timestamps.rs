@@ -1,6 +1,7 @@
 use crate::authority::{Authority, SIGNING, TIMESTAMP, now};
 use km_testkit::have_tools;
 use km_x509::cms::Verdict;
+use km_x509::sha1::Sha1;
 use km_x509::timestamp::{Hash, Request, TimestampError, fetch, verify};
 use km_x509::trust::Trusted;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -87,7 +88,15 @@ fn timestamps_from_a_server_prove_the_time_of_the_file() {
     for hash in [Hash::Sha256, Hash::Sha512] {
         let request = Request::new(DATA, hash).unwrap();
         let answer = ask(&authority, &request, |request| request).unwrap();
-        let result = verify(&answer, DATA, Some(&request), &trusted, now()).unwrap();
+        let result = verify(
+            &answer,
+            DATA,
+            Some(&request),
+            &trusted,
+            now(),
+            Sha1::Refused,
+        )
+        .unwrap();
         assert_eq!(result.verdict, Verdict::Trusted);
         assert!(now().abs_diff(result.time) < 60);
         assert_eq!(result.policy, "1.2.3.4.1");
@@ -99,9 +108,25 @@ fn timestamps_from_a_server_prove_the_time_of_the_file() {
         authority.sandbox.write("ours.tsr", &answer);
         authority.openssl("ts -verify -queryfile ours.tsq -in ours.tsr -CAfile root.pem");
 
-        let other = verify(&answer, b"another contract\n", None, &trusted, now()).unwrap();
+        let other = verify(
+            &answer,
+            b"another contract\n",
+            None,
+            &trusted,
+            now(),
+            Sha1::Refused,
+        )
+        .unwrap();
         assert!(matches!(other.verdict, Verdict::Invalid(_)));
-        let unknown = verify(&answer, DATA, None, &Trusted::default(), now()).unwrap();
+        let unknown = verify(
+            &answer,
+            DATA,
+            None,
+            &Trusted::default(),
+            now(),
+            Sha1::Refused,
+        )
+        .unwrap();
         assert_eq!(unknown.verdict, Verdict::UnknownSigner);
     }
 }
@@ -118,7 +143,7 @@ fn timestamps_without_an_answer_around_them_are_read() {
     let token = authority.openssl("ts -reply -in answer -token_out");
     let request = Request::read(&request).unwrap();
     let trusted = authority.trusted();
-    let result = verify(&token, DATA, Some(&request), &trusted, now()).unwrap();
+    let result = verify(&token, DATA, Some(&request), &trusted, now(), Sha1::Refused).unwrap();
     assert_eq!(result.verdict, Verdict::Trusted);
 }
 
@@ -156,7 +181,7 @@ fn certificates_for_other_uses_cannot_make_timestamps() {
     for position in [good.len() - 1, good.len() / 2, 100] {
         let mut bad = good.clone();
         bad[position] ^= 1;
-        let result = verify(&bad, DATA, Some(&request), &trusted, now());
+        let result = verify(&bad, DATA, Some(&request), &trusted, now(), Sha1::Refused);
         let is_trusted = result.is_ok_and(|result| result.verdict == Verdict::Trusted);
         assert!(!is_trusted, "byte {position}");
     }
@@ -170,7 +195,7 @@ fn certificates_for_other_uses_cannot_make_timestamps() {
         "cms -sign -cades -binary -nodetach -econtent_type 1.2.840.113549.1.9.16.1.4 -in info \
          -signer tsa.pem -inkey tsa.key -md sha256 -outform DER",
     );
-    let result = verify(&forged, DATA, None, &trusted, now()).unwrap();
+    let result = verify(&forged, DATA, None, &trusted, now(), Sha1::Refused).unwrap();
     assert!(matches!(result.verdict, Verdict::Invalid(_)), "{result:?}");
 }
 
@@ -188,14 +213,30 @@ fn an_authority_above_a_time_server_needs_no_special_purpose() {
     let request = Request::new(DATA, Hash::Sha256).unwrap();
     let good = answer(&authority, &request.to_der().unwrap());
     authority.openssl("ts -verify -data data -in answer -CAfile root.pem -untrusted middle.pem");
-    let result = verify(&good, DATA, Some(&request), &authority.trusted(), now()).unwrap();
+    let result = verify(
+        &good,
+        DATA,
+        Some(&request),
+        &authority.trusted(),
+        now(),
+        Sha1::Refused,
+    )
+    .unwrap();
     assert_eq!(result.verdict, Verdict::Trusted);
 
     // One that is limited to something else still cannot vouch for it.
     let limited = format!("{issuer}extendedKeyUsage=emailProtection\n");
     authority.certify("middle", "root", &limited, "-days 60");
     let bad = answer(&authority, &request.to_der().unwrap());
-    let result = verify(&bad, DATA, Some(&request), &authority.trusted(), now()).unwrap();
+    let result = verify(
+        &bad,
+        DATA,
+        Some(&request),
+        &authority.trusted(),
+        now(),
+        Sha1::Refused,
+    )
+    .unwrap();
     assert_ne!(result.verdict, Verdict::Trusted);
 }
 
@@ -211,6 +252,14 @@ fn a_time_before_the_certificate_of_the_server_proves_nothing() {
     let early = answer(&authority, &request.to_der().unwrap());
     // In the middle of 2040.
     let later = 2_224_000_000;
-    let result = verify(&early, DATA, Some(&request), &authority.trusted(), later).unwrap();
+    let result = verify(
+        &early,
+        DATA,
+        Some(&request),
+        &authority.trusted(),
+        later,
+        Sha1::Refused,
+    )
+    .unwrap();
     assert!(matches!(result.verdict, Verdict::Invalid(_)), "{result:?}");
 }

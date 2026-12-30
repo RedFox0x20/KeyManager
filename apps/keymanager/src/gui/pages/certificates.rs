@@ -4,10 +4,10 @@ mod examine;
 mod forms;
 mod order;
 
-use super::smime::{TrustQuestion, stop_trusting};
+use super::smime::{Sha1Choice, TrustQuestion, stop_trusting, warning};
 use super::{Page, Shared, finish_work, parts};
 use crate::certificates::{
-    Severity, certificate_parts, is_due, report_lines, request_parts, state,
+    Severity, certificate_parts, is_due, report_lines, request_parts, sentence, state,
 };
 use crate::gui::commands::{Intent, Request};
 use crate::gui::widgets::{
@@ -16,17 +16,19 @@ use crate::gui::widgets::{
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable, printable_lines};
-use crate::smime::{authorities, needs_trust};
+use crate::smime::{authorities, certificate_check, needs_trust, system_authorities};
 use crate::{activity, dates};
 use anyhow::{Context as _, Result};
 use egui::{Grid, RichText, Ui};
 use egui_phosphor::regular as icon;
 use examine::Examine;
 use forms::{Dialog, Purpose};
+use km_core::outdated::Outdated;
 use km_platform::paths::Paths;
 use km_x509::chain::Certificate;
 use km_x509::inspect;
 use km_x509::manage::{self, Kind, Stored};
+use km_x509::sha1::Sha1;
 use km_x509::store::{PrivatePart, Store};
 use km_x509::verify::{Outcome, Report};
 use order::{Order, Progress};
@@ -66,25 +68,31 @@ fn load(source: parts::Source) -> Result<Vec<u8>> {
     }
 }
 
+/// The result of a check, and why authorities of the system are missing.
+type Outcomes = (Report, Option<String>);
+
 /// The check of a stored certificate.
 struct Checked {
     name: String,
-    work: Option<Task<Result<Report>>>,
-    report: Option<Report>,
+    work: Option<Task<Result<Outcomes>>>,
+    report: Option<Outcomes>,
+    sha1: Sha1Choice,
 }
 
 impl Checked {
-    fn start(ctx: &egui::Context, stored: &Stored, places: &Places) -> Self {
+    fn start(ctx: &egui::Context, stored: &Stored, places: &Places, sha1: Sha1) -> Self {
         let (places, chain) = (places.clone(), stored.entry.chain.clone());
         let work = Task::spawn(ctx, move || {
             let chain = inspect::read_certificates(chain.as_bytes())?;
-            let trusted = authorities(&places.paths);
-            Ok(manage::check(&places.store, &trusted, chain)?.run()?)
+            let (mut check, problem) = certificate_check(&places.paths, chain, &[])?;
+            check.sha1 = sha1;
+            Ok((check.run()?, problem))
         });
         Self {
             name: stored.entry.name.clone(),
             work: Some(work),
             report: None,
+            sha1: Sha1Choice::default(),
         }
     }
 }
@@ -94,12 +102,15 @@ struct Listing {
     all: Vec<Stored>,
     /// The certificates that the user chose to trust.
     trusted: Vec<Certificate>,
+    /// Those of the system that count.
+    system: Vec<Certificate>,
 }
 
 #[derive(Default)]
 pub struct Certificates {
     list: Option<Task<Result<Listing, String>>>,
     trusted: Vec<Certificate>,
+    system: Vec<Certificate>,
     question: TrustQuestion,
     selected: Option<String>,
     checked: Option<Checked>,
@@ -208,8 +219,16 @@ impl Certificates {
             Task::spawn(ui.ctx(), move || {
                 let all = manage::list(&places.store).map_err(|e| e.to_string())?;
                 // A check reports a damaged list. It should not hide everything.
-                let trusted = authorities(&places.paths).list().unwrap_or_default();
-                Ok(Listing { all, trusted })
+                let lists = authorities(&places.paths);
+                let trusted = lists.list().unwrap_or_default();
+                let distrusted = lists.distrusted().unwrap_or_default();
+                let mut system = system_authorities(&places.paths).certificates;
+                system.retain(|own| !distrusted.iter().any(|other| own.is_same_owner(other)));
+                Ok(Listing {
+                    all,
+                    trusted,
+                    system,
+                })
             })
         });
         list.poll();
@@ -228,6 +247,7 @@ impl Certificates {
             }
             Task::Done(Ok(listing)) => {
                 self.trusted.clone_from(&listing.trusted);
+                self.system.clone_from(&listing.system);
                 Some(listing.all.clone())
             }
         }
@@ -339,10 +359,16 @@ impl Certificates {
         if checked.work.is_some() {
             ui.spinner();
         }
-        if let Some(report) = &checked.report {
+        if let Some((report, problem)) = &checked.report {
             ui.add_space(4.0);
+            if let Some(problem) = problem {
+                warning(ui, problem);
+            }
             if let Some(root) = show_report(ui, report) {
                 self.question.ask(root);
+            }
+            if report.needs_sha1() {
+                checked.sha1.show(ui);
             }
         }
     }
@@ -354,10 +380,18 @@ impl Certificates {
         }
         let is_idle = self.work.is_none();
         let button = |ui: &mut Ui, label| ui.add_enabled(is_idle, egui::Button::new(label));
-        if let Some(certificate) = needs_trust(&stored.entry, &self.trusted) {
+        let counts = |list: &[Certificate]| needs_trust(&stored.entry, list);
+        if let Some(certificate) = counts(&self.trusted).and_then(|_| counts(&self.system)) {
             ui.label("It signed itself, and you did not choose to trust it.");
             if button(ui, "Trust it").clicked() {
                 self.question.ask(certificate);
+            }
+        } else if let Some(certificate) = listed(stored, &self.system)
+            && listed(stored, &self.trusted).is_none()
+        {
+            ui.label("This system trusts it.");
+            if button(ui, "Stop trusting it").clicked() {
+                self.work = Some(stop_trusting(ui, &places.paths, certificate));
             }
         } else if let Some(certificate) = listed(stored, &self.trusted) {
             ui.label("You chose to trust it.");
@@ -380,7 +414,13 @@ impl Certificates {
         ui.horizontal_wrapped(|ui| {
             let mut button = |symbol, label| ui.button(format!("{symbol}  {label}")).clicked();
             if stored.certificate.is_some() && button(icon::SEAL_CHECK, "Check") {
-                self.checked = Some(Checked::start(&ctx, stored, places));
+                let sha1 = self
+                    .checked
+                    .as_mut()
+                    .filter(|checked| checked.name == stored.entry.name)
+                    .map(|checked| checked.sha1.take())
+                    .unwrap_or_default();
+                self.checked = Some(Checked::start(&ctx, stored, places, sha1));
             }
             if stored.order.is_some() && button(icon::ARROWS_CLOCKWISE, "Renew") {
                 self.order = Some(Order::renew(stored.clone()));
@@ -495,16 +535,10 @@ fn summary(ui: &mut Ui, stored: &Stored, all: &[Stored]) {
     }
 }
 
-/// Makes the first letter a capital one.
-fn sentence(text: &str) -> String {
-    let mut letters = text.chars();
-    let first = letters.next().map(|c| c.to_ascii_uppercase());
-    first.into_iter().chain(letters).collect()
-}
-
 fn details(ui: &mut Ui, stored: &Stored) {
     if let Some(info) = &stored.certificate {
         show_parts(ui, &stored.entry.name, &certificate_parts(info));
+        show_outdated(ui, &info.outdated);
     } else if let Some(info) = &stored.request {
         show_parts(ui, &stored.entry.name, &request_parts(info));
     } else {
@@ -558,6 +592,13 @@ fn show_parts(ui: &mut Ui, id: &str, parts: &[(&str, String)]) {
         });
 }
 
+/// Warns about what should be replaced.
+fn show_outdated(ui: &mut Ui, found: &[Outdated]) {
+    for outdated in found {
+        warning(ui, &printable(&outdated.to_string()));
+    }
+}
+
 /// Shows the result of a check, and every certificate on the way. Returns the
 /// root if the user wants to trust it.
 fn show_report(ui: &mut Ui, report: &Report) -> Option<Certificate> {
@@ -576,6 +617,10 @@ fn show_report(ui: &mut Ui, report: &Report) -> Option<Certificate> {
     );
     for line in lines {
         ui.label(RichText::new(line.trim()).weak());
+    }
+    show_outdated(ui, &report.outdated);
+    if report.distrusted.is_some() {
+        ui.label("You can trust it again on the page S/MIME.");
     }
     let root = report.root_to_trust()?;
     ui.label("If you know that the root is genuine, you can trust it.");

@@ -4,9 +4,11 @@ use crate::ca::CertError;
 use crate::chain::{Authorities, Certificate};
 use crate::manage;
 use crate::revocation::Record;
+use crate::sha1::Sha1;
 use crate::store::{PrivatePart, Store};
 use crate::text::one_line;
 use crate::verify::{Problem, Revocation as Entry, SignatureError, check_issuer, check_revocation};
+use serde::Serialize;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::prelude::FromDer;
 
@@ -17,8 +19,15 @@ const MOST_SIGNATURES: usize = 100;
 /// Whom to trust, and what is known about revoked certificates.
 #[derive(Debug, Clone, Default)]
 pub struct Trusted {
-    /// They vouch for others, or only for themselves if they are no authority.
+    /// The user trusts them. They vouch for others, or only for themselves if
+    /// they are no authority.
     pub authorities: Vec<Certificate>,
+    /// The system trusts them.
+    pub system: Vec<Certificate>,
+    /// The user does not trust them, no matter who else does.
+    pub distrusted: Vec<Certificate>,
+    /// Why the authorities of the system are missing.
+    pub system_problem: Option<String>,
     /// Certificates that may be missing in a chain. They vouch for nobody.
     pub issuers: Vec<Certificate>,
     /// Authorities (DER) and what they revoked.
@@ -26,6 +35,36 @@ pub struct Trusted {
     /// Revocation lists (DER) of any authority. Lists without a correct
     /// signature of the issuer are ignored.
     pub lists: Vec<Vec<u8>>,
+}
+
+/// Who decided that an authority can vouch for others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrustedBy {
+    /// The user, by choosing it or by having its private key.
+    You,
+    /// This system.
+    System,
+}
+
+impl TrustedBy {
+    /// Words for the user.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::You => "trusted by you",
+            Self::System => "trusted by this system",
+        }
+    }
+}
+
+/// The authority that vouches for a certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Voucher {
+    /// Its name.
+    pub name: String,
+    /// Who trusts it.
+    pub by: TrustedBy,
 }
 
 /// The certificates that the user relies on. Everything else that is stored was
@@ -90,6 +129,15 @@ pub enum Revocation {
 }
 
 impl Trusted {
+    /// Whether the user chose not to trust the authority of a certificate. That
+    /// also applies to its other certificates with the same key.
+    #[must_use]
+    pub fn is_distrusted(&self, certificate: &Certificate) -> bool {
+        self.distrusted
+            .iter()
+            .any(|other| certificate.is_same_owner(other))
+    }
+
     /// Trusts nobody, but knows the stored authorities and what they revoked.
     ///
     /// # Errors
@@ -124,6 +172,7 @@ impl Trusted {
         let pool: Vec<_> = self
             .authorities
             .iter()
+            .chain(&self.system)
             .chain(&self.issuers)
             .chain(others)
             .filter_map(parse)
@@ -149,7 +198,7 @@ impl Trusted {
                     return Revocation::TooManyIssuers;
                 }
                 // A signature that cannot be checked is refused elsewhere.
-                if check_issuer(current, issuer) == Err(SignatureError::Wrong) {
+                if check_issuer(current, issuer, Sha1::Refused) == Err(SignatureError::Wrong) {
                     continue;
                 }
                 let (state, problem) =

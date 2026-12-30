@@ -1,19 +1,49 @@
 //! The authorities that may vouch for signers.
 
+use super::fields::warning;
 use crate::gui::pages::parts::FileField;
 use crate::gui::pages::{Shared, finish_work};
 use crate::gui::widgets::{buttons, dialog};
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable, printable_lines};
-use crate::smime::{authorities, distrust, read_authority, trust, trust_warning, validity};
+use crate::smime::{
+    authorities, distrust, read_authority, system_authorities, trust, trust_warning, validity,
+};
 use anyhow::Result;
 use egui::{RichText, Ui};
 use km_platform::paths::Paths;
 use km_x509::chain::Certificate;
 
+/// Everyone who counts, and who does not.
+struct Lists {
+    chosen: Vec<Certificate>,
+    system: Vec<Certificate>,
+    distrusted: Vec<Certificate>,
+    /// Why authorities of the system are missing.
+    problem: Option<String>,
+}
+
+fn read_lists(paths: &Paths) -> Result<Lists> {
+    let store = authorities(paths);
+    let distrusted = store.distrusted()?;
+    let mut system = system_authorities(paths);
+    system
+        .certificates
+        .retain(|own| !distrusted.iter().any(|other| own.is_same_owner(other)));
+    system
+        .certificates
+        .sort_by_cached_key(|own| own.name.to_lowercase());
+    Ok(Lists {
+        chosen: store.list()?,
+        system: system.certificates,
+        distrusted,
+        problem: system.problem,
+    })
+}
+
 #[derive(Default)]
 pub struct Trusted {
-    list: Option<Task<Result<Vec<Certificate>, String>>>,
+    lists: Option<Task<Result<Lists, String>>>,
     file: FileField,
     reading: Option<Task<Result<Certificate>>>,
     question: TrustQuestion,
@@ -81,7 +111,7 @@ fn change(
 
 impl Trusted {
     pub fn refresh(&mut self) {
-        self.list = None;
+        self.lists = None;
     }
 
     /// Returns whether the list was changed.
@@ -119,15 +149,15 @@ impl Trusted {
     }
 
     fn show_list(&mut self, ui: &mut Ui, shared: &Shared) {
-        let task = self.list.get_or_insert_with(|| {
-            let authorities = authorities(&shared.paths);
+        let task = self.lists.get_or_insert_with(|| {
+            let paths = shared.paths.clone();
             Task::spawn(ui.ctx(), move || {
-                authorities.list().map_err(|error| error.to_string())
+                read_lists(&paths).map_err(|error| format!("{error:#}"))
             })
         });
         task.poll();
-        let list = match task {
-            Task::Done(Ok(list)) => list,
+        let lists = match task {
+            Task::Done(Ok(lists)) => lists,
             Task::Done(Err(error)) => {
                 ui.colored_label(ui.visuals().error_fg_color, printable_lines(error));
                 return;
@@ -141,21 +171,67 @@ impl Trusted {
                 return;
             }
         };
-        if list.is_empty() {
+        if let Some(problem) = &lists.problem {
+            warning(ui, problem);
+        }
+        if lists.chosen.is_empty() {
             ui.label("None yet.");
         }
-        for certificate in list {
-            let name = printable(&certificate.name);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&name).strong());
-                let about = format!("{}, {}", certificate.algorithm, validity(certificate));
-                ui.label(RichText::new(about).weak());
-                let button = egui::Button::new("Stop trusting");
-                if ui.add_enabled(self.work.is_none(), button).clicked() {
-                    self.work = Some(stop_trusting(ui, &shared.paths, certificate));
+        let is_idle = self.work.is_none();
+        let mut stopped = None;
+        for certificate in &lists.chosen {
+            if row(ui, certificate, "Stop trusting", is_idle) {
+                stopped = Some(certificate);
+            }
+        }
+        if !lists.system.is_empty() {
+            let title = format!("Trusted by this system ({})", lists.system.len());
+            section(ui, "system-authorities", &title, |ui| {
+                for certificate in &lists.system {
+                    if row(ui, certificate, "Stop trusting", is_idle) {
+                        stopped = Some(certificate);
+                    }
                 }
             });
-            ui.label(RichText::new(certificate.fingerprint()).weak().monospace());
+        }
+        if !lists.distrusted.is_empty() {
+            let title = format!("Not trusted by you ({})", lists.distrusted.len());
+            section(ui, "distrusted-authorities", &title, |ui| {
+                for certificate in &lists.distrusted {
+                    if row(ui, certificate, "Trust again", is_idle) {
+                        self.question.ask(certificate.clone());
+                    }
+                }
+            });
+        }
+        if let Some(certificate) = stopped {
+            self.work = Some(stop_trusting(ui, &shared.paths, certificate));
         }
     }
+}
+
+/// A list that is closed at first, because it can be long.
+fn section(ui: &mut Ui, id: &str, title: &str, contents: impl FnOnce(&mut Ui)) {
+    egui::CollapsingHeader::new(title)
+        .id_salt(id)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(id)
+                .max_height(320.0)
+                .show(ui, contents);
+        });
+}
+
+/// Shows an authority with a button. Returns whether that was pressed.
+fn row(ui: &mut Ui, certificate: &Certificate, action: &str, is_idle: bool) -> bool {
+    let is_pressed = ui
+        .horizontal_wrapped(|ui| {
+            ui.label(RichText::new(printable(&certificate.name)).strong());
+            let about = format!("{}, {}", certificate.algorithm, validity(certificate));
+            ui.label(RichText::new(about).weak());
+            ui.add_enabled(is_idle, egui::Button::new(action)).clicked()
+        })
+        .inner;
+    ui.label(RichText::new(certificate.fingerprint()).weak().monospace());
+    is_pressed
 }

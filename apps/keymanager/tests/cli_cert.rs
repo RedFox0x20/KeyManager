@@ -390,3 +390,33 @@ fn root_with_its_private_key_is_trusted() {
     ours.ok("import root root.pem --key root.key --no-passphrase");
     assert_eq!(ours.code("verify web.pem"), Some(0));
 }
+
+#[test]
+fn key_in_an_old_format_is_imported_with_a_warning() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    let openssl = |arguments: &str| {
+        let arguments: Vec<_> = arguments.split_whitespace().collect();
+        home.0.run_ok("openssl", &arguments, b"");
+    };
+    openssl("genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out new.key");
+    openssl("pkey -in new.key -traditional -des3 -passout pass:secret -out old.key");
+    openssl("req -x509 -new -key new.key -subj /CN=Old -days 9 -out old.pem");
+    assert_eq!(
+        home.code("import web old.pem --key old.key --batch"),
+        Some(5)
+    );
+    let output = home.run("import web old.pem --key old.key --passphrase-file pw");
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{messages}");
+    assert!(messages.contains("WARNING: outdated"), "{messages}");
+    assert!(messages.contains("old.key"), "{messages}");
+    let stored = home.ok("export web --key");
+    assert!(stored.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----"));
+
+    let output = home.run("import plain old.pem --key new.key --no-passphrase");
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(!messages.contains("WARNING"), "{messages}");
+}

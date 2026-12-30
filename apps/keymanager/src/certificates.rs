@@ -1,15 +1,16 @@
 //! What the command line and the window have in common for certificates.
 
 use crate::{dates, smime};
+use km_core::outdated::Outdated;
 use km_platform::paths::Paths;
 use km_x509::acme::Client;
 use km_x509::inspect::{Algorithm, CertificateInfo, RequestInfo, RevocationListInfo};
 use km_x509::issue::now;
 use km_x509::manage::{Kind, Stored};
-use km_x509::store::Store;
+use km_x509::store::{Store, describe_key};
 use km_x509::tls;
 use km_x509::verify::{Outcome, Report, Revocation};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Lifetime of a new root authority unless the user chooses another one.
 pub const ROOT_LIFETIME: &str = "10y";
@@ -38,6 +39,12 @@ pub fn check_server(
     let mut trusted = smime::revocations(paths, lists)?;
     if let Some(name) = authority {
         trusted.authorities = smime::find(paths, name)?;
+    } else {
+        trusted.distrusted = smime::authorities(paths).distrusted()?;
+        if !trusted.distrusted.is_empty() {
+            // The system itself decides, but does not say which one it relies on.
+            trusted.system = smime::all_system_authorities(paths).certificates;
+        }
     }
     let options = tls::Options {
         trusted: &trusted,
@@ -46,6 +53,14 @@ pub fn check_server(
         now: now(),
     };
     Ok(tls::check(target, &options)?)
+}
+
+/// Warns about the file from which a key was imported, if its format protects the
+/// passphrase badly.
+pub fn outdated_key_file(text: &str, file: &Path) -> Option<Outdated> {
+    describe_key(text).filter(|key| key.weak).map(|_| {
+        Outdated::imported_key_file(&crate::messages::printable(&file.display().to_string()))
+    })
 }
 
 /// Orders certificates with the accounts of the user.
@@ -219,11 +234,24 @@ pub fn list_parts(info: &RevocationListInfo) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Makes the first letter a capital one.
+pub fn sentence(text: &str) -> String {
+    let mut letters = text.chars();
+    let first = letters.next().map(|c| c.to_ascii_uppercase());
+    first.into_iter().chain(letters).collect()
+}
+
 /// The result of a check in one sentence.
 pub fn verdict(report: &Report) -> String {
     match report.outcome() {
-        Outcome::Trusted => "Trusted.".to_owned(),
+        Outcome::Trusted => match report.trusted_by {
+            Some(by) => format!("{}.", sentence(by.label())),
+            None => "Trusted.".to_owned(),
+        },
         Outcome::Invalid => "NOT valid.".to_owned(),
+        Outcome::UnknownAuthority if let Some(authority) = &report.distrusted => {
+            format!("Not trusted. You chose not to trust {}.", authority.name)
+        }
         Outcome::UnknownAuthority => match &report.missing_issuer {
             Some(issuer) => format!("Not trusted. The issuer is not known: {issuer}"),
             None => "Not trusted. You did not choose to trust its root.".to_owned(),

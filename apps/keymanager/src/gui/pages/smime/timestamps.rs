@@ -1,6 +1,6 @@
 //! Timestamps from a server.
 
-use super::fields::reports;
+use super::fields::{Sha1Choice, reports, warning};
 use crate::activity;
 use crate::gui::detect::FileKind;
 use crate::gui::pages::Shared;
@@ -16,6 +16,7 @@ use anyhow::{Context as _, Result};
 use egui::Ui;
 use km_platform::fs::Access;
 use km_platform::paths::Paths;
+use km_x509::sha1::Sha1;
 use km_x509::timestamp::{Hash, SERVERS, verify};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,8 @@ use std::path::{Path, PathBuf};
 struct Done {
     report: Report,
     saved: Option<PathBuf>,
+    /// Why authorities of the system are missing.
+    system_problem: Option<String>,
 }
 
 #[derive(Default)]
@@ -30,6 +33,7 @@ pub struct Timestamps {
     file: FileField,
     server: String,
     timestamp: FileField,
+    sha1: Sha1Choice,
     work: Option<Task<Result<Done>>>,
     done: Option<Done>,
     /// The fields that the result is about.
@@ -54,23 +58,27 @@ fn obtain(paths: &Paths, file: &Path, server: &str) -> Result<Done> {
     Ok(Done {
         report,
         saved: Some(output),
+        system_problem: trusted.system_problem,
     })
 }
 
-fn check(paths: &Paths, timestamp: &Path, file: Option<PathBuf>) -> Result<Done> {
+fn check(paths: &Paths, timestamp: &Path, file: Option<PathBuf>, sha1: Sha1) -> Result<Done> {
     let file = file
         .or_else(|| without_extension(timestamp))
         .context("Choose the file that the timestamp is for.")?;
+    let trusted = trusted(paths, &[], &[])?;
     let checked = verify(
         &read(timestamp)?,
         &read(&file)?,
         None,
-        &trusted(paths, &[], &[])?,
+        &trusted,
         now(),
+        sha1,
     )?;
     Ok(Done {
         report: describe_timestamp(&checked),
         saved: None,
+        system_problem: trusted.system_problem,
     })
 }
 
@@ -131,12 +139,20 @@ impl Timestamps {
         ui.add_space(8.0);
         let hint = "A file that ends in .tsr";
         self.timestamp.show(ui, "Timestamp to check", hint, shared);
+        if self
+            .done
+            .as_ref()
+            .is_some_and(|done| done.report.needs_sha1)
+        {
+            self.sha1.show(ui);
+        }
         let ready = idle && !self.timestamp.is_empty();
         if primary_button(ui, "Check the timestamp", ready) {
             let (paths, timestamp) = (shared.paths.clone(), self.timestamp.path());
             let file = (!self.file.is_empty()).then(|| self.file.path());
+            let sha1 = self.sha1.take();
             self.start(Task::spawn(ui.ctx(), move || {
-                check(&paths, &timestamp, file)
+                check(&paths, &timestamp, file, sha1)
             }));
         }
         if !idle {
@@ -145,10 +161,14 @@ impl Timestamps {
         if self.subject != self.subject() {
             // The result would seem to be about the new choice.
             self.done = None;
+            self.sha1 = Sha1Choice::default();
         }
         if let Some(done) = &self.done {
             ui.add_space(8.0);
             reports(ui, std::slice::from_ref(&done.report));
+            if let Some(problem) = &done.system_problem {
+                warning(ui, problem);
+            }
             if let Some(file) = &done.saved {
                 ui.label(format!(
                     "Saved as {}. Keep it with the file.",

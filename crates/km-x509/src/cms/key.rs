@@ -2,8 +2,9 @@
 
 use super::CmsError;
 use crate::chain::{Certificate, ChainError};
+use crate::sha1::{self, Sha1};
 use crate::text::one_line;
-use aws_lc_rs::digest::{self, SHA256, SHA384, SHA512, digest};
+use aws_lc_rs::digest::{self, SHA1_FOR_LEGACY_USE_ONLY, SHA256, SHA384, SHA512, digest};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::rsa::KeyPair as RsaKeyPair;
 use aws_lc_rs::signature::{
@@ -35,6 +36,8 @@ const ML_DSA_87: ObjectIdentifier = oid("2.16.840.1.101.3.4.3.19");
 /// Functions that shorten the contents before they are signed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hash {
+    /// Only for old signatures that the user accepts.
+    Sha1,
     Sha256,
     Sha384,
     Sha512,
@@ -43,10 +46,20 @@ pub enum Hash {
 impl Hash {
     pub const fn oid(self) -> ObjectIdentifier {
         match self {
+            Self::Sha1 => oid("1.3.14.3.2.26"),
             Self::Sha256 => oid("2.16.840.1.101.3.4.2.1"),
             Self::Sha384 => oid("2.16.840.1.101.3.4.2.2"),
             Self::Sha512 => oid("2.16.840.1.101.3.4.2.3"),
         }
+    }
+
+    /// Like [`Self::from_oid`], but also knows SHA-1. The caller has to ask
+    /// whether the user accepts that.
+    pub fn from_old_oid(oid: ObjectIdentifier) -> Result<Self, CmsError> {
+        if oid == Self::Sha1.oid() {
+            return Ok(Self::Sha1);
+        }
+        Self::from_oid(oid)
     }
 
     pub fn from_oid(oid: ObjectIdentifier) -> Result<Self, CmsError> {
@@ -56,7 +69,7 @@ impl Hash {
             .ok_or_else(|| {
                 CmsError::Unsupported(match oid.to_string().as_str() {
                     "1.3.14.3.2.26" => "SHA-1, which is no longer secure".to_owned(),
-                    "1.2.840.113549.2.5" => "MD5, which is no longer secure".to_owned(),
+                    "1.2.840.113549.2.5" => "MD5, which anyone can forge".to_owned(),
                     other => format!("the hash function {other}"),
                 })
             })
@@ -64,6 +77,7 @@ impl Hash {
 
     pub fn digest(self, data: &[u8]) -> digest::Digest {
         let algorithm = match self {
+            Self::Sha1 => &SHA1_FOR_LEGACY_USE_ONLY,
             Self::Sha256 => &SHA256,
             Self::Sha384 => &SHA384,
             Self::Sha512 => &SHA512,
@@ -74,6 +88,7 @@ impl Hash {
     /// Name for the header of a signed mail.
     pub const fn mail_name(self) -> &'static str {
         match self {
+            Self::Sha1 => "sha-1",
             Self::Sha256 => "sha-256",
             Self::Sha384 => "sha-384",
             Self::Sha512 => "sha-512",
@@ -83,6 +98,7 @@ impl Hash {
     /// Number that OpenPGP gives this function, which `gpgsm` reports.
     pub const fn gpg_number(self) -> u8 {
         match self {
+            Self::Sha1 => 2,
             Self::Sha256 => 8,
             Self::Sha384 => 9,
             Self::Sha512 => 10,
@@ -243,17 +259,29 @@ impl Signer {
     }
 }
 
-/// Checks a signature over `data`. Returns whether it is right.
+/// Whether a signature algorithm uses SHA-1.
+pub fn uses_sha1(algorithm: &AlgorithmIdentifierOwned) -> bool {
+    sha1::is_sha1(&algorithm.oid.to_string())
+}
+
+/// Checks a signature over `data`. Returns whether it is right. `sha1` says
+/// whether signatures with SHA-1 can be right at all.
 pub fn verify(
     certificate: &Certificate,
     algorithm: &AlgorithmIdentifierOwned,
     hash: Hash,
     data: &[u8],
     signature: &[u8],
+    sha1: Sha1,
 ) -> Result<bool, CmsError> {
+    let weak = || CmsError::Unsupported("SHA-1, which is no longer secure".to_owned());
+    if !sha1.is_allowed() && (hash == Hash::Sha1 || uses_sha1(algorithm)) {
+        return Err(weak());
+    }
     let candidates: Vec<&dyn SignatureVerificationAlgorithm> = if algorithm.oid == RSA {
         // Here the hash function is only named elsewhere.
         vec![match hash {
+            Hash::Sha1 => sha1::RSA,
             Hash::Sha256 => algorithms::RSA_PKCS1_2048_8192_SHA256,
             Hash::Sha384 => algorithms::RSA_PKCS1_2048_8192_SHA384,
             Hash::Sha512 => algorithms::RSA_PKCS1_2048_8192_SHA512,
@@ -263,10 +291,9 @@ pub fn verify(
         if let Some(parameters) = &algorithm.parameters {
             wanted.extend(parameters.to_der()?);
         }
-        webpki::ALL_VERIFICATION_ALGS
-            .iter()
+        sha1::algorithms(sha1)
+            .into_iter()
             .filter(|candidate| candidate.signature_alg_id().as_ref() == wanted)
-            .copied()
             .collect()
     };
     let der = CertificateDer::from(certificate.der());

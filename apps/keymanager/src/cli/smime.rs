@@ -11,11 +11,15 @@ use crate::smime::{
 };
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
+use km_core::outdated::Outdated;
+use km_core::settings::Settings;
 use km_platform::fs::Access;
 use km_x509::chain::Certificate;
 use km_x509::cms::{Cipher, Placement, Signer, mail::Format};
 use km_x509::pkcs12;
+use km_x509::sha1::Sha1;
 use km_x509::store::PrivatePart;
+use km_x509::trust::Trusted;
 use secrecy::SecretString;
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -37,21 +41,36 @@ pub enum Command {
     /// or no signature is only mentioned.
     Decrypt(Decrypt),
     /// List the authorities that you trust to vouch for signers
-    Trusted,
+    Trusted(Which),
     /// Trust the authority whose certificate is in a file
     Trust {
-        /// The certificate in PEM or DER format
+        /// The certificate in PEM or DER format, or the name or fingerprint of
+        /// an authority that you stopped trusting
         file: PathBuf,
     },
     /// Stop trusting an authority
     Distrust {
-        /// Fingerprint of its certificate, or the first 8 digits or more
-        fingerprint: String,
+        /// Its name, or the fingerprint of its certificate. The first 8 digits
+        /// are enough
+        #[arg(value_name = "NAME|FINGERPRINT")]
+        authority: String,
     },
     /// Store a certificate and its private key from a PKCS#12 file (.p12, .pfx)
     Import(Import),
     /// Write a stored certificate and its private key to a PKCS#12 file
     Export(Export),
+}
+
+/// Which authorities to list.
+#[derive(Debug, Clone, Copy, Args)]
+pub struct Which {
+    /// Those that this system trusts, unless you turned them off or stopped
+    /// trusting them
+    #[arg(long)]
+    system: bool,
+    /// Those that you do not trust, although this system may
+    #[arg(long, conflicts_with = "system")]
+    distrusted: bool,
 }
 
 /// Form of a message.
@@ -100,6 +119,25 @@ pub struct Sign {
     source: Source,
 }
 
+/// Lets the user accept what is refused otherwise.
+#[derive(Debug, Clone, Copy, Args)]
+pub struct AllowSha1 {
+    /// Accept signatures with SHA-1 this time. Others can forge them, so use
+    /// this only if you know in another way that they are genuine
+    #[arg(long)]
+    allow_sha1: bool,
+}
+
+impl AllowSha1 {
+    pub const fn choice(self) -> Sha1 {
+        if self.allow_sha1 {
+            Sha1::AllowedOnce
+        } else {
+            Sha1::Refused
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct Verify {
     /// The signature, or a message that contains both data and signature
@@ -113,6 +151,8 @@ pub struct Verify {
     /// Also use the revocation lists in this file; can be repeated
     #[arg(long, value_name = "FILE")]
     crl: Vec<PathBuf>,
+    #[command(flatten)]
+    old: AllowSha1,
     /// Also write the signed contents, if they are in the message
     #[command(flatten)]
     target: Target,
@@ -154,6 +194,8 @@ pub struct Decrypt {
     /// signature, which is not checked then
     #[arg(long)]
     raw: bool,
+    #[command(flatten)]
+    old: AllowSha1,
     #[command(flatten)]
     target: Target,
     /// Passphrase of the key
@@ -198,6 +240,8 @@ struct Written<'a> {
     output: &'a Path,
     #[serde(skip_serializing_if = "Option::is_none")]
     signatures: Option<&'a [Report]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outdated: Option<&'a Outdated>,
 }
 
 #[derive(Serialize)]
@@ -249,19 +293,55 @@ pub(super) const fn exit(outcome: Outcome) -> Exit {
     }
 }
 
+/// Says what to do about a signature with SHA-1.
+pub(super) fn explain_sha1(cx: &Context) {
+    cx.message(&format!(
+        "{} To accept SHA-1 for this check only, add --allow-sha1.",
+        shared::SHA1_ADVICE
+    ));
+}
+
+/// Warns about what the results rely on, and explains a refusal because of
+/// SHA-1.
+pub(super) fn warn_outdated(reports: &[Report], cx: &Context) {
+    for outdated in reports.iter().flat_map(|report| &report.outdated) {
+        cx.message(&printable(&outdated.to_string()));
+    }
+    if reports.iter().any(|report| report.needs_sha1) {
+        explain_sha1(cx);
+    }
+}
+
+/// Says why authorities of the system are missing.
+pub(super) fn warn_system(problem: Option<&String>, cx: &Context) {
+    if let Some(problem) = problem {
+        cx.message(&format!("warning: {problem}"));
+    }
+}
+
+/// Like [`trusted`], and mentions what is missing.
+pub(super) fn whom_to_trust(ca: &[PathBuf], crl: &[PathBuf], cx: &Context) -> Result<Trusted> {
+    let trusted = trusted(&cx.paths, ca, crl)?;
+    warn_system(trusted.system_problem.as_ref(), cx);
+    Ok(trusted)
+}
+
 /// Writes the result, and says where it is.
 fn write(
     target: &Target,
     file: Option<&Path>,
     access: Access,
     data: &[u8],
-    signatures: Option<&[Report]>,
     cx: &Context,
 ) -> Result<()> {
     target.write(file, access, cx, |output| Ok(output.write_all(data)?))?;
     let Some(output) = file else { return Ok(()) };
-    let text = format!("{}\n", output.display());
-    cx.out.print(Written { output, signatures }, &text)
+    let written = Written {
+        output,
+        signatures: None,
+        outdated: None,
+    };
+    cx.out.print(written, &format!("{}\n", output.display()))
 }
 
 /// Asks for the passphrase of a stored key if it has one.
@@ -297,7 +377,6 @@ fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
         target.as_deref(),
         Access::Default,
         &message,
-        None,
         cx,
     )?;
     shared::record_protected(&cx.paths, Some(&own.name), &[]);
@@ -306,7 +385,7 @@ fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
 
 /// Checks a signature. A separate file is looked for only if it is needed.
 fn check(args: &Verify, cx: &Context) -> Result<shared::Checked> {
-    let trusted = trusted(&cx.paths, &args.ca, &args.crl)?;
+    let trusted = whom_to_trust(&args.ca, &args.crl, cx)?;
     let signature = read(&args.signature)?;
     let Some(file) = &args.file else {
         let read_signed = || {
@@ -315,16 +394,17 @@ fn check(args: &Verify, cx: &Context) -> Result<shared::Checked> {
                 .context("name the signed file after the signature")?;
             read(&file)
         };
-        return shared::verify_or_read(&signature, read_signed, &trusted);
+        return shared::verify_or_read(&signature, read_signed, &trusted, args.old.choice());
     };
     if is_stream(file) && is_stream(&args.signature) {
         bail!("only one of the two files can come from standard input");
     }
-    shared::verify(&signature, Some(&read(file)?), &trusted)
+    shared::verify(&signature, Some(&read(file)?), &trusted, args.old.choice())
 }
 
 fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
     let checked = check(args, cx)?;
+    warn_outdated(&checked.reports, cx);
     let outcome = overall(&checked.reports);
     let text = describe(&checked.reports);
     let mut to_stream = false;
@@ -386,7 +466,6 @@ fn encrypt(args: &Encrypt, cx: &Context) -> Result<Exit> {
         target.as_deref(),
         Access::Default,
         &message,
-        None,
         cx,
     )?;
     let own = own.as_ref().map(|own| own.name.as_str());
@@ -401,9 +480,21 @@ fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
     let sealed = Sealed::read(&read(&args.file)?)?;
     let own = sealed.find_own(&cx.paths, args.certificate.as_deref())?;
     let passphrase = unlock(&own, &args.source, cx)?;
-    let opened = sealed.open(&own, passphrase.as_ref(), !args.raw, &cx.paths)?;
+    let opened = sealed.open(
+        &own,
+        passphrase.as_ref(),
+        !args.raw,
+        args.old.choice(),
+        &cx.paths,
+    )?;
+    warn_system(opened.system_problem.as_ref(), cx);
+    warn_outdated(opened.reports.as_deref().unwrap_or_default(), cx);
     if let Some(report) = opened.reports.as_deref().and_then(forged) {
         return Err(BadSignature(report.summary.clone()).into());
+    }
+    let outdated = sealed.outdated();
+    if let Some(outdated) = &outdated {
+        cx.message(&outdated.to_string());
     }
     if !sealed.is_authenticated() {
         cx.message(&format!("warning: {NO_PROTECTION}"));
@@ -413,14 +504,18 @@ fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
         None if args.raw => {}
         None => cx.message("The message is not signed, so anyone could have written it."),
     }
-    write(
-        &args.target,
-        target.as_deref(),
-        Access::Private,
-        &opened.contents,
-        opened.reports.as_deref(),
-        cx,
-    )?;
+    let file = target.as_deref();
+    args.target.write(file, Access::Private, cx, |output| {
+        Ok(output.write_all(&opened.contents)?)
+    })?;
+    if let Some(output) = file {
+        let written = Written {
+            output,
+            signatures: opened.reports.as_deref(),
+            outdated: outdated.as_ref(),
+        };
+        cx.out.print(written, &format!("{}\n", output.display()))?;
+    }
     activity::record(&cx.paths, "Decrypted with a certificate", &own.name);
     let outcome = opened.reports.as_deref().map(overall);
     Ok(match outcome.map(exit) {
@@ -429,8 +524,20 @@ fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
     })
 }
 
-pub(super) fn list_trusted(cx: &Context) -> Result<()> {
-    let list = authorities(&cx.paths).list()?;
+pub(super) fn list_trusted(which: Which, cx: &Context) -> Result<()> {
+    let store = authorities(&cx.paths);
+    let list = if which.system {
+        let mut system = shared::system_authorities(&cx.paths);
+        warn_system(system.problem.as_ref(), cx);
+        let distrusted = store.distrusted()?;
+        let is_kept = |own: &Certificate| !distrusted.iter().any(|other| own.is_same_owner(other));
+        system.certificates.retain(is_kept);
+        system.certificates
+    } else if which.distrusted {
+        store.distrusted()?
+    } else {
+        store.list()?
+    };
     let mut text = String::new();
     for certificate in &list {
         let _ = writeln!(
@@ -444,8 +551,20 @@ pub(super) fn list_trusted(cx: &Context) -> Result<()> {
     }
     let rows: Vec<_> = list.iter().map(AuthorityRow::new).collect();
     cx.out.print(rows, &text)?;
+    if which.system || which.distrusted {
+        if list.is_empty() {
+            cx.message("There are none.");
+        }
+        return Ok(());
+    }
     if list.is_empty() {
         cx.message("You trust no authority yet. Add one with `keymanager cert trust FILE`.");
+    }
+    if Settings::load(&cx.paths).is_ok_and(|settings| settings.certificates.trust_system) {
+        cx.message(
+            "The authorities of this system count too. List them with `keymanager cert trusted \
+             --system`.",
+        );
     }
     Ok(())
 }
@@ -464,8 +583,8 @@ pub(super) fn trust(certificate: &Certificate, cx: &Context) -> Result<()> {
     cx.out.print(AuthorityRow::new(certificate), &text)
 }
 
-pub(super) fn distrust(fingerprint: &str, cx: &Context) -> Result<()> {
-    let name = shared::distrust(&cx.paths, fingerprint)?;
+pub(super) fn distrust(authority: &str, cx: &Context) -> Result<()> {
+    let name = shared::distrust(&cx.paths, authority)?;
     cx.message(&format!("{name} is not trusted any more."));
     Ok(())
 }
@@ -513,14 +632,7 @@ fn export(args: &Export, cx: &Context) -> Result<()> {
     };
     let store = shared::store(&cx.paths);
     let data = pkcs12::export(&store, &own.name, passphrase.as_ref(), &password)?;
-    write(
-        &args.target,
-        target.as_deref(),
-        Access::Private,
-        &data,
-        None,
-        cx,
-    )?;
+    write(&args.target, target.as_deref(), Access::Private, &data, cx)?;
     activity::record(&cx.paths, "Exported a certificate and its key", &own.name);
     Ok(())
 }
@@ -531,9 +643,11 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Verify(args) => return verify(args, cx),
         Command::Encrypt(args) => return encrypt(args, cx),
         Command::Decrypt(args) => return decrypt(args, cx),
-        Command::Trusted => list_trusted(cx)?,
-        Command::Trust { file } => trust(&shared::read_authority(file)?, cx)?,
-        Command::Distrust { fingerprint } => distrust(fingerprint, cx)?,
+        Command::Trusted(which) => list_trusted(*which, cx)?,
+        Command::Trust { file } => {
+            trust(&shared::find_trustable(&cx.paths, file)?, cx)?;
+        }
+        Command::Distrust { authority } => distrust(authority, cx)?,
         Command::Import(args) => import(args, cx)?,
         Command::Export(args) => export(args, cx)?,
     }
