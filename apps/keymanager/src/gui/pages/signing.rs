@@ -42,6 +42,16 @@ struct Verified {
     text: Option<String>,
 }
 
+/// Names the text that came with a signature. A wrong signature says nothing
+/// about what was signed.
+fn text_label(reports: &[Report]) -> &'static str {
+    if reports.iter().any(|report| report.intact) {
+        "This is what was signed"
+    } else {
+        "Text of the message"
+    }
+}
+
 const SIGN: &str = "Sign";
 const CHECK: &str = "Check a signature";
 
@@ -336,7 +346,7 @@ impl Signing {
                 self.weak.show(ui, Weak::SHA1);
             }
             if let Some(text) = &verified.text {
-                output_box(ui, "This is what was signed", text, shared);
+                output_box(ui, text_label(&verified.reports), text, shared);
             }
         }
     }
@@ -344,12 +354,32 @@ impl Signing {
 
 #[cfg(test)]
 mod tests {
+    use super::text_label;
     use crate::gui::pages::Page;
     use crate::gui::pages::testing::{open, wait};
+    use crate::messages::{Outcome, Report, Standing};
     use egui_kittest::kittest::Queryable;
     use km_core::algorithm::PgpProfile;
     use km_pgp::store::KeyStore;
     use km_platform::paths::Paths;
+
+    #[test]
+    fn only_an_intact_signature_tells_what_was_signed() {
+        let report = |intact| Report {
+            outcome: Outcome::Invalid,
+            trust: Standing::Unknown,
+            summary: String::new(),
+            key: None,
+            created: None,
+            intact,
+            by_gnupg: false,
+            needs_sha1: false,
+            warnings: Vec::new(),
+        };
+        assert_eq!(text_label(&[report(true)]), "This is what was signed");
+        assert_eq!(text_label(&[report(false)]), "Text of the message");
+        assert_eq!(text_label(&[]), "Text of the message");
+    }
 
     #[test]
     fn signed_text_disappears_when_the_text_changes() {
