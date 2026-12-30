@@ -3518,7 +3518,6 @@ dependencies = [
  "der",
  "des",
  "instant-acme",
- "jiff",
  "km-core",
  "km-legacy",
  "km-platform",
