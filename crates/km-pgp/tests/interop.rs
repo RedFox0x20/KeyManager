@@ -5,14 +5,9 @@
 
 use km_core::algorithm::PgpProfile;
 use km_pgp::key::generate;
+use km_pgp::message::{self, MessageError, Opener, Options, Recipient, Sealed, Signer};
 use km_testkit::{Sandbox, have_tools};
-use pgp::composed::{
-    ArmorOptions, Deserializable, DetachedSignature, Message, MessageBuilder, SignedSecretKey,
-};
-use pgp::crypto::aead::{AeadAlgorithm, ChunkSize};
-use pgp::crypto::hash::HashAlgorithm;
-use pgp::crypto::sym::SymmetricKeyAlgorithm;
-use pgp::types::Password;
+use pgp::composed::{ArmorOptions, Deserializable, SignedSecretKey};
 
 const USER: &str = "Test <test@example.org>";
 const MODERN: [PgpProfile; 3] = [
@@ -20,8 +15,10 @@ const MODERN: [PgpProfile; 3] = [
     PgpProfile::MlDsa87MlKem1024,
     PgpProfile::SlhDsa128MlKem768,
 ];
-/// Empty, tiny, around the 4 KiB chunk boundary, and several chunks.
-const SIZES: [usize; 6] = [0, 1, 4095, 4096, 4097, 3_000_000];
+/// Our messages consist of encrypted chunks of this size.
+const CHUNK: usize = 64 * 1024;
+/// Empty, tiny, around the end of a chunk, and many chunks.
+const SIZES: [usize; 6] = [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 3_000_000];
 
 fn data(size: usize) -> Vec<u8> {
     (0..size)
@@ -36,46 +33,28 @@ fn write_keys(sandbox: &Sandbox, key: &SignedSecretKey) {
     sandbox.write("cert.pgp", public);
 }
 
-fn sign(key: &SignedSecretKey, message: &[u8]) -> Vec<u8> {
-    let hash = HashAlgorithm::Sha512;
-    let password = Password::empty();
-    DetachedSignature::sign_binary_data(
-        &mut rand::rng(),
-        &key.primary_key,
-        &password,
-        hash,
-        message,
-    )
-    .unwrap()
-    .to_armored_bytes(ArmorOptions::default())
-    .unwrap()
+fn sign(key: &SignedSecretKey, message: &[u8]) -> String {
+    message::sign(&Signer::new(key.clone(), None).unwrap(), message).unwrap()
 }
 
 fn encrypt(key: &SignedSecretKey, message: &[u8]) -> Vec<u8> {
-    let mut rng = rand::rng();
-    let mut builder = MessageBuilder::from_bytes("", message.to_vec()).seipd_v2(
-        &mut rng,
-        SymmetricKeyAlgorithm::AES256,
-        AeadAlgorithm::Ocb,
-        ChunkSize::C4KiB,
-    );
-    let public = key.to_public_key();
-    builder
-        .encrypt_to_key(&mut rng, &public.public_subkeys[0].key)
-        .unwrap();
-    builder.to_vec(&mut rng).unwrap()
+    let options = Options {
+        recipients: vec![Recipient::new(&key.to_public_key()).unwrap()],
+        ..Options::default()
+    };
+    let mut output = Vec::new();
+    message::encrypt(&options, message, &mut output).unwrap();
+    output
 }
 
-fn decrypt(key: &SignedSecretKey, message: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let (message, _) = Message::from_reader(message)?;
-    let mut message = message.decrypt(&Password::empty(), key)?;
-    if message.is_compressed() {
-        message = message.decompress()?;
-    }
-    Ok(message.as_data_vec()?)
+fn decrypt(key: &SignedSecretKey, message: &[u8]) -> Result<Vec<u8>, MessageError> {
+    let opener = Opener::new(key.clone(), None)?;
+    let mut output = Vec::new();
+    Sealed::read(message)?.open(&[opener], &[], &[], &mut output)?;
+    Ok(output)
 }
 
-fn sq_verifies(sandbox: &Sandbox, signature: &[u8], message: &[u8]) -> bool {
+fn sq_verifies(sandbox: &Sandbox, signature: &str, message: &[u8]) -> bool {
     sandbox.write("message.sig", signature);
     sandbox.write("message", message);
     let args = [
@@ -157,23 +136,11 @@ fn we_read_post_quantum_messages_from_sequoia() {
             let args = ["encrypt", "--without-signature", "--for-file", "cert.pgp"];
             let encrypted = sandbox.run_ok("sq", &args, &message);
             assert!(
-                decrypt_armored(&key, &encrypted).unwrap() == message,
+                decrypt(&key, &encrypted).unwrap() == message,
                 "{profile}, {size} bytes"
             );
         }
     }
-}
-
-fn decrypt_armored(
-    key: &SignedSecretKey,
-    message: &[u8],
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let (message, _) = Message::from_armor(message)?;
-    let mut message = message.decrypt(&Password::empty(), key)?;
-    if message.is_compressed() {
-        message = message.decompress()?;
-    }
-    Ok(message.as_data_vec()?)
 }
 
 #[test]
@@ -184,7 +151,7 @@ fn both_reject_a_message_corrupted_at_any_position() {
     let sandbox = Sandbox::new();
     let key = generate(PgpProfile::default(), USER, None).unwrap();
     write_keys(&sandbox, &key);
-    let encrypted = encrypt(&key, &data(10_000));
+    let encrypted = encrypt(&key, &data(3 * CHUNK));
     // Skip the first bytes: they hold packet framing rather than ciphertext.
     for position in [200, encrypted.len() / 2, encrypted.len() - 1] {
         let mut corrupted = encrypted.clone();
