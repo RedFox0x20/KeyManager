@@ -199,6 +199,12 @@ all of these checks. All tests use temporary directories instead of your own key
 of agent forwarding makes `sshd` create a socket in `~/.ssh/agent` for a moment, because
 its place cannot be changed.
 
+The guide in `docs/` is also the source of the [wiki](https://github.com/RedFox0x20/KeyManager/wiki).
+After a push to `master` that changes it, `.github/workflows/wiki.yml` updates the wiki and
+overwrites changes made there. A new page needs a heading in its first line and an entry in
+`docs/README.md`. `scripts/lint.sh` finds links that lead nowhere, and `scripts/wiki.sh DIRECTORY`
+writes the pages for a look at them.
+
 ## Licence
 
 Key Manager is available under the [MIT licence](LICENSE). The font Inter, which is part of the
