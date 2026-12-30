@@ -4,7 +4,9 @@ description = "Manage SSH and OpenPGP keys, certificates, signing and encryption
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+# The code is under MIT. The font Inter in `assets/fonts` is under the OFL, and only this
+# crate contains it.
+license = "MIT AND OFL-1.1"
 repository.workspace = true
 publish.workspace = true
 readme = "README.md"
