@@ -118,8 +118,12 @@ fn is_recent(name: &str) -> bool {
         LazyLock::new(|| output_of("ssh", &["-Q", "key"]).contains("ssh-mldsa44-ed25519"));
     static GNUPG: LazyLock<bool> =
         LazyLock::new(|| is_recent_gnupg(&output_of("gpg", &["--version"])));
+    // Version 2 added post-quantum keys, and the option for the others.
+    static MINISIGN: LazyLock<bool> =
+        LazyLock::new(|| output_of("minisign", &["-h"]).contains("SLH-DSA"));
     match name {
         "openssl" => *OPENSSL,
+        "minisign" => *MINISIGN,
         // One package has them all, and only `ssh` tells what it knows.
         "ssh" | "sshd" | "ssh-add" | "ssh-agent" | "ssh-keygen" => *OPENSSH,
         "gpg" => *GNUPG,
@@ -127,17 +131,28 @@ fn is_recent(name: &str) -> bool {
     }
 }
 
+/// Whether `gpg` encrypts and decrypts with keys on this curve. Since version 2.5,
+/// with the libgcrypt of 2026, it only signs with those on secp256k1.
+#[must_use]
+pub fn gnupg_encrypts_with(curve: &str) -> bool {
+    curve != "secp256k1"
+        || gnupg_version(&output_of("gpg", &["--version"]))
+            .is_some_and(|version| version < vec![2, 5])
+}
+
 /// Reads the answer to `gpg --version`. Version 2.4.5 is known to lack some
 /// combinations of algorithm and usage, and 2.4.9 to have them.
 fn is_recent_gnupg(answer: &str) -> bool {
+    gnupg_version(answer).is_some_and(|version| version >= vec![2, 4, 9])
+}
+
+fn gnupg_version(answer: &str) -> Option<Vec<u32>> {
     let version = answer
         .lines()
         .next()
         .and_then(|line| line.rsplit(' ').next());
     let numbers = version.unwrap_or_default().split('.').map(str::parse);
-    numbers
-        .collect::<Result<Vec<u32>, _>>()
-        .is_ok_and(|numbers| numbers >= vec![2, 4, 9])
+    numbers.collect::<Result<_, _>>().ok()
 }
 
 /// Creates a program that prints a text, whatever it is asked.

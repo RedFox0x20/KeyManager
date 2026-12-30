@@ -27,21 +27,18 @@
             cargoCheckNoDefaultFeatures = true;
             cargoCheckFeatures = [ "crypto-openssl" ];
           });
-          # Version 2 added post-quantum keys. Its own name lets the tests
-          # also use minisign 0.12, which many people still have.
-          minisign2 = pkgs.minisign.overrideAttrs (old: {
-            pname = "minisign2";
-            version = "2.0.1";
-            src = pkgs.fetchFromGitHub {
-              owner = "jedisct1";
-              repo = "minisign";
-              rev = "2.0.1";
-              hash = "sha256-0QenZ45LXv8Y1Bct9tTgAblsFHpohS8855Y7Ose45lU=";
+          # The tests compare us with the current releases. nixpkgs still has the
+          # one before; remove this when it has this version or a newer one.
+          openssh-current = pkgs.openssh.overrideAttrs (old: {
+            version = "10.7p2";
+            src = pkgs.fetchurl {
+              url = "mirror://openbsd/OpenSSH/portable/openssh-10.7p2.tar.gz";
+              hash = "sha256-FvkQB64LlzC6+qLV8uzwheA+gV0sQoPDJbS/uyDRJGA=";
             };
-            postInstall = (old.postInstall or "") + ''
-              mv $out/bin/minisign $out/bin/minisign2
-              rm -rf $out/share/man
-            '';
+            # This release contains the change already.
+            patches = builtins.filter (
+              patch: !pkgs.lib.hasInfix "auth-passwd-include-stdlib" (toString patch)
+            ) old.patches;
           });
           sk-dummy = pkgs.callPackage ./packaging/nix/sk-dummy.nix { };
           # Loaded with dlopen by winit, wgpu and glow.
@@ -72,13 +69,13 @@
               clang
               pkg-config
               # Reference implementations used by the interoperability tests.
-              openssl
-              openssh
-              gnupg
+              # For these two, the usual packages of nixpkgs are older branches.
+              openssl_4_1
+              gnupg_25_experimental
+              openssh-current
               sequoia-sq-pqc
               age
               minisign
-              minisign2
               pebble
               git
               # For smart cards.
@@ -98,6 +95,9 @@
             LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
             # A missing reference tool is an error in here, never a silent skip.
             KM_REQUIRE_INTEROP = "1";
+            # Many systems still have this version, so the tests with GnuPG run with it
+            # too. `scripts/test.sh gnupg-2.4` checks that it is that one.
+            KM_GNUPG_2_4 = "${pkgs.gnupg}/bin";
             # A security key in software, for the tests.
             KM_SK_DUMMY = "${sk-dummy}/lib/sk-dummy.so";
             # A PKCS#11 token in software.

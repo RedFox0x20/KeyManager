@@ -87,8 +87,9 @@ use it, create a second key with `--algorithm gnupg-compatible`. If GnuPG 2.4 is
 here, new keys are of that kind, unless you choose another.
 
 Keys on the curves secp256k1 and brainpoolP512 stay in GnuPG. `sign`, `verify` and `decrypt`
-let GnuPG do the work with them, and so does `encrypt --sign`. Older kinds, such as DSA and ElGamal, can be imported and used,
-with a warning to replace them.
+let GnuPG do the work with them, and so does `encrypt --sign`. GnuPG 2.5 itself only signs with
+keys on secp256k1, so messages for such a key need GnuPG 2.4. Older kinds, such as DSA and
+ElGamal, can be imported and used, with a warning to replace them.
 
 ### Use your keys in programs that need gpg
 

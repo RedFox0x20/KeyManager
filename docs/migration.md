@@ -103,7 +103,8 @@ signer, add `--require-trusted`**, which ends with 4 in that case.
 
 - SSH keys of the kind DSA, which OpenSSH has removed too.
 - OpenPGP keys on the curves secp256k1 and brainpoolP512 cannot be imported. If GnuPG has them,
-  `sign`, `verify`, `encrypt --sign` and `decrypt` let GnuPG do the work. Such a key cannot sign a
-  message for a post-quantum key or with a password in one step. Sign first, then encrypt.
+  `sign`, `verify`, `encrypt --sign` and `decrypt` let GnuPG do the work. GnuPG 2.5 itself
+  cannot decrypt with keys on secp256k1. Keys on either curve cannot sign a message for a
+  post-quantum key or with a password in one step. Sign first, then encrypt.
 - S/MIME messages with RC2 or single DES, which are too weak to protect anything. OpenSSL
   can still open them with `openssl cms -decrypt -provider legacy -provider default`.

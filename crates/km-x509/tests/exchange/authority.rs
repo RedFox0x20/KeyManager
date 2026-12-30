@@ -81,8 +81,12 @@ impl Authority {
         self.openssl(&format!("pkey -in {name}.key -pubout -out {name}.pub"));
         self.openssl(&format!(
             "x509 -new -force_pubkey {name}.pub -subj /CN={name} -CA {issuer}.pem \
-             -CAkey {issuer}.key {validity} -extfile extensions -out {name}.pem"
+             -CAkey {issuer}.key {validity} -extfile extensions -out new.pem"
         ));
+        // OpenSSL 4 empties the output before it reads the issuer, which can be
+        // the same file.
+        let path = |file: &str| self.sandbox.path().join(file);
+        std::fs::rename(path("new.pem"), path(&format!("{name}.pem"))).unwrap();
     }
 
     pub fn read(&self, name: &str) -> Vec<u8> {

@@ -149,7 +149,7 @@ fn message_to_an_elgamal_key_opens_and_changes_to_it_do_not() {
         };
         assert!(read(&sealed, &key).unwrap() == text, "{recipient}");
         // The numbers of the session key are at the start.
-        let mut changed = sealed.clone();
+        let mut changed = sealed;
         changed[200] ^= 1;
         assert!(read(&changed, &key).is_err(), "{recipient}");
     }

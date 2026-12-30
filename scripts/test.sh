@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Runs the tests exactly as CI does. Use it inside `nix develop`.
 #
-#   scripts/test.sh [all-features|default|command-line|platform]...
+#   scripts/test.sh [all-features|gnupg-2.4|default|command-line|platform]...
 #
-# The first suite runs every test. The next two are for the other sets of
+# The first suite runs every test. The second repeats those with GnuPG with
+# version 2.4, which many people still have. The next two are for the other sets of
 # features that the program can have, and leave out the tests for which these
 # make no difference; a new feature needs a suite here and a line in lint.sh.
-# Without arguments these three run. The last is what CI runs on each operating
+# Without arguments these four run. The last is what CI runs on each operating
 # system, and has nothing that the first one lacks.
 #
 # The suites share target/debug/keymanager, so do not run two at the same time
@@ -43,10 +44,35 @@ run() {
 # The features change the window and how the program asks questions.
 by_features=(--bins --test cli --test cli_agent --test cli_agent_start --test cli_git --test cli_gpg)
 
-[ $# -gt 0 ] || set -- all-features default command-line
+# Whatever calls `gpg`. A new file with such tests needs a place here.
+with_gnupg=(--test agent --test gnupg --test card
+  --test interop --test interop_lifecycle --test interop_login --test interop_raw
+  --test messages --test through_gnupg
+  --test cli --test cli_agent_start --test cli_git --test cli_gpg --test cli_message
+  --test cli_pgp --test cli_through_gnupg --test offscreen_keys)
+
+gnupg_2_4() {
+  if [ -z "${KM_GNUPG_2_4-}" ]; then
+    echo "warning: skipped $suite, because KM_GNUPG_2_4 does not name its directory"
+    [ "${KM_REQUIRE_INTEROP-}" != 1 ] || failed+=("$suite")
+    return
+  fi
+  local usual=$PATH
+  export PATH=$KM_GNUPG_2_4:$PATH
+  if [[ $(gpg --version) == "gpg (GnuPG) 2.4."* ]]; then
+    run --workspace --all-features "${with_gnupg[@]}"
+  else
+    echo "error: $KM_GNUPG_2_4 has another version of GnuPG" >&2
+    failed+=("$suite")
+  fi
+  PATH=$usual
+}
+
+[ $# -gt 0 ] || set -- all-features gnupg-2.4 default command-line
 for suite in "$@"; do
   case $suite in
     all-features) run --workspace --all-features ;;
+    gnupg-2.4) gnupg_2_4 ;;
     default) run --package keymanager "${by_features[@]}" ;;
     command-line) run --package keymanager --no-default-features "${by_features[@]}" ;;
     platform)

@@ -10,7 +10,7 @@ use km_files::minisign::{self, Keys, Signature};
 use km_files::progress::Progress;
 use km_files::release::{MANIFEST, Manifest, State};
 use km_platform::fs::Existing;
-use km_testkit::{Sandbox, have_tools};
+use km_testkit::{Sandbox, have_recent_tools, have_tools};
 use secrecy::SecretString;
 use std::io::Cursor;
 
@@ -199,7 +199,7 @@ fn age_unpacks_a_folder_with_tar() {
 
 #[test]
 fn minisign_accepts_our_signatures_and_we_accept_its_ones() {
-    if !have_tools(&["minisign"]) {
+    if !have_recent_tools(&["minisign"]) {
         return;
     }
     let sandbox = Sandbox::new();
@@ -210,7 +210,7 @@ fn minisign_accepts_our_signatures_and_we_accept_its_ones() {
         .unwrap();
     sandbox.run_ok(
         "minisign",
-        &["-G", "-W", "-p", "theirs.pub", "-s", "theirs.key"],
+        &["-G", "-E", "-W", "-p", "theirs.pub", "-s", "theirs.key"],
         b"",
     );
     let text = std::fs::read_to_string(sandbox.path().join("theirs.key")).unwrap();
@@ -271,8 +271,8 @@ fn minisign_opens_our_protected_key() {
 
 /// Both kinds of keys and signatures travel in both directions.
 #[test]
-fn minisign_2_understands_both_kinds_of_keys() {
-    if !have_tools(&["minisign2"]) {
+fn minisign_understands_both_kinds_of_keys() {
+    if !have_recent_tools(&["minisign"]) {
         return;
     }
     for algorithm in minisign::Algorithm::ALL {
@@ -288,7 +288,7 @@ fn minisign_2_understands_both_kinds_of_keys() {
         if *algorithm == minisign::Algorithm::Ed25519 {
             generate.push("-E");
         }
-        sandbox.run_ok("minisign2", &generate, b"secret\nsecret\n");
+        sandbox.run_ok("minisign", &generate, b"secret\nsecret\n");
         let text = std::fs::read_to_string(sandbox.path().join("theirs.key")).unwrap();
         assert!(minisign::is_protected(&text));
         let theirs = keys.import("theirs", &text, Some(&passphrase)).unwrap();
@@ -304,20 +304,20 @@ fn minisign_2_understands_both_kinds_of_keys() {
             let line = entry.key.line();
             let verify = ["-V", "-m", "data", "-P", &line];
             sandbox.write(&file, &text);
-            let output = sandbox.run_ok("minisign2", &verify, b"");
+            let output = sandbox.run_ok("minisign", &verify, b"");
             assert!(String::from_utf8_lossy(&output).contains("file:data"));
             sandbox.write(&file, text.replace("file:data", "file:date"));
-            assert!(!sandbox.run("minisign2", &verify, b"").status.success());
+            assert!(!sandbox.run("minisign", &verify, b"").status.success());
             sandbox.write(&file, &text);
             sandbox.write("data", "hellO");
-            assert!(!sandbox.run("minisign2", &verify, b"").status.success());
+            assert!(!sandbox.run("minisign", &verify, b"").status.success());
             sandbox.write("data", "hello");
             std::fs::remove_file(sandbox.path().join(&file)).unwrap();
 
             // Theirs for us.
             let secret = format!("{name}.key");
             let sign = ["-S", "-s", &secret, "-m", "data", "-t", "a comment"];
-            sandbox.run_ok("minisign2", &sign, b"secret\n");
+            sandbox.run_ok("minisign", &sign, b"secret\n");
             // Also shows that both sides choose the same extension.
             let text = std::fs::read_to_string(sandbox.path().join(&file)).unwrap();
             let signature = Signature::parse(&text).unwrap();

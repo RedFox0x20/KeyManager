@@ -7,7 +7,7 @@ use km_pgp::gnupg::{Belief, Form, Gnupg, GnupgKey};
 use km_pgp::key::KeyError;
 use km_pgp::message::{MessageError, Verdict};
 use km_pgp::store::{KeyStore, StoreError};
-use km_testkit::{Sandbox, have_tools};
+use km_testkit::{Sandbox, gnupg_encrypts_with, have_tools};
 use secrecy::SecretString;
 use std::path::PathBuf;
 
@@ -97,6 +97,9 @@ fn keys_that_only_gnupg_can_use_sign_and_decrypt() {
         assert_eq!(seen.trim_ascii(), b"one\ntwo");
         home.forget();
 
+        if !gnupg_encrypts_with(curve) {
+            continue;
+        }
         let large = b"0123456789".repeat(100_000);
         home.0.write("large", &large);
         let file = home.folder().join("large");

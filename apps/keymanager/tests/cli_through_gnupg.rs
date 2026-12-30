@@ -156,6 +156,9 @@ fn gnupg_works_for_us_with_keys_that_only_it_has() {
         home.0.write("text.asc", changed);
         assert_eq!(home.run(&["verify", "text.asc"]).status.code(), Some(3));
 
+        if !km_testkit::gnupg_encrypts_with(curve) {
+            continue;
+        }
         let sealed = home.gpg(&["-r", &id, "-es"], b"secret text");
         home.0.write("secret.pgp", &sealed);
         home.forget();

@@ -38,12 +38,12 @@ jobs:
 
   # Runs all tests, including checks against GnuPG, Sequoia, OpenSSH and
   # OpenSSL in the versions pinned by the flake. A missing tool is an error.
-  # Each set of features has a suite.
+  # Each set of features has a suite, and so has the older GnuPG.
   features:
     strategy:
       fail-fast: false
       matrix:
-        suite: [all-features, default, command-line]
+        suite: [all-features, gnupg-2.4, default, command-line]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:

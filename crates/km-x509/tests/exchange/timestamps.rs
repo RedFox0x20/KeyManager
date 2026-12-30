@@ -264,15 +264,14 @@ fn weak_timestamps_count_only_if_the_user_accepts_all_reasons() {
         (short, "sha256", "sha1", Weak::BOTH),
     ] {
         authority.issue("tsa", algorithm, TIMESTAMP);
-        let config = CONFIG
-            .replace(
-                "signer_digest = sha256",
-                &format!("signer_digest = {digest}"),
-            )
-            .replace("digests = ", "digests = sha1, ");
+        let config = CONFIG.replace("digests = ", "digests = sha1, ");
         authority.sandbox.write("config", config);
         authority.openssl(&format!("ts -query -data data -{file} -cert -out request"));
-        let answer = answer(&authority, &authority.read("request"));
+        // OpenSSL 4 ignores `signer_digest` in the configuration.
+        authority.openssl(&format!(
+            "ts -reply -config config -queryfile request -out answer -{digest}"
+        ));
+        let answer = authority.read("answer");
         for accepted in [Weak::NONE, Weak::SHA1, Weak::SHORT_RSA, Weak::BOTH] {
             let check = |data: &[u8]| verify(&answer, data, None, &trusted, now(), accepted);
             let result = check(DATA).unwrap();
