@@ -1,9 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <title>Key Manager: terminal prompt</title>
-  <rect x="2" y="2" width="60" height="60" rx="14" fill="#22283c"/>
-  <g fill="none" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M13 20 25 32 13 44" stroke="#5e81f4"/>
-    <circle cx="44" cy="22" r="7" stroke="#fff"/>
-    <path d="M44 29v20M44 39h7M44 49h7" stroke="#fff"/>
-  </g>
-</svg>

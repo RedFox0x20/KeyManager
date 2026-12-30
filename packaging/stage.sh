@@ -61,6 +61,9 @@ fi
 if [ "$(uname -s)" = Linux ] && "$program" gui --help > /dev/null 2>&1; then
   install -Dm644 "$source_dir/linux/keymanager.desktop" -t "$share/applications"
   install -Dm644 "$source_dir/icons/keymanager.svg" -t "$share/icons/hicolor/scalable/apps"
+  # For menu entries in other colours.
+  install -Dm644 "$source_dir"/icons/colours/keymanager-*.svg \
+    -t "$share/icons/hicolor/scalable/apps"
   for size in 16 32 48 64 128 256 512; do
     install -Dm644 "$source_dir/icons/$size.png" \
       "$share/icons/hicolor/${size}x$size/apps/keymanager.png"

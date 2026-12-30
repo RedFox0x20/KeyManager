@@ -3,6 +3,7 @@ Type=Application
 Name=Key Manager
 Comment=Manage SSH and OpenPGP keys, certificates, signing and encryption
 Exec=keymanager gui
+Icon=keymanager
 Terminal=false
 Categories=Utility;Security;
 Keywords=ssh;gpg;openpgp;certificate;encryption;signature;
