@@ -6,6 +6,7 @@ use egui::Role;
 use egui::accesskit::Action;
 use egui_kittest::kittest::NodeT;
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 /// Runs command lines that fill a home with something for every page.
 fn fill(dir: &tempfile::TempDir) {
@@ -53,16 +54,21 @@ fn fill(dir: &tempfile::TempDir) {
     std::fs::write(dir.path().join("ssh/config"), config).unwrap();
 }
 
-/// Draws until nothing changes any more. Some work takes long, and some pages
-/// are never at rest, so there is a limit.
+/// Draws until nothing changes any more. Some pages are never at rest, so the
+/// number of frames without work is limited. Work gets much longer, because other
+/// tests may keep the computer busy.
 fn settle(harness: &mut Harness<'static, App>) {
-    for _ in 0..12 {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut frames = 0;
+    while frames < 12 && Instant::now() < deadline {
         harness.run_steps(1);
         // In this order, because work asks for a new frame before it ends.
         let is_working = crate::gui::worker::is_working(&harness.ctx);
         if is_working {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        } else if !harness.ctx.has_requested_repaint() {
+            std::thread::sleep(Duration::from_millis(5));
+        } else if harness.ctx.has_requested_repaint() {
+            frames += 1;
+        } else {
             return;
         }
     }

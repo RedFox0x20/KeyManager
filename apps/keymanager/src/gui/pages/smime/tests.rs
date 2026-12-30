@@ -47,6 +47,21 @@ impl Window {
         panic!("this was never shown: {text}");
     }
 
+    /// Waits for the button of a message. Its name is also the beginning of the
+    /// name of another button, which is always there.
+    #[track_caller]
+    fn wait_for_check(&mut self) {
+        for _ in 0..3000 {
+            self.0.run_steps(1);
+            if self.0.query_all_by_label("Check").next().is_some() {
+                self.0.run_steps(3);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the message was never read");
+    }
+
     #[track_caller]
     fn press(&mut self, label: &str) {
         let nodes = self.0.query_all_by_label(label);
@@ -111,7 +126,7 @@ fn message_with_sha1_is_shown_only_after_the_user_accepts_it() {
     list.add(&root[0]).unwrap();
     let mut window = Window::new(&sandbox);
     window.enter_message(&read(&sandbox, "signed.pem"));
-    window.wait_for("Check");
+    window.wait_for_check();
     let choice = "Accept SHA-1 in the next check, because I know that this is genuine";
     for _ in 0..2 {
         window.press("Check");
@@ -137,7 +152,7 @@ fn every_weakness_of_a_message_has_its_own_choice() {
     list.add(&root[0]).unwrap();
     let mut window = Window::new(&sandbox);
     window.enter_message(&read(&sandbox, "signed.pem"));
-    window.wait_for("Check");
+    window.wait_for_check();
     window.press("Check");
     window.wait_for("NOT VALID");
     let sha1 = "Accept SHA-1 in the next check, because I know that this is genuine";
