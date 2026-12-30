@@ -1097,8 +1097,10 @@ mod tests {
     }
 
     #[test]
-    fn every_edit_works_for_every_profile() {
-        for &profile in PgpProfile::ALL {
+    fn every_edit_works_for_every_quick_profile() {
+        // SLH-DSA takes seconds for each signature, and no edit depends on it.
+        let is_quick = |profile: &&PgpProfile| **profile != PgpProfile::SlhDsa128MlKem768;
+        for &profile in PgpProfile::ALL.iter().filter(is_quick) {
             let (_dir, store) = store();
             let password = secret("pw");
             let key = store.generate(profile, ME, None, Some(&password)).unwrap();

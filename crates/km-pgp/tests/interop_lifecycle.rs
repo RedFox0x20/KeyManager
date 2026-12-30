@@ -17,6 +17,13 @@ use secrecy::{ExposeSecret, SecretString};
 const ME: &str = "Me <me@example.org>";
 const DAY: u64 = 24 * 60 * 60;
 
+/// SLH-DSA takes seconds for each signature, and changes to a key do not depend
+/// on its kind. `interop.rs` compares a key of that kind.
+fn quick_profiles() -> impl Iterator<Item = PgpProfile> {
+    let all = PgpProfile::ALL.iter().copied();
+    all.filter(|&profile| profile != PgpProfile::SlhDsa128MlKem768)
+}
+
 fn store(sandbox: &Sandbox) -> KeyStore {
     KeyStore::new(sandbox.path().join("store"))
 }
@@ -91,9 +98,8 @@ fn sequoia_agrees_with_us_about_a_changed_key() {
     }
     let sandbox = Sandbox::new();
     let store = store(&sandbox);
-    let keys: Vec<_> = PgpProfile::ALL
-        .iter()
-        .map(|&profile| (profile, changed_key(&store, profile).0))
+    let keys: Vec<_> = quick_profiles()
+        .map(|profile| (profile, changed_key(&store, profile).0))
         .collect();
     // Changes within the same second get consecutive times, so the last ones are
     // slightly ahead of the clock, and Sequoia ignores them until then.
@@ -137,7 +143,7 @@ fn both_accept_our_emergency_revocation() {
     let key = listing.iter().find(|row| row[0] == "pub").unwrap();
     assert_eq!(key[1], "r");
 
-    for &profile in PgpProfile::ALL {
+    for profile in quick_profiles() {
         let key = store.generate(profile, ME, None, None).unwrap();
         let id = key.info.fingerprint;
         store
@@ -155,7 +161,7 @@ fn sequoia_opens_our_protected_key_only_with_its_passphrase() {
     if !have_tools(&["sq"]) {
         return;
     }
-    for &profile in PgpProfile::ALL {
+    for profile in quick_profiles() {
         let sandbox = Sandbox::new();
         let store = store(&sandbox);
         let passphrase = SecretString::from("correct horse");

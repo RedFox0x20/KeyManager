@@ -8,13 +8,11 @@ use km_pgp::key::generate;
 use km_pgp::message::{self, MessageError, Opener, Options, Recipient, Sealed, Signer};
 use km_testkit::{Sandbox, have_tools};
 use pgp::composed::{ArmorOptions, Deserializable, SignedSecretKey};
+use secrecy::SecretString;
 
 const USER: &str = "Test <test@example.org>";
-const MODERN: [PgpProfile; 3] = [
-    PgpProfile::MlDsa65MlKem768,
-    PgpProfile::MlDsa87MlKem1024,
-    PgpProfile::SlhDsa128MlKem768,
-];
+/// Without SLH-DSA, which takes seconds to sign and has a test of its own.
+const MODERN: [PgpProfile; 2] = [PgpProfile::MlDsa65MlKem768, PgpProfile::MlDsa87MlKem1024];
 /// Our messages consist of encrypted chunks of this size.
 const CHUNK: usize = 64 * 1024;
 /// Empty, tiny, around the end of a chunk, and many chunks.
@@ -140,6 +138,44 @@ fn we_read_post_quantum_messages_from_sequoia() {
                 "{profile}, {size} bytes"
             );
         }
+    }
+}
+
+/// Everything that depends on the kind of key, and only once, because this kind
+/// signs so slowly.
+#[test]
+fn sequoia_and_we_use_the_same_key_with_slh_dsa() {
+    if !have_tools(&["sq"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let passphrase = SecretString::from("sesame");
+    let key = generate(PgpProfile::SlhDsa128MlKem768, USER, Some(&passphrase)).unwrap();
+    key.verify_bindings().unwrap();
+    write_keys(&sandbox, &key);
+
+    let signer = Signer::new(key.clone(), Some(&passphrase)).unwrap();
+    let signature = message::sign(&signer, &b"hello"[..]).unwrap();
+    assert!(sq_verifies(&sandbox, &signature, b"hello"));
+    assert!(!sq_verifies(&sandbox, &signature, b"changed"));
+
+    let args = ["encrypt", "--without-signature", "--for-file", "cert.pgp"];
+    let encrypted = sandbox.run_ok("sq", &args, b"hello");
+    let opener = Opener::new(key.clone(), Some(&passphrase)).unwrap();
+    let mut output = Vec::new();
+    let sealed = Sealed::read(&encrypted[..]).unwrap();
+    sealed.open(&[opener], &[], &[], &mut output).unwrap();
+    assert_eq!(output, b"hello");
+
+    // Sequoia can use the secret parts, but only with the passphrase.
+    let encrypted = encrypt(&key, b"hello");
+    for (password, expected) in [("sesame", true), ("wrong", false)] {
+        sandbox.write("password", password);
+        let common = ["--batch", "--password-file", "password"];
+        let decrypt = ["decrypt", "--recipient-file", "key.pgp"];
+        let output = sandbox.run("sq", &[common, decrypt].concat(), &encrypted);
+        assert_eq!(output.status.success(), expected, "{password}: {output:?}");
+        assert_eq!(output.stdout == b"hello", expected, "{password}");
     }
 }
 

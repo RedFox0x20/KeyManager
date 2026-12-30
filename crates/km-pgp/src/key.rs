@@ -191,7 +191,9 @@ mod tests {
 
     #[test]
     fn generated_keys_have_valid_self_signatures() {
-        for &profile in PgpProfile::ALL {
+        // The test with Sequoia checks a key with SLH-DSA, which takes seconds.
+        let is_quick = |profile: &&PgpProfile| **profile != PgpProfile::SlhDsa128MlKem768;
+        for &profile in PgpProfile::ALL.iter().filter(is_quick) {
             let key = generate(profile, "Me <me@example.org>", None).unwrap();
             assert!(key.verify_bindings().is_ok(), "{profile}");
         }
