@@ -725,6 +725,7 @@ fn oaep(parameters: Option<&Any>) -> Result<&'static OaepAlgorithm, CmsError> {
     let sha1 = oid("1.3.14.3.2.26");
     match hash {
         Some(hash) if hash != sha1 => Ok(match Hash::from_oid(hash)? {
+            Hash::Sha1 => &OAEP_SHA1_MGF1SHA1,
             Hash::Sha256 => &OAEP_SHA256_MGF1SHA256,
             Hash::Sha384 => &OAEP_SHA384_MGF1SHA384,
             Hash::Sha512 => &OAEP_SHA512_MGF1SHA512,

@@ -1,0 +1,124 @@
+//! Uses the page the way a person does, without a window.
+
+use super::super::{Page, Pages};
+use crate::smime::authorities;
+use egui::Role;
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use km_core::settings::Settings;
+use km_platform::paths::Paths;
+use km_testkit::{Sandbox, have_tools};
+use km_x509::chain::Certificate;
+
+struct Window(Harness<'static, Pages>);
+
+impl Window {
+    fn new(sandbox: &Sandbox) -> Self {
+        let harness = Harness::builder()
+            .with_size([1100.0, 3000.0])
+            .with_max_steps(200)
+            .with_context_setup(crate::gui::theme::install_fonts)
+            .build_ui_state(
+                |ui, pages: &mut Pages| {
+                    pages.show(ui, Page::Smime);
+                    pages.shared.notices.show(ui);
+                },
+                Pages::new(Paths::below(sandbox.path()), Settings::default()),
+            );
+        let mut window = Self(harness);
+        window.wait_for("Message or signature to open");
+        window
+    }
+
+    fn shows(&self, text: &str) -> bool {
+        self.0.query_all_by_label_contains(text).next().is_some()
+    }
+
+    #[track_caller]
+    fn wait_for(&mut self, text: &str) {
+        for _ in 0..3000 {
+            self.0.run_steps(1);
+            if self.shows(text) {
+                self.0.run_steps(3);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("this was never shown: {text}");
+    }
+
+    #[track_caller]
+    fn press(&mut self, label: &str) {
+        let nodes = self.0.query_all_by_label(label);
+        nodes.last().unwrap().click();
+        self.0.run_steps(3);
+    }
+
+    fn enter_message(&mut self, text: &str) {
+        let label = "Message or signature to open";
+        let is_field = |node: &egui_kittest::Node<'_>| {
+            node.accesskit_node().role() == Role::MultilineTextInput
+        };
+        let field = |harness: &Harness<'static, Pages>, act: &dyn Fn(egui_kittest::Node<'_>)| {
+            act(harness.query_all_by_label(label).find(is_field).unwrap());
+        };
+        field(&self.0, &|node| node.focus());
+        self.0.run_steps(2);
+        field(&self.0, &|node| node.type_text(text));
+        self.0.run_steps(3);
+    }
+}
+
+/// An authority, and a person whom it knows.
+fn people(sandbox: &Sandbox) {
+    let run = |arguments: &str| {
+        let arguments: Vec<_> = arguments.split_whitespace().collect();
+        sandbox.run_ok("openssl", &arguments, b"");
+    };
+    for name in ["root", "alice"] {
+        run(&format!("genpkey -algorithm RSA -out {name}.key"));
+    }
+    run(
+        "req -x509 -new -key root.key -subj /CN=Root -days 90 -out root.pem -addext \
+         keyUsage=critical,keyCertSign",
+    );
+    run(
+        "req -x509 -new -key alice.key -subj /CN=alice -CA root.pem -CAkey root.key -days 9 \
+         -addext basicConstraints=CA:FALSE -out alice.pem",
+    );
+    sandbox.write("letter", "Dear Bob\n");
+    run(
+        "cms -sign -nodetach -binary -in letter -signer alice.pem -inkey alice.key -md sha1 \
+         -outform PEM -out signed.pem",
+    );
+}
+
+fn read(sandbox: &Sandbox, name: &str) -> String {
+    std::fs::read_to_string(sandbox.path().join(name)).unwrap()
+}
+
+#[test]
+fn message_with_sha1_is_shown_only_after_the_user_accepts_it() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    people(&sandbox);
+    let root = Certificate::read_all(read(&sandbox, "root.pem").as_bytes()).unwrap();
+    let list = authorities(&Paths::below(sandbox.path()));
+    list.add(root[0].clone()).unwrap();
+    let mut window = Window::new(&sandbox);
+    window.enter_message(&read(&sandbox, "signed.pem"));
+    window.wait_for("Check");
+    let choice = "Accept SHA-1 in the next check, because I know that this is genuine";
+    for _ in 0..2 {
+        window.press("Check");
+        window.wait_for("NOT VALID");
+        assert!(!window.shows("Contents of the message"));
+        window.press(choice);
+        window.press("Check");
+        window.wait_for("Valid signature by alice.");
+        assert!(window.shows("WARNING: outdated and insecure."));
+        assert!(window.shows("Contents of the message"));
+    }
+}

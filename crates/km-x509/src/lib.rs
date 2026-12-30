@@ -12,6 +12,7 @@ pub mod manage;
 pub mod name;
 pub mod pkcs12;
 pub mod revocation;
+pub mod sha1;
 pub mod store;
 mod text;
 pub mod timestamp;

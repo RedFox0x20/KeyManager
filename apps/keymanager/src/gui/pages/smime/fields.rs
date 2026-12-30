@@ -3,10 +3,11 @@
 use crate::gui::widgets::SecretInput;
 use crate::gui::worker::Task;
 use crate::messages::{printable, printable_lines};
-use crate::smime::{Outcome, Report, Stored, stored, validity};
+use crate::smime::{Outcome, Report, SHA1_ADVICE, Stored, stored, validity};
 use egui::{ComboBox, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_platform::paths::Paths;
+use km_x509::sha1::Sha1;
 use km_x509::store::PrivatePart;
 use secrecy::SecretString;
 
@@ -131,6 +132,28 @@ impl CertificateField {
     }
 }
 
+/// Lets the user accept SHA-1 for the next check, after one was refused.
+#[derive(Default)]
+pub struct Sha1Choice(bool);
+
+impl Sha1Choice {
+    /// Explains the refusal, and shows the choice.
+    pub fn show(&mut self, ui: &mut Ui) {
+        warning(ui, SHA1_ADVICE);
+        let text = "Accept SHA-1 in the next check, because I know that this is genuine";
+        ui.checkbox(&mut self.0, text);
+    }
+
+    /// Returns the choice, which counts only once.
+    pub fn take(&mut self) -> Sha1 {
+        if std::mem::take(&mut self.0) {
+            Sha1::AllowedOnce
+        } else {
+            Sha1::Refused
+        }
+    }
+}
+
 /// Shows the results of checking signatures or timestamps.
 pub fn reports(ui: &mut Ui, reports: &[Report]) {
     if reports.is_empty() {
@@ -149,6 +172,9 @@ pub fn reports(ui: &mut Ui, reports: &[Report]) {
         ui.label(RichText::new(text).color(color).strong());
         if let Some(warning) = &report.warning {
             self::warning(ui, &format!("Warning: {warning}"));
+        }
+        for outdated in &report.outdated {
+            self::warning(ui, &printable(&outdated.to_string()));
         }
         for line in report.facts().lines() {
             ui.label(RichText::new(line).weak());

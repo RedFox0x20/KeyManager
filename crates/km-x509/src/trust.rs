@@ -4,6 +4,7 @@ use crate::ca::CertError;
 use crate::chain::{Authorities, Certificate};
 use crate::manage;
 use crate::revocation::Record;
+use crate::sha1::Sha1;
 use crate::store::{PrivatePart, Store};
 use crate::text::one_line;
 use crate::verify::{Problem, Revocation as Entry, SignatureError, check_issuer, check_revocation};
@@ -149,7 +150,7 @@ impl Trusted {
                     return Revocation::TooManyIssuers;
                 }
                 // A signature that cannot be checked is refused elsewhere.
-                if check_issuer(current, issuer) == Err(SignatureError::Wrong) {
+                if check_issuer(current, issuer, Sha1::Refused) == Err(SignatureError::Wrong) {
                     continue;
                 }
                 let (state, problem) =

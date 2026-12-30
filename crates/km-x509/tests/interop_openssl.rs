@@ -10,8 +10,9 @@ use km_x509::inspect;
 use km_x509::issue::{self, Issuer, Subject, Template, Usage, now};
 use km_x509::manage::{self, NewKey};
 use km_x509::revocation::Reason;
+use km_x509::sha1::Sha1;
 use km_x509::store::Store;
-use km_x509::verify::{Check, Outcome, Problem};
+use km_x509::verify::{Check, Outcome, Problem, Revocation};
 use secrecy::SecretString;
 
 const NAME: &str = "www.example.org";
@@ -446,6 +447,46 @@ fn we_read_revocation_lists_from_openssl() {
         matches!(report.links[0].problems[..], [Problem::Revoked(_)]),
         "{report:?}"
     );
+}
+
+#[test]
+fn permission_for_sha1_does_not_cover_revocation_lists() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    openssl_chain(&sandbox, "EC -pkeyopt ec_paramgen_curve:P-256");
+    sandbox.write("index.txt", "");
+    sandbox.write(
+        "ca.cnf",
+        "[ca]\ndefault_ca=own\n[own]\ndatabase=index.txt\ndefault_crl_days=5\n",
+    );
+    let read = |name: &str| std::fs::read(sandbox.path().join(name)).unwrap();
+    let certificate = |name| {
+        inspect::read_certificates(&read(name))
+            .unwrap()
+            .swap_remove(0)
+    };
+    for (hash, expected) in [
+        ("sha1", Revocation::Unknown),
+        ("sha256", Revocation::NotListed),
+    ] {
+        openssl(
+            &sandbox,
+            &format!(
+                "ca -config ca.cnf -cert mid.pem -keyfile mid.key -md {hash} -gencrl -out crl.pem"
+            ),
+        );
+        let check = Check {
+            chain: vec![certificate("leaf.pem"), certificate("mid.pem")],
+            trusted: vec![certificate("root.pem")],
+            lists: inspect::read_revocation_lists(&read("crl.pem")).unwrap(),
+            time: now(),
+            sha1: Sha1::AllowedOnce,
+            ..Check::default()
+        };
+        assert_eq!(check.run().unwrap().links[0].revocation, expected, "{hash}");
+    }
 }
 
 #[test]

@@ -10,6 +10,7 @@ use crate::{activity, prompt};
 use anyhow::{Context as _, Result, bail};
 use km_platform::paths::Paths;
 use km_x509::cms::{Placement, Signature, Verdict, mail, sign as sign_message, to_armor, verify};
+use km_x509::sha1::Sha1;
 use km_x509::store::PrivatePart;
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -146,6 +147,8 @@ fn check(options: &Options, paths: &Paths) -> Result<ExitCode> {
         Some(&data),
         &trusted(paths, &[], &[])?,
         now(),
+        // Git has no way to ask the user about one commit.
+        Sha1::Refused,
     )?;
     // Git reads only one result, so several could hide a wrong one.
     let [signature] = &signed.signatures[..] else {

@@ -7,11 +7,13 @@
 use crate::chain::{Certificate, Purpose};
 use crate::cms::{CmsError, Hash as Digest, Judge, Verdict, attribute, verify_for};
 use crate::inspect::hex;
+use crate::sha1::Sha1;
 use crate::text::one_line;
 use crate::trust::{Revocation, Trusted};
 use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use der::asn1::{Int, ObjectIdentifier, OctetString};
 use der::{Any, Decode, Encode, Sequence};
+use km_core::outdated::Outdated;
 use km_platform::http::{HttpError, Transport, post};
 use x509_cert::ext::pkix::name::GeneralNames;
 use x509_cert::serial_number::SerialNumber;
@@ -23,6 +25,7 @@ const SIGNING_CERTIFICATE: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.12");
 const SIGNING_CERTIFICATE_V2: ObjectIdentifier =
     ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.16.2.47");
+const WEAK_HASH: &str = "it knows the file only by SHA-1, which is no longer secure, because others can make two files with the same hash";
 /// More than any server sends.
 const LIMIT: u64 = 1 << 20;
 
@@ -141,6 +144,10 @@ pub struct Timestamp {
     pub verdict: Verdict,
     /// What is known about the revocation of the certificate.
     pub revocation: Revocation,
+    /// Whether it was refused only because of SHA-1.
+    pub needs_sha1: bool,
+    /// What the result relies on although it should be replaced.
+    pub outdated: Vec<Outdated>,
 }
 
 /// Reference to the certificate that signed, as it was in the beginning.
@@ -174,7 +181,9 @@ struct References<T: for<'a> Decode<'a, Error = der::Error> + Encode> {
 }
 
 /// Whether the signature names this certificate, so that it cannot be
-/// exchanged for another one with the same key.
+/// exchanged for another one with the same key. The old form of the attribute
+/// has a hash with SHA-1. That is enough here, because nobody can make another
+/// certificate that has the same hash as an existing one.
 fn names_certificate(signature: &crate::cms::Signature, certificate: &Certificate) -> bool {
     if let Some(value) = attribute(&signature.attributes, SIGNING_CERTIFICATE_V2) {
         let list: Option<References<CertificateIdV2>> = value.decode_as().ok();
@@ -182,7 +191,7 @@ fn names_certificate(signature: &crate::cms::Signature, certificate: &Certificat
             .and_then(|list| list.certificates.into_iter().next())
             .is_some_and(|id| {
                 let hash = id.algorithm.map_or(Ok(Digest::Sha256), |algorithm| {
-                    Digest::from_oid(algorithm.oid)
+                    Digest::from_old_oid(algorithm.oid)
                 });
                 hash.is_ok_and(|hash| hash.digest(certificate.der()).as_ref() == id.hash.as_bytes())
             });
@@ -236,6 +245,7 @@ pub fn fetch(server: &str, request: &Request) -> Result<Vec<u8>, TimestampError>
         trusted: &Trusted::default(),
         purpose: Purpose::Timestamp,
         now: 0,
+        sha1: Sha1::Refused,
     };
     let signed = verify_for(&token(&answer)?, None, &judge)?;
     fits(&read_info(&signed)?, request)?;
@@ -270,7 +280,8 @@ fn fits(info: &TstInfo, request: &Request) -> Result<(), TimestampError> {
 ///
 /// `request` is the request that it must answer, if that was kept.
 /// `trusted` says who can vouch for time servers, and `now` is the
-/// current time in seconds since 1970.
+/// current time in seconds since 1970. `sha1` says whether the user accepts
+/// signatures and hashes with SHA-1.
 ///
 /// # Errors
 /// Fails when it cannot be read or does not answer the request. A timestamp
@@ -281,11 +292,13 @@ pub fn verify(
     request: Option<&Request>,
     trusted: &Trusted,
     now: u64,
+    sha1: Sha1,
 ) -> Result<Timestamp, TimestampError> {
     let judge = Judge {
         trusted,
         purpose: Purpose::Timestamp,
         now,
+        sha1,
     };
     let signed = verify_for(&token(timestamp)?, None, &judge)?;
     let info = read_info(&signed)?;
@@ -297,19 +310,22 @@ pub fn verify(
     };
     let time = info.gen_time.to_unix_duration().as_secs();
     let imprint = &info.message_imprint;
-    let hash = Digest::from_oid(imprint.hash_algorithm.oid);
+    let hash = Digest::from_old_oid(imprint.hash_algorithm.oid);
+    let is_weak = matches!(hash, Ok(Digest::Sha1));
     let named = signature
         .certificate
         .as_ref()
         .is_some_and(|certificate| names_certificate(signature, certificate));
+    let fits_file = hash
+        .as_ref()
+        .is_ok_and(|hash| hash.digest(data).as_ref() == imprint.hashed_message.as_bytes());
     let invalid = |reason: &str| Verdict::Invalid(reason.to_owned());
     let verdict = match (&signature.verdict, hash) {
         (_, Err(error)) => Verdict::Invalid(error.to_string()),
-        (_, Ok(hash)) if hash.digest(data).as_ref() != imprint.hashed_message.as_bytes() => {
-            invalid("it was made for another file, or the file was changed")
-        }
+        _ if !fits_file => invalid("it was made for another file, or the file was changed"),
         (Verdict::Revoked(reason), _) => Verdict::Revoked(reason.clone()),
         (Verdict::Invalid(reason), _) => Verdict::Invalid(reason.clone()),
+        _ if is_weak && !sha1.is_allowed() => invalid(WEAK_HASH),
         _ if !named => invalid("it does not name the certificate of the time server"),
         _ if time > now.saturating_add(300) => invalid("it states a time in the future"),
         (verdict, _) => match (verdict, &signature.certificate) {
@@ -330,6 +346,13 @@ pub fn verify(
         serial: hex(info.serial_number.as_bytes()),
         policy: info.policy.to_string(),
         certificate: signature.certificate.clone(),
+        needs_sha1: matches!(&verdict, Verdict::Invalid(reason) if reason == WEAK_HASH)
+            || signature.needs_sha1 && fits_file,
+        outdated: is_weak
+            .then(|| Outdated::sha1("this timestamp"))
+            .into_iter()
+            .chain(signature.outdated.iter().cloned())
+            .collect(),
         verdict,
         revocation: signature.revocation.clone(),
     })

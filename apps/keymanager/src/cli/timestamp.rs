@@ -1,7 +1,7 @@
 //! `keymanager timestamp`: proof of when a file existed.
 
 use super::message::{Target, is_stream, read};
-use super::smime::{describe, exit};
+use super::smime::{AllowSha1, describe, exit, warn_outdated};
 use super::{Context, Exit};
 use crate::activity;
 use crate::messages::with_extension;
@@ -12,6 +12,7 @@ use crate::smime::{
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use km_platform::fs::Access;
+use km_x509::sha1::Sha1;
 use km_x509::timestamp::{self, Request, SERVERS};
 use km_x509::trust::Trusted;
 use serde::Serialize;
@@ -48,6 +49,8 @@ pub enum Command {
         /// Also use the revocation lists in this file; can be repeated
         #[arg(long, value_name = "FILE")]
         crl: Vec<PathBuf>,
+        #[command(flatten)]
+        old: AllowSha1,
     },
 }
 
@@ -130,6 +133,7 @@ fn get(args: &Get, cx: &Context) -> Result<Exit> {
         Ok(output.write_all(&answer)?)
     })?;
     activity::record(&cx.paths, "Obtained a timestamp", &args.server);
+    warn_outdated(std::slice::from_ref(&report), cx);
     let text = describe(std::slice::from_ref(&report));
     cx.message(text.trim_end());
     if let Some(file) = file {
@@ -149,6 +153,7 @@ fn verify(
     file: Option<&Path>,
     request: Option<&Path>,
     trusted: &Trusted,
+    sha1: Sha1,
     cx: &Context,
 ) -> Result<Exit> {
     let usual = without_extension(timestamp);
@@ -168,8 +173,10 @@ fn verify(
         request.as_ref(),
         trusted,
         now(),
+        sha1,
     )?;
     let report = describe_timestamp(&checked);
+    warn_outdated(std::slice::from_ref(&report), cx);
     let row = Row {
         output: None,
         report: &report,
@@ -201,9 +208,17 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             request,
             ca,
             crl,
+            old,
         } => {
             let trusted = trusted(&cx.paths, ca, crl)?;
-            verify(timestamp, file.as_deref(), request.as_deref(), &trusted, cx)
+            verify(
+                timestamp,
+                file.as_deref(),
+                request.as_deref(),
+                &trusted,
+                old.choice(),
+                cx,
+            )
         }
     }
 }

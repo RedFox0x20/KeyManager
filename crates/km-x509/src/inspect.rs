@@ -3,8 +3,11 @@
 use crate::ca::CertError;
 use crate::name::Name;
 use crate::revocation::Reason;
+use crate::sha1::{Sha1, is_sha1};
+use crate::text::one_line;
 use crate::verify::check_signature;
 use km_core::algorithm::Strength;
+use km_core::outdated::Outdated;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::net::IpAddr;
@@ -62,6 +65,9 @@ pub struct CertificateInfo {
     pub self_signed: bool,
     /// Where the issuer publishes its revocation list.
     pub revocation_lists: Vec<String>,
+    /// What should be replaced.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outdated: Vec<Outdated>,
 }
 
 /// What a request for a certificate says.
@@ -128,6 +134,9 @@ pub enum Item {
     /// A private key, of which nothing is shown.
     PrivateKey,
 }
+
+/// Signatures by RSA keys with fewer bits than this are refused.
+pub(crate) const SHORTEST_RSA: usize = 2048;
 
 fn unreadable(what: &str) -> impl Fn() -> CertError + '_ {
     move || CertError::Unreadable(what.to_owned())
@@ -226,7 +235,8 @@ fn by_identifier(id: &str) -> Algorithm {
         "1.2.840.10045.4.3.2" => known("ECDSA with SHA-256", Classical),
         "1.2.840.10045.4.3.3" => known("ECDSA with SHA-384", Classical),
         "1.2.840.10045.4.3.4" => known("ECDSA with SHA-512", Classical),
-        "1.2.840.113549.1.1.5" => known("RSA with SHA-1", Classical),
+        "1.2.840.113549.1.1.4" => known("RSA with MD5", Classical),
+        "1.2.840.113549.1.1.5" | "1.3.14.3.2.29" => known("RSA with SHA-1", Classical),
         "1.2.840.113549.1.1.10" => known("RSA-PSS", Classical),
         "1.2.840.113549.1.1.11" => known("RSA with SHA-256", Classical),
         "1.2.840.113549.1.1.12" => known("RSA with SHA-384", Classical),
@@ -240,6 +250,28 @@ fn by_identifier(id: &str) -> Algorithm {
 
 fn signature_algorithm(algorithm: &AlgorithmIdentifier) -> Algorithm {
     by_identifier(&algorithm.algorithm.to_id_string())
+}
+
+/// Length of an RSA key. `None` for keys of another kind.
+pub(crate) fn rsa_bits(key: &SubjectPublicKeyInfo) -> Option<usize> {
+    match key.parsed() {
+        Ok(PublicKey::RSA(rsa)) => Some(rsa.key_size()),
+        _ => None,
+    }
+}
+
+/// What should be replaced about a certificate, whoever relies on it.
+fn find_outdated(certificate: &x509_parser::certificate::X509Certificate) -> Vec<Outdated> {
+    let subject = certificate.subject();
+    let name = one_line(&common_name(subject).unwrap_or_else(|| subject.to_string()));
+    let bits = rsa_bits(certificate.public_key());
+    let key = bits.and_then(|bits| Outdated::rsa_certificate(&name, bits));
+    let id = certificate.signature_algorithm.algorithm.to_id_string();
+    // Nobody relies on the signature that a root puts on itself.
+    let is_root = subject.as_raw() == certificate.issuer().as_raw();
+    let signature =
+        (is_sha1(&id) && !is_root).then(|| Outdated::sha1(&format!("the certificate of {name}")));
+    key.into_iter().chain(signature).collect()
 }
 
 pub(crate) fn key_algorithm(key: &SubjectPublicKeyInfo) -> Algorithm {
@@ -415,6 +447,7 @@ pub fn certificate(der: &[u8]) -> Result<CertificateInfo, CertError> {
         fingerprint: fingerprint(der),
         self_signed: certificate.subject().as_raw() == certificate.issuer().as_raw(),
         revocation_lists: found.revocation_lists,
+        outdated: find_outdated(&certificate),
     })
 }
 
@@ -441,6 +474,7 @@ pub fn request(der: &[u8]) -> Result<RequestInfo, CertError> {
             &request.signature_algorithm,
             &request.signature_value.data,
             info.raw,
+            Sha1::Refused,
         )
         .is_ok(),
         fingerprint: fingerprint(der),

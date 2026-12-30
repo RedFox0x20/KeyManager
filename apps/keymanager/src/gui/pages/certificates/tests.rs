@@ -13,7 +13,7 @@ use km_testkit::{Sandbox, have_tools};
 use km_x509::chain::Certificate;
 use km_x509::issue::{Issuer, Subject, Template, Usage, now, root};
 use km_x509::manage::{self, NewKey, Stored};
-use km_x509::store::{PrivatePart, Store};
+use km_x509::store::{KEY, PrivatePart, Store};
 
 struct Window {
     harness: Harness<'static, Pages>,
@@ -304,6 +304,40 @@ fn pasted_certificate_is_shown_and_checked() {
     assert!(!window.shows("Trusted."));
     window.press("Inspect");
     window.wait_for_label("NOT valid.");
+}
+
+#[test]
+fn sha1_is_accepted_only_for_the_next_check() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let store = Store::new(Paths::below(sandbox.path()).certificates());
+    authority(&store);
+    sandbox.write("root.pem", &store.get("root").unwrap().chain);
+    sandbox.write("root.key", store.read("root", KEY).unwrap().unwrap());
+    let openssl = |arguments: &str| {
+        let arguments: Vec<_> = arguments.split(' ').collect();
+        sandbox.run_ok("openssl", &arguments, b"")
+    };
+    openssl("genpkey -algorithm RSA -out old.key");
+    openssl(
+        "req -new -x509 -key old.key -subj /CN=old -CA root.pem -CAkey root.key -days 9 -sha1 \
+         -addext basicConstraints=CA:FALSE -out old.pem",
+    );
+    let old = std::fs::read_to_string(sandbox.path().join("old.pem")).unwrap();
+    let mut window = Window::new(&sandbox);
+    window.fill("Certificate to inspect", &old);
+    let choice = "Accept SHA-1 in the next check, because I know that this is genuine";
+    for _ in 0..2 {
+        window.press("Inspect");
+        window.wait_for_label("NOT valid.");
+        window.choose(choice);
+        window.press("Inspect");
+        window.wait_for_label("Trusted.");
+        assert!(window.shows("WARNING: outdated and insecure."));
+        assert!(!window.shows(choice));
+    }
 }
 
 /// Starts Pebble and enters it as the server of a new order.

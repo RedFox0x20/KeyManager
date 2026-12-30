@@ -16,6 +16,7 @@ use km_platform::fs::Access;
 use km_x509::chain::Certificate;
 use km_x509::cms::{Cipher, Placement, Signer, mail::Format};
 use km_x509::pkcs12;
+use km_x509::sha1::Sha1;
 use km_x509::store::PrivatePart;
 use secrecy::SecretString;
 use serde::Serialize;
@@ -101,6 +102,25 @@ pub struct Sign {
     source: Source,
 }
 
+/// Lets the user accept what is refused otherwise.
+#[derive(Debug, Clone, Copy, Args)]
+pub struct AllowSha1 {
+    /// Accept signatures with SHA-1 this time. Others can forge them, so use
+    /// this only if you know in another way that they are genuine
+    #[arg(long)]
+    allow_sha1: bool,
+}
+
+impl AllowSha1 {
+    pub const fn choice(self) -> Sha1 {
+        if self.allow_sha1 {
+            Sha1::AllowedOnce
+        } else {
+            Sha1::Refused
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct Verify {
     /// The signature, or a message that contains both data and signature
@@ -114,6 +134,8 @@ pub struct Verify {
     /// Also use the revocation lists in this file; can be repeated
     #[arg(long, value_name = "FILE")]
     crl: Vec<PathBuf>,
+    #[command(flatten)]
+    old: AllowSha1,
     /// Also write the signed contents, if they are in the message
     #[command(flatten)]
     target: Target,
@@ -155,6 +177,8 @@ pub struct Decrypt {
     /// signature, which is not checked then
     #[arg(long)]
     raw: bool,
+    #[command(flatten)]
+    old: AllowSha1,
     #[command(flatten)]
     target: Target,
     /// Passphrase of the key
@@ -252,6 +276,25 @@ pub(super) const fn exit(outcome: Outcome) -> Exit {
     }
 }
 
+/// Says what to do about a signature with SHA-1.
+pub(super) fn explain_sha1(cx: &Context) {
+    cx.message(&format!(
+        "{} To accept SHA-1 for this check only, add --allow-sha1.",
+        shared::SHA1_ADVICE
+    ));
+}
+
+/// Warns about what the results rely on, and explains a refusal because of
+/// SHA-1.
+pub(super) fn warn_outdated(reports: &[Report], cx: &Context) {
+    for outdated in reports.iter().flat_map(|report| &report.outdated) {
+        cx.message(&printable(&outdated.to_string()));
+    }
+    if reports.iter().any(|report| report.needs_sha1) {
+        explain_sha1(cx);
+    }
+}
+
 /// Writes the result, and says where it is.
 fn write(
     target: &Target,
@@ -320,16 +363,17 @@ fn check(args: &Verify, cx: &Context) -> Result<shared::Checked> {
                 .context("name the signed file after the signature")?;
             read(&file)
         };
-        return shared::verify_or_read(&signature, read_signed, &trusted);
+        return shared::verify_or_read(&signature, read_signed, &trusted, args.old.choice());
     };
     if is_stream(file) && is_stream(&args.signature) {
         bail!("only one of the two files can come from standard input");
     }
-    shared::verify(&signature, Some(&read(file)?), &trusted)
+    shared::verify(&signature, Some(&read(file)?), &trusted, args.old.choice())
 }
 
 fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
     let checked = check(args, cx)?;
+    warn_outdated(&checked.reports, cx);
     let outcome = overall(&checked.reports);
     let text = describe(&checked.reports);
     let mut to_stream = false;
@@ -405,7 +449,14 @@ fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
     let sealed = Sealed::read(&read(&args.file)?)?;
     let own = sealed.find_own(&cx.paths, args.certificate.as_deref())?;
     let passphrase = unlock(&own, &args.source, cx)?;
-    let opened = sealed.open(&own, passphrase.as_ref(), !args.raw, &cx.paths)?;
+    let opened = sealed.open(
+        &own,
+        passphrase.as_ref(),
+        !args.raw,
+        args.old.choice(),
+        &cx.paths,
+    )?;
+    warn_outdated(opened.reports.as_deref().unwrap_or_default(), cx);
     if let Some(report) = opened.reports.as_deref().and_then(forged) {
         return Err(BadSignature(report.summary.clone()).into());
     }

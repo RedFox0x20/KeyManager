@@ -13,6 +13,7 @@ use km_x509::cms::{
 };
 use km_x509::inspect::read_revocation_lists;
 pub use km_x509::issue::now;
+use km_x509::sha1::Sha1;
 use km_x509::store::{Entry, PrivatePart, Store};
 use km_x509::timestamp::{self, Timestamp};
 use km_x509::trust::{Revocation, Trusted, Vouchers};
@@ -56,6 +57,12 @@ pub struct Report {
     /// What the user should notice about the sender of a mail.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+    /// What the result relies on although it should be replaced.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub outdated: Vec<Outdated>,
+    /// Whether it was refused only because of SHA-1.
+    #[serde(skip)]
+    pub needs_sha1: bool,
     /// Whether the signature fits the contents.
     #[serde(skip)]
     pub intact: bool,
@@ -73,6 +80,8 @@ impl Report {
             revocation: None,
             emails: None,
             warning: None,
+            outdated: Vec::new(),
+            needs_sha1: false,
             intact: false,
         }
     }
@@ -145,6 +154,10 @@ impl Report {
         }
     }
 }
+
+/// Why SHA-1 is refused, and what to do about it.
+pub const SHA1_ADVICE: &str = "Others can forge signatures with SHA-1, so this proves nothing. \
+                               Ask for a new one with SHA-256.";
 
 /// Combines several signatures: one wrong signature spoils the result, and one
 /// that is trusted is enough.
@@ -221,6 +234,8 @@ fn describe(signature: &cms::Signature) -> Report {
         emails: certificate.map(|c| c.emails.iter().map(|email| printable(email)).collect()),
         revocation: certificate.and_then(|_| describe_revocation(&signature.revocation)),
         time: signature.time,
+        outdated: signature.outdated.clone(),
+        needs_sha1: signature.needs_sha1,
         intact: signature.intact,
         ..Report::new(certificate, outcome, summary)
     }
@@ -263,6 +278,8 @@ pub fn describe_timestamp(timestamp: &Timestamp) -> Report {
     Report {
         revocation: certificate.and_then(|_| describe_revocation(&timestamp.revocation)),
         time: Some(timestamp.time),
+        outdated: timestamp.outdated.clone(),
+        needs_sha1: timestamp.needs_sha1,
         intact: outcome != Outcome::Invalid,
         ..Report::new(certificate, outcome, summary)
     }
@@ -293,7 +310,8 @@ pub fn obtain_timestamp(
 ) -> Result<Obtained> {
     let request = timestamp::Request::new(data, hash)?;
     let answer = timestamp::fetch(server, &request)?;
-    let timestamp = timestamp::verify(&answer, data, Some(&request), trusted, now())?;
+    let request = Some(&request);
+    let timestamp = timestamp::verify(&answer, data, request, trusted, now(), Sha1::Refused)?;
     let report = describe_timestamp(&timestamp);
     if matches!(report.outcome, Outcome::Invalid | Outcome::Expired) {
         bail!("the server sent an unusable timestamp. {}", report.summary);
@@ -595,9 +613,9 @@ pub struct Checked {
 }
 
 /// Checks the signatures of a message. `file` is what was signed if that is
-/// separate.
-pub fn verify(data: &[u8], file: Option<&[u8]>, trusted: &Trusted) -> Result<Checked> {
-    verify_from(data, file, None, trusted)
+/// separate. `sha1` says whether the user accepts signatures with SHA-1.
+pub fn verify(data: &[u8], file: Option<&[u8]>, trusted: &Trusted, sha1: Sha1) -> Result<Checked> {
+    verify_from(data, file, None, trusted, sha1)
 }
 
 /// Like [`verify`]. If the signature does not contain what was signed,
@@ -606,10 +624,11 @@ pub fn verify_or_read(
     data: &[u8],
     read_signed: impl FnOnce() -> Result<Vec<u8>>,
     trusted: &Trusted,
+    sha1: Sha1,
 ) -> Result<Checked> {
-    match verify(data, None, trusted) {
+    match verify(data, None, trusted, sha1) {
         Err(error) if matches!(error.downcast_ref(), Some(CmsError::ContentNeeded)) => {
-            verify(data, Some(&read_signed()?), trusted)
+            verify(data, Some(&read_signed()?), trusted, sha1)
         }
         result => result,
     }
@@ -621,6 +640,7 @@ fn verify_from(
     file: Option<&[u8]>,
     sender: Option<&[String]>,
     trusted: &Trusted,
+    sha1: Sha1,
 ) -> Result<Checked> {
     let found = mail::read(data)?;
     if cms::kind(&found.message) == Some(Kind::Encrypted) {
@@ -630,7 +650,7 @@ fn verify_from(
         bail!("this mail already contains what was signed");
     }
     let detached = found.content.as_deref().or(file);
-    let signed = cms::verify(&found.message, detached, trusted, now())?;
+    let signed = cms::verify(&found.message, detached, trusted, now(), sha1)?;
     let contents = signed.content.or(found.content).map(|contents| {
         let unpacked = match found.format {
             Format::Mail => mail::contents(&contents),
@@ -667,8 +687,17 @@ pub fn recipient(paths: &Paths, name: &str) -> Result<(Recipient, Vec<String>)> 
     let owner = printable(&certificate.name);
     let mut warnings = Vec::new();
     let trusted = trusted(paths, &[], &[])?;
-    let (trust, _) = check_trust(certificate, &chain, &trusted, Purpose::Encryption, now());
-    match trust {
+    let judgement = check_trust(
+        certificate,
+        &chain,
+        &trusted,
+        Purpose::Encryption,
+        now(),
+        Sha1::Refused,
+    );
+    let outdated = judgement.outdated.iter();
+    warnings.extend(outdated.map(|found| format!("{} {}", found.what, found.advice)));
+    match judgement.trust {
         Trust::Trusted => {}
         Trust::Unknown => warnings.push(format!(
             "No authority that you trust vouches for the certificate of {owner}. Compare its \
@@ -786,12 +815,14 @@ impl Sealed {
     }
 
     /// Decrypts the message. With `unpack`, a signed message inside is checked
-    /// and replaced by its contents.
+    /// and replaced by its contents. `sha1` says whether the user accepts its
+    /// signature if that uses SHA-1.
     pub fn open(
         &self,
         own: &Stored,
         passphrase: Option<&SecretString>,
         unpack: bool,
+        sha1: Sha1,
         paths: &Paths,
     ) -> Result<Opened> {
         let key = store(paths).load_key(&own.name, passphrase)?;
@@ -806,7 +837,7 @@ impl Sealed {
             .is_ok_and(|found| cms::kind(&found.message) == Some(Kind::Signed));
         if is_signed {
             let trusted = trusted(paths, &[], &[])?;
-            match verify_from(&contents, None, self.sender.as_deref(), &trusted) {
+            match verify_from(&contents, None, self.sender.as_deref(), &trusted, sha1) {
                 Ok(Checked {
                     reports,
                     contents: Some(contents),

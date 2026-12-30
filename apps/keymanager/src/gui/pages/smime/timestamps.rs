@@ -1,6 +1,6 @@
 //! Timestamps from a server.
 
-use super::fields::reports;
+use super::fields::{Sha1Choice, reports};
 use crate::activity;
 use crate::gui::detect::FileKind;
 use crate::gui::pages::Shared;
@@ -16,6 +16,7 @@ use anyhow::{Context as _, Result};
 use egui::Ui;
 use km_platform::fs::Access;
 use km_platform::paths::Paths;
+use km_x509::sha1::Sha1;
 use km_x509::timestamp::{Hash, SERVERS, verify};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ pub struct Timestamps {
     file: FileField,
     server: String,
     timestamp: FileField,
+    sha1: Sha1Choice,
     work: Option<Task<Result<Done>>>,
     done: Option<Done>,
     /// The fields that the result is about.
@@ -57,7 +59,7 @@ fn obtain(paths: &Paths, file: &Path, server: &str) -> Result<Done> {
     })
 }
 
-fn check(paths: &Paths, timestamp: &Path, file: Option<PathBuf>) -> Result<Done> {
+fn check(paths: &Paths, timestamp: &Path, file: Option<PathBuf>, sha1: Sha1) -> Result<Done> {
     let file = file
         .or_else(|| without_extension(timestamp))
         .context("Choose the file that the timestamp is for.")?;
@@ -67,6 +69,7 @@ fn check(paths: &Paths, timestamp: &Path, file: Option<PathBuf>) -> Result<Done>
         None,
         &trusted(paths, &[], &[])?,
         now(),
+        sha1,
     )?;
     Ok(Done {
         report: describe_timestamp(&checked),
@@ -131,12 +134,20 @@ impl Timestamps {
         ui.add_space(8.0);
         let hint = "A file that ends in .tsr";
         self.timestamp.show(ui, "Timestamp to check", hint, shared);
+        if self
+            .done
+            .as_ref()
+            .is_some_and(|done| done.report.needs_sha1)
+        {
+            self.sha1.show(ui);
+        }
         let ready = idle && !self.timestamp.is_empty();
         if primary_button(ui, "Check the timestamp", ready) {
             let (paths, timestamp) = (shared.paths.clone(), self.timestamp.path());
             let file = (!self.file.is_empty()).then(|| self.file.path());
+            let sha1 = self.sha1.take();
             self.start(Task::spawn(ui.ctx(), move || {
-                check(&paths, &timestamp, file)
+                check(&paths, &timestamp, file, sha1)
             }));
         }
         if !idle {
@@ -145,6 +156,7 @@ impl Timestamps {
         if self.subject != self.subject() {
             // The result would seem to be about the new choice.
             self.done = None;
+            self.sha1 = Sha1Choice::default();
         }
         if let Some(done) = &self.done {
             ui.add_space(8.0);

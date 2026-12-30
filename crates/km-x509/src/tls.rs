@@ -4,6 +4,7 @@
 //! user can see what is wrong with it. Nothing else is ever sent over it.
 
 use crate::chain::{Certificate, Purpose, Trust, apply, check as check_trust};
+use crate::sha1::Sha1;
 use crate::text::one_line;
 use crate::trust::{Revocation, Trusted};
 use km_core::algorithm::Strength;
@@ -581,8 +582,15 @@ fn ask_trust(
 ) -> (Result<Trust, String>, Revocation) {
     let trusted = options.trusted;
     if !options.system {
-        let (trust, revocation) = check_trust(end, chain, trusted, Purpose::Server, options.now);
-        return (Ok(trust), revocation);
+        let judgement = check_trust(
+            end,
+            chain,
+            trusted,
+            Purpose::Server,
+            options.now,
+            Sha1::Refused,
+        );
+        return (Ok(judgement.trust), judgement.revocation);
     }
     let revocation = trusted.revocation(end, chain, options.now);
     // Being revoked counts even if the system could not be asked.

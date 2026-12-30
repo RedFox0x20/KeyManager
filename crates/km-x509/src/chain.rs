@@ -1,12 +1,14 @@
 //! Certificates of others, and whether a trusted authority vouches for them.
 
-use crate::inspect::{address, hex, key_algorithm, parse, seconds};
+use crate::inspect::{SHORTEST_RSA, address, hex, key_algorithm, parse, rsa_bits, seconds};
 use crate::name::Name;
+use crate::sha1::{Found, Sha1, algorithms, is_sha1};
 use crate::text::one_line;
 use crate::trust::{Revocation, Trusted};
 use crate::verify::{Problem, check_authority, check_constraints, own_names};
 use aws_lc_rs::digest::{SHA256, digest};
 use km_core::algorithm::Strength;
+use km_core::outdated::Outdated;
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
 use rustls::pki_types::{CertificateDer, TrustAnchor, UnixTime};
 use std::fs::File;
@@ -115,6 +117,19 @@ pub enum Trust {
     Revoked(String),
     /// It must not be used, for this reason.
     Refused(String),
+}
+
+/// What was found out about a certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Judgement {
+    /// How far it can be relied on.
+    pub trust: Trust,
+    /// What is known about its revocation.
+    pub revocation: Revocation,
+    /// Whether it was refused only because of SHA-1.
+    pub needs_sha1: bool,
+    /// What the result relies on although it should be replaced.
+    pub outdated: Vec<Outdated>,
 }
 
 impl Certificate {
@@ -232,6 +247,20 @@ impl Certificate {
         own_limits(self, purpose)
     }
 
+    /// Length of its key if that is an RSA key.
+    #[must_use]
+    pub fn rsa_bits(&self) -> Option<usize> {
+        parse(&self.der)
+            .ok()
+            .and_then(|parsed| rsa_bits(parsed.public_key()))
+    }
+
+    /// Whether its issuer signed it with SHA-1.
+    fn has_sha1(&self) -> bool {
+        parse(&self.der)
+            .is_ok_and(|parsed| is_sha1(&parsed.signature_algorithm.algorithm.to_id_string()))
+    }
+
     /// Whether it is within its validity at a time.
     #[must_use]
     pub const fn is_valid_at(&self, time: u64) -> bool {
@@ -338,6 +367,7 @@ fn build_path(
     authorities: &[Certificate],
     purpose: Purpose,
     time: u64,
+    sha1: Sha1,
 ) -> Result<(), webpki::Error> {
     let end = EndEntityCert::try_from(&certificate.der)?;
     let anchors: Vec<TrustAnchor<'_>> = authorities
@@ -348,7 +378,7 @@ fn build_path(
         .collect();
     let between: Vec<_> = others.iter().map(|other| other.der.clone()).collect();
     end.verify_for_usage(
-        webpki::ALL_VERIFICATION_ALGS,
+        &algorithms(sha1),
         &anchors,
         &between,
         at(time),
@@ -494,7 +524,8 @@ pub(crate) fn apply(revocation: &Revocation, trust: Trust) -> Trust {
 
 /// Finds out whether one of the authorities vouches for a certificate at a
 /// time, in seconds since 1970, and what is known about its revocation.
-/// `others` are certificates that may lie between them.
+/// `others` are certificates that may lie between them, and `sha1` says whether
+/// the user accepts signatures with SHA-1.
 ///
 /// A certificate among the authorities is trusted itself, but it can vouch for
 /// others only if it may sign certificates.
@@ -505,22 +536,77 @@ pub fn check(
     trusted: &Trusted,
     purpose: Purpose,
     time: u64,
-) -> (Trust, Revocation) {
+    sha1: Sha1,
+) -> Judgement {
     let revocation = trusted.revocation(certificate, others, time);
-    let trust = check_path(certificate, others, trusted, purpose, time);
-    (apply(&revocation, trust), revocation)
+    let (trust, found) = check_path(certificate, others, trusted, purpose, time, sha1);
+    let name = one_line(&certificate.name);
+    let mut outdated = Vec::new();
+    outdated.extend(
+        certificate
+            .rsa_bits()
+            .and_then(|bits| Outdated::rsa_certificate(&name, bits)),
+    );
+    if found == Found::Accepted {
+        outdated.push(Outdated::sha1(&if certificate.has_sha1() {
+            format!("the certificate of {name}")
+        } else {
+            format!("an authority above {name}")
+        }));
+    }
+    let trust = apply(&revocation, trust);
+    Judgement {
+        needs_sha1: found == Found::Refused && !matches!(trust, Trust::Revoked(_)),
+        trust,
+        revocation,
+        outdated,
+    }
 }
 
-/// Like [`check`], but without asking whether anything was revoked.
+/// Like [`check`], but without asking whether anything was revoked. Also tells
+/// how SHA-1 mattered.
 pub(crate) fn check_path(
     certificate: &Certificate,
     others: &[Certificate],
     trusted: &Trusted,
     purpose: Purpose,
     time: u64,
+    sha1: Sha1,
+) -> (Trust, Found) {
+    let others = &[others, &trusted.issuers].concat()[..];
+    let follow = |sha1| follow_path(certificate, others, trusted, purpose, time, sha1);
+    let trust = follow(Sha1::Refused);
+    let may_differ = matches!(trust, Trust::Unknown | Trust::Refused(_))
+        && std::iter::once(certificate)
+            .chain(others)
+            .any(Certificate::has_sha1);
+    if !may_differ {
+        return (trust, Found::Nothing);
+    }
+    // Trying it is the only way to tell whether SHA-1 is the reason, and nobody
+    // should be asked to accept it for nothing.
+    let relaxed = follow(Sha1::AllowedOnce);
+    if !matches!(relaxed, Trust::Trusted | Trust::Expired) {
+        (trust, Found::Nothing)
+    } else if sha1.is_allowed() {
+        (relaxed, Found::Accepted)
+    } else {
+        let reason = "it or an authority above it was signed with SHA-1, which is no longer \
+                      secure, because others can forge it";
+        (Trust::Refused(reason.to_owned()), Found::Refused)
+    }
+}
+
+/// Looks for a way from a certificate to an authority.
+fn follow_path(
+    certificate: &Certificate,
+    others: &[Certificate],
+    trusted: &Trusted,
+    purpose: Purpose,
+    time: u64,
+    sha1: Sha1,
 ) -> Trust {
     let authorities = &trusted.authorities[..];
-    let others = &[others, &trusted.issuers].concat()[..];
     if let Err(reason) = own_limits(certificate, purpose) {
         return Trust::Refused(reason);
     }
@@ -533,7 +619,7 @@ pub(crate) fn check_path(
             Trust::Trusted
         };
     }
-    let build = |time| build_path(certificate, others, authorities, purpose, time);
+    let build = |time| build_path(certificate, others, authorities, purpose, time, sha1);
     match build(time) {
         Ok(()) => Trust::Trusted,
         // Nobody vouches for an authority that signed itself.
@@ -565,7 +651,18 @@ pub(crate) fn check_path(
             let known: Vec<_> = authorities.iter().chain(others).collect();
             Trust::Refused(explain_names(certificate, &known))
         }
-        Err(error) => Trust::Refused(explain(&error)),
+        Err(error) => {
+            let short = authorities.iter().chain(others).find_map(|issuer| {
+                let bits = issuer.rsa_bits().filter(|bits| *bits < SHORTEST_RSA)?;
+                (issuer.subject == certificate.issuer).then_some(bits)
+            });
+            Trust::Refused(match short {
+                Some(bits) => format!(
+                    "its issuer signed it with an RSA key of only {bits} bits, which can be broken"
+                ),
+                None => explain(&error),
+            })
+        }
     }
 }
 

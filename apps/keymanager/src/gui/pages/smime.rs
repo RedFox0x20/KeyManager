@@ -12,7 +12,7 @@ use crate::gui::commands::{Intent, Request};
 use crate::gui::widgets::{card, page_header, scroll_to_card};
 pub use authorities::{TrustQuestion, stop_trusting};
 use egui::Ui;
-pub use fields::{CertificateField, CertificateList};
+pub use fields::{CertificateField, CertificateList, Sha1Choice, warning};
 
 const OPEN: &str = "Open or check";
 const TIMESTAMPS: &str = "Prove when a file existed";
@@ -97,3 +97,6 @@ impl Smime {
         });
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -13,6 +13,7 @@ use crate::{activity, dates, smime};
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use km_core::algorithm::CertAlgorithm;
+use km_core::outdated::Outdated;
 use km_core::settings::Settings;
 use km_x509::acme::{self, AcmeError, Client, DnsRecord, Method, Observer, Server};
 use km_x509::ca::CertError;
@@ -398,6 +399,8 @@ pub struct Verify {
     /// What it has to be good for
     #[arg(long, value_enum)]
     usage: Option<Usage>,
+    #[command(flatten)]
+    old: super::smime::AllowSha1,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -667,9 +670,18 @@ impl Session<'_> {
     fn show(&self, name: &str) -> Result<()> {
         let stored = manage::find(&self.store, name)?;
         let all = manage::list(&self.store)?;
+        if let Some(info) = &stored.certificate {
+            self.warn(&info.outdated);
+        }
         self.cx
             .out
             .print(Row::from(&stored), &details(&stored, &all))
+    }
+
+    fn warn(&self, found: &[Outdated]) {
+        for outdated in found {
+            self.cx.message(&printable(&outdated.to_string()));
+        }
     }
 
     fn record(&self, action: &str, name: &str) {
@@ -801,6 +813,11 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Inspect { file } => {
             let items = inspect::inspect(&read(file)?)?;
             let text: Vec<_> = items.iter().map(item_text).collect();
+            for item in &items {
+                if let Item::Certificate(info) = item {
+                    session.warn(&info.outdated);
+                }
+            }
             cx.out.print(&items, &text.join("\n"))?;
         }
         Command::Verify(arguments) => return session.verify(arguments),
@@ -844,6 +861,8 @@ struct LinkRow<'a> {
 struct ReportRow<'a> {
     result: &'static str,
     missing_issuer: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[Outdated]>::is_empty")]
+    outdated: &'a [Outdated],
     certificates: Vec<LinkRow<'a>>,
 }
 
@@ -864,6 +883,7 @@ fn report_row(report: &Report) -> ReportRow<'_> {
             Outcome::Invalid => "invalid",
         },
         missing_issuer: report.missing_issuer.as_deref(),
+        outdated: &report.outdated,
         certificates: report
             .links
             .iter()
@@ -1060,7 +1080,12 @@ impl Session<'_> {
         }
         check.name.clone_from(&arguments.name);
         check.usage = arguments.usage.map(Into::into);
+        check.sha1 = arguments.old.choice();
         let report = check.run()?;
+        self.warn(&report.outdated);
+        if report.needs_sha1() {
+            super::smime::explain_sha1(self.cx);
+        }
         let text = crate::certificates::report_lines(&report).join("\n") + "\n";
         self.cx.out.print(report_row(&report), &text)?;
         if let Some(root) = report.root_to_trust() {
