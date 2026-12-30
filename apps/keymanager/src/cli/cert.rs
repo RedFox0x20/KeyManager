@@ -25,6 +25,7 @@ use km_x509::manage::{self, Kind, NewKey, Stored};
 use km_x509::name::Name;
 use km_x509::revocation::{self, DEFAULT_LIST_DAYS, MAX_LIST_DAYS, Revoked};
 use km_x509::store::{KEY, PrivatePart, Store, StoreError, describe_key};
+use km_x509::trust::TrustedBy;
 use km_x509::verify::{Outcome, Report, Revocation};
 use secrecy::SecretString;
 use serde::Serialize;
@@ -155,20 +156,24 @@ pub enum Command {
         no_passphrase: bool,
     },
     /// List the certificates that you chose to trust
-    Trusted,
+    Trusted(super::smime::Which),
     /// Trust a certificate that signed itself, or another authority
     ///
     /// It can vouch for certificates, for the signers of files and messages, and
     /// for time servers.
     Trust {
-        /// A stored certificate, or a file in PEM or DER format
+        /// A stored certificate, a file in PEM or DER format, or the name or
+        /// fingerprint of an authority that you stopped trusting
         #[arg(value_name = "NAME|FILE")]
         certificate: String,
     },
     /// Stop trusting a certificate
+    ///
+    /// This also works for the authorities that this system trusts. Only Key
+    /// Manager stops trusting them. `keymanager cert trust` takes it back.
     Distrust {
-        /// A stored certificate, or a fingerprint of which the first 8 digits
-        /// are enough
+        /// A stored certificate, the name of an authority, or a fingerprint of
+        /// which the first 8 digits are enough
         #[arg(value_name = "NAME|FINGERPRINT")]
         certificate: String,
     },
@@ -821,7 +826,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             cx.out.print(&items, &text.join("\n"))?;
         }
         Command::Verify(arguments) => return session.verify(arguments),
-        Command::Trusted => super::smime::list_trusted(cx)?,
+        Command::Trusted(which) => super::smime::list_trusted(*which, cx)?,
         Command::Trust { certificate } => session.trust(certificate)?,
         Command::Distrust { certificate } => session.distrust(certificate)?,
         Command::Import {
@@ -860,6 +865,8 @@ struct LinkRow<'a> {
 #[derive(Serialize)]
 struct ReportRow<'a> {
     result: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trusted_by: Option<TrustedBy>,
     missing_issuer: Option<&'a str>,
     #[serde(skip_serializing_if = "<[Outdated]>::is_empty")]
     outdated: &'a [Outdated],
@@ -882,6 +889,9 @@ fn report_row(report: &Report) -> ReportRow<'_> {
             Outcome::UnknownAuthority => "unknown-authority",
             Outcome::Invalid => "invalid",
         },
+        trusted_by: report
+            .trusted_by
+            .filter(|_| report.outcome() == Outcome::Trusted),
         missing_issuer: report.missing_issuer.as_deref(),
         outdated: &report.outdated,
         certificates: report
@@ -1066,13 +1076,9 @@ impl Session<'_> {
             .file
             .as_deref()
             .filter(|_| certificates.len() == 1);
-        let list = smime::authorities(&self.cx.paths);
-        let mut check = manage::check(&self.store, &list, certificates)?;
-        for file in &arguments.ca {
-            check
-                .trusted
-                .extend(inspect::read_certificates(&read(file)?)?);
-        }
+        let (mut check, problem) =
+            smime::certificate_check(&self.cx.paths, certificates, &arguments.ca)?;
+        super::smime::warn_system(problem.as_ref(), self.cx);
         for file in &arguments.crl {
             check
                 .lists
@@ -1088,6 +1094,12 @@ impl Session<'_> {
         }
         let text = crate::certificates::report_lines(&report).join("\n") + "\n";
         self.cx.out.print(report_row(&report), &text)?;
+        if let Some(authority) = report.distrusted.as_ref() {
+            self.cx.message(&format!(
+                "To trust it again, use `keymanager cert trust {}`.",
+                authority.fingerprint()
+            ));
+        }
         if let Some(root) = report.root_to_trust() {
             let is_checked = check.chain.first().is_some_and(|first| first == root);
             self.explain_trust(root, alone.filter(|_| is_checked))?;
@@ -1136,8 +1148,7 @@ impl Session<'_> {
     /// Shows what was imported, and says so if it is not trusted.
     fn show_imported(&self, name: &str) -> Result<()> {
         self.show(name)?;
-        let listed = smime::authorities(&self.cx.paths).list()?;
-        if smime::needs_trust(&self.store.get(name)?, &listed).is_some() {
+        if smime::is_untrusted_import(&self.cx.paths, name)? {
             self.cx.message(&format!(
                 "{name} signed itself, so it is not trusted yet. If you know that it is genuine, \
                  trust it with `keymanager cert trust {name}`."

@@ -355,6 +355,9 @@ fn timestamps_are_obtained_and_checked() {
     assert!(messages.contains(&server), "{messages}");
     home.ok("timestamp verify letter.tsr --ca root.pem");
     home.fails(4, "timestamp verify letter.tsr");
+    home.trust_in_system();
+    let confirmed = home.ok("timestamp verify letter.tsr");
+    assert!(confirmed.contains("trusted by this system"), "{confirmed}");
     home.fails(3, "timestamp verify letter.tsr pw --ca root.pem");
     home.ok("timestamp request letter --hash sha512");
     home.openssl("ts -reply -config tsa.cnf -queryfile letter.tsq -out other.tsr");
@@ -438,6 +441,13 @@ fn servers_are_checked_against_the_system_or_a_given_authority() {
     let (code, report) = check("--ca root.pem --warn-days 60", "other.pem");
     assert_eq!(code, 3);
     assert!(report["problems"][0].as_str().unwrap().contains("expires"));
+    // The system still trusts the authority, but the user does not any more.
+    home.trust_in_system();
+    assert_eq!(check("", "root.pem").0, 0);
+    home.ok("cert distrust Root");
+    let (code, report) = check("", "root.pem");
+    assert_eq!((code, &report["trusted"]), (3, &false.into()), "{report}");
+    assert_eq!(check("--ca root.pem", "root.pem").0, 0);
     drop(server);
     home.fails(1, &format!("tls check localhost:{port} --ca root.pem"));
     home.fails(2, "tls check localhost:port");
@@ -758,4 +768,117 @@ fn short_rsa_keys_are_mentioned_and_sign_nothing() {
     let output = home.run("smime verify letter.p7s --ca root.pem");
     assert_eq!(output.status.code(), Some(3), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("only 1024 bits"));
+}
+
+impl Home {
+    /// Stands in for a computer that trusts the test authority.
+    fn trust_in_system(&self) {
+        let root = self.read("root.pem");
+        std::fs::create_dir(self.0.path().join("system-authorities")).unwrap();
+        self.0.write("system-authorities/root.crt", root);
+    }
+}
+
+#[test]
+fn authorities_of_the_system_vouch_until_the_user_objects() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.issue("web", "ML-DSA-65", SERVER, "-days 30");
+    home.issue("alice", "ML-DSA-65", SIGNING, "-days 30");
+    home.openssl(
+        "cms -sign -binary -in letter -signer alice.pem -inkey alice.key -md sha512 -outform DER \
+         -out letter.p7s",
+    );
+    home.openssl(
+        "cms -sign -binary -in letter -signer alice.pem -inkey alice.key -md sha512 -outform PEM \
+         -out letter.asc",
+    );
+    let git = "gpgsm-program --status-fd=1 --verify letter.asc letter";
+    let checks = ["cert verify web.pem", "smime verify letter.p7s"];
+    for check in checks {
+        home.fails(4, check);
+    }
+    home.fails(2, git);
+    home.trust_in_system();
+    home.ok(git);
+    let trusted_by = |data: &Value| {
+        let by = data
+            .get("trusted_by")
+            .unwrap_or(&data["signatures"][0]["trusted_by"]);
+        by.as_str().unwrap().to_owned()
+    };
+    for check in checks {
+        let (data, _) = accepted(&home, check);
+        assert_eq!(trusted_by(&data), "system", "{data}");
+        let (data, _) = accepted(&home, &format!("{check} --ca root.pem"));
+        assert_eq!(trusted_by(&data), "you", "{data}");
+    }
+    assert!(
+        home.ok("cert verify web.pem")
+            .contains("Trusted by this system.")
+    );
+    assert!(
+        home.ok("smime verify letter.p7s")
+            .contains("Root, trusted by this system")
+    );
+    assert!(home.ok("cert trusted --system").contains("Root"));
+    assert_eq!(home.ok("cert trusted"), "");
+
+    home.ok("cert distrust Root");
+    let refused = home.run("cert verify web.pem");
+    assert_eq!(refused.status.code(), Some(4), "{refused:?}");
+    let text = String::from_utf8_lossy(&refused.stdout);
+    assert!(text.contains("You chose not to trust Root"), "{text}");
+    home.fails(4, "smime verify letter.p7s");
+    home.fails(2, git);
+    assert_eq!(home.ok("cert trusted --system"), "");
+    assert!(home.ok("cert trusted --distrusted").contains("Root"));
+    // A renewed certificate with the same key is no way around it.
+    home.openssl(
+        "req -x509 -new -key root.key -subj /CN=Root -days 80 \
+         -out system-authorities/root.crt -addext keyUsage=critical,keyCertSign",
+    );
+    home.fails(4, "cert verify web.pem");
+    // What is named for one check counts more.
+    home.ok("cert verify web.pem --ca root.pem");
+    home.fails(4, "cert verify web.pem");
+    home.0
+        .write("system-authorities/root.crt", home.read("root.pem"));
+
+    home.ok("--yes cert trust Root");
+    let (data, _) = accepted(&home, "cert verify web.pem");
+    assert_eq!(trusted_by(&data), "system");
+    assert_eq!(home.ok("cert trusted --distrusted"), "");
+
+    // The user can turn all of them off.
+    std::fs::create_dir_all(home.0.path().join("config")).unwrap();
+    home.0.write(
+        "config/settings.toml",
+        "[certificates]\ntrust_system = false\n",
+    );
+    for check in checks {
+        home.fails(4, check);
+    }
+    home.ok("--yes cert trust root.pem");
+    let (data, _) = accepted(&home, "cert verify web.pem");
+    assert_eq!(trusted_by(&data), "you");
+}
+
+#[test]
+fn unreadable_authorities_of_the_system_are_mentioned() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.issue("web", "ML-DSA-65", SERVER, "-days 30");
+    std::fs::create_dir(home.0.path().join("system-authorities")).unwrap();
+    home.0.write("system-authorities/broken.pem", "nothing\n");
+    let (_, messages) = accepted(&home, "cert verify web.pem --ca root.pem");
+    assert!(messages.contains("Not all authorities"), "{messages}");
+    // The variables of the environment do not lead to the real ones.
+    let mut command = home.command("cert verify web.pem");
+    let output = command.env("SSL_CERT_FILE", "root.pem").output().unwrap();
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
 }

@@ -12,12 +12,14 @@ use crate::smime::{
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use km_core::outdated::Outdated;
+use km_core::settings::Settings;
 use km_platform::fs::Access;
 use km_x509::chain::Certificate;
 use km_x509::cms::{Cipher, Placement, Signer, mail::Format};
 use km_x509::pkcs12;
 use km_x509::sha1::Sha1;
 use km_x509::store::PrivatePart;
+use km_x509::trust::Trusted;
 use secrecy::SecretString;
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -39,21 +41,36 @@ pub enum Command {
     /// or no signature is only mentioned.
     Decrypt(Decrypt),
     /// List the authorities that you trust to vouch for signers
-    Trusted,
+    Trusted(Which),
     /// Trust the authority whose certificate is in a file
     Trust {
-        /// The certificate in PEM or DER format
+        /// The certificate in PEM or DER format, or the name or fingerprint of
+        /// an authority that you stopped trusting
         file: PathBuf,
     },
     /// Stop trusting an authority
     Distrust {
-        /// Fingerprint of its certificate, or the first 8 digits or more
-        fingerprint: String,
+        /// Its name, or the fingerprint of its certificate. The first 8 digits
+        /// are enough
+        #[arg(value_name = "NAME|FINGERPRINT")]
+        authority: String,
     },
     /// Store a certificate and its private key from a PKCS#12 file (.p12, .pfx)
     Import(Import),
     /// Write a stored certificate and its private key to a PKCS#12 file
     Export(Export),
+}
+
+/// Which authorities to list.
+#[derive(Debug, Clone, Copy, Args)]
+pub struct Which {
+    /// Those that this system trusts, unless you turned them off or stopped
+    /// trusting them
+    #[arg(long)]
+    system: bool,
+    /// Those that you do not trust, although this system may
+    #[arg(long, conflicts_with = "system")]
+    distrusted: bool,
 }
 
 /// Form of a message.
@@ -295,6 +312,20 @@ pub(super) fn warn_outdated(reports: &[Report], cx: &Context) {
     }
 }
 
+/// Says why authorities of the system are missing.
+pub(super) fn warn_system(problem: Option<&String>, cx: &Context) {
+    if let Some(problem) = problem {
+        cx.message(&format!("warning: {problem}"));
+    }
+}
+
+/// Like [`trusted`], and mentions what is missing.
+pub(super) fn whom_to_trust(ca: &[PathBuf], crl: &[PathBuf], cx: &Context) -> Result<Trusted> {
+    let trusted = trusted(&cx.paths, ca, crl)?;
+    warn_system(trusted.system_problem.as_ref(), cx);
+    Ok(trusted)
+}
+
 /// Writes the result, and says where it is.
 fn write(
     target: &Target,
@@ -354,7 +385,7 @@ fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
 
 /// Checks a signature. A separate file is looked for only if it is needed.
 fn check(args: &Verify, cx: &Context) -> Result<shared::Checked> {
-    let trusted = trusted(&cx.paths, &args.ca, &args.crl)?;
+    let trusted = whom_to_trust(&args.ca, &args.crl, cx)?;
     let signature = read(&args.signature)?;
     let Some(file) = &args.file else {
         let read_signed = || {
@@ -456,6 +487,7 @@ fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
         args.old.choice(),
         &cx.paths,
     )?;
+    warn_system(opened.system_problem.as_ref(), cx);
     warn_outdated(opened.reports.as_deref().unwrap_or_default(), cx);
     if let Some(report) = opened.reports.as_deref().and_then(forged) {
         return Err(BadSignature(report.summary.clone()).into());
@@ -492,8 +524,20 @@ fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
     })
 }
 
-pub(super) fn list_trusted(cx: &Context) -> Result<()> {
-    let list = authorities(&cx.paths).list()?;
+pub(super) fn list_trusted(which: Which, cx: &Context) -> Result<()> {
+    let store = authorities(&cx.paths);
+    let list = if which.system {
+        let mut system = shared::system_authorities(&cx.paths);
+        warn_system(system.problem.as_ref(), cx);
+        let distrusted = store.distrusted()?;
+        let is_kept = |own: &Certificate| !distrusted.iter().any(|other| own.is_same_owner(other));
+        system.certificates.retain(is_kept);
+        system.certificates
+    } else if which.distrusted {
+        store.distrusted()?
+    } else {
+        store.list()?
+    };
     let mut text = String::new();
     for certificate in &list {
         let _ = writeln!(
@@ -507,8 +551,20 @@ pub(super) fn list_trusted(cx: &Context) -> Result<()> {
     }
     let rows: Vec<_> = list.iter().map(AuthorityRow::new).collect();
     cx.out.print(rows, &text)?;
+    if which.system || which.distrusted {
+        if list.is_empty() {
+            cx.message("There are none.");
+        }
+        return Ok(());
+    }
     if list.is_empty() {
         cx.message("You trust no authority yet. Add one with `keymanager cert trust FILE`.");
+    }
+    if Settings::load(&cx.paths).is_ok_and(|settings| settings.certificates.trust_system) {
+        cx.message(
+            "The authorities of this system count too. List them with `keymanager cert trusted \
+             --system`.",
+        );
     }
     Ok(())
 }
@@ -527,8 +583,8 @@ pub(super) fn trust(certificate: &Certificate, cx: &Context) -> Result<()> {
     cx.out.print(AuthorityRow::new(certificate), &text)
 }
 
-pub(super) fn distrust(fingerprint: &str, cx: &Context) -> Result<()> {
-    let name = shared::distrust(&cx.paths, fingerprint)?;
+pub(super) fn distrust(authority: &str, cx: &Context) -> Result<()> {
+    let name = shared::distrust(&cx.paths, authority)?;
     cx.message(&format!("{name} is not trusted any more."));
     Ok(())
 }
@@ -587,9 +643,11 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Verify(args) => return verify(args, cx),
         Command::Encrypt(args) => return encrypt(args, cx),
         Command::Decrypt(args) => return decrypt(args, cx),
-        Command::Trusted => list_trusted(cx)?,
-        Command::Trust { file } => trust(&shared::read_authority(file)?, cx)?,
-        Command::Distrust { fingerprint } => distrust(fingerprint, cx)?,
+        Command::Trusted(which) => list_trusted(*which, cx)?,
+        Command::Trust { file } => {
+            trust(&shared::find_trustable(&cx.paths, file)?, cx)?;
+        }
+        Command::Distrust { authority } => distrust(authority, cx)?,
         Command::Import(args) => import(args, cx)?,
         Command::Export(args) => export(args, cx)?,
     }

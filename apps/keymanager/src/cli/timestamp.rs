@@ -1,13 +1,12 @@
 //! `keymanager timestamp`: proof of when a file existed.
 
 use super::message::{Target, is_stream, read};
-use super::smime::{AllowSha1, describe, exit, warn_outdated};
+use super::smime::{AllowSha1, describe, exit, warn_outdated, whom_to_trust};
 use super::{Context, Exit};
 use crate::activity;
 use crate::messages::with_extension;
 use crate::smime::{
-    Obtained, Report, check_vacant, describe_timestamp, now, obtain_timestamp, trusted,
-    without_extension,
+    Obtained, Report, check_vacant, describe_timestamp, now, obtain_timestamp, without_extension,
 };
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
@@ -117,7 +116,7 @@ fn get(args: &Get, cx: &Context) -> Result<Exit> {
     if let Some(file) = target.as_deref().filter(|_| !args.target.force) {
         check_vacant(file)?;
     }
-    let trusted = trusted(&cx.paths, &args.ca, &args.crl)?;
+    let trusted = whom_to_trust(&args.ca, &args.crl, cx)?;
     let data = read(&args.file)?;
     cx.message(&format!(
         "Sending a hash of the file to {} ...",
@@ -210,7 +209,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             crl,
             old,
         } => {
-            let trusted = trusted(&cx.paths, ca, crl)?;
+            let trusted = whom_to_trust(ca, crl, cx)?;
             verify(
                 timestamp,
                 file.as_deref(),

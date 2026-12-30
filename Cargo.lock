@@ -3518,6 +3518,7 @@ dependencies = [
  "rand",
  "rcgen",
  "rustls",
+ "rustls-native-certs",
  "rustls-platform-verifier",
  "rustls-webpki",
  "secrecy",

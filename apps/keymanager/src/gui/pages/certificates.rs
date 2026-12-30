@@ -7,7 +7,7 @@ mod order;
 use super::smime::{Sha1Choice, TrustQuestion, stop_trusting, warning};
 use super::{Page, Shared, finish_work, parts};
 use crate::certificates::{
-    Severity, certificate_parts, is_due, report_lines, request_parts, state,
+    Severity, certificate_parts, is_due, report_lines, request_parts, sentence, state,
 };
 use crate::gui::commands::{Intent, Request};
 use crate::gui::widgets::{
@@ -16,7 +16,7 @@ use crate::gui::widgets::{
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable, printable_lines};
-use crate::smime::{authorities, needs_trust};
+use crate::smime::{authorities, certificate_check, needs_trust, system_authorities};
 use crate::{activity, dates};
 use anyhow::{Context as _, Result};
 use egui::{Grid, RichText, Ui};
@@ -68,11 +68,14 @@ fn load(source: parts::Source) -> Result<Vec<u8>> {
     }
 }
 
+/// The result of a check, and why authorities of the system are missing.
+type Outcomes = (Report, Option<String>);
+
 /// The check of a stored certificate.
 struct Checked {
     name: String,
-    work: Option<Task<Result<Report>>>,
-    report: Option<Report>,
+    work: Option<Task<Result<Outcomes>>>,
+    report: Option<Outcomes>,
     sha1: Sha1Choice,
 }
 
@@ -81,10 +84,9 @@ impl Checked {
         let (places, chain) = (places.clone(), stored.entry.chain.clone());
         let work = Task::spawn(ctx, move || {
             let chain = inspect::read_certificates(chain.as_bytes())?;
-            let trusted = authorities(&places.paths);
-            let mut check = manage::check(&places.store, &trusted, chain)?;
+            let (mut check, problem) = certificate_check(&places.paths, chain, &[])?;
             check.sha1 = sha1;
-            Ok(check.run()?)
+            Ok((check.run()?, problem))
         });
         Self {
             name: stored.entry.name.clone(),
@@ -100,12 +102,15 @@ struct Listing {
     all: Vec<Stored>,
     /// The certificates that the user chose to trust.
     trusted: Vec<Certificate>,
+    /// Those of the system that count.
+    system: Vec<Certificate>,
 }
 
 #[derive(Default)]
 pub struct Certificates {
     list: Option<Task<Result<Listing, String>>>,
     trusted: Vec<Certificate>,
+    system: Vec<Certificate>,
     question: TrustQuestion,
     selected: Option<String>,
     checked: Option<Checked>,
@@ -214,8 +219,16 @@ impl Certificates {
             Task::spawn(ui.ctx(), move || {
                 let all = manage::list(&places.store).map_err(|e| e.to_string())?;
                 // A check reports a damaged list. It should not hide everything.
-                let trusted = authorities(&places.paths).list().unwrap_or_default();
-                Ok(Listing { all, trusted })
+                let lists = authorities(&places.paths);
+                let trusted = lists.list().unwrap_or_default();
+                let distrusted = lists.distrusted().unwrap_or_default();
+                let mut system = system_authorities(&places.paths).certificates;
+                system.retain(|own| !distrusted.iter().any(|other| own.is_same_owner(other)));
+                Ok(Listing {
+                    all,
+                    trusted,
+                    system,
+                })
             })
         });
         list.poll();
@@ -234,6 +247,7 @@ impl Certificates {
             }
             Task::Done(Ok(listing)) => {
                 self.trusted.clone_from(&listing.trusted);
+                self.system.clone_from(&listing.system);
                 Some(listing.all.clone())
             }
         }
@@ -345,8 +359,11 @@ impl Certificates {
         if checked.work.is_some() {
             ui.spinner();
         }
-        if let Some(report) = &checked.report {
+        if let Some((report, problem)) = &checked.report {
             ui.add_space(4.0);
+            if let Some(problem) = problem {
+                warning(ui, problem);
+            }
             if let Some(root) = show_report(ui, report) {
                 self.question.ask(root);
             }
@@ -363,10 +380,18 @@ impl Certificates {
         }
         let is_idle = self.work.is_none();
         let button = |ui: &mut Ui, label| ui.add_enabled(is_idle, egui::Button::new(label));
-        if let Some(certificate) = needs_trust(&stored.entry, &self.trusted) {
+        let counts = |list: &[Certificate]| needs_trust(&stored.entry, list);
+        if let Some(certificate) = counts(&self.trusted).and_then(|_| counts(&self.system)) {
             ui.label("It signed itself, and you did not choose to trust it.");
             if button(ui, "Trust it").clicked() {
                 self.question.ask(certificate);
+            }
+        } else if let Some(certificate) = listed(stored, &self.system)
+            && listed(stored, &self.trusted).is_none()
+        {
+            ui.label("This system trusts it.");
+            if button(ui, "Stop trusting it").clicked() {
+                self.work = Some(stop_trusting(ui, &places.paths, certificate));
             }
         } else if let Some(certificate) = listed(stored, &self.trusted) {
             ui.label("You chose to trust it.");
@@ -510,13 +535,6 @@ fn summary(ui: &mut Ui, stored: &Stored, all: &[Stored]) {
     }
 }
 
-/// Makes the first letter a capital one.
-fn sentence(text: &str) -> String {
-    let mut letters = text.chars();
-    let first = letters.next().map(|c| c.to_ascii_uppercase());
-    first.into_iter().chain(letters).collect()
-}
-
 fn details(ui: &mut Ui, stored: &Stored) {
     if let Some(info) = &stored.certificate {
         show_parts(ui, &stored.entry.name, &certificate_parts(info));
@@ -601,6 +619,9 @@ fn show_report(ui: &mut Ui, report: &Report) -> Option<Certificate> {
         ui.label(RichText::new(line.trim()).weak());
     }
     show_outdated(ui, &report.outdated);
+    if report.distrusted.is_some() {
+        ui.label("You can trust it again on the page S/MIME.");
+    }
     let root = report.root_to_trust()?;
     ui.label("If you know that the root is genuine, you can trust it.");
     let is_wanted = ui.button("Trust the root").clicked();

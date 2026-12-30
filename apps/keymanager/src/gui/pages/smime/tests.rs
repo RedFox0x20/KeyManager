@@ -106,7 +106,7 @@ fn message_with_sha1_is_shown_only_after_the_user_accepts_it() {
     people(&sandbox);
     let root = Certificate::read_all(read(&sandbox, "root.pem").as_bytes()).unwrap();
     let list = authorities(&Paths::below(sandbox.path()));
-    list.add(root[0].clone()).unwrap();
+    list.add(&root[0]).unwrap();
     let mut window = Window::new(&sandbox);
     window.enter_message(&read(&sandbox, "signed.pem"));
     window.wait_for("Check");
@@ -121,4 +121,37 @@ fn message_with_sha1_is_shown_only_after_the_user_accepts_it() {
         assert!(window.shows("WARNING: outdated and insecure."));
         assert!(window.shows("Contents of the message"));
     }
+}
+
+#[test]
+fn authority_of_the_system_can_be_excluded_and_trusted_again() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    people(&sandbox);
+    let folder = sandbox.path().join("system-authorities");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::copy(sandbox.path().join("root.pem"), folder.join("root.pem")).unwrap();
+    let mut window = Window::new(&sandbox);
+    window.wait_for("Trusted by this system (1)");
+    window.press("Trusted by this system (1)");
+    window.wait_for("Stop trusting");
+    window.press("Stop trusting");
+    window.wait_for("Root is not trusted any more.");
+    window.wait_for("Not trusted by you (1)");
+    assert!(!window.shows("Trusted by this system"));
+    window.press("Not trusted by you (1)");
+    window.wait_for("Trust again");
+    window.press("Trust again");
+    window.wait_for("Trust this authority?");
+    window.press("Trust");
+    window.wait_for("Root is trusted now.");
+    window.wait_for("Trusted by this system (1)");
+    // It is not one that the user chose.
+    let list = authorities(&Paths::below(sandbox.path()));
+    assert_eq!(
+        (list.list().unwrap(), list.distrusted().unwrap()),
+        (vec![], vec![])
+    );
 }

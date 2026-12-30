@@ -572,6 +572,23 @@ fn shake_hands(
     Ok((connection, chain))
 }
 
+/// Whether a server is only trusted if those count whom the user does not trust.
+/// Asks twice, because this system may trust others that are not known here.
+fn relies_on_distrusted(
+    end: &Certificate,
+    chain: &[Certificate],
+    trusted: &Trusted,
+    now: u64,
+) -> bool {
+    let is_trusted = |trusted: &Trusted| {
+        let judgement = check_trust(end, chain, trusted, Purpose::Server, now, Sha1::Refused);
+        judgement.trust == Trust::Trusted
+    };
+    let mut forgiving = trusted.clone();
+    forgiving.system.append(&mut forgiving.distrusted);
+    !is_trusted(trusted) && is_trusted(&forgiving)
+}
+
 /// Asks whoever the user wants to rely on about the certificates.
 fn ask_trust(
     chain: &[Certificate],
@@ -593,12 +610,16 @@ fn ask_trust(
         return (Ok(judgement.trust), judgement.revocation);
     }
     let revocation = trusted.revocation(end, chain, options.now);
+    // The system does not know whom the user does not trust.
+    let is_distrusted =
+        !trusted.distrusted.is_empty() && relies_on_distrusted(end, chain, trusted, options.now);
     // Being revoked counts even if the system could not be asked.
     let trust = match (
         &revocation,
         system_trust(chain, name, provider, options.now),
     ) {
         (Revocation::Revoked(reason), Err(_)) => Ok(Trust::Revoked(reason.clone())),
+        (revocation, Ok(Trust::Trusted)) if is_distrusted => Ok(apply(revocation, Trust::Unknown)),
         (revocation, trust) => trust.map(|trust| apply(revocation, trust)),
     };
     (trust, revocation)

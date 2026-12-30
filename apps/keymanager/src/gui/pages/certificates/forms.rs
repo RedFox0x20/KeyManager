@@ -12,7 +12,7 @@ use crate::gui::widgets::{
 };
 use crate::gui::worker::Task;
 use crate::messages::{printable, write_file};
-use crate::smime::{authorities, needs_trust};
+use crate::smime::is_untrusted_import;
 use anyhow::{Context as _, Result, bail};
 use egui::{ComboBox, RichText, Ui};
 use km_core::algorithm::CertAlgorithm;
@@ -868,7 +868,7 @@ impl ImportForm {
         let subject = name.clone();
         if self.answers || self.key.is_empty() {
             let answers = self.answers;
-            let trusted = authorities(&places.paths);
+            let paths = places.paths.clone();
             return places.run(ui, "Imported a certificate", subject, move |store| {
                 let certificates = inspect::read_certificates(&load(source)?)?;
                 if answers {
@@ -876,7 +876,7 @@ impl ImportForm {
                 } else {
                     manage::import(store, &name, certificates, None, None)?;
                 }
-                if needs_trust(&store.get(&name)?, &trusted.list()?).is_some() {
+                if is_untrusted_import(&paths, &name)? {
                     return Ok(format!(
                         "{done} It signed itself, so it is not trusted yet. Open it in the list \
                          to trust it."

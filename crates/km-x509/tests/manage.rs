@@ -285,7 +285,7 @@ fn simultaneous_changes_do_not_get_lost() {
         for name in &roots {
             scope.spawn(|| {
                 let mut chain = Certificate::read_all(&home.chain(name)[0]).unwrap();
-                authorities.add(chain.remove(0)).unwrap();
+                authorities.add(&chain.remove(0)).unwrap();
             });
         }
     });
@@ -417,7 +417,7 @@ fn imported_roots_are_trusted_only_if_the_user_wants_it() {
         assert_eq!(result(name), (Outcome::UnknownAuthority, true), "{name}");
     }
     let certificate = Certificate::from_der(&root).unwrap();
-    ours.trusted().add(certificate.clone()).unwrap();
+    ours.trusted().add(&certificate).unwrap();
     for name in ["root", "web"] {
         assert_eq!(result(name), (Outcome::Trusted, false), "{name}");
     }

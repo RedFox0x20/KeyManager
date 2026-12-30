@@ -39,6 +39,12 @@ pub fn check_server(
     let mut trusted = smime::revocations(paths, lists)?;
     if let Some(name) = authority {
         trusted.authorities = smime::find(paths, name)?;
+    } else {
+        trusted.distrusted = smime::authorities(paths).distrusted()?;
+        if !trusted.distrusted.is_empty() {
+            // The system itself decides, but does not say which one it relies on.
+            trusted.system = smime::all_system_authorities(paths).certificates;
+        }
     }
     let options = tls::Options {
         trusted: &trusted,
@@ -228,11 +234,24 @@ pub fn list_parts(info: &RevocationListInfo) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Makes the first letter a capital one.
+pub fn sentence(text: &str) -> String {
+    let mut letters = text.chars();
+    let first = letters.next().map(|c| c.to_ascii_uppercase());
+    first.into_iter().chain(letters).collect()
+}
+
 /// The result of a check in one sentence.
 pub fn verdict(report: &Report) -> String {
     match report.outcome() {
-        Outcome::Trusted => "Trusted.".to_owned(),
+        Outcome::Trusted => match report.trusted_by {
+            Some(by) => format!("{}.", sentence(by.label())),
+            None => "Trusted.".to_owned(),
+        },
         Outcome::Invalid => "NOT valid.".to_owned(),
+        Outcome::UnknownAuthority if let Some(authority) = &report.distrusted => {
+            format!("Not trusted. You chose not to trust {}.", authority.name)
+        }
         Outcome::UnknownAuthority => match &report.missing_issuer {
             Some(issuer) => format!("Not trusted. The issuer is not known: {issuer}"),
             None => "Not trusted. You did not choose to trust its root.".to_owned(),

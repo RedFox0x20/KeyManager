@@ -1,6 +1,6 @@
 //! Timestamps from a server.
 
-use super::fields::{Sha1Choice, reports};
+use super::fields::{Sha1Choice, reports, warning};
 use crate::activity;
 use crate::gui::detect::FileKind;
 use crate::gui::pages::Shared;
@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 struct Done {
     report: Report,
     saved: Option<PathBuf>,
+    /// Why authorities of the system are missing.
+    system_problem: Option<String>,
 }
 
 #[derive(Default)]
@@ -56,6 +58,7 @@ fn obtain(paths: &Paths, file: &Path, server: &str) -> Result<Done> {
     Ok(Done {
         report,
         saved: Some(output),
+        system_problem: trusted.system_problem,
     })
 }
 
@@ -63,17 +66,19 @@ fn check(paths: &Paths, timestamp: &Path, file: Option<PathBuf>, sha1: Sha1) -> 
     let file = file
         .or_else(|| without_extension(timestamp))
         .context("Choose the file that the timestamp is for.")?;
+    let trusted = trusted(paths, &[], &[])?;
     let checked = verify(
         &read(timestamp)?,
         &read(&file)?,
         None,
-        &trusted(paths, &[], &[])?,
+        &trusted,
         now(),
         sha1,
     )?;
     Ok(Done {
         report: describe_timestamp(&checked),
         saved: None,
+        system_problem: trusted.system_problem,
     })
 }
 
@@ -161,6 +166,9 @@ impl Timestamps {
         if let Some(done) = &self.done {
             ui.add_space(8.0);
             reports(ui, std::slice::from_ref(&done.report));
+            if let Some(problem) = &done.system_problem {
+                warning(ui, problem);
+            }
             if let Some(file) = &done.saved {
                 ui.label(format!(
                     "Saved as {}. Keep it with the file.",

@@ -5,18 +5,24 @@ use crate::messages::printable;
 use crate::{activity, dates};
 use anyhow::{Context as _, Result, bail};
 use km_core::outdated::Outdated;
+use km_core::settings::Settings;
 use km_platform::paths::Paths;
-use km_x509::chain::{Authorities, Certificate, Purpose, Trust, check as check_trust};
+use km_x509::chain::{
+    Authorities, Certificate, ChainError, Purpose, Trust, check as check_trust, find_certificate,
+};
 use km_x509::cms::{
     self, Cipher, CmsError, Envelope, Kind, Placement, Recipient, Signer, Verdict, mail,
     mail::Format,
 };
 use km_x509::inspect::read_revocation_lists;
 pub use km_x509::issue::now;
+use km_x509::manage;
 use km_x509::sha1::Sha1;
 use km_x509::store::{Entry, PrivatePart, Store};
+use km_x509::system::{self, Place, SystemAuthorities};
 use km_x509::timestamp::{self, Timestamp};
-use km_x509::trust::{Revocation, Trusted, Vouchers};
+use km_x509::trust::{Revocation, Trusted, TrustedBy, Voucher, Vouchers};
+use km_x509::verify::Check;
 use secrecy::SecretString;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -44,6 +50,12 @@ pub struct Report {
     /// Name in the certificate of the signer.
     pub signer: Option<String>,
     pub issuer: Option<String>,
+    /// The authority that vouches for the signer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authority: Option<String>,
+    /// Who trusts that authority.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_by: Option<TrustedBy>,
     /// Fingerprint of the certificate.
     pub fingerprint: Option<String>,
     /// Time in seconds since 1970. Only a timestamp proves it; a signature
@@ -75,6 +87,8 @@ impl Report {
             summary,
             signer: certificate.map(|c| printable(&c.name)),
             issuer: certificate.map(|c| printable(&c.issuer)),
+            authority: None,
+            trusted_by: None,
             fingerprint: certificate.map(Certificate::fingerprint),
             time: None,
             revocation: None,
@@ -84,6 +98,13 @@ impl Report {
             needs_sha1: false,
             intact: false,
         }
+    }
+
+    /// Notes who vouches for the signer.
+    fn by(mut self, voucher: Option<&Voucher>) -> Self {
+        self.authority = voucher.map(|voucher| printable(&voucher.name));
+        self.trusted_by = voucher.map(|voucher| voucher.by);
+        self
     }
 
     /// Everything below the summary.
@@ -110,6 +131,9 @@ impl Report {
         }
         if let Some(issuer) = &self.issuer {
             lines.push(format!("Issued by: {issuer}"));
+        }
+        if let Some((authority, by)) = self.authority.as_ref().zip(self.trusted_by) {
+            lines.push(format!("Authority: {authority}, {}", by.label()));
         }
         if let Some(fingerprint) = &self.fingerprint {
             lines.push(format!("Certificate: {fingerprint}"));
@@ -237,7 +261,7 @@ fn describe(signature: &cms::Signature) -> Report {
         outdated: signature.outdated.clone(),
         needs_sha1: signature.needs_sha1,
         intact: signature.intact,
-        ..Report::new(certificate, outcome, summary)
+        ..Report::new(certificate, outcome, summary).by(signature.voucher.as_ref())
     }
 }
 
@@ -281,7 +305,7 @@ pub fn describe_timestamp(timestamp: &Timestamp) -> Report {
         outdated: timestamp.outdated.clone(),
         needs_sha1: timestamp.needs_sha1,
         intact: outcome != Outcome::Invalid,
-        ..Report::new(certificate, outcome, summary)
+        ..Report::new(certificate, outcome, summary).by(timestamp.voucher.as_ref())
     }
 }
 
@@ -332,6 +356,37 @@ pub fn authorities(paths: &Paths) -> Authorities {
     Authorities::below(paths.data())
 }
 
+/// The authorities that the system trusts, no matter what the settings say.
+pub fn all_system_authorities(paths: &Paths) -> SystemAuthorities {
+    system::load(&if paths.is_relocated() {
+        // Tests and portable installations must not depend on this computer.
+        Place::Folder(paths.system_root().join("system-authorities"))
+    } else {
+        Place::System
+    })
+}
+
+/// The authorities that the system trusts, unless the user turned them off.
+/// The problem is a sentence for the user.
+pub fn system_authorities(paths: &Paths) -> SystemAuthorities {
+    let mut found = match Settings::load(paths) {
+        Ok(settings) if settings.certificates.trust_system => all_system_authorities(paths),
+        Ok(_) => SystemAuthorities::default(),
+        // The user may have turned them off.
+        Err(error) => SystemAuthorities {
+            certificates: Vec::new(),
+            problem: Some(error.to_string()),
+        },
+    };
+    found.problem = found.problem.map(|problem| {
+        format!(
+            "Not all authorities that this system trusts can be used: {}",
+            printable(&problem)
+        )
+    });
+    found
+}
+
 /// Reads the certificates in a file.
 pub fn read_file(file: &Path) -> Result<Vec<Certificate>> {
     let data = std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
@@ -347,16 +402,32 @@ pub fn read_authority(file: &Path) -> Result<Certificate> {
     Ok(list.remove(0))
 }
 
-/// Like [`read_authority`], for the name of a stored certificate or a file.
+/// Like [`read_authority`], for the name of a stored certificate, a file, or the
+/// name or fingerprint of an authority that the user stopped trusting.
 pub fn find_authority(paths: &Paths, name: &str) -> Result<Certificate> {
     if store(paths).get(name).is_ok() {
         // Those of its issuers come after it.
         return Ok(find(paths, name)?.swap_remove(0));
     }
     if !Path::new(name).is_file() {
-        bail!("there is neither a stored certificate nor a file named `{name}`");
+        let distrusted = authorities(paths).distrusted()?;
+        return find_certificate(&distrusted, name)
+            .cloned()
+            .with_context(|| {
+                format!("there is neither a stored certificate nor a file named `{name}`")
+            });
     }
     read_authority(Path::new(name))
+}
+
+/// Like [`find_authority`], but without the names of stored certificates.
+pub fn find_trustable(paths: &Paths, file: &Path) -> Result<Certificate> {
+    let distrusted = authorities(paths).distrusted()?;
+    let query = file.to_str().filter(|_| !file.is_file());
+    match query.and_then(|query| find_certificate(&distrusted, query)) {
+        Some(found) => Ok(found.clone()),
+        None => read_authority(file),
+    }
 }
 
 /// What the user should know before trusting an authority.
@@ -369,26 +440,69 @@ pub fn trust_warning(certificate: &Certificate) -> String {
 }
 
 /// Whether a certificate was only imported, and signed itself. Nothing that it
-/// signed is accepted until the user trusts it.
-pub fn needs_trust(entry: &Entry, listed: &[Certificate]) -> Option<Certificate> {
+/// signed is accepted until the user trusts it. `trusted` are the certificates
+/// that count already.
+pub fn needs_trust(entry: &Entry, trusted: &[Certificate]) -> Option<Certificate> {
     let stored = read_entry(entry.clone())?;
     let is_open = stored.private == PrivatePart::Missing
         && stored.certificate.is_self_issued
-        && !listed.contains(&stored.certificate);
+        && !trusted.contains(&stored.certificate);
     is_open.then_some(stored.certificate)
+}
+
+/// Whether the user still has to decide about a certificate that was imported.
+pub fn is_untrusted_import(paths: &Paths, name: &str) -> Result<bool> {
+    let entry = store(paths).get(name)?;
+    let list = authorities(paths);
+    let Some(certificate) = needs_trust(&entry, &list.list()?) else {
+        return Ok(false);
+    };
+    // Only now, because reading those of the system takes a moment.
+    let is_distrusted = list
+        .distrusted()?
+        .iter()
+        .any(|other| certificate.is_same_owner(other));
+    Ok(is_distrusted
+        || !system_authorities(paths)
+            .certificates
+            .contains(&certificate))
 }
 
 /// Lets an authority vouch for signers, after the user confirmed it.
 pub fn trust(paths: &Paths, certificate: &Certificate) -> Result<()> {
     let name = printable(&certificate.name);
-    authorities(paths).add(certificate.clone())?;
+    let list = authorities(paths);
+    let is_same = |other: &Certificate| certificate.is_same_owner(other);
+    if list.distrusted()?.iter().any(is_same)
+        && system_authorities(paths).certificates.contains(certificate)
+    {
+        // The system vouches for it again, also when it drops the authority one
+        // day.
+        list.forgive(certificate)?;
+    } else {
+        list.add(certificate)?;
+    }
     activity::record(paths, "Trusted an authority", &name);
     Ok(())
 }
 
-/// Stops trusting an authority. Returns its name.
-pub fn distrust(paths: &Paths, fingerprint: &str) -> Result<String> {
-    let name = printable(&authorities(paths).remove(fingerprint)?.name);
+/// Stops trusting an authority, given by its name or fingerprint. If the system
+/// trusts it too, that is remembered. Returns its name.
+pub fn distrust(paths: &Paths, query: &str) -> Result<String> {
+    let list = authorities(paths);
+    let listed = list.list()?;
+    let system = all_system_authorities(paths);
+    let found = find_certificate(&listed, query)
+        .or_else(|| find_certificate(&system.certificates, query))
+        .ok_or_else(|| ChainError::NotFound(printable(query)))?;
+    let is_same = |other: &Certificate| found.is_same_owner(other);
+    // If the system cannot be asked, it may trust it.
+    if system.problem.is_some() || system.certificates.iter().any(is_same) {
+        list.distrust(found)?;
+    } else {
+        list.remove(&found.fingerprint())?;
+    }
+    let name = printable(&found.name);
     activity::record(paths, "Stopped trusting an authority", &name);
     Ok(name)
 }
@@ -531,16 +645,50 @@ pub fn revocations(paths: &Paths, lists: &[PathBuf]) -> Result<Trusted> {
     Ok(trusted)
 }
 
-/// Everyone who may vouch for signers: the user's list, the given files, and
-/// certificates whose private keys are here. Also what is known about revoked
+/// Everyone who may vouch for signers: the user's list, the given files,
+/// certificates whose private keys are here, and the authorities of the system,
+/// except those that the user does not trust. Also what is known about revoked
 /// certificates, with the lists in the files.
 pub fn trusted(paths: &Paths, files: &[PathBuf], lists: &[PathBuf]) -> Result<Trusted> {
     let mut result = revocations(paths, lists)?;
     result.authorities = Vouchers::read(&store(paths), &authorities(paths))?.all();
+    let system = system_authorities(paths);
+    result.system = system.certificates;
+    result.system_problem = system.problem;
+    result.distrusted = authorities(paths).distrusted()?;
     for file in files {
-        result.authorities.extend(read_file(file)?);
+        let given = read_file(file)?;
+        excuse(&mut result.distrusted, &given);
+        result.authorities.extend(given);
     }
     Ok(result)
+}
+
+/// What the user names for one check counts more than an earlier decision.
+fn excuse(distrusted: &mut Vec<Certificate>, given: &[Certificate]) {
+    distrusted.retain(|other| !given.iter().any(|given| given.is_same_owner(other)));
+}
+
+/// Prepares the check of certificates in DER format. The files hold further
+/// certificates to trust. Also returns why authorities of the system are
+/// missing.
+pub fn certificate_check(
+    paths: &Paths,
+    chain: Vec<Vec<u8>>,
+    files: &[PathBuf],
+) -> Result<(Check, Option<String>)> {
+    let list = authorities(paths);
+    let mut check = manage::check(&store(paths), &list, chain)?;
+    let system = system_authorities(paths);
+    let encoded = |list: &[Certificate]| list.iter().map(|c| c.der().to_vec()).collect::<Vec<_>>();
+    check.system = encoded(&system.certificates);
+    check.distrusted = list.distrusted()?;
+    for file in files {
+        let given = read_file(file)?;
+        excuse(&mut check.distrusted, &given);
+        check.trusted.extend(encoded(&given));
+    }
+    Ok((check, system.problem))
 }
 
 /// Fails if a certificate, or an authority above it, was revoked.
@@ -687,6 +835,7 @@ pub fn recipient(paths: &Paths, name: &str) -> Result<(Recipient, Vec<String>)> 
     let owner = printable(&certificate.name);
     let mut warnings = Vec::new();
     let trusted = trusted(paths, &[], &[])?;
+    warnings.extend(trusted.system_problem.clone());
     let judgement = check_trust(
         certificate,
         &chain,
@@ -776,6 +925,8 @@ pub struct Opened {
     pub contents: Zeroizing<Vec<u8>>,
     /// `None` if it was not signed.
     pub reports: Option<Vec<Report>>,
+    /// Why authorities of the system are missing.
+    pub system_problem: Option<String>,
 }
 
 impl Sealed {
@@ -831,6 +982,7 @@ impl Sealed {
             return Ok(Opened {
                 contents,
                 reports: None,
+                system_problem: None,
             });
         }
         let is_signed = mail::read(&contents)
@@ -845,6 +997,7 @@ impl Sealed {
                     return Ok(Opened {
                         contents,
                         reports: Some(reports),
+                        system_problem: trusted.system_problem,
                     });
                 }
                 // Only a signature was sent, without the file.
@@ -862,6 +1015,7 @@ impl Sealed {
         Ok(Opened {
             contents: unpacked.unwrap_or(contents),
             reports: None,
+            system_problem: None,
         })
     }
 }

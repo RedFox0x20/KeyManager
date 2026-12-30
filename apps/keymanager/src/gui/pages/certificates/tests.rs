@@ -194,7 +194,7 @@ fn own_authority_issues_and_revokes_a_certificate() {
 
     window.press("web");
     window.press("Check");
-    window.wait_for_label("Trusted.");
+    window.wait_for_label("Trusted by you.");
     window.press("Revoke");
     window.fill("Passphrase of the authority", "wrong");
     window.press("Revoke");
@@ -297,11 +297,11 @@ fn pasted_certificate_is_shown_and_checked() {
     window.fill("Certificate to inspect", &made.unwrap().chain);
     window.fill("Has to be valid for", "b.org");
     window.press("Inspect");
-    window.wait_for_label("Trusted.");
+    window.wait_for_label("Trusted by you.");
     assert!(window.shows("ECDSA P-256"));
     // The result is not about the new name.
     window.fill("Has to be valid for", "c.org");
-    assert!(!window.shows("Trusted."));
+    assert!(!window.shows("Trusted by you."));
     window.press("Inspect");
     window.wait_for_label("NOT valid.");
 }
@@ -334,7 +334,7 @@ fn sha1_is_accepted_only_for_the_next_check() {
         window.wait_for_label("NOT valid.");
         window.choose(choice);
         window.press("Inspect");
-        window.wait_for_label("Trusted.");
+        window.wait_for_label("Trusted by you.");
         assert!(window.shows("WARNING: outdated and insecure."));
         assert!(!window.shows(choice));
     }
@@ -503,7 +503,7 @@ fn imported_root_is_trusted_only_after_a_question() {
     // The list is read again. The page moves when it is there.
     window.wait_for_label("  root");
     window.press("Inspect");
-    window.wait_for_label("Trusted.");
+    window.wait_for_label("Trusted by you.");
     assert!(!window.shows("Not trusted."));
 
     let row = window.harness.query_all_by_label_contains("  root").next();

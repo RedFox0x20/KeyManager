@@ -142,10 +142,14 @@ fn check(options: &Options, paths: &Paths) -> Result<ExitCode> {
     } else {
         read(data_file)?
     };
+    let trusted = trusted(paths, &[], &[])?;
+    if let Some(problem) = &trusted.system_problem {
+        eprintln!("km-gpgsm: {problem}");
+    }
     let signed = verify(
         &signature.message,
         Some(&data),
-        &trusted(paths, &[], &[])?,
+        &trusted,
         now(),
         // Git has no way to ask the user about one commit.
         Sha1::Refused,

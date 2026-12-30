@@ -6,7 +6,7 @@ use crate::chain::{Certificate, Purpose, Trust, check, check_path};
 use crate::inspect::SHORTEST_RSA;
 use crate::sha1::Sha1;
 use crate::text::one_line;
-use crate::trust::{Revocation, Trusted};
+use crate::trust::{Revocation, Trusted, Voucher};
 use cms::cert::{CertificateChoices, IssuerAndSerialNumber};
 use cms::content_info::CmsVersion;
 use cms::signed_data::{
@@ -69,6 +69,8 @@ pub struct Signature {
     pub intact: bool,
     /// What is known about the revocation of the certificate.
     pub revocation: Revocation,
+    /// The authority that vouches for the signer, if one does.
+    pub voucher: Option<Voucher>,
     /// Whether it was refused only because of SHA-1.
     pub needs_sha1: bool,
     /// What the result relies on although it should be replaced.
@@ -292,6 +294,7 @@ fn check_signature(
             ),
             intact: false,
             revocation: Revocation::Unknown,
+            voucher: None,
             needs_sha1: false,
             outdated: Vec::new(),
             attributes,
@@ -313,7 +316,7 @@ fn check_signature(
         judge.sha1,
     );
     let was_trusted = |time| {
-        let (trust, _) = check_path(
+        let path = check_path(
             signer,
             certificates,
             judge.trusted,
@@ -321,7 +324,7 @@ fn check_signature(
             time,
             judge.sha1,
         );
-        trust == Trust::Trusted
+        path.trust == Trust::Trusted
     };
     let verdict = match contents {
         Err(reason) => Verdict::Invalid(reason),
@@ -342,6 +345,7 @@ fn check_signature(
         certificate,
         time,
         verdict,
+        voucher: judgement.voucher.filter(|_| intact),
         needs_sha1: is_weak && !intact || intact && judgement.needs_sha1,
         outdated: is_weak
             .then(|| Outdated::sha1("these contents"))

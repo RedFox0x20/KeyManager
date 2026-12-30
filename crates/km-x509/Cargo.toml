@@ -18,6 +18,7 @@ des.workspace = true
 ml-kem.workspace = true
 webpki.workspace = true
 sha2.workspace = true
+rustls-native-certs.workspace = true
 rustls-platform-verifier.workspace = true
 rustls.workspace = true
 p12-keystore.workspace = true

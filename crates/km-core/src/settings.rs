@@ -151,6 +151,21 @@ impl Default for ActivityLog {
     }
 }
 
+/// Whom to believe about certificates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Certificates {
+    /// Whether the authorities that the operating system trusts can vouch for
+    /// certificates, signers and time servers.
+    pub trust_system: bool,
+}
+
+impl Default for Certificates {
+    fn default() -> Self {
+        Self { trust_system: true }
+    }
+}
+
 /// Our own agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -303,6 +318,8 @@ pub struct Settings {
     pub activity: ActivityLog,
     /// Our own agent.
     pub agent: Agent,
+    /// Whom to believe about certificates.
+    pub certificates: Certificates,
     /// Order and visibility of the sections.
     pub sidebar: Sidebar,
     /// Cards on the first page.

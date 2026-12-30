@@ -43,6 +43,8 @@ struct Opened {
     is_unprotected: bool,
     /// Set if the encryption is no longer secure.
     outdated: Option<Outdated>,
+    /// Why authorities of the system are missing.
+    system_problem: Option<String>,
 }
 
 #[derive(Default)]
@@ -110,6 +112,7 @@ fn check(paths: &Paths, source: &Source, file: Option<PathBuf>, sha1: Sha1) -> R
         file: None,
         is_unprotected: false,
         outdated: None,
+        system_problem: trusted.system_problem,
     })
 }
 
@@ -132,6 +135,7 @@ fn decrypt(
                 file: None,
                 is_unprotected: !sealed.is_authenticated(),
                 outdated: sealed.outdated(),
+                system_problem: opened.system_problem,
             });
         }
         bail!("{} The contents are not shown.", report.summary);
@@ -159,6 +163,7 @@ fn decrypt(
         file,
         is_unprotected: !sealed.is_authenticated(),
         outdated: sealed.outdated(),
+        system_problem: opened.system_problem,
     })
 }
 
@@ -299,6 +304,9 @@ impl Open {
         let Some(opened) = &self.opened else { return };
         ui.add_space(8.0);
         reports(ui, opened.reports.as_deref().unwrap_or_default());
+        if let Some(problem) = &opened.system_problem {
+            warning(ui, problem);
+        }
         if let Some(outdated) = &opened.outdated {
             warning(ui, &outdated.to_string());
         }

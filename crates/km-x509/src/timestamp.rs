@@ -9,7 +9,7 @@ use crate::cms::{CmsError, Hash as Digest, Judge, Verdict, attribute, verify_for
 use crate::inspect::hex;
 use crate::sha1::Sha1;
 use crate::text::one_line;
-use crate::trust::{Revocation, Trusted};
+use crate::trust::{Revocation, Trusted, Voucher};
 use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use der::asn1::{Int, ObjectIdentifier, OctetString};
 use der::{Any, Decode, Encode, Sequence};
@@ -144,6 +144,8 @@ pub struct Timestamp {
     pub verdict: Verdict,
     /// What is known about the revocation of the certificate.
     pub revocation: Revocation,
+    /// The authority that vouches for the server, if one does.
+    pub voucher: Option<Voucher>,
     /// Whether it was refused only because of SHA-1.
     pub needs_sha1: bool,
     /// What the result relies on although it should be replaced.
@@ -346,6 +348,10 @@ pub fn verify(
         serial: hex(info.serial_number.as_bytes()),
         policy: info.policy.to_string(),
         certificate: signature.certificate.clone(),
+        voucher: signature
+            .voucher
+            .clone()
+            .filter(|_| verdict == Verdict::Trusted),
         needs_sha1: matches!(&verdict, Verdict::Invalid(reason) if reason == WEAK_HASH)
             || signature.needs_sha1 && fits_file,
         outdated: is_weak
