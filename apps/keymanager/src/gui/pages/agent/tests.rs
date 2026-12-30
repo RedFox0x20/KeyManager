@@ -1,5 +1,5 @@
 use super::*;
-use crate::gui::pages::testing::open;
+use crate::gui::pages::testing::{open, wait};
 use crate::gui::pages::{Page, Pages};
 use egui::Role;
 use egui_kittest::Harness;
@@ -92,7 +92,11 @@ fn agent_without_keys_takes_some() {
     assert!(!shows(&harness, "SSH agent in use"));
     click(&mut harness, &format!("{}  Add key", icon::PLUS));
     assert!(shows(&harness, "Add a key to the agent"));
-    // There is no key to choose from.
+    // The list comes from the background and moves the buttons, so a click before
+    // that could miss.
+    wait(&mut harness, |harness| {
+        shows(harness, "You have no key that can sign yet.")
+    });
     assert!(!is_enabled(&harness, "Add key"));
     click(&mut harness, "Cancel");
     assert!(!shows(&harness, "Add a key to the agent"));
