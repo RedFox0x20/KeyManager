@@ -89,13 +89,16 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
     rest.is_empty().then(|| pairs.collect()).flatten()
 }
 
+/// Decrypts data with a key and an initialization vector.
+type Open = fn(&[u8], &[u8], &[u8]) -> Result<Zeroizing<Vec<u8>>, LegacyError>;
+
 /// Opens a key with the headers of the traditional format.
 pub fn traditional(
     encryption: &Encryption<'_>,
     data: &[u8],
     passphrase: &SecretString,
 ) -> Result<Zeroizing<Vec<u8>>, LegacyError> {
-    let (length, open): (usize, fn(&[u8], &[u8], &[u8]) -> _) = match encryption.cipher {
+    let (length, open): (usize, Open) = match encryption.cipher {
         "AES-128-CBC" => (16, decrypt::<Decryptor<Aes128>>),
         "AES-192-CBC" => (24, decrypt::<Decryptor<Aes192>>),
         "AES-256-CBC" => (32, decrypt::<Decryptor<Aes256>>),
