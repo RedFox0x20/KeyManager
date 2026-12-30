@@ -7,6 +7,7 @@ use super::{Context, Exit};
 use crate::activity::{INSTALLED_SSH_KEY, record};
 use crate::health::{self, Finding, Severity};
 use crate::messages::printable;
+use crate::prompt::Subject;
 use crate::rotation::{
     self as shared, ConfigChange, Successor, describe_step, free_name, mentions, plan_additions,
     plan_replacement, usage,
@@ -719,7 +720,7 @@ fn rotate(args: &Rotate, cx: &Context) -> Result<Exit> {
     } else if !work.rotation.is_finished() {
         let unlocked = if work.new.private.is_encrypted() {
             if passphrase.is_none() {
-                let text = format!("Passphrase of the SSH key {}: ", work.new.name);
+                let text = Subject::Ssh.passphrase_question(&work.new.name);
                 passphrase = Some(args.source.existing(&text, cx.batch)?);
             }
             Some(keys.load(&work.new.name, passphrase.as_ref())?)

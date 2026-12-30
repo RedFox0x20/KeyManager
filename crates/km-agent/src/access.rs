@@ -6,10 +6,11 @@ use crate::destination::Bindings;
 use crate::devices::Devices;
 use crate::keys::{self, Approved, Deadline, Held, LoadError, Secret, Source, State};
 use crate::others::Behind;
-use crate::policy::{Approval, Approver, Policy, Purpose, Request, is_until_forgotten};
+use crate::policy::{Approval, Approver, KeyKind, Policy, Purpose, Request, is_until_forgotten};
 use crate::protocol::GnupgStatus;
 use crate::server::{ReadOffers, ReadPreferences};
 use km_pgp::store::{KeyEntry, KeyStore};
+use secrecy::SecretString;
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -315,10 +316,12 @@ impl Shared {
             approved.purpose == *purpose
                 && approved.host == host
                 && approved.program == from.program
+                && (approved.sha1 || !from.sha1)
                 && !approved.until.is_over()
         });
         Ok(Found {
             name: key.name.clone(),
+            kind: key.kind(),
             fingerprint: key.fingerprint.clone(),
             secret: key.secret.clone(),
             source: key.source.clone(),
@@ -351,16 +354,7 @@ impl Shared {
         let _turn = self.turn(from.caller).await?;
         // The answer to the question before may cover this one as well.
         let mut found = self.lookup(id, &purpose, &from)?;
-        let request = Request {
-            key: found.name.clone(),
-            fingerprint: found.fingerprint.clone(),
-            purpose: purpose.clone(),
-            host: found.host.clone(),
-            program: from.program.clone(),
-            forwarded: from.is_forwarded(),
-            remember: found.ask.time(),
-            card: None,
-        };
+        let request = found.request(&purpose, &from);
         let mut has_typed = false;
         if found.secret.is_none() {
             has_typed = self.unlock(&found, &request).await?;
@@ -378,19 +372,103 @@ impl Shared {
                 // Meanwhile, the agent may have been locked, or the time be over.
                 found = self.lookup(id, &purpose, &from)?;
             }
-            if let Some(until) = remember.and_then(Deadline::after) {
-                let approved = Approved {
-                    purpose,
-                    host: found.host,
-                    program: from.program,
-                    until,
-                };
-                self.state().remember(id, approved);
-            }
+            self.remember(id, purpose, found.host, &from, remember);
         }
         found
             .secret
             .ok_or_else(|| "the agent has just forgotten the key".to_owned())
+    }
+
+    /// Keeps a yes of the user for this long, if it holds for longer than once.
+    fn remember(
+        &self,
+        id: &[u8],
+        purpose: Purpose,
+        host: Option<String>,
+        from: &Origin<'_>,
+        time: Option<Duration>,
+    ) {
+        if let Some(until) = time.and_then(Deadline::after) {
+            let approved = Approved {
+                purpose,
+                host,
+                program: from.program.clone(),
+                sha1: from.sha1,
+                until,
+            };
+            self.state().remember(id, approved);
+        }
+    }
+
+    /// Finds a key for a program that forbids to ask the user, but can send the
+    /// passphrase itself. The right one shows that the user agrees, as typing it
+    /// does. For a card, `passphrase` never counts, since wrong ones would block
+    /// it.
+    pub async fn authorize_alone(
+        &self,
+        id: &[u8],
+        purpose: Purpose,
+        from: Origin<'_>,
+        passphrase: Option<SecretString>,
+    ) -> Result<Secret, Denied> {
+        let find = || {
+            let found = self.lookup(id, &purpose, &from);
+            found.map_err(|_| Denied::Refused)
+        };
+        let found = find()?;
+        if let (Some(secret), Question::None) = (&found.secret, found.ask) {
+            return Ok(secret.clone());
+        }
+        let source = found.source.clone().ok_or(Denied::Refused)?;
+        if matches!(source, Source::Card(_)) {
+            return Err(Denied::Refused);
+        }
+        // Without a passphrase, nothing shows that the user agrees.
+        let may_open_alone = !found.lapsed && found.ask == Question::None;
+        let request = found.request(&purpose, &from);
+        let (approver, known) = (Arc::clone(&self.approver), source.clone());
+        let store = KeyStore::new(self.openpgp.clone());
+        let absences = self.state().absences();
+        let work = move || {
+            let before = absences.load(Ordering::Relaxed);
+            let load = |passphrase: Option<&_>| {
+                keys::load(&source, &request.fingerprint, &store, None, passphrase)
+            };
+            // Any passphrase would open a key that has none.
+            let first = load(None);
+            let is_proof = first.is_err();
+            let loaded = match (first, &passphrase) {
+                (Ok(_), _) if !may_open_alone => return Err(Denied::Refused),
+                (Err(LoadError::Passphrase), Some(passphrase)) => {
+                    let loaded = load(Some(passphrase));
+                    approver.unlocked(&request, loaded.is_ok());
+                    loaded
+                }
+                (loaded, _) => loaded,
+            };
+            match loaded {
+                Ok(secret) => Ok((secret, before, is_proof)),
+                Err(LoadError::Passphrase) => Err(Denied::Passphrase),
+                Err(_) => Err(Denied::Refused),
+            }
+        };
+        let loaded = tokio::task::spawn_blocking(work).await;
+        let (secret, before, is_proof) = loaded.map_err(|_| Denied::Refused)??;
+        {
+            let mut state = self.state();
+            if state.absences().load(Ordering::Relaxed) != before {
+                return Err(Denied::Refused);
+            }
+            state.restore(&found.fingerprint, &known, &secret);
+        }
+        // Meanwhile, the agent may have been locked, or the key have new limits.
+        let found = find()?;
+        if found.ask != Question::None && !is_proof {
+            return Err(Denied::Refused);
+        }
+        let time = found.ask.time();
+        self.remember(id, purpose, found.host, &from, time);
+        found.secret.ok_or(Denied::Refused)
     }
 
     /// Reads a forgotten key again, for which the user types the passphrase.
@@ -465,6 +543,15 @@ fn refusal(approver: &dyn Approver, usual: &str) -> String {
     text.to_owned()
 }
 
+/// Why a program that forbids to ask the user gets no key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Denied {
+    /// The passphrase is missing or wrong.
+    Passphrase,
+    /// No passphrase would help.
+    Refused,
+}
+
 /// Where a request comes from.
 pub struct Origin<'a> {
     pub program: Option<String>,
@@ -474,6 +561,8 @@ pub struct Origin<'a> {
     pub data: &'a [u8],
     /// Whether it came through a socket for other computers.
     pub remote: bool,
+    /// Whether the signature will use SHA-1.
+    pub sha1: bool,
 }
 
 impl Origin<'_> {
@@ -504,6 +593,7 @@ impl Question {
 
 pub struct Found {
     pub name: String,
+    pub kind: KeyKind,
     pub fingerprint: String,
     /// `None` if the passphrase is needed first.
     pub secret: Option<Secret>,
@@ -513,4 +603,27 @@ pub struct Found {
     /// Name of the host to log in to, if the key is limited to some hosts.
     pub host: Option<String>,
     pub ask: Question,
+}
+
+impl Found {
+    /// What to ask the user about this key.
+    fn request(&self, purpose: &Purpose, from: &Origin<'_>) -> Request {
+        let file = match &self.source {
+            Some(Source::File(file)) => Some(file.display().to_string()),
+            _ => None,
+        };
+        Request {
+            key: self.name.clone(),
+            fingerprint: self.fingerprint.clone(),
+            purpose: purpose.clone(),
+            host: self.host.clone(),
+            program: from.program.clone(),
+            forwarded: from.is_forwarded(),
+            remember: self.ask.time(),
+            card: None,
+            kind: Some(self.kind),
+            file,
+            sha1: from.sha1,
+        }
+    }
 }

@@ -11,7 +11,7 @@ use crate::gnupg_setup;
 use crate::messages::{printable, shell_quote};
 use crate::prompt::{self, User};
 use crate::signing_setup::{
-    CAN_BE_SWAPPED, CANNOT_ASK, MISSES_LOCK, describe_key, describe_other, refuses_keys,
+    CAN_BE_SWAPPED, CANNOT_ASK, MISSES_LOCK, describe_key, describe_other, outdated, refuses_keys,
 };
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
@@ -20,6 +20,7 @@ use km_agent::client::{self, Ended};
 use km_agent::client::{Client, ClientError, HeldKey};
 use km_agent::policy::{Approval, Policy, is_until_forgotten};
 use km_agent::server::{Preferences, Setup};
+use km_core::outdated::Outdated;
 use km_core::settings::{Agent as AgentSettings, Settings};
 use km_pgp::message::works_here;
 use km_pgp::store::{KeyStore, SecretPart};
@@ -216,6 +217,8 @@ struct KeyRow<'a> {
     device: Option<&'a str>,
     /// SSH fingerprints of the subkeys of an OpenPGP key that log in.
     logs_in_with: &'a [String],
+    /// What the user should replace.
+    outdated: Option<Outdated>,
 }
 
 impl<'a> From<&'a HeldKey> for KeyRow<'a> {
@@ -238,6 +241,7 @@ impl<'a> From<&'a HeldKey> for KeyRow<'a> {
             waiting: key.waiting,
             device: key.device.as_deref(),
             logs_in_with: &key.logs_in_with,
+            outdated: outdated(key),
         }
     }
 }
@@ -295,6 +299,9 @@ fn status(socket: &Path, cx: &Context) -> Result<()> {
         }
         if let Some(certificate) = &key.certificate {
             let _ = writeln!(text, "  with the certificate `{}`", printable(certificate));
+        }
+        if let Some(outdated) = outdated(key) {
+            let _ = writeln!(text, "  {outdated}");
         }
     }
     for other in &status.others {

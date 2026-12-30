@@ -2,7 +2,7 @@
 
 use crate::cards::{CardKey, Cards};
 use crate::devices::{SecurityKey, TokenKey};
-use crate::policy::{Approval, CardPin, Policy, Purpose, is_until_forgotten};
+use crate::policy::{Approval, CardPin, KeyKind, Policy, Purpose, is_until_forgotten};
 use crate::protocol::{HeldKey, whole_seconds};
 use crate::server::Offer;
 use crate::wire::Identity;
@@ -15,13 +15,15 @@ use km_pgp::message::{MessageError, Opener, Signer, parts_for_packet, signing_pa
 use km_pgp::raw::{Part, RawKey, parts};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart, StoreError};
 use km_ssh::key::KeyError;
+use rsa::pkcs1v15::SigningKey as RsaSigningKey;
 use secrecy::SecretString;
-use signature::Signer as _;
+use sha1::Sha1;
+use signature::{SignatureEncoding as _, Signer as _};
 use ssh_agent_lib::error::AgentError;
-use ssh_agent_lib::proto::{PrivateKeyData, PublicCredential, SignRequest};
+use ssh_agent_lib::proto::{PrivateKeyData, PublicCredential, SignRequest, signature as flags};
 use ssh_key::private::{EcdsaKeypair, KeypairData, RsaKeypair};
 use ssh_key::public::{EcdsaPublicKey, KeyData};
-use ssh_key::{Certificate, HashAlg, PrivateKey, PublicKey, Signature};
+use ssh_key::{Algorithm, Certificate, HashAlg, PrivateKey, PublicKey, Signature};
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -267,6 +269,8 @@ pub struct Approved {
     pub purpose: Purpose,
     pub host: Option<String>,
     pub program: Option<String>,
+    /// Whether the question warned of a signature with SHA-1.
+    pub sha1: bool,
     pub until: Deadline,
 }
 
@@ -307,6 +311,8 @@ pub struct Held {
     pub lapsed: bool,
     /// Whether our own client added it, and so chose its limits.
     pub own: bool,
+    /// Whether it made a signature with SHA-1.
+    pub used_sha1: bool,
 }
 
 impl Held {
@@ -450,7 +456,15 @@ impl Held {
             .map(|provider| format!("the token of {provider}"))
     }
 
-    fn card(&self) -> Option<&str> {
+    pub const fn kind(&self) -> KeyKind {
+        if self.openpgp || self.login.is_some() {
+            KeyKind::OpenPgp
+        } else {
+            KeyKind::Ssh
+        }
+    }
+
+    pub fn card(&self) -> Option<&str> {
         match &self.source {
             Some(Source::Card(card)) => Some(card),
             _ => None,
@@ -527,6 +541,7 @@ impl Held {
             approved: Vec::new(),
             lapsed: self.lapsed,
             own: self.own,
+            used_sha1: self.used_sha1,
         })
     }
 
@@ -558,6 +573,7 @@ impl Held {
             approved: Vec::new(),
             lapsed: false,
             own: true,
+            used_sha1: false,
         }
     }
 
@@ -638,6 +654,7 @@ impl Held {
             opens: pgp.is_some_and(|key| key.opener.is_some()) || !self.opens.is_empty(),
             logs_in_with: Vec::new(),
             device: self.device(),
+            sha1: self.used_sha1,
         }
     }
 }
@@ -719,6 +736,7 @@ impl State {
                 purpose,
                 host: None,
                 program,
+                sha1: false,
                 until,
             };
             self.remember(&key.id.clone(), approved);
@@ -746,7 +764,10 @@ impl State {
             let mut others = all.iter_mut();
             let whole = others.find(|other| other.openpgp && other.fingerprint == key.fingerprint);
             match (whole, &key.login) {
-                (Some(whole), Some(login)) => whole.logs_in_with.push(login.clone()),
+                (Some(whole), Some(login)) => {
+                    whole.logs_in_with.push(login.clone());
+                    whole.sha1 |= key.used_sha1;
+                }
                 (Some(whole), None) => {
                     let part = key.describe();
                     // What is on a card there is not used here.
@@ -927,16 +948,32 @@ pub fn key_pair(private: PrivateKeyData, public: &KeyData) -> Option<KeypairData
     (KeyData::try_from(&pair).ok()? == *public).then_some(pair)
 }
 
+/// Whether a request to an SSH agent means a signature with SHA-1. That is so for
+/// an RSA key when the program names no other algorithm.
+pub fn asks_for_sha1(id: &[u8], flags: u32) -> bool {
+    let safe = flags::RSA_SHA2_256 | flags::RSA_SHA2_512;
+    let kind = crate::wire::string(&mut &*id).unwrap_or_default();
+    kind.starts_with(b"ssh-rsa") && flags & safe == 0
+}
+
+/// Proves to an old server who logs in. SHA-1 is broken, so this must sign nothing
+/// else.
+fn sign_with_sha1(key: &RsaKeypair, data: &[u8]) -> Result<Signature, ssh_key::Error> {
+    let signature = RsaSigningKey::<Sha1>::try_from(key)?.try_sign(data)?;
+    Signature::new(Algorithm::Rsa { hash: None }, signature.to_vec())
+}
+
+/// Signs for a program. The caller has made sure that a request for SHA-1 is one
+/// to log in.
 pub fn sign_ssh(key: &PrivateKey, request: &SignRequest) -> Result<Signature, AgentError> {
     let result = match key.key_data() {
         KeypairData::Rsa(key) => {
-            let hash = if request.flags & ssh_agent_lib::proto::signature::RSA_SHA2_512 != 0 {
+            let hash = if request.flags & flags::RSA_SHA2_512 != 0 {
                 HashAlg::Sha512
-            } else if request.flags & ssh_agent_lib::proto::signature::RSA_SHA2_256 != 0 {
+            } else if request.flags & flags::RSA_SHA2_256 != 0 {
                 HashAlg::Sha256
             } else {
-                // Would mean SHA-1, which is broken.
-                return Err(AgentError::Failure);
+                return sign_with_sha1(key, &request.data).map_err(AgentError::other);
             };
             (key, Some(hash)).try_sign(&request.data)
         }
@@ -1005,6 +1042,7 @@ mod tests {
             purpose: Purpose::OpenPgp,
             host: None,
             program: None,
+            sha1: false,
             until: Deadline::after(Duration::from_secs(60)).unwrap(),
         };
         let count = |state: &mut State| state.find(b"key").unwrap().approved.len();

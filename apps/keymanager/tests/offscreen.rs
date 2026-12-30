@@ -99,11 +99,11 @@ fn prompt_is_drawn_in_its_own_size() {
     let file = home.path().join("prompt.png");
     let mut command = isolated(home.path());
     command.args(["agent", "ask", "--render"]).arg(&file);
-    command.write_stdin(r#"{"Passphrase":"somebody"}"#);
+    command.write_stdin(r#"{"Passphrase":{"subject":"Ssh","key":"somebody"}}"#);
     command.assert().success();
     let picture = std::fs::read(file).unwrap();
     // The width comes first in the header, after 16 bytes.
-    assert_eq!(picture[16..20], 460_u32.to_be_bytes());
+    assert_eq!(picture[16..20], 540_u32.to_be_bytes());
 }
 
 #[test]

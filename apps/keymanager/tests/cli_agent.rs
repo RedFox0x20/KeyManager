@@ -18,6 +18,8 @@ use zbus::blocking::Connection;
 use zbus::zvariant::{OwnedFd, OwnedObjectPath, Value as Variant};
 
 const PATIENCE: Duration = Duration::from_secs(20);
+/// How the agent asks for the passphrase in a terminal.
+const QUESTION: &str = "Passphrase of the SSH key id: ";
 const OWN_SESSION: &str = "/org/freedesktop/login1/session/_31";
 const OTHER_SESSION: &str = "/org/freedesktop/login1/session/_32";
 const SESSION: &str = "org.freedesktop.login1.Session";
@@ -365,16 +367,16 @@ fn agent_asks_in_the_terminal_that_the_user_chose() {
     let home = home_with_forgotten_key();
     let sign = "ssh-keygen -Y sign -n git -f id.pub < pw > signature";
     // Nobody can be asked, and no terminal is taken without being told.
-    let (asked, _) = run_in_terminal(&home, &format!("! {sign}"), "Passphrase:");
+    let (asked, _) = run_in_terminal(&home, &format!("! {sign}"), QUESTION);
     assert!(!asked);
     let line = format!("$PROGRAM agent terminal && {sign}");
-    let (asked, shown) = run_in_terminal(&home, &line, "Passphrase:");
+    let (asked, shown) = run_in_terminal(&home, &line, QUESTION);
     assert!(asked, "{shown}");
     assert!(!shown.contains("secret"), "{shown}");
     assert_eq!(home.keys(), 1);
     // That terminal is gone by now.
     home.lock_and_wait();
-    let (asked, _) = run_in_terminal(&home, &format!("! {sign}"), "Passphrase:");
+    let (asked, _) = run_in_terminal(&home, &format!("! {sign}"), QUESTION);
     assert!(!asked);
 }
 
@@ -403,11 +405,11 @@ fn agent_does_not_ask_where_a_line_editor_reads() {
          ! KEYMANAGER_ASKPASS=1 KEYMANAGER_ASKPASS_TERMINAL=$(tty) $PROGRAM 'PIN of the key:' && \
          echo free && stty icanon && {sign}"
     );
-    let (asked, shown) = run_in_terminal(&home, &line, "Passphrase:");
+    let (asked, shown) = run_in_terminal(&home, &line, QUESTION);
     // The terminal is still the chosen one when the line editor has ended.
     assert!(asked, "{shown}");
     let (busy, _) = shown.split_once("free").unwrap();
-    assert!(!busy.contains("Passphrase:"), "{shown}");
+    assert!(!busy.contains(QUESTION), "{shown}");
     assert!(!busy.contains("PIN of the key:"), "{shown}");
 }
 
@@ -491,14 +493,14 @@ fn agent_asks_for_programs_elsewhere_in_a_terminal_that_waits() {
     let home = home_with_forgotten_key();
     let waiting = Waiting::start(&home);
     let program = sign(&home);
-    waiting.sees("Passphrase:");
+    waiting.sees(QUESTION);
     waiting.types("secret\n");
     assert!(signs(program));
 
     // Ctrl+C also ends a question that is still open.
     home.lock_and_wait();
     let program = sign(&home);
-    waiting.sees("Passphrase:");
+    waiting.sees(QUESTION);
     waiting.types("\x03");
     let shown = waiting.sees("no longer asks");
     assert!(!shown.contains("secret"), "{shown}");
@@ -524,7 +526,7 @@ fn terminal_that_waits_ends_only_its_own_choice() {
     first.types("\x03");
     first.sees("no longer asks");
     let program = sign(&home);
-    second.sees("Passphrase:");
+    second.sees(QUESTION);
     second.types("secret\n");
     assert!(signs(program));
 
@@ -545,18 +547,18 @@ fn question_ends_with_the_program_that_needs_the_key() {
     let home = home_with_forgotten_key();
     let waiting = Waiting::start(&home);
     let program = sign(&home);
-    waiting.sees("Passphrase:");
+    waiting.sees(QUESTION);
     // Waits for its turn behind the first one.
     let next = sign(&home);
     drop(program);
     let shown = waiting.sees("no longer needed");
     let (_, after) = shown.split_once("no longer needed").unwrap();
     // The next question may have come together with this.
-    if !after.contains("Passphrase:") {
-        waiting.sees("Passphrase:");
+    if !after.contains(QUESTION) {
+        waiting.sees(QUESTION);
     }
     waiting.types("guess\n");
-    waiting.sees("Wrong passphrase.");
+    waiting.sees("That was not the right passphrase.");
     waiting.types("secret\n");
     assert!(signs(next));
 
@@ -575,7 +577,7 @@ fn terminal_shows_what_is_typed_after_the_agent_ends_during_a_question() {
         return;
     }
     let ends_with_echo = |home: &Home, terminal: &Waiting| {
-        terminal.sees("Passphrase:");
+        terminal.sees(QUESTION);
         home.ok("agent stop");
         let modes = terminal.sees("end of modes");
         assert!(modes.contains(" echo "), "{modes}");
@@ -810,4 +812,60 @@ fn passphrase_for_git_is_asked_once_in_a_window() {
             assert!(signs_with(&home, None), "asked again: {other_version}");
         }
     }
+}
+
+/// Asks the agent directly, and returns its answer.
+fn ask_agent(home: &Home, message: &[u8]) -> Vec<u8> {
+    let socket = home.sandbox.path().join("run/agent.sock");
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    stream.write_all(&string(message)).unwrap();
+    let mut length = [0; 4];
+    stream.read_exact(&mut length).unwrap();
+    let mut answer = vec![0; usize::try_from(u32::from_be_bytes(length)).unwrap()];
+    stream.read_exact(&mut answer).unwrap();
+    answer
+}
+
+/// Bytes with their length in front, as in the SSH protocol.
+fn string(bytes: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(bytes.len()).unwrap().to_be_bytes();
+    [&length[..], bytes].concat()
+}
+
+#[test]
+fn login_with_sha1_leaves_a_warning() {
+    if !have_tools(&["dbus-daemon"]) {
+        return;
+    }
+    let home = Home::start("");
+    home.ok("ssh generate id --algorithm rsa4096 --no-passphrase");
+    home.ok("agent add id --approval always");
+    assert_eq!(home.status()["keys"][0]["outdated"], Value::Null);
+    // The list has the kind of message and the number of keys in front.
+    let listed = ask_agent(&home, &[11]);
+    let length = u32::from_be_bytes(listed[5..9].try_into().unwrap());
+    let key = &listed[9..][..usize::try_from(length).unwrap()];
+    let login = [
+        &string(&[1; 32])[..],
+        &[50],
+        &string(b"me"),
+        &string(b"ssh-connection"),
+        &string(b"publickey"),
+        &[1],
+        &string(b"ssh-rsa"),
+        &string(key),
+    ]
+    .concat();
+    // An old server accepts nothing else, which no flags stand for.
+    let request = [&[13][..], &string(key), &string(&login), &[0; 4]].concat();
+    assert_eq!(ask_agent(&home, &request)[0], 14);
+    assert_eq!(
+        home.status()["keys"][0]["outdated"]["urgency"],
+        Value::from("insecure")
+    );
+    let status = String::from_utf8(home.ok("agent status")).unwrap();
+    assert!(status.contains("WARNING: outdated"), "{status}");
+    let log = home.sandbox.path().join("data/activity.jsonl");
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(log.contains("SHA-1"), "{log}");
 }

@@ -133,6 +133,16 @@ impl Outdated {
             "Convert the file.",
         )
     }
+
+    /// A login to an SSH server that accepts only SHA-1 from RSA keys.
+    #[must_use]
+    pub fn sha1_login() -> Self {
+        Self::new(
+            Urgency::Insecure,
+            "An SSH server accepts this RSA key only with SHA-1, which is broken.",
+            "Update the server, or log in with an Ed25519 key.",
+        )
+    }
 }
 
 impl fmt::Display for Outdated {

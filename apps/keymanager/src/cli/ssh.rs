@@ -7,6 +7,7 @@ use crate::activity::{INSTALLED_SSH_KEY, LET_HOST_IN, record};
 use crate::agent_keys;
 use crate::messages::printable;
 use crate::own;
+use crate::prompt::Subject;
 use crate::rotation::user_files;
 use crate::ssh_keys;
 use anyhow::{Context as _, Result, bail};
@@ -360,7 +361,7 @@ fn ask_for(
     if !private.is_encrypted() {
         return Ok(None);
     }
-    let question = format!("Passphrase of the SSH key {}: ", printable(name));
+    let question = Subject::Ssh.passphrase_question(name);
     source.existing(&question, cx.batch).map(Some)
 }
 

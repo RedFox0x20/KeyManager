@@ -3,10 +3,13 @@
 //! Our own keys are used here, under the same rules as for SSH. Everything else
 //! goes to the real agent, which runs behind this one on a socket of its own.
 
-use crate::access::{Origin, Shared};
-use crate::assuan::{MOST_DATA, Refusal, data_lines, decode, read_line, split};
+use crate::access::{Caller, Denied, Origin, Shared};
+use crate::assuan::{
+    LONGEST_PASSPHRASE, MOST_DATA, Refusal, data_lines, decode, read_line, read_option,
+    read_secret_line, split,
+};
 use crate::destination::Bindings;
-use crate::keys::Secret;
+use crate::keys::{Held, Secret};
 use crate::policy::Purpose;
 use crate::protocol::GnupgStatus;
 use crate::server::{Peer, ServeError, peer};
@@ -15,6 +18,7 @@ use crate::socket::Socket;
 use km_pgp::raw::{Encrypted, Numbers, Part, with_sign};
 use km_pgp::remote::RawSignature;
 use km_platform::tools::background_command;
+use secrecy::SecretString;
 use std::collections::HashSet;
 use std::io;
 use std::os::fd::OwnedFd;
@@ -26,6 +30,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
+use zeroize::Zeroizing;
 
 /// Time for the real agent to start and to greet.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -185,6 +190,18 @@ struct Chosen {
     part: Part,
 }
 
+/// How a program wants the user to be asked, as with `gpg --pinentry-mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pinentry {
+    Ask,
+    /// Not at all, as if the user had refused.
+    Cancel,
+    /// Not at all, which is an error.
+    Error,
+    /// The program sends the passphrase itself.
+    Loopback,
+}
+
 struct Client {
     shared: Arc<Shared>,
     program: Option<String>,
@@ -196,6 +213,8 @@ struct Client {
     upstream: Option<Upstream>,
     chosen: Option<Chosen>,
     digest: Option<(u8, Vec<u8>)>,
+    /// As in the agent of `GnuPG`, this outlasts a `RESET`.
+    pinentry: Pinentry,
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
@@ -344,7 +363,12 @@ impl Client {
 
     async fn tell(&mut self, line: &[u8]) -> io::Result<()> {
         let upstream = self.upstream.as_mut().ok_or(io::ErrorKind::NotConnected)?;
-        upstream.output.write_all(&[line, b"\n"].concat()).await
+        // Written at once, so that no line waits for the rest of it. This can be a
+        // passphrase.
+        let mut whole = Zeroizing::new(Vec::with_capacity(line.len() + 1));
+        whole.extend_from_slice(line);
+        whole.push(b'\n');
+        upstream.output.write_all(&whole).await
     }
 
     /// Lets the real agent do it. Returns its last line, which is not passed on,
@@ -358,7 +382,13 @@ impl Client {
                 self.say(&answer).await?;
                 loop {
                     let gone = io::ErrorKind::UnexpectedEof;
-                    let line = read_line(&mut self.input).await?.ok_or(gone)?;
+                    // Anything else can be a passphrase.
+                    let line = if answer == b"INQUIRE CIPHERTEXT" {
+                        read_line(&mut self.input).await?.map(Zeroizing::new)
+                    } else {
+                        read_secret_line(&mut self.input).await?
+                    };
+                    let line = line.ok_or(gone)?;
                     self.tell(&line).await?;
                     if matches!(&line[..], b"END" | b"CAN") {
                         break;
@@ -391,9 +421,12 @@ impl Client {
     /// Our parts, with whether they work without the passphrase.
     fn parts(&self) -> Vec<(Chosen, bool)> {
         let can_ask = self.shared.approver.can_ask();
+        // The program can unlock those that have a passphrase, but no cards.
+        let sends = self.pinentry == Pinentry::Loopback;
+        let can_unlock = |key: &Held| can_ask || (sends && key.card().is_none());
         let state = self.shared.state();
         let keys = state.keys.iter().filter(|_| state.locked.is_none());
-        keys.filter(|key| key.secret.is_some() || can_ask)
+        keys.filter(|key| key.secret.is_some() || can_unlock(key))
             .flat_map(|key| {
                 key.parts.iter().map(|part| {
                     let id = key.id.clone();
@@ -472,17 +505,72 @@ impl Client {
         }
     }
 
-    /// Asks the user if necessary, like for SSH.
-    async fn authorize(&mut self, purpose: Purpose, data: &[u8]) -> Result<(Secret, Part), String> {
-        let chosen = self.chosen.as_ref().ok_or("no key was chosen")?;
-        let caller = Arc::default();
-        let from = Origin {
+    /// Asks the user if necessary, like for SSH, or the program if it wants that.
+    async fn authorize(
+        &mut self,
+        purpose: Purpose,
+        data: &[u8],
+    ) -> io::Result<Result<(Secret, Part), Refusal>> {
+        if self.pinentry == Pinentry::Ask {
+            return Ok(self.ask_user(purpose, data).await);
+        }
+        let denied = match self.try_alone(purpose.clone(), data, None).await {
+            Ok(found) => return Ok(Ok(found)),
+            Err(denied) => denied,
+        };
+        Ok(Err(match (self.pinentry, denied) {
+            (Pinentry::Loopback, Denied::Passphrase) => {
+                let passphrase = match self.inquire_passphrase().await? {
+                    Ok(passphrase) => passphrase,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                match self.try_alone(purpose, data, Some(passphrase)).await {
+                    Ok(found) => return Ok(Ok(found)),
+                    Err(Denied::Passphrase) => Refusal::BadPassphrase,
+                    Err(Denied::Refused) => Refusal::NoPinentry,
+                }
+            }
+            (Pinentry::Cancel, _) => Refusal::Canceled,
+            _ => Refusal::NoPinentry,
+        }))
+    }
+
+    /// Uses the key without a question to the user.
+    async fn try_alone(
+        &self,
+        purpose: Purpose,
+        data: &[u8],
+        passphrase: Option<SecretString>,
+    ) -> Result<(Secret, Part), Denied> {
+        let chosen = self.chosen.as_ref().ok_or(Denied::Refused)?;
+        let (caller, bindings) = (Arc::default(), Bindings::default());
+        let from = self.origin(&caller, &bindings, data);
+        let work = self
+            .shared
+            .authorize_alone(&chosen.id, purpose, from, passphrase);
+        Ok((work.await?, chosen.part.clone()))
+    }
+
+    fn origin<'a>(
+        &self,
+        caller: &'a Arc<Caller>,
+        bindings: &'a Bindings,
+        data: &'a [u8],
+    ) -> Origin<'a> {
+        Origin {
             program: self.program.clone(),
-            caller: &caller,
-            bindings: &Bindings::default(),
+            caller,
+            bindings,
             data,
             remote: self.extra,
-        };
+            sha1: false,
+        }
+    }
+
+    async fn ask_user(&mut self, purpose: Purpose, data: &[u8]) -> Result<(Secret, Part), Refusal> {
+        let chosen = self.chosen.as_ref().ok_or(Refusal::NoSecretKey)?;
+        let (caller, bindings) = (Arc::default(), Bindings::default());
+        let from = self.origin(&caller, &bindings, data);
         let input = &mut self.input;
         let gone = async {
             if input.fill_buf().await.is_ok_and(|more| !more.is_empty()) {
@@ -491,7 +579,8 @@ impl Client {
             }
         };
         let work = self.shared.authorize(&chosen.id, purpose, from);
-        let secret = self.shared.ask_for(&caller, work, gone).await?;
+        let secret = self.shared.ask_for(&caller, work, gone).await;
+        let secret = secret.map_err(|_| Refusal::Canceled)?;
         Ok((secret, chosen.part.clone()))
     }
 
@@ -499,8 +588,9 @@ impl Client {
         let Some((hash, digest)) = self.digest.clone() else {
             return self.refuse(Refusal::NoData).await;
         };
-        let Ok((secret, part)) = self.authorize(Purpose::OpenPgp, &digest).await else {
-            return self.refuse(Refusal::Canceled).await;
+        let (secret, part) = match self.authorize(Purpose::OpenPgp, &digest).await? {
+            Ok(found) => found,
+            Err(refusal) => return self.refuse(refusal).await,
         };
         let work = move || {
             let signature = match &secret {
@@ -537,6 +627,43 @@ impl Client {
         }
     }
 
+    /// Lets the program send the passphrase, which is erased after its use.
+    async fn inquire_passphrase(&mut self) -> io::Result<Result<SecretString, Refusal>> {
+        self.say(format!("S INQUIRE_MAXLEN {LONGEST_PASSPHRASE}").as_bytes())
+            .await?;
+        self.say(b"INQUIRE PASSPHRASE").await?;
+        // Growing would leave copies behind.
+        let mut answer = Zeroizing::new(Vec::with_capacity(LONGEST_PASSPHRASE));
+        let mut is_too_long = false;
+        loop {
+            let gone = io::ErrorKind::UnexpectedEof;
+            let line = read_secret_line(&mut self.input).await?.ok_or(gone)?;
+            match &line[..] {
+                b"END" => break,
+                b"CAN" => return Ok(Err(Refusal::Canceled)),
+                line => {
+                    let piece = line.strip_prefix(b"D ").unwrap_or_default();
+                    let piece = Zeroizing::new(decode(piece));
+                    // The rest is read all the same, or it would count as commands.
+                    is_too_long |= answer.len() + piece.len() > LONGEST_PASSPHRASE;
+                    if !is_too_long {
+                        answer.extend_from_slice(&piece);
+                    }
+                }
+            }
+        }
+        Ok(if is_too_long {
+            Err(Refusal::TooMuchData)
+        } else if answer.is_empty() {
+            Err(Refusal::NoPassphrase)
+        } else {
+            // Our keys have no passphrases in other encodings.
+            std::str::from_utf8(&answer)
+                .map(SecretString::from)
+                .map_err(|_| Refusal::BadPassphrase)
+        })
+    }
+
     async fn decrypt(&mut self, arguments: &[String]) -> io::Result<()> {
         if arguments.iter().any(|argument| argument.starts_with("--")) {
             return self.refuse(Refusal::NotSupported).await;
@@ -547,9 +674,10 @@ impl Client {
         let Some(encrypted) = read_encrypted(&data) else {
             return self.refuse(Refusal::BadData).await;
         };
-        let secret = self.authorize(Purpose::OpenPgpDecrypt, &data).await;
-        let Ok((secret, part)) = secret else {
-            return self.refuse(Refusal::Canceled).await;
+        let secret = self.authorize(Purpose::OpenPgpDecrypt, &data).await?;
+        let (secret, part) = match secret {
+            Ok(found) => found,
+            Err(refusal) => return self.refuse(refusal).await,
         };
         let is_rsa = matches!(encrypted, Encrypted::Rsa(_));
         let work = move || match &secret {
@@ -587,7 +715,8 @@ impl Client {
                     None => self.relay(line).await?,
                 }
             }
-            "RESET" | "OPTION" | "NOP" if self.upstream.is_none() => {
+            "OPTION" => self.option(line, &arguments).await?,
+            "RESET" | "NOP" if self.upstream.is_none() => {
                 self.reset(&command);
                 self.say(b"OK").await?;
             }
@@ -629,6 +758,44 @@ impl Client {
             _ => self.relay(line).await?,
         }
         Ok(true)
+    }
+
+    /// Remembers how to ask the user. The real agent needs to know it too, for its
+    /// own keys, and says no if its settings or the socket forbid it.
+    async fn option(&mut self, line: &[u8], arguments: &[String]) -> io::Result<()> {
+        let (name, value) = read_option(arguments);
+        let wanted = (name == "pinentry-mode").then(|| match &*value.to_ascii_lowercase() {
+            "ask" | "default" => Some(Pinentry::Ask),
+            "cancel" => Some(Pinentry::Cancel),
+            "error" => Some(Pinentry::Error),
+            "loopback" => Some(Pinentry::Loopback),
+            _ => None,
+        });
+        if self.upstream.is_some() {
+            let lines = self.ask_real(line, false).await?;
+            let is_fine = lines.last().is_some_and(|last| last.starts_with(b"OK"));
+            // Another computer must never send passphrases, whatever the real agent
+            // says.
+            if let Some(Some(mode)) = wanted
+                && is_fine
+                && !self.extra
+            {
+                self.pinentry = mode;
+            }
+            for line in lines {
+                self.say(&line).await?;
+            }
+            return Ok(());
+        }
+        match wanted {
+            Some(_) if self.extra => self.refuse(Refusal::Forbidden).await,
+            Some(None) => self.refuse(Refusal::InvalidValue).await,
+            Some(Some(mode)) => {
+                self.pinentry = mode;
+                self.say(b"OK").await
+            }
+            None => self.say(b"OK").await,
+        }
     }
 
     fn reset(&mut self, command: &str) {
@@ -761,6 +928,7 @@ impl Service {
                 upstream: None,
                 chosen: None,
                 digest: None,
+                pinentry: Pinentry::Ask,
             };
             let real = Arc::clone(real);
             tokio::spawn(async move {

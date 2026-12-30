@@ -9,7 +9,8 @@ use anyhow::bail;
 #[cfg(unix)]
 use anyhow::ensure;
 use anyhow::{Context as _, Result};
-use km_agent::policy::{Approver, CardPin, Purpose, Request, is_until_forgotten};
+use km_agent::policy::{Approver, CardPin, KeyKind, Purpose, Request, is_until_forgotten};
+use km_core::outdated::Outdated;
 use km_hardware::fido::ASKPASS_MARKER;
 use km_platform::paths::Paths;
 #[cfg(unix)]
@@ -18,8 +19,9 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::io::{IsTerminal, Write as _};
+use std::path::Path;
 #[cfg(unix)]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -32,7 +34,7 @@ pub enum Prompt {
     /// Whether a key may be used.
     Approve(Request),
     /// The passphrase of the key with this name.
-    Passphrase(String),
+    Passphrase { subject: Subject, key: String },
     /// The PIN of the card that has the key with this name.
     CardPin { key: String, card: CardPin },
     /// The passphrase of a key that the agent forgot, or the PIN of its card.
@@ -48,6 +50,30 @@ pub enum Prompt {
     /// Tells the user to touch the card that has this key. The agent closes the
     /// window.
     TouchCard(String),
+}
+
+#[cfg(feature = "gui")]
+impl Prompt {
+    /// The words for the window.
+    pub fn wording(&self) -> Wording {
+        match self {
+            Self::Approve(request) => Wording::approval(request),
+            Self::Unlock { request, wrong } => Wording::unlocking(request, *wrong),
+            Self::Passphrase { subject, key } => Wording::passphrase(*subject, key),
+            Self::CardPin { key, card } => Wording::card_pin(key, card),
+            Self::Pin(question) => Wording::security_key_pin(question),
+            Self::Touch(question) => Wording::touch(
+                Subject::SecurityKey,
+                "Your security key waits for a touch, to use an SSH key",
+                ("OpenSSH says", printable(question)),
+            ),
+            Self::TouchCard(key) => Wording::touch(
+                Subject::Card,
+                "Your card waits for a touch",
+                ("Key", printable(key)),
+            ),
+        }
+    }
 }
 
 /// Names the terminal in which OpenSSH asks for our agent.
@@ -183,23 +209,288 @@ fn ask_in_window(prompt: &Prompt, withdrawn: &AtomicBool) -> Result<Option<Vec<u
     wait_for_answer(open_window(prompt)?, withdrawn)
 }
 
-/// Describes a request in a sentence.
-pub fn question(request: &Request) -> String {
-    let program = request.program.as_deref().unwrap_or("A program");
-    let place = if request.forwarded {
-        " on another computer, through a forwarded connection,"
-    } else {
-        ""
+/// What a question is about. The user should recognise it at first glance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Subject {
+    Ssh,
+    OpenPgp,
+    Certificate,
+    /// An OpenPGP card.
+    Card,
+    /// A security key for SSH.
+    SecurityKey,
+}
+
+impl Subject {
+    /// The word that stands out in a question.
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Ssh | Self::SecurityKey => "SSH",
+            Self::OpenPgp => "OpenPGP",
+            Self::Certificate => "Certificate",
+            Self::Card => "Card",
+        }
+    }
+
+    /// What to call the key in a sentence.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Ssh => "SSH key",
+            Self::OpenPgp | Self::Card => "OpenPGP key",
+            Self::Certificate => "certificate",
+            Self::SecurityKey => "security key",
+        }
+    }
+
+    /// Of the key in this request. An older agent does not tell the kind, but what
+    /// the signature is for.
+    fn of(request: &Request) -> Self {
+        match (&request.card, request.kind, &request.purpose) {
+            (Some(_), _, _) => Self::Card,
+            (None, Some(KeyKind::OpenPgp), _)
+            | (None, None, Purpose::OpenPgp | Purpose::OpenPgpDecrypt) => Self::OpenPgp,
+            (None, Some(KeyKind::Ssh) | None, _) => Self::Ssh,
+        }
+    }
+
+    /// The label of the field for the passphrase of this key.
+    pub fn passphrase_label(self, key: &str) -> String {
+        format!("Passphrase of the {} {}", self.key(), printable(key))
+    }
+
+    /// The same before the cursor in a terminal.
+    pub fn passphrase_question(self, key: &str) -> String {
+        format!("{}: ", self.passphrase_label(key))
+    }
+}
+
+/// Name of the fingerprint among the facts of a question.
+pub const FINGERPRINT: &str = "Fingerprint";
+
+/// The words of a question, which are the same in a window and in a terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wording {
+    pub subject: Subject,
+    pub title: String,
+    /// What was wrong with the last answer.
+    pub mistake: Option<&'static str>,
+    /// What the key is needed for, as the most important line.
+    pub action: String,
+    /// More about the key and the program: a name and a value.
+    pub facts: Vec<(&'static str, String)>,
+    pub warning: Option<String>,
+    /// What to type, if anything.
+    pub field: String,
+    pub button: String,
+    /// Keeps the user from mistaking the question for another one.
+    pub note: Option<&'static str>,
+}
+
+/// What a signature is for, as a line of its own.
+fn describe_action(request: &Request) -> String {
+    let text = match (&request.purpose, &request.host) {
+        (Purpose::Login(user), Some(host)) => format!("Log in to {host} as {user}"),
+        // The name of the host is not known here, so nothing is claimed about it.
+        (Purpose::Login(user), None) => format!("Log in to an SSH server as {user}"),
+        (Purpose::Signature(name), _) if name == "git" => "Sign for git".to_owned(),
+        (Purpose::Signature(name), _) => format!("Make an SSH signature for `{name}`"),
+        (Purpose::OpenPgp, _) => "Make an OpenPGP signature".to_owned(),
+        (Purpose::OpenPgpDecrypt, _) => "Open an OpenPGP message".to_owned(),
+        (Purpose::Unknown, _) => "Sign data of an unknown kind".to_owned(),
     };
-    let purpose = match (&request.purpose, &request.host) {
-        (Purpose::Login(user), Some(host)) => format!("log in to {host} as {user}"),
-        (purpose, _) => purpose.to_string(),
-    };
-    format!(
-        "{}{place} wants to {}.",
-        printable(program),
-        printable(&purpose)
-    )
+    printable(&text)
+}
+
+/// Writes a path below the home directory in the short way.
+fn short_path(path: &str) -> String {
+    let paths = Paths::for_user().ok();
+    let rest = paths.and_then(|paths| {
+        let rest = Path::new(path).strip_prefix(paths.home()).ok()?;
+        Some(Path::new("~").join(rest).display().to_string())
+    });
+    printable(&rest.unwrap_or_else(|| path.to_owned()))
+}
+
+/// What to say when the passphrase of the key is needed.
+fn passphrase_note(subject: Subject, purpose: Option<&Purpose>) -> &'static str {
+    match (subject, purpose) {
+        (_, Some(Purpose::Login(_))) => {
+            "This is the passphrase of your key, not the password of the server."
+        }
+        (_, Some(Purpose::Signature(name))) if name == "git" => {
+            "This is the passphrase of your key, not the password of your git account."
+        }
+        (Subject::Certificate, _) => "This is the passphrase of the key of your certificate.",
+        _ => "This is the passphrase of your key, not your login password.",
+    }
+}
+
+impl Wording {
+    fn facts(request: &Request) -> Vec<(&'static str, String)> {
+        let mut facts = vec![("Key", printable(&request.key))];
+        if let Some(file) = &request.file {
+            facts.push(("File", short_path(file)));
+        }
+        facts.push((FINGERPRINT, request.fingerprint.clone()));
+        let program = request.program.as_deref().map(printable);
+        let program = program.unwrap_or_else(|| "a program without a known name".to_owned());
+        facts.push(("Asked by", program));
+        if request.forwarded {
+            let place = "another computer, through a forwarded connection";
+            facts.push(("From", place.to_owned()));
+        }
+        facts
+    }
+
+    /// The name of the file is what the user gave the key. Its comment can say
+    /// anything.
+    fn key_name(request: &Request) -> String {
+        let file = request.file.as_ref().map(Path::new);
+        let name = file.and_then(|file| Some(file.file_name()?.to_string_lossy()));
+        printable(&name.unwrap_or_else(|| request.key.as_str().into()))
+    }
+
+    fn warning(request: &Request) -> Option<String> {
+        request.sha1.then(|| Outdated::sha1_login().to_string())
+    }
+
+    /// Asks whether a key may be used.
+    pub fn approval(request: &Request) -> Self {
+        let subject = Subject::of(request);
+        Self {
+            subject,
+            title: format!("Allow the use of your {}?", subject.key()),
+            mistake: None,
+            action: describe_action(request),
+            facts: Self::facts(request),
+            warning: Self::warning(request),
+            field: String::new(),
+            button: format!("Allow {}", duration(request)),
+            note: Some(
+                "Any program can choose its name. Refuse if you did not just start something that \
+                 uses this key.",
+            ),
+        }
+    }
+
+    /// Asks for the passphrase or PIN of a key in the agent.
+    pub fn unlocking(request: &Request, wrong: bool) -> Self {
+        let mut words = match &request.card {
+            Some(card) => Self::card_pin(&request.key, card),
+            None => Self::passphrase(Subject::of(request), &Self::key_name(request)),
+        };
+        words.action = describe_action(request);
+        // The card comes last.
+        words.facts.splice(..0, Self::facts(request));
+        words.warning = Self::warning(request);
+        if request.card.is_none() {
+            words.note = Some(passphrase_note(words.subject, Some(&request.purpose)));
+        }
+        words.mistake = wrong.then_some(match request.card {
+            Some(_) => "That was not the right PIN.",
+            None => "That was not the right passphrase.",
+        });
+        words
+    }
+
+    /// Asks for the passphrase of a key that one of our programs needs.
+    pub fn passphrase(subject: Subject, key: &str) -> Self {
+        let kind = subject.key();
+        let name = printable(key);
+        let (title, action) = if subject == Subject::Certificate {
+            let title = "Passphrase of your certificate".to_owned();
+            (title, format!("Use the certificate {name}"))
+        } else {
+            let title = format!("{kind} passphrase");
+            (title, format!("Use the {kind} of {name}"))
+        };
+        Self {
+            subject,
+            title,
+            mistake: None,
+            action,
+            facts: Vec::new(),
+            warning: None,
+            field: subject.passphrase_label(key),
+            button: format!("Unlock {kind}"),
+            note: Some(passphrase_note(subject, None)),
+        }
+    }
+
+    /// Asks for the PIN of the card that has a key.
+    pub fn card_pin(key: &str, card: &CardPin) -> Self {
+        let name = printable(&card.name);
+        let left = km_hardware::card::tries(card.tries);
+        Self {
+            subject: Subject::Card,
+            title: "Card PIN".to_owned(),
+            mistake: None,
+            action: format!("Use the OpenPGP key of {}", printable(key)),
+            field: format!("PIN of the card {name}"),
+            facts: vec![("Card", format!("{name} ({left})"))],
+            warning: None,
+            button: "Unlock card".to_owned(),
+            note: Some("This is the user PIN of the card, not a passphrase or password."),
+        }
+    }
+
+    /// Asks for the PIN of a security key, with the words of OpenSSH.
+    #[cfg(feature = "gui")]
+    fn security_key_pin(question: &str) -> Self {
+        Self {
+            subject: Subject::SecurityKey,
+            title: "SSH security key PIN".to_owned(),
+            mistake: None,
+            action: "Use an SSH key on your security key".to_owned(),
+            facts: vec![("OpenSSH asks", printable(question))],
+            warning: None,
+            field: "PIN of the security key".to_owned(),
+            button: "Continue".to_owned(),
+            note: Some("After 8 wrong PINs in total, a security key blocks itself."),
+        }
+    }
+
+    /// Tells the user to touch a device.
+    #[cfg(feature = "gui")]
+    fn touch(subject: Subject, action: &str, fact: (&'static str, String)) -> Self {
+        let device = if subject == Subject::Card {
+            "card"
+        } else {
+            "security key"
+        };
+        Self {
+            subject,
+            title: format!("Touch your {device}"),
+            mistake: None,
+            action: action.to_owned(),
+            facts: vec![fact],
+            warning: None,
+            field: String::new(),
+            button: "Close".to_owned(),
+            note: Some("This window closes by itself after the touch."),
+        }
+    }
+
+    /// All but the last line of a question in a terminal.
+    fn in_terminal(&self) -> String {
+        // Seen at first glance, like the badge in the window.
+        let mut text = format!("\n[{}] {}\n", self.subject.badge(), self.title);
+        let mut add = |line: &str| {
+            text.push_str(line);
+            text.push('\n');
+        };
+        add(&format!("  {}", self.action));
+        for (name, value) in &self.facts {
+            add(&format!("  {name}: {value}"));
+        }
+        for line in [self.warning.as_deref(), self.mistake, self.note]
+            .into_iter()
+            .flatten()
+        {
+            add(line);
+        }
+        text
+    }
 }
 
 /// How long a yes holds, for the text of a question.
@@ -321,21 +612,9 @@ impl User {
         has_window().then_some(Place::Window)
     }
 
-    fn describe(request: &Request) -> String {
-        format!(
-            "\n{}\nKey: {}  {}\n",
-            question(request),
-            printable(&request.key),
-            request.fingerprint
-        )
-    }
-
     fn ask_to_approve(&self, request: &Request) -> Result<bool> {
-        let text = format!(
-            "{}Allow {}? [y/N] ",
-            Self::describe(request),
-            duration(request)
-        );
+        let words = Wording::approval(request);
+        let text = format!("{}{}? [y/N] ", words.in_terminal(), words.button);
         let is_yes = |answer: &str| matches!(answer.trim(), "y" | "Y" | "yes");
         match self.place() {
             None => Ok(false),
@@ -361,16 +640,8 @@ impl User {
     }
 
     fn ask_for_passphrase(&self, request: &Request, wrong: bool) -> Result<Option<SecretString>> {
-        let (secret, name) = match &request.card {
-            Some(card) => ("PIN", describe_pin(card)),
-            None => ("passphrase", "Passphrase".to_owned()),
-        };
-        let wrong_text = if wrong {
-            format!("Wrong {secret}.\n")
-        } else {
-            String::new()
-        };
-        let text = format!("{}{wrong_text}{name}: ", Self::describe(request));
+        let words = Wording::unlocking(request, wrong);
+        let text = format!("{}{}: ", words.in_terminal(), words.field);
         let answer = match self.place() {
             None => return Ok(None),
             Some(Place::Here) => Zeroizing::new(rpassword::prompt_password(text)?),
@@ -411,6 +682,9 @@ impl User {
 const REFUSED: &str = "Refused the use of a key";
 /// The same when there was nowhere to ask.
 const UNASKED: &str = "Refused the use of a key, since nobody could be asked";
+
+/// What the log says when a server accepts no better signature.
+const SIGNED_WITH_SHA1: &str = "Used an outdated SHA-1 signature";
 
 impl Approver for User {
     fn approve(&self, request: &Request) -> bool {
@@ -512,6 +786,11 @@ impl Approver for User {
         drop(lock(&self.chosen).take_if(is_same));
     }
 
+    fn signed_with_sha1(&self, key: &str, purpose: &Purpose) {
+        let subject = format!("{key}, to {purpose}");
+        crate::activity::record(&self.paths, SIGNED_WITH_SHA1, &subject);
+    }
+
     fn withdraw(&self) {
         self.open.withdraw();
     }
@@ -552,10 +831,12 @@ fn secret(text: &str, prompt: &Prompt) -> Result<Option<SecretString>> {
 }
 
 /// Asks for the passphrase of a key while standard input is in use.
-pub fn passphrase(name: &str) -> Result<SecretString> {
-    let name = printable(name);
-    let text = format!("Passphrase of {name}: ");
-    secret(&text, &Prompt::Passphrase(name.clone()))?.with_context(|| {
+pub fn passphrase(subject: Subject, name: &str) -> Result<SecretString> {
+    let text = subject.passphrase_question(name);
+    let key = printable(name);
+    let prompt = Prompt::Passphrase { subject, key };
+    secret(&text, &prompt)?.with_context(|| {
+        let name = printable(name);
         format!(
             "the key of {name} needs a passphrase, and there is nowhere to ask for it; add the \
              key to the agent first with `keymanager agent add`"
@@ -591,6 +872,110 @@ pub fn notice(text: &str) {
             let _ = writeln!(terminal, "{text}");
         }
         None => eprintln!("{text}"),
+    }
+}
+
+#[cfg(test)]
+mod wording_tests {
+    use super::*;
+
+    fn request(purpose: Purpose) -> Request {
+        Request {
+            key: "me@laptop".to_owned(),
+            fingerprint: "SHA256:abc".to_owned(),
+            purpose,
+            host: None,
+            program: Some("ssh".to_owned()),
+            forwarded: false,
+            remember: None,
+            card: None,
+            kind: Some(KeyKind::Ssh),
+            file: Some("/keys/id_work".to_owned()),
+            sha1: false,
+        }
+    }
+
+    fn login() -> Purpose {
+        Purpose::Login("me".to_owned())
+    }
+
+    #[test]
+    fn question_for_an_ssh_key_names_ssh_everywhere() {
+        let words = Wording::unlocking(&request(login()), false);
+        assert_eq!(words.title, "SSH key passphrase");
+        assert_eq!(words.field, "Passphrase of the SSH key id_work");
+        assert_eq!(words.button, "Unlock SSH key");
+        assert!(
+            words
+                .in_terminal()
+                .starts_with("\n[SSH] SSH key passphrase\n")
+        );
+        assert!(
+            words
+                .note
+                .unwrap()
+                .contains("not the password of the server")
+        );
+    }
+
+    #[test]
+    fn host_is_named_only_if_it_is_known() {
+        let mut request = request(login());
+        assert_eq!(describe_action(&request), "Log in to an SSH server as me");
+        request.host = Some("server.example.org".to_owned());
+        assert_eq!(
+            describe_action(&request),
+            "Log in to server.example.org as me"
+        );
+    }
+
+    #[test]
+    fn signing_for_git_is_no_login() {
+        let request = request(Purpose::Signature("git".to_owned()));
+        let words = Wording::unlocking(&request, false);
+        assert_eq!(words.action, "Sign for git");
+        assert!(!words.note.unwrap().contains("server"));
+        assert_eq!(words.title, "SSH key passphrase");
+    }
+
+    #[test]
+    fn openpgp_key_that_logs_in_is_not_called_an_ssh_key() {
+        let request = Request {
+            kind: Some(KeyKind::OpenPgp),
+            file: None,
+            ..request(login())
+        };
+        let words = Wording::unlocking(&request, false);
+        assert_eq!(words.title, "OpenPGP key passphrase");
+        assert_eq!(words.action, "Log in to an SSH server as me");
+    }
+
+    #[test]
+    fn question_of_an_older_agent_is_understood() {
+        let text = r#"{"Unlock":{"request":{"key":"Me","fingerprint":"AB","purpose":"open-pgp",
+            "program":null,"forwarded":false,"remember":null},"wrong":true}}"#;
+        let Prompt::Unlock { request, wrong } = serde_json::from_str(text).unwrap() else {
+            panic!("another question");
+        };
+        let words = Wording::unlocking(&request, wrong);
+        assert_eq!(words.title, "OpenPGP key passphrase");
+        assert!(words.mistake.is_some());
+        assert_eq!(words.warning, None);
+    }
+
+    #[test]
+    fn question_for_an_old_server_warns() {
+        let request = Request {
+            sha1: true,
+            ..request(login())
+        };
+        for words in [
+            Wording::approval(&request),
+            Wording::unlocking(&request, false),
+        ] {
+            let text = words.in_terminal();
+            assert!(text.contains("WARNING: outdated and insecure"), "{text}");
+        }
     }
 }
 

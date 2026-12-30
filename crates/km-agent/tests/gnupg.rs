@@ -28,6 +28,7 @@ use std::time::Duration;
 #[derive(Default)]
 struct User {
     refuses: AtomicBool,
+    absent: AtomicBool,
     unlocked: Mutex<Vec<Request>>,
     approved: Mutex<Vec<Request>>,
 }
@@ -49,7 +50,7 @@ impl Approver for User {
     }
 
     fn can_ask(&self) -> bool {
-        true
+        !self.absent.load(Ordering::SeqCst)
     }
 }
 
@@ -83,6 +84,33 @@ impl Agent {
 
     fn with_cards(prepare: impl FnOnce(&Sandbox) -> Option<ReadCards>) -> Self {
         Self::launch(prepare, Ok)
+    }
+
+    /// Starts it with a key on a card, of which `GnuPG` knows the public half.
+    fn with_card() -> (Self, String) {
+        use km_hardware::card::{self, CardAlgorithm, NewCardKey, OpenCard, Pin};
+        use km_hardware::simulation::SimulatedCards;
+
+        let mut id = String::new();
+        let agent = Agent::with_cards(|sandbox| {
+            let cards = SimulatedCards::new(&[1]);
+            let mut card = OpenCard::open(&cards, None).unwrap();
+            let new = NewCardKey {
+                user_id: "Me".to_owned(),
+                algorithm: CardAlgorithm::Curve25519,
+                replace: false,
+            };
+            let pin = |text: &str| Pin::new(SecretString::from(text));
+            let key = card.generate(&pin("12345678"), &pin("123456"), &new, &|| {});
+            let info = card.info().unwrap();
+            let store = KeyStore::new(sandbox.path().join("openpgp"));
+            let entry = card::store_generated(&info, &key.unwrap(), &store).unwrap();
+            id = entry.info.fingerprint;
+            Some(Box::new(move || Ok(Box::new(cards.clone()))))
+        });
+        let store = KeyStore::new(agent.sandbox.path().join("openpgp"));
+        agent.gpg("--import", store.export_public(&id).unwrap().as_ref());
+        (agent, id)
     }
 
     /// `change` can spoil the setup.
@@ -139,10 +167,14 @@ impl Agent {
 
     /// Creates a key in our store. `GnuPG` gets only the public half.
     fn generate(&self) -> String {
+        self.generate_with(Some("secret"))
+    }
+
+    fn generate_with(&self, passphrase: Option<&str>) -> String {
         let store = KeyStore::new(self.sandbox.path().join("openpgp"));
-        let passphrase = SecretString::from("secret");
+        let passphrase = passphrase.map(SecretString::from);
         let entry = store
-            .generate(PgpProfile::GnupgCompatible, "Me", None, Some(&passphrase))
+            .generate(PgpProfile::GnupgCompatible, "Me", None, passphrase.as_ref())
             .unwrap();
         let id = entry.info.fingerprint;
         let public = store.export_public(&id).unwrap();
@@ -176,6 +208,23 @@ impl Agent {
     fn decrypts(&self, key: &str) {
         let sealed = self.gpg(&format!("-r {key} -e"), b"secret text");
         assert_eq!(self.gpg("-d", &sealed), b"secret text");
+    }
+
+    /// Lets `gpg` send the passphrase itself, as scripts do. Returns what it
+    /// complained about if it failed.
+    fn with_passphrase(&self, passphrase: &str, arguments: &str) -> Result<Vec<u8>, String> {
+        let common = "--pinentry-mode loopback --passphrase-fd 0";
+        let output = self.run(&format!("{common} {arguments}"), passphrase.as_bytes());
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).into_owned())
+        }
+    }
+
+    /// How often the user was asked for anything.
+    fn questions(&self) -> usize {
+        self.unlocked() + self.user.approved.lock().unwrap().len()
     }
 
     fn unlocked(&self) -> usize {
@@ -231,6 +280,20 @@ impl Talk {
 
     fn send(&mut self, line: &[u8]) {
         let _ = self.0.get_mut().write_all(&[line, b"\n"].concat());
+    }
+
+    /// The same for a program that sends this passphrase when it has to.
+    fn ask_with(&mut self, passphrase: &[u8], line: &str) -> String {
+        self.send(line.as_bytes());
+        loop {
+            let line = self.line();
+            if line == "INQUIRE PASSPHRASE" {
+                self.send(&[b"D ", passphrase].concat());
+                self.send(b"END");
+            } else if line.is_empty() || line.starts_with("OK") || line.starts_with("ERR") {
+                return line;
+            }
+        }
     }
 
     /// The last line of the answer.
@@ -331,30 +394,10 @@ fn new_subkeys_work_without_starting_the_agent_again() {
 
 #[test]
 fn gpg_uses_a_card_through_us() {
-    use km_hardware::card::{self, CardAlgorithm, NewCardKey, OpenCard, Pin};
-    use km_hardware::simulation::SimulatedCards;
     if !have_tools(&TOOLS) {
         return;
     }
-    let mut id = String::new();
-    let agent = Agent::with_cards(|sandbox| {
-        let cards = SimulatedCards::new(&[1]);
-        let mut card = OpenCard::open(&cards, None).unwrap();
-        let new = NewCardKey {
-            user_id: "Me".to_owned(),
-            algorithm: CardAlgorithm::Curve25519,
-            replace: false,
-        };
-        let pin = |text: &str| Pin::new(SecretString::from(text));
-        let key = card.generate(&pin("12345678"), &pin("123456"), &new, &|| {});
-        let info = card.info().unwrap();
-        let store = KeyStore::new(sandbox.path().join("openpgp"));
-        let entry = card::store_generated(&info, &key.unwrap(), &store).unwrap();
-        id = entry.info.fingerprint;
-        Some(Box::new(move || Ok(Box::new(cards.clone()))))
-    });
-    let store = KeyStore::new(agent.sandbox.path().join("openpgp"));
-    agent.gpg("--import", store.export_public(&id).unwrap().as_ref());
+    let (agent, id) = Agent::with_card();
     agent.decrypts(&id);
     agent.signs(&id);
     assert_eq!(agent.unlocked(), 1);
@@ -625,4 +668,182 @@ fn nonsense_does_no_harm() {
     talk.send(&vec![b'A'; 100_000]);
     assert_eq!(talk.ask("NOP"), "");
     agent.signs(&id);
+}
+
+#[test]
+fn script_sends_the_passphrase_of_our_key() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let id = agent.generate();
+    agent.user.absent.store(true, Ordering::SeqCst);
+    agent.sandbox.write("message", "hello");
+    let sealed = agent.gpg(&format!("-r {id} -e"), b"secret text");
+    agent.sandbox.write("sealed", sealed);
+
+    let sign = format!("-u {id} -o signature -b message");
+    let refused = agent.with_passphrase("wrong", &sign).unwrap_err();
+    assert!(refused.contains("Bad passphrase"), "{refused}");
+    assert!(!refused.contains("cancel"), "{refused}");
+    agent.with_passphrase("secret", &sign).unwrap();
+    agent.gpg("--verify signature message", b"");
+    // The key is unlocked now, but nobody has agreed to this use of it.
+    let refused = agent.with_passphrase("wrong", "-d sealed").unwrap_err();
+    assert!(refused.contains("Bad passphrase"), "{refused}");
+    let opened = agent.with_passphrase("secret", "-d sealed").unwrap();
+    assert_eq!(opened, b"secret text");
+    // The first passphrase still counts as a yes.
+    agent.gpg(&sign, b"");
+    assert_eq!(agent.questions(), 0);
+}
+
+#[test]
+fn script_opens_a_message_with_a_locked_key() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let id = agent.generate();
+    let sealed = agent.gpg(&format!("-r {id} -e"), b"secret text");
+    agent.sandbox.write("sealed", sealed);
+    let refused = agent.with_passphrase("wrong", "-d sealed").unwrap_err();
+    assert!(refused.contains("Bad passphrase"), "{refused}");
+    let opened = agent.with_passphrase("secret", "-d sealed").unwrap();
+    assert_eq!(opened, b"secret text");
+    // Although someone is there to ask.
+    assert_eq!(agent.questions(), 0);
+}
+
+#[test]
+fn script_sends_the_passphrase_of_a_key_of_gnupg() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let create = "--quick-gen-key other default default never";
+    agent.with_passphrase("theirs", create).unwrap();
+    agent.sandbox.write("message", "hello");
+    let forget = || {
+        let mut kill = agent.sandbox.command("gpgconf");
+        let killed = kill.args(["--kill", "gpg-agent"]).status().unwrap();
+        assert!(killed.success());
+    };
+    // It remembers the passphrase of a new key.
+    forget();
+    let sign = "-u other -o signature -b message";
+    let refused = agent.with_passphrase("wrong", sign).unwrap_err();
+    assert!(refused.contains("Bad passphrase"), "{refused}");
+    agent.with_passphrase("theirs", sign).unwrap();
+    agent.gpg("--verify signature message", b"");
+}
+
+#[test]
+fn passphrase_does_not_replace_the_approval_of_a_key_without_one() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let id = agent.generate_with(None);
+    agent.sandbox.write("message", "hello");
+    let sign = format!("-u {id} -o signature -b message");
+    let refused = agent.with_passphrase("anything", &sign).unwrap_err();
+    assert!(refused.contains("No pinentry"), "{refused}");
+    assert_eq!(agent.questions(), 0);
+    let mut client = agent.client();
+    client.add_pgp(&id, None, Policy::default()).unwrap();
+    agent.with_passphrase("anything", &sign).unwrap();
+}
+
+#[test]
+fn way_to_ask_is_as_in_the_agent_of_gnupg() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let [sign, _] = keygrips(&agent.generate(), &agent);
+    agent.user.absent.store(true, Ordering::SeqCst);
+    let mut talk = Talk::start(&agent.socket);
+    let has_key = format!("HAVEKEY {sign}");
+    let choose = format!("SIGKEY {sign}");
+    assert!(talk.ask(&has_key).starts_with("ERR"));
+    assert!(talk.ask("OPTION pinentry-mode=bogus").starts_with("ERR"));
+    assert_eq!(talk.ask("OPTION pinentry-mode=loopback"), "OK");
+    // A program sends this between two uses of a key.
+    assert_eq!(talk.ask("RESET"), "OK");
+    assert_eq!(talk.ask(&has_key), "OK");
+    let info = talk.ask(&format!("KEYINFO {sign}"));
+    assert_eq!(info, "OK");
+    assert_eq!(talk.ask(&choose), "OK");
+    assert_eq!(talk.ask(DIGEST), "OK");
+    for (passphrase, code) in [
+        (&b"wrong"[..], "67108875"),
+        (b"", "67109041"),
+        (b"\xff", "67108875"),
+        (&[b'x'; 256], "67109137"),
+    ] {
+        let answer = talk.ask_with(passphrase, "PKSIGN");
+        assert!(answer.starts_with(&format!("ERR {code} ")), "{answer}");
+    }
+    // Written in several lines, and with a byte in another way.
+    talk.send(b"PKSIGN");
+    while talk.line() != "INQUIRE PASSPHRASE" {}
+    talk.send(b"D sec");
+    talk.send(b"D %72et");
+    assert_eq!(talk.ask("END"), "OK");
+    assert_eq!(agent.questions(), 0);
+}
+
+#[test]
+fn program_can_forbid_every_question() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let [sign, _] = keygrips(&agent.generate(), &agent);
+    let mut talk = Talk::start(&agent.socket);
+    assert_eq!(talk.ask(&format!("SIGKEY {sign}")), "OK");
+    assert_eq!(talk.ask(DIGEST), "OK");
+    for (mode, code) in [("cancel", "67108963"), ("error", "67108949")] {
+        assert_eq!(talk.ask(&format!("OPTION pinentry-mode={mode}")), "OK");
+        let answer = talk.ask("PKSIGN");
+        assert!(answer.starts_with(&format!("ERR {code} ")), "{answer}");
+    }
+    assert_eq!(agent.questions(), 0);
+    assert_eq!(talk.ask("OPTION pinentry-mode=ask"), "OK");
+    assert_eq!(talk.ask("PKSIGN"), "OK");
+    assert_eq!(agent.unlocked(), 1);
+}
+
+#[test]
+fn other_computers_cannot_send_a_passphrase() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let [sign, _] = keygrips(&agent.generate(), &agent);
+    let mut talk = Talk::start(&agent.extra);
+    let answer = talk.ask("OPTION pinentry-mode=loopback");
+    assert!(answer.contains("Forbidden"), "{answer}");
+    assert_eq!(talk.ask(&format!("SIGKEY {sign}")), "OK");
+    assert_eq!(talk.ask(DIGEST), "OK");
+    // The user is asked as always.
+    assert_eq!(talk.ask("PKSIGN"), "OK");
+    assert_eq!(agent.unlocked(), 1);
+}
+
+#[test]
+fn script_cannot_send_the_pin_of_a_card() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let (agent, id) = Agent::with_card();
+    agent.sandbox.write("message", "hello");
+    let sign = format!("-u {id} -o signature -b message");
+    let refused = agent.with_passphrase("123456", &sign).unwrap_err();
+    assert!(refused.contains("No pinentry"), "{refused}");
+    assert_eq!(agent.questions(), 0);
+    agent.gpg(&sign, b"");
+    // The card is unlocked, and this use of it was approved.
+    agent.with_passphrase("wrong", &sign).unwrap();
 }

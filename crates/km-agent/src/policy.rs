@@ -209,6 +209,16 @@ impl Policy {
     }
 }
 
+/// The kind of key that the user is asked about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeyKind {
+    /// An SSH key.
+    Ssh,
+    /// An OpenPGP key, even if one of its subkeys logs in over SSH.
+    OpenPgp,
+}
+
 /// A question for the user: may this program use this key?
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
@@ -233,6 +243,16 @@ pub struct Request {
     /// The card whose PIN is needed instead of a passphrase.
     #[serde(default)]
     pub card: Option<CardPin>,
+    /// The kind of key. An older agent does not tell it.
+    #[serde(default)]
+    pub kind: Option<KeyKind>,
+    /// The file of an SSH key, if it is known.
+    #[serde(default)]
+    pub file: Option<String>,
+    /// Whether the signature will use SHA-1, because an old server accepts
+    /// nothing else.
+    #[serde(default)]
+    pub sha1: bool,
 }
 
 /// A card that wants its PIN.
@@ -287,6 +307,9 @@ pub trait Approver: Send + Sync {
 
     /// Learns whether the answer to [`Self::passphrase`] was right.
     fn unlocked(&self, _request: &Request, _success: bool) {}
+
+    /// Learns that a key made a signature with SHA-1 for an old server.
+    fn signed_with_sha1(&self, _key: &str, _purpose: &Purpose) {}
 
     /// Ends the open question without an answer, because nobody waits for it any
     /// more.

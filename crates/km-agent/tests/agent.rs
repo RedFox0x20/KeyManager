@@ -36,6 +36,8 @@ struct User {
     /// Which passphrases were asked for, and whether the one before was wrong.
     unlocked: Mutex<Vec<(Request, bool)>>,
     absent: AtomicBool,
+    /// The names of keys that signed with SHA-1.
+    outdated: Mutex<Vec<String>>,
 }
 
 impl Approver for User {
@@ -48,6 +50,11 @@ impl Approver for User {
         self.unlocked.lock().unwrap().push((request.clone(), wrong));
         let mut types = self.types.lock().unwrap();
         (!types.is_empty()).then(|| types.remove(0).into())
+    }
+
+    fn signed_with_sha1(&self, key: &str, purpose: &Purpose) {
+        assert!(matches!(purpose, Purpose::Login(_)));
+        self.outdated.lock().unwrap().push(key.to_owned());
     }
 
     fn can_ask(&self) -> bool {
@@ -701,6 +708,93 @@ fn key_logs_in_only_when_that_is_its_purpose() {
     agent.client().remove(&asked[0].fingerprint).unwrap();
     agent.add(SshAlgorithm::default(), only("git"));
     assert!(!log_in(&agent, "", "echo welcome").status.success());
+}
+
+#[test]
+fn rsa_key_logs_in_to_a_server_that_knows_only_sha1() {
+    if !have_tools(&["ssh", "sshd"]) {
+        return;
+    }
+    let agent = Agent::start();
+    let accepts = format!(
+        "AuthorizedKeysFile {}/id.pub\nPubkeyAcceptedAlgorithms ssh-rsa",
+        agent.sandbox.path().display()
+    );
+    agent.user.agrees.store(true, Ordering::SeqCst);
+    agent.add(SshAlgorithm::Rsa4096, first(600));
+    let old = Server::start(&agent, &accepts, "echo welcome");
+    let options = "-o PubkeyAcceptedAlgorithms=ssh-rsa";
+    let is_told = || agent.client().status().unwrap().keys[0].sha1;
+    // A better signature does not count as outdated, and needs its own answer.
+    assert!(!old.log_in(&agent, "").status.success());
+    assert!(!is_told());
+    for _ in 0..2 {
+        let output = old.log_in(&agent, options);
+        assert_eq!(output.stdout, b"welcome\n", "{output:?}");
+    }
+    assert!(is_told());
+    assert_eq!(*agent.user.outdated.lock().unwrap(), ["laptop"; 2]);
+    let asked = agent.user.asked.lock().unwrap();
+    assert!(asked.last().unwrap().sha1);
+    assert_eq!(asked.iter().filter(|request| request.sha1).count(), 1);
+}
+
+/// The answer of the agent to a request for a signature by this key.
+fn ask_to_sign(agent: &Agent, key: &PrivateKey, data: &[u8], flags: u32) -> Vec<u8> {
+    use std::io::{Read as _, Write as _};
+    let mut message = vec![13];
+    for part in [&*key.public_key().to_bytes().unwrap(), data] {
+        message.extend(u32::try_from(part.len()).unwrap().to_be_bytes());
+        message.extend(part);
+    }
+    message.extend(flags.to_be_bytes());
+    let mut stream = std::os::unix::net::UnixStream::connect(agent.socket()).unwrap();
+    let length = u32::try_from(message.len()).unwrap().to_be_bytes();
+    stream.write_all(&[&length[..], &message].concat()).unwrap();
+    let mut length = [0; 4];
+    stream.read_exact(&mut length).unwrap();
+    let mut answer = vec![0; usize::try_from(u32::from_be_bytes(length)).unwrap()];
+    stream.read_exact(&mut answer).unwrap();
+    answer
+}
+
+#[test]
+fn sha1_is_used_for_nothing_but_logins() {
+    let agent = Agent::start();
+    let key = agent.add(SshAlgorithm::Rsa4096, Policy::default());
+    let encode = |parts: &[&[u8]]| {
+        let part = |part: &&[u8]| {
+            let length = u32::try_from(part.len()).unwrap().to_be_bytes();
+            [&length[..], part].concat()
+        };
+        parts.iter().flat_map(part).collect::<Vec<u8>>()
+    };
+    let login = [
+        encode(&[&[1; 32]]),
+        vec![50],
+        encode(&[b"me", b"ssh-connection", b"publickey"]),
+        vec![1],
+        encode(&[b"ssh-rsa", b"key"]),
+    ]
+    .concat();
+    let git = [
+        b"SSHSIG".to_vec(),
+        encode(&[b"git", b"", b"sha512", &[7; 64]]),
+    ]
+    .concat();
+    for (data, flags, signs) in [
+        (&login[..], 0, true),
+        (&login, 2, true),
+        // Not a value that OpenSSH ever sends.
+        (&login, 1, false),
+        (&git, 0, false),
+        (&git, 4, true),
+        (b"anything", 0, false),
+    ] {
+        let answer = ask_to_sign(&agent, &key, data, flags);
+        assert_eq!(answer[0] == 14, signs, "{flags} {data:?}");
+    }
+    assert_eq!(agent.user.outdated.lock().unwrap().len(), 1);
 }
 
 #[test]
