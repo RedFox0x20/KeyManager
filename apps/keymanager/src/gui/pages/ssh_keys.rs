@@ -8,7 +8,7 @@ use crate::activity::record;
 use crate::agent_keys::add_ssh_in_use;
 use crate::cards::describe_security_key;
 use crate::cli::ssh::delete_key;
-use crate::gui::browser::{Badge, Browser, Entry, Group, view_switch};
+use crate::gui::browser::{Badge, Browser, Entry, Group, Place, line, view_switch};
 use crate::gui::commands::Intent;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
@@ -202,28 +202,35 @@ impl SshKeys {
         }
         let view = shared.settings.lists.view;
         let mut browser = std::mem::take(&mut self.browser);
-        browser.show(ui, view, &groups, |ui, name| {
+        browser.show(ui, view, &groups, |ui, name, place| {
             if let Some(key) = list.keys.iter().find(|key| key.name == name) {
                 let old = list.warnings.get(name).map_or(&[][..], Vec::as_slice);
-                self.details(ui, key, old, shared);
+                if place == Place::Card {
+                    line(ui, RichText::new(&key.fingerprint).monospace());
+                    self.actions(ui, key, shared, place);
+                } else {
+                    self.details(ui, key, old, shared);
+                }
             } else if let Some(key) = list.unlisted.iter().find(|key| key.name == name) {
-                self.unlisted(ui, key);
+                self.unlisted(ui, key, place);
             }
         });
         self.browser = browser;
     }
 
     /// A key about which only the name is known.
-    fn unlisted(&mut self, ui: &mut Ui, key: &Unlisted) {
+    fn unlisted(&mut self, ui: &mut Ui, key: &Unlisted, place: Place) {
         if let Some(problem) = &key.problem {
             callout(ui, Tone::Error, problem);
             return;
         }
-        ui.label(
-            "This key is encrypted in an old format, and its public key file is missing. Convert \
-             it to use it here.",
-        );
-        warnings(ui, [&Outdated::key_file()]);
+        if place == Place::Details {
+            ui.label(
+                "This key is encrypted in an old format, and its public key file is missing. \
+                 Convert it to use it here.",
+            );
+            warnings(ui, [&Outdated::key_file()]);
+        }
         if convert_button(ui, &key.name) {
             self.dialog = Some(convert_dialog(&key.name, true));
         }
@@ -257,6 +264,11 @@ impl SshKeys {
             }
             PrivatePart::Missing | PrivatePart::Encrypted | PrivatePart::OldFormat { .. } => {}
         }
+        self.actions(ui, key, shared, Place::Details);
+    }
+
+    fn actions(&mut self, ui: &mut Ui, key: &KeyEntry, shared: &mut Shared, place: Place) {
+        let mut next = None;
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button(format!("{}  Copy public key", icon::COPY))
@@ -266,36 +278,15 @@ impl SshKeys {
                 shared.notices.success("Public key copied.");
             }
             if key.private.is_old() && convert_button(ui, &key.name) {
-                self.dialog = Some(convert_dialog(&key.name, key.private.is_encrypted()));
+                next = Some(convert_dialog(&key.name, key.private.is_encrypted()));
             }
-            if key.private.is_usable() {
-                if ui.button(format!("{}  Add to agent", icon::KEY)).clicked() {
-                    self.dialog = Some(Dialog::AddToAgent {
-                        key: key.clone(),
-                        passphrase: SecretInput::default(),
-                        minutes: 60,
-                    });
-                }
-                if ui
-                    .button(format!("{}  Change passphrase", icon::PASSWORD))
-                    .clicked()
-                {
-                    self.dialog = Some(Dialog::Passphrase {
-                        key: key.clone(),
-                        old: SecretInput::default(),
-                        new: SecretInput::default(),
-                        repeat: SecretInput::default(),
-                    });
-                }
-            }
-            if key.private != PrivatePart::Missing
-                && !own::is_own_ssh(&shared.paths, &key.fingerprint)
-                && ui
-                    .button(format!("{}  This is my key", icon::USER_CHECK))
-                    .on_hover_text("Signatures by your own keys count as trusted")
-                    .clicked()
-            {
-                self.dialog = Some(Dialog::Claim(key.clone()));
+            let is_usable = key.private.is_usable();
+            if is_usable && ui.button(format!("{}  Add to agent", icon::KEY)).clicked() {
+                next = Some(Dialog::AddToAgent {
+                    key: key.clone(),
+                    passphrase: SecretInput::default(),
+                    minutes: 60,
+                });
             }
             if ui
                 .button(format!("{}  Use for a host", icon::DESKTOP_TOWER))
@@ -304,14 +295,38 @@ impl SshKeys {
                 shared.key_for_host = Some(key.name.clone());
                 shared.requested = Some(Page::Hosts);
             }
-            if ui.button(format!("{}  Delete", icon::TRASH)).clicked() {
-                self.dialog = Some(Dialog::Delete {
+            if is_usable
+                && place
+                    .button(ui, true, icon::PASSWORD, "Change passphrase")
+                    .clicked()
+            {
+                next = Some(Dialog::Passphrase {
+                    key: key.clone(),
+                    old: SecretInput::default(),
+                    new: SecretInput::default(),
+                    repeat: SecretInput::default(),
+                });
+            }
+            if key.private != PrivatePart::Missing
+                && !own::is_own_ssh(&shared.paths, &key.fingerprint)
+                && place
+                    .button(ui, true, icon::USER_CHECK, "This is my key")
+                    .on_hover_text("Signatures by your own keys count as trusted")
+                    .clicked()
+            {
+                next = Some(Dialog::Claim(key.clone()));
+            }
+            if place.danger(ui, icon::TRASH, "Delete").clicked() {
+                next = Some(Dialog::Delete {
                     key: key.clone(),
                     target: key.link_target(),
                     typed: String::new(),
                 });
             }
         });
+        if next.is_some() {
+            self.dialog = next;
+        }
     }
 
     fn dialog(&mut self, ui: &Ui, shared: &Shared) {

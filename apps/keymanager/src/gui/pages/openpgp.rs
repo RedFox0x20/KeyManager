@@ -1,11 +1,11 @@
 //! OpenPGP keys: list, create, change, and exchange with others and GnuPG.
 
-use super::parts::{danger_button, danger_zone, facts, identifier, outdated_notes};
+use super::parts::{danger_zone, facts, identifier, outdated_notes};
 use super::{Page, Shared, finish_work};
 use crate::activity::record;
 use crate::contacts::in_groups;
 use crate::dates;
-use crate::gui::browser::{Badge, Browser, Entry, Group, view_switch};
+use crate::gui::browser::{Badge, Browser, Entry, Group, Place, view_switch};
 use crate::gui::commands::Intent;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
@@ -232,9 +232,12 @@ impl OpenPgp {
         }
         let view = shared.settings.lists.view;
         let mut browser = std::mem::take(&mut self.browser);
-        browser.show(ui, view, &groups, |ui, id| {
+        browser.show(ui, view, &groups, |ui, id, place| {
             if let Some(key) = listing.keys.iter().find(|key| key.info.fingerprint == id) {
-                self.details(ui, key, shared, places);
+                match place {
+                    Place::Card => self.card(ui, key, shared, places),
+                    Place::Details => self.details(ui, key, shared, places),
+                }
             }
         });
         self.browser = browser;
@@ -243,16 +246,35 @@ impl OpenPgp {
     fn details(&mut self, ui: &mut Ui, key: &KeyEntry, shared: &mut Shared, places: &Places) {
         about(ui, key);
         let next = [
-            share_buttons(ui, key, shared, places),
+            ui.horizontal_wrapped(|ui| share_buttons(ui, key, shared, places, Place::Details))
+                .inner,
             names(ui, key),
             dates_of(ui, key),
             subkeys(ui, key),
             secret_key(ui, key),
-            danger_buttons(ui, key),
+            danger_zone(ui, |ui| danger_buttons(ui, key, Place::Details)),
         ];
         if let Some(dialog) = next.into_iter().flatten().next() {
             self.dialog = Some(dialog);
         }
+    }
+
+    /// How long a key lasts, and the actions for the whole key. Those for its
+    /// names and subkeys are in the details.
+    fn card(&mut self, ui: &mut Ui, key: &KeyEntry, shared: &mut Shared, places: &Places) {
+        let end = dates::format_expiry(key.info.expires);
+        description(ui, format!("Expires: {end}"));
+        ui.horizontal_wrapped(|ui| {
+            let next = [
+                share_buttons(ui, key, shared, places, Place::Card),
+                expiry_button(ui, key, Place::Card),
+                secret_buttons(ui, key, Place::Card),
+                danger_buttons(ui, key, Place::Card),
+            ];
+            if let Some(dialog) = next.into_iter().flatten().next() {
+                self.dialog = Some(dialog);
+            }
+        });
     }
 
     fn dialog(&mut self, ui: &Ui, places: &Places) {
@@ -374,61 +396,57 @@ fn share_buttons(
     key: &KeyEntry,
     shared: &mut Shared,
     places: &Places,
+    place: Place,
 ) -> Option<Dialog> {
     let mut next = None;
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .button(format!("{}  Copy public key", icon::COPY))
-            .clicked()
-        {
-            match places.store.export_public(&key.info.fingerprint) {
-                Ok(text) => {
-                    ui.ctx().copy_text(text);
-                    shared.notices.success("Public key copied.");
-                }
-                Err(error) => shared.notices.error(error.to_string()),
+    if ui
+        .button(format!("{}  Copy public key", icon::COPY))
+        .clicked()
+    {
+        match places.store.export_public(&key.info.fingerprint) {
+            Ok(text) => {
+                ui.ctx().copy_text(text);
+                shared.notices.success("Public key copied.");
             }
+            Err(error) => shared.notices.error(error.to_string()),
         }
-        let logs_in = |subkey: &SubkeyInfo| subkey.authenticates && !subkey.revoked;
-        if key.info.subkeys.iter().any(logs_in)
-            && ui
-                .button(format!("{}  Copy for SSH", icon::COPY))
-                .on_hover_text("The line for authorized_keys on a server.")
-                .clicked()
-        {
-            match places.store.export_login(&key.info.fingerprint) {
-                Ok(text) => {
-                    ui.ctx().copy_text(text);
-                    shared.notices.success("Public key for SSH copied.");
-                }
-                Err(error) => shared.notices.error(error.to_string()),
+    }
+    let logs_in = |subkey: &SubkeyInfo| subkey.authenticates && !subkey.revoked;
+    if key.info.subkeys.iter().any(logs_in)
+        && place
+            .button(ui, true, icon::TERMINAL_WINDOW, "Copy for SSH")
+            .on_hover_text("The line for authorized_keys on a server.")
+            .clicked()
+    {
+        match places.store.export_login(&key.info.fingerprint) {
+            Ok(text) => {
+                ui.ctx().copy_text(text);
+                shared.notices.success("Public key for SSH copied.");
             }
+            Err(error) => shared.notices.error(error.to_string()),
         }
-        if ui
-            .button(format!("{}  Save to file", icon::FLOPPY_DISK))
-            .clicked()
-        {
-            next = Some(Dialog::Export {
-                key: key.clone(),
-                path: String::new(),
-                secret: false,
-            });
-        }
-        let to_gnupg = egui::Button::new(format!("{}  Copy to GnuPG", icon::EXPORT));
-        if ui
-            .add_enabled(key.info.version == 4, to_gnupg)
-            .on_disabled_hover_text(
-                "GnuPG 2.4 cannot use keys in the current OpenPGP format, which post-quantum \
-                 keys need.",
-            )
-            .clicked()
-        {
-            next = Some(Dialog::ToGnupg {
-                key: key.clone(),
-                secret: false,
-            });
-        }
-    });
+    }
+    let to_file = place.button(ui, true, icon::FLOPPY_DISK, "Save to file");
+    if to_file.clicked() {
+        next = Some(Dialog::Export {
+            key: key.clone(),
+            path: String::new(),
+            secret: false,
+        });
+    }
+    if place
+        .button(ui, key.info.version == 4, icon::EXPORT, "Copy to GnuPG")
+        .on_disabled_hover_text(
+            "GnuPG 2.4 cannot use keys in the current OpenPGP format, which post-quantum keys \
+             need.",
+        )
+        .clicked()
+    {
+        next = Some(Dialog::ToGnupg {
+            key: key.clone(),
+            secret: false,
+        });
+    }
     next
 }
 
@@ -495,9 +513,13 @@ fn dates_of(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
         ("Expires", dates::format_expiry(info.expires)),
     ];
     facts(ui, lines);
+    expiry_button(ui, key, Place::Details)
+}
+
+fn expiry_button(ui: &mut Ui, key: &KeyEntry, place: Place) -> Option<Dialog> {
     let clicked = can_change(key)
-        && ui
-            .button(format!("{}  Change expiry", icon::CALENDAR))
+        && place
+            .button(ui, true, icon::CALENDAR, "Change expiry")
             .clicked();
     let usual = || Change::Expiry(dates::DEFAULT_LIFETIME.to_owned());
     clicked.then(|| change_dialog(key, usual()))
@@ -571,49 +593,46 @@ fn secret_key(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
     if let Some(part) = parts.find(|part| part.fingerprint == key.info.fingerprint) {
         facts(ui, [("Card", part.card_name())]);
     }
-    let mut next = None;
-    ui.horizontal_wrapped(|ui| {
-        if !key.own
-            && ui
-                .button(format!("{}  This is my key", icon::USER_CHECK))
-                .on_hover_text("Signatures by your own keys count as trusted")
-                .clicked()
-        {
-            next = Some(Dialog::Claim(key.clone()));
-        }
-        if key.secret != SecretPart::Missing
-            && ui
-                .button(format!("{}  Change passphrase", icon::PASSWORD))
-                .clicked()
-        {
-            next = Some(Dialog::Passphrase {
-                key: key.clone(),
-                old: SecretInput::default(),
-                new: SecretInput::default(),
-                repeat: SecretInput::default(),
-            });
-        }
-    });
-    next
+    ui.horizontal_wrapped(|ui| secret_buttons(ui, key, Place::Details))
+        .inner
+}
+
+fn secret_buttons(ui: &mut Ui, key: &KeyEntry, place: Place) -> Option<Dialog> {
+    if key.has_secret()
+        && !key.own
+        && place
+            .button(ui, true, icon::USER_CHECK, "This is my key")
+            .on_hover_text("Signatures by your own keys count as trusted")
+            .clicked()
+    {
+        return Some(Dialog::Claim(key.clone()));
+    }
+    let clicked = key.secret != SecretPart::Missing
+        && place
+            .button(ui, true, icon::PASSWORD, "Change passphrase")
+            .clicked();
+    clicked.then(|| Dialog::Passphrase {
+        key: key.clone(),
+        old: SecretInput::default(),
+        new: SecretInput::default(),
+        repeat: SecretInput::default(),
+    })
 }
 
 /// Buttons for what cannot be undone. Returns the dialog to open.
-fn danger_buttons(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
-    danger_zone(ui, |ui| {
-        let revoke =
-            can_change(key) && danger_button(ui, format!("{}  Revoke", icon::PROHIBIT)).clicked();
-        if danger_button(ui, format!("{}  Delete", icon::TRASH)).clicked() {
-            return Some(Dialog::Delete {
-                key: key.clone(),
-                typed: String::new(),
-            });
-        }
-        let change = Change::Revoke {
-            reason: Reason::Unspecified,
-            message: String::new(),
-        };
-        revoke.then(|| change_dialog(key, change))
-    })
+fn danger_buttons(ui: &mut Ui, key: &KeyEntry, place: Place) -> Option<Dialog> {
+    let revoke = can_change(key) && place.danger(ui, icon::PROHIBIT, "Revoke").clicked();
+    if place.danger(ui, icon::TRASH, "Delete").clicked() {
+        return Some(Dialog::Delete {
+            key: key.clone(),
+            typed: String::new(),
+        });
+    }
+    let change = Change::Revoke {
+        reason: Reason::Unspecified,
+        message: String::new(),
+    };
+    revoke.then(|| change_dialog(key, change))
 }
 
 fn create_dialog(shared: &Shared) -> Dialog {

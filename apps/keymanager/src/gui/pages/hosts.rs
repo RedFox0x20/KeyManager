@@ -3,17 +3,19 @@
 mod setup;
 mod tailnet;
 
+use super::parts::facts;
 use super::ssh_keys::SshKeys;
 use super::{Page, Shared};
 use crate::cli::ssh::{client, explain};
-use crate::gui::browser::{Action, Browser, Entry, Group, view_switch};
+use crate::gui::browser::{Action, Browser, Entry, Group, Place, line, view_switch};
 use crate::gui::commands::Intent;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    callout, card, description, item_title, labelled, name_for_screen_readers, page_header,
-    primary_button, search_field, section_gap,
+    callout, card, description, description_text, item_title, labelled, name_for_screen_readers,
+    page_header, primary_button, search_field, section_gap,
 };
 use crate::gui::worker::Task;
+use crate::messages::printable;
 use crate::rotation::user_files;
 use egui::{ComboBox, RichText, ScrollArea, TextEdit, Ui};
 use egui_phosphor::regular as icon;
@@ -27,6 +29,8 @@ struct HostRow {
     id: String,
     name: String,
     target: String,
+    /// What else the configuration says, with a name for it.
+    about: Vec<(&'static str, String)>,
 }
 
 /// Identifies a host in the list. `earlier` counts those before it that have the
@@ -71,7 +75,13 @@ fn load(shared: &Shared) -> Result<Vec<HostRow>, String> {
                 let port = section.get("Port").map(|p| format!(":{p}"));
                 let address = section.get("HostName").unwrap_or(name);
                 let earlier = rows.iter().filter(|row| row.name == *name).count();
+                let about = [("Key", "IdentityFile"), ("Through", "ProxyJump")];
+                let about = about.into_iter().filter_map(|(title, option)| {
+                    let value = section.get(option)?;
+                    Some((title, printable(value)))
+                });
                 rows.push(HostRow {
+                    about: about.collect(),
                     id: host_id(name, earlier),
                     target: [user.as_deref(), Some(address), port.as_deref()]
                         .into_iter()
@@ -218,7 +228,7 @@ impl Hosts {
             }
         });
         let host = self.quick.trim().to_owned();
-        self.test_result(ui, &host);
+        self.test_result(ui, &host, Place::Details);
     }
 
     /// The list, with the details of one host.
@@ -254,11 +264,15 @@ impl Hosts {
         let (rows, listed) = (self.rows.take(), self.tailnet.listed.take());
         let hosts = rows.iter().flatten().flatten();
         let devices = listed.iter().flatten().flat_map(|listed| &listed.rows);
-        let clicked = browser.show(ui, view, &groups, |ui, id| {
-            if let Some(row) = hosts.clone().find(|row| row.id == id) {
-                self.host(ui, row, shared);
-            } else if let Some(row) = devices.clone().find(|row| row.id == id) {
-                self.device(ui, row, shared);
+        let clicked = browser.show(ui, view, &groups, |ui, id, place| {
+            let host = hosts.clone().find(|row| row.id == id);
+            let device = devices.clone().find(|row| row.id == id);
+            match (place, host, device) {
+                (Place::Card, Some(row), _) => self.host_card(ui, row, shared),
+                (Place::Card, None, Some(row)) => self.device_card(ui, row, shared),
+                (Place::Details, Some(row), _) => self.host(ui, row, shared),
+                (Place::Details, None, Some(row)) => self.device(ui, row, shared),
+                (_, None, None) => {}
             }
         });
         if let Some(id) = clicked {
@@ -294,9 +308,69 @@ impl Hosts {
 
     fn host(&mut self, ui: &mut Ui, row: &HostRow, shared: &mut Shared) {
         description(ui, &row.target);
+        facts(ui, row.about.iter().cloned());
         ui.horizontal_wrapped(|ui| self.connect_buttons(ui, &row.name, true, shared));
-        self.test_result(ui, &row.name);
+        self.test_result(ui, &row.name, Place::Details);
         self.key_section(ui, &row.name, shared);
+    }
+
+    fn host_card(&mut self, ui: &mut Ui, row: &HostRow, shared: &mut Shared) {
+        for (title, value) in &row.about {
+            line(ui, description_text(format!("{title}: {value}")));
+        }
+        ui.horizontal_wrapped(|ui| {
+            self.connect_buttons(ui, &row.name, true, shared);
+            self.key_menus(ui, &row.name, shared);
+        });
+        self.test_result(ui, &row.name, Place::Card);
+    }
+
+    /// Buttons of a card that install a key. There is no space to choose the key
+    /// first, so they ask for it if there are several.
+    fn key_menus(&mut self, ui: &mut Ui, host: &str, shared: &mut Shared) {
+        let Some(Ok(names)) = &self.keys else { return };
+        if names.is_empty() {
+            return;
+        }
+        // The user may have come here with a key.
+        let is_known = self.wants_host || names.len() == 1;
+        let mut chosen = None;
+        let install = format!("{}  Install key", icon::KEY);
+        let both_ways = icon::ARROWS_LEFT_RIGHT.to_owned();
+        for (label, name, both_ways) in [
+            (install, "Install key", false),
+            (both_ways, "Set up both ways", true),
+        ] {
+            let mut key = None;
+            let response = if is_known {
+                let response = ui.button(label);
+                key = response.clicked().then(|| self.key.clone());
+                response.on_hover_text(install_hint(&self.key, both_ways))
+            } else {
+                let menu = ui.menu_button(label, |ui| {
+                    description(ui, "Key to install");
+                    for name in names {
+                        if ui.button(name).clicked() {
+                            key = Some(name.clone());
+                        }
+                    }
+                });
+                let hint = install_hint("a key", both_ways);
+                menu.response.on_hover_text(hint)
+            };
+            name_for_screen_readers(&response, name);
+            chosen = chosen.or(key.map(|key| (key, both_ways)));
+        }
+        if let Some((key, both_ways)) = chosen {
+            self.install(&key, host, both_ways, shared);
+        }
+    }
+
+    fn install(&mut self, key: &str, host: &str, both_ways: bool, shared: &mut Shared) {
+        self.wants_host = false;
+        if let Err(error) = install_key(shared, key, host, None, both_ways) {
+            shared.notices.error(error);
+        }
     }
 
     fn connect_buttons(&mut self, ui: &mut Ui, host: &str, ready: bool, shared: &mut Shared) {
@@ -353,20 +427,15 @@ impl Hosts {
     fn key_buttons(&mut self, ui: &mut Ui, host: &str, shared: &mut Shared) {
         let install = ui
             .button(format!("{}  Install key", icon::KEY))
-            .on_hover_text(format!("Allow {} to log in to this account", self.key))
+            .on_hover_text(install_hint(&self.key, false))
             .clicked();
         let both_ways = ui
             .button(format!("{}  Set up both ways", icon::ARROWS_LEFT_RIGHT))
-            .on_hover_text(format!(
-                "Install {}, and let your account there log in to this computer",
-                self.key
-            ))
+            .on_hover_text(install_hint(&self.key, true))
             .clicked();
         if install || both_ways {
-            self.wants_host = false;
-            if let Err(error) = install_key(shared, &self.key, host, None, both_ways) {
-                shared.notices.error(error);
-            }
+            let key = self.key.clone();
+            self.install(&key, host, both_ways, shared);
         }
     }
 
@@ -379,7 +448,7 @@ impl Hosts {
         self.tests.insert(name, task);
     }
 
-    fn test_result(&mut self, ui: &mut Ui, host: &str) {
+    fn test_result(&mut self, ui: &mut Ui, host: &str, place: Place) {
         let Some(task) = self.tests.get_mut(host) else {
             return;
         };
@@ -393,12 +462,22 @@ impl Hosts {
             }
             Task::Failed => callout(ui, Tone::Error, "The test failed unexpectedly."),
             Task::Done(Err(error)) => callout(ui, Tone::Error, error),
-            Task::Done(Ok(report)) => show_report(ui, report),
+            Task::Done(Ok(report)) => show_report(ui, report, place),
         }
     }
 }
 
-fn show_report(ui: &mut Ui, report: &TestReport) {
+/// What a button does that installs a key.
+fn install_hint(key: &str, both_ways: bool) -> String {
+    if both_ways {
+        format!("Install {key}, and let your account there log in to this computer")
+    } else {
+        format!("Allow {key} to log in to this account")
+    }
+}
+
+/// Shows the result of a test. The messages of `ssh` are only in the details.
+fn show_report(ui: &mut Ui, report: &TestReport, place: Place) {
     let tone = match report.outcome {
         Outcome::Success => Tone::Good,
         Outcome::HostKeyProblem | Outcome::AuthenticationFailed => Tone::Warning,
@@ -413,7 +492,8 @@ fn show_report(ui: &mut Ui, report: &TestReport) {
         };
         description(ui, format!("Key exchange: {kex} ({kind})"));
     }
-    if report.outcome != Outcome::Success && !report.messages.is_empty() {
+    let has_messages = report.outcome != Outcome::Success && !report.messages.is_empty();
+    if has_messages && place == Place::Details {
         // Long messages must leave space for the list.
         ScrollArea::vertical()
             .id_salt("messages")

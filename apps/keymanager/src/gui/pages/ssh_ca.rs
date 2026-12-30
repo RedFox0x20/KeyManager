@@ -7,7 +7,7 @@ use crate::cli::ssh_ca::{
     Order, describe_damaged, details, end, find_key, look_up, setup_steps, state, usual_id,
     validity, withdraw,
 };
-use crate::gui::browser::{Badge, Browser, Entry, Group, view_switch};
+use crate::gui::browser::{Badge, Browser, Entry, Group, Place, view_switch};
 use crate::gui::commands::{Intent, Request as Started};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
@@ -406,16 +406,32 @@ impl SshCa {
         }
         let view = shared.settings.lists.view;
         let mut browser = std::mem::take(&mut self.browser);
-        browser.show(ui, view, &groups, |ui, id| {
+        browser.show(ui, view, &groups, |ui, id, place| {
             for loaded in &state.authorities {
                 let name = &loaded.authority.name;
                 if id == authority_id(name) {
-                    self.details(ui, loaded, &state.keys, shared);
+                    match place {
+                        Place::Card => {
+                            if let Some(text) = count(loaded) {
+                                description(ui, text);
+                            }
+                            self.actions(ui, &loaded.authority, &state.keys, place);
+                        }
+                        Place::Details => self.details(ui, loaded, &state.keys, shared),
+                    }
                     return;
                 }
                 let mut issued = loaded.certificates().iter();
                 if let Some(issued) = issued.find(|issued| id == issued_id(name, issued)) {
-                    self.issued(ui, name, issued, shared);
+                    match place {
+                        Place::Card => {
+                            ui.horizontal_wrapped(|ui| {
+                                copy_button(ui, &issued.certificate, shared);
+                                self.revoke_button(ui, name, issued, place);
+                            });
+                        }
+                        Place::Details => self.issued(ui, name, issued, shared),
+                    }
                     return;
                 }
             }
@@ -437,6 +453,29 @@ impl SshCa {
                         certificates.";
             callout(ui, Tone::Warning, text);
         }
+        self.actions(ui, authority, keys, Place::Details);
+        section_gap(ui);
+        item_title(ui, "Issued certificates");
+        match &loaded.issued {
+            Ok(issued) => {
+                if let Some(problem) = describe_damaged(&issued.damaged) {
+                    callout(ui, Tone::Warning, &printable(&sentence(&problem)));
+                }
+                if let Some(text) = count(loaded) {
+                    ui.label(text);
+                } else if issued.damaged.is_empty() {
+                    ui.label("None yet.");
+                }
+            }
+            Err(error) => callout(ui, Tone::Error, &printable(error)),
+        }
+        section_gap(ui);
+        egui::CollapsingHeader::new("Set up servers and users")
+            .id_salt(("ssh-ca-setup", &authority.name))
+            .show(ui, |ui| self.setup(ui, authority, shared));
+    }
+
+    fn actions(&mut self, ui: &mut Ui, authority: &Authority, keys: &[String], place: Place) {
         ui.horizontal_wrapped(|ui| {
             let kinds = [
                 (Kind::User, icon::USER, "Certificate for a person"),
@@ -448,8 +487,8 @@ impl SshCa {
                     self.dialog = Some(Dialog::Issue(Box::new(form)));
                 }
             }
-            let button = format!("{}  Change passphrase", icon::PASSWORD);
-            if ui.button(button).clicked() {
+            let button = place.button(ui, true, icon::PASSWORD, "Change passphrase");
+            if button.clicked() {
                 self.dialog = Some(Dialog::Passphrase {
                     authority: Box::new(authority.clone()),
                     old: SecretInput::default(),
@@ -457,33 +496,14 @@ impl SshCa {
                 });
             }
         });
-        section_gap(ui);
-        item_title(ui, "Issued certificates");
-        match &loaded.issued {
-            Ok(issued) => {
-                if let Some(problem) = describe_damaged(&issued.damaged) {
-                    callout(ui, Tone::Warning, &printable(&sentence(&problem)));
-                }
-                let all = &issued.certificates;
-                let valid = all
-                    .iter()
-                    .filter(|i| state(&i.certificate, i.revoked) == "valid");
-                if !all.is_empty() {
-                    ui.label(format!(
-                        "{} in the list, {} valid",
-                        all.len(),
-                        valid.count()
-                    ));
-                } else if issued.damaged.is_empty() {
-                    ui.label("None yet.");
-                }
-            }
-            Err(error) => callout(ui, Tone::Error, &printable(error)),
+    }
+
+    fn revoke_button(&mut self, ui: &mut Ui, authority: &str, issued: &Issued, place: Place) {
+        if is_useful(&issued.certificate, issued.revoked)
+            && place.danger(ui, icon::PROHIBIT, "Revoke").clicked()
+        {
+            self.dialog = Some(revocation(authority, &issued.certificate));
         }
-        section_gap(ui);
-        egui::CollapsingHeader::new("Set up servers and users")
-            .id_salt(("ssh-ca-setup", &authority.name))
-            .show(ui, |ui| self.setup(ui, authority, shared));
     }
 
     /// The details of a certificate that one of the authorities issued.
@@ -498,18 +518,13 @@ impl SshCa {
         if let Some(problem) = problem(certificate, issued.revoked) {
             callout(ui, problem.tone, &problem.explanation);
         }
-        if ui.button(format!("{}  Copy", icon::COPY)).clicked() {
-            ui.ctx().copy_text(certificate.text.clone());
-            shared.notices.success("Certificate copied.");
-        }
+        copy_button(ui, certificate, shared);
         section_gap(ui);
         show_details(ui, certificate, Some(authority));
         if is_useful(certificate, issued.revoked) {
             section_gap(ui);
             ui.separator();
-            if ui.button(format!("{}  Revoke", icon::PROHIBIT)).clicked() {
-                self.dialog = Some(revocation(authority, certificate));
-            }
+            self.revoke_button(ui, authority, issued, Place::Details);
         }
     }
 
@@ -699,6 +714,21 @@ fn show_details(ui: &mut Ui, certificate: &Certificate, authority: Option<&str>)
                 ui.end_row();
             }
         });
+}
+
+fn copy_button(ui: &mut Ui, certificate: &Certificate, shared: &mut Shared) {
+    if ui.button(format!("{}  Copy", icon::COPY)).clicked() {
+        ui.ctx().copy_text(certificate.text.clone());
+        shared.notices.success("Certificate copied.");
+    }
+}
+
+/// How many certificates an authority issued, if there are any.
+fn count(loaded: &Loaded) -> Option<String> {
+    let all = loaded.certificates();
+    let is_valid = |issued: &&Issued| state(&issued.certificate, issued.revoked) == "valid";
+    let valid = all.iter().filter(is_valid).count();
+    (!all.is_empty()).then(|| format!("{} issued, {valid} valid", all.len()))
 }
 
 fn revocation(authority: &str, certificate: &Certificate) -> Dialog {

@@ -5,6 +5,7 @@ use super::*;
 use egui::Role;
 use egui::accesskit::Action;
 use egui_kittest::kittest::NodeT;
+use km_core::settings::ListView;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
@@ -43,15 +44,21 @@ fn fill(dir: &tempfile::TempDir) {
     ] {
         run(line);
     }
-    #[cfg(feature = "offscreen")]
-    {
-        std::fs::write(work.join("pin"), "123456\n").unwrap();
-        std::fs::write(work.join("admin"), "12345678\n").unwrap();
-        crate::cards::simulate_for_tests(work.join("card.json"));
-        run("hardware pgp generate Carol --pin-file @pin --admin-pin-file @admin");
-    }
     let config = "Host server\n  HostName 127.0.0.1\n";
     std::fs::write(dir.path().join("ssh/config"), config).unwrap();
+}
+
+/// Adds a simulated card with a key. All tests share it, so only one can do this.
+#[cfg(feature = "offscreen")]
+fn fill_card(dir: &tempfile::TempDir) {
+    let work = dir.path().join("w");
+    std::fs::write(work.join("pin"), "123456\n").unwrap();
+    std::fs::write(work.join("admin"), "12345678\n").unwrap();
+    crate::cards::simulate_for_tests(work.join("card.json"));
+    let [pin, admin] = ["pin", "admin"].map(|name| work.join(name).display().to_string());
+    let words = ["hardware", "pgp", "generate", "Carol"];
+    let files = ["--pin-file", &pin, "--admin-pin-file", &admin];
+    crate::cli::run_for_test(&Paths::below(dir.path()), &[&words[..], &files].concat()).unwrap();
 }
 
 /// Draws until nothing changes any more. Some pages are never at rest, so the
@@ -135,8 +142,14 @@ fn has_dialog(harness: &Harness<'static, App>) -> bool {
 
 /// Clicks everything on a page once, also what appears on the way. Returns the
 /// problems, and the names of what was clicked.
-fn walk(dir: &tempfile::TempDir, page: Page, has_card: bool) -> (Vec<String>, BTreeSet<String>) {
+fn walk(
+    dir: &tempfile::TempDir,
+    page: Page,
+    view: ListView,
+    has_card: bool,
+) -> (Vec<String>, BTreeSet<String>) {
     let mut harness = harness(dir);
+    harness.state_mut().content.shared.settings.lists.view = view;
     let mut problems = BTreeSet::new();
     let mut seen = BTreeSet::new();
     open(&mut harness, page);
@@ -192,7 +205,7 @@ fn walk_all(dir: &tempfile::TempDir, has_card: bool) -> Vec<String> {
     let mut problems = Vec::new();
     let mut clicked = Vec::new();
     for &page in Page::ALL {
-        let (found, names) = walk(dir, page, has_card);
+        let (found, names) = walk(dir, page, ListView::List, has_card);
         problems.extend(found);
         clicked.extend(names);
     }
@@ -210,6 +223,8 @@ fn every_control_of_an_empty_home_has_a_name() {
 fn every_control_of_a_filled_home_has_a_name() {
     let dir = tempfile::tempdir().unwrap();
     fill(&dir);
+    #[cfg(feature = "offscreen")]
+    fill_card(&dir);
     let has_card = cfg!(feature = "offscreen");
     let clicked = walk_all(&dir, has_card);
     let count = clicked.len();
@@ -218,5 +233,26 @@ fn every_control_of_a_filled_home_has_a_name() {
     for name in ["New key on the card", "PINs", "Touch", "Factory reset"] {
         let found = clicked.iter().any(|label| label.ends_with(name));
         assert_eq!(found, has_card, "{name}");
+    }
+}
+
+/// The actions are on the cards there, some of them only as symbols.
+#[test]
+fn every_control_on_a_card_has_a_name() {
+    let dir = tempfile::tempdir().unwrap();
+    fill(&dir);
+    for (page, names) in [
+        (Page::SshKeys, &["Change passphrase", "Delete"][..]),
+        (Page::Hosts, &["server"]),
+        (Page::OpenPgp, &["Change expiry", "Revoke", "Delete"]),
+        (Page::Contacts, &["Remove person"]),
+        (Page::Certificates, &["Export", "Delete"]),
+        (Page::SshCa, &["Change passphrase"]),
+    ] {
+        let (problems, clicked) = walk(&dir, page, ListView::Grid, false);
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+        for &name in names {
+            assert!(clicked.contains(name), "{name} on {page:?}: {clicked:?}");
+        }
     }
 }

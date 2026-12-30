@@ -3,10 +3,10 @@
 
 use super::setup::Setup;
 use super::{Hosts, connect_action};
-use crate::gui::browser::{Badge, Entry};
+use crate::gui::browser::{Badge, Entry, Place, line};
 use crate::gui::pages::Shared;
 use crate::gui::theme::Tone;
-use crate::gui::widgets::{badge, callout, description, sentence};
+use crate::gui::widgets::{badge, callout, description, description_text, sentence};
 use crate::gui::worker::Task;
 use crate::messages::printable;
 use crate::rotation::user_files;
@@ -31,6 +31,12 @@ impl Row {
 
     fn can_connect(&self) -> bool {
         self.device.is_candidate()
+    }
+
+    /// Whether a key can be installed there. Tailscale SSH needs none, and without
+    /// an entry in the configuration, the user name is not known.
+    const fn takes_keys(&self) -> bool {
+        self.host.is_some() && !self.device.has_tailscale_ssh
     }
 
     fn badges(&self) -> Vec<Badge> {
@@ -199,21 +205,40 @@ impl Hosts {
             description(ui, TAILSCALE_SSH);
         }
         ui.horizontal_wrapped(|ui| {
-            self.connect_buttons(ui, row.target(), row.can_connect(), shared);
-            if row.host.is_none()
-                && ui
-                    .button(format!("{}  Set up", icon::PLUS))
-                    .on_hover_text(
-                        "Choose a user name and a key, and add it to your SSH configuration",
-                    )
-                    .clicked()
-            {
-                self.setup = Some(Setup::new(Some(device.clone()), &shared.paths));
+            self.device_buttons(ui, row, shared);
+        });
+        self.test_result(ui, row.target(), Place::Details);
+        if row.takes_keys() {
+            self.key_section(ui, row.target(), shared);
+        }
+    }
+
+    pub(super) fn device_card(&mut self, ui: &mut Ui, row: &Row, shared: &mut Shared) {
+        if let Some(host) = &row.host {
+            line(ui, description_text(format!("Configured as {host}")));
+        }
+        if row.device.is_mobile() {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            self.device_buttons(ui, row, shared);
+            if row.takes_keys() {
+                self.key_menus(ui, row.target(), shared);
             }
         });
-        self.test_result(ui, row.target());
-        if row.host.is_some() && !device.has_tailscale_ssh {
-            self.key_section(ui, row.target(), shared);
+        self.test_result(ui, row.target(), Place::Card);
+    }
+
+    fn device_buttons(&mut self, ui: &mut Ui, row: &Row, shared: &mut Shared) {
+        self.connect_buttons(ui, row.target(), row.can_connect(), shared);
+        let hint = "Choose a user name and a key, and add it to your SSH configuration";
+        if row.host.is_none()
+            && ui
+                .button(format!("{}  Set up", icon::PLUS))
+                .on_hover_text(hint)
+                .clicked()
+        {
+            self.setup = Some(Setup::new(Some(row.device.clone()), &shared.paths));
         }
     }
 }

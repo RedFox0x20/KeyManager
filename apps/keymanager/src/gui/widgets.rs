@@ -32,8 +32,13 @@ pub fn item_title(ui: &mut Ui, text: impl Into<String>) -> Response {
 
 /// Explanation or hint, which nobody has to read to use the page.
 pub fn description(ui: &mut Ui, text: impl Into<String>) -> Response {
+    ui.label(description_text(text))
+}
+
+/// Text that explains something, or says what matters less.
+pub fn description_text(text: impl Into<String>) -> RichText {
     let text = RichText::new(text).text_style(theme::description_style());
-    ui.label(text.weak())
+    text.weak()
 }
 
 /// Space between two sections, in addition to the usual one.

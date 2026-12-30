@@ -5,16 +5,17 @@ mod forms;
 mod list;
 mod order;
 
+use super::parts::danger_zone;
 use super::smime::{TrustQuestion, WeakChoice, stop_trusting, warning};
 use super::{Page, Shared, finish_work, parts};
 use crate::activity;
 use crate::certificates::{certificate_parts, is_due, report_lines, request_parts, sentence};
-use crate::gui::browser::{Browser, view_switch};
+use crate::gui::browser::{Browser, Place, line, view_switch};
 use crate::gui::commands::{Intent, Request};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, callout, card, description, dialog as dialog_window, follow_focus, item_title, loaded,
-    page_header, primary_button, search_field, section_gap, strength_badge,
+    Action, callout, card, description, description_text, dialog as dialog_window, follow_focus,
+    item_title, loaded, page_header, primary_button, search_field, section_gap, strength_badge,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable, printable_lines};
@@ -115,6 +116,9 @@ pub struct Certificates {
     search: String,
     browser: Browser,
     checked: Option<Checked>,
+    /// A certificate whose details should open, because a check started on its
+    /// card.
+    to_open: Option<String>,
     dialog: Option<Dialog>,
     work: Option<Work>,
     order: Option<Order>,
@@ -314,12 +318,38 @@ impl Certificates {
         }
         let view = shared.settings.lists.view;
         let mut browser = std::mem::take(&mut self.browser);
-        browser.show(ui, view, &groups, |ui, name| {
+        browser.show(ui, view, &groups, |ui, name, place| {
             if let Some(stored) = all.iter().find(|stored| stored.entry.name == name) {
-                self.details(ui, stored, all, shared, places);
+                match place {
+                    Place::Card => self.card(ui, stored, all, shared, places),
+                    Place::Details => self.details(ui, stored, all, shared, places),
+                }
             }
         });
+        if let Some(name) = self.to_open.take() {
+            browser.open(name);
+        }
         self.browser = browser;
+    }
+
+    /// Who issued it, and what can be done with it.
+    fn card(
+        &mut self,
+        ui: &mut Ui,
+        stored: &Stored,
+        all: &[Stored],
+        shared: &mut Shared,
+        places: &Places,
+    ) {
+        let info = stored.certificate.as_ref();
+        if let Some(info) = info.filter(|info| !info.self_signed) {
+            let text = format!("Issued by {}", printable(&info.issuer));
+            line(ui, description_text(text));
+        }
+        ui.horizontal_wrapped(|ui| {
+            self.actions(ui, stored, places, Place::Card);
+            self.removal(ui, stored, all, shared, places, Place::Card);
+        });
     }
 
     fn details(
@@ -339,7 +369,7 @@ impl Certificates {
             });
         }
         show_problems(ui, stored, all);
-        self.actions(ui, stored, places);
+        ui.horizontal_wrapped(|ui| self.actions(ui, stored, places, Place::Details));
         self.show_check(ui, &stored.entry.name, shared);
         if let Some(info) = &stored.certificate {
             let mut rest = certificate_parts(info);
@@ -359,7 +389,9 @@ impl Certificates {
         }
         show_order(ui, stored);
         self.show_trust(ui, stored, places);
-        self.removal(ui, stored, all, shared, places);
+        danger_zone(ui, |ui| {
+            self.removal(ui, stored, all, shared, places, Place::Details);
+        });
     }
 
     fn show_check(&mut self, ui: &mut Ui, name: &str, shared: &mut Shared) {
@@ -418,44 +450,49 @@ impl Certificates {
         }
     }
 
-    fn actions(&mut self, ui: &mut Ui, stored: &Stored, places: &Places) {
+    fn actions(&mut self, ui: &mut Ui, stored: &Stored, places: &Places, place: Place) {
         let mut next = None;
         let ctx = ui.ctx().clone();
-        ui.horizontal_wrapped(|ui| {
-            let mut button = |symbol, label| ui.button(format!("{symbol}  {label}")).clicked();
-            if stored.certificate.is_some() && button(icon::SEAL_CHECK, "Check") {
-                let accepted = self
-                    .checked
-                    .as_mut()
-                    .filter(|checked| checked.name == stored.entry.name)
-                    .map(|checked| checked.weak.take())
-                    .unwrap_or_default();
-                self.checked = Some(Checked::start(&ctx, stored, places, accepted));
+        let mut button = |symbol, label| ui.button(format!("{symbol}  {label}")).clicked();
+        if stored.certificate.is_some() && button(icon::SEAL_CHECK, "Check") {
+            let accepted = self
+                .checked
+                .as_mut()
+                .filter(|checked| checked.name == stored.entry.name)
+                .map(|checked| checked.weak.take())
+                .unwrap_or_default();
+            self.checked = Some(Checked::start(&ctx, stored, places, accepted));
+            // The result is too long for a card.
+            self.to_open = (place == Place::Card).then(|| stored.entry.name.clone());
+        }
+        if stored.order.is_some() && button(icon::ARROWS_CLOCKWISE, "Renew") {
+            self.order = Some(Order::renew(stored.clone()));
+        }
+        if stored.kind == Kind::Request && button(icon::DOWNLOAD_SIMPLE, "Add certificate") {
+            next = Some(Dialog::import(Some(stored.entry.name.clone()), None));
+        }
+        if stored.can_issue() {
+            if button(icon::STAMP, "Sign request") {
+                next = Some(Dialog::read_request(&stored.entry.name));
             }
-            if stored.order.is_some() && button(icon::ARROWS_CLOCKWISE, "Renew") {
-                self.order = Some(Order::renew(stored.clone()));
+            let list = place.button(ui, true, icon::LIST_CHECKS, "New revocation list");
+            if list.clicked() {
+                next = Some(Dialog::revocation_list(stored));
             }
-            if stored.kind == Kind::Request && button(icon::DOWNLOAD_SIMPLE, "Add certificate") {
-                next = Some(Dialog::import(Some(stored.entry.name.clone()), None));
-            }
-            if stored.can_issue() {
-                if button(icon::STAMP, "Sign request") {
-                    next = Some(Dialog::read_request(&stored.entry.name));
-                }
-                if button(icon::LIST_CHECKS, "New revocation list") {
-                    next = Some(Dialog::revocation_list(stored));
-                }
-            }
-            if stored.kind != Kind::Unreadable && button(icon::FLOPPY_DISK, "Export") {
-                next = Some(Dialog::export(stored));
-            }
-        });
+        }
+        if stored.kind != Kind::Unreadable
+            && place
+                .button(ui, true, icon::FLOPPY_DISK, "Export")
+                .clicked()
+        {
+            next = Some(Dialog::export(stored));
+        }
         if next.is_some() {
             self.dialog = next;
         }
     }
 
-    /// The actions that cannot be undone, apart from the others.
+    /// The actions that cannot be undone.
     fn removal(
         &mut self,
         ui: &mut Ui,
@@ -463,21 +500,17 @@ impl Certificates {
         all: &[Stored],
         shared: &mut Shared,
         places: &Places,
+        place: Place,
     ) {
-        section_gap(ui);
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            let mut button = |symbol, label| ui.button(format!("{symbol}  {label}")).clicked();
-            if is_revocable(stored, all) && button(icon::PROHIBIT, "Revoke") {
-                match revoke(stored, all, &places.store) {
-                    Ok(dialog) => self.dialog = Some(dialog),
-                    Err(error) => shared.notices.error(format!("{error:#}")),
-                }
+        if is_revocable(stored, all) && place.danger(ui, icon::PROHIBIT, "Revoke").clicked() {
+            match revoke(stored, all, &places.store) {
+                Ok(dialog) => self.dialog = Some(dialog),
+                Err(error) => shared.notices.error(format!("{error:#}")),
             }
-            if button(icon::TRASH, "Delete") {
-                self.dialog = Some(Dialog::delete(stored));
-            }
-        });
+        }
+        if place.danger(ui, icon::TRASH, "Delete").clicked() {
+            self.dialog = Some(Dialog::delete(stored));
+        }
     }
 
     fn dialog(&mut self, ui: &Ui, all: &[Stored], shared: &mut Shared, places: &Places) {

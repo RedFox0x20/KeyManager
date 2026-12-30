@@ -1,19 +1,19 @@
 //! Other people, their keys, and whom to trust.
 
-use super::parts::{FileField, danger_button, danger_zone, identifier};
+use super::parts::{FileField, danger_zone, identifier};
 use super::{Page, Shared, finish_work};
 use crate::contacts::{
     Candidate, Notice, Search, add, allow_signing, compare, export, grouped, is_allowed_signer,
     open_book, publish, read_candidates, remove, set_trust, warnings,
 };
 use crate::dates;
-use crate::gui::browser::{Badge, Browser, Entry, Group, view_switch};
+use crate::gui::browser::{Badge, Browser, Entry, Group, Place, line, view_switch};
 use crate::gui::commands::Intent;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    badge, buttons, callout, card, description, dialog as dialog_window, field_width, item_text,
-    item_title, labelled, loaded, page_header, primary_button, search_field, section_gap,
-    strength_badge, text_field,
+    badge, buttons, callout, card, description, description_text, dialog as dialog_window,
+    field_width, item_text, item_title, labelled, loaded, page_header, primary_button,
+    search_field, section_gap, strength_badge, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
@@ -88,7 +88,7 @@ fn load(paths: &Paths) -> Result<Listing> {
 
 /// Where to look for keys.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum Place {
+enum SearchIn {
     #[default]
     Directory,
     Keyserver,
@@ -97,7 +97,7 @@ enum Place {
     Forge,
 }
 
-impl Place {
+impl SearchIn {
     const ALL: [Self; 5] = [
         Self::Directory,
         Self::Keyserver,
@@ -126,7 +126,7 @@ impl Place {
 }
 
 struct FindForm {
-    place: Place,
+    place: SearchIn,
     query: String,
     server: String,
     running: Option<Task<Result<Vec<Candidate>, String>>>,
@@ -136,7 +136,7 @@ struct FindForm {
 impl FindForm {
     fn new() -> Self {
         Self {
-            place: Place::default(),
+            place: SearchIn::default(),
             query: String::new(),
             server: keyserver::DEFAULT.to_owned(),
             running: None,
@@ -150,12 +150,12 @@ impl FindForm {
             Ok(Search::Account(host.trim().parse()?, query.to_owned()))
         };
         match self.place {
-            Place::Directory if !query.contains('@') => bail!("Enter a mail address."),
-            Place::Directory => Search::new(query, None),
-            Place::Keyserver => Search::new(query, Some(self.server.parse()?)),
-            Place::GitHub => account(GITHUB),
-            Place::GitLab => account(GITLAB),
-            Place::Forge => account(&self.server),
+            SearchIn::Directory if !query.contains('@') => bail!("Enter a mail address."),
+            SearchIn::Directory => Search::new(query, None),
+            SearchIn::Keyserver => Search::new(query, Some(self.server.parse()?)),
+            SearchIn::GitHub => account(GITHUB),
+            SearchIn::GitLab => account(GITLAB),
+            SearchIn::Forge => account(&self.server),
         }
     }
 }
@@ -263,6 +263,9 @@ enum Step {
     Run(Work),
     Next(Box<Dialog>),
 }
+
+/// How many keys of a person are on the card. The details show all of them.
+const KEYS_ON_CARD: usize = 3;
 
 #[derive(Default)]
 pub struct Contacts {
@@ -435,10 +438,13 @@ impl Contacts {
         }
         let view = shared.settings.lists.view;
         let mut browser = std::mem::take(&mut self.browser);
-        browser.show(ui, view, &groups, |ui, name| {
+        browser.show(ui, view, &groups, |ui, name, place| {
             let mut people = listing.people.iter();
             if let Some(person) = people.find(|person| person.contact.name == name) {
-                self.details(ui, person, shared);
+                match place {
+                    Place::Card => self.card(ui, person, shared),
+                    Place::Details => self.details(ui, person, shared),
+                }
             }
         });
         self.browser = browser;
@@ -449,21 +455,7 @@ impl Contacts {
         if !contact.addresses.is_empty() {
             description(ui, printable(&contact.addresses.join(", ")));
         }
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(format!("{}  Add key", icon::PLUS)).clicked() {
-                self.dialog = Some(Dialog::import(Some(contact.name.clone()), None));
-            }
-            let copy = egui::Button::new(format!("{}  Copy public keys", icon::COPY));
-            if ui.add(copy).clicked() {
-                match export(&shared.paths, contact) {
-                    Ok(text) => {
-                        ui.ctx().copy_text(text);
-                        shared.notices.success("Public keys copied.");
-                    }
-                    Err(error) => shared.notices.error(format!("{error:#}")),
-                }
-            }
-        });
+        ui.horizontal_wrapped(|ui| self.buttons(ui, contact, shared));
         if person.keys.is_empty() {
             ui.label("There are no keys of this person yet.");
         }
@@ -471,8 +463,57 @@ impl Contacts {
             section_gap(ui);
             ui.push_id(&row.key.id, |ui| self.key(ui, contact, row, shared));
         }
-        let text = format!("{}  Remove person", icon::TRASH);
-        if danger_zone(ui, |ui| danger_button(ui, text).clicked()) {
+        danger_zone(ui, |ui| self.removal(ui, contact, Place::Details));
+    }
+
+    /// The first keys with their actions, and those for the person.
+    fn card(&mut self, ui: &mut Ui, person: &Person, shared: &mut Shared) {
+        let contact = &person.contact;
+        for row in person.keys.iter().take(KEYS_ON_CARD) {
+            ui.push_id(&row.key.id, |ui| {
+                let text = format!("{}  {}", row.key.kind.label(), grouped(&row.key));
+                line(ui, description_text(text));
+                ui.horizontal_wrapped(|ui| {
+                    let trust = trust_badge(row.key.trust);
+                    // With a single key, the person has the same one.
+                    if person.keys.len() > 1 {
+                        badge(ui, trust.tone, &trust.text).on_hover_text(trust.explanation);
+                    }
+                    self.key_buttons(ui, contact, row, shared, Place::Card);
+                });
+            });
+        }
+        let more = person.keys.len().saturating_sub(KEYS_ON_CARD);
+        if more > 0 {
+            description(ui, format!("and {more} more"));
+        }
+        ui.horizontal_wrapped(|ui| {
+            self.buttons(ui, contact, shared);
+            self.removal(ui, contact, Place::Card);
+        });
+    }
+
+    fn buttons(&mut self, ui: &mut Ui, contact: &Contact, shared: &mut Shared) {
+        if ui.button(format!("{}  Add key", icon::PLUS)).clicked() {
+            self.dialog = Some(Dialog::import(Some(contact.name.clone()), None));
+        }
+        let copy = egui::Button::new(format!("{}  Copy public keys", icon::COPY));
+        if ui.add(copy).clicked() {
+            match export(&shared.paths, contact) {
+                Ok(text) => {
+                    ui.ctx().copy_text(text);
+                    shared.notices.success("Public keys copied.");
+                }
+                Err(error) => shared.notices.error(format!("{error:#}")),
+            }
+        }
+    }
+
+    fn removal(&mut self, ui: &mut Ui, contact: &Contact, place: Place) {
+        if place
+            .danger(ui, icon::USER_MINUS, "Remove person")
+            .clicked()
+        {
             self.dialog = Some(Dialog::Remove {
                 name: contact.name.clone(),
                 key: None,
@@ -513,53 +554,64 @@ impl Contacts {
             );
             callout(ui, Tone::Error, &text);
         }
-        ui.horizontal_wrapped(|ui| {
-            let idle = self.work.is_none();
-            let can_allow = key.kind == Kind::Ssh && !row.allowed;
-            if key.trust != Trust::Verified || can_allow {
-                let label = if key.trust == Trust::Verified {
-                    format!("{}  Allow for git", icon::GIT_COMMIT)
-                } else {
-                    format!("{}  Verify", icon::SEAL_CHECK)
-                };
-                if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
-                    self.dialog = Some(Dialog::Trust {
-                        name: contact.name.clone(),
-                        has_address: !contact.addresses.is_empty(),
-                        key: key.clone(),
-                        confirmed: key.trust == Trust::Verified,
-                        sign: key.trust == Trust::Verified,
-                    });
-                }
-            }
-            let (label, trust) = match key.trust {
-                Trust::Unknown => (format!("{}  Reject", icon::PROHIBIT), Trust::Rejected),
-                Trust::Verified | Trust::Rejected => (
-                    format!("{}  Take decision back", icon::ARROW_COUNTER_CLOCKWISE),
-                    Trust::Unknown,
-                ),
+        ui.horizontal_wrapped(|ui| self.key_buttons(ui, contact, row, shared, Place::Details));
+    }
+
+    fn key_buttons(
+        &mut self,
+        ui: &mut Ui,
+        contact: &Contact,
+        row: &KeyRow,
+        shared: &Shared,
+        place: Place,
+    ) {
+        let key = &row.key;
+        let idle = self.work.is_none();
+        let can_allow = key.kind == Kind::Ssh && !row.allowed;
+        if key.trust != Trust::Verified || can_allow {
+            let label = if key.trust == Trust::Verified {
+                format!("{}  Allow for git", icon::GIT_COMMIT)
+            } else {
+                format!("{}  Verify", icon::SEAL_CHECK)
             };
             if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
-                let paths = shared.paths.clone();
-                let (name, id) = (contact.name.clone(), key.id.clone());
-                if let Step::Run(work) = run(ui, move || {
-                    set_trust(&paths, &name, &id, trust)?;
-                    Ok(match trust {
-                        Trust::Rejected => "Key rejected. Its signatures now show a warning.",
-                        _ => "The key counts as not verified again.",
-                    }
-                    .to_owned())
-                }) {
-                    self.work = Some(work);
-                }
-            }
-            if danger_button(ui, format!("{}  Remove key", icon::TRASH)).clicked() {
-                self.dialog = Some(Dialog::Remove {
+                self.dialog = Some(Dialog::Trust {
                     name: contact.name.clone(),
-                    key: Some(key.clone()),
+                    has_address: !contact.addresses.is_empty(),
+                    key: key.clone(),
+                    confirmed: key.trust == Trust::Verified,
+                    sign: key.trust == Trust::Verified,
                 });
             }
-        });
+        }
+        let (symbol, label, trust) = match key.trust {
+            Trust::Unknown => (icon::PROHIBIT, "Reject", Trust::Rejected),
+            Trust::Verified | Trust::Rejected => (
+                icon::ARROW_COUNTER_CLOCKWISE,
+                "Take decision back",
+                Trust::Unknown,
+            ),
+        };
+        if place.button(ui, idle, symbol, label).clicked() {
+            let paths = shared.paths.clone();
+            let (name, id) = (contact.name.clone(), key.id.clone());
+            if let Step::Run(work) = run(ui, move || {
+                set_trust(&paths, &name, &id, trust)?;
+                Ok(match trust {
+                    Trust::Rejected => "Key rejected. Its signatures now show a warning.",
+                    _ => "The key counts as not verified again.",
+                }
+                .to_owned())
+            }) {
+                self.work = Some(work);
+            }
+        }
+        if place.danger(ui, icon::TRASH, "Remove key").clicked() {
+            self.dialog = Some(Dialog::Remove {
+                name: contact.name.clone(),
+                key: Some(key.clone()),
+            });
+        }
     }
 
     fn dialog(&mut self, ui: &Ui, listing: &Listing, shared: &Shared) {
@@ -734,13 +786,13 @@ fn find(ui: &mut Ui, form: &mut FindForm, paths: &Paths) -> Step {
     labelled(ui, "What to look for", |ui| {
         let field = ComboBox::from_id_salt("place").selected_text(form.place.label());
         let field = field.width(field_width(ui)).show_ui(ui, |ui| {
-            for place in Place::ALL {
+            for place in SearchIn::ALL {
                 if ui
                     .selectable_value(&mut form.place, place, place.label())
                     .clicked()
                 {
                     form.server = match place {
-                        Place::Forge => String::new(),
+                        SearchIn::Forge => String::new(),
                         _ => keyserver::DEFAULT.to_owned(),
                     };
                 }
@@ -748,7 +800,7 @@ fn find(ui: &mut Ui, form: &mut FindForm, paths: &Paths) -> Step {
         });
         field.response
     });
-    if matches!(form.place, Place::Keyserver | Place::Forge) {
+    if matches!(form.place, SearchIn::Keyserver | SearchIn::Forge) {
         text_field(ui, "Server", &mut form.server, "git.example.org");
     }
     let (label, hint) = form.place.query();
