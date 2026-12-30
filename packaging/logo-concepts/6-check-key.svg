@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Key Manager: check mark key</title>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#22283c"/>
+  <g fill="none" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 36 24 48 40 28" stroke="#5e81f4"/>
+    <circle cx="45" cy="21.5" r="8" stroke="#fff"/>
+  </g>
+</svg>
