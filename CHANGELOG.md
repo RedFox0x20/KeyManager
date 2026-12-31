@@ -18,6 +18,8 @@ All changes that users can notice. The format is that of
 - `keymanager keys rotate` warns if git signs with the old key, and names the command to change it.
 - `keymanager backup restore --in-place --all` restores everything to its place.
 - When you remove a contact, the program says if git still accepts their keys.
+- `keymanager cert passwd` changes the passphrase of a certificate key.
+- `keymanager cert issue --replace` renews a certificate with your own authority.
 
 ### Changed
 
@@ -33,6 +35,8 @@ All changes that users can notice. The format is that of
   with `keymanager contacts add NAME --address ADDRESS`.
 - Signatures made with an SSH certificate are called not supported instead of wrong.
 - The SLH-DSA profile for OpenPGP keys is shown as hybrid, because its encryption is.
+- `tls check` also trusts the authorities that you trust, not only those of the system.
+- Messages with more than 32 signatures are refused.
 
 ### Fixed
 
@@ -58,6 +62,11 @@ All changes that users can notice. The format is that of
 - A private key that a restore replaces is kept as a copy.
 - The warning about a different key looks at all names on the key.
 - The activity log no longer loses an entry after one that was interrupted.
+- `tls check --crl` works for authorities of the system.
+- A renewed key and its certificate are saved together.
+- Certificates from public authorities: orders survive a lost connection, servers and hooks that
+  hang no longer block the program, an account that the server has lost is replaced, and
+  `cert acme renew` reports damaged orders instead of skipping them.
 
 ### Security
 
@@ -92,4 +101,6 @@ All changes that users can notice. The format is that of
 - Restoring an older backup no longer undoes what you revoked, distrusted or rejected since. This
   also applies to OpenPGP keys that you revoked and then deleted, and to importing them again.
 - After a restore, a new revocation list gets a higher number than all earlier ones.
+- `smime verify x.p7s` notices if the file `x` is something else than what was signed.
+- Imported authorities no longer issue certificates that their limits forbid.
 - The library that tells the agent about the locked screen has no known vulnerabilities any more.
