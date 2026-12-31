@@ -2,6 +2,7 @@
 #![deny(missing_docs)]
 
 pub mod acme;
+mod authorities;
 pub mod ca;
 pub mod chain;
 pub mod cms;
