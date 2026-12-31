@@ -33,6 +33,9 @@ pub enum Command {
         certificate: Option<String>,
         #[command(flatten)]
         place: Place,
+        /// Let git no longer sign by itself, and remove our programs from its options
+        #[arg(long, conflicts_with_all = ["ssh_key", "key", "certificate", "nix"])]
+        undo: bool,
         /// Write the change
         #[arg(long)]
         save: bool,
@@ -95,22 +98,11 @@ fn only_key(cx: &Context) -> Result<String> {
     }
 }
 
-fn setup(plan: &Plan, scope: &Scope, save: bool, nix: bool, cx: &Context) -> Result<()> {
-    if let Some(warning) = program_warning(plan) {
-        cx.message(&format!("warning: {warning}"));
-    }
-    if nix {
-        if let Some((file, line)) = &plan.signer {
-            cx.message(&format!(
-                "Also add this line to {}:\n{line}",
-                file.display()
-            ));
-        }
-        return cx.out.raw(to_home_manager(plan).as_bytes());
-    }
+/// Writes the change if the user wants that, and shows it.
+fn carry_out(plan: &Plan, scope: &Scope, action: &str, save: bool, cx: &Context) -> Result<()> {
     if save {
         crate::signing_setup::apply(&cx.paths, scope, plan)?;
-        record(&cx.paths, "Set up signing in git", &describe_scope(scope));
+        record(&cx.paths, action, &describe_scope(scope));
     }
     let row = PlanRow {
         changes: plan
@@ -125,11 +117,42 @@ fn setup(plan: &Plan, scope: &Scope, save: bool, nix: bool, cx: &Context) -> Res
         allowed_signer: plan.signer.as_ref().map(|(_, line)| line.as_str()),
         saved: save,
     };
-    cx.out.print(row, &plan.to_string())?;
+    cx.out.print(row, &plan.to_string())
+}
+
+const NOT_SAVED: &str = "Nothing was changed. Add --save to write this.";
+
+fn setup(plan: &Plan, scope: &Scope, save: bool, nix: bool, cx: &Context) -> Result<()> {
+    if let Some(warning) = program_warning(plan) {
+        cx.message(&format!("warning: {warning}"));
+    }
+    if nix {
+        if let Some((file, line)) = &plan.signer {
+            cx.message(&format!(
+                "Also add this line to {}:\n{line}",
+                file.display()
+            ));
+        }
+        return cx.out.raw(to_home_manager(plan).as_bytes());
+    }
+    carry_out(plan, scope, "Set up signing in git", save, cx)?;
     cx.message(match (plan.is_empty(), save) {
         (true, _) => "Git is set up already.",
         (false, true) => "Saved. Try it with `keymanager git test`.",
-        (false, false) => "Nothing was changed. Add --save to write this.",
+        (false, false) => NOT_SAVED,
+    });
+    Ok(())
+}
+
+fn undo(scope: &Scope, save: bool, cx: &Context) -> Result<()> {
+    let plan = git(&cx.paths).undo(scope)?;
+    carry_out(&plan, scope, "Ended signing in git", save, cx)?;
+    cx.message(match (plan.is_empty(), save) {
+        (true, _) => "There is nothing to remove.",
+        (false, true) => {
+            "Saved. The list of people whose SSH signatures git accepts stays as it is."
+        }
+        (false, false) => NOT_SAVED,
     });
     Ok(())
 }
@@ -155,12 +178,19 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             cx.out.print(row, &text)?;
         }
         Command::Setup {
+            place,
+            undo: true,
+            save,
+            ..
+        } => undo(&place.scope(), *save, cx)?,
+        Command::Setup {
             ssh_key,
             key,
             certificate,
             place,
             save,
             nix,
+            undo: false,
         } => {
             let scope = place.scope();
             let plan = match (ssh_key, key, certificate) {

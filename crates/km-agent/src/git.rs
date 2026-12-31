@@ -458,6 +458,45 @@ impl Git {
         Ok(found)
     }
 
+    /// Finds out what has to be removed so that git no longer signs by itself, nor
+    /// needs our programs. Only looks at the file that [`Self::apply`] changes. The
+    /// list of allowed signers stays, since it works without us.
+    ///
+    /// # Errors
+    /// Fails when git is missing or its configuration is broken.
+    pub fn undo(&self, scope: &Scope) -> Result<Plan, GitError> {
+        self.check(scope)?;
+        let get = |arguments: &[&str]| -> Result<Option<String>, GitError> {
+            let mut command = self.command(scope);
+            command.args(["config", place(scope)]).args(arguments);
+            answer(&command.output().map_err(GitError::Start)?)
+        };
+        let mut plan = Plan::default();
+        let mut remove = |name, is_ours: &dyn Fn(&str) -> bool| -> Result<(), GitError> {
+            if let Some(old) = get(&["--get", name])?
+                && is_ours(&old)
+            {
+                let (old, new) = (Some(old), None);
+                plan.changes.push(Change { name, old, new });
+            }
+            Ok(())
+        };
+        for name in ["commit.gpgsign", "tag.gpgsign"] {
+            // Without a "no", another file could switch it on.
+            let is_on = get(&["--type=bool", "--get", name]);
+            let is_on = is_on.is_ok_and(|value| value.as_deref() == Some("true"));
+            remove(name, &|_| is_on)?;
+        }
+        remove("gpg.format", &|_| true)?;
+        remove("user.signingkey", &|_| true)?;
+        for name in OPENPGP_PROGRAMS {
+            remove(name, &|old| is_program(old, GPG_PROGRAM))?;
+        }
+        remove("gpg.x509.program", &|old| is_program(old, GPGSM_PROGRAM))?;
+        remove("gpg.ssh.program", &|old| old == SSH_PROGRAM)?;
+        Ok(plan)
+    }
+
     /// The configuration file, if it cannot be changed.
     ///
     /// # Errors
@@ -946,6 +985,33 @@ mod tests {
             let found = plan.changes.iter().find(|c| c.name == "gpg.ssh.program");
             assert_eq!(found.and_then(|change| change.new.as_deref()), new, "{old}");
         }
+    }
+
+    #[test]
+    fn undo_removes_only_what_a_setup_wrote() {
+        if !km_testkit::have_tools(&["git"]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config");
+        let git = Git::new(Some(file.clone()));
+        let before = "[user]\n\temail = me@a.org\n[tag]\n\tgpgsign = false\n[gpg \"x509\"]\n\t\
+                      program = smimesign\n";
+        let ours = "[commit]\n\tgpgsign = true\n[gpg]\n\tformat = openpgp\n\tprogram = \
+                    /opt/km-gpg\n";
+        std::fs::write(&file, format!("{before}{ours}")).unwrap();
+        let plan = git.undo(&Scope::Global).unwrap();
+        assert_eq!(plan.changes.len(), 3, "{plan}");
+        git.apply(&Scope::Global, &plan).unwrap();
+        let left = std::fs::read_to_string(&file).unwrap();
+        assert!(left.starts_with(before), "{left}");
+        assert!(
+            !left.contains("km-gpg") && !left.contains("openpgp"),
+            "{left}"
+        );
+        assert!(git.undo(&Scope::Global).unwrap().is_empty());
+        // The same plan again finds nothing, which is no failure.
+        git.apply(&Scope::Global, &plan).unwrap();
     }
 
     #[test]

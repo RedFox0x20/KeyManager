@@ -289,6 +289,28 @@ fn setup_with_an_ssh_key_changes_nothing_before_it_is_saved() {
 }
 
 #[test]
+fn setup_can_be_undone() {
+    if !have_tools(&["git"]) {
+        return;
+    }
+    let home = Home::new();
+    home.ok("pgp generate Me --no-passphrase");
+    let read = || home.git("config --global --list");
+    let before = read();
+    home.ok("git setup --save");
+    let after = read();
+    let plan = home.json("git setup --undo");
+    assert_eq!(plan["changes"].as_array().unwrap().len(), 5, "{plan}");
+    assert!(plan["changes"][0]["new"].is_null(), "{plan}");
+    assert_eq!(read(), after);
+    home.ok("git setup --undo --save");
+    assert_eq!(read(), before);
+    assert!(home.commit().status.success());
+    let status = home.git("-C repository log -1 --format=%G?");
+    assert_eq!(status.trim(), "N");
+}
+
+#[test]
 fn place_of_an_appimage_is_not_saved() {
     if !have_tools(&["git"]) {
         return;
