@@ -239,6 +239,85 @@ pub fn is_part_here(key: &SignedSecretKey, part: &str) -> bool {
     edit::secret_packet(key, part).is_some()
 }
 
+/// An older copy of a key with what is known here, see [`update_older`].
+#[derive(Debug)]
+pub struct Updated {
+    /// The key as text.
+    pub text: zeroize::Zeroizing<String>,
+    /// Whether a secret part that is here, or its passphrase, is not in it.
+    pub replaces_secret: bool,
+}
+
+/// Adds what is known here to an older copy of the same key, for example one
+/// from a backup. Most of all, a revocation must not get lost. `here` are the files
+/// of the key, of which there can be two. The result is `None` if the older copy
+/// says nothing new.
+///
+/// The secret parts are those of the older copy, with its passphrase. Only if it
+/// lacks some of them, those that are here stay.
+///
+/// # Errors
+/// Fails when a file cannot be read or holds another key.
+pub fn update_older(older: &[u8], here: &[&[u8]]) -> Result<Option<Updated>, StoreError> {
+    let read = |data: &[u8]| {
+        let contents = transfer::read(data);
+        let key = contents.keys.into_iter().next();
+        key.ok_or_else(|| match contents.problems.into_iter().next() {
+            Some(problem) => StoreError::unreadable(problem),
+            None => StoreError::NothingToImport,
+        })
+    };
+    let id = |key: &PublicOrSecret| crate::info::hex(&to_public(key).primary_key);
+    let older = read(older)?;
+    let mut ours: Option<PublicOrSecret> = None;
+    for data in here {
+        let key = read(data)?;
+        if id(&key) != id(&older) {
+            return Err(StoreError::NotFound(id(&older)));
+        }
+        ours = Some(match ours {
+            Some(first) => merge(first, key)?.key,
+            None => key,
+        });
+    }
+    let Some(ours) = ours else {
+        return Err(StoreError::NothingToImport);
+    };
+    let merged = match merge(older.clone(), ours.clone()) {
+        // One key cannot have two passphrases, and each has a part that the other lacks.
+        Err(KeyError::MixedProtection) => {
+            let public = PublicOrSecret::Public(to_public(&ours));
+            merge(older, public)?
+        }
+        result => result?,
+    };
+    if merged.key == ours {
+        return Ok(None);
+    }
+    let text = merged.key.to_armored_string(ArmorOptions::default())?;
+    Ok(Some(Updated {
+        text: zeroize::Zeroizing::new(text),
+        replaces_secret: !has_same_secrets(&ours, &merged.key),
+    }))
+}
+
+/// Whether all secret parts of the first key are in the second one, with the same
+/// protection.
+fn has_same_secrets(first: &PublicOrSecret, second: &PublicOrSecret) -> bool {
+    let PublicOrSecret::Secret(first) = first else {
+        return true;
+    };
+    let PublicOrSecret::Secret(second) = second else {
+        return edit::secret_halves(first).next().is_none();
+    };
+    let mut subkeys = first.secret_subkeys.iter();
+    (!first.primary_key.is_here() || first.primary_key == second.primary_key)
+        && subkeys.all(|subkey| {
+            let mut others = second.secret_subkeys.iter();
+            !subkey.key.is_here() || others.any(|other| other.key == subkey.key)
+        })
+}
+
 /// Whether some secret parts have a passphrase and others have none.
 fn is_partly_open(key: &PublicOrSecret) -> bool {
     matches!(key, PublicOrSecret::Secret(key) if edit::has_locked(key) && edit::has_open(key))
@@ -1201,6 +1280,49 @@ mod tests {
         let revocation = std::fs::read(other.revocation_path(id(&key))).unwrap();
         let error = store.import(&revocation).unwrap_err();
         assert!(matches!(error, StoreError::UnknownRevocation), "{error}");
+    }
+
+    #[test]
+    fn older_copy_learns_what_is_known_here() {
+        let (_dir, store) = store();
+        let (old, new) = (secret("old"), secret("new"));
+        let key = store.generate(FAST, ME, None, Some(&old)).unwrap();
+        let id = id(&key);
+        let read = || std::fs::read(store.path(id, SECRET)).unwrap();
+        let older = read();
+        assert!(update_older(&older, &[&older]).unwrap().is_none());
+
+        // Only a revocation is new.
+        store
+            .revoke(id, Some(&old), Reason::Compromised, "lost")
+            .unwrap();
+        let revoked = read();
+        assert!(update_older(&older, &[&revoked]).unwrap().is_none());
+        // Here is just the public half, which knows of it.
+        let public = store.export_public(id).unwrap();
+        let updated = update_older(&older, &[public.as_bytes()]).unwrap();
+        let updated = updated.unwrap();
+        assert!(!updated.replaces_secret);
+        let state = |text: &str| {
+            let key = transfer::read(text.as_bytes()).keys.remove(0);
+            let entry = describe(&key).unwrap();
+            (entry.info.status(now()), entry.secret)
+        };
+        let expected = (Status::Revoked, SecretPart::Encrypted);
+        assert_eq!(state(&updated.text), expected);
+
+        // The passphrase is that of the older copy, and the other one would be lost.
+        store.change_passphrase(id, Some(&old), Some(&new)).unwrap();
+        let updated = update_older(&older, &[&read()]).unwrap().unwrap();
+        assert!(updated.replaces_secret);
+        assert_eq!(state(&updated.text), expected);
+        std::fs::write(store.path(id, SECRET), updated.text.as_bytes()).unwrap();
+        assert!(store.change_passphrase(id, Some(&old), Some(&new)).is_ok());
+
+        let other = store.generate(FAST, "Other", None, None).unwrap();
+        let other = store.export_public(&other.info.fingerprint).unwrap();
+        assert!(update_older(&older, &[other.as_bytes()]).is_err());
+        assert!(update_older(&older, &[b"damaged"]).is_err());
     }
 
     #[test]
