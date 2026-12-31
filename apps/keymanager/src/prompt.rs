@@ -62,12 +62,29 @@ pub struct KeyUse {
     pub purpose: Purpose,
 }
 
+/// How much of a long name is shown, from its start and from its end.
+const SHOWN: (usize, usize) = (90, 40);
+
+/// A name for a question. Others can choose it, and a long one could push the rest
+/// of the question out of sight, so its middle is left out.
+fn short(name: &str) -> String {
+    let name = printable(name);
+    let (start, end) = SHOWN;
+    let length = name.chars().count();
+    let Some(missing @ 1..) = length.checked_sub(start + end) else {
+        return name;
+    };
+    let first: String = name.chars().take(start).collect();
+    let last: String = name.chars().skip(length - end).collect();
+    format!("{first} [{missing} more characters] {last}")
+}
+
 #[cfg(feature = "gui")]
 impl KeyUse {
     fn facts(&self) -> Vec<(&'static str, String)> {
         vec![
-            ("Key", printable(&self.name)),
-            (FINGERPRINT, printable(&self.fingerprint)),
+            ("Key", short(&self.name)),
+            (FINGERPRINT, short(&self.fingerprint)),
         ]
     }
 }
@@ -85,12 +102,12 @@ impl Prompt {
             Self::Touch(question) => Wording::touch(
                 Subject::SecurityKey,
                 "Your security key waits for a touch, to use an SSH key",
-                ("OpenSSH says", printable(question)),
+                ("OpenSSH says", short(question)),
             ),
             Self::TouchCard(key) => Wording::touch(
                 Subject::Card,
                 "Your card waits for a touch",
-                ("Key", printable(key)),
+                ("Key", short(key)),
             ),
         }
     }
@@ -103,7 +120,7 @@ const ASKPASS_TERMINAL: &str = "KEYMANAGER_ASKPASS_TERMINAL";
 /// Answers `ssh-keygen` or the `ssh-agent` behind our agent, which start this
 /// program again to ask for the PIN of a security key, or for a touch.
 pub fn answer_openssh(question: &str) -> Result<bool> {
-    let question = printable(question.trim());
+    let question = short(question.trim());
     let only_informs = std::env::var_os("SSH_ASKPASS_PROMPT").is_some_and(|kind| kind == "none");
     let Some(answer) = ask_for_openssh(question, only_informs)? else {
         return Ok(false);
@@ -275,7 +292,7 @@ impl Subject {
 
     /// The label of the field for the passphrase of this key.
     pub fn passphrase_label(self, key: &str) -> String {
-        format!("Passphrase of the {} {}", self.key(), printable(key))
+        format!("Passphrase of the {} {}", self.key(), short(key))
     }
 
     /// The same before the cursor in a terminal.
@@ -311,20 +328,25 @@ pub struct Wording {
 /// What a signature is for, as a line of its own.
 fn describe_action(subject: Subject, purpose: &Purpose, host: Option<&str>) -> String {
     let is_openpgp = subject == Subject::OpenPgp;
-    let text = match (purpose, host) {
-        (Purpose::Login(user), Some(host)) => format!("Log in to {host} as {user}"),
+    match (purpose, host) {
+        (Purpose::Login(user), Some(host)) => {
+            format!("Log in to {} as {}", short(host), short(user))
+        }
         // The name of the host is not known here, so nothing is claimed about it.
-        (Purpose::Login(user), None) => format!("Log in to an SSH server as {user}"),
+        (Purpose::Login(user), None) => {
+            format!("Log in to an SSH server as {}", short(user))
+        }
         (Purpose::Signature(name), _) if name == "git" => "Sign for git".to_owned(),
-        (Purpose::Signature(name), _) => format!("Make an SSH signature for `{name}`"),
+        (Purpose::Signature(name), _) => {
+            format!("Make an SSH signature for `{}`", short(name))
+        }
         // The badge says the rest.
         (Purpose::OpenPgp, _) if is_openpgp => "Make a signature".to_owned(),
         (Purpose::OpenPgpDecrypt, _) if is_openpgp => "Open a message".to_owned(),
         (Purpose::OpenPgp, _) => "Make an OpenPGP signature".to_owned(),
         (Purpose::OpenPgpDecrypt, _) => "Open an OpenPGP message".to_owned(),
         (Purpose::Unknown, _) => "Sign data of an unknown kind".to_owned(),
-    };
-    printable(&text)
+    }
 }
 
 /// Writes a path below the home directory in the short way.
@@ -334,7 +356,7 @@ fn short_path(path: &str) -> String {
         let rest = Path::new(path).strip_prefix(paths.home()).ok()?;
         Some(Path::new("~").join(rest).display().to_string())
     });
-    printable(&rest.unwrap_or_else(|| path.to_owned()))
+    short(&rest.unwrap_or_else(|| path.to_owned()))
 }
 
 /// Which password is not meant, where the user could easily mistake it.
@@ -352,7 +374,7 @@ impl Wording {
             ("Key", Self::key_name(request)),
             (FINGERPRINT, request.fingerprint.clone()),
         ];
-        let program = request.program.as_deref().map(printable);
+        let program = request.program.as_deref().map(short);
         let program = program.unwrap_or_else(|| "a program without a known name".to_owned());
         facts.push(("Asked by", program));
         if request.forwarded {
@@ -365,10 +387,10 @@ impl Wording {
     /// The file comes first, since the user chose its name. The comment can say
     /// anything.
     fn key_name(request: &Request) -> String {
-        let comment = printable(&request.key);
+        let comment = short(&request.key);
         match &request.file {
             None => comment,
-            Some(file) if comment.is_empty() || comment == printable(file) => short_path(file),
+            Some(file) if comment.is_empty() || request.key == *file => short_path(file),
             Some(file) => format!("{} ({comment})", short_path(file)),
         }
     }
@@ -452,7 +474,7 @@ impl Wording {
 
     fn pin(action: String, mut facts: Vec<(&'static str, String)>, card: &CardPin) -> Self {
         let left = km_hardware::card::tries(card.tries);
-        facts.push(("Card", format!("{} ({left})", printable(&card.name))));
+        facts.push(("Card", format!("{} ({left})", short(&card.name))));
         Self {
             subject: Subject::Card,
             title: "Unlock your card".to_owned(),
@@ -474,7 +496,7 @@ impl Wording {
             title: "Unlock your security key".to_owned(),
             mistake: None,
             action: "Use an SSH key on your security key".to_owned(),
-            facts: vec![("OpenSSH asks", printable(question))],
+            facts: vec![("OpenSSH asks", short(question))],
             warning: None,
             field: "PIN of the security key".to_owned(),
             button: "Continue".to_owned(),
@@ -705,7 +727,8 @@ impl User {
     }
 
     fn record(&self, request: &Request, action: &str) {
-        let subject = format!("{}, to {}", request.key, request.purpose);
+        let purpose = request.purpose.to_string();
+        let subject = format!("{}, to {}", short(&request.key), short(&purpose));
         crate::activity::record(&self.paths, action, &subject);
     }
 }
@@ -752,7 +775,7 @@ impl Approver for User {
     }
 
     fn touch_now(&self, key: &str) -> Box<dyn Send> {
-        let key = printable(key);
+        let key = short(key);
         let text = format!("Touch the card with the key of {key} now if it blinks.");
         match self.place() {
             None => {}
@@ -819,7 +842,7 @@ impl Approver for User {
     }
 
     fn signed_with_sha1(&self, key: &str, purpose: &Purpose) {
-        let subject = format!("{key}, to {purpose}");
+        let subject = format!("{}, to {}", short(key), short(&purpose.to_string()));
         crate::activity::record(&self.paths, SIGNED_WITH_SHA1, &subject);
     }
 
@@ -865,7 +888,7 @@ fn secret(text: &str, prompt: &Prompt) -> Result<Option<SecretString>> {
 /// Asks for the passphrase of a key while standard input is in use.
 pub fn passphrase(key: KeyUse) -> Result<SecretString> {
     let text = key.subject.passphrase_question(&key.name);
-    let name = printable(&key.name);
+    let name = short(&key.name);
     secret(&text, &Prompt::Passphrase(key))?.with_context(|| {
         format!(
             "the key of {name} needs a passphrase, and there is nowhere to ask for it; add the \
@@ -877,7 +900,7 @@ pub fn passphrase(key: KeyUse) -> Result<SecretString> {
 /// Names a card, and tells how many tries are left.
 fn describe_pin(card: &CardPin) -> String {
     let left = km_hardware::card::tries(card.tries);
-    format!("PIN of the card {} ({left})", printable(&card.name))
+    format!("PIN of the card {} ({left})", short(&card.name))
 }
 
 /// Asks for the PIN of the card that has a key, while standard input is in use.
@@ -975,6 +998,38 @@ mod wording_tests {
             words.facts,
             [("Key", name.to_owned()), (FINGERPRINT, "ABCD".to_owned())]
         );
+    }
+
+    #[test]
+    fn long_names_from_others_do_not_hide_the_question() {
+        let long = |end: &str| format!("{}{end}", "a".repeat(100_000));
+        for purpose in [Purpose::Login(long("user")), Purpose::Signature(long("n"))] {
+            let request = Request {
+                key: long("key"),
+                host: Some(long("host")),
+                program: Some(long("program")),
+                file: Some(long("file")),
+                card: Some(CardPin {
+                    name: long("card"),
+                    tries: 3,
+                }),
+                ..request(purpose)
+            };
+            for words in [
+                Wording::approval(&request),
+                Wording::unlocking(&request, true),
+            ] {
+                let text = words.in_terminal();
+                assert!(text.chars().count() < 2_000, "{}", text.len());
+                assert!(text.contains(" more characters] a"), "{text}");
+                assert!(text.contains("aprogram\n"), "{text}");
+            }
+        }
+        let label = Subject::Ssh.passphrase_label(&long("key"));
+        assert!(label.len() < 200, "{}", label.len());
+        // Nothing is left out where that would save nothing.
+        let usual = "b".repeat(SHOWN.0 + SHOWN.1);
+        assert_eq!(short(&usual), usual);
     }
 
     #[test]
