@@ -1,4 +1,4 @@
-# Shared by the test scripts. Source this file.
+# Shared by the scripts that use the program. Source this file.
 # shellcheck shell=bash
 set -euo pipefail
 

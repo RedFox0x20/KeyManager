@@ -25,6 +25,7 @@ if command -v sha256sum > /dev/null; then
 else
   hash=(shasum -a 256)
 fi
-find . -maxdepth 1 -type f ! -name 'SHA256SUMS*' -print0 | sort -z |
+# In the order in which `keymanager release sign` writes them, or it would refuse the list.
+find . -maxdepth 1 -type f ! -name 'SHA256SUMS*' -print0 | LC_ALL=C sort -z |
   xargs -0 "${hash[@]}" | sed 's|\./||' > SHA256SUMS.new
 mv SHA256SUMS.new SHA256SUMS
