@@ -6,6 +6,7 @@ use km_x509::weak::Weak;
 
 const FOR_AUTHORITIES: &[u8] = b"\x82\x01\xff";
 const FOR_OTHERS: &[u8] = b"\x81\x01\xff";
+const FOR_SOME_REASONS: &[u8] = b"\x83\x02\x00\x40";
 /// It has entries of other authorities, too.
 const INDIRECT: &[u8] = b"\x84\x01\xff";
 /// The place where the list is published, as an address and as a part of the name of its
@@ -59,6 +60,7 @@ fn a_list_about_others_does_not_say_that_nothing_was_revoked() {
         (&[][..], Revocation::NotRevoked),
         (&[FOR_OTHERS], Revocation::NotRevoked),
         (&[FOR_AUTHORITIES], Revocation::Unknown),
+        (&[FOR_SOME_REASONS], Revocation::Unknown),
         (&[INDIRECT], Revocation::Unknown),
         (&[ADDRESS], Revocation::Unknown),
         (&[ADDRESS, FOR_AUTHORITIES], Revocation::Unknown),
@@ -71,5 +73,20 @@ fn a_list_about_others_does_not_say_that_nothing_was_revoked() {
     }
     // What such a list names was revoked all the same.
     let (answers, _) = cast.ask(&[PART_OF_NAME], &[&cast.chain[0]], 2040);
+    assert_eq!(answers, "revoked invalid");
+}
+
+#[test]
+fn an_old_list_about_others_does_not_matter() {
+    let cast = Cast::new();
+    let refused = ("refused invalid".to_owned(), Revocation::Outdated);
+    assert_eq!(cast.ask(&[], &[], 2022), refused);
+    assert_eq!(cast.ask(&[FOR_OTHERS], &[], 2022), refused);
+    assert_eq!(cast.ask(&[FOR_SOME_REASONS], &[], 2022), refused);
+    let unknown = ("trusted trusted".to_owned(), Revocation::Unknown);
+    assert_eq!(cast.ask(&[FOR_AUTHORITIES], &[], 2022), unknown);
+    assert_eq!(cast.ask(&[ADDRESS], &[], 2022), unknown);
+    // What it names was revoked, however old it is.
+    let (answers, _) = cast.ask(&[ADDRESS], &[&cast.chain[0]], 2022);
     assert_eq!(answers, "revoked invalid");
 }

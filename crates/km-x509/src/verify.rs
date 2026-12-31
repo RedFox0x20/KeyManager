@@ -401,8 +401,10 @@ pub(crate) fn own_names(certificate: &X509Certificate) -> Vec<Name> {
 enum Scope {
     /// Everything that the authority issued.
     All,
-    /// Not everything, so a certificate that is missing may still be revoked.
+    /// Only some reasons, so a certificate that is missing may still be revoked.
     Part,
+    /// Other certificates. One that is missing may be in another list.
+    Others,
     /// The list follows rules that we do not know.
     Unknown,
 }
@@ -491,7 +493,9 @@ fn point_scope(
             .filter_map(|point| point.distribution_point.as_ref());
         !own.flat_map(addresses).any(|own| published.contains(&own))
     };
-    if other_kind || elsewhere || some_reasons {
+    if other_kind || elsewhere {
+        Scope::Others
+    } else if some_reasons {
         Scope::Part
     } else {
         Scope::All
@@ -593,7 +597,8 @@ pub(crate) fn check_revocation(
         if scope == Scope::All && current {
             state = Revocation::NotListed;
         }
-        outdated |= !current;
+        // A newer list about others would say nothing about this certificate either.
+        outdated |= scope != Scope::Others && !current;
     }
     if outdated && state == Revocation::Unknown {
         return (Revocation::Problem, Some(Problem::OldRevocationList));
