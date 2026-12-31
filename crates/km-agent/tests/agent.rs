@@ -901,6 +901,39 @@ fn certificate_arrives_without_its_plain_key() {
 }
 
 #[test]
+fn certificate_keeps_the_limits_that_came_with_it() {
+    if !have_recent_tools(&["ssh-add", "ssh-keygen", "id"]) {
+        return;
+    }
+    for &algorithm in SshAlgorithm::ALL {
+        let agent = Agent::start();
+        write_certified(&agent, algorithm);
+        let limits = |index: usize| {
+            let policy = agent.client().status().unwrap().keys[index].policy.clone();
+            (policy.approval, policy.lifetime.map(|time| time.as_secs()))
+        };
+        agent.run("ssh-add", "-k id", b"");
+        assert_eq!(limits(0), (Approval::Always, None), "{algorithm}");
+        let added = agent.run("ssh-add", "-C -c -t 1000 id", b"");
+        let text = String::from_utf8_lossy(&added.stderr);
+        assert!(text.contains("Certificate added"), "{algorithm}: {text}");
+        let (approval, lifetime) = limits(1);
+        assert_eq!(approval, Approval::Ask, "{algorithm}");
+        assert!(lifetime.is_some_and(|time| time <= 1000), "{algorithm}");
+        // The limits of the key itself count as well.
+        agent.run("ssh-add", "-D", b"");
+        agent.run("ssh-add", "-k -c -t 1000 id", b"");
+        agent.run("ssh-add", "-C -t 2000 id", b"");
+        let (approval, lifetime) = limits(1);
+        assert_eq!(approval, Approval::Ask, "{algorithm}");
+        // The library can read the other messages, and that program has the key.
+        if algorithm == SshAlgorithm::MlDsa44Ed25519 {
+            assert!(lifetime.is_some_and(|time| time <= 1000), "{lifetime:?}");
+        }
+    }
+}
+
+#[test]
 fn certificate_in_the_agent_logs_in() {
     if !have_recent_tools(&["ssh", "sshd", "ssh-keygen", "id"]) {
         return;
@@ -1267,6 +1300,34 @@ fn with_security_key() -> Option<Agent> {
 fn sign_with(agent: &Agent, key: &str, namespace: &str) -> Output {
     let arguments = format!("-Y sign -n {namespace} -f {key}");
     agent.run("ssh-keygen", &arguments, b"data")
+}
+
+#[test]
+fn certificate_of_a_security_key_keeps_its_limits() {
+    let Some(agent) = with_security_key() else {
+        return;
+    };
+    let provider = library("KM_SK_DUMMY").unwrap();
+    let make = |kind: &str, file: &str| {
+        let options = ["-q", "-t", kind, "-w", &provider, "-N", "", "-f", file];
+        agent.sandbox.run_ok("ssh-keygen", &options, b"");
+    };
+    make("ed25519", "ca");
+    make("ecdsa-sk", "id_ec");
+    for file in ["id_sk", "id_ec"] {
+        let public = format!("{file}.pub");
+        let sign = ["-q", "-s", "ca", "-I", "badge", "-n", "me", &public];
+        agent.sandbox.run_ok("ssh-keygen", &sign, b"");
+        for options in ["-k", "-C -c -t 1000"] {
+            let added = agent.run("ssh-add", &format!("-S {provider} {options} {file}"), b"");
+            let text = String::from_utf8_lossy(&added.stderr);
+            assert!(text.contains(" added: "), "{options}: {text}");
+        }
+        let held = agent.client().status().unwrap().keys.pop().unwrap();
+        assert_eq!(held.certificate.as_deref(), Some("badge"));
+        assert_eq!(held.policy.approval, Approval::Ask);
+        assert!(held.policy.lifetime.is_some());
+    }
 }
 
 /// Checks a signature with the program of OpenSSH.

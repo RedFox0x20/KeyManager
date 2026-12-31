@@ -577,6 +577,28 @@ impl Held {
         }
     }
 
+    /// The same key with further limits. `None` if it is for certain hosts and they
+    /// name others, since no key can be limited to what both have in common.
+    pub fn limited(mut self, limits: Policy) -> Option<Self> {
+        let policy = &mut self.policy;
+        policy.approval = policy.approval.stricter(limits.approval);
+        if policy.destinations.is_empty() {
+            policy.destinations = limits.destinations;
+        } else if !limits.destinations.is_empty() && policy.destinations != limits.destinations {
+            return None;
+        }
+        // Nothing else can be asked for.
+        if let Some(time) = limits.lifetime {
+            policy.lifetime = Some(policy.lifetime.map_or(time, |old| old.min(time)));
+            let end = Deadline::after(time);
+            self.expires = match (self.expires, end) {
+                (Some(old), Some(new)) if old.left() < new.left() => Some(old),
+                (old, new) => new.or(old),
+            };
+        }
+        Some(self)
+    }
+
     /// Takes over the limits of the same key that is here already. Otherwise,
     /// a program that adds it again, as ssh does by itself with
     /// `AddKeysToAgent`, would lift them.

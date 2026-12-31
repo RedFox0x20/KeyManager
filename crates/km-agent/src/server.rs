@@ -34,7 +34,7 @@ use ssh_agent_lib::proto::{
     PrivateCredential, RemoveIdentity, Request as Message, Response, SignRequest, SmartcardKey,
 };
 use ssh_agent_lib::ssh_encoding::{Decode, Decoder, Encode};
-use ssh_key::{Certificate, PrivateKey, PublicKey, Signature};
+use ssh_key::{Algorithm, Certificate, PrivateKey, PublicKey, Signature};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -405,7 +405,8 @@ impl Connection {
 
     /// Adds a certificate for a key that is here already. `ssh-add` sends the
     /// key first and then, once more, the key with its certificate. For kinds of
-    /// keys whose second message the library cannot read, the first suffices.
+    /// keys whose second message the library cannot read, the first suffices, but
+    /// the limits in the second one count too.
     fn attach_certificate(&self, message: &[u8]) -> Option<()> {
         self.check_control().ok()?;
         let (&kind, mut rest) = message.split_first()?;
@@ -414,11 +415,26 @@ impl Connection {
         }
         let _algorithm = wire::string(&mut rest)?;
         let certificate = Certificate::from_bytes(wire::string(&mut rest)?).ok()?;
+        let limits = if kind == wire::ADD_ID_CONSTRAINED {
+            skip_private(&certificate.algorithm(), &mut rest)?;
+            let _comment = wire::string(&mut rest)?;
+            Limits::read(read_constraints(rest)?).ok()?
+        } else {
+            Limits::default()
+        };
+        let mut policy = limits.policy;
+        let usual = || (self.shared.preferences)().lifetime;
+        policy.lifetime = policy.lifetime.or_else(usual);
         let id = PublicKey::from(certificate.public_key().clone());
         let mut state = self.shared.state();
-        // With the limits of the key, since those in the message are unread.
         let held = state.find(&id.to_bytes().ok()?)?.certified(&certificate);
-        state.add(held.ok()?);
+        let mut held = held.ok()?.limited(policy)?;
+        if let Some(old) = state.find(&held.id) {
+            held.keep_limits(old);
+        }
+        // It is here because of the program, not because of the settings.
+        held.offered = false;
+        state.add(held);
         Some(())
     }
 
@@ -915,6 +931,38 @@ fn read_ssh(
         return Err("the certificate is for another key".into());
     }
     Ok((key, certificate))
+}
+
+/// Skips the secret part of a key that comes with a certificate, for the kinds that
+/// the library does not know. `None` for all others.
+fn skip_private(algorithm: &Algorithm, rest: &mut &[u8]) -> Option<()> {
+    match algorithm {
+        Algorithm::MlDsa44Ed25519 | Algorithm::MlDsa87P384 => {
+            wire::string(rest)?;
+        }
+        Algorithm::SkEd25519 | Algorithm::SkEcdsaSha2NistP256 => {
+            if *algorithm == Algorithm::SkEd25519 {
+                let _public = wire::string(rest)?;
+            }
+            let _application = wire::string(rest)?;
+            let (_flags, after) = rest.split_first()?;
+            *rest = after;
+            let _handle = wire::string(rest)?;
+            let _reserved = wire::string(rest)?;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Reads the limits at the end of a message.
+fn read_constraints(rest: &[u8]) -> Option<Vec<KeyConstraint>> {
+    let mut decoder = Decoder::from_bytes(rest).ok()?;
+    let mut constraints = Vec::new();
+    while !decoder.is_finished() {
+        constraints.push(KeyConstraint::decode(&mut decoder).ok()?);
+    }
+    Some(constraints)
 }
 
 /// Why a command was not carried out.
