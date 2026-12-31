@@ -335,6 +335,23 @@ impl Gnupg {
         found(self.gpg(command, b"")?)
     }
 
+    /// Looks for a secret key before the user is asked for its passphrase.
+    ///
+    /// # Errors
+    /// Fails when GnuPG does not have the secret key.
+    pub fn require_secret(&self, key: &str) -> Result<(), GnupgError> {
+        let command = || self.command(&["--with-colons", "--list-secret-keys", "--", key]);
+        match self.gpg(command, b"") {
+            Ok(listing) if !listing.is_empty() => Ok(()),
+            Ok(_) | Err(GnupgError::Failed(_)) => {
+                // Another fault also keeps GnuPG from listing the others.
+                self.list()?;
+                Err(GnupgError::Failed("there is no such secret key".to_owned()))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Copies a secret key out of the keyring. The copy has the same
     /// passphrase.
     ///

@@ -747,6 +747,7 @@ fn exchange(command: &Exchange, keys: &KeyStore, cx: &Context) -> Result<()> {
             source,
         } => {
             let imported = if *secret {
+                gnupg.require_secret(key)?;
                 let text = "Passphrase in GnuPG (empty if there is none): ";
                 let passphrase = source.existing(text, cx.batch)?;
                 let key = gnupg.export_secret(key, Some(&passphrase))?;

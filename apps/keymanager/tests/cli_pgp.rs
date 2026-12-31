@@ -238,6 +238,11 @@ fn keys_go_to_gnupg_and_back() {
         let output = home.run(&[&import[..], &[file]].concat());
         assert_eq!(output.status.code(), Some(5), "{file}: {output:?}");
     }
+    // Nobody is asked for the passphrase of a key that is not there.
+    let output = home.run(&["gnupg", "import", "nobody@example.org", "--secret"]);
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{message}");
+    assert!(message.contains("no such secret key"), "{message}");
     let imported = home.json(&[&import[..], &["pw"]].concat());
     assert_eq!(imported[0]["fingerprint"], id);
     assert_eq!(home.json(&["show", id])["private_key"], "encrypted");
