@@ -52,7 +52,7 @@ async fn open(socket: &Path) -> io::Result<Stream> {
 
 async fn exchange(stream: &mut Stream, message: &[u8]) -> io::Result<Message> {
     wire::write(stream, message).await?;
-    wire::read(stream)
+    wire::read(stream, wire::LONGEST)
         .await?
         .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
 }

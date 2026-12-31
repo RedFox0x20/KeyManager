@@ -116,7 +116,7 @@ impl Worker {
 
     async fn ask(&mut self, message: &[u8]) -> io::Result<Message> {
         wire::write(&mut self.stream, message).await?;
-        let answer = wire::read(&mut self.stream).await?;
+        let answer = wire::read(&mut self.stream, wire::LONGEST).await?;
         answer.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
     }
 

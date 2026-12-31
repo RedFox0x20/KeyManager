@@ -275,7 +275,7 @@ async fn listen(listener: &mut Listener, shared: Arc<Shared>) -> io::Result<()> 
         tokio::spawn(async move {
             // An error means that the program is gone or does not speak the
             // protocol. Either way, there is nobody to tell.
-            while let Ok(Some(message)) = wire::read(&mut stream).await {
+            while let Ok(Some(message)) = wire::read(&mut stream, connection.longest()).await {
                 let (shared, caller) = (
                     Arc::clone(&connection.shared),
                     Arc::clone(&connection.caller),
@@ -339,6 +339,15 @@ impl Connection {
             sha1,
         };
         self.shared.authorize(id, purpose, from).await
+    }
+
+    /// Longest message to accept. Nobody else may fill our memory.
+    const fn longest(&self) -> usize {
+        if self.peer.stranger || self.bindings.is_forwarded() {
+            wire::LONGEST_OPENSSH
+        } else {
+            wire::LONGEST
+        }
     }
 
     /// Only the user's own programs on this computer may change the agent.
@@ -1114,14 +1123,25 @@ impl Session for Connection {
     }
 
     async fn lock(&mut self, password: String) -> Result<(), AgentError> {
+        let password = SecretString::from(password);
         self.control()?;
-        self.shared.state().locked = Some(password.into());
+        let mut state = self.shared.state();
+        // Another program may have been faster.
+        if state.locked.is_some() {
+            return Err(AgentError::Failure);
+        }
+        state.locked = Some(password);
         Ok(())
     }
 
     async fn unlock(&mut self, password: String) -> Result<(), AgentError> {
         let password = SecretString::from(password);
         if self.peer.stranger || self.bindings.is_forwarded() {
+            return Err(AgentError::Failure);
+        }
+        // Through several connections, guessing would not be slow.
+        let _turn = self.shared.unlocking.lock().await;
+        if self.caller.is_gone() {
             return Err(AgentError::Failure);
         }
         let unlocked = {
@@ -1294,6 +1314,7 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
             misses_lock: AtomicBool::new(false),
             asking: tokio::sync::Mutex::default(),
             asks_for: Mutex::default(),
+            unlocking: tokio::sync::Mutex::default(),
             stop: Notify::new(),
         });
         #[cfg(unix)]
@@ -1393,6 +1414,7 @@ mod tests {
             misses_lock: AtomicBool::new(false),
             asking: tokio::sync::Mutex::default(),
             asks_for: Mutex::default(),
+            unlocking: tokio::sync::Mutex::default(),
             stop: Notify::new(),
         };
         (Arc::new(shared), user)
@@ -1417,7 +1439,9 @@ mod tests {
     }
 
     fn run<T>(work: impl Future<Output = T>) -> T {
-        let runtime = tokio::runtime::Builder::new_current_thread().build();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build();
         runtime.unwrap().block_on(work)
     }
 
@@ -1454,6 +1478,30 @@ mod tests {
         let asked = user.0.lock().unwrap();
         let remembered: Vec<_> = asked.iter().map(|r| r.remember.is_some()).collect();
         assert_eq!(remembered, [true, false, false]);
+    }
+
+    #[test]
+    fn only_one_password_at_a_time_is_tried() {
+        let (shared, _) = agent();
+        let mut first = connect(&shared, "ssh-add", false);
+        let mut second = connect(&shared, "ssh-add", false);
+        run(async {
+            first.lock("right".to_owned()).await.unwrap();
+            // The first password stays.
+            assert!(second.lock("other".to_owned()).await.is_err());
+            let start = std::time::Instant::now();
+            let (wrong, right) = tokio::join!(
+                first.unlock("wrong".to_owned()),
+                second.unlock("right".to_owned())
+            );
+            assert!(wrong.is_err() && right.is_ok());
+            assert!(start.elapsed() >= PENALTY);
+            // Of a program that has ended, none is tried.
+            first.lock("right".to_owned()).await.unwrap();
+            second.caller.leave();
+            assert!(second.unlock("right".to_owned()).await.is_err());
+        });
+        assert!(shared.state().locked.is_some());
     }
 
     #[test]

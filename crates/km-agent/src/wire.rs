@@ -27,7 +27,10 @@ pub const EXTENSION_RESPONSE: u8 = 29;
 
 /// Longest message. Far more than OpenSSH allows, because our own programs
 /// send whole files to be signed.
-const LONGEST: usize = 256 * 1024 * 1024;
+pub const LONGEST: usize = 256 * 1024 * 1024;
+
+/// Longest message of the programs of OpenSSH, enough for everybody else.
+pub const LONGEST_OPENSSH: usize = 256 * 1024;
 
 /// Room that every message gets at once. Those with keys and passphrases are shorter,
 /// so they never move, which would leave a copy behind.
@@ -96,8 +99,8 @@ pub fn put(message: &mut Vec<u8>, string: &[u8]) -> io::Result<()> {
 
 /// An empty message with room for this length. A longer one grows with what
 /// arrives, not with what is announced.
-fn empty(length: u64) -> io::Result<Message> {
-    if length == 0 || length > LONGEST as u64 {
+fn empty(length: u64, longest: usize) -> io::Result<Message> {
+    if length == 0 || length > longest as u64 {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let room = usize::try_from(length.min(ROOM)).map_err(io::Error::other)?;
@@ -120,14 +123,18 @@ fn packet(message: &[u8]) -> io::Result<Message> {
     Ok(packet)
 }
 
-/// Reads one message. Returns `None` when the other side has finished.
-pub async fn read(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Option<Message>> {
+/// Reads one message that is not longer than this. Returns `None` when the other side
+/// has finished.
+pub async fn read(
+    stream: &mut (impl AsyncRead + Unpin),
+    longest: usize,
+) -> io::Result<Option<Message>> {
     let length = match stream.read_u32().await {
         Ok(length) => u64::from(length),
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(error) => return Err(error),
     };
-    let mut message = empty(length)?;
+    let mut message = empty(length, longest)?;
     stream.take(length).read_to_end(&mut message).await?;
     complete(message, length).map(Some)
 }
@@ -144,7 +151,7 @@ pub fn exchange(stream: &mut (impl Read + Write), message: &[u8]) -> io::Result<
     let mut length = [0; 4];
     stream.read_exact(&mut length)?;
     let length = u64::from(u32::from_be_bytes(length));
-    let mut answer = empty(length)?;
+    let mut answer = empty(length, LONGEST)?;
     stream.take(length).read_to_end(&mut answer)?;
     complete(answer, length)
 }
@@ -204,7 +211,7 @@ mod tests {
         let runtime = runtime.unwrap();
         for length in [1, 31, 32, 5000, 64 * 1024] {
             let packet = packet(&vec![7; length]).unwrap().to_vec();
-            let read = runtime.block_on(read(&mut &packet[..]));
+            let read = runtime.block_on(read(&mut &packet[..], length));
             let answer = exchange(&mut Slow(io::Cursor::new(packet)), b"question");
             for message in [read.unwrap().unwrap(), answer.unwrap()] {
                 assert_eq!(*message, vec![7; length]);

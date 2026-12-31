@@ -71,6 +71,8 @@ pub struct Shared {
     pub asking: tokio::sync::Mutex<()>,
     /// For whom the user is asked now.
     pub asks_for: Mutex<Option<Arc<Caller>>>,
+    /// Held while a password for the locked agent is tried.
+    pub unlocking: tokio::sync::Mutex<()>,
     pub stop: Notify,
 }
 
@@ -78,7 +80,17 @@ pub struct Shared {
 #[derive(Default)]
 pub struct Caller {
     /// Whether it does not wait for an answer any more.
-    gone: AtomicBool,
+    gone: tokio::sync::watch::Sender<bool>,
+}
+
+impl Caller {
+    pub fn is_gone(&self) -> bool {
+        *self.gone.borrow()
+    }
+
+    pub fn leave(&self) {
+        self.gone.send_replace(true);
+    }
 }
 
 /// The right to ask the user, until it goes out of use.
@@ -107,7 +119,7 @@ impl Shared {
             shared: self,
             _asking: asking,
         };
-        if caller.gone.load(Ordering::SeqCst) {
+        if caller.is_gone() {
             return Err("the program has ended".to_owned());
         }
         Ok(turn)
@@ -124,7 +136,7 @@ impl Shared {
         let (mut work, mut gone) = (std::pin::pin!(work), std::pin::pin!(gone));
         tokio::select! {
             result = &mut work => return result,
-            () = &mut gone => caller.gone.store(true, Ordering::SeqCst),
+            () = &mut gone => caller.leave(),
         }
         loop {
             {

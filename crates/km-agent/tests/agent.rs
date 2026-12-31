@@ -1160,6 +1160,37 @@ fn key_with_a_destination_goes_no_further() {
 }
 
 #[test]
+fn other_computers_cannot_send_long_messages() {
+    use std::io::{Read as _, Write as _};
+    let agent = Agent::start();
+    let length = |length: usize| u32::try_from(length).unwrap().to_be_bytes();
+    let forward = |stream: &mut std::os::unix::net::UnixStream| {
+        // Without the details, it counts as another computer.
+        let name = b"session-bind@openssh.com";
+        let message = [&[27][..], &length(name.len()), name].concat();
+        stream.write_all(&length(message.len())).unwrap();
+        stream.write_all(&message).unwrap();
+        let mut answer = [0; 5];
+        stream.read_exact(&mut answer).unwrap();
+    };
+    for (forwarded, size, accepted) in [
+        (false, 256 * 1024 + 1, true),
+        (true, 256 * 1024 + 1, false),
+        (true, 256 * 1024, true),
+    ] {
+        let mut stream = std::os::unix::net::UnixStream::connect(agent.socket()).unwrap();
+        if forwarded {
+            forward(&mut stream);
+        }
+        // An unknown message, which gets an answer when it has been read.
+        let _ = stream.write_all(&length(size));
+        let _ = stream.write_all(&vec![255; size]);
+        let answered = stream.read_exact(&mut [0; 5]).is_ok();
+        assert_eq!(answered, accepted, "{forwarded} {size}");
+    }
+}
+
+#[test]
 fn agent_tells_its_extensions() {
     if !have_recent_tools(&["ssh-add"]) {
         return;
