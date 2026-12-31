@@ -20,7 +20,7 @@ fn page(state: State, in_use: InUse) -> (tempfile::TempDir, Harness<'static, Pag
         public_key: "ssh-ed25519 AAAA".to_owned(),
     };
     harness.state_mut().agent = Agent {
-        status: Some(Task::Done(state)),
+        status: Latest::done(state),
         in_use: Some(in_use),
         list: Some(Task::Done(Ok(vec![key]))),
         ..Agent::default()
@@ -267,23 +267,87 @@ fn commands_for_gnupg_are_there_until_it_uses_this_agent() {
     harness.run_steps(2);
     assert!(shows(&harness, "Not ready") && shows(&harness, "Commands for systemd"));
     status.gnupg = Some(km_agent::client::GnupgStatus::default());
-    harness.state_mut().agent.status = Some(Task::Done(Ok(Some(status))));
+    harness.state_mut().agent.status = Latest::done(Ok(Some(status)));
     harness.run_steps(2);
     assert!(!shows(&harness, "Commands for systemd"));
     assert!(shows(&harness, "Copy new keys") && shows(&harness, "Leave GnuPG to its own agent"));
 }
 
 #[test]
-fn gnupg_is_set_only_after_it_has_the_keys() {
-    let run = |result| {
+fn settings_change_only_after_the_agent_has_agreed() {
+    let run = |result, change| {
         let mut settings = Settings::default();
+        settings.agent.add(std::path::Path::new("/run/known"));
         let mut page = Agent {
-            gnupg: Some(Task::Done(result)),
+            change: Some((Task::Done(result), change)),
             ..Agent::default()
         };
-        page.finish_gnupg(&mut settings);
-        settings.agent.gnupg
+        page.finish_change(&mut settings);
+        (settings.agent.gnupg, settings.agent.join)
     };
-    assert!(run(Ok("done".to_owned())));
-    assert!(!run(Err("no gpg".to_owned())));
+    let known = || PathBuf::from("/run/known");
+    let ok = || Ok("done".to_owned());
+    let failed = || Err("no".to_owned());
+    assert!(run(ok(), Change::Gnupg).0);
+    assert!(!run(failed(), Change::Gnupg).0);
+    assert_eq!(run(ok(), Change::Join(SOCKET.into())).1.len(), 2);
+    assert_eq!(run(failed(), Change::Join(SOCKET.into())).1, [known()]);
+    assert_eq!(run(ok(), Change::Leave(known())).1.len(), 0);
+    assert_eq!(run(failed(), Change::Leave(known())).1, [known()]);
+}
+
+#[test]
+fn agent_that_refuses_an_order_changes_no_settings() {
+    // No agent runs with these files, so the order fails.
+    let (_dir, mut harness) = page(Ok(Some(Status::default())), InUse::Other(SOCKET.into()));
+    click(&mut harness, "Add agent in use");
+    wait(&mut harness, |h| h.state().agent.is_idle());
+    let settings = &harness.state().shared.settings;
+    assert_eq!(settings.agent.join, Vec::<PathBuf>::new());
+}
+
+#[test]
+fn stopping_the_agent_needs_an_answer() {
+    for locked in [false, true] {
+        let status = Status {
+            locked,
+            ..Status::default()
+        };
+        let (_dir, mut harness) = page(Ok(Some(status)), InUse::Ours);
+        click(&mut harness, &format!("{}  Stop the agent", icon::STOP));
+        assert!(shows(&harness, "Stop the agent?"), "{locked}");
+        assert!(harness.state().agent.is_idle());
+        // Enter is no answer.
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(3);
+        assert!(shows(&harness, "Stop the agent?"));
+        click(&mut harness, "Cancel");
+        assert!(!shows(&harness, "Stop the agent?"));
+        assert!(harness.state().agent.is_idle());
+    }
+}
+
+#[test]
+fn leaving_gnupg_to_its_agent_says_what_is_left_to_do() {
+    let (_dir, mut harness) = page(Ok(Some(Status::default())), InUse::Ours);
+    harness.state_mut().shared.settings.agent.gnupg = true;
+    harness.run_steps(2);
+    click(&mut harness, "Leave GnuPG to its own agent");
+    assert!(!harness.state().shared.settings.agent.gnupg);
+    assert!(shows(&harness, "gpg-agent.socket"));
+    // Stopping the agent is one of the steps.
+    harness.state_mut().agent.status = Latest::done(Ok(None));
+    harness.run_steps(2);
+    assert!(shows(&harness, "gpg-agent.socket"));
+    click(&mut harness, "Close");
+    assert!(!shows(&harness, "gpg-agent.socket"));
+}
+
+#[test]
+fn state_is_asked_again_when_the_user_comes_back() {
+    let (_dir, mut harness) = page(Ok(Some(Status::default())), InUse::Ours);
+    assert!(shows(&harness, "Running"));
+    harness.event(egui::Event::WindowFocused(true));
+    // Nothing runs with these files.
+    wait(&mut harness, |harness| shows(harness, "Not running"));
 }

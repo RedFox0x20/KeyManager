@@ -54,6 +54,63 @@ impl<T: Send + 'static> Task<T> {
     }
 }
 
+/// Something that is read in the background. While it is read again, the page still has
+/// what was there before, so that nothing disappears for a moment.
+pub struct Latest<T> {
+    shown: Option<Task<T>>,
+    /// Takes the place of what is shown once it is there.
+    next: Option<Task<T>>,
+    is_outdated: bool,
+}
+
+impl<T> Default for Latest<T> {
+    fn default() -> Self {
+        Self {
+            shown: None,
+            next: None,
+            is_outdated: false,
+        }
+    }
+}
+
+impl<T: Send + 'static> Latest<T> {
+    /// Has it read again the next time that it is needed.
+    pub const fn refresh(&mut self) {
+        self.is_outdated = true;
+    }
+
+    /// Returns the newest that is there, and whether it is up to date. `start` reads it, if
+    /// that is necessary. Call this once per frame.
+    pub fn get(&mut self, start: impl Fn() -> Task<T>) -> (&mut Task<T>, bool) {
+        if std::mem::take(&mut self.is_outdated) {
+            // What is being read now may already be outdated too.
+            self.shown
+                .take_if(|shown| matches!(shown, Task::Running(_)));
+            self.next = self.shown.is_some().then(&start);
+        }
+        if let Some(next) = &mut self.next {
+            next.poll();
+        }
+        if let Some(next) = self.next.take_if(|next| !matches!(next, Task::Running(_))) {
+            self.shown = Some(next);
+        }
+        let shown = self.shown.get_or_insert_with(start);
+        shown.poll();
+        let is_fresh = self.next.is_none() && !matches!(shown, Task::Running(_));
+        (shown, is_fresh)
+    }
+
+    /// Something that was read already.
+    #[cfg(test)]
+    pub const fn done(value: T) -> Self {
+        Self {
+            shown: Some(Task::Done(value)),
+            next: None,
+            is_outdated: false,
+        }
+    }
+}
+
 /// Work that ends with a message for the user.
 pub type Work = Task<Result<String, String>>;
 
@@ -124,6 +181,43 @@ mod tests {
     fn poll_returns_the_result_of_the_work() {
         let task = finish(Task::spawn(&egui::Context::default(), || 42));
         assert!(matches!(task, Task::Done(42)));
+    }
+
+    #[test]
+    fn old_value_stays_until_the_new_one_is_there() {
+        let ctx = egui::Context::default();
+        let (sender, receiver) = channel::<()>();
+        let receiver = std::sync::Arc::new(std::sync::Mutex::new(receiver));
+        let mut latest = Latest::done(1);
+        latest.refresh();
+        let start = || {
+            let receiver = receiver.clone();
+            Task::spawn(&ctx, move || {
+                receiver.lock().unwrap().recv().unwrap();
+                2
+            })
+        };
+        assert!(matches!(latest.get(start), (Task::Done(1), false)));
+        sender.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !latest.get(start).1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(latest.get(start), (Task::Done(2), true)));
+    }
+
+    #[test]
+    fn value_that_is_outdated_while_it_is_read_is_never_shown() {
+        let ctx = egui::Context::default();
+        let mut latest = Latest::default();
+        latest.get(|| Task::spawn(&ctx, || 1));
+        latest.refresh();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let start = || Task::spawn(&ctx, || 2);
+        while !latest.get(start).1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(latest.get(start), (Task::Done(2), true)));
     }
 
     #[test]

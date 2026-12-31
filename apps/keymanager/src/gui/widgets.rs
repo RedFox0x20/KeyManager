@@ -493,6 +493,13 @@ pub fn follow_focus(ui: &Ui) {
     ui.data_mut(|data| data.insert_temp(id, focused));
 }
 
+/// Whether the user comes back to the window. Files, and the state of other programs, may
+/// have changed meanwhile.
+pub fn came_back(ui: &Ui) -> bool {
+    let focus = |event: &egui::Event| matches!(event, egui::Event::WindowFocused(true));
+    ui.input(|input| input.events.iter().any(focus))
+}
+
 /// Button that starts the main action of a form.
 pub fn primary_button(ui: &mut Ui, text: impl Into<String>, enabled: bool) -> bool {
     let fill = ui.visuals().selection.bg_fill;

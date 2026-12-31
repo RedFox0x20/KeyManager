@@ -7,16 +7,16 @@ use crate::gui::commands::Intent;
 use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::{Tone, tone_colors};
 use crate::gui::widgets::{
-    NewPassphrase, algorithm_label, algorithm_warning, buttons, callout, card, description,
-    field_width, item_title, labelled, loaded, page_header, primary_button, section_gap,
-    strength_badge, text_field,
+    NewPassphrase, algorithm_label, algorithm_warning, buttons, callout, came_back, card,
+    description, field_width, item_title, labelled, loaded, page_header, primary_button,
+    section_gap, strength_badge, text_field,
 };
-use crate::gui::worker::{Task, Work};
+use crate::gui::worker::{Latest, Task, Work};
 use crate::health::{ALL_GOOD, Area, Finding, Severity, check};
 use crate::messages::printable;
 use crate::new_keys;
 use crate::rotation::{Successor, describe_step, free_name, start, usage};
-use egui::{ComboBox, RichText, Ui};
+use egui::{ComboBox, RichText, Role, Ui, WidgetInfo};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::SshAlgorithm;
 use km_platform::paths::Paths;
@@ -47,7 +47,7 @@ struct Form {
 
 #[derive(Default)]
 pub struct Health {
-    state: Option<Task<Result<State, String>>>,
+    state: Latest<Result<State, String>>,
     dialogs: Dialogs<Form>,
     /// A host to add, for each old key.
     hosts: BTreeMap<String, String>,
@@ -101,14 +101,14 @@ const ACTIONS: f32 = 215.0;
 
 impl Health {
     /// Reads everything again the next time the page is visible.
-    pub fn refresh(&mut self) {
-        self.state = None;
+    pub const fn refresh(&mut self) {
+        self.state.refresh();
     }
 
     /// Takes the results of work that has ended.
     pub fn collect(&mut self, shared: &mut Shared) {
         if self.dialogs.collect(&mut shared.notices) {
-            self.state = None;
+            self.state.refresh();
         }
     }
 
@@ -121,32 +121,35 @@ impl Health {
         let request = shared.take_request(Page::Health);
         self.replaces |= request.is_some_and(|request| request.intent == Intent::ReplaceSshKey);
         // The user comes back from the terminal, where steps were done.
-        let returned = ui.input(|input| {
-            let focus = |event: &egui::Event| matches!(event, egui::Event::WindowFocused(true));
-            input.events.iter().any(focus)
-        });
-        if returned {
-            self.state = None;
+        if came_back(ui) {
+            self.state.refresh();
         }
         // Taken out, so that the parts below can change the rest.
-        let mut task = self.state.take().unwrap_or_else(|| {
+        let mut latest = std::mem::take(&mut self.state);
+        let (task, is_fresh) = latest.get(|| {
             let paths = shared.paths.clone();
             Task::spawn(ui.ctx(), move || {
                 load(&paths).map_err(|error| format!("{error:#}"))
             })
         });
         let mut reload = false;
-        if let Some(state) = loaded(ui, &mut task, "The keys could not be checked.") {
-            let button = format!("{}  Check again", icon::ARROWS_CLOCKWISE);
-            reload = ui.button(button).clicked();
+        if let Some(state) = loaded(ui, task, "The keys could not be checked.") {
+            ui.horizontal(|ui| {
+                let button = format!("{}  Check again", icon::ARROWS_CLOCKWISE);
+                reload = ui.button(button).clicked();
+                if !is_fresh {
+                    ui.spinner();
+                }
+            });
             self.findings(ui, state, shared);
             card(ui, "Replace an SSH key", |ui| {
-                self.rotations(ui, state, shared);
+                self.rotations(ui, state, is_fresh, shared);
             });
             self.dialog(ui, state, shared);
         }
-        if !reload {
-            self.state = Some(task);
+        self.state = latest;
+        if reload {
+            self.state.refresh();
         }
     }
 
@@ -225,7 +228,7 @@ impl Health {
         }
     }
 
-    fn rotations(&mut self, ui: &mut Ui, state: &State, shared: &mut Shared) {
+    fn rotations(&mut self, ui: &mut Ui, state: &State, is_fresh: bool, shared: &mut Shared) {
         description(
             ui,
             "Creates a new key, installs it on your servers and tests it. The old key is removed \
@@ -245,7 +248,8 @@ impl Health {
         if !state.rotations.is_empty() {
             ui.separator();
         }
-        let requested = std::mem::take(&mut self.replaces);
+        // Not with an old list, which could suggest a name that is taken.
+        let requested = is_fresh && std::mem::take(&mut self.replaces);
         if state.keys.is_empty() {
             description(ui, "You have no SSH key that could be replaced.");
         } else if let Some(first) = first {
@@ -417,12 +421,15 @@ fn remembered(ui: &mut Ui, keys: &mut BTreeSet<String>, key: &str, text: String)
 }
 
 fn step(ui: &mut Ui, done: bool, text: &str) {
-    let symbol = if done {
-        icon::CHECK_CIRCLE
+    let (symbol, state) = if done {
+        (icon::CHECK_CIRCLE, "Done")
     } else {
-        icon::CIRCLE
+        (icon::CIRCLE, "Not done yet")
     };
-    ui.label(format!("{symbol}  {text}"));
+    let shown = ui.label(format!("{symbol}  {text}"));
+    // The symbol alone says nothing to screen readers.
+    let text = format!("{state}: {text}");
+    shown.widget_info(|| WidgetInfo::labeled(Role::Label, true, text.clone()));
 }
 
 impl Form {
@@ -531,5 +538,61 @@ impl Form {
         description(ui, self.algorithm.note());
         algorithm_warning(ui, new_keys::ssh_warning(self.algorithm));
         self.passphrase.show(ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::run_for_test;
+    use crate::gui::pages::Pages;
+    use crate::gui::pages::testing::{open, wait};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    /// The page with two keys, one of which is being replaced by the other.
+    fn page(dir: &tempfile::TempDir) -> Harness<'static, Pages> {
+        let paths = Paths::below(dir.path());
+        for name in ["id_old", "id_new"] {
+            let words = ["ssh", "generate", name, "--algorithm", "ed25519"];
+            let words = [&words[..], &["--no-passphrase"]].concat();
+            run_for_test(&paths, &words).unwrap();
+        }
+        let successor = Successor::Existing("id_new".to_owned());
+        start(&paths, "id_old", &successor).unwrap();
+        let mut harness = open(Page::Health, paths);
+        wait(&mut harness, |h| {
+            h.query_by_label_contains("Check again").is_some()
+        });
+        harness
+    }
+
+    #[test]
+    fn steps_say_in_words_whether_they_are_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = page(&dir);
+        harness.get_by_label("Done: The new key id_new exists.");
+        harness.get_by_label("Not done yet: Move the old key to the folder \"retired\".");
+    }
+
+    #[test]
+    fn page_and_dialog_stay_while_the_keys_are_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = page(&dir);
+        let form = Form {
+            old: "id_old".to_owned(),
+            existing: None,
+            name: "id_typed".to_owned(),
+            algorithm: SshAlgorithm::Ed25519,
+            passphrase: NewPassphrase::default(),
+        };
+        harness.state_mut().health.dialogs.open(form);
+        harness.run_steps(3);
+        for _ in 0..3 {
+            harness.event(egui::Event::WindowFocused(true));
+            harness.run_steps(1);
+            assert!(harness.query_by_label("Name of the new key").is_some());
+            assert!(harness.query_by_label_contains("Check again").is_some());
+        }
     }
 }

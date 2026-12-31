@@ -11,11 +11,20 @@ use egui_phosphor::regular as icon;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// What the file is, and what belongs to it.
+struct Found {
+    kind: FileKind,
+    /// The private key next to a public one.
+    private_key: Option<PathBuf>,
+}
+
 struct Offer {
     path: PathBuf,
-    kind: Task<io::Result<FileKind>>,
+    found: Task<io::Result<Found>>,
     /// How many other files came with it.
     others: usize,
+    /// Whether the question what to do with it is open.
+    is_asking: bool,
 }
 
 #[derive(Default)]
@@ -27,24 +36,50 @@ fn private_key(public: &Path) -> Option<PathBuf> {
     private.is_file().then_some(private)
 }
 
-/// What can be done, the most likely first. The private key next to a public
-/// one can be imported.
-fn intents(kind: FileKind, path: &Path) -> Vec<Intent> {
-    let mut intents = kind.intents().to_vec();
-    if kind == FileKind::SshPublicKey && private_key(path).is_some() {
-        intents.insert(0, Intent::ImportSshKey);
+impl Found {
+    fn read(path: &Path) -> io::Result<Self> {
+        let kind = FileKind::of_file(path)?;
+        let is_public = kind == FileKind::SshPublicKey;
+        Ok(Self {
+            kind,
+            private_key: is_public.then(|| private_key(path)).flatten(),
+        })
     }
-    intents
+
+    /// What can be done, the most likely first. The private key next to a public
+    /// one can be imported.
+    fn intents(&self) -> Vec<Intent> {
+        let mut intents = self.kind.intents().to_vec();
+        if self.private_key.is_some() {
+            intents.insert(0, Intent::ImportSshKey);
+        }
+        intents
+    }
+
+    /// The file that an action needs.
+    fn file_for(&self, intent: Intent, path: PathBuf) -> PathBuf {
+        let private = self.private_key.clone();
+        private
+            .filter(|_| intent == Intent::ImportSshKey)
+            .unwrap_or(path)
+    }
 }
 
-/// The file that an action needs.
-fn file_for(intent: Intent, kind: FileKind, path: PathBuf) -> PathBuf {
-    let private = (intent == Intent::ImportSshKey && kind == FileKind::SshPublicKey)
-        .then(|| private_key(&path));
-    private.flatten().unwrap_or(path)
-}
+/// Said when there is a dialog, which may hold input that would be lost.
+const IS_BUSY: &str = "Close the dialog first, then drop the file again.";
 
 impl Dropped {
+    /// A dropped file that was just read.
+    #[cfg(test)]
+    pub fn found(path: &Path) -> Self {
+        Self(Some(Offer {
+            path: path.to_owned(),
+            found: Task::Done(Found::read(path)),
+            others: 0,
+            is_asking: false,
+        }))
+    }
+
     /// Call this after the page was drawn: a page may take the file itself.
     pub fn show(&mut self, ui: &Ui, page: Page, shared: &mut Shared) {
         if ui.input(|input| !input.raw.hovered_files.is_empty()) {
@@ -53,23 +88,22 @@ impl Dropped {
         let mut files = ui.input_mut(|input| std::mem::take(&mut input.raw.dropped_files));
         let is_busy = !ui.memory(|memory| memory.allows_interaction(ui.layer_id()));
         if !files.is_empty() && is_busy && self.0.is_none() {
-            // It may hold input that would be lost.
-            let text = "Close the dialog first, then drop the file again.";
-            shared.notices.error(text);
+            shared.notices.error(IS_BUSY);
         } else if !files.is_empty() {
             let path = files.remove(0).path().to_owned();
             let file = path.clone();
             self.0 = Some(Offer {
                 path,
-                kind: Task::spawn(ui.ctx(), move || FileKind::of_file(&file)),
+                found: Task::spawn(ui.ctx(), move || Found::read(&file)),
                 others: files.len(),
+                is_asking: false,
             });
         }
         let Some(offer) = &mut self.0 else { return };
-        offer.kind.poll();
-        let kind = match &offer.kind {
+        offer.found.poll();
+        let found = match &offer.found {
             Task::Running(_) => return,
-            Task::Done(Ok(kind)) => *kind,
+            Task::Done(Ok(found)) => found,
             Task::Done(Err(error)) => {
                 let text = format!("Cannot read {}: {error}", offer.path.display());
                 shared.notices.error(text);
@@ -82,24 +116,32 @@ impl Dropped {
                 return;
             }
         };
-        let intents = intents(kind, &offer.path);
+        if is_busy && !offer.is_asking {
+            // The dialog was opened while the file was read.
+            shared.notices.error(IS_BUSY);
+            self.0 = None;
+            return;
+        }
+        let intents = found.intents();
         // On a page that can use the file, there is no need to ask.
         let mut here = intents.iter().filter(|intent| intent.page() == page);
         let chosen = match (here.next(), here.next()) {
             (Some(&intent), None) => Some(intent),
-            _ => match ask(ui, offer, kind, &intents) {
+            _ => match ask(ui, offer, found.kind, &intents) {
                 (_, Some(intent)) => Some(intent),
                 (true, None) => {
                     self.0 = None;
                     return;
                 }
-                (false, None) => None,
+                (false, None) => {
+                    offer.is_asking = true;
+                    return;
+                }
             },
         };
-        if let Some(intent) = chosen
-            && let Some(offer) = self.0.take()
-        {
-            shared.start(intent, Some(file_for(intent, kind, offer.path)));
+        if let Some(intent) = chosen {
+            shared.start(intent, Some(found.file_for(intent, offer.path.clone())));
+            self.0 = None;
         }
     }
 }

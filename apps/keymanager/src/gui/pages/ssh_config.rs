@@ -2,17 +2,21 @@
 
 use super::Shared;
 use crate::activity::record;
+use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    callout, card, columns, description, dialog, diff_lines, field_width, icon_button, labelled,
-    name_for_screen_readers, page_header, primary_button, section_gap, text_field,
+    buttons, callout, came_back, card, columns, description, diff_lines, field_width, icon_button,
+    labelled, name_for_screen_readers, page_header, primary_button, section_gap, text_field,
 };
+use crate::gui::worker::{Latest, Task};
 use crate::messages::printable_lines;
 use egui::{RichText, TextEdit, Ui};
 use egui_phosphor::regular as icon;
+use km_platform::paths::Paths;
 use km_ssh::config::{Document, Scope, to_home_manager};
 use km_ssh::config_file::ConfigFile;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, channel};
 
 /// Options offered as form fields, with an example for each.
 const FIELDS: [(&str, &str, &str); 5] = [
@@ -37,9 +41,20 @@ pub struct Editor {
     /// The form field that had the focus when it was last drawn.
     typing: Option<usize>,
     new_host: String,
-    reviewing: bool,
+    /// Asks before the file is saved.
+    dialogs: Dialogs<()>,
+    /// Gets the file once it was saved, or why that failed.
+    saved: Option<Receiver<Result<ConfigFile, String>>>,
     /// Why the last attempt to save failed, until the text changes.
     problem: Option<String>,
+    /// Whether to look if another program has changed the file.
+    is_outdated: bool,
+    check: Option<Task<Result<ConfigFile, String>>>,
+    /// Whether the file has changed while there were edits.
+    differs: bool,
+    backups: Latest<Vec<PathBuf>>,
+    /// The text that was converted last, and the options for home-manager.
+    nix: Option<(String, String)>,
 }
 
 impl Editor {
@@ -54,9 +69,81 @@ impl Editor {
             fields: Default::default(),
             typing: None,
             new_host: String::new(),
-            reviewing: false,
+            dialogs: Dialogs::new(),
+            saved: None,
             problem: None,
+            is_outdated: false,
+            check: None,
+            differs: false,
+            backups: Latest::default(),
+            nix: None,
         })
+    }
+
+    /// The text as options for home-manager. Converting it again in every frame would make
+    /// the page slow with many hosts.
+    fn nix_options(&mut self) -> &str {
+        let known = self.nix.take().filter(|(text, _)| *text == self.text);
+        let known = known.unwrap_or_else(|| {
+            let options = to_home_manager(&Document::parse(&self.text));
+            (self.text.clone(), options)
+        });
+        &self.nix.insert(known).1
+    }
+
+    /// Takes the result of saving.
+    fn collect(&mut self, shared: &mut Shared) {
+        self.dialogs.collect(&mut shared.notices);
+        let saved = self.saved.as_ref().and_then(|saved| saved.try_recv().ok());
+        let Some(result) = saved else { return };
+        self.saved = None;
+        self.backups.refresh();
+        match result {
+            Ok(file) => self.file = file,
+            // It names the line, which takes longer to correct than the dialog is open.
+            Err(error) => self.problem = Some(printable_lines(&error)),
+        }
+    }
+
+    /// Takes over what other programs have changed in the file. Edits stay.
+    fn follow_file(&mut self, ui: &Ui) {
+        if self.saved.is_some() {
+            return;
+        }
+        if self.differs && self.check.is_none() && !self.has_changes() {
+            // The user has taken the edits back.
+            self.is_outdated = true;
+        }
+        if std::mem::take(&mut self.is_outdated) {
+            self.backups.refresh();
+            let path = self.file.path().to_owned();
+            self.check = Some(Task::spawn(ui.ctx(), move || {
+                ConfigFile::open(path).map_err(|error| error.to_string())
+            }));
+        }
+        if let Some(check) = &mut self.check {
+            check.poll();
+        }
+        let is_done = |check: &mut Task<_>| !matches!(check, Task::Running(_));
+        match self.check.take_if(is_done) {
+            Some(Task::Done(Ok(file))) => {
+                let is_same = file.text() == self.file.text();
+                self.differs = !is_same && self.has_changes();
+                if !self.differs {
+                    let text = file.text().to_owned();
+                    self.file = file;
+                    if !is_same {
+                        self.change(text);
+                    }
+                }
+            }
+            Some(Task::Done(Err(error))) => {
+                self.problem = Some(printable_lines(&error));
+                // Or it would be read again at once.
+                self.differs = false;
+            }
+            _ => {}
+        }
     }
 
     /// Counts what was typed into the form but is not in the text yet.
@@ -199,17 +286,35 @@ impl SshConfig {
             .any(|e| matches!(e, Some(Ok(editor)) if editor.has_changes()))
     }
 
+    /// Looks for changes by other programs the next time the page is visible.
+    pub fn refresh(&mut self) {
+        for slot in [&mut self.main, &mut self.hosts] {
+            match slot {
+                Some(Ok(editor)) => editor.is_outdated = true,
+                _ => *slot = None,
+            }
+        }
+    }
+
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        for editor in [&mut self.main, &mut self.hosts]
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            editor.collect(shared);
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
         page_header(
             ui,
             "SSH config",
             "Nothing changes until you save, and every save makes a backup.",
         );
-        if std::mem::take(&mut shared.ssh_config_changed) {
-            // Edits stay; saving them reports that the file has changed.
-            for slot in [&mut self.main, &mut self.hosts] {
-                slot.take_if(|editor| !matches!(editor, Ok(editor) if editor.has_changes()));
-            }
+        if std::mem::take(&mut shared.ssh_config_changed) || came_back(ui) {
+            self.refresh();
         }
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.show_hosts, false, "Main file");
@@ -236,6 +341,7 @@ impl SshConfig {
 
 /// Draws the editor. Returns whether the file should be read again.
 fn editor_ui(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) -> bool {
+    editor.follow_file(ui);
     let managed = editor.file.is_managed();
     let path = editor.file.path().display().to_string();
     ui.add(egui::Label::new(RichText::new(path).monospace().weak()).wrap());
@@ -263,6 +369,11 @@ fn editor_ui(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) -> bool {
         reload = toolbar(ui, editor, shared);
         if let Some(problem) = &editor.problem {
             callout(ui, Tone::Error, problem);
+        }
+        if editor.differs {
+            let text = "Another program has changed this file. Your edits are still here, but they \
+                        cannot be saved. Copy what you need, then discard them.";
+            callout(ui, Tone::Warning, text);
         }
         host_form(ui, editor, shared);
         section_gap(ui);
@@ -293,12 +404,12 @@ fn editor_ui(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) -> bool {
 
 /// Shows the current text as home-manager options, which can be selected but not
 /// edited.
-fn nix_options(ui: &mut Ui, editor: &Editor) {
+fn nix_options(ui: &mut Ui, editor: &mut Editor) {
     card(ui, "home-manager options", |ui| {
         let caption = description(ui, "The file contents above for your Nix configuration.");
-        let options = to_home_manager(&Document::parse(&editor.text));
+        let mut options = editor.nix_options();
         ui.add(
-            TextEdit::multiline(&mut options.as_str())
+            TextEdit::multiline(&mut options)
                 .id_salt("home-manager-options")
                 .code_editor()
                 .desired_width(f32::INFINITY)
@@ -317,8 +428,7 @@ fn copy_nix_button(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) {
             shared.notices.error(error);
             return;
         }
-        ui.ctx()
-            .copy_text(to_home_manager(&Document::parse(&editor.text)));
+        ui.ctx().copy_text(editor.nix_options().to_owned());
         shared.notices.success("Copied the home-manager options.");
     }
 }
@@ -327,13 +437,14 @@ fn toolbar(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) -> bool {
     let mut reload = false;
     ui.horizontal_wrapped(|ui| {
         let changed = editor.has_changes();
+        let idle = !editor.dialogs.is_working();
         if primary_button(
             ui,
             format!("{}  Review and save", icon::FLOPPY_DISK),
-            changed,
+            changed && idle,
         ) {
             match editor.apply_fields() {
-                Ok(()) => editor.reviewing = true,
+                Ok(()) => editor.dialogs.open(()),
                 Err(error) => shared.notices.error(error),
             }
         }
@@ -354,11 +465,14 @@ fn toolbar(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) -> bool {
         } else {
             "Reload"
         };
-        reload = ui.button(label).clicked();
+        reload = ui.add_enabled(idle, egui::Button::new(label)).clicked();
         copy_nix_button(ui, editor, shared);
         if changed {
             let color = ui.visuals().warn_fg_color;
             ui.label(RichText::new("Unsaved changes").color(color));
+        }
+        if !idle {
+            ui.spinner();
         }
     });
     reload
@@ -447,7 +561,19 @@ fn new_host(ui: &mut Ui, editor: &mut Editor) -> bool {
 
 fn history(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) {
     ui.collapsing("Backups", |ui| {
-        let backups = editor.file.backups();
+        let file = &editor.file;
+        let (backups, _) = editor.backups.get(|| {
+            let file = file.clone();
+            Task::spawn(ui.ctx(), move || file.backups())
+        });
+        let backups = match backups {
+            Task::Done(backups) => backups.clone(),
+            Task::Failed => Vec::new(),
+            Task::Running(_) => {
+                ui.spinner();
+                return;
+            }
+        };
         if backups.is_empty() {
             description(
                 ui,
@@ -480,11 +606,16 @@ fn file_name(path: &Path) -> String {
 }
 
 /// Shows what would change, and saves on confirmation.
-fn review(ui: &Ui, editor: &mut Editor, shared: &mut Shared) {
-    if !editor.reviewing {
-        return;
-    }
-    let (dismissed, (cancel, save)) = dialog(ui.ctx(), "review-config", 620.0, |ui| {
+fn review(ui: &Ui, editor: &mut Editor, shared: &Shared) {
+    let Editor {
+        dialogs,
+        file,
+        text,
+        saved,
+        check,
+        ..
+    } = editor;
+    dialogs.show(ui.ctx(), "review-config", 620.0, |ui, ()| {
         ui.heading("Save these changes?");
         description(
             ui,
@@ -493,41 +624,48 @@ fn review(ui: &Ui, editor: &mut Editor, shared: &mut Shared) {
         egui::ScrollArea::vertical()
             .max_height(360.0)
             .show(ui, |ui| {
-                diff_lines(ui, editor.file.text(), &editor.text);
+                diff_lines(ui, file.text(), text);
             });
-        ui.horizontal(|ui| {
-            let cancel = ui.button("Cancel").clicked();
-            let save = primary_button(ui, "Back up and save", true);
-            (cancel, save)
-        })
-        .inner
-    });
-    if cancel || dismissed {
-        editor.reviewing = false;
-    }
-    if save {
-        editor.reviewing = false;
-        let text = editor.text.clone();
-        match editor.file.save(&text) {
-            Ok(saved) => {
-                let path = editor.file.path().display().to_string();
-                record(&shared.paths, "Changed the SSH configuration", &path);
-                shared.notices.success(saved.backup.map_or_else(
-                    || "Saved.".to_owned(),
-                    |path| format!("Saved. Backup: {}", file_name(&path)),
-                ));
+        match buttons(ui, "Back up and save", true) {
+            (true, _) => Action::Close,
+            (_, true) => {
+                // It would show the file as it was before.
+                *check = None;
+                let (sender, receiver) = channel();
+                *saved = Some(receiver);
+                let (file, text, paths) = (file.clone(), text.clone(), shared.paths.clone());
+                Action::Run(Task::action(ui.ctx(), move || {
+                    let result = save(file, &text, &paths);
+                    let (file, done) = match result {
+                        Ok((file, done)) => (Ok(file), Ok(done)),
+                        Err(error) => (Err(error.clone()), Err(error)),
+                    };
+                    // Nobody wants it any more if the window was closed.
+                    let _ = sender.send(file);
+                    done
+                }))
             }
-            // It names the line, which takes longer to correct than a notice
-            // stays.
-            Err(error) => editor.problem = Some(printable_lines(&error.to_string())),
+            _ => Action::None,
         }
-    }
+    });
+}
+
+/// Saves the file, for which OpenSSH checks it. Returns it as it is then, and what to say.
+fn save(mut file: ConfigFile, text: &str, paths: &Paths) -> Result<(ConfigFile, String), String> {
+    let saved = file.save(text).map_err(|error| error.to_string())?;
+    let path = file.path().display().to_string();
+    record(paths, "Changed the SSH configuration", &path);
+    let done = saved.backup.map_or_else(
+        || "Saved.".to_owned(),
+        |path| format!("Saved. Backup: {}", file_name(&path)),
+    );
+    Ok((file, done))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::pages::testing::open;
+    use crate::gui::pages::testing::{open, wait};
     use crate::gui::pages::{Page, Pages};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
@@ -614,12 +752,66 @@ mod tests {
         harness.get_by_label_contains("Review and save").click();
         harness.run_steps(3);
         harness.get_by_label("Back up and save").click();
+        // OpenSSH checks it in the background. The dialog says what is wrong, and the page
+        // still does so after that.
+        wait(&mut harness, |h| {
+            h.query_all_by_label_contains("line 3").count() == 2
+        });
+        harness.get_by_label("Cancel").click();
         harness.run_steps(3);
         assert!(harness.query_by_label_contains("line 3").is_some());
         assert_eq!(std::fs::read_to_string(paths.ssh_config()).unwrap(), TEXT);
         editor(&mut harness, &|editor| editor.change(TEXT.to_owned()));
         harness.run_steps(3);
         assert!(harness.query_by_label_contains("line 3").is_none());
+    }
+
+    #[test]
+    fn changes_of_other_programs_are_taken_over_unless_there_are_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        std::fs::create_dir(paths.ssh()).unwrap();
+        std::fs::write(paths.ssh_config(), TEXT).unwrap();
+        let mut harness = open(Page::SshConfig, paths.clone());
+        harness.run_steps(3);
+        let text = |h: &Harness<'_, Pages>| {
+            let Some(Ok(editor)) = &h.state().ssh_config.main else {
+                panic!("the file was not opened");
+            };
+            (editor.text.clone(), editor.has_changes())
+        };
+        let other = "Host b\n";
+        std::fs::write(paths.ssh_config(), other).unwrap();
+        harness.event(egui::Event::WindowFocused(true));
+        wait(&mut harness, |h| text(h) == (other.to_owned(), false));
+        let Some(Ok(editor)) = &mut harness.state_mut().ssh_config.main else {
+            panic!("the file was not opened");
+        };
+        editor.change("Host mine\n".to_owned());
+        std::fs::write(paths.ssh_config(), TEXT).unwrap();
+        // As when the user opens the page.
+        harness.state_mut().opened(Page::SshConfig);
+        let warning = "Another program has changed this file.";
+        wait(&mut harness, |h| {
+            h.query_by_label_contains(warning).is_some()
+        });
+        assert_eq!(text(&harness), ("Host mine\n".to_owned(), true));
+        // Without the edits, nothing keeps the new contents away.
+        harness.get_by_label("Undo").click();
+        wait(&mut harness, |h| text(h) == (TEXT.to_owned(), false));
+        harness.run_steps(3);
+        assert!(harness.query_by_label_contains(warning).is_none());
+    }
+
+    #[test]
+    fn options_for_home_manager_follow_the_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = editor(&dir);
+        for text in ["", "Host a\n  Port 1\n", "Host a\n  Port 2\n"] {
+            editor.change(text.to_owned());
+            let expected = to_home_manager(&Document::parse(text));
+            assert_eq!(editor.nix_options(), expected);
+        }
     }
 
     #[test]

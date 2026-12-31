@@ -10,7 +10,7 @@ use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     NewPassphrase, SecretInput, buttons, callout, card, columns, delete_buttons, description,
-    field_width, item_title, labelled, page_header, primary_button, text_field,
+    field_width, item_title, labelled, loaded, page_header, primary_button, text_field,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
@@ -86,9 +86,11 @@ impl PinChange {
     }
 }
 
+/// Keys with the parts that can go to a card.
+type Choices = Vec<(KeyEntry, Vec<Movable>)>;
+
 struct MoveForm {
-    /// Keys with parts that can go to the card.
-    choices: Vec<(KeyEntry, Vec<Movable>)>,
+    choices: Task<Result<Choices, String>>,
     chosen: usize,
     passphrase: SecretInput,
     keep: bool,
@@ -190,12 +192,13 @@ impl Hardware {
         self.is_requested |= shared.take_request(Page::Hardware).is_some();
         let loaded = self.keys.show(ui, &shared.paths);
         if let Some(keys) = &loaded
-            && std::mem::take(&mut self.is_requested)
             && !self.dialogs.is_working()
+            && std::mem::take(&mut self.is_requested)
         {
             self.dialogs
                 .open(Dialog::CreateFido(Box::new(FidoForm::new(keys))));
         }
+        let is_loaded = loaded.is_some();
         let keys = loaded.unwrap_or_default();
         // The details of a card need the whole width.
         let has_card =
@@ -204,7 +207,7 @@ impl Hardware {
         columns(ui, 2, width, |ui, part| {
             if part == 0 {
                 card(ui, "SSH keys on security keys (FIDO2)", |ui| {
-                    self.fido_card(ui, &keys);
+                    self.fido_card(ui, &keys, is_loaded);
                 });
             } else {
                 card(ui, "OpenPGP cards", |ui| {
@@ -215,7 +218,8 @@ impl Hardware {
         self.dialog(ui, shared);
     }
 
-    fn fido_card(&mut self, ui: &mut Ui, keys: &Keys) {
+    /// `is_loaded` tells whether `keys` are all keys, so that no name is suggested twice.
+    fn fido_card(&mut self, ui: &mut Ui, keys: &Keys, is_loaded: bool) {
         let mut any = false;
         for key in &keys.ssh {
             let Some(device) = &key.security_key else {
@@ -228,7 +232,7 @@ impl Hardware {
                 description(ui, describe_security_key(device));
             });
         }
-        if !any {
+        if !any && is_loaded {
             description(
                 ui,
                 "You have no SSH key that works with a security key yet.",
@@ -236,7 +240,8 @@ impl Hardware {
         }
         ui.horizontal_wrapped(|ui| {
             let ready = !self.dialogs.is_working();
-            if primary_button(ui, format!("{}  New SSH key", icon::PLUS), ready) {
+            let label = format!("{}  New SSH key", icon::PLUS);
+            if primary_button(ui, label, ready && is_loaded) {
                 self.dialogs
                     .open(Dialog::CreateFido(Box::new(FidoForm::new(keys))));
             }
@@ -248,7 +253,7 @@ impl Hardware {
         });
     }
 
-    fn cards_card(&mut self, ui: &mut Ui, keys: &Keys, shared: &mut Shared) {
+    fn cards_card(&mut self, ui: &mut Ui, keys: &Keys, shared: &Shared) {
         let ready = !self.dialogs.is_working();
         if self.cards.is_none() {
             description(ui, "Plug in the card or security key first.");
@@ -282,20 +287,20 @@ impl Hardware {
                     let title = format!("{}  {}", printable(&info.manufacturer), info.name());
                     item_title(ui, title);
                     card_details(ui, info, keys);
-                    ui.add_enabled_ui(ready, |ui| self.card_actions(ui, info, keys, shared));
+                    ui.add_enabled_ui(ready, |ui| self.card_actions(ui, info, &shared.paths));
                 }
             }
         }
     }
 
-    fn card_actions(&mut self, ui: &mut Ui, info: &CardInfo, keys: &Keys, shared: &mut Shared) {
+    fn card_actions(&mut self, ui: &mut Ui, info: &CardInfo, paths: &Paths) {
         let mut form = None;
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button(format!("{}  Use with my keys", icon::LINK))
                 .on_hover_text("Finds the stored public keys that belong to this card.")
                 .clicked()
-                && let Action::Run(work) = link_card(ui, info.clone(), &shared.paths)
+                && let Action::Run(work) = link_card(ui, info.clone(), paths)
             {
                 self.dialogs.run(work);
                 self.on_card = true;
@@ -304,23 +309,7 @@ impl Hardware {
                 .button(format!("{}  Move a key here", icon::ARROW_SQUARE_IN))
                 .clicked()
             {
-                match movable_keys(keys, &shared.paths) {
-                    Ok(choices) if choices.is_empty() => shared.notices.error(
-                        "You have no key that can move. Cards take only keys in the older \
-                         OpenPGP format, with the secret stored here.",
-                    ),
-                    Ok(choices) => {
-                        form = Some(CardForm::Move(MoveForm {
-                            choices,
-                            chosen: 0,
-                            passphrase: SecretInput::default(),
-                            keep: false,
-                            replace: false,
-                            has_backup: false,
-                        }));
-                    }
-                    Err(error) => shared.notices.error(format!("{error:#}")),
-                }
+                form = Some(CardForm::Move(MoveForm::new(ui, paths)));
             }
             if ui
                 .button(format!("{}  New key on the card", icon::PLUS))
@@ -400,13 +389,31 @@ impl Hardware {
     }
 }
 
-fn movable_keys(keys: &Keys, paths: &Paths) -> Result<Vec<(KeyEntry, Vec<Movable>)>> {
+impl MoveForm {
+    /// Looks in the background for the keys, because it reads their files.
+    fn new(ui: &Ui, paths: &Paths) -> Self {
+        let paths = paths.clone();
+        Self {
+            choices: Task::spawn(ui.ctx(), move || {
+                movable_keys(&paths).map_err(|error| format!("{error:#}"))
+            }),
+            chosen: 0,
+            passphrase: SecretInput::default(),
+            keep: false,
+            replace: false,
+            has_backup: false,
+        }
+    }
+}
+
+fn movable_keys(paths: &Paths) -> Result<Choices> {
     let store = KeyStore::new(paths.openpgp());
     let mut choices = Vec::new();
-    for key in keys.pgp.iter().filter(|key| key.info.version == 4) {
-        let parts = cards::movable(&store, key)?;
+    let keys = store.list()?.keys;
+    for key in keys.into_iter().filter(|key| key.info.version == 4) {
+        let parts = cards::movable(&store, &key)?;
         if !parts.is_empty() {
-            choices.push((key.clone(), parts));
+            choices.push((key, parts));
         }
     }
     Ok(choices)
@@ -590,6 +597,28 @@ fn with_card(
     })
 }
 
+/// Tells the agent that the card has another PIN now, and adds to the message what the user
+/// has to do if that did not work.
+fn with_new_pin(paths: &Paths, card: &str, message: &str) -> String {
+    match cards::forget_pin(paths, card) {
+        Some(problem) => format!("{message} {problem}"),
+        None => message.to_owned(),
+    }
+}
+
+/// Adds to the message where to tell GnuPG about a new key, if it uses our agent.
+fn with_gnupg_news(paths: &Paths, key: &KeyEntry, message: String) -> String {
+    #[cfg(unix)]
+    if crate::gnupg_setup::news_note(paths, key).is_some() {
+        return format!(
+            "{message} GnuPG does not know about it yet: choose Copy new keys on the page Agent."
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = (paths, key);
+    message
+}
+
 /// Changes the card itself, and records that under its name.
 fn change_card(
     ui: &Ui,
@@ -727,13 +756,15 @@ fn reset(ui: &mut Ui, info: &CardInfo, typed: &mut String, paths: &Paths) -> Act
     let serial = typed.trim().to_owned();
     match delete_buttons(ui, "Delete everything", serial.eq_ignore_ascii_case(&name)) {
         (true, _) => Action::Close,
-        (_, true) => change_card(ui, info, "Reset a card", paths, move |card| {
-            card.factory_reset(&serial)?;
-            Ok(
-                "The card is empty. The PIN is 123456 and the admin PIN is 12345678. Change both."
-                    .to_owned(),
-            )
-        }),
+        (_, true) => {
+            let agent = paths.clone();
+            change_card(ui, info, "Reset a card", paths, move |card| {
+                card.factory_reset(&serial)?;
+                let text = "The card is empty. The PIN is 123456 and the admin PIN is 12345678. \
+                            Change both.";
+                Ok(with_new_pin(&agent, &name, text))
+            })
+        }
         _ => Action::None,
     }
 }
@@ -761,23 +792,33 @@ fn change_pin(
         ui,
         "The PIN has at least 6 characters, the admin PIN at least 8.",
     );
-    let ready = ready && !new.is_empty() && new.matches(repeat);
+    let is_repeated = new.matches(repeat);
+    if !is_repeated && !repeat.is_empty() && ui.is_enabled() {
+        description(ui, "The new PINs do not match.");
+    }
+    let ready = ready && !new.is_empty() && is_repeated;
     match buttons(ui, "Change", ready) {
         (true, _) => Action::Close,
         (_, true) => {
             let (change, old, new) = (*change, pin.take(), new.take());
             *repeat = SecretInput::default();
+            let (agent, name) = (paths.clone(), info.name());
             change_card(ui, info, "Changed a PIN", paths, move |mut card| {
                 let kind = match change {
                     PinChange::User => PinKind::User,
                     PinChange::Admin => PinKind::Admin,
                     PinChange::Unblock => {
                         card.unblock(&old, &new)?;
-                        return Ok("The card has a new PIN.".to_owned());
+                        return Ok(with_new_pin(&agent, &name, "The card has a new PIN."));
                     }
                 };
                 card.change_pin(kind, &old, &new)?;
-                Ok(format!("The {kind} was changed."))
+                let text = format!("The {kind} was changed.");
+                Ok(match kind {
+                    PinKind::User => with_new_pin(&agent, &name, &text),
+                    // The agent never has this one.
+                    PinKind::Admin => text,
+                })
             })
         }
         _ => Action::None,
@@ -832,10 +873,11 @@ fn generate(
             let paths = paths.clone();
             with_card(ui, info, move |mut card| {
                 let key = cards::generate(&paths, &mut card, &admin, &user, &new, &touch_now)?;
-                Ok(format!(
+                let text = format!(
                     "Created the key of {} on the card.",
                     printable(key.info.name())
-                ))
+                );
+                Ok(with_gnupg_news(&paths, &key, text))
             })
         }
         _ => Action::None,
@@ -850,6 +892,21 @@ fn move_key(
     paths: &Paths,
 ) -> Action {
     ui.heading("Move a key to the card");
+    let choices = loaded(ui, &mut form.choices, "Your keys could not be read.");
+    let Some(choices) = choices.filter(|choices| !choices.is_empty()) else {
+        if matches!(&form.choices, Task::Done(Ok(_))) {
+            ui.label(
+                "You have no key that can move. Cards take only keys in the older OpenPGP format, \
+                 with the secret stored here.",
+            );
+        }
+        ui.add_space(8.0);
+        return if ui.button("Close").clicked() {
+            Action::Close
+        } else {
+            Action::None
+        };
+    };
     let label = |(key, _): &(KeyEntry, Vec<Movable>)| {
         let id = &key.info.fingerprint;
         format!(
@@ -858,9 +915,9 @@ fn move_key(
             &id[..id.len().min(8)]
         )
     };
-    let names = form.choices.iter().map(label).enumerate();
+    let names = choices.iter().map(label).enumerate();
     choose(ui, "Key", &mut form.chosen, &names.collect::<Vec<_>>());
-    let Some((key, parts)) = form.choices.get(form.chosen) else {
+    let Some((key, parts)) = choices.get(form.chosen) else {
         return Action::Close;
     };
     let slots: Vec<_> = parts.iter().map(|part| part.slot).collect();
@@ -909,5 +966,111 @@ fn move_key(
             })
         }
         _ => Action::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::pages::testing::{open, wait};
+    use egui_kittest::kittest::Queryable;
+
+    fn card() -> CardInfo {
+        CardInfo {
+            id: [0; 16],
+            manufacturer: "Test".to_owned(),
+            version: "3.4".to_owned(),
+            holder: String::new(),
+            url: String::new(),
+            slots: Vec::new(),
+            user_tries: 3,
+            admin_tries: 3,
+            signatures: None,
+        }
+    }
+
+    #[test]
+    fn request_for_a_new_key_waits_for_the_work_on_the_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = open(Page::Hardware, Paths::below(dir.path()));
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let work = Task::spawn(&harness.ctx, move || {
+            finished.recv().map_err(|error| error.to_string())?;
+            Ok("Done.".to_owned())
+        });
+        let pages = harness.state_mut();
+        pages.hardware.dialogs.run(work);
+        let intent = crate::gui::commands::Intent::NewHardwareKey;
+        pages.shared.start(intent, None);
+        harness.run_steps(5);
+        let is_open = |harness: &mut egui_kittest::Harness<'_, crate::gui::pages::Pages>| {
+            let dialog = harness.state_mut().hardware.dialogs.current();
+            matches!(dialog, Some(Dialog::CreateFido(_)))
+        };
+        assert!(!is_open(&mut harness));
+        finish.send(()).unwrap();
+        wait(&mut harness, |h| h.query_by_label("Done.").is_some());
+        wait(&mut harness, |h| h.query_by_label("Cancel").is_some());
+        assert!(is_open(&mut harness));
+    }
+
+    #[test]
+    fn dialog_says_that_no_key_can_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let mut harness = open(Page::Hardware, paths);
+        let choices = Task::spawn(&harness.ctx, || Ok(Vec::new()));
+        harness.state_mut().hardware.dialogs.open(Dialog::Card {
+            info: card(),
+            form: CardForm::Move(MoveForm {
+                choices,
+                chosen: 0,
+                passphrase: SecretInput::default(),
+                keep: false,
+                replace: false,
+                has_backup: false,
+            }),
+            pin: PinField::default(),
+        });
+        wait(&mut harness, |h| {
+            h.query_by_label_contains("You have no key that can move")
+                .is_some()
+        });
+        harness.get_by_label("Close").click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Move a key to the card").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_pin_reaches_the_agent_or_the_user_learns_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let name = card().name();
+        // No agent runs, so it cannot have the old PIN.
+        assert_eq!(with_new_pin(&paths, &name, "Changed."), "Changed.");
+        let socket = paths.agent_socket();
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        // An agent that does not answer.
+        let agent = std::thread::spawn(move || drop(listener.accept()));
+        let text = with_new_pin(&paths, &name, "Changed.");
+        agent.join().unwrap();
+        assert!(text.contains("may still use the old PIN"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_key_on_a_card_tells_what_gnupg_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let profile = km_core::algorithm::PgpProfile::GnupgCompatible;
+        let key = KeyStore::new(paths.openpgp())
+            .generate(profile, "Me", None, None)
+            .unwrap();
+        let news = || with_gnupg_news(&paths, &key, "Created.".to_owned());
+        assert_eq!(news(), "Created.");
+        crate::gnupg_setup::set(&paths, true).unwrap();
+        assert!(news().contains("Copy new keys"));
     }
 }

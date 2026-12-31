@@ -1,14 +1,16 @@
 //! Hosts from the configuration: connect, test and install keys.
 
+mod host_key;
 mod setup;
 mod tailnet;
 
 use super::parts::facts;
 use super::ssh_keys::SshKeys;
 use super::{Page, Shared};
-use crate::cli::ssh::{client, explain};
+use crate::cli::ssh::client;
 use crate::gui::browser::{Action, Browser, Entry, Group, Place, card_actions, line, view_switch};
 use crate::gui::commands::Intent;
+use crate::gui::dialogs::Dialogs;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     callout, card, description, description_text, item_title, labelled, name_for_screen_readers,
@@ -19,6 +21,7 @@ use crate::messages::printable;
 use crate::rotation::user_files;
 use egui::{ComboBox, RichText, ScrollArea, TextEdit, Ui};
 use egui_phosphor::regular as icon;
+use km_platform::paths::Paths;
 use km_ssh::config::{Scope, check_host_name};
 use km_ssh::session::{Outcome, TestReport};
 use std::collections::BTreeMap;
@@ -41,7 +44,11 @@ fn host_id(name: &str, earlier: usize) -> String {
 
 #[derive(Default)]
 pub struct Hosts {
+    /// The list that was read last. It stays visible while it is read again.
     rows: Option<Result<Vec<HostRow>, String>>,
+    loading: Option<Task<Result<Vec<HostRow>, String>>>,
+    /// The entry to select once the list is there.
+    wanted: Option<String>,
     /// Whether to read the configuration again.
     is_outdated: bool,
     browser: Browser,
@@ -56,13 +63,14 @@ pub struct Hosts {
     wants_host: bool,
     tests: BTreeMap<String, Task<Result<TestReport, String>>>,
     tailnet: tailnet::Tailnet,
+    dialogs: Dialogs<host_key::Forget>,
     /// The form for a host that is set up for the first time.
     setup: Option<setup::Setup>,
 }
 
-fn load(shared: &Shared) -> Result<Vec<HostRow>, String> {
+fn load(paths: &Paths) -> Result<Vec<HostRow>, String> {
     let mut rows: Vec<HostRow> = Vec::new();
-    for file in user_files(&shared.paths).map_err(|e| e.to_string())? {
+    for file in user_files(paths).map_err(|e| e.to_string())? {
         for section in file.document.sections() {
             let Scope::Host(names) = &section.scope else {
                 continue;
@@ -124,10 +132,47 @@ fn connect_action(name: &str, enabled: bool) -> Action {
 }
 
 impl Hosts {
-    pub const fn refresh(&mut self) {
+    pub fn refresh(&mut self) {
         self.is_outdated = true;
         self.wants_host = false;
         self.tailnet.refresh();
+        self.forget_tests();
+    }
+
+    /// Drops the results of tests, because the servers may have changed since.
+    fn forget_tests(&mut self) {
+        self.tests
+            .retain(|_, test| matches!(test, Task::Running(_)));
+    }
+
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        if self.dialogs.collect(&mut shared.notices) {
+            self.forget_tests();
+        }
+    }
+
+    /// Reads the configuration in the background.
+    fn load_rows(&mut self, ui: &Ui, shared: &Shared) {
+        if std::mem::take(&mut self.is_outdated) || self.rows.is_none() && self.loading.is_none() {
+            let paths = shared.paths.clone();
+            self.loading = Some(Task::spawn(ui.ctx(), move || load(&paths)));
+        }
+        let Some(mut task) = self.loading.take() else {
+            return;
+        };
+        task.poll();
+        self.rows = Some(match task {
+            Task::Running(_) => {
+                self.loading = Some(task);
+                return;
+            }
+            Task::Done(rows) => rows,
+            Task::Failed => Err("The configuration could not be read.".to_owned()),
+        });
+        if let Some(id) = self.wanted.take() {
+            self.browser.selected = Some(id);
+        }
     }
 
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared, keys: &mut SshKeys) {
@@ -148,14 +193,10 @@ impl Hosts {
             let text = format!("Choose a host to install {} there, or add one.", self.key);
             callout(ui, Tone::Info, &text);
         }
-        if std::mem::take(&mut self.is_outdated) {
-            self.rows = None;
-        }
-        if self.rows.is_none() {
-            self.rows = Some(load(shared));
-        }
+        self.load_rows(ui, shared);
         self.hosts(ui, shared);
         self.setup(ui, shared, keys);
+        host_key::dialog(ui, &mut self.dialogs, shared);
     }
 
     /// Finds out which keys there are, and keeps the choice valid.
@@ -228,7 +269,7 @@ impl Hosts {
             }
         });
         let host = self.quick.trim().to_owned();
-        self.test_result(ui, &host, Place::Details);
+        self.test_result(ui, &host, Place::Details, shared);
     }
 
     /// The list, with the details of one host.
@@ -255,6 +296,8 @@ impl Hosts {
                 card(ui, "No hosts yet", |ui| {
                     ui.label("Add a host to set up a server and install a key there.");
                 });
+            } else if self.rows.is_none() {
+                ui.spinner();
             }
             return;
         }
@@ -310,7 +353,7 @@ impl Hosts {
         description(ui, &row.target);
         facts(ui, row.about.iter().cloned());
         ui.horizontal_wrapped(|ui| self.connect_buttons(ui, &row.name, true, shared));
-        self.test_result(ui, &row.name, Place::Details);
+        self.test_result(ui, &row.name, Place::Details, shared);
         self.key_section(ui, &row.name, shared);
     }
 
@@ -322,7 +365,7 @@ impl Hosts {
             self.connect_buttons(ui, &row.name, true, shared);
             self.key_menus(ui, &row.name, shared);
         });
-        self.test_result(ui, &row.name, Place::Card);
+        self.test_result(ui, &row.name, Place::Card, shared);
     }
 
     /// Buttons of a card that install a key. There is no space to choose the key
@@ -444,7 +487,7 @@ impl Hosts {
         self.tests.insert(name, task);
     }
 
-    fn test_result(&mut self, ui: &mut Ui, host: &str, place: Place) {
+    fn test_result(&mut self, ui: &mut Ui, host: &str, place: Place, shared: &Shared) {
         let Some(task) = self.tests.get_mut(host) else {
             return;
         };
@@ -458,7 +501,13 @@ impl Hosts {
             }
             Task::Failed => callout(ui, Tone::Error, "The test failed unexpectedly."),
             Task::Done(Err(error)) => callout(ui, Tone::Error, error),
-            Task::Done(Ok(report)) => show_report(ui, report, place),
+            Task::Done(Ok(report)) => {
+                if show_report(ui, report, place) {
+                    let key = report.host_key.clone();
+                    let forget = host_key::Forget::new(ui, host, key, &shared.paths);
+                    self.dialogs.open(forget);
+                }
+            }
         }
     }
 }
@@ -474,14 +523,18 @@ fn install_hint(key: &str, both_ways: bool) -> String {
     }
 }
 
-/// Shows the result of a test. The messages of `ssh` are only in the details.
-fn show_report(ui: &mut Ui, report: &TestReport, place: Place) {
-    let tone = match report.outcome {
-        Outcome::Success => Tone::Good,
-        Outcome::HostKeyProblem | Outcome::AuthenticationFailed => Tone::Warning,
-        Outcome::Unreachable => Tone::Error,
-    };
-    callout(ui, tone, explain(report.outcome));
+/// Shows the result of a test. The messages of `ssh` are only in the details. Returns
+/// whether the user wants to forget the old key of the server.
+fn show_report(ui: &mut Ui, report: &TestReport, place: Place) -> bool {
+    let mut forget = false;
+    match report.outcome {
+        Outcome::Success => callout(ui, Tone::Good, "Logging in works."),
+        Outcome::AuthenticationFailed => {
+            callout(ui, Tone::Warning, "The server accepts none of your keys.");
+        }
+        Outcome::Unreachable => callout(ui, Tone::Error, "The server cannot be reached."),
+        Outcome::HostKeyProblem => forget = host_key::problem(ui, report),
+    }
     if let Some(kex) = &report.key_exchange {
         let kind = if report.is_quantum_safe() == Some(true) {
             "post-quantum"
@@ -500,6 +553,7 @@ fn show_report(ui: &mut Ui, report: &TestReport, place: Place) {
                 ui.label(RichText::new(&report.messages).monospace());
             });
     }
+    forget
 }
 
 fn connect(shared: &mut Shared, host: &str) {
@@ -524,4 +578,104 @@ fn install_key(
     }
     arguments.extend(["--key", key, host]);
     open_terminal(shared, &arguments)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::pages::Pages;
+    use crate::gui::pages::testing::{open, wait};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+    use km_ssh::session::HostKeyIssue;
+
+    const NEW_KEY: &str = "SHA256:now";
+
+    /// Shows the page with one host, for which a test found this.
+    fn page(paths: &Paths, issue: HostKeyIssue) -> Harness<'static, Pages> {
+        let mut harness = open(Page::Hosts, paths.clone());
+        harness.state_mut().shared.tailscale = None;
+        wait(&mut harness, |h| shows(h, "web"));
+        let report = TestReport {
+            outcome: Outcome::HostKeyProblem,
+            key_exchange: None,
+            messages: String::new(),
+            accepted: km_ssh::session::Accepted::default(),
+            host_key_issue: Some(issue),
+            host_key: Some(NEW_KEY.to_owned()),
+        };
+        let hosts = &mut harness.state_mut().hosts;
+        hosts.tests.insert("web".to_owned(), Task::Done(Ok(report)));
+        harness.run_steps(3);
+        harness
+    }
+
+    fn shows(harness: &Harness<'_, Pages>, text: &str) -> bool {
+        harness.query_all_by_label_contains(text).next().is_some()
+    }
+
+    /// A home with the host `web`, whose keys OpenSSH remembers in a file of its own.
+    fn home() -> (tempfile::TempDir, Paths, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        std::fs::create_dir(paths.ssh()).unwrap();
+        let known = paths.ssh().join("known");
+        let config = format!(
+            "Host web\n  HostName web.example.org\n  GlobalKnownHostsFile none\n  \
+             UserKnownHostsFile {}\n",
+            known.display()
+        );
+        std::fs::write(paths.ssh_config(), config).unwrap();
+        (dir, paths, known)
+    }
+
+    #[test]
+    fn kinds_of_problems_with_the_key_of_a_server_are_told_apart() {
+        let (_dir, paths, _) = home();
+        for (issue, text, can_forget) in [
+            (HostKeyIssue::New, "You have not connected", false),
+            (HostKeyIssue::Changed, "another key than before", true),
+            (HostKeyIssue::Revoked, "was revoked", false),
+            (HostKeyIssue::OnTheWay, "on the way to this one", false),
+        ] {
+            let harness = page(&paths, issue);
+            assert!(shows(&harness, text), "{issue:?}");
+            assert!(shows(&harness, NEW_KEY), "{issue:?}");
+            assert_eq!(shows(&harness, "Forget the old key"), can_forget);
+        }
+    }
+
+    #[test]
+    fn old_key_of_a_server_is_forgotten_after_a_question() {
+        if !km_testkit::have_tools(&["ssh", "ssh-keygen"]) {
+            return;
+        }
+        let (_dir, paths, known) = home();
+        let algorithm = km_core::algorithm::SshAlgorithm::Ed25519;
+        let key = km_ssh::key::generate(algorithm, "", None).unwrap();
+        let key = key.public_key().to_openssh().unwrap();
+        let line = format!("web.example.org {key}\n");
+        std::fs::write(&known, format!("{line}other.example.org {key}\n")).unwrap();
+        let mut harness = page(&paths, HostKeyIssue::Changed);
+        harness.get_by_label_contains("Forget the old key").click();
+        wait(&mut harness, |h| shows(h, "Remembered keys"));
+        harness.get_by_label("Forget the key").click();
+        wait(&mut harness, |h| shows(h, "Forgot the old key of web"));
+        let left = std::fs::read_to_string(&known).unwrap();
+        assert_eq!(left, format!("other.example.org {key}\n"));
+        // The result of the test was about the old key.
+        assert!(!shows(&harness, "another key than before"));
+    }
+
+    #[test]
+    fn list_is_read_again_without_disappearing_and_old_results_go() {
+        let (_dir, paths, _) = home();
+        let mut harness = page(&paths, HostKeyIssue::Revoked);
+        std::fs::write(paths.ssh_config(), "Host web\nHost new\n").unwrap();
+        harness.state_mut().opened(Page::Hosts);
+        harness.run_steps(1);
+        assert!(shows(&harness, "web"));
+        assert!(!shows(&harness, "was revoked"));
+        wait(&mut harness, |h| shows(h, "new"));
+    }
 }

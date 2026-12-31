@@ -36,14 +36,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// An authority with everything that belongs to it.
-#[derive(Clone)]
 struct Loaded {
     authority: Authority,
     /// Or why they cannot be read, which does not affect the other authorities.
     issued: Result<IssuedList, String>,
 }
 
-#[derive(Clone)]
 struct State {
     authorities: Vec<Loaded>,
     /// Names of the user's own SSH keys.
@@ -273,9 +271,15 @@ pub struct SshCa {
     is_inspecting: bool,
     input: Input,
     inspection: Option<(Subject, Task<Result<Inspected, String>>)>,
-    /// Public key to issue a certificate for, once the authorities are loaded.
-    /// Empty if none was chosen.
-    request: Option<PathBuf>,
+    /// Public key to issue a certificate for, once it and the authorities are loaded, or
+    /// why it cannot be read. Empty if none was chosen.
+    request: Option<Task<Result<String, String>>>,
+}
+
+fn read_public_key(file: &Path) -> Result<String, String> {
+    std::fs::read_to_string(file)
+        .map(|text| text.trim().to_owned())
+        .map_err(|error| format!("Cannot read {}: {error}", file.display()))
 }
 
 fn inspect(paths: &Paths, source: &Source) -> anyhow::Result<Inspected> {
@@ -314,7 +318,7 @@ impl SshCa {
             "Servers trust one authority instead of a list of keys.",
         );
         if let Some(request) = shared.take_request(Page::SshCa) {
-            self.start(request, shared);
+            self.start(ui, request, shared);
         }
         self.toolbar(ui, shared);
         self.authorities(ui, shared);
@@ -330,6 +334,8 @@ impl SshCa {
             let mut button = |symbol, label| ui.button(format!("{symbol}  {label}")).clicked();
             if button(icon::MAGNIFYING_GLASS, "Inspect") {
                 self.is_inspecting = true;
+                // The file may have changed since then.
+                self.inspection = None;
             }
             if button(icon::ARROWS_CLOCKWISE, "Refresh") {
                 self.refresh();
@@ -343,23 +349,28 @@ impl SshCa {
     }
 
     /// Does what was started elsewhere, or by dropping a file on the window.
-    fn start(&mut self, request: Started, shared: &Shared) {
+    fn start(&mut self, ui: &Ui, request: Started, shared: &Shared) {
         match request.intent {
             Intent::NewSshAuthority => self.dialogs.open(Dialog::create(shared)),
             Intent::IssueSshCertificate => {
-                self.request = Some(request.file.unwrap_or_default());
+                self.request = Some(request.file.map_or_else(
+                    || Task::Done(Ok(String::new())),
+                    |file| Task::spawn(ui.ctx(), move || read_public_key(&file)),
+                ));
             }
             _ => {
                 if let Some(path) = &request.file {
                     self.input.choose(path);
                 }
+                // The file may have changed since it was inspected last.
+                self.inspection = None;
                 self.is_inspecting = true;
             }
         }
     }
 
     /// Asks for a certificate from the chosen authority, or else the first one.
-    fn issue(&mut self, public_key: &Path, state: &State, shared: &mut Shared) {
+    fn issue(&mut self, public_key: Result<String, String>, state: &State, shared: &mut Shared) {
         let mut all = state.authorities.iter().map(|loaded| &loaded.authority);
         let chosen = all
             .clone()
@@ -370,34 +381,51 @@ impl SshCa {
             return;
         };
         let mut form = IssueForm::new(authority.clone(), Kind::User, &state.keys);
-        if !public_key.as_os_str().is_empty() {
-            match std::fs::read_to_string(public_key) {
-                Ok(text) => {
-                    text.trim().clone_into(&mut form.public_key);
-                    form.own_key = None;
-                }
-                Err(error) => {
-                    let text = format!("Cannot read {}: {error}", public_key.display());
-                    shared.notices.error(text);
-                }
+        match public_key {
+            Ok(text) if text.is_empty() => {}
+            Ok(text) => {
+                form.public_key = text;
+                form.own_key = None;
             }
+            Err(error) => shared.notices.error(error),
         }
         self.dialogs.open(Dialog::Issue(Box::new(form)));
     }
 
     fn authorities(&mut self, ui: &mut Ui, shared: &mut Shared) {
-        let task = self.state.get_or_insert_with(|| {
+        // Taken out, so that the buttons can change the rest.
+        let mut task = self.state.take().unwrap_or_else(|| {
             let paths = shared.paths.clone();
             Task::spawn(ui.ctx(), move || {
                 load(&paths).map_err(|error| format!("{error:#}"))
             })
         });
-        let Some(state) = loaded(ui, task, "The authorities could not be read.").cloned() else {
-            return;
-        };
-        if let Some(public_key) = self.request.take() {
-            self.issue(&public_key, &state, shared);
+        if let Some(state) = loaded(ui, &mut task, "The authorities could not be read.") {
+            self.answer_request(state, shared);
+            self.list(ui, state, shared);
         }
+        self.state = Some(task);
+    }
+
+    /// Opens the form for a certificate if somebody asked for it, once the key is read.
+    fn answer_request(&mut self, state: &State, shared: &mut Shared) {
+        if let Some(request) = &mut self.request {
+            request.poll();
+        }
+        match self
+            .request
+            .take_if(|request| !matches!(request, Task::Running(_)))
+        {
+            Some(Task::Done(public_key)) => self.issue(public_key, state, shared),
+            Some(_) => {
+                let text = "The public key could not be read.".to_owned();
+                self.issue(Err(text), state, shared);
+            }
+            None => {}
+        }
+    }
+
+    fn list(&mut self, ui: &mut Ui, state: &State, shared: &mut Shared) {
         if state.authorities.is_empty() {
             card(ui, "No authority yet", |ui| {
                 ui.label(
@@ -407,7 +435,7 @@ impl SshCa {
             });
             return;
         }
-        let groups = groups(&state, &self.search.to_lowercase());
+        let groups = groups(state, &self.search.to_lowercase());
         if groups.iter().all(|group| group.entries.is_empty()) {
             description(ui, "No authority and no certificate matches the search.");
             return;
@@ -430,7 +458,11 @@ impl SshCa {
                     return;
                 }
                 let mut issued = loaded.certificates().iter();
-                if let Some(issued) = issued.find(|issued| id == issued_id(name, issued)) {
+                let prefix = issued_prefix(name);
+                let Some(text) = id.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if let Some(issued) = issued.find(|issued| issued.certificate.text == text) {
                     match place {
                         Place::Card => {
                             card_actions(ui, |ui| {
@@ -541,7 +573,8 @@ impl SshCa {
     fn revocation_list(&mut self, ui: &mut Ui, authority: &str, shared: &Shared) {
         let task = self.lists.entry(authority.to_owned()).or_insert_with(|| {
             let (paths, name) = (shared.paths.clone(), authority.to_owned());
-            Task::spawn(ui.ctx(), move || {
+            // It may write the file.
+            Task::action(ui.ctx(), move || {
                 Authorities::new(paths.ssh_authorities())
                     .revocation_list(&name)
                     .map_err(|error| error.to_string())
@@ -752,7 +785,11 @@ fn authority_id(name: &str) -> String {
 
 /// Numbers can repeat, so the certificate itself tells it apart.
 fn issued_id(authority: &str, issued: &Issued) -> String {
-    format!("issued by {authority}: {}", issued.certificate.text)
+    format!("{}{}", issued_prefix(authority), issued.certificate.text)
+}
+
+fn issued_prefix(authority: &str) -> String {
+    format!("issued by {authority}: ")
 }
 
 /// The authorities that match a search, and what each one issued.
@@ -1032,8 +1069,17 @@ fn change_passphrase(
         old.show(ui, "Current passphrase");
     }
     new.show(ui);
-    let ready = new.problem().is_none() && !(locked && old.is_empty());
-    match buttons(ui, "Change passphrase", ready) {
+    let problem = if locked && old.is_empty() {
+        Some("Enter the current passphrase.")
+    } else {
+        new.problem()
+    };
+    if let Some(problem) = problem
+        && ui.is_enabled()
+    {
+        description(ui, problem);
+    }
+    match buttons(ui, "Change passphrase", problem.is_none()) {
         (true, _) => Action::Close,
         (_, true) => {
             let (paths, name) = (paths.clone(), authority.name.clone());
@@ -1210,6 +1256,56 @@ mod tests {
         harness.get_by_role_and_label(Role::Button, "alice").click();
         harness.run_steps(3);
         assert_eq!(count(&harness), 2);
+    }
+
+    #[test]
+    fn inspected_certificate_can_be_revoked() {
+        if !km_testkit::have_tools(&["ssh-keygen"]) {
+            return;
+        }
+        let (_dir, paths) = world();
+        KeyStore::new(paths.ssh())
+            .generate("id", SshAlgorithm::Ed25519, "", None)
+            .unwrap();
+        let now = km_pgp::info::now();
+        certify(&paths, "alice", now - 60, now + 86_400);
+        let store = Authorities::new(paths.ssh_authorities());
+        let issued = move || store.issued("work").unwrap().certificates.remove(0);
+        let file = paths.ssh().join("copy-cert.pub");
+        std::fs::write(&file, issued().certificate.text).unwrap();
+        let mut harness = open(Page::SshCa, paths);
+        let shared = &mut harness.state_mut().shared;
+        shared.start(Intent::InspectSshCertificate, Some(file));
+        let shows = |h: &egui_kittest::Harness<'_, crate::gui::pages::Pages>, text: &str| {
+            h.query_all_by_label_contains(text).next().is_some()
+        };
+        wait(&mut harness, |h| {
+            shows(h, "Valid, and issued by one of your authorities.")
+        });
+        let buttons = harness.get_all_by_label_contains("  Revoke");
+        buttons.last().unwrap().click();
+        harness.run_steps(3);
+        assert!(shows(&harness, "Revoke this certificate?"));
+        harness.get_by_label("Revoke permanently").click();
+        // It is checked again and not shown as valid any more.
+        wait(&mut harness, |h| shows(h, "This certificate is revoked."));
+        assert!(issued().revoked);
+    }
+
+    #[test]
+    fn form_says_what_is_missing_for_a_new_passphrase() {
+        let (_dir, paths) = world();
+        let mut harness = open(Page::SshCa, paths);
+        wait(&mut harness, |h| {
+            h.query_all_by_label_contains("Change passphrase")
+                .next()
+                .is_some()
+        });
+        let buttons = harness.get_all_by_label_contains("Change passphrase");
+        buttons.last().unwrap().click();
+        harness.run_steps(3);
+        let missing = "Enter a passphrase, or choose to store the key without one.";
+        assert!(harness.query_by_label(missing).is_some());
     }
 
     #[test]

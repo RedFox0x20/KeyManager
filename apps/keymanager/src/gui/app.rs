@@ -10,7 +10,7 @@ use super::logo;
 use super::pages::{Page, Pages};
 use super::palette::{Choice, Palette};
 use super::theme;
-use super::widgets::{dialog, follow_focus, forget_secrets, item_title};
+use super::widgets::{came_back, dialog, follow_focus, forget_secrets, item_title};
 use super::worker;
 use egui::{Event, Key, RichText, Ui};
 use egui_phosphor::regular as icon;
@@ -204,11 +204,7 @@ impl App {
     /// Writes changed settings, once the user has finished the change, and takes
     /// over what other processes changed.
     fn sync_settings(&mut self, ui: &Ui) {
-        let came_back = ui.input(|input| {
-            let focus = |event: &Event| matches!(event, Event::WindowFocused(true));
-            input.events.iter().any(focus)
-        });
-        if came_back {
+        if came_back(ui) {
             self.outdated = true;
             // The user may have installed another version of a program meanwhile.
             let context = ui.ctx().clone();
@@ -964,7 +960,7 @@ mod tests {
             h.query_by_role(egui::Role::ComboBox)
                 .and_then(|node| node.value())
         };
-        assert_eq!(chosen(&harness).as_deref(), Some("second"));
+        wait_for(&mut harness, |h| chosen(h).as_deref() == Some("second"));
         let hint = harness.query_by_label_contains("Choose a host to install second");
         assert!(hint.is_some());
     }
@@ -1063,7 +1059,9 @@ mod tests {
         harness.run_steps(3);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "Host old\n");
         harness.get_by_label("Back up and save").click();
-        harness.run_steps(3);
+        wait_for(&mut harness, |h| {
+            !h.state().content.ssh_config.has_changes()
+        });
         assert!(
             std::fs::read_to_string(&path)
                 .unwrap()

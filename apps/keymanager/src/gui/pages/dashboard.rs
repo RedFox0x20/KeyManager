@@ -9,6 +9,7 @@ use crate::gui::widgets::{
     strength_badge,
 };
 use crate::gui::worker::Task;
+use crate::through_gnupg;
 use egui::{Align, Grid, Layout, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_agent::git::Scope;
@@ -44,6 +45,8 @@ impl Progress {
             key.private != PrivatePart::Missing && crate::own::is_own_ssh(paths, &key.fingerprint)
         };
         let own_pgp = |key: &km_pgp::store::KeyEntry| key.own;
+        // Asks GnuPG, and only if there is no other key.
+        let in_gnupg = || through_gnupg::own_keys(paths).is_ok_and(|keys| !keys.is_empty());
         let ssh = km_ssh::store::KeyStore::new(paths.ssh()).list();
         let pgp = km_pgp::store::KeyStore::new(paths.openpgp()).list();
         let git = crate::signing_setup::git(paths).current(&Scope::Global);
@@ -54,7 +57,7 @@ impl Progress {
             installed: happened(INSTALLED_SSH_KEY),
             backup: happened(BACKED_UP),
             ssh_key: ssh.is_ok_and(|keys| keys.iter().any(own_ssh)),
-            pgp_key: pgp.is_ok_and(|list| list.keys.iter().any(own_pgp)),
+            pgp_key: pgp.is_ok_and(|list| list.keys.iter().any(own_pgp)) || in_gnupg(),
             git: git.is_ok_and(|git| git.signs_commits),
         }
     }
@@ -304,4 +307,39 @@ fn tool_row(ui: &mut Ui, tool: &Tool) {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use km_testkit::{Sandbox, have_tools};
+
+    #[test]
+    fn key_that_only_gnupg_has_counts_as_an_openpgp_key() {
+        if !have_tools(&["gpg"]) {
+            return;
+        }
+        let sandbox = Sandbox::new();
+        // GnuPG has its files here, and ours are below.
+        let paths = Paths::below(sandbox.path());
+        assert!(!Progress::read(&paths).pgp_key);
+        let home = paths.gnupg().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let home = home.to_str().unwrap();
+        let key = [
+            "--homedir",
+            home,
+            "--batch",
+            "--passphrase",
+            "",
+            "--quick-generate-key",
+        ];
+        sandbox.run_ok("gpg", &[&key[..], &["Me <me@example.org>"]].concat(), b"");
+        assert!(Progress::read(&paths).pgp_key);
+    }
 }

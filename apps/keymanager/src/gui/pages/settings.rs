@@ -3,11 +3,13 @@
 use super::Shared;
 use super::agent::{choice, describe_lifetime};
 use super::parts::FileField;
+use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::logo;
 use crate::gui::theme::{self, Tone};
 use crate::gui::widgets::{
-    algorithm_label, algorithm_warning, callout, card, columns, description, field_width,
-    icon_button, item_title, labelled, page_header, section_gap, strength_badge, text_field,
+    algorithm_label, algorithm_warning, callout, card, columns, delete_buttons, description,
+    field_width, icon_button, item_title, labelled, page_header, section_gap, strength_badge,
+    text_field,
 };
 use crate::gui::worker::Task;
 use crate::new_keys;
@@ -31,6 +33,8 @@ pub struct SettingsPage {
     theme_file: FileField,
     importing: Option<Task<Result<NamedTheme, SettingsError>>>,
     exporting: Option<crate::gui::worker::Work>,
+    /// Asks before the theme with this name is deleted.
+    dialogs: Dialogs<String>,
 }
 
 impl SettingsPage {
@@ -93,8 +97,21 @@ impl SettingsPage {
             });
         }
         if let Some(name) = deleted {
-            themes.remove(&name);
+            self.dialogs.open(name);
         }
+        self.dialogs
+            .show(ui.ctx(), "delete-theme", 380.0, |ui, name| {
+                ui.heading(format!("Delete the theme {name}?"));
+                ui.label("The colours and sizes in use now stay as they are.");
+                match delete_buttons(ui, "Delete theme", true) {
+                    (true, _) => Action::Close,
+                    (_, true) => {
+                        themes.remove(name);
+                        Action::Close
+                    }
+                    _ => Action::None,
+                }
+            });
         let mut save = false;
         labelled(ui, "Name", |ui| {
             let line = ui.horizontal(|ui| {
@@ -476,6 +493,29 @@ fn defaults(ui: &mut Ui, defaults: &mut Defaults) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::pages::Page;
+    use crate::gui::pages::testing::open;
+    use egui_kittest::kittest::Queryable;
+    use km_platform::paths::Paths;
+
+    #[test]
+    fn theme_is_deleted_only_after_a_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = open(Page::Settings, Paths::below(dir.path()));
+        let themes = &mut harness.state_mut().shared.settings.themes;
+        themes.insert("Sea".to_owned(), Appearance::default());
+        harness.run_steps(2);
+        for (answer, is_there) in [("Cancel", true), ("Delete theme", false)] {
+            harness.get_by_label("Delete Sea").click_accesskit();
+            harness.run_steps(3);
+            assert_eq!(harness.state().shared.settings.themes.len(), 1);
+            harness.get_by_label(answer).click_accesskit();
+            harness.run_steps(3);
+            let themes = &harness.state().shared.settings.themes;
+            assert_eq!(themes.contains_key("Sea"), is_there, "{answer}");
+            assert!(harness.query_by_label(answer).is_none());
+        }
+    }
 
     #[test]
     fn imported_theme_does_not_replace_another() {
