@@ -422,7 +422,6 @@ fn signature_with_an_unknown_condition_is_neither_right_nor_wrong() {
     home.gpg(&["--import"], &secret);
     let condition = ["--sig-notation", "!x@example.org=1", "-b", "note"];
     home.gpg(&condition, b"");
-    // Everybody may trust the key as much as possible.
     let output = home.run(&["--json", "verify", "note.sig"]);
     assert_eq!(output.status.code(), Some(4), "{output:?}");
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -472,23 +471,21 @@ fn key_revoked_by_somebody_else_gets_a_note() {
     );
     home.gpg(&["--full-gen-key"], wanted.as_bytes());
     home.gpg(&["-u", "Owner", "-b", "note"], b"");
-    let import = || {
-        home.0
-            .write("owner.asc", home.gpg(&["--export", "Owner"], b""));
+    let import = |key: &[u8]| {
+        home.0.write("owner.asc", key);
         home.ok(&["pgp", "import", "owner.asc"]);
         let verified = home.ok(&["verify", "note.sig"]).stdout;
         let sealed = home.ok(&["encrypt", "note", "--force", "-r", "Owner"]);
         (String::from_utf8(verified).unwrap(), messages(&sealed))
     };
-    let (verified, sealed) = import();
+    let (verified, sealed) = import(&home.gpg(&["--export", "Owner"], b""));
     assert!(!verified.contains("revoked") && !sealed.contains("revoked"));
     let arguments = "--yes --quiet --pinentry-mode loopback --passphrase-file pw --no-tty \
                      --command-fd 0 --armor --desig-revoke Owner";
     let arguments: Vec<_> = arguments.split_whitespace().collect();
     let revocation = home.start(home.0.command("gpg"), &arguments, b"y\n0\n\ny\n");
     assert!(revocation.status.success(), "{revocation:?}");
-    home.gpg(&["--import"], &revocation.stdout);
-    let (verified, sealed) = import();
+    let (verified, sealed) = import(&revocation.stdout);
     for text in [verified, sealed] {
         assert!(text.contains("seems to be revoked"), "{text}");
         assert!(text.contains(friend), "{text}");

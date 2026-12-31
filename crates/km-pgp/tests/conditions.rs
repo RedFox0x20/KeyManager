@@ -306,8 +306,8 @@ fn revocation_by_somebody_else_gets_a_note() {
     let common = GPG.split(' ').filter(|argument| *argument != "--batch");
     let all: Vec<_> = common.chain(["--no-tty"]).chain(arguments).collect();
     let revocation = sandbox.run_ok("gpg", &all, b"y\n0\n\ny\n");
-    gpg(&sandbox, "--import", &revocation);
-    let revoked = public_key(&sandbox, "Owner");
+    // It comes with the key. GnuPG 2.4 adds it to its own keys only with an error.
+    let (revoked, _) = SignedPublicKey::from_armor_single(&revocation[..]).unwrap();
     let info = inspect(&revoked).unwrap();
     assert_eq!(info.revoked, None);
     assert_eq!(info.revoked_by, Some(friend));
