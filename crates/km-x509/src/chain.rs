@@ -401,13 +401,138 @@ pub fn check(
     time: u64,
     accepted: Weak,
 ) -> Judgement {
-    let revocation = trusted.revocation(certificate, others, time);
+    let mut case = Case::new(certificate, others, trusted, purpose, accepted);
+    case.judge(time)
+}
+
+/// One certificate, about which there may be several questions. Each signature is
+/// checked only once for all of them.
+pub(crate) struct Case<'a> {
+    certificate: &'a Certificate,
+    trusted: &'a Trusted,
+    /// Nothing if the certificate cannot be read.
+    search: Option<Search<'a>>,
+    purpose: Purpose,
+    accepted: Weak,
+}
+
+impl<'a> Case<'a> {
+    /// Takes the same as [`check`].
+    pub fn new(
+        certificate: &'a Certificate,
+        others: &'a [Certificate],
+        trusted: &'a Trusted,
+        purpose: Purpose,
+        accepted: Weak,
+    ) -> Self {
+        Self {
+            certificate,
+            trusted,
+            search: trusted.search(certificate, others, Some(purposes(purpose))),
+            purpose,
+            accepted,
+        }
+    }
+
+    /// Answers [`check`] for a time.
+    pub fn judge(&mut self, time: u64) -> Judgement {
+        let search = self.search.as_mut();
+        let revocation = search.map_or(Revocation::Unknown, |search| {
+            self.trusted.sum_up(search, time)
+        });
+        let result = self.follow(time);
+        conclude(self.certificate, revocation, result)
+    }
+
+    /// Finds out who vouches for the certificate at a time, whatever was revoked.
+    pub fn follow(&mut self, time: u64) -> PathResult {
+        let (certificate, purpose, accepted) = (self.certificate, self.purpose, self.accepted);
+        let Some(search) = &mut self.search else {
+            return PathResult::end(Trust::Refused("it cannot be read".to_owned()));
+        };
+        if search.is_distrusted() {
+            return PathResult::end(Trust::Unknown);
+        }
+        if let Err(reason) = own_limits(certificate, purpose) {
+            return PathResult::end(Trust::Refused(reason));
+        }
+        if certificate.is_authority && !search.is_trusted_itself() {
+            // Nobody vouches for an authority that signed itself, and an expired
+            // certificate of a stranger must not look better than a new one.
+            return PathResult::end(if time < certificate.not_before {
+                Trust::Refused(explain(&Problem::NotYetValid))
+            } else if certificate.is_self_issued || time > certificate.not_after {
+                Trust::Unknown
+            } else {
+                let reason = "it belongs to an authority, which should only sign certificates";
+                Trust::Refused(reason.to_owned())
+            });
+        }
+        let (way, weak, is_expired) = match search.answer(time, accepted) {
+            Ok(Answer::Found {
+                way,
+                weak,
+                is_expired,
+            }) => (way, weak, is_expired),
+            Ok(Answer::Nothing(way)) => {
+                let mut problems = way.steps.iter().flat_map(|step| &step.problems);
+                let fault = problems.find(|problem| path::is_fault(problem));
+                return PathResult::end(
+                    fault.map_or(Trust::Unknown, |fault| Trust::Refused(explain(fault))),
+                );
+            }
+            Err(TooMany) => return PathResult::end(Trust::Refused(TOO_MANY.to_owned())),
+        };
+        let issuers = way.steps.iter().skip(1);
+        let issuers = issuers.map(|step| search.certificate(step.index));
+        let issuers: Vec<_> = issuers
+            .filter_map(|issuer| Certificate::from_der(issuer.as_raw()).ok())
+            .collect();
+        let short = issuers.iter().filter_map(|issuer| {
+            let bits = issuer.short_rsa_bits()?;
+            let name = one_line(&issuer.name);
+            Some(ShortKey { name, bits })
+        });
+        let short: Vec<_> = short.collect();
+        if !weak.is_covered_by(accepted) {
+            let reason = explain_weak(weak.without(accepted), &short);
+            return PathResult {
+                found: Found::Refused(weak),
+                ..PathResult::end(Trust::Refused(reason))
+            };
+        }
+        let voucher = match way.end {
+            End::Trusted(by) if !is_expired => Some(Voucher {
+                name: issuers.last().unwrap_or(certificate).name.clone(),
+                by,
+            }),
+            _ => None,
+        };
+        PathResult {
+            trust: if is_expired {
+                Trust::Expired
+            } else {
+                Trust::Trusted
+            },
+            found: if weak.is_none() {
+                Found::Nothing
+            } else {
+                Found::Accepted(weak)
+            },
+            voucher,
+            short,
+        }
+    }
+}
+
+/// Puts everything that was found out into one judgement.
+fn conclude(certificate: &Certificate, revocation: Revocation, result: PathResult) -> Judgement {
     let PathResult {
         trust,
         found,
         voucher,
         short,
-    } = check_path(certificate, others, trusted, purpose, time, accepted);
+    } = result;
     let name = one_line(&certificate.name);
     let mut outdated = Vec::new();
     outdated.extend(
@@ -505,94 +630,7 @@ pub(crate) fn check_path(
     time: u64,
     accepted: Weak,
 ) -> PathResult {
-    trusted
-        .search(certificate, others, Some(purposes(purpose)))
-        .map_or_else(
-            || PathResult::end(Trust::Refused("it cannot be read".to_owned())),
-            |mut search| follow(certificate, &mut search, purpose, time, accepted),
-        )
-}
-
-/// Turns the way that a search finds into one verdict.
-fn follow(
-    certificate: &Certificate,
-    search: &mut Search<'_>,
-    purpose: Purpose,
-    time: u64,
-    accepted: Weak,
-) -> PathResult {
-    if search.is_distrusted() {
-        return PathResult::end(Trust::Unknown);
-    }
-    if let Err(reason) = own_limits(certificate, purpose) {
-        return PathResult::end(Trust::Refused(reason));
-    }
-    if certificate.is_authority && !search.is_trusted_itself() {
-        // Nobody vouches for an authority that signed itself, and an expired
-        // certificate of a stranger must not look better than a new one.
-        return PathResult::end(if time < certificate.not_before {
-            Trust::Refused(explain(&Problem::NotYetValid))
-        } else if certificate.is_self_issued || time > certificate.not_after {
-            Trust::Unknown
-        } else {
-            let reason = "it belongs to an authority, which should only sign certificates";
-            Trust::Refused(reason.to_owned())
-        });
-    }
-    let (way, weak, is_expired) = match search.answer(time, accepted) {
-        Ok(Answer::Found {
-            way,
-            weak,
-            is_expired,
-        }) => (way, weak, is_expired),
-        Ok(Answer::Nothing(way)) => {
-            let mut problems = way.steps.iter().flat_map(|step| &step.problems);
-            let fault = problems.find(|problem| path::is_fault(problem));
-            return PathResult::end(
-                fault.map_or(Trust::Unknown, |fault| Trust::Refused(explain(fault))),
-            );
-        }
-        Err(TooMany) => return PathResult::end(Trust::Refused(TOO_MANY.to_owned())),
-    };
-    let issuers = way.steps.iter().skip(1);
-    let issuers = issuers.map(|step| search.certificate(step.index));
-    let issuers: Vec<_> = issuers
-        .filter_map(|issuer| Certificate::from_der(issuer.as_raw()).ok())
-        .collect();
-    let short = issuers.iter().filter_map(|issuer| {
-        let bits = issuer.short_rsa_bits()?;
-        let name = one_line(&issuer.name);
-        Some(ShortKey { name, bits })
-    });
-    let short: Vec<_> = short.collect();
-    if !weak.is_covered_by(accepted) {
-        let reason = explain_weak(weak.without(accepted), &short);
-        return PathResult {
-            found: Found::Refused(weak),
-            ..PathResult::end(Trust::Refused(reason))
-        };
-    }
-    let voucher = match way.end {
-        End::Trusted(by) if !is_expired => Some(Voucher {
-            name: issuers.last().unwrap_or(certificate).name.clone(),
-            by,
-        }),
-        _ => None,
-    };
-    PathResult {
-        trust: if is_expired {
-            Trust::Expired
-        } else {
-            Trust::Trusted
-        },
-        found: if weak.is_none() {
-            Found::Nothing
-        } else {
-            Found::Accepted(weak)
-        },
-        voucher,
-        short,
-    }
+    Case::new(certificate, others, trusted, purpose, accepted).follow(time)
 }
 
 /// The authorities that the user trusts, kept in one file in PEM format. Another

@@ -7,15 +7,9 @@ use crate::path::{Known, Purposes, Search};
 use crate::revocation::Record;
 use crate::store::{PrivatePart, Store};
 use crate::text::one_line;
-use crate::verify::{Problem, Revocation as Entry, SignatureError, check_issuer, check_revocation};
-use crate::weak::Weak;
+use crate::verify::Revocation as Entry;
 use serde::Serialize;
 use x509_parser::certificate::X509Certificate;
-use x509_parser::prelude::FromDer;
-
-/// More signatures than this are not checked to find the issuers of one
-/// certificate, so that a message cannot keep the program busy.
-const MOST_SIGNATURES: usize = 100;
 
 /// Whom to trust, and what is known about revoked certificates.
 #[derive(Debug, Clone, Default)]
@@ -178,69 +172,54 @@ impl Trusted {
     /// Every possible issuer counts, not only the way to a trusted authority.
     /// Otherwise another certificate of an authority could hide that one of
     /// them was revoked.
+    #[must_use]
     pub fn revocation(
         &self,
         certificate: &Certificate,
         others: &[Certificate],
         time: u64,
     ) -> Revocation {
-        let pool: Vec<_> = self
-            .authorities
-            .iter()
-            .chain(&self.system)
-            .chain(&self.issuers)
-            .chain(others)
-            .filter_map(parse)
-            .collect();
-        let Some(first) = parse(certificate) else {
-            // Nothing else accepts it either.
-            return Revocation::Unknown;
-        };
-        let mut found = Findings::default();
-        let mut open = vec![&first];
-        let mut seen: Vec<&[u8]> = vec![first.as_raw()];
-        let mut signatures = 0;
-        while let Some(current) = open.pop() {
-            let mut known = Vec::new();
-            for issuer in &pool {
-                if issuer.as_raw() == current.as_raw()
-                    || issuer.subject().as_raw() != current.issuer().as_raw()
-                {
-                    continue;
-                }
-                signatures += 1;
-                if signatures > MOST_SIGNATURES {
-                    return Revocation::TooManyIssuers;
-                }
-                // A signature that cannot be checked is refused elsewhere.
-                if check_issuer(current, issuer, Weak::NONE) == Err(SignatureError::Wrong) {
-                    continue;
-                }
-                let (state, problem) =
-                    check_revocation(current, issuer, &self.records, &self.lists, time);
-                if let Some(Problem::Revoked(reason)) = problem {
-                    let is_first = current.as_raw() == first.as_raw();
-                    return Revocation::Revoked(describe(current, is_first, &reason));
-                }
-                known.push(state);
-                if !seen.contains(&issuer.as_raw()) {
-                    seen.push(issuer.as_raw());
-                    open.push(issuer);
-                }
+        // Without a readable certificate, nothing else accepts it either.
+        self.search(certificate, others, None)
+            .map_or(Revocation::Unknown, |mut search| {
+                self.sum_up(&mut search, time)
+            })
+    }
+
+    /// The same as [`Self::revocation`] for a search that exists already.
+    pub(crate) fn sum_up(&self, search: &mut Search<'_>, time: u64) -> Revocation {
+        let (all, too_many) = search.revocations(&self.records, &self.lists, time);
+        let mut is_outdated = false;
+        let mut is_covered = false;
+        let mut unknown = None;
+        for one in &all {
+            let certificate = search.certificate(one.index);
+            if let Some(reason) = &one.reason {
+                return Revocation::Revoked(describe(certificate, one.index == 0, reason));
             }
-            let is_root = current.subject().as_raw() == current.issuer().as_raw();
-            if !(is_root && known.is_empty()) {
-                found.add(current, &known);
+            let is_root = certificate.subject().as_raw() == certificate.issuer().as_raw();
+            match one.state() {
+                Entry::NotListed => is_covered = true,
+                Entry::Problem => is_outdated = true,
+                _ if is_root && one.known.is_empty() => {}
+                // What is missing about the certificate itself comes first.
+                _ if one.index == 0 => unknown = Some(Revocation::Unknown),
+                _ if unknown == Some(Revocation::Unknown) => {}
+                _ => unknown = Some(Revocation::UnknownAuthority(name(certificate))),
             }
         }
-        found.sum_up(first.as_raw())
+        if too_many {
+            Revocation::TooManyIssuers
+        } else if is_outdated {
+            Revocation::Outdated
+        } else if let Some(unknown) = unknown {
+            unknown
+        } else if is_covered {
+            Revocation::NotRevoked
+        } else {
+            Revocation::NotApplicable
+        }
     }
-}
-
-fn parse(certificate: &Certificate) -> Option<X509Certificate<'_>> {
-    X509Certificate::from_der(certificate.der())
-        .ok()
-        .map(|(_, parsed)| parsed)
 }
 
 fn name(certificate: &X509Certificate<'_>) -> String {
@@ -248,44 +227,9 @@ fn name(certificate: &X509Certificate<'_>) -> String {
         .map_or_else(|_| certificate.subject().to_string(), |read| read.name)
 }
 
-fn describe(certificate: &X509Certificate<'_>, is_first: bool, reason: &str) -> String {
+/// Says which certificate was revoked. The first one is the one in question.
+pub(crate) fn describe(certificate: &X509Certificate<'_>, is_first: bool, reason: &str) -> String {
     let kind = if is_first { "" } else { "the authority " };
     let name = one_line(&name(certificate));
     format!("the certificate of {kind}{name} was revoked ({reason})")
-}
-
-/// Which certificates have information about revocation.
-#[derive(Default)]
-struct Findings {
-    outdated: bool,
-    covered: bool,
-    /// DER and name of those without any information.
-    unknown: Vec<(Vec<u8>, String)>,
-}
-
-impl Findings {
-    fn add(&mut self, certificate: &X509Certificate<'_>, known: &[Entry]) {
-        if known.contains(&Entry::NotListed) {
-            self.covered = true;
-        } else if known.contains(&Entry::Problem) {
-            self.outdated = true;
-        } else {
-            let der = certificate.as_raw().to_vec();
-            self.unknown.push((der, name(certificate)));
-        }
-    }
-
-    fn sum_up(mut self, first: &[u8]) -> Revocation {
-        if self.outdated {
-            Revocation::Outdated
-        } else if self.unknown.iter().any(|(der, _)| der == first) {
-            Revocation::Unknown
-        } else if let Some((_, name)) = self.unknown.pop() {
-            Revocation::UnknownAuthority(name)
-        } else if self.covered {
-            Revocation::NotRevoked
-        } else {
-            Revocation::NotApplicable
-        }
-    }
 }

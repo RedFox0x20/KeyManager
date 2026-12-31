@@ -7,8 +7,8 @@ use crate::make::{
 use km_testkit::{Sandbox, have_recent_tools};
 use km_x509::weak::Weak;
 use rcgen::{
-    CertificateParams, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, KeyPair, SanType,
-    date_time_ymd,
+    CertificateParams, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, KeyIdMethod, KeyPair,
+    SanType, date_time_ymd,
 };
 
 /// What is asked, and the answers: for signatures and servers, of `cert verify`,
@@ -214,14 +214,6 @@ fn several_certificates_of_one_authority() {
     let good = root.issue(&middle, ca);
     let elsewhere = other.issue(&middle, ca);
     let alone = middle.root();
-    let revoked = Question {
-        lists: vec![root.revoke(&[&good])],
-        ..Question::new(&[&first, &elsewhere, &good], &[&top, &other_top])
-    };
-    let on_the_way = Question {
-        chain: vec![first.clone(), good.clone()],
-        ..revoked.clone()
-    };
     // Same name, another key.
     let namesake = Party::new("Root");
     let ended = root.issue(&middle, |params| {
@@ -258,12 +250,6 @@ fn several_certificates_of_one_authority() {
             Question::new(&[&first, &ended], &[&top]),
             "expired invalid no no",
         ),
-        Row("one was revoked", revoked, "revoked trusted yes yes"),
-        Row(
-            "only the revoked one",
-            on_the_way,
-            "revoked invalid yes yes",
-        ),
         Row(
             "nobody is trusted",
             Question::new(&[&first, &good, &top], &[]),
@@ -296,6 +282,52 @@ fn several_certificates_of_one_authority() {
             "only one with the same name is known",
             Question::new(&[&first, &good], &[&namesake.root()]),
             "refused invalid no no",
+        ),
+    ]);
+}
+
+#[test]
+fn more_certificates_of_one_authority() {
+    if !have_recent_tools(&["openssl"]) {
+        return;
+    }
+    let Cast {
+        root,
+        middle,
+        alice,
+    } = Cast::new();
+    let other = Party::new("Other");
+    let (top, other_top) = (root.root(), other.root());
+    let first = middle.issue(&alice, person);
+    let good = root.issue(&middle, ca);
+    let elsewhere = other.issue(&middle, ca);
+    let revoked = Question {
+        lists: vec![root.revoke(&[&good])],
+        ..Question::new(&[&first, &elsewhere, &good], &[&top, &other_top])
+    };
+    let on_the_way = Question {
+        chain: vec![first, good],
+        ..revoked.clone()
+    };
+    let renamed = root.issue(&middle, |params| {
+        ca(params);
+        params.key_identifier_method = KeyIdMethod::PreSpecified(vec![1, 2, 3]);
+    });
+    let naming = middle.issue(&alice, |params| {
+        person(params);
+        params.use_authority_key_identifier_extension = true;
+    });
+    compare(&[
+        Row("one was revoked", revoked, "revoked invalid yes yes"),
+        Row(
+            "only the revoked one",
+            on_the_way,
+            "revoked invalid yes yes",
+        ),
+        Row(
+            "the issuer has another key identifier",
+            Question::new(&[&naming, &renamed], &[&top]),
+            "trusted trusted yes no",
         ),
     ]);
 }

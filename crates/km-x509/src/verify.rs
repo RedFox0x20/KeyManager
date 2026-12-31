@@ -7,10 +7,10 @@ use crate::inspect::{
 };
 use crate::issue::Usage;
 use crate::name::Name;
-use crate::path::{self, Answer, End, Known, Search, Step, TooMany, Way, is_weak};
+use crate::path::{self, Answer, End, Known, Revoked, Search, Step, TooMany, Way, is_weak};
 use crate::revocation::{Reason, Record};
 use crate::text::one_line;
-use crate::trust::TrustedBy;
+use crate::trust::{self, TrustedBy};
 use crate::weak::{self, Weak, is_sha1};
 use aws_lc_rs::signature::{
     ECDSA_P256_SHA512_ASN1, ECDSA_P384_SHA512_ASN1, ECDSA_P521_SHA256_ASN1, ECDSA_P521_SHA384_ASN1,
@@ -613,29 +613,30 @@ impl Check {
             },
         };
         self.check_owner(search.certificate(0), &mut way.steps[0].problems);
+        let revoked = self.check_revocations(&mut search, &mut way.steps);
         let certificates: Vec<_> = way
             .steps
             .iter()
             .map(|step| search.certificate(step.index))
             .collect();
         let mut links = Vec::new();
-        for (index, (step, certificate)) in way.steps.into_iter().zip(&certificates).enumerate() {
-            let mut problems = step.problems;
-            let mut revocation = Revocation::Unknown;
-            if let Some(issuer) = certificates.get(index + 1) {
-                let (state, problem) =
-                    check_revocation(certificate, issuer, &self.records, &self.lists, self.time);
-                revocation = state;
-                problems.extend(problem);
-            } else if certificate.subject().as_raw() == certificate.issuer().as_raw() {
-                revocation = Revocation::NotApplicable;
-            }
+        for (step, certificate) in way.steps.into_iter().zip(&certificates) {
+            let state = revoked.iter().find(|one| one.index == step.index);
             links.push(Link {
                 subject: certificate.subject().to_string(),
                 fingerprint: inspect::fingerprint(certificate.as_raw()),
-                problems,
-                revocation,
+                problems: step.problems,
+                revocation: state.map_or(Revocation::Unknown, Revoked::state),
             });
+        }
+        // Nobody else could revoke a root.
+        if let Some(link) = links.last_mut()
+            && certificates
+                .last()
+                .is_some_and(|last| last.subject().as_raw() == last.issuer().as_raw())
+            && link.revocation != Revocation::Problem
+        {
+            link.revocation = Revocation::NotApplicable;
         }
         // Accepting something weak is no use if something else is wrong as well.
         if !links.iter().flat_map(|link| &link.problems).all(is_weak) {
@@ -665,6 +666,34 @@ impl Check {
             outdated: find_outdated(&certificates),
             needs,
         })
+    }
+
+    /// Adds what was revoked to the certificates on the way. Another certificate of
+    /// an authority must not hide that one of them was revoked, so the rest counts
+    /// too, as a problem of the certificate itself.
+    fn check_revocations(&self, search: &mut Search<'_>, steps: &mut [Step]) -> Vec<Revoked> {
+        let (all, too_many) = search.revocations(&self.records, &self.lists, self.time);
+        for one in &all {
+            let place = steps.iter().position(|step| step.index == one.index);
+            let problem = match &one.reason {
+                Some(reason) if place.is_some() => Problem::Revoked(reason.clone()),
+                Some(reason) => {
+                    let certificate = search.certificate(one.index);
+                    Problem::RevokedAuthority(trust::describe(certificate, false, reason))
+                }
+                None if one.state() == Revocation::Problem => Problem::OldRevocationList,
+                None => continue,
+            };
+            let problems = &mut steps[place.unwrap_or(0)].problems;
+            if !problems.contains(&problem) {
+                problems.push(problem);
+            }
+        }
+        let problems = &mut steps[0].problems;
+        if too_many && !problems.contains(&Problem::TooManyIssuers) {
+            problems.push(Problem::TooManyIssuers);
+        }
+        all
     }
 
     /// Checks what matters only for the certificate itself.
