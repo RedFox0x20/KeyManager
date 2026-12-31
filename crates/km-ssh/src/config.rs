@@ -23,7 +23,8 @@ pub enum EditError {
     /// The option name is not a single word.
     #[error("`{0}` is not a valid option name")]
     InvalidOption(String),
-    /// The value is empty or contains a line break or quotation mark.
+    /// The value is empty, or contains a line break or a quotation mark. Commands may
+    /// contain quotes that are closed again.
     #[error("`{0}` is not a valid value")]
     InvalidValue(String),
     /// No section has this header.
@@ -234,9 +235,29 @@ fn check_option(option: &str) -> Result<(), EditError> {
     }
 }
 
+/// Whether a shell finds the end of all quotes in a command.
+fn has_closed_quotes(command: &str) -> bool {
+    let mut open = None;
+    let mut letters = command.chars();
+    while let Some(letter) = letters.next() {
+        match (open, letter) {
+            // The next letter has no meaning, except between single quotes.
+            (None | Some('"'), '\\') => {
+                letters.next();
+            }
+            (None, '"' | '\'') => open = Some(letter),
+            (Some(quote), _) if quote == letter => open = None,
+            _ => {}
+        }
+    }
+    open.is_none()
+}
+
 /// Rejects values that would change the meaning of other lines.
-fn check_value(value: &str) -> Result<(), EditError> {
-    if value.trim().is_empty() || value.contains(['\n', '\r', '\0', '"']) {
+fn check_value(option: &str, value: &str) -> Result<(), EditError> {
+    let has_bad_quotes =
+        value.contains('"') && !(is_command(option) && has_closed_quotes(value.trim()));
+    if value.trim().is_empty() || value.contains(['\n', '\r', '\0']) || has_bad_quotes {
         Err(EditError::InvalidValue(value.to_owned()))
     } else {
         Ok(())
@@ -381,7 +402,7 @@ impl Document {
         keep_others: bool,
     ) -> Result<(), EditError> {
         check_option(option)?;
-        check_value(value)?;
+        check_value(option, value)?;
         let section = self.require_host(host)?;
         let value = format_value(option, value.trim());
 
@@ -539,7 +560,7 @@ impl Document {
             return self.set(host, option, value);
         }
         check_option(option)?;
-        check_value(value)?;
+        check_value(option, value)?;
         let section = self.require_host(host)?;
         let line = format!(
             "{}{option} {}",
@@ -584,7 +605,7 @@ impl Document {
                     continue;
                 };
                 if let Some(value) = change(&section.scope, unquote(option, &line[range.clone()])) {
-                    check_value(&value)?;
+                    check_value(option, &value)?;
                     line.replace_range(range, &format_value(option, &value));
                     count += 1;
                 }
@@ -755,6 +776,35 @@ Match host x exec \"test -f /tmp/x\"
         let mut document = Document::parse(SAMPLE);
         edit(&mut document);
         document.to_string()
+    }
+
+    #[test]
+    fn commands_may_have_quotes_that_are_closed() {
+        let set = |option: &str, value: &str| {
+            let mut document = Document::parse("Host a\n");
+            document.set("a", option, value)?;
+            Ok(document.host("a").unwrap().get(option).unwrap().to_owned())
+        };
+        for command in [
+            r#"ssh -W "[%h]:%p" gate"#,
+            r#"sh -c "echo \"a b\" 'c'""#,
+            r#"echo "it's" '"' \""#,
+        ] {
+            for option in ["ProxyCommand", "localcommand"] {
+                assert_eq!(set(option, command).as_deref(), Ok(command));
+            }
+            let expected = EditError::InvalidValue(command.to_owned());
+            assert_eq!(set("User", command), Err(expected));
+        }
+        for command in [
+            r#"echo "a"#,
+            r#"echo "a\""#,
+            r#"echo '"'""#,
+            "echo \"a\nb\"",
+        ] {
+            let expected = EditError::InvalidValue(command.to_owned());
+            assert_eq!(set("ProxyCommand", command), Err(expected));
+        }
     }
 
     #[test]

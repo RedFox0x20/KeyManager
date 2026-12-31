@@ -155,6 +155,7 @@ fn openssh_reads_the_values_that_we_write() {
         ("User", "me #1"),
         ("IdentityFile", "/a b/it's #1"),
         ("ProxyCommand", "#a 'b c' #d"),
+        ("ProxyCommand", "sh -c \"nc '%h' \\\"a  b\\\"\" #d"),
         ("RemoteCommand", "echo 'a  b' #c"),
     ] {
         let mut document = Document::parse("Host a\n");
