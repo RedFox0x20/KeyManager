@@ -593,3 +593,19 @@ fn only_our_own_certificates_can_be_replaced() {
     .unwrap();
     refuses("web", "acme renew");
 }
+
+#[test]
+fn a_request_that_waits_is_no_damaged_certificate() {
+    let home = Home::new();
+    home.ok("request web --for www.example.org --no-passphrase");
+    for command in ["verify --stored web", "revoke web --yes"] {
+        let output = home.run(command);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(message.contains("no certificate for it yet"), "{message}");
+    }
+    // Bytes would be no JSON.
+    let output = home.run("export web --der --json");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+}

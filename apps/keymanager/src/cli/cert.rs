@@ -1132,7 +1132,7 @@ impl Session<'_> {
         unlock: &Unlock,
     ) -> Result<()> {
         let data = match (name, file) {
-            (Some(name), _) => self.store.get(name)?.chain.into_bytes(),
+            (Some(name), _) => self.certificate_of(name)?,
             (_, Some(file)) => read(file)?,
             _ => bail!("name a certificate"),
         };
@@ -1174,10 +1174,19 @@ impl Session<'_> {
         self.cx.out.print(&text, &text)
     }
 
+    /// A stored certificate with those below its root, as text.
+    fn certificate_of(&self, name: &str) -> Result<Vec<u8>> {
+        let chain = self.store.get(name)?.chain;
+        if chain.is_empty() {
+            bail!("{name} is only a request; there is no certificate for it yet");
+        }
+        Ok(chain.into_bytes())
+    }
+
     fn verify(&self, arguments: &Verify) -> Result<Exit> {
         let data = match (&arguments.file, &arguments.stored) {
             (Some(file), _) => read(file)?,
-            (None, Some(name)) => self.store.get(name)?.chain.into_bytes(),
+            (None, Some(name)) => self.certificate_of(name)?,
             (None, None) => bail!("name a certificate"),
         };
         let certificates = inspect::read_certificates(&data)?;
@@ -1304,6 +1313,9 @@ impl Session<'_> {
     }
 
     fn export(&self, name: &str, key: bool, single: bool, der: bool) -> Result<()> {
+        if der && self.cx.out.is_json() {
+            bail!("--der prints binary data, so it does not go together with --json");
+        }
         let entry = self.store.get(name)?;
         if key {
             let text = self.store.read(name, KEY)?;
