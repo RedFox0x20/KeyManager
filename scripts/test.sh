@@ -41,10 +41,20 @@ show_tools() {
   } 2>&1 || true
 }
 
+# GnuPG makes a folder for the sockets of each home that a test has, and leaves it
+# there. Those of the last minute can belong to tests that still run elsewhere.
+started=$(date +%s)
+remove_socket_folders() {
+  local place=/run/user/$UID/gnupg
+  [ -d "$place" ] || return 0
+  find "$place" -mindepth 1 -maxdepth 1 -type d -name 'd.*' -empty \
+    -newermt "@$started" ! -mmin -1 -delete || true
+}
+
 failed=()
 child=
 # The tests are in a session of their own, which Ctrl+C does not reach.
-trap 'rm -f "$KM_SKIPPED"' EXIT
+trap 'rm -f "$KM_SKIPPED"; remove_socket_folders' EXIT
 trap '[ -z "$child" ] || kill -- "-$child" 2>/dev/null; exit 130' INT TERM
 
 run() {
