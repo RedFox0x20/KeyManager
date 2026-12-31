@@ -327,6 +327,25 @@ fn gnupg_signs_and_encrypts_for_people_that_only_we_know() {
     assert_eq!(both.status.code(), Some(1));
 }
 
+/// The first person that a message names may be somebody else.
+#[test]
+fn message_for_several_people_is_opened_with_the_key_in_gnupg() {
+    // Every GnuPG can encrypt with this one, and we cannot use it.
+    const CURVE: &str = "brainpoolP512r1";
+    if !have_tools(&["gpg", "gpgconf"]) {
+        return;
+    }
+    let (me, other) = (Home::new(), Home::new());
+    let (mine, theirs) = (me.generate(CURVE, CURVE), other.generate(CURVE, CURVE));
+    me.gpg(&["--import"], &other.gpg(&["--export"], b""));
+    for recipients in [[&mine, &theirs], [&theirs, &mine]] {
+        let [first, second] = recipients;
+        let sealed = me.gpg(&["-r", first, "-r", second, "-e"], b"secret text");
+        let output = me.run_with(&with_passphrase(&["decrypt", "-"]), &sealed);
+        assert_eq!(output.stdout, b"secret text", "{output:?}");
+    }
+}
+
 /// Whatever the defaults of the user allow, others must not exchange keys or
 /// signatures there.
 #[test]
