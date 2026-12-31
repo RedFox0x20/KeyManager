@@ -79,9 +79,13 @@ impl Exchange {
         }
     }
 
-    /// Returns whether the stored certificates changed.
-    pub fn show(&mut self, ui: &mut Ui, certificates: &[Stored], shared: &mut Shared) -> bool {
-        let changed = finish_work(&mut self.work, shared);
+    /// Takes the result of work that has ended. Returns whether the stored
+    /// certificates may have changed.
+    pub fn collect(&mut self, shared: &mut Shared) -> bool {
+        finish_work(&mut self.work, shared)
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, certificates: &[Stored], shared: &Shared) {
         description(
             ui,
             "PKCS#12 files (.p12, .pfx) hold a certificate and its private key.",
@@ -102,7 +106,6 @@ impl Exchange {
         if self.work.is_some() {
             ui.spinner();
         }
-        changed
     }
 
     fn show_import(

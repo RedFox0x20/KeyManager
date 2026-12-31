@@ -429,6 +429,7 @@ impl Pages {
         self.certificates.collect(shared);
         self.backup.collect(shared);
         self.tls.collect(shared);
+        self.smime.collect(shared);
         self.files.collect(shared);
         self.ssh_ca.collect(shared);
         self.health.collect(shared);

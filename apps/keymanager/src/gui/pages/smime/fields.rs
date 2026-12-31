@@ -1,9 +1,11 @@
 //! Choice of a stored certificate, and results of checking.
 
-use crate::gui::pages::parts::warnings;
+use crate::gui::pages::Shared;
+use crate::gui::pages::parts::{FileField, Reading, warnings};
 use crate::gui::theme::Tone;
-use crate::gui::widgets::{SecretInput, callout, description, field_width, labelled, loaded};
-use crate::gui::worker::Task;
+use crate::gui::widgets::{
+    SecretInput, announced_callout, callout, description, field_width, labelled,
+};
 use crate::messages::{printable, printable_lines};
 use crate::smime::{Outcome, Report, SHA1_ADVICE, SHORT_RSA_ADVICE, Stored, stored, validity};
 use egui::{ComboBox, Ui};
@@ -11,27 +13,68 @@ use km_platform::paths::Paths;
 use km_x509::store::PrivatePart;
 use km_x509::weak::Weak;
 use secrecy::SecretString;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 /// The stored certificates, read in the background.
 #[derive(Default)]
-pub struct CertificateList(Option<Task<Result<Vec<Stored>, String>>>);
+pub struct CertificateList(Reading<Vec<Stored>>);
 
 impl CertificateList {
     /// Reads them again when they are needed next.
     pub fn refresh(&mut self) {
-        self.0 = None;
+        self.0.refresh();
     }
 
     /// Returns the certificates once they are there, and shows progress or
     /// errors.
-    pub fn show(&mut self, ui: &mut Ui, paths: &Paths) -> Option<Vec<Stored>> {
-        let task = self.0.get_or_insert_with(|| {
-            let paths = paths.clone();
-            Task::spawn(ui.ctx(), move || {
-                stored(&paths).map_err(|error| printable_lines(&format!("{error:#}")))
-            })
-        });
-        loaded(ui, task, "The certificates could not be read.").cloned()
+    pub fn show(&mut self, ui: &mut Ui, paths: &Paths) -> Option<Arc<Vec<Stored>>> {
+        self.0.show(ui, paths, |paths| {
+            stored(paths).map_err(|error| printable_lines(&format!("{error:#}")))
+        })
+    }
+}
+
+/// Files that a check uses in addition to what is stored.
+#[derive(Default)]
+pub struct MoreFiles {
+    authority: FileField,
+    list: FileField,
+}
+
+impl MoreFiles {
+    pub fn show(&mut self, ui: &mut Ui, id: &str, shared: &Shared) {
+        egui::CollapsingHeader::new("More to check with")
+            .id_salt(id)
+            .show(ui, |ui| {
+                let hint = "Optional, only for this check";
+                self.authority
+                    .show(ui, "Certificate of an authority to trust", hint, shared);
+                self.list.show(ui, "Revocation list", "Optional", shared);
+            });
+    }
+
+    #[cfg(test)]
+    pub fn set_list(&mut self, path: &str) {
+        path.clone_into(&mut self.list.path);
+    }
+
+    /// The paths of the authority and the revocation list.
+    pub fn chosen(&self) -> [String; 2] {
+        [self.authority.path.clone(), self.list.path.clone()]
+    }
+
+    /// Whether these are still the ones that are chosen.
+    pub fn are(&self, chosen: &[String; 2]) -> bool {
+        self.authority.path == chosen[0] && self.list.path == chosen[1]
+    }
+
+    /// The files with authorities, and those with revocation lists.
+    pub fn files(&self) -> [Vec<PathBuf>; 2] {
+        [&self.authority, &self.list].map(|field| {
+            let file = (!field.is_empty()).then(|| field.path());
+            file.into_iter().collect()
+        })
     }
 }
 
@@ -70,6 +113,7 @@ impl CertificateField {
         choices: &[&Stored],
         none: Option<&str>,
     ) -> bool {
+        let before = self.chosen.clone();
         let find = |name: &Option<String>| choices.iter().find(|c| Some(&c.name) == name.as_ref());
         if find(&self.chosen).is_none() {
             let first = choices.first().filter(|_| none.is_none());
@@ -101,6 +145,10 @@ impl CertificateField {
                 })
                 .response
         });
+        if self.chosen != before {
+            // It was meant for the other key.
+            self.passphrase = SecretInput::default();
+        }
         self.locked =
             find(&self.chosen).is_some_and(|choice| choice.private == PrivatePart::Encrypted);
         true
@@ -160,7 +208,7 @@ pub fn reports(ui: &mut Ui, reports: &[Report]) {
             Outcome::UnknownSigner | Outcome::Expired => Tone::Warning,
             Outcome::Invalid => Tone::Error,
         };
-        callout(ui, tone, &report.summary);
+        announced_callout(ui, tone, &report.summary);
         if let Some(warning) = &report.warning {
             self::warning(ui, &format!("Warning: {warning}"));
         }

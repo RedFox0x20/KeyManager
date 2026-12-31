@@ -34,7 +34,23 @@ impl Smime {
         self.certificates.refresh();
         self.create.refresh();
         self.authorities.refresh();
-        self.open.refresh();
+        self.open.page_opened();
+        self.timestamps.page_opened();
+    }
+
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        self.create.collect(shared);
+        self.open.collect(shared);
+        self.timestamps.collect(shared);
+        if self.exchange.collect(shared) {
+            self.certificates.refresh();
+            self.open.refresh();
+        }
+        if self.authorities.collect(shared) {
+            self.create.refresh();
+            self.open.refresh();
+        }
     }
 
     /// Shows the part for what was started elsewhere, or by dropping a file.
@@ -80,17 +96,11 @@ impl Smime {
             1 => card(ui, OPEN, |ui| self.open.show(ui, shared)),
             2 => card(ui, TIMESTAMPS, |ui| self.timestamps.show(ui, shared)),
             3 => card(ui, EXCHANGE, |ui| {
-                let known = certificates.as_deref().unwrap_or_default();
-                if self.exchange.show(ui, known, shared) {
-                    self.certificates.refresh();
-                    self.open.refresh();
-                }
+                let known = certificates.as_ref().map_or(&[][..], |known| &known[..]);
+                self.exchange.show(ui, known, shared);
             }),
             _ => card(ui, "Authorities that you trust", |ui| {
-                if self.authorities.show(ui, shared) {
-                    self.create.refresh();
-                    self.open.refresh();
-                }
+                self.authorities.show(ui, shared);
             }),
         });
     }

@@ -1,10 +1,10 @@
 //! Timestamps from a server.
 
-use super::fields::{WeakChoice, reports, warning};
+use super::fields::{MoreFiles, WeakChoice, reports, warning};
 use crate::activity;
 use crate::gui::detect::FileKind;
 use crate::gui::pages::Shared;
-use crate::gui::pages::parts::{FileField, collect};
+use crate::gui::pages::parts::{FileField, Finding, collect};
 use crate::gui::widgets::{description, primary_button, section_gap, text_field};
 use crate::gui::worker::Task;
 use crate::messages::{with_extension, write_file};
@@ -35,11 +35,12 @@ pub struct Timestamps {
     file: FileField,
     server: String,
     timestamp: FileField,
+    more: MoreFiles,
     weak: WeakChoice,
     work: Option<Task<Result<Done>>>,
-    done: Option<Done>,
+    done: Finding<Done>,
     /// The fields that the result is about.
-    subject: [String; 3],
+    subject: ([String; 3], [String; 2]),
 }
 
 fn read(file: &Path) -> Result<Vec<u8>> {
@@ -64,11 +65,17 @@ fn obtain(paths: &Paths, file: &Path, server: &str) -> Result<Done> {
     })
 }
 
-fn check(paths: &Paths, timestamp: &Path, file: Option<PathBuf>, accepted: Weak) -> Result<Done> {
+fn check(
+    paths: &Paths,
+    timestamp: &Path,
+    file: Option<PathBuf>,
+    [authorities, lists]: [Vec<PathBuf>; 2],
+    accepted: Weak,
+) -> Result<Done> {
     let file = file
         .or_else(|| without_extension(timestamp))
         .context("Choose the file that the timestamp is for.")?;
-    let trusted = trusted(paths, &[], &[])?;
+    let trusted = trusted(paths, &authorities, &lists)?;
     let checked = verify(
         &read(timestamp)?,
         &read(&file)?,
@@ -100,18 +107,28 @@ impl Timestamps {
             .unwrap_or_default();
     }
 
-    fn subject(&self) -> [String; 3] {
-        [
-            self.file.path.clone(),
-            self.server.clone(),
-            self.timestamp.path.clone(),
-        ]
+    /// Whether the fields are still as for the last result.
+    fn is_current(&self) -> bool {
+        let fields = [&self.file.path, &self.server, &self.timestamp.path];
+        fields.into_iter().eq(&self.subject.0) && self.more.are(&self.subject.1)
     }
 
-    pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
+    pub const fn page_opened(&mut self) {
+        self.done.page_opened();
+    }
+
+    /// Takes the result of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
         if let Some(done) = collect(&mut self.work, shared) {
-            self.done = Some(done);
+            if let Some(file) = &done.saved {
+                let text = format!("Saved the timestamp as {}.", file.display());
+                shared.notices.success(text);
+            }
+            self.done.set(done);
         }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, shared: &Shared) {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.checks, false, "New timestamp");
             ui.selectable_value(&mut self.checks, true, "Existing timestamp");
@@ -124,13 +141,15 @@ impl Timestamps {
         if self.work.is_some() {
             ui.spinner();
         }
-        if self.subject != self.subject() {
+        if !self.is_current() {
             // The result would seem to be about the new choice.
-            self.done = None;
+            self.done.clear();
             self.weak = WeakChoice::default();
         }
-        if let Some(done) = &self.done {
+        if self.done.get().is_some() {
             section_gap(ui);
+        }
+        if let Some(done) = self.done.show(ui) {
             reports(ui, std::slice::from_ref(&done.report));
             if let Some(problem) = &done.system_problem {
                 warning(ui, problem);
@@ -178,23 +197,25 @@ impl Timestamps {
         let usual = usual.map(|path| path.display().to_string());
         let hint = usual.unwrap_or_default();
         self.file.show(ui, "File to prove", &hint, shared);
-        if let Some(done) = &self.done {
+        self.more.show(ui, "timestamp-files", shared);
+        if let Some(done) = self.done.get() {
             self.weak.show(ui, done.report.needs);
         }
         let ready = self.work.is_none() && !self.timestamp.is_empty();
         if primary_button(ui, "Check the timestamp", ready) {
             let (paths, timestamp) = (shared.paths.clone(), self.timestamp.path());
             let file = (!self.file.is_empty()).then(|| self.file.path());
-            let accepted = self.weak.take();
+            let (more, accepted) = (self.more.files(), self.weak.take());
             self.start(Task::spawn(ui.ctx(), move || {
-                check(&paths, &timestamp, file, accepted)
+                check(&paths, &timestamp, file, more, accepted)
             }));
         }
     }
 
     fn start(&mut self, task: Task<Result<Done>>) {
-        self.done = None;
-        self.subject = self.subject();
+        self.done.clear();
+        let fields = [&self.file.path, &self.server, &self.timestamp.path];
+        self.subject = (fields.map(Clone::clone), self.more.chosen());
         self.work = Some(task);
     }
 }

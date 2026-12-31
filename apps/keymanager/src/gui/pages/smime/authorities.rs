@@ -1,11 +1,11 @@
 //! The authorities that may vouch for signers.
 
 use super::fields::warning;
-use crate::gui::pages::parts::FileField;
+use crate::gui::pages::parts::{FileField, Reading};
 use crate::gui::pages::{Shared, finish_work};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    callout, delete_buttons, description, dialog, item_title, loaded, primary_button, section_gap,
+    callout, delete_buttons, description, dialog, item_title, primary_button, section_gap,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable, printable_lines};
@@ -46,7 +46,7 @@ fn read_lists(paths: &Paths) -> Result<Lists> {
 
 #[derive(Default)]
 pub struct Trusted {
-    lists: Option<Task<Result<Lists, String>>>,
+    lists: Reading<Lists>,
     file: FileField,
     reading: Option<Task<Result<Certificate>>>,
     question: TrustQuestion,
@@ -114,15 +114,19 @@ fn change(
 
 impl Trusted {
     pub fn refresh(&mut self) {
-        self.lists = None;
+        self.lists.refresh();
     }
 
-    /// Returns whether the list was changed.
-    pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) -> bool {
+    /// Takes the result of work that has ended. Returns whether the list was changed.
+    pub fn collect(&mut self, shared: &mut Shared) -> bool {
         let changed = finish_work(&mut self.work, shared);
         if changed {
             self.refresh();
         }
+        changed
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
         let text = "They vouch for certificates, signers and time servers. Your own certificates \
                     need no entry here.";
         description(ui, text);
@@ -146,17 +150,13 @@ impl Trusted {
             self.work = Some(work);
             self.file.path.clear();
         }
-        changed
     }
 
     fn show_list(&mut self, ui: &mut Ui, shared: &Shared) {
-        let task = self.lists.get_or_insert_with(|| {
-            let paths = shared.paths.clone();
-            Task::spawn(ui.ctx(), move || {
-                read_lists(&paths).map_err(|error| printable_lines(&format!("{error:#}")))
-            })
-        });
-        let Some(lists) = loaded(ui, task, "The list could not be read.") else {
+        let read = |paths: &Paths| {
+            read_lists(paths).map_err(|error| printable_lines(&format!("{error:#}")))
+        };
+        let Some(lists) = self.lists.show(ui, &shared.paths, read) else {
             return;
         };
         if let Some(problem) = &lists.problem {
