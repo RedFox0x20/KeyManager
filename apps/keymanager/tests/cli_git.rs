@@ -474,6 +474,63 @@ fn git_signs_and_accepts_commits_with_a_certificate() {
     }
 }
 
+#[test]
+fn certificate_that_is_not_here_is_left_to_gpgsm() {
+    if !have_recent_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    import_certificate(&home, "EC -pkeyopt ec_paramgen_curve:P-256");
+    let tools = home.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    // Says that it was called, and shows its input.
+    km_testkit::write_fake_tool(&tools.join("gpgsm"), "left\nEND\nexec cat\n: <<'END'");
+    let run = |arguments: &str, input: Vec<u8>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_km-gpgsm"));
+        home.isolate(&mut command);
+        let usual = std::env::var_os("PATH").unwrap();
+        let path = std::iter::once(tools.clone()).chain(std::env::split_paths(&usual));
+        command
+            .env("PATH", std::env::join_paths(path).unwrap())
+            .args(arguments.split_whitespace())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), &input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    for arguments in [
+        "-bsau other@example.org",
+        "-bsa",
+        "-b -u other@example.org",
+        "--verify -",
+    ] {
+        let output = run(arguments, b"text".to_vec());
+        assert_eq!(output.stdout, b"left\ntext", "{arguments}: {output:?}");
+    }
+    // One that is here never is, whatever is wrong.
+    let refused = run("-b -u work", b"text".to_vec());
+    assert!(
+        !refused.status.success() && refused.stdout.is_empty(),
+        "{refused:?}"
+    );
+
+    let signature = run("--status-fd=2 -bsau work", b"text".to_vec());
+    assert!(signature.status.success(), "{signature:?}");
+    home.sandbox.write("text", "text");
+    home.sandbox.write("signature", &signature.stdout);
+    for (arguments, input) in [
+        ("--verify signature text", Vec::new()),
+        ("--verify - text", signature.stdout),
+        ("--verify signature -", b"text".to_vec()),
+        ("--verify signature /dev/stdin", b"text".to_vec()),
+    ] {
+        let checked = run(arguments, input);
+        assert!(checked.status.success(), "{arguments}: {checked:?}");
+    }
+}
+
 /// Prepares a program that sees only this home, with a keyring of GnuPG in the
 /// folder `gnupg`.
 fn with_gnupg(home: &Home, program: &str) -> Command {

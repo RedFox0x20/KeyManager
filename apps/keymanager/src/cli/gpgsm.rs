@@ -3,12 +3,14 @@
 //! Only what git uses is done here, and everything else is left to the real
 //! `gpgsm`. Unlike that, this never fetches or trusts anything by itself.
 
-use super::gpg::{Action, BAD_SIGNATURE, FAILURE, Options, leave_to, read_input, report};
+use super::gpg::{
+    Action, BAD_SIGNATURE, FAILURE, Options, leave_to, read_file, read_input, report,
+};
 use crate::activity;
 use crate::messages::printable;
 use crate::prompt::{self, KeyUse, Subject};
-use crate::smime::{check_signer, find_signing, now, signer, trusted};
-use anyhow::{Context as _, Result, bail};
+use crate::smime::{check_signer, find_signing, now, signer, stored, trusted};
+use anyhow::{Result, anyhow, bail};
 use km_agent::policy::Purpose;
 use km_platform::paths::Paths;
 use km_x509::cms::{Placement, Signature, Verdict, mail, sign as sign_message, to_armor, verify};
@@ -23,17 +25,40 @@ use std::process::ExitCode;
 /// First argument that selects this mode.
 pub const COMMAND: &str = "gpgsm-program";
 
-fn sign(options: &Options, paths: &Paths) -> Result<ExitCode> {
+/// Whether this can mean one of the certificates here. If not, the real `gpgsm` may
+/// have it.
+fn is_here(paths: &Paths, query: &str) -> Result<bool> {
+    let digits = query.replace(':', "").to_ascii_uppercase();
+    let own = stored(paths)?.into_iter();
+    let mut own = own.filter(|own| own.private != PrivatePart::Missing);
+    Ok(own.any(|own| {
+        let certificate = &own.certificate;
+        let mut emails = certificate.emails.iter();
+        own.name == query
+            || (digits.len() >= 8 && certificate.fingerprint().starts_with(&digits))
+            || emails.any(|email| email.eq_ignore_ascii_case(query))
+    }))
+}
+
+fn sign(options: &Options, arguments: &[OsString], paths: &Paths) -> Result<ExitCode> {
+    // Before anything is read, so that the other program gets all of it.
+    let Some(query) = options.key.as_deref() else {
+        let reason = "name the certificate with --local-user; git takes it from user.signingkey";
+        return leave_to("gpgsm", arguments, paths, anyhow!(reason));
+    };
+    if !is_here(paths, query)? {
+        let reason = anyhow!(
+            "there is no certificate of yours named `{}`",
+            printable(query)
+        );
+        return leave_to("gpgsm", arguments, paths, reason);
+    }
     if !options.armor {
         bail!("only signatures as text are supported; add --armor");
     }
     if !options.files.iter().all(|file| file == Path::new("-")) {
         bail!("only standard input can be signed");
     }
-    let query = options
-        .key
-        .as_deref()
-        .context("name the certificate with --local-user; git takes it from user.signingkey")?;
     let own = find_signing(paths, query)?;
     check_signer(paths, &own.name)?;
     let data = read_input()?;
@@ -136,19 +161,25 @@ fn describe(signature: &Signature) -> (String, String, u8) {
     (lines, text, code)
 }
 
-fn check(options: &Options, paths: &Paths) -> Result<ExitCode> {
+fn check(options: &Options, arguments: &[OsString], paths: &Paths) -> Result<ExitCode> {
     let [signature_file, data_file] = &options.files[..] else {
-        bail!("--verify needs the signature and the signed file");
+        let reason = anyhow!("--verify needs the signature and the signed file");
+        return leave_to("gpgsm", arguments, paths, reason);
     };
+    let is_input = |file: &Path| file == Path::new("-");
+    if is_input(signature_file) && is_input(data_file) {
+        bail!("only one of the two files can be standard input");
+    }
+    // Each is read once, since it can be a pipe.
     let read = |file: &Path| {
-        std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))
+        if is_input(file) {
+            read_input()
+        } else {
+            read_file(file)
+        }
     };
     let signature = mail::read(&read(signature_file)?)?;
-    let data = if data_file == Path::new("-") {
-        read_input()?
-    } else {
-        read(data_file)?
-    };
+    let data = read(data_file)?;
     let trusted = trusted(paths, &[], &[])?;
     if let Some(problem) = &trusted.system_problem {
         eprintln!("km-gpgsm: {problem}");
@@ -189,8 +220,8 @@ pub fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
                 println!("km-gpgsm {}", env!("CARGO_PKG_VERSION"));
                 Ok(ExitCode::SUCCESS)
             }
-            Action::Verify => check(&options, &paths),
-            _ => sign(&options, &paths),
+            Action::Verify => check(&options, &arguments, &paths),
+            _ => sign(&options, &arguments, &paths),
         }
     };
     run().unwrap_or_else(|error| {
