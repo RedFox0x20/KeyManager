@@ -15,6 +15,7 @@ use crate::verify::Check;
 use km_core::algorithm::CertAlgorithm;
 use rcgen::KeyPair;
 use secrecy::SecretString;
+use zeroize::Zeroizing;
 
 const REQUEST: &str = "request.pem";
 
@@ -46,6 +47,8 @@ pub struct Stored {
     pub revoked: Option<Revoked>,
     /// How it was ordered from a public authority.
     pub order: Option<acme::Settings>,
+    /// Why it cannot be renewed, if it was ordered but nobody can read how.
+    pub order_problem: Option<String>,
 }
 
 impl Stored {
@@ -63,8 +66,13 @@ impl Stored {
             (_, Some(_)) => Kind::Request,
             _ => Kind::Unreadable,
         };
+        let (order, order_problem) = match acme::Settings::load(store, &entry.name) {
+            Ok(order) => (order, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
         Self {
-            order: acme::Settings::load(store, &entry.name).ok().flatten(),
+            order,
+            order_problem,
             entry,
             kind,
             certificate: certificate.ok(),
@@ -174,7 +182,8 @@ pub fn open_to_revoke(
         return Err(CertError::NotAuthority(name.to_owned()));
     }
     let key = store.load_key(name, passphrase)?;
-    Issuer::new(name, &stored.entry.chain, &key)
+    let issuer = Issuer::new(name, &stored.entry.chain, &key)?;
+    Ok(issuer.with_others(authorities(store)?))
 }
 
 /// Where and how a new private key is stored.
@@ -239,17 +248,87 @@ pub fn create_certificate(
     issuer: Option<&Issuer>,
     template: &Template,
 ) -> Result<Issued, CertError> {
-    kem::check(key.algorithm, issuer.map(|_| &template.usages[..]))?;
-    if let Some(issuer) = issuer.filter(|_| !key.algorithm.can_sign()) {
-        store.check_free(key.name)?;
-        let pair = kem::KeyPair::generate(key.algorithm)?;
-        let certificate = issuer.issue_for_encryption(template, &pair)?;
-        return key.save(store, &pair.to_pkcs8()?, certificate);
+    store.check_free(key.name)?;
+    let (pair, signed) = sign_new(key.algorithm, issuer, template)?;
+    key.save(store, &pair, signed)
+}
+
+/// Creates a key (PKCS#8) and its certificate, without storing them.
+fn sign_new(
+    algorithm: CertAlgorithm,
+    issuer: Option<&Issuer>,
+    template: &Template,
+) -> Result<(Zeroizing<Vec<u8>>, Issued), CertError> {
+    kem::check(algorithm, issuer.map(|_| &template.usages[..]))?;
+    if let Some(issuer) = issuer.filter(|_| !algorithm.can_sign()) {
+        let pair = kem::KeyPair::generate(algorithm)?;
+        let signed = issuer.issue_for_encryption(template, &pair)?;
+        return Ok((pair.to_pkcs8()?, signed));
     }
-    key.create(store, |pair| match issuer {
-        Some(issuer) => issuer.issue(template, pair),
-        None => issue::self_signed(template, pair),
+    let pair = generate_key(algorithm)?;
+    let signed = match issuer {
+        Some(issuer) => issuer.issue(template, &pair)?,
+        None => issue::self_signed(template, &pair)?,
+    };
+    Ok((Zeroizing::new(pair.serialize_der()), signed))
+}
+
+/// The certificate (DER) of a stored entry that [`replace_certificate`] can replace.
+///
+/// # Errors
+/// Fails when it is something else, or its private key is not here.
+pub fn replaceable(store: &Store, name: &str) -> Result<Vec<u8>, CertError> {
+    let stored = find(store, name)?;
+    let reason = match stored.kind {
+        Kind::Authority => "it is an authority, and what it issued relies on its key",
+        Kind::Request => "it is a request that still waits for its certificate",
+        Kind::Unreadable => "its files are damaged",
+        Kind::Certificate if stored.entry.private == PrivatePart::Missing => {
+            "its private key is not here, so its owner has to ask for a new one"
+        }
+        Kind::Certificate if stored.order.is_some() || stored.order_problem.is_some() => {
+            "it comes from a public authority; use `keymanager cert acme renew`"
+        }
+        Kind::Certificate => return first(&stored.entry),
+    };
+    Err(CertError::NotReplaceable {
+        name: name.to_owned(),
+        reason,
     })
+}
+
+/// Gives a stored certificate a new key and a new certificate by one of our
+/// authorities. `key` names the one to replace.
+///
+/// Unless the old one was for other purposes than email, it stays under another
+/// name, which is the second part of the result. Without its key, nobody could
+/// open the messages that were encrypted for it.
+///
+/// # Errors
+/// Fails when [`replaceable`] or [`create_certificate`] would. The old one is
+/// unchanged then.
+pub fn replace_certificate(
+    store: &Store,
+    key: &NewKey,
+    issuer: &Issuer,
+    template: &Template,
+) -> Result<(Issued, Option<String>), CertError> {
+    let old = replaceable(store, key.name)?;
+    let is_for_others = parse(&old)?.extended_key_usage().is_ok_and(|usage| {
+        usage.is_some_and(|usage| {
+            let usage = usage.value;
+            !usage.email_protection && !usage.any && usage.other.is_empty()
+        })
+    });
+    let (pair, signed) = sign_new(key.algorithm, Some(issuer), template)?;
+    let (name, chain) = (key.name, &signed.chain);
+    let kept = if is_for_others {
+        store.replace(name, &pair, key.passphrase, chain)?;
+        None
+    } else {
+        Some(store.replace_and_keep(name, &pair, key.passphrase, chain)?)
+    };
+    Ok((signed, kept))
 }
 
 /// Creates a new key and a request for another authority. Returns the request
@@ -406,7 +485,7 @@ pub fn complete_request(
 pub fn read_key(
     pem: &str,
     passphrase: Option<&SecretString>,
-) -> Result<zeroize::Zeroizing<Vec<u8>>, CertError> {
+) -> Result<Zeroizing<Vec<u8>>, CertError> {
     Ok(decrypt_key(pem, passphrase)?)
 }
 

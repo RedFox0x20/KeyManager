@@ -7,7 +7,9 @@ use crate::inspect::{
 };
 use crate::kem;
 use crate::name::Name;
-use crate::verify::{SignatureError, check_signature};
+use crate::path::names::{Names, check_names, has_only_names};
+use crate::text::one_line;
+use crate::verify::{Problem, SignatureError, check_signature, issued_by};
 use crate::weak::Weak;
 use rcgen::{
     BasicConstraints, CertificateParams, CrlDistributionPoint, DistinguishedName, DnType, DnValue,
@@ -16,10 +18,17 @@ use rcgen::{
 };
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use x509_parser::extensions::ParsedExtension;
+use x509_parser::asn1_rs::{Oid, oid};
+use x509_parser::certificate::X509Certificate;
+use x509_parser::extensions::{ParsedExtension, X509Extension};
 
 /// Clocks differ, so new certificates are valid a little earlier.
 const BACKDATE: u64 = 5 * 60;
+
+const NAME_CONSTRAINTS: Oid<'static> = oid!(2.5.29.30);
+
+/// More names and limits than any certificate has.
+const MOST_COMPARISONS: usize = 250_000;
 
 /// Start of the year 9999, which is as far as the format goes.
 const LATEST: u64 = 253_370_764_800;
@@ -120,6 +129,54 @@ impl Template {
             return Err(CertError::NoSubject);
         }
         Ok(())
+    }
+
+    /// Takes over what a certificate (DER) says, for another one that replaces it.
+    ///
+    /// # Errors
+    /// Fails when it cannot be read, or has names or purposes that a new one would
+    /// lose.
+    pub fn from_certificate(certificate: &[u8], not_after: u64) -> Result<Self, CertError> {
+        let info = inspect::certificate(certificate)?;
+        let parsed = parse(certificate)?;
+        let first = |mut parts: Vec<&str>| {
+            parts.truncate(1);
+            parts.pop().unwrap_or_default().to_owned()
+        };
+        let subject = parsed.subject();
+        let organization = subject.iter_organization().filter_map(|a| a.as_str().ok());
+        let country = subject.iter_country().filter_map(|a| a.as_str().ok());
+        let mut usages = Vec::new();
+        let unreadable = |_| CertError::Unreadable("certificate".to_owned());
+        if let Some(found) = parsed.extended_key_usage().map_err(unreadable)? {
+            let found = found.value;
+            let is_other = found.any || found.time_stamping || found.ocsp_signing;
+            if is_other || !found.other.is_empty() {
+                return Err(CertError::OtherPurpose);
+            }
+            let all = [
+                (found.server_auth, Usage::Server),
+                (found.client_auth, Usage::Client),
+                (found.email_protection, Usage::Email),
+                (found.code_signing, Usage::CodeSigning),
+            ];
+            usages.extend(
+                all.into_iter()
+                    .filter_map(|(set, usage)| set.then_some(usage)),
+            );
+        }
+        let names = info.names.iter().map(|name| Ok(name.parse()?));
+        Ok(Self {
+            subject: Subject {
+                common_name: info.common_name.unwrap_or_default(),
+                organization: first(organization.collect()),
+                country: first(country.collect()),
+            },
+            names: names.collect::<Result<_, CertError>>()?,
+            usages,
+            not_after,
+            revocation_list: info.revocation_lists.into_iter().next(),
+        })
     }
 
     fn params(&self, key: &SignatureAlgorithm) -> Result<CertificateParams, CertError> {
@@ -247,6 +304,8 @@ pub struct Issuer {
     /// How many levels of authorities may follow.
     levels: Option<u8>,
     key_identifier: Option<Vec<u8>>,
+    /// Certificates (DER) that may belong to authorities above it.
+    others: Vec<Vec<u8>>,
 }
 
 /// Converts to PEM.
@@ -272,6 +331,75 @@ fn levels(chain: &[Vec<u8>]) -> Result<Option<u8>, CertError> {
         }
     }
     Ok(left.map(|left| u8::try_from(left).unwrap_or(u8::MAX)))
+}
+
+/// More levels above an authority are not searched for limits.
+const MOST_LEVELS: u8 = 6;
+
+/// Fails if an authority may not issue a certificate because of its own limits, or
+/// those of the authorities above it. If there are several ways up, one of them
+/// has to allow it.
+///
+/// Nobody else would accept such a certificate, and neither would we.
+fn check_limits(
+    issued: &X509Certificate<'_>,
+    names: &Names,
+    authority: &X509Certificate<'_>,
+    others: &[X509Certificate<'_>],
+    levels: u8,
+) -> Result<(), CertError> {
+    check_own_limits(issued, names, authority)?;
+    let mut refused = Ok(());
+    for above in others.iter().filter(|_| levels > 0) {
+        if issued_by(authority, above) {
+            match check_limits(issued, names, above, others, levels - 1) {
+                Ok(()) => return Ok(()),
+                Err(error) => refused = refused.and(Err(error)),
+            }
+        }
+    }
+    refused
+}
+
+fn check_own_limits(
+    issued: &X509Certificate<'_>,
+    names: &Names,
+    authority: &X509Certificate<'_>,
+) -> Result<(), CertError> {
+    let name = || one_line(&authority.subject().to_string());
+    let unreadable = |_| CertError::Unreadable("certificate of the authority".to_owned());
+    let purposes = authority.extended_key_usage().map_err(unreadable)?;
+    let wanted = issued.extended_key_usage().map_err(unreadable)?;
+    if let (Some(allowed), Some(wanted)) = (purposes, wanted) {
+        let (allowed, wanted) = (allowed.value, wanted.value);
+        let others = wanted.client_auth && !allowed.client_auth
+            || wanted.email_protection && !allowed.email_protection
+            || wanted.code_signing && !allowed.code_signing;
+        // Browsers want to see exactly this purpose.
+        let server = wanted.server_auth && !allowed.server_auth;
+        if server || others && !allowed.any {
+            return Err(CertError::ForbiddenUsage(name()));
+        }
+    }
+    let is_limit = |extension: &&X509Extension<'_>| extension.oid == NAME_CONSTRAINTS;
+    for extension in authority.iter_extensions().filter(is_limit) {
+        let ParsedExtension::NameConstraints(limits) = extension.parsed_extension() else {
+            return Err(CertError::UnknownLimit(name()));
+        };
+        let mut left = MOST_COMPARISONS;
+        let problems = check_names(limits, names, &mut left);
+        match problems.as_deref() {
+            Ok([]) if has_only_names(extension.value) => {}
+            Ok([Problem::ForbiddenName(forbidden), ..]) => {
+                return Err(CertError::ForbiddenName {
+                    authority: name(),
+                    name: forbidden.clone(),
+                });
+            }
+            _ => return Err(CertError::UnknownLimit(name())),
+        }
+    }
+    Ok(())
 }
 
 impl Issuer {
@@ -313,7 +441,15 @@ impl Issuer {
             certificate: der.clone(),
             info,
             key_identifier,
+            others: certificates[1..].to_vec(),
         })
+    }
+
+    /// Also respects the limits of these authorities (DER) if they are above this
+    /// one. A chain leaves out the root.
+    pub(crate) fn with_others(mut self, others: Vec<Vec<u8>>) -> Self {
+        self.others.extend(others);
+        self
     }
 
     /// Where the authority is stored.
@@ -364,6 +500,9 @@ impl Issuer {
         if issued.issuer().as_raw() != own.subject().as_raw() {
             return Err(CertError::UnsupportedIssuer);
         }
+        let others = self.others.iter().filter_map(|other| parse(other).ok());
+        let others: Vec<_> = others.collect();
+        check_limits(&issued, &Names::read(&issued), &own, &others, MOST_LEVELS)?;
         Ok((der.to_vec(), end))
     }
 

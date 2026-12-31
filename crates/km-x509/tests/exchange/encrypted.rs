@@ -1,5 +1,5 @@
 use crate::authority::{Authority, ENCRYPTION, SIGNING};
-use km_testkit::have_recent_tools;
+use km_testkit::{have_recent_tools, skip};
 use km_x509::chain::Certificate;
 use km_x509::cms::{Cipher, CmsError, Envelope, Recipient, Signer, encrypt, mail};
 
@@ -16,7 +16,7 @@ fn openssl_knows_ml_kem(authority: &Authority) -> bool {
         .map(|part| part.parse::<u32>().unwrap_or(0));
     let is_new = (parts.next().unwrap(), parts.next().unwrap()) >= (3, 6);
     if !is_new {
-        eprintln!("SKIPPED with ML-KEM: {number} is older than 3.6");
+        skip(&format!("ML-KEM, since OpenSSL {number} is older than 3.6"));
     }
     is_new
 }

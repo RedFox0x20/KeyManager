@@ -1078,3 +1078,144 @@ fn contents_of_messages_cannot_control_the_terminal() {
         "{shown:?}"
     );
 }
+
+/// Checks the server at a port. `system` stands in for the authorities of the system.
+fn check_server(home: &Home, port: u16, system: &str, options: &str) -> (i32, Value) {
+    let mut command = home.command(&format!("--json tls check localhost:{port} {options}"));
+    command.env("SSL_CERT_FILE", home.0.path().join(system));
+    command.env_remove("SSL_CERT_DIR");
+    let output = command.output().unwrap();
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    (output.status.code().unwrap(), result["data"].clone())
+}
+
+#[test]
+fn servers_are_judged_by_whom_the_user_trusts() {
+    if !have_recent_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.issue(
+        "server",
+        "EC -pkeyopt ec_paramgen_curve:P-256",
+        SERVER,
+        "-days 30",
+    );
+    home.openssl("req -x509 -new -key root.key -subj /CN=Other -days 90 -out other.pem");
+    let server = start_server(&home);
+    let check = |system, options| check_server(&home, server.1, system, options);
+    let says = |report: &Value, words: &str| {
+        let notes = report["notes"].as_array().unwrap();
+        notes
+            .iter()
+            .any(|note| note.as_str().unwrap().contains(words))
+    };
+    assert_eq!(check("other.pem", "").0, 3);
+    home.ok("--yes cert trust root.pem");
+    let (code, report) = check("other.pem", "");
+    assert_eq!((code, &report["trusted"]), (0, &true.into()), "{report}");
+    assert!(says(&report, "You trust Root, but this system does not"));
+    home.ok("cert distrust Root");
+    assert_eq!(check("other.pem", "").0, 3);
+
+    // The user can turn the authorities of the system off.
+    std::fs::create_dir_all(home.0.path().join("config")).unwrap();
+    let off = "[certificates]\ntrust_system = false\n";
+    home.0.write("config/settings.toml", off);
+    let (code, report) = check("root.pem", "");
+    assert_eq!((code, &report["trusted"]), (3, &false.into()), "{report}");
+    home.ok("--yes cert trust root.pem");
+    let (code, report) = check("root.pem", "");
+    assert_eq!((code, &report["trusted"]), (0, &true.into()), "{report}");
+}
+
+#[test]
+fn revocation_lists_of_the_system_authorities_count_for_servers() {
+    if !have_recent_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.openssl(
+        "req -x509 -new -key root.key -subj /CN=Root -days 90 -out root.pem \
+         -addext keyUsage=critical,keyCertSign,cRLSign",
+    );
+    home.openssl("req -x509 -new -key root.key -subj /CN=Other -days 90 -out other.pem");
+    home.issue(
+        "server",
+        "EC -pkeyopt ec_paramgen_curve:P-256",
+        SERVER,
+        "-days 30",
+    );
+    home.trust_in_system();
+    let theirs = Home::new();
+    for file in ["root.pem", "root.key", "server.pem"] {
+        theirs.0.write(file, home.read(file));
+    }
+    theirs.ok("cert import root root.pem --key root.key --no-passphrase");
+    home.0.write("good.crl", theirs.ok("cert crl root"));
+    let list = theirs.ok("--yes cert revoke --file server.pem --reason key-compromise");
+    home.0.write("bad.crl", list);
+
+    let server = start_server(&home);
+    let check = |options| check_server(&home, server.1, "root.pem", options);
+    for options in ["--crl bad.crl", "--crl bad.crl --ca root.pem"] {
+        let (code, report) = check(options);
+        assert_eq!(code, 3, "{options}: {report}");
+        let problems = report["problems"].to_string();
+        assert!(problems.contains("was revoked"), "{options}: {report}");
+    }
+    // Nobody is trusted only because a list of theirs can be read.
+    let (code, report) = check("--crl good.crl --ca other.pem");
+    assert_eq!((code, &report["trusted"]), (3, &false.into()), "{report}");
+    assert!(
+        report["revocation"]
+            .as_str()
+            .unwrap()
+            .contains("ot revoked"),
+        "{report}"
+    );
+    if !cfg!(target_os = "macos") {
+        assert_eq!(check("--crl good.crl").0, 0);
+    }
+}
+
+#[test]
+fn a_signature_with_contents_is_compared_with_the_file_next_to_it() {
+    if !have_recent_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.issue("alice", "ML-DSA-65", SIGNING, "-days 30");
+    let sign = |output: &str| {
+        home.openssl(&format!(
+            "cms -sign -binary -nodetach -in letter -signer alice.pem -inkey alice.key \
+             -md sha512 -outform DER -out {output}"
+        ));
+    };
+    sign("letter.p7s");
+    sign("other.P7S");
+    sign("letter.p7m");
+    let verify = "smime verify --ca root.pem";
+    home.ok(&format!("{verify} letter.p7s"));
+    // Nothing is there to compare.
+    home.ok(&format!("{verify} other.P7S"));
+    // Another system may have changed the ends of the lines.
+    home.0.write("letter", "Dear Bob\r\n");
+    home.ok(&format!("{verify} letter.p7s"));
+
+    home.0.write("letter", "Dear Eve\n");
+    home.0.write("other", "Dear Bob");
+    for signature in ["letter.p7s", "other.P7S"] {
+        let output = home.run(&format!("--json {verify} {signature}"));
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let first = &report["data"]["signatures"][0];
+        let summary = first["summary"].as_str().unwrap();
+        assert!(summary.starts_with("NOT VALID: the message"), "{summary}");
+    }
+    let refused = home.fails(3, &format!("{verify} letter.p7s -o out"));
+    assert!(refused.contains("next to it"), "{refused}");
+    assert!(!home.0.path().join("out").exists());
+    // This extension says that the contents are inside.
+    home.ok(&format!("{verify} letter.p7m"));
+}

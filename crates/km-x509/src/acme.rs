@@ -14,25 +14,50 @@ use crate::store::{PrivatePart, Store, StoreError};
 use crate::text::one_line;
 use answer::{Answer, Published};
 use instant_acme::{
-    Account, AccountCredentials, AuthorizationStatus, ChallengeType, Identifier, NewAccount,
-    NewOrder, Order, OrderStatus, RetryPolicy,
+    Account, AccountCredentials, AuthorizationStatus, ChallengeType, Error as AcmeProblem,
+    Identifier, NewAccount, NewOrder, Order, OrderStatus, RetryPolicy,
 };
 use km_core::algorithm::{CertAlgorithm, Strength};
+use km_core::stored::{self, StoredError};
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
 use km_platform::http::{self, HttpError, Transport};
 use rcgen::KeyPair;
 use secrecy::{ExposeSecret, SecretString};
+use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 const ORDER: &str = "acme.json";
-const PATIENCE: Duration = Duration::from_secs(180);
+/// Highest version of that file that this program knows.
+const ORDER_VERSION: u32 = 1;
+/// Highest version of the file with an account that this program knows.
+const ACCOUNT_VERSION: u32 = 1;
+/// What a server says that has lost an account.
+const LOST_ACCOUNT: &str = "urn:ietf:params:acme:error:accountDoesNotExist";
 const DIRECTORY_LIMIT: u64 = 1 << 20;
+
+/// How long to wait for a server. The library waits forever.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// For one answer.
+    answer: Duration,
+    /// For one step of an order, such as the decision of the authority, or until a
+    /// server that was gone is back.
+    step: Duration,
+    /// Before asking again after a failure.
+    pause: Duration,
+}
+
+const LIMITS: Limits = Limits {
+    answer: Duration::from_mins(1),
+    step: Duration::from_mins(3),
+    pause: Duration::from_secs(2),
+};
 
 /// Why these certificates are not post-quantum.
 pub const NOT_POST_QUANTUM: &str =
@@ -121,8 +146,14 @@ pub enum AcmeError {
         source: std::io::Error,
     },
     /// The account file is damaged.
-    #[error("cannot read the account: {0}")]
+    #[error(
+        "cannot read your account at the authority: {0}. Order a new certificate there to create \
+         another account"
+    )]
     Account(serde_json::Error),
+    /// The account file has contents that this program does not know.
+    #[error("your account at {0} was stored by a newer version of this program")]
+    NewerAccount(String),
     /// The connections could not be prepared.
     #[error("cannot start the network connections: {0}")]
     Runtime(std::io::Error),
@@ -134,12 +165,12 @@ impl From<StoreError> for AcmeError {
     }
 }
 
-impl From<instant_acme::Error> for AcmeError {
-    fn from(error: instant_acme::Error) -> Self {
+impl From<AcmeProblem> for AcmeError {
+    fn from(error: AcmeProblem) -> Self {
         // The interesting part, such as a refused connection, is often inside.
         let mut text = error.to_string();
         let mut source = std::error::Error::source(&error);
-        if let instant_acme::Error::Other(inner) = &error {
+        if let AcmeProblem::Other(inner) = &error {
             text = inner.to_string();
             source = inner.source();
         }
@@ -298,17 +329,23 @@ impl Settings {
     /// Reads the settings beside a certificate, if it was ordered.
     ///
     /// # Errors
-    /// Fails when they are damaged.
+    /// Fails when they are damaged or come from a newer program.
     pub fn load(store: &Store, name: &str) -> Result<Option<Self>, CertError> {
         let Some(text) = store.read(name, ORDER)? else {
             return Ok(None);
         };
-        let settings = serde_json::from_str(&text).map_err(|e| CertError::Record(ORDER, e))?;
-        Ok(Some(settings))
+        let settings = stored::read(text.as_bytes(), stored::VERSION, ORDER_VERSION);
+        settings.map(Some).map_err(|error| {
+            let error = match error {
+                StoredError::Damaged(error) => error,
+                StoredError::TooNew => serde_json::Error::custom(error),
+            };
+            CertError::Record(ORDER, error)
+        })
     }
 
     fn save(&self, store: &Store, name: &str) -> Result<(), CertError> {
-        let text = serde_json::to_string_pretty(self).map_err(|e| CertError::Record(ORDER, e))?;
+        let text = stored::write(self, ORDER_VERSION).map_err(|e| CertError::Record(ORDER, e))?;
         Ok(store.write(name, ORDER, &text)?)
     }
 
@@ -391,10 +428,22 @@ pub trait Observer {
     fn add_records(&mut self, records: &[DnsRecord]) -> bool;
 }
 
+/// What is stored about an account.
+#[derive(Serialize)]
+struct AccountFile {
+    version: u32,
+    /// Where the authority can reach the user, as it was told.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contact: Option<String>,
+    #[serde(flatten)]
+    credentials: AccountCredentials,
+}
+
 /// Orders certificates, and keeps the accounts for that.
 pub struct Client {
     accounts: PathBuf,
     store: Store,
+    limits: Limits,
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, AcmeError> {
@@ -415,6 +464,7 @@ impl Client {
         Self {
             accounts: accounts.into(),
             store,
+            limits: LIMITS,
         }
     }
 
@@ -432,10 +482,14 @@ impl Client {
         self.account_directory(server).join("account.json")
     }
 
-    /// Whether there is an account at this server already.
+    /// Whether there is an account at this server already. One that is damaged does not
+    /// count, so that the user can create another one.
     #[must_use]
     pub fn has_account(&self, server: &Server) -> bool {
-        self.account_file(server).is_file()
+        !matches!(
+            self.credentials(server),
+            Err(AcmeError::NoAccount(_) | AcmeError::Account(_))
+        )
     }
 
     /// Asks a server for the address of its terms of service.
@@ -493,25 +547,46 @@ impl Client {
                 }
             },
         };
-        let contact: Vec<_> = contact.as_deref().into_iter().collect();
+        if let Err(error @ AcmeError::NewerAccount(_)) = self.credentials(server) {
+            return Err(error);
+        }
+        runtime()?.block_on(self.create_account(server, contact))?;
+        Ok(())
+    }
+
+    /// Creates an account and stores it, instead of an earlier one.
+    async fn create_account(
+        &self,
+        server: &Server,
+        contact: Option<String>,
+    ) -> Result<Account, AcmeError> {
+        let addresses: Vec<_> = contact.as_deref().into_iter().collect();
         let account = NewAccount {
-            contact: &contact,
+            contact: &addresses,
             terms_of_service_agreed: true,
             only_return_existing: false,
         };
-        let builder = self.builder(server)?;
-        let (_, credentials) =
-            runtime()?.block_on(builder.create(&account, server.url.clone(), None))?;
-        let text = Zeroizing::new(serde_json::to_vec(&credentials).map_err(AcmeError::Account)?);
+        let create = self
+            .builder(server)?
+            .create(&account, server.url.clone(), None);
+        let (account, credentials) = self.limits.answer(create).await?;
+        let file = AccountFile {
+            version: ACCOUNT_VERSION,
+            contact,
+            credentials,
+        };
+        let text = Zeroizing::new(serde_json::to_vec(&file).map_err(AcmeError::Account)?);
         prepare(&self.account_directory(server))?;
-        Ok(write_private(
-            &self.account_file(server),
-            &text,
-            Existing::Replace,
-        )?)
+        write_private(&self.account_file(server), &text, Existing::Replace)?;
+        Ok(account)
     }
 
-    fn credentials(&self, server: &Server) -> Result<AccountCredentials, AcmeError> {
+    fn credentials(&self, server: &Server) -> Result<AccountFile, AcmeError> {
+        #[derive(Deserialize)]
+        struct Header {
+            version: Option<u32>,
+            contact: Option<String>,
+        }
         let file = self.account_file(server);
         let text = match std::fs::read(&file) {
             Ok(text) => Zeroizing::new(text),
@@ -520,7 +595,53 @@ impl Client {
             }
             Err(source) => return Err(AcmeError::Io { path: file, source }),
         };
-        serde_json::from_slice(&text).map_err(AcmeError::Account)
+        // Read apart, so that there is no other copy of the key.
+        let header: Header = serde_json::from_slice(&text).map_err(AcmeError::Account)?;
+        // The first release wrote no number.
+        let version = header.version.unwrap_or(1);
+        if version > ACCOUNT_VERSION {
+            return Err(AcmeError::NewerAccount(server.host().to_owned()));
+        }
+        Ok(AccountFile {
+            version,
+            contact: header.contact,
+            credentials: serde_json::from_slice(&text).map_err(AcmeError::Account)?,
+        })
+    }
+
+    /// Starts an order. If the server has lost the account, as test servers do from
+    /// time to time, it gets a new one with the same address. The user has accepted
+    /// the terms for the old one.
+    async fn start_order(
+        &self,
+        settings: &Settings,
+        observer: &mut dyn Observer,
+    ) -> Result<Order, AcmeError> {
+        let identifiers: Vec<_> = settings
+            .names
+            .iter()
+            .filter_map(|name| match name {
+                Name::Dns(name) => Some(Identifier::Dns(name.clone())),
+                Name::Ip(address) => Some(Identifier::Ip(*address)),
+                Name::Email(_) => None,
+            })
+            .collect();
+        let new_order = NewOrder::new(&identifiers);
+        let server = &settings.server;
+        let AccountFile {
+            contact,
+            credentials,
+            ..
+        } = self.credentials(server)?;
+        let account = self.builder(server)?.from_credentials(credentials);
+        let account = self.limits.answer(account).await?;
+        match self.limits.answer(account.new_order(&new_order)).await {
+            Err(AcmeProblem::Api(problem)) if problem.r#type.as_deref() == Some(LOST_ACCOUNT) => {}
+            result => return Ok(result?),
+        }
+        observer.note("The authority does not know your account any more. It gets a new one.");
+        let account = self.create_account(server, contact).await?;
+        Ok(self.limits.answer(account.new_order(&new_order)).await?)
     }
 
     /// Orders a new certificate and stores it as `name`.
@@ -639,14 +760,14 @@ impl Client {
         observer: &mut dyn Observer,
     ) -> Result<(KeyPair, String), AcmeError> {
         settings.check()?;
-        let credentials = self.credentials(&settings.server)?;
-        let builder = self.builder(&settings.server)?;
+        // Known before anything is said about contacting somebody.
+        self.credentials(&settings.server)?;
         let key = generate_key(settings.algorithm)?;
         let request = plain_request(&settings.names, &key)?;
         observer.note(&format!("Contacting {}.", settings.server.description()));
         let chain = runtime()?.block_on(async {
-            let account = builder.from_credentials(credentials).await?;
-            run_order(&account, settings, &request, observer).await
+            let order = self.start_order(settings, observer).await?;
+            run_order(order, settings, &request, observer, self.limits).await
         })?;
         let chain = check_delivery(&chain, &key, &settings.names)?;
         Ok((key, chain))
@@ -660,26 +781,88 @@ fn prepare(directory: &Path) -> Result<(), AcmeError> {
     })
 }
 
-fn retry() -> RetryPolicy {
-    RetryPolicy::new().timeout(PATIENCE)
+/// Whether an error can be over after a moment, such as a lost connection or a server
+/// that is being restarted.
+fn may_pass(error: &AcmeProblem) -> bool {
+    match error {
+        AcmeProblem::Other(_) | AcmeProblem::Hyper(_) | AcmeProblem::Json(_) => true,
+        AcmeProblem::Api(problem) => problem.status.is_some_and(|status| status >= 500),
+        // What the library says if a server has no new number for a request.
+        AcmeProblem::Str(text) => text.contains("newNonce"),
+        _ => false,
+    }
+}
+
+impl Limits {
+    /// Waits for one answer.
+    async fn answer<T>(
+        &self,
+        request: impl Future<Output = Result<T, AcmeProblem>>,
+    ) -> Result<T, AcmeProblem> {
+        let late = |_| Err(AcmeProblem::Other("the server does not answer".into()));
+        tokio::time::timeout(self.answer, request)
+            .await
+            .unwrap_or_else(late)
+    }
+
+    /// Repeats a step until it works, or fails for a reason that stays.
+    async fn insist<T>(
+        &self,
+        mut step: impl AsyncFnMut() -> Result<T, AcmeProblem>,
+    ) -> Result<T, AcmeProblem> {
+        let end = Instant::now() + self.step;
+        loop {
+            match step().await {
+                Err(error) if may_pass(&error) && Instant::now() + self.pause < end => {
+                    tokio::time::sleep(self.pause).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Waits for a decision of the authority. `poll` asks again and again, as often as
+    /// the policy says.
+    async fn wait<T>(
+        &self,
+        mut poll: impl AsyncFnMut(&RetryPolicy) -> Result<T, AcmeProblem>,
+    ) -> Result<T, AcmeProblem> {
+        let end = Instant::now() + self.step;
+        self.insist(async || {
+            loop {
+                let left = end.saturating_duration_since(Instant::now());
+                let policy = RetryPolicy::new().timeout(left);
+                match tokio::time::timeout(self.answer, poll(&policy)).await {
+                    Ok(result) => return result,
+                    // It takes long, or an answer got lost. A new request finds out.
+                    Err(_) if Instant::now() < end => {}
+                    Err(_) => return Err(AcmeProblem::Timeout(None)),
+                }
+            }
+        })
+        .await
+    }
 }
 
 async fn run_order(
-    account: &Account,
+    mut order: Order,
     settings: &Settings,
     request: &[u8],
     observer: &mut dyn Observer,
+    limits: Limits,
 ) -> Result<String, AcmeError> {
-    let identifiers: Vec<_> = settings
-        .names
-        .iter()
-        .filter_map(|name| match name {
-            Name::Dns(name) => Some(Identifier::Dns(name.clone())),
-            Name::Ip(address) => Some(Identifier::Ip(*address)),
-            Name::Email(_) => None,
+    limits
+        .insist(async || {
+            // The order remembers those that arrived.
+            let mut authorizations = order.authorizations();
+            while limits
+                .answer(async { authorizations.next().await.transpose() })
+                .await?
+                .is_some()
+            {}
+            Ok(())
         })
-        .collect();
-    let mut order = account.new_order(&NewOrder::new(&identifiers)).await?;
+        .await?;
     let answers = collect_answers(&mut order, settings).await?;
     if !answers.is_empty() {
         let mut published = Published::default();
@@ -688,15 +871,30 @@ async fn run_order(
             .await;
         if proven.is_ok() {
             observer.note("The authority checks the names now.");
-            proven = prove(&mut order, &settings.method).await;
+            proven = prove(&mut order, &settings.method, limits).await;
         }
         // Also after a failure, so that nothing stays behind.
         published.withdraw(observer);
         proven?;
     }
     observer.note("The names are confirmed. Waiting for the certificate.");
-    order.finalize_csr(request).await?;
-    Ok(order.poll_certificate(&retry()).await?)
+    let mut is_sent = false;
+    let finalize = async || {
+        // The first request may have arrived although its answer got lost.
+        if is_sent && limits.answer(state(&mut order)).await? != OrderStatus::Ready {
+            return Ok(());
+        }
+        is_sent = true;
+        limits.answer(order.finalize_csr(request)).await
+    };
+    limits.insist(finalize).await?;
+    let poll = async |policy: &RetryPolicy| order.poll_certificate(policy).await;
+    Ok(limits.wait(poll).await?)
+}
+
+/// Asks how far an order is.
+async fn state(order: &mut Order) -> Result<OrderStatus, AcmeProblem> {
+    Ok(order.refresh().await?.status)
 }
 
 /// Whether a name that the authority asks about is one that we ordered. It
@@ -741,48 +939,63 @@ async fn collect_answers(order: &mut Order, settings: &Settings) -> Result<Vec<A
 }
 
 /// Lets the authority look, and waits for its decision.
-async fn prove(order: &mut Order, method: &Method) -> Result<(), AcmeError> {
-    let mut authorizations = order.authorizations();
-    while let Some(authorization) = authorizations.next().await {
-        let mut authorization = authorization?;
-        if authorization.status == AuthorizationStatus::Valid {
-            continue;
+async fn prove(order: &mut Order, method: &Method, limits: Limits) -> Result<(), AcmeError> {
+    let mut sent = Vec::new();
+    let mut told = Vec::new();
+    let tell = async || {
+        let mut authorizations = order.authorizations();
+        while let Some(authorization) = authorizations.next().await {
+            let mut authorization = authorization?;
+            let url = authorization.url().to_owned();
+            if authorization.status == AuthorizationStatus::Valid || told.contains(&url) {
+                continue;
+            }
+            if let Some(mut challenge) = authorization.challenge(method.challenge()) {
+                let is_repeated = sent.contains(&url);
+                sent.push(url.clone());
+                match limits.answer(challenge.set_ready()).await {
+                    // The first request arrived, although its answer got lost.
+                    Err(AcmeProblem::Api(_)) if is_repeated => {}
+                    result => result?,
+                }
+            }
+            told.push(url);
         }
-        if let Some(mut challenge) = authorization.challenge(method.challenge()) {
-            challenge.set_ready().await?;
-        }
-    }
-    let result = order.poll_ready(&retry()).await;
+        Ok(())
+    };
+    limits.insist(tell).await?;
+    let poll = async |policy: &RetryPolicy| order.poll_ready(policy).await;
+    let result = limits.wait(poll).await;
     if matches!(result, Ok(OrderStatus::Ready)) {
         return Ok(());
     }
-    Err(match failure(order).await? {
-        Some(failure) => failure,
-        None => match result {
-            Err(error) => error.into(),
-            Ok(_) => AcmeError::Server("the authority refused the order".to_owned()),
-        },
+    Err(match (failure(order, limits).await, result) {
+        (Some(failure), _) => failure,
+        (None, Err(error)) => error.into(),
+        (None, Ok(_)) => AcmeError::Server("the authority refused the order".to_owned()),
     })
 }
 
-/// Asks which name could not be confirmed, and why.
-async fn failure(order: &mut Order) -> Result<Option<AcmeError>, AcmeError> {
+/// Asks which name could not be confirmed, and why. Nothing if the server does not
+/// say.
+async fn failure(order: &mut Order, limits: Limits) -> Option<AcmeError> {
     let mut authorizations = order.authorizations();
     while let Some(authorization) = authorizations.next().await {
-        let mut authorization = authorization?;
-        let state = authorization.refresh().await?;
-        let mut problems = state.challenges.iter().filter_map(|c| c.error.as_ref());
-        if let Some(problem) = problems.next() {
-            return Ok(Some(AcmeError::NotConfirmed {
-                name: one_line(&state.identifier().to_string()),
+        let mut authorization = authorization.ok()?;
+        let refresh = async || limits.answer(authorization.refresh()).await.map(drop);
+        limits.insist(refresh).await.ok()?;
+        let mut problems = authorization.challenges.iter();
+        if let Some(problem) = problems.find_map(|c| c.error.as_ref()) {
+            return Some(AcmeError::NotConfirmed {
+                name: one_line(&authorization.identifier().to_string()),
                 reason: one_line(&match &problem.detail {
                     Some(detail) => detail.clone(),
                     None => problem.to_string(),
                 }),
-            }));
+            });
         }
     }
-    Ok(None)
+    None
 }
 
 /// Makes sure that the certificate is for our key and names.
@@ -799,6 +1012,7 @@ fn check_delivery(chain: &str, key: &KeyPair, names: &[Name]) -> Result<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64ct::Encoding;
 
     fn settings(names: &[&str], method: Method) -> Settings {
         Settings {
@@ -846,7 +1060,7 @@ mod tests {
 
     #[test]
     fn reasons_of_a_server_stay_on_one_line() {
-        let answer = instant_acme::Error::Other("no\u{1b}[2J\nerror: x".into());
+        let answer = AcmeProblem::Other("no\u{1b}[2J\nerror: x".into());
         let text = AcmeError::from(answer).to_string();
         assert_eq!(text, "no\u{fffd}[2J\u{fffd}error: x");
     }
@@ -889,8 +1103,22 @@ mod tests {
         };
         let settings = settings(&["example.org", "::1"], method);
         settings.save(&store, "web").unwrap();
-        assert_eq!(Settings::load(&store, "web").unwrap(), Some(settings));
+        let load = || Settings::load(&store, "web");
+        assert_eq!(load().unwrap(), Some(settings.clone()));
         assert_eq!(Settings::load(&store, "other").unwrap(), None);
+
+        let text = store.read("web", ORDER).unwrap().unwrap();
+        let version = "\"version\": 1,";
+        assert!(text.contains(version), "{text}");
+        // The first release wrote none.
+        store
+            .write("web", ORDER, &text.replace(version, ""))
+            .unwrap();
+        assert_eq!(load().unwrap(), Some(settings));
+        let newer = text.replace(version, "\"version\": 2,");
+        store.write("web", ORDER, &newer).unwrap();
+        let error = load().unwrap_err().to_string();
+        assert!(error.contains("newer version"), "{error}");
     }
 
     struct Silent;
@@ -954,6 +1182,105 @@ mod tests {
         assert!(error.to_string().contains("stored as `c-2`"), "{error}");
         assert_eq!(store.get("c-2").unwrap().chain, "chain");
         assert_eq!(Settings::load(&store, "c-2").unwrap(), Some(order.clone()));
+    }
+
+    /// Remembers everything.
+    #[derive(Default)]
+    struct Notes(Vec<String>);
+
+    impl Observer for Notes {
+        fn note(&mut self, text: &str) {
+            self.0.push(text.to_owned());
+        }
+        fn add_records(&mut self, _: &[DnsRecord]) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_damaged_account_can_be_replaced_but_not_one_of_a_newer_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::new(dir.path(), Store::new(dir.path().join("certs")));
+        let server = Server::custom("https://127.0.0.1:1/dir", None).unwrap();
+        prepare(&client.account_directory(&server)).unwrap();
+        let file = client.account_file(&server);
+        assert!(!client.has_account(&server));
+        std::fs::write(&file, "{\"id\": \"ht").unwrap();
+        assert!(!client.has_account(&server));
+        let newer = "{\"version\": 2, \"accounts\": []}";
+        std::fs::write(&file, newer).unwrap();
+        assert!(client.has_account(&server));
+        let error = client.accept_terms(&server, "").unwrap_err();
+        assert!(matches!(error, AcmeError::NewerAccount(_)), "{error}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
+    }
+
+    #[test]
+    fn a_server_that_never_answers_ends_the_order() {
+        // The system accepts the connection, but nobody reads from it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/dir", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = Client::new(
+            dir.path().join("acme"),
+            Store::new(dir.path().join("certs")),
+        );
+        client.limits.answer = Duration::from_millis(100);
+        let mut order = settings(&["example.org"], LISTEN);
+        order.server = Server::custom(&url, None).unwrap();
+        let error = client.accept_terms(&order.server, "").unwrap_err();
+        assert!(error.to_string().contains("does not answer"), "{error}");
+
+        let key = generate_key(CertAlgorithm::EcdsaP256).unwrap();
+        let key = base64ct::Base64UrlUnpadded::encode_string(key.serialized_der());
+        let account = serde_json::json!({"id": url, "key_pkcs8": key, "directory": url});
+        prepare(&client.account_directory(&order.server)).unwrap();
+        std::fs::write(client.account_file(&order.server), account.to_string()).unwrap();
+        let error = client.obtain("web", &order, None, &mut Notes::default());
+        let error = error.unwrap_err();
+        assert!(error.to_string().contains("does not answer"), "{error}");
+    }
+
+    #[test]
+    fn only_errors_that_may_pass_are_repeated() {
+        let limits = Limits {
+            answer: Duration::from_millis(10),
+            step: Duration::from_millis(300),
+            pause: Duration::from_millis(1),
+        };
+        let tries = |error: fn() -> AcmeProblem| {
+            let mut count = 0;
+            let step = async || {
+                count += 1;
+                if count < 3 { Err(error()) } else { Ok(()) }
+            };
+            let result = runtime().unwrap().block_on(limits.insist(step));
+            (count, result.is_ok())
+        };
+        let answer = |status| {
+            let text = format!("{{\"type\": null, \"detail\": null, \"status\": {status}}}");
+            AcmeProblem::Api(serde_json::from_str(&text).unwrap())
+        };
+        assert_eq!(tries(|| AcmeProblem::Other("reset".into())), (3, true));
+        let step = async || Err::<(), _>(answer(503));
+        let start = Instant::now();
+        let error = runtime()
+            .unwrap()
+            .block_on(limits.insist(step))
+            .unwrap_err();
+        assert!(matches!(error, AcmeProblem::Api(_)));
+        assert!(start.elapsed() >= Duration::from_millis(200));
+        assert!(!may_pass(&answer(403)));
+        assert_eq!(tries(|| AcmeProblem::Crypto), (1, false));
+        // A poll whose answer got lost is repeated too, but not forever.
+        let mut polls = 0;
+        let poll = async |_: &RetryPolicy| {
+            polls += 1;
+            std::future::pending::<Result<(), _>>().await
+        };
+        let error = runtime().unwrap().block_on(limits.wait(poll)).unwrap_err();
+        assert!(matches!(error, AcmeProblem::Timeout(_)), "{error}");
+        assert!(polls > 3, "{polls}");
     }
 
     #[test]

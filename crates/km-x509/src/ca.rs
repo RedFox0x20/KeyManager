@@ -57,6 +57,23 @@ pub enum CertError {
     /// The authority does not allow more levels below.
     #[error("this authority allows {0} more levels of authorities below it")]
     PathLength(u8),
+    /// An authority may vouch only for other names.
+    #[error("{authority} may not vouch for {name}")]
+    ForbiddenName {
+        /// Name in the certificate of the authority with the limit.
+        authority: String,
+        /// The first name that it excludes.
+        name: String,
+    },
+    /// An authority has limits that we do not understand completely.
+    #[error(
+        "{0} may vouch only for some names, and this kind of limit cannot be checked here. Key \
+         Manager would not accept the certificate"
+    )]
+    UnknownLimit(String),
+    /// An authority may vouch only for other purposes.
+    #[error("{0} may not issue certificates for this purpose")]
+    ForbiddenUsage(String),
     /// The name of the authority has a form that we would change.
     #[error("the name of this authority has a form that cannot be used for issuing")]
     UnsupportedIssuer,
@@ -75,6 +92,17 @@ pub enum CertError {
     /// The sender of a request does not hold the key.
     #[error("the signature of the request is wrong, so it may have been changed")]
     RequestSignature,
+    /// The old certificate is for something that we do not issue.
+    #[error("the old certificate has purposes that a new one from here cannot have")]
+    OtherPurpose,
+    /// The stored entry cannot be given a new key.
+    #[error("`{name}` cannot be replaced: {reason}")]
+    NotReplaceable {
+        /// Where it is stored.
+        name: String,
+        /// Why not, and what to do instead.
+        reason: &'static str,
+    },
     /// None of our authorities issued it.
     #[error("no authority here issued this certificate")]
     NotIssuedHere,

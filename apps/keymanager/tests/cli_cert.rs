@@ -417,3 +417,173 @@ fn key_in_an_old_format_is_imported_with_a_warning() {
     let messages = String::from_utf8(output.stderr).unwrap();
     assert!(!messages.contains("WARNING"), "{messages}");
 }
+
+#[test]
+fn the_passphrase_of_a_key_can_be_changed() {
+    let home = Home::with_authorities();
+    home.0.write("new", "another\n");
+    home.ok("issue web --issuer ca --for www.example.org --passphrase-file pw");
+    let before = home.ok("export web --key");
+    // Without the old or the new passphrase, nobody is there to ask.
+    assert_eq!(home.code("passwd web --new-passphrase-file new"), Some(5));
+    assert_eq!(home.code("passwd web --passphrase-file pw"), Some(5));
+    let change = "passwd web --new-passphrase-file new --passphrase-file";
+    assert_eq!(home.code(&format!("{change} bad")), Some(5));
+    assert_eq!(home.ok("export web --key"), before);
+
+    home.ok(&format!("{change} pw"));
+    assert_eq!(home.json("show web")["private_key"], "encrypted");
+    assert_eq!(home.code(&format!("{change} pw")), Some(5));
+    home.ok("passwd web --passphrase-file new --no-passphrase");
+    assert_eq!(home.json("show web")["private_key"], "unencrypted");
+    // An authority still signs afterwards.
+    home.ok("passwd ca --new-passphrase-file new");
+    let issue = "issue mail --issuer ca --for a@example.org --usage email --no-passphrase";
+    assert_eq!(home.code(issue), Some(5));
+    home.ok(&format!("{issue} --issuer-passphrase-file new"));
+
+    home.0.write("mail.pem", home.ok("export mail"));
+    home.ok("import copy mail.pem");
+    let output = home.run("passwd copy --no-passphrase");
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(text.contains("no private key"), "{text}");
+}
+
+#[test]
+fn an_order_that_cannot_be_read_is_a_failure() {
+    let home = Home::new();
+    for name in ["web", "other", "plain"] {
+        home.ok(&format!(
+            "self-signed {name} --for a.example --no-passphrase"
+        ));
+    }
+    let store = home.0.path().join("data/certificates");
+    let order = r#"{"server": {"url": "https://127.0.0.1:1/dir"}, "names": ["a.example"],
+        "algorithm": "ecdsa-p256", "method": {"type": "dns-manual"}}"#;
+    let write = |name: &str, file: &str, text: &str| {
+        std::fs::write(store.join(name).join(file), text).unwrap();
+    };
+    write("web", "acme.json", order);
+    let renew = |arguments: &str| {
+        let output = home.run(&format!("acme renew --batch --json {arguments}"));
+        let rows: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code().unwrap(), rows["data"].clone())
+    };
+    let (code, rows) = renew("");
+    assert_eq!((code, &rows[0]["result"]), (0, &"not-due".into()), "{rows}");
+
+    write("other", "acme.json", "{\"server\": ");
+    for names in ["", "other"] {
+        let (code, rows) = renew(names);
+        assert_eq!((code, &rows[0]["result"]), (1, &"failed".into()), "{rows}");
+        assert_eq!(rows[0]["name"], "other");
+        let error = rows[0]["error"].as_str().unwrap();
+        assert!(error.contains("acme.json"), "{error}");
+    }
+    assert_eq!(home.json("acme list").as_array().unwrap().len(), 2);
+    assert!(home.ok("show other").contains("cannot be renewed"));
+    // It has no number, so this is version 1. The next one is not known here.
+    let newer = order.replacen('{', "{\"version\": 2, ", 1);
+    write("other", "acme.json", &newer);
+    let (code, rows) = renew("other --early");
+    let error = rows[0]["error"].as_str().unwrap();
+    assert!(code == 1 && error.contains("newer version"), "{error}");
+    let kept = std::fs::read_to_string(store.join("other/acme.json")).unwrap();
+    assert_eq!(kept, newer);
+
+    // A damaged certificate is not good for another month either.
+    write("web", "certificate.pem", "nothing");
+    let (code, rows) = renew("web");
+    assert_eq!((code, &rows[0]["result"]), (1, &"failed".into()), "{rows}");
+    assert_eq!(home.code("acme renew plain"), Some(1));
+}
+
+#[test]
+fn a_certificate_is_renewed_by_our_own_authority() {
+    let home = Home::with_authorities();
+    home.ok(
+        "issue web --issuer ca --for www.example.org --for 192.0.2.7 --organization Firm \
+         --country DE --usage server --usage client --algorithm ecdsa-p384 --expires 30d \
+         --crl-url http://a.example/crl --passphrase-file pw",
+    );
+    let old = home.json("show web")["certificate"].take();
+    let keep = |renewed: &Value, changed: &[&str]| {
+        for part in ["subject", "names", "usages", "revocation_lists", "issuer"] {
+            let same = renewed[part] == old[part];
+            assert_eq!(same, !changed.contains(&part), "{part}: {renewed}");
+        }
+        assert_eq!(renewed["key"]["name"], "ECDSA P-384");
+    };
+    assert_eq!(
+        home.code("issue web --issuer ca --for a.example --no-passphrase"),
+        Some(1)
+    );
+    // Nobody is there to choose a passphrase.
+    assert_eq!(home.code("issue web --replace"), Some(5));
+    assert_eq!(home.json("show web")["certificate"], old);
+    let shown = home.json("issue web --replace --no-passphrase");
+    assert_eq!(shown["private_key"], "unencrypted");
+    let new = &shown["certificate"];
+    keep(new, &[]);
+    assert_ne!(new["serial"], old["serial"]);
+    assert!(new["not_after"].as_u64() > old["not_after"].as_u64());
+    assert_eq!(
+        home.code("verify --stored web --for www.example.org"),
+        Some(0)
+    );
+
+    let replace = "issue web --replace --no-passphrase --for shop.example.org";
+    let shown = home.json(replace);
+    keep(&shown["certificate"], &["subject", "names"]);
+    let subject = shown["certificate"]["subject"].as_str().unwrap();
+    assert!(subject.contains("Firm") && subject.contains("shop.example.org"));
+    assert_eq!(home.json("list").as_array().unwrap().len(), 3);
+
+    // Without its old key, nobody could open old messages.
+    home.ok("issue me --issuer ca --for me@example.org --usage email --no-passphrase --expires 9d");
+    let old_key = home.ok("export me --key");
+    let output = home.run("issue me --replace --passphrase-file pw");
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(messages.contains("stored as me-old"), "{messages}");
+    assert_eq!(home.ok("export me-old --key"), old_key);
+    assert_eq!(home.json("show me")["private_key"], "encrypted");
+    home.0.write("letter", "Dear Bob\n");
+    let sign = "smime sign letter --certificate me@example.org --passphrase-file pw";
+    let mut command = isolated(env!("CARGO_BIN_EXE_keymanager"), home.0.path());
+    let output = command.args(sign.split(' ')).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn only_our_own_certificates_can_be_replaced() {
+    let home = Home::with_authorities();
+    home.ok("request waiting --for a.example --no-passphrase");
+    home.ok("self-signed alone --for a.example --no-passphrase");
+    home.ok(WEB);
+    home.0.write("web.pem", home.ok("export web"));
+    home.ok("import copy web.pem");
+    let refuses = |name: &str, words: &str| {
+        let output = home.run(&format!("issue {name} --replace --no-passphrase"));
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert!(text.contains(words), "{name}: {text}");
+    };
+    refuses("ca", "it is an authority");
+    refuses("waiting", "waits for its certificate");
+    refuses("copy", "private key is not here");
+    refuses("alone", "--issuer");
+    refuses("missing", "no certificate named");
+    home.ok("issue alone --replace --issuer ca --no-passphrase");
+    assert_eq!(home.code("verify --stored alone"), Some(0));
+    assert_eq!(
+        home.code("issue web --for a.example --no-passphrase"),
+        Some(2)
+    );
+    std::fs::write(
+        home.0.path().join("data/certificates/web/acme.json"),
+        "damaged",
+    )
+    .unwrap();
+    refuses("web", "acme renew");
+}

@@ -3,7 +3,7 @@
 //! The connection is made even if the certificate is not trusted, so that the
 //! user can see what is wrong with it. Nothing else is ever sent over it.
 
-use crate::chain::{Case, Certificate, Purpose, TOO_MANY, Trust, apply, check as check_trust};
+use crate::chain::{Case, Certificate, Purpose, TOO_MANY, Trust, apply};
 use crate::path::TooMany;
 use crate::text::one_line;
 use crate::trust::{Revocation, Trusted};
@@ -170,7 +170,9 @@ pub struct Report {
 pub struct Options<'a> {
     /// Whom to trust, and what is known about revoked certificates.
     pub trusted: &'a Trusted,
-    /// Trust the authorities of the system instead of those in `trusted`.
+    /// Also trust the authorities of the system, except those that the user does not.
+    /// The system itself decides, so [`Trusted::system`] only has to name them if the
+    /// user distrusts somebody, or if there are revocation lists.
     pub system: bool,
     /// Report a certificate that expires in fewer days than this.
     pub warn_days: u32,
@@ -608,39 +610,47 @@ fn without_distrusted(
     }
 }
 
-/// Asks whoever the user wants to rely on about the certificates.
+/// Asks whoever the user wants to rely on about the certificates. The last value is
+/// the name of an authority that only the user trusts, if the answer depends on it.
 fn ask_trust(
     chain: &[Certificate],
     end: &Certificate,
     name: &ServerName<'_>,
     provider: &Arc<CryptoProvider>,
     options: &Options<'_>,
-) -> (Result<Trust, String>, Revocation) {
-    let trusted = options.trusted;
-    if !options.system {
-        let judgement = check_trust(
-            end,
-            chain,
-            trusted,
-            Purpose::Server,
-            options.now,
-            Weak::NONE,
-        );
-        return (Ok(judgement.trust), judgement.revocation);
+) -> (Result<Trust, String>, Revocation, Option<String>) {
+    let (trusted, now) = (options.trusted, options.now);
+    let mut own = trusted.clone();
+    if options.system {
+        // They are known, but the system answers for them.
+        own.issuers.append(&mut own.system);
     }
-    let revocation = trusted.revocation(end, chain, options.now);
-    // Being revoked counts even if the system could not be asked.
-    let trust = match (
-        &revocation,
-        system_trust(chain, name, provider, options.now),
-    ) {
-        (Revocation::Revoked(reason), Err(_)) => Ok(Trust::Revoked(reason.clone())),
-        (revocation, trust) => trust.map(|trust| {
-            let trust = without_distrusted(trust, end, chain, trusted, options.now);
-            apply(revocation, trust)
-        }),
+    let mut case = Case::new(end, chain, &own, Purpose::Server, Weak::NONE);
+    let revocation = case.judge(now).revocation;
+    let user = case.follow(now);
+    if !options.system {
+        return (Ok(apply(&revocation, user.trust)), revocation, None);
+    }
+    let system = system_trust(chain, name, provider, now)
+        .map(|trust| without_distrusted(trust, end, chain, trusted, now));
+    let only_user = match (&user.trust, &system) {
+        (Trust::Trusted, Ok(Trust::Trusted) | Err(_)) => None,
+        (Trust::Trusted, _) => user.voucher.map(|voucher| voucher.name),
+        _ => None,
     };
-    (trust, revocation)
+    let trust = match (user.trust, system) {
+        (Trust::Trusted, _) | (_, Ok(Trust::Trusted)) => Ok(Trust::Trusted),
+        (Trust::Unknown, system) => system,
+        // The user trusts an authority above it that the system does not know.
+        (user, Ok(Trust::Unknown) | Err(_)) => Ok(user),
+        (_, system) => system,
+    };
+    // Being revoked counts even if the system could not be asked.
+    let trust = match (&revocation, trust) {
+        (Revocation::Revoked(reason), Err(_)) => Ok(Trust::Revoked(reason.clone())),
+        (revocation, trust) => trust.map(|trust| apply(revocation, trust)),
+    };
+    (trust, revocation, only_user)
 }
 
 /// Connects to a server and describes what it finds.
@@ -660,7 +670,7 @@ pub fn check(target: &Target, options: &Options<'_>) -> Result<Report, CheckErro
             reason: TlsError::NoCertificatesPresented.to_string(),
         });
     };
-    let (trust, revocation) = ask_trust(&chain, end, &name, &provider, options);
+    let (trust, revocation, only_user) = ask_trust(&chain, end, &name, &provider, options);
     let (is_trusted, problems) = judge(&chain, end, &name, trust, options);
 
     let version = connection.protocol_version();
@@ -673,6 +683,13 @@ pub fn check(target: &Target, options: &Options<'_>) -> Result<Report, CheckErro
         None => Strength::Classical,
     };
     let mut notes = Vec::new();
+    if let Some(authority) = only_user.filter(|_| is_trusted) {
+        let authority = one_line(&authority);
+        notes.push(format!(
+            "You trust {authority}, but this system does not. Browsers and other programs may \
+             refuse the server."
+        ));
+    }
     if !strength.is_quantum_safe() {
         notes.push(
             "The key exchange is not post-quantum. Someone who records connections now could \

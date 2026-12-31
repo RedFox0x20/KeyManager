@@ -5,7 +5,7 @@ use crate::messages::printable;
 use crate::{activity, dates};
 use anyhow::{Context as _, Result, bail};
 use km_core::outdated::Outdated;
-use km_core::settings::Settings;
+use km_core::settings::{Settings, SettingsError};
 use km_platform::paths::Paths;
 use km_x509::chain::{
     Authorities, Certificate, ChainError, Purpose, Trust, check as check_trust, find_certificate,
@@ -177,6 +177,22 @@ impl Report {
             let name = self.signer.as_deref().unwrap_or("someone unknown");
             self.summary = format!("Signed by {name}, who is not the sender of the mail.");
         }
+    }
+
+    /// Notes that the file which the signature seems to belong to is not what was
+    /// signed.
+    fn belongs_to_other_contents(&mut self, file: &Path) {
+        if self.outcome == Outcome::Invalid {
+            return;
+        }
+        self.outcome = Outcome::Invalid;
+        let file = file.file_name().unwrap_or_default().to_string_lossy();
+        self.summary = format!(
+            "NOT VALID: the message contains something else than the file {} next to it.",
+            printable(&file)
+        );
+        self.needs = Weak::NONE;
+        self.intact = false;
     }
 }
 
@@ -372,24 +388,35 @@ pub fn all_system_authorities(paths: &Paths) -> SystemAuthorities {
     })
 }
 
+/// Whether the user wants to trust the authorities that the system trusts.
+///
+/// # Errors
+/// Fails if the settings cannot be read. The user may have turned them off.
+pub fn trusts_system(paths: &Paths) -> Result<bool, SettingsError> {
+    Ok(Settings::load(paths)?.certificates.trust_system)
+}
+
+/// Why authorities of the system do not count, as a sentence for the user.
+pub fn system_problem(reason: &str) -> String {
+    format!(
+        "Not all authorities that this system trusts can be used: {}",
+        printable(reason)
+    )
+}
+
 /// The authorities that the system trusts, unless the user turned them off.
 /// The problem is a sentence for the user.
 pub fn system_authorities(paths: &Paths) -> SystemAuthorities {
-    let mut found = match Settings::load(paths) {
-        Ok(settings) if settings.certificates.trust_system => all_system_authorities(paths),
-        Ok(_) => SystemAuthorities::default(),
+    let mut found = match trusts_system(paths) {
+        Ok(true) => all_system_authorities(paths),
+        Ok(false) => SystemAuthorities::default(),
         // The user may have turned them off.
         Err(error) => SystemAuthorities {
             certificates: Vec::new(),
             problem: Some(error.to_string()),
         },
     };
-    found.problem = found.problem.map(|problem| {
-        format!(
-            "Not all authorities that this system trusts can be used: {}",
-            printable(&problem)
-        )
-    });
+    found.problem = found.problem.map(|problem| system_problem(&problem));
     found
 }
 
@@ -573,8 +600,17 @@ pub fn find_signing(paths: &Paths, query: &str) -> Result<Stored> {
     find_suitable(paths, query, |found| keep_signing(paths, found))
 }
 
-/// Drops the certificates that cannot sign now, and also revoked ones if there
-/// is a choice.
+/// Whether a certificate is a renewal of another one.
+fn is_renewal(new: &Certificate, old: &Certificate) -> bool {
+    let time = |one: &Certificate| (one.not_before, one.not_after);
+    new.subject == old.subject
+        && new.issuer == old.issuer
+        && new.emails == old.emails
+        && time(new) > time(old)
+}
+
+/// Drops the certificates that cannot sign now. If there is a choice, also revoked
+/// ones, and those that were renewed and are only here for old messages.
 fn keep_signing(paths: &Paths, mut own: Vec<Stored>) -> Result<Vec<Stored>> {
     own.retain(Stored::can_sign);
     if own.len() > 1 {
@@ -583,6 +619,8 @@ fn keep_signing(paths: &Paths, mut own: Vec<Stored>) -> Result<Vec<Stored>> {
             let state = known.revocation(&own.certificate, &[], now());
             !matches!(state, Revocation::Revoked(_))
         });
+        let all: Vec<_> = own.iter().map(|own| own.certificate.clone()).collect();
+        own.retain(|own| !all.iter().any(|new| is_renewal(new, &own.certificate)));
     }
     Ok(own)
 }
@@ -672,7 +710,7 @@ pub fn trusted(paths: &Paths, files: &[PathBuf], lists: &[PathBuf]) -> Result<Tr
 }
 
 /// What the user names for one check counts more than an earlier decision.
-fn excuse(distrusted: &mut Vec<Certificate>, given: &[Certificate]) {
+pub fn excuse(distrusted: &mut Vec<Certificate>, given: &[Certificate]) {
     distrusted.retain(|other| !given.iter().any(|given| given.is_same_owner(other)));
 }
 
@@ -793,6 +831,49 @@ pub fn verify_or_read(
         }
         result => result,
     }
+}
+
+/// Like [`verify`], for a message in a file. What it does not contain is read from
+/// the file next to it, which has the same name without the extension.
+///
+/// If `x.p7s` does contain something, that has to be the same as in `x`. Otherwise
+/// the result would seem to be about `x`, although nobody signed that.
+pub fn verify_beside(
+    path: &Path,
+    data: &[u8],
+    trusted: &Trusted,
+    accepted: Weak,
+) -> Result<Checked> {
+    let beside = without_extension(path).filter(|file| file.is_file());
+    let read_file = |file: &Path| {
+        std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))
+    };
+    let read_signed = || {
+        let file = beside.as_deref();
+        read_file(file.context("name the signed file after the signature")?)
+    };
+    let mut checked = verify_or_read(data, read_signed, trusted, accepted)?;
+    let is_signature = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("p7s"));
+    if let (Some(contents), Some(file)) = (&checked.contents, beside.filter(|_| is_signature))
+        && !is_same_text(contents, &read_file(&file)?)
+    {
+        for report in &mut checked.reports {
+            report.belongs_to_other_contents(&file);
+        }
+    }
+    Ok(checked)
+}
+
+/// Whether two files are the same, except that lines of text may end differently.
+fn is_same_text(one: &[u8], other: &[u8]) -> bool {
+    fn lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+        data.split(|byte| *byte == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+    }
+    let is_text = |data: &[u8]| !data.contains(&0);
+    one == other || is_text(one) && is_text(other) && lines(one).eq(lines(other))
 }
 
 /// Like [`verify`]. `sender` is what the mail around an encrypted message says.
