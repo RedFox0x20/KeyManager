@@ -332,8 +332,8 @@ fn trust(
         }
         set_trust(&cx.paths, &name, &key.id, Trust::Verified)?;
     }
-    if sign {
-        allow_signing(&cx.paths, &name, &key.id)?;
+    if sign && let Some(todo) = allow_signing(&cx.paths, &name, &key.id)? {
+        cx.message(&todo);
     }
     show(&name, cx)
 }

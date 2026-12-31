@@ -530,6 +530,62 @@ fn gnupg_trusts_only_confirmed_keys() {
 }
 
 #[test]
+fn gnupg_learns_about_changes_of_a_key() {
+    if !have_tools(&["gpg", "gpg-agent", "gpgconf"]) {
+        return;
+    }
+    let home = Home::new();
+    let ok = |arguments: &str| {
+        let output = home.run(arguments);
+        assert!(output.status.success(), "{arguments}: {output:?}");
+        let texts = [output.stdout, output.stderr].concat();
+        String::from_utf8(texts).unwrap()
+    };
+    let validity = || {
+        let arguments = "--batch --no-autostart --homedir gnupg --with-colons --list-keys";
+        let arguments: Vec<_> = arguments.split(' ').collect();
+        let list = home.0.run("gpg", &arguments, b"").stdout;
+        let list = String::from_utf8(list).unwrap();
+        let line = list.lines().find(|line| line.starts_with("pub:")).unwrap();
+        let fields: Vec<_> = line.split(':').map(str::to_owned).collect();
+        (
+            fields[1].clone(),
+            fields[6].starts_with("40"),
+            list.matches("\nsub:").count(),
+        )
+    };
+    let made = ok("pgp generate Me --algorithm gnupg-compatible --no-passphrase");
+    assert!(!made.contains("agent gnupg setup"), "{made}");
+    ok("agent gnupg setup --save");
+    assert_eq!(validity(), ("u".to_owned(), false, 1));
+    for (change, expected) in [
+        ("pgp expire Me 2099-01-01", ("u", true, 1)),
+        ("pgp rotate-encryption Me", ("u", true, 2)),
+        ("--yes pgp revoke Me", ("r", true, 2)),
+    ] {
+        let shown = ok(change);
+        assert!(
+            shown.contains("agent gnupg setup --save"),
+            "{change}: {shown}"
+        );
+        assert!(
+            ok("agent gnupg setup").contains("Changed key for GnuPG"),
+            "{change}"
+        );
+        ok("agent gnupg setup --save");
+        let (state, ends, subkeys) = expected;
+        assert_eq!(validity(), (state.to_owned(), ends, subkeys), "{change}");
+        assert!(!ok("agent gnupg setup").contains("Changed key"), "{change}");
+    }
+    let undone = ok("agent gnupg undo");
+    assert!(
+        undone.contains("disable --now keymanager-agent-gnupg.socket"),
+        "{undone}"
+    );
+    assert!(undone.contains("enable --now gpg-agent.socket"), "{undone}");
+}
+
+#[test]
 fn gpg_uses_the_agent_after_the_setup() {
     if !have_tools(&["gpg", "gpg-agent", "gpgconf"]) {
         return;

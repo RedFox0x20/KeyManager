@@ -3,7 +3,7 @@
 
 use crate::activity;
 use crate::dates;
-use crate::messages::{allowed_signers_file, printable, shell_quote};
+use crate::messages::{printable, shell_quote};
 use crate::own::PGP_HINT;
 use anyhow::{Context as _, Result, bail};
 use km_agent::git::{Plan, Scope};
@@ -20,7 +20,7 @@ use km_pgp::store::{KeyEntry, KeyStore};
 use km_platform::fs::lock;
 use km_platform::paths::Paths;
 use km_ssh::key::{PublicInfo, describe_public};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The list of people.
 pub fn book_file(paths: &Paths) -> PathBuf {
@@ -349,13 +349,18 @@ pub fn remove(paths: &Paths, name: &str, key: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Whether the list of allowed signers mentions a key.
+/// Whether the list of allowed signers that git reads mentions a key.
 pub fn is_allowed_signer(paths: &Paths, key: &ContactKey) -> bool {
+    key.kind == Kind::Ssh
+        && crate::signing_setup::signers(paths).is_ok_and(|list| is_listed(&list.file, key))
+}
+
+fn is_listed(file: &Path, key: &ContactKey) -> bool {
     let data = key
         .public_key
         .as_ref()
         .and_then(|k| k.split_whitespace().nth(1));
-    let list = std::fs::read_to_string(allowed_signers_file(paths)).unwrap_or_default();
+    let list = std::fs::read_to_string(file).unwrap_or_default();
     data.is_some_and(|data| {
         list.lines()
             .filter(|line| !line.trim_start().starts_with('#'))
@@ -363,8 +368,9 @@ pub fn is_allowed_signer(paths: &Paths, key: &ContactKey) -> bool {
     })
 }
 
-/// Lets git and `ssh-keygen` accept signatures by a verified SSH key.
-pub fn allow_signing(paths: &Paths, name: &str, id: &str) -> Result<()> {
+/// Lets git and `ssh-keygen` accept signatures by a verified SSH key. Returns what the
+/// user still has to do, if git cannot be set up here.
+pub fn allow_signing(paths: &Paths, name: &str, id: &str) -> Result<Option<String>> {
     let _lock = crate::signing_setup::lock_signers(paths)?;
     let book = open_book(paths)?;
     let contact = book.find(name)?;
@@ -375,16 +381,39 @@ pub fn allow_signing(paths: &Paths, name: &str, id: &str) -> Result<()> {
     if key.trust != Trust::Verified {
         bail!("verify the key first");
     }
-    if is_allowed_signer(paths, key) {
-        return Ok(());
+    let git = crate::signing_setup::git(paths);
+    let list = crate::signing_setup::signers(paths)?;
+    let mut plan = Plan::default();
+    if !is_listed(&list.file, key) {
+        let line = contact.signer_line(key).with_context(|| {
+            format!(
+                "git finds the key by a mail address; add one with `keymanager contacts add {} \
+                 --address ADDRESS`",
+                shell_quote(&contact.name)
+            )
+        })?;
+        plan.signer = Some((list.file, line));
     }
-    let plan = Plan {
-        changes: Vec::new(),
-        signer: Some((allowed_signers_file(paths), contact.signer_line(key)?)),
-    };
-    crate::signing_setup::git(paths).apply(&Scope::Global, &plan)?;
-    activity::record(paths, "Allowed a signer", &contact.name);
-    Ok(())
+    let mut todo = None;
+    if let Some(change) = list.change {
+        // The list is of use for others, even if git cannot be told about it here.
+        if let Some(file) = git.read_only(&Scope::Global)? {
+            todo = Some(format!(
+                "{} is read-only, so git does not know the list yet. Set {} to {} where that file \
+                 is made.",
+                file.display(),
+                change.name,
+                change.new.as_deref().unwrap_or_default()
+            ));
+        } else {
+            plan.changes.push(change);
+        }
+    }
+    if !plan.is_empty() {
+        git.apply(&Scope::Global, &plan)?;
+        activity::record(paths, "Allowed a signer", &contact.name);
+    }
+    Ok(todo)
 }
 
 /// What the user decided about a key that something is encrypted for.
@@ -514,6 +543,7 @@ pub fn in_groups(fingerprint: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::messages::allowed_signers_file;
     use km_core::algorithm::SshAlgorithm;
 
     fn ssh_line(comment: &str) -> String {
@@ -628,5 +658,44 @@ mod tests {
         let list = std::fs::read_to_string(allowed_signers_file(&paths)).unwrap();
         assert_eq!(list.lines().count(), 1, "{list}");
         assert!(list.starts_with("anna@x.org namespaces="));
+    }
+
+    #[test]
+    fn signer_enters_the_list_that_git_reads() {
+        if !km_testkit::have_tools(&["git"]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let keys = read_candidates(ssh_line("").as_bytes(), "file").unwrap();
+        add(&paths, "Anna", &[], &keys, &[]).unwrap();
+        let id = &keys[0].key.id;
+        set_trust(&paths, "Anna", id, Trust::Verified).unwrap();
+        let error = format!("{:#}", allow_signing(&paths, "Anna", id).unwrap_err());
+        assert!(error.contains("contacts add 'Anna' --address"), "{error}");
+        add(&paths, "Anna", &["anna@x.org".to_owned()], &[], &[]).unwrap();
+
+        let config = paths.git_config().unwrap();
+        km_platform::fs::create_private_dir(config.parent().unwrap()).unwrap();
+        let other = dir.path().join("signers");
+        // Git gives the backslash of Windows a meaning.
+        let shown = other.display().to_string().replace('\\', "/");
+        let option = format!("[gpg \"ssh\"]\nallowedSignersFile = {shown}\n");
+        std::fs::write(&config, &option).unwrap();
+        assert_eq!(allow_signing(&paths, "Anna", id).unwrap(), None);
+        assert!(
+            std::fs::read_to_string(&other)
+                .unwrap()
+                .contains("anna@x.org")
+        );
+        assert!(!allowed_signers_file(&paths).exists());
+        assert!(is_allowed_signer(&paths, &keys[0].key));
+
+        // Without the option, git would not read the usual list.
+        std::fs::write(&config, "").unwrap();
+        allow_signing(&paths, "Anna", id).unwrap();
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(text.contains("allowed_signers"), "{text}");
+        assert!(is_allowed_signer(&paths, &keys[0].key));
     }
 }

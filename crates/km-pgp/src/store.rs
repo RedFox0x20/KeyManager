@@ -506,6 +506,18 @@ impl KeyStore {
         self.search(query, |name| is_named(name, query.trim()))
     }
 
+    /// The names in use because of which [`Self::find_all_exact`] finds a key, or
+    /// `None` if the query is a fingerprint or key ID.
+    #[must_use]
+    pub fn names_for<'a>(info: &'a KeyInfo, query: &str) -> Option<Vec<&'a str>> {
+        if key_digits(query).is_some() {
+            return None;
+        }
+        let names = info.user_ids.iter().filter(|user| !user.revoked);
+        let names = names.map(|user| user.name.as_str());
+        Some(names.filter(|name| is_named(name, query.trim())).collect())
+    }
+
     /// Finds keys by fingerprint or key ID if the query is one, and otherwise by
     /// the names that are in use.
     fn search(

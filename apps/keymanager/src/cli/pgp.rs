@@ -457,7 +457,19 @@ fn generate(args: &Generate, keys: &KeyStore, cx: &Context) -> Result<()> {
         "If you ever lose the key, publish this revocation: {}",
         revocation.display()
     ));
+    tell_gnupg(&key, cx);
     print_key(&key, &cx.out)
+}
+
+/// Says how a change gets to GnuPG, if that uses the key.
+fn tell_gnupg(key: &KeyEntry, cx: &Context) {
+    #[cfg(unix)]
+    if let Some(note) = crate::gnupg_setup::news_note(&cx.paths, key) {
+        cx.message(&note);
+    }
+    // Our agent cannot stand in for that of GnuPG there.
+    #[cfg(not(unix))]
+    let _ = (key, cx);
 }
 
 fn export(key: &str, secret: bool, ssh: bool, keys: &KeyStore, cx: &Context) -> Result<()> {
@@ -501,6 +513,7 @@ fn revoke_prepared(key: &str, keys: &KeyStore, cx: &Context) -> Result<KeyEntry>
     cx.confirm(&question("Revoke", &key))?;
     let key = keys.revoke_prepared(&key.info.fingerprint)?;
     record(&cx.paths, "Revoked an OpenPGP key", key.info.name());
+    tell_gnupg(&key, cx);
     Ok(key)
 }
 
@@ -527,6 +540,7 @@ fn revoke(
         }
     })?;
     record(&cx.paths, "Revoked an OpenPGP key", key.info.name());
+    tell_gnupg(&key, cx);
     Ok(key)
 }
 
@@ -541,6 +555,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         let passphrase = current_passphrase(&key, source, cx)?;
         let key = keys.edit(&key.info.fingerprint, passphrase.as_ref(), change)?;
         record(&cx.paths, action, key.info.name());
+        tell_gnupg(&key, cx);
         show(&key)
     };
     match command {

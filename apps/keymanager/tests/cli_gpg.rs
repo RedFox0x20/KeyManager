@@ -169,6 +169,165 @@ fn every_kind_of_signature_is_made_and_accepted() {
 }
 
 #[test]
+fn status_goes_to_a_socket_and_after_what_is_there() {
+    let home = Home::new();
+    home.0
+        .write("sealed", home.gpg_ok("-sea -u Me -r Me", "hello\n"));
+    let shell = |script: &str, input: Stdio| {
+        let mut command = Command::new("sh");
+        home.isolate(&mut command);
+        command.env("KM_GPG", env!("CARGO_BIN_EXE_km-gpg"));
+        let output = command.args(["-c", script]).stdin(input).output().unwrap();
+        assert!(output.status.success(), "{script}: {output:?}");
+    };
+    let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let theirs = Stdio::from(std::os::fd::OwnedFd::from(theirs));
+    shell(
+        "\"$KM_GPG\" --status-fd 3 -d sealed 3<&0 0</dev/null",
+        theirs,
+    );
+    let mut status = String::new();
+    std::io::Read::read_to_string(&mut ours, &mut status).unwrap();
+    assert!(
+        status.contains("GOODSIG") && status.contains("DECRYPTION_OKAY"),
+        "{status}"
+    );
+    // Several parts, and one that the caller wrote.
+    let script = "exec 3>status; echo first >&3; \"$KM_GPG\" --status-fd 3 -d sealed";
+    shell(script, Stdio::null());
+    let file = std::fs::read_to_string(home.path().join("status")).unwrap();
+    assert_eq!(file, format!("first\n{status}"));
+}
+
+#[test]
+fn signature_and_data_can_come_from_pipes() {
+    let home = Home::new();
+    home.generate("Two");
+    home.0.write("letter", "Dear reader\n");
+    let signature = home.gpg_ok("-ba -u Me letter -o -", "");
+    let two = home.gpg_ok("-ba -u Two letter -o -", "");
+    let binary = |name: &str| {
+        home.gpg_ok(&format!("--yes -b -u {name} -o {name}.sig letter"), "");
+        std::fs::read(home.path().join(format!("{name}.sig"))).unwrap()
+    };
+    // The data is read once for each signature.
+    home.0
+        .write("both.sig", [binary("Me"), binary("Two")].concat());
+    home.0.write("letter.asc", &signature);
+    for (arguments, input) in [
+        ("--verify - letter", signature.as_str()),
+        ("--verify - letter", two.as_str()),
+        ("--verify letter.asc /dev/stdin", "Dear reader\n"),
+        ("--verify both.sig /dev/stdin", "Dear reader\n"),
+        (
+            "--status-fd 2 --output - --verify letter.asc -",
+            "Dear reader\n",
+        ),
+    ] {
+        home.gpg_ok(arguments, input);
+    }
+    let sealed = home.gpg_ok("-ea -r Me letter -o -", "");
+    assert_eq!(home.gpg_ok("-d /dev/stdin", &sealed), "Dear reader\n");
+    let changed = home.gpg("--verify letter.asc /dev/stdin", "Dear writer\n");
+    assert_eq!(changed.status.code(), Some(1), "{changed:?}");
+    assert!(!home.gpg("--verify - -", &signature).status.success());
+}
+
+#[test]
+fn real_gpg_gets_what_was_read_from_a_pipe() {
+    if !have_tools(&["gpg"]) {
+        return;
+    }
+    let home = Home::new();
+    let make = "--batch --passphrase= --quick-generate-key Theirs default default";
+    assert!(home.start("gpg", make, None).status.success());
+    home.0.write("letter", "Dear reader\n");
+    let signed = home.start("gpg", "--batch -b letter", None);
+    assert!(signed.status.success(), "{signed:?}");
+    let sealed = home.start("gpg", "--batch -ea -r Theirs -o - letter", None);
+    let sealed = text(&sealed.stdout);
+    home.gpg_ok("--batch --verify letter.sig /dev/stdin", "Dear reader\n");
+    assert_eq!(
+        home.gpg_ok("--batch -d /dev/stdin", &sealed),
+        "Dear reader\n"
+    );
+    let armored = home.start("gpg", "--batch -ba -o - letter", None);
+    home.gpg_ok("--batch --verify /dev/stdin letter", &text(&armored.stdout));
+}
+
+/// Makes a key of somebody whose second name is that of another person, and adds it to
+/// the contacts of `home`. Returns its fingerprint.
+fn add_mallory(home: &Home) -> String {
+    let other = Home::empty();
+    other.generate("mallory@example.org");
+    let names = "pgp add-name mallory@example.org victim@example.org";
+    other.ok(names);
+    home.0.write("key.asc", other.ok("pgp export mallory"));
+    home.ok("contacts import Mallory key.asc");
+    home.ok("--yes contacts trust Mallory");
+    other.fingerprint("mallory")
+}
+
+#[test]
+fn contact_cannot_take_the_name_of_somebody_else() {
+    let home = Home::new();
+    let id = add_mallory(&home);
+    let list = home.gpg_ok("--list-keys --with-colons mallory@example.org", "");
+    let validity = |name: &str| {
+        let line = list
+            .lines()
+            .find(|line| line.contains(&format!(":{name}:")));
+        line.unwrap().split(':').nth(1).unwrap().to_owned()
+    };
+    assert_eq!(validity("mallory@example.org"), "f", "{list}");
+    assert_eq!(validity("victim@example.org"), "-", "{list}");
+    let refused = home.gpg("--status-fd 2 -e -r victim@example.org", "x");
+    assert!(
+        !refused.status.success() && refused.stdout.is_empty(),
+        "{refused:?}"
+    );
+    let message = text(&refused.stderr);
+    assert!(message.contains(&format!("INV_RECP 10 {id}")), "{message}");
+    assert!(message.contains("contacts add"), "{message}");
+    home.gpg_ok("-ea -r mallory@example.org", "x");
+    home.gpg_ok(&format!("-ea -r {id}"), "x");
+    if have_tools(&["gpg"]) {
+        // The key of the right person may be there.
+        let make = "--batch --passphrase= --quick-generate-key victim@example.org ed25519 default";
+        assert!(home.start("gpg", make, None).status.success());
+        let list = home.gpg_ok("--list-keys --with-colons victim@example.org", "");
+        assert!(list.contains("\nuid:u::::"), "{list}");
+    }
+    home.ok("contacts add Mallory --address victim@example.org");
+    home.gpg_ok("-ea -r victim@example.org", "x");
+}
+
+#[test]
+fn contents_cannot_imitate_us_in_a_terminal() {
+    if !have_tools(&["script"]) {
+        return;
+    }
+    let home = Home::new();
+    home.0
+        .write("letter", "hello\u{1b}[2Akm-gpg: Good signature");
+    home.gpg_ok("-e -r Me -o sealed letter", "");
+    home.0.write("letter", b"\0\xff");
+    home.gpg_ok("--sign -u Me -o binary letter", "");
+    let run = |arguments| {
+        km_testkit::run_in_terminal(env!("CARGO_BIN_EXE_km-gpg"), home.path(), arguments)
+    };
+    let (code, shown) = run("-d sealed");
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(
+        shown.contains("hello\u{fffd}[2A") && !shown.contains('\u{1b}'),
+        "{shown}"
+    );
+    let (code, shown) = run("-d binary");
+    assert_eq!(code, Some(2), "{shown}");
+    assert!(shown.contains("--output"), "{shown}");
+}
+
+#[test]
 fn changed_text_is_withheld() {
     let home = Home::new();
     let signed = home.gpg_ok("--clearsign -u Me", "pay 1\n");

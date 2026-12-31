@@ -278,12 +278,106 @@ fn setup_with_an_ssh_key_changes_nothing_before_it_is_saved() {
     home.ok("git setup --ssh-key id --save");
     home.ok("git test");
     let list = std::fs::read_to_string(&signers).unwrap();
-    assert!(list.starts_with("me@example.org namespaces=\"git\" ssh-ed25519 "));
+    assert!(list.starts_with("\"me@example.org\" namespaces=\"git\" ssh-ed25519 "));
+    // So that OpenPGP commits of contacts can be checked too.
+    assert_eq!(home.git("config --global gpg.program").trim(), "km-gpg");
     // Doing it again finds nothing to do.
     let plan = home.json("git setup --ssh-key id --save");
     assert_eq!(plan["changes"], Value::Array(Vec::new()));
     assert!(plan["allowed_signer"].is_null());
     assert_eq!(std::fs::read_to_string(&signers).unwrap(), list);
+}
+
+#[test]
+fn setup_can_be_undone() {
+    if !have_tools(&["git"]) {
+        return;
+    }
+    let home = Home::new();
+    home.ok("pgp generate Me --no-passphrase");
+    let read = || home.git("config --global --list");
+    let before = read();
+    home.ok("git setup --save");
+    let after = read();
+    let plan = home.json("git setup --undo");
+    assert_eq!(plan["changes"].as_array().unwrap().len(), 5, "{plan}");
+    assert!(plan["changes"][0]["new"].is_null(), "{plan}");
+    assert_eq!(read(), after);
+    home.ok("git setup --undo --save");
+    assert_eq!(read(), before);
+    assert!(home.commit().status.success());
+    let status = home.git("-C repository log -1 --format=%G?");
+    assert_eq!(status.trim(), "N");
+}
+
+#[test]
+fn place_of_an_appimage_is_not_saved() {
+    if !have_tools(&["git"]) {
+        return;
+    }
+    let home = Home::new();
+    home.ok("pgp generate Me --no-passphrase");
+    let mut setup = home.command("git setup --save");
+    // Such an image is somewhere else at the next start.
+    setup.env("APPDIR", program().parent().unwrap());
+    setup.env("APPIMAGE", "/home/me/Key Manager.AppImage");
+    let refused = setup.output().unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    let expected = "ln -s '/home/me/Key Manager.AppImage' ~/.local/bin/km-gpg";
+    assert!(error(&refused).contains(expected), "{refused:?}");
+    assert!(!home.git("config --global --list").contains("gpg."));
+}
+
+#[test]
+fn repository_uses_the_list_of_its_team() {
+    if !have_tools(&["git", "ssh-keygen"]) {
+        return;
+    }
+    let home = Home::new();
+    home.ok("ssh generate id --no-passphrase --algorithm ed25519");
+    home.git("init --quiet repository");
+    home.git("-C repository config gpg.ssh.allowedSignersFile .signers");
+    std::fs::create_dir(home.path().join("repository/inner")).unwrap();
+    home.ok("git setup --ssh-key id --repository repository/inner --save");
+    assert!(home.path().join("repository/.signers").is_file());
+    home.git("-C repository/inner commit --quiet --allow-empty -m one");
+    home.git("-C repository/inner verify-commit HEAD");
+    home.ok("git test --repository repository/inner");
+    assert!(!home.path().join("ssh/allowed_signers").exists());
+}
+
+#[test]
+fn commit_of_a_contact_shows_the_name_that_the_user_knows() {
+    if !have_tools(&["git"]) {
+        return;
+    }
+    let (home, other) = (Home::new(), Home::new());
+    let made = other
+        .command("pgp generate --no-passphrase")
+        .arg("Linus Torvalds <mallory@example.org>")
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    other.ok("git setup --save");
+    assert!(other.commit().status.success());
+    home.sandbox.write("key.asc", other.ok("pgp export Linus"));
+    home.git(&format!(
+        "clone --quiet {} repository",
+        other.path().join("repository").display()
+    ));
+    home.git("config --global gpg.program km-gpg");
+    let shown = || home.git("-C repository log -1 --format=%G?|%GS");
+    // Nobody has the key, then nobody confirmed it.
+    assert_eq!(shown().trim(), "E|");
+    home.ok("contacts import Mallory key.asc");
+    assert_eq!(shown().trim(), "U|Mallory <mallory@example.org>");
+    let checked = home.try_git("-C repository verify-commit HEAD");
+    assert!(checked.status.success(), "{checked:?}");
+    assert!(error(&checked).contains("not verified"), "{checked:?}");
+    home.ok("--yes contacts trust Mallory");
+    assert_eq!(shown().trim(), "G|Mallory <mallory@example.org>");
+    let checked = home.try_git("-C repository verify-commit HEAD");
+    assert!(!error(&checked).contains("Linus"), "{checked:?}");
 }
 
 #[test]
@@ -377,6 +471,63 @@ fn git_signs_and_accepts_commits_with_a_certificate() {
         let checked = home.try_git(&format!("-C repository verify-commit {}", forged.trim()));
         assert!(!checked.status.success(), "{checked:?}");
         assert!(error(&checked).contains("BAD signature"), "{checked:?}");
+    }
+}
+
+#[test]
+fn certificate_that_is_not_here_is_left_to_gpgsm() {
+    if !have_recent_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    import_certificate(&home, "EC -pkeyopt ec_paramgen_curve:P-256");
+    let tools = home.path().join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    // Says that it was called, and shows its input.
+    km_testkit::write_fake_tool(&tools.join("gpgsm"), "left\nEND\nexec cat\n: <<'END'");
+    let run = |arguments: &str, input: Vec<u8>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_km-gpgsm"));
+        home.isolate(&mut command);
+        let usual = std::env::var_os("PATH").unwrap();
+        let path = std::iter::once(tools.clone()).chain(std::env::split_paths(&usual));
+        command
+            .env("PATH", std::env::join_paths(path).unwrap())
+            .args(arguments.split_whitespace())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), &input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    for arguments in [
+        "-bsau other@example.org",
+        "-bsa",
+        "-b -u other@example.org",
+        "--verify -",
+    ] {
+        let output = run(arguments, b"text".to_vec());
+        assert_eq!(output.stdout, b"left\ntext", "{arguments}: {output:?}");
+    }
+    // One that is here never is, whatever is wrong.
+    let refused = run("-b -u work", b"text".to_vec());
+    assert!(
+        !refused.status.success() && refused.stdout.is_empty(),
+        "{refused:?}"
+    );
+
+    let signature = run("--status-fd=2 -bsau work", b"text".to_vec());
+    assert!(signature.status.success(), "{signature:?}");
+    home.sandbox.write("text", "text");
+    home.sandbox.write("signature", &signature.stdout);
+    for (arguments, input) in [
+        ("--verify signature text", Vec::new()),
+        ("--verify - text", signature.stdout),
+        ("--verify signature -", b"text".to_vec()),
+        ("--verify signature /dev/stdin", b"text".to_vec()),
+    ] {
+        let checked = run(arguments, input);
+        assert!(checked.status.success(), "{arguments}: {checked:?}");
     }
 }
 

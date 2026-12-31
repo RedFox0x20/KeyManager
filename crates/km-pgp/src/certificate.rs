@@ -3,7 +3,7 @@
 use crate::info::{KeyInfo, hex, inspect};
 use crate::key::KeyError;
 use crate::transfer;
-use pgp::composed::{ArmorOptions, SignedPublicKey};
+use pgp::composed::{ArmorOptions, PublicOrSecret, SignedPublicKey};
 
 /// A public key that is not stored yet.
 #[derive(Debug, Clone)]
@@ -79,6 +79,17 @@ impl Certificate {
         limited.info.is_some().then_some(limited)
     }
 
+    /// Whether this copy of a key has news for another one, such as a new subkey, a
+    /// later end or a revocation. What only the other one has does not count.
+    ///
+    /// # Errors
+    /// Fails when they are different keys.
+    pub fn has_news_for(&self, other: &Self) -> Result<bool, KeyError> {
+        let copy = |key: &Self| PublicOrSecret::Public(key.key.clone());
+        let merged = transfer::merge(copy(other), copy(self))?;
+        Ok(inspect(&transfer::to_public(&merged.key)) != other.info)
+    }
+
     /// The key as text.
     ///
     /// # Errors
@@ -101,6 +112,30 @@ mod tests {
         for name in ["Anna", "Anna <anna>", "a b@x.org", "<a@x.org> Anna"] {
             assert_eq!(address(name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn only_the_older_copy_gets_news() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KeyStore::new(dir.path());
+        let compatible = PgpProfile::GnupgCompatible;
+        let key = store.generate(compatible, "Me", None, None).unwrap();
+        let id = key.info.fingerprint;
+        let copy = || read(store.export_public(&id).unwrap().as_bytes()).remove(0);
+        let old = copy();
+        assert!(!old.has_news_for(&old).unwrap());
+        store
+            .edit(&id, None, |key, secret| {
+                edit::add_encryption_subkey(key, secret, None)
+            })
+            .unwrap();
+        let new = copy();
+        assert!(new.has_news_for(&old).unwrap());
+        assert!(!old.has_news_for(&new).unwrap());
+        store
+            .revoke(&id, None, edit::Reason::Unspecified, "")
+            .unwrap();
+        assert!(copy().has_news_for(&new).unwrap());
     }
 
     #[test]
