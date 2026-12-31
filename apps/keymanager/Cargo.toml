@@ -112,6 +112,7 @@ assets = [
 [package.metadata.generate-rpm.recommends]
 openssh-clients = "*"
 git = "*"
+libglvnd-egl = "*"
 libglvnd-glx = "*"
 libxkbcommon = "*"
 libxkbcommon-x11 = "*"
