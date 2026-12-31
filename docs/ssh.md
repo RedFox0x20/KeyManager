@@ -7,10 +7,10 @@ git and other programs use them without Key Manager.
 
     keymanager ssh list
     keymanager ssh generate id_work
-    keymanager ssh import /path/to/key --name id_old
+    keymanager ssh import id_old /path/to/key
     keymanager ssh passwd id_work
 
-`keymanager ssh public id_work` prints what a server or website needs. To replace a key
+`keymanager ssh export id_work` prints what a server or website needs. To replace a key
 everywhere, see [Key care](key-care.md#replace-an-ssh-key).
 
 If your OpenSSH supports it, a new key has the post-quantum type `ssh-mldsa44-ed25519`. It needs
@@ -22,7 +22,7 @@ OpenSSH 10.4 and 10.5 only have an experiment with a similar name,
 `ssh-mldsa44-ed25519@openssh.com`. Its keys have another format, so these versions count as older
 ones.
 
-A name can contain spaces. Put it in quotes: `keymanager ssh public "my key"`.
+A name can contain spaces. Put it in quotes: `keymanager ssh export "my key"`.
 
 Keys in an older format, such as `BEGIN RSA PRIVATE KEY`, work with a warning.
 `keymanager ssh convert id_old` gives them the current format, see
@@ -45,12 +45,34 @@ A server that is not added to the configuration does not appear in the list late
 
     keymanager ssh host list
     keymanager ssh host deploy-key server --key id_work
+    keymanager ssh host test server
 
 Most servers tell which kinds of keys they accept. If yours does not accept the kind of this key,
 a warning says so. The key is installed anyway, and works once the server is upgraded.
-    keymanager ssh host test server
 
 The test also tells whether the connection uses a post-quantum key exchange.
+
+### If the key of a server is new or changed
+
+A server has a key too. OpenSSH remembers it, and so notices if somebody else answers in its place.
+The test tells three cases apart:
+
+- **New:** you were never connected to this server. Compare the fingerprint with the one that the
+  administrator gives you. If it is the same, connect once with `keymanager ssh host connect server`
+  and accept it.
+- **Changed:** the server was set up again, or somebody is between you and the server. Do not go on.
+  Ask the administrator for the fingerprint of the new key, for example by telephone. Only if it is
+  the one that you see, forget the old key and connect again.
+- **Revoked:** do not log in there, and ask the administrator.
+
+These commands show what OpenSSH remembers, and forget the keys of one server:
+
+    keymanager ssh host known-keys server
+    keymanager ssh host forget-key server
+<!-- H2 -->
+
+`forget-key` changes `~/.ssh/known_hosts` and first makes a copy in `~/.ssh/backups`. Lines of the
+system, and those about authorities or revoked keys, stay.
 
 ### Both ways
 
@@ -112,6 +134,9 @@ in `~/.ssh/backups`.
     keymanager ssh config set server User me --save
     keymanager ssh config backups
 
+A backslash in a value has no special meaning for the program, while OpenSSH reads some as the start
+of `\"` or `\\`. Edit such a line by hand, and check it with `ssh -G server`.
+
 If the file is read-only, for example because home-manager made it, the program does not
 replace it. You can then:
 
@@ -125,9 +150,9 @@ replace it. You can then:
 With an SSH certificate authority, servers trust the authority instead of a list of keys,
 and people no longer confirm unknown host keys. Certificates end by themselves.
 
-    keymanager ssh-ca create staff
+    keymanager ssh-ca generate staff
     keymanager ssh-ca setup staff --hosts "*.example.org"   # lines for servers and users
-    keymanager ssh-ca user staff --key id_work --principal alice --valid 7d
+    keymanager ssh-ca user staff --key id_work --principal alice --expires 7d
     keymanager ssh-ca host staff --key ssh_host.pub --name server.example.org
     keymanager ssh-ca issued staff
     keymanager ssh-ca revoke staff --certificate stolen-cert.pub
@@ -163,7 +188,7 @@ example those of OpenSSH, GnuPG or GNOME:
 - The other agent keeps its keys and decides about their use. Approval, purposes and time
   limits of Key Manager apply only to the keys that you added to its own agent.
 - While Key Manager's agent is locked, it does not offer the other keys either. They can
-  still be used through the other agent.
+  still be used through the other agent, which knows nothing of the lock.
 - When the screen is locked, Key Manager forgets only the keys in its own agent.
 - `ssh-add` works as usual. [Security keys and PKCS#11 tokens](hardware.md#use-them-through-the-agent)
   work too, on Windows only with another agent that accepts them. `ssh-add -D` empties all.
@@ -192,7 +217,9 @@ forwarding:
     ssh-add -h jump -h "jump>me@server" id_work     # also from jump to server, as me
 
 The hosts have to be in your `known_hosts`. Such a key only logs in; it makes no other
-signatures. The limit stays when a program adds the key again without one.
+signatures. The limit stays when a program adds the key again without one. It needs OpenSSH 8.9 or
+newer here and on every computer on the way, because older versions do not tell the agent where a
+connection leads.
 
 ## Replacing a key
 
@@ -205,6 +232,9 @@ They read `~/.ssh/config` with all files that it includes.
 - The same list names the hosts that `ssh` could not check, with its message. This happens
   when it rejects the configuration, for example because of an option it does not know.
   Correct that first, and run the command again.
+- The old key has to be gone from all lists that the server reads, not only from
+  `~/.ssh/authorized_keys`. If the program finds it in another one, or cannot read them all, it says
+  so. The administrator then has to remove it.
 - If a key may run only one command (`command=` in `authorized_keys`), nothing is sent
   with it, and you get instructions for changing the server yourself. A `ForceCommand` in
   the settings of the server cannot be seen beforehand, so for such servers use `--skip`.
