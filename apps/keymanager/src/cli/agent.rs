@@ -482,6 +482,8 @@ fn leave(socket: &Path, cx: &Context) -> Result<()> {
 struct GnupgPlanRow<'a> {
     socket: &'a Path,
     public_keys: Vec<&'a str>,
+    /// Keys of which GnuPG has an older copy.
+    changed: Vec<&'a str>,
     /// Keys that `GnuPG` will trust as the user's own.
     trusted: Vec<&'a str>,
     /// Keys that `GnuPG` gets without trust.
@@ -506,6 +508,7 @@ fn set_up_gnupg(save: bool, cx: &Context) -> Result<()> {
     let row = GnupgPlanRow {
         socket: &plan.place.socket,
         public_keys: fingerprints(&plan.keys),
+        changed: fingerprints(&plan.changed),
         trusted: fingerprints(plan.newly_trusted()),
         unconfirmed: fingerprints(plan.unconfirmed()),
         unusable: fingerprints(&plan.unusable),
@@ -513,7 +516,8 @@ fn set_up_gnupg(save: bool, cx: &Context) -> Result<()> {
         saved: save,
     };
     cx.out.print(row, &plan.to_string())?;
-    let is_done = plan.is_set && plan.keys.is_empty() && plan.unmarked.is_empty();
+    let is_done =
+        plan.is_set && plan.keys.is_empty() && plan.changed.is_empty() && plan.unmarked.is_empty();
     cx.message(&if save || is_done {
         plan.next_steps()
     } else {
