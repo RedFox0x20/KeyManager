@@ -215,6 +215,36 @@ fn dropped_files_reach_the_forms_of_the_new_pages() {
 }
 
 #[test]
+fn replacing_a_key_opens_its_form_once_the_keys_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let words = ["ssh", "generate", "id_old", "--algorithm", "ed25519"];
+    let words = [&words[..], &["--no-passphrase"]].concat();
+    crate::cli::run_for_test(&Paths::below(dir.path()), &words).unwrap();
+    let mut harness = harness(&dir);
+    start(&mut harness, Intent::ReplaceSshKey);
+    wait_for(&mut harness, |h| {
+        h.query_by_label("Replace it by").is_some()
+    });
+    let old = harness.get_by_label("Old key");
+    assert_eq!(old.value().as_deref(), Some("id_old"));
+}
+
+#[test]
+fn dialog_opened_while_a_dropped_file_is_read_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = harness(&dir);
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, "test").unwrap();
+    harness.state_mut().help = true;
+    harness.run_steps(3);
+    harness.state_mut().dropped = Dropped::found(&file);
+    harness.run_steps(3);
+    assert!(shows(&harness, "Close the dialog first"));
+    assert!(harness.query_by_label("Keyboard shortcuts").is_some());
+    assert!(harness.query_by_label("What do you want to do?").is_none());
+}
+
+#[test]
 fn long_dialog_fits_into_a_low_window() {
     let dir = tempfile::tempdir().unwrap();
     let mut harness = harness(&dir);
