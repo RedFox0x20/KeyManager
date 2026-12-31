@@ -5,3 +5,51 @@ All changes that users can notice. The format is that of
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## Unreleased
+
+### Added
+
+- `keymanager pgp revoke KEY --prepared` revokes an OpenPGP key without its passphrase,
+  with the revocation that was made together with the key.
+- A note if somebody whom the owner allowed seems to have revoked an OpenPGP key.
+- Packages contain the licences of all libraries and fonts.
+
+### Changed
+
+- macOS: the program has a new identifier. If you use the agent file
+  `io.keymanager.agent.plist`, turn it off and delete it before you use the new one.
+- `verify` says "Cannot be checked" about signatures with a condition that the program does
+  not know.
+- If the agent cannot show a question, programs are told so, not that you refused.
+- After an update, an agent that still runs can ask its questions as before.
+- The Nix flake no longer supports Intel Macs. The `.dmg` still does.
+- The rpm recommends `libglvnd-egl`.
+
+### Fixed
+
+- Messages for several people open with a key in GnuPG, also if it is not the first one.
+- Archives made by `git archive` unpack.
+- An OpenPGP primary key that only certifies no longer counts as a signing key.
+- `keymanager agent run &` no longer stops at a question.
+- `--passphrase-fd` works with sockets.
+- Encrypted swap below LVM is recognised.
+
+### Security
+
+- A locked agent no longer lets `gpg` use keys, neither its own nor those of GnuPG. The socket
+  for other computers no longer lists keys.
+- Limits of `ssh-add` also apply to certificates.
+- After you change the PIN of a card with a command, the agent asks for the new one and never
+  tries the old one. The PIN of a token goes to one other agent only.
+- Very long names can no longer push a question of the agent out of sight.
+- While the settings cannot be read, a running agent keeps the last ones.
+- The agent refuses keys with limits that it does not know.
+- Decrypted and signed contents can no longer control the terminal. Binary data is not shown
+  there.
+- For signatures that GnuPG checked, only a name that GnuPG holds for valid is shown.
+- Archives with sparse files are refused, and files are private while they are unpacked.
+- Key files that demand too much work for the check of the passphrase are refused.
+- Temporary folders are private, whatever your defaults are, and Ctrl+C removes them on Linux
+  and macOS.
+- Windows: private folders are restricted reliably, and programs talk only to an agent that
+  belongs to you, the administrators or the system.
+- The library that tells the agent about the locked screen has no known vulnerabilities any more.
