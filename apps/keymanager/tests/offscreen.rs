@@ -1,28 +1,13 @@
 //! Drawing the interface into a file must work without a display and must not
 //! be able to reach the user's desktop, keys or agent.
 #![cfg(feature = "offscreen")]
-// Clippy allows this by itself only in test functions and modules, and this
-// whole file is for tests. A panic there is a failed test and harms nothing.
-#![expect(clippy::unwrap_used, reason = "a failed step should fail the test")]
 
 use assert_cmd::Command;
 use std::path::Path;
 
 /// The program, unable to reach the desktop or the keys of the user.
 fn isolated(home: &Path) -> Command {
-    let mut command = Command::cargo_bin("keymanager").unwrap();
-    for name in [
-        "DISPLAY",
-        "WAYLAND_DISPLAY",
-        "WAYLAND_SOCKET",
-        "SSH_AUTH_SOCK",
-    ] {
-        command.env_remove(name);
-    }
-    command
-        .env("KEYMANAGER_HOME", home)
-        .env("KEYMANAGER_NO_WINDOW", "1");
-    command
+    Command::from_std(km_testkit::isolated(env!("CARGO_BIN_EXE_keymanager"), home))
 }
 
 fn render(home: &Path, steps: &[&str]) -> Command {

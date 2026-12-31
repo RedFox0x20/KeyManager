@@ -4,7 +4,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
-use km_testkit::{find_tool, have_recent_tools, have_tools};
+use km_testkit::{find_tool, have_recent_tools, have_tools, isolated};
 use std::fmt::Write as _;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -42,13 +42,7 @@ impl Home {
     }
 
     fn run_words(&self, arguments: &[&str]) -> Output {
-        Command::cargo_bin("keymanager")
-            .unwrap()
-            .env("KEYMANAGER_HOME", self.0.path())
-            .env_remove("SSH_AUTH_SOCK")
-            .env("KEYMANAGER_NO_WINDOW", "1")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
+        Command::from_std(isolated(env!("CARGO_BIN_EXE_keymanager"), self.0.path()))
             .args(arguments)
             .output()
             .unwrap()
@@ -143,13 +137,14 @@ fn world_with(settings: &str, options: &str, keys: &[&str]) -> (Home, Server) {
     home.ok("ssh generate id --algorithm ed25519 --no-passphrase");
     home.ok("ssh generate admin --algorithm ed25519 --no-passphrase");
     // The host key lives in a home of its own.
-    let host_key = Command::cargo_bin("keymanager")
-        .unwrap()
-        .env("KEYMANAGER_HOME", home.file("host"))
-        .env("KEYMANAGER_NO_WINDOW", "1")
-        .args(["ssh", "generate", "host", "--no-passphrase"])
-        .output()
-        .unwrap();
+    let host_key = Command::from_std(isolated(
+        env!("CARGO_BIN_EXE_keymanager"),
+        &home.file("host"),
+    ))
+    .current_dir(home.0.path())
+    .args(["ssh", "generate", "host", "--no-passphrase"])
+    .output()
+    .unwrap();
     assert!(host_key.status.success(), "{host_key:?}");
     let list = format!(
         "{}{options}{}",
@@ -398,10 +393,7 @@ fn hosts_that_openssh_cannot_check_keep_the_key() {
     assert!(home.file("ssh/id").exists());
 
     // The same without OpenSSH.
-    let output = Command::cargo_bin("keymanager")
-        .unwrap()
-        .env("KEYMANAGER_HOME", home.0.path())
-        .env("KEYMANAGER_NO_WINDOW", "1")
+    let output = Command::from_std(isolated(env!("CARGO_BIN_EXE_keymanager"), home.0.path()))
         .env("PATH", home.0.path())
         .args(["keys", "rotate", "id", "--no-hosts", "--yes", "--finish"])
         .output()

@@ -3,6 +3,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
+use km_testkit::isolated;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::Output;
@@ -32,17 +33,15 @@ impl Home {
     }
 
     fn run_with(&self, arguments: &str, input: &[u8]) -> Output {
-        Command::cargo_bin("keymanager")
-            .unwrap()
-            .current_dir(self.0.path())
-            .env("KEYMANAGER_HOME", self.0.path().join("home"))
-            .env("KEYMANAGER_NO_WINDOW", "1")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .args(arguments.split(' '))
-            .write_stdin(input)
-            .output()
-            .unwrap()
+        Command::from_std(isolated(
+            env!("CARGO_BIN_EXE_keymanager"),
+            &self.0.path().join("home"),
+        ))
+        .current_dir(self.0.path())
+        .args(arguments.split(' '))
+        .write_stdin(input)
+        .output()
+        .unwrap()
     }
 
     fn code(&self, arguments: &str) -> i32 {

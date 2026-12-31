@@ -3,7 +3,7 @@
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
-use km_testkit::{Sandbox, have_tools};
+use km_testkit::{Sandbox, have_tools, isolate};
 use serde_json::Value;
 use std::io::Write as _;
 use std::process::{Command, Output, Stdio};
@@ -22,24 +22,13 @@ impl Home {
     }
 
     fn start(&self, mut command: Command, arguments: &[&str], input: &[u8]) -> Output {
+        isolate(&mut command, self.0.path());
         command
-            .current_dir(self.0.path())
-            .env("HOME", self.0.path())
-            .env("KEYMANAGER_HOME", self.0.path())
-            .env("KEYMANAGER_NO_WINDOW", "1")
             .env("GNUPGHOME", self.0.path().join("gnupg"))
             .args(arguments)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for name in [
-            "DISPLAY",
-            "WAYLAND_DISPLAY",
-            "WAYLAND_SOCKET",
-            "SSH_AUTH_SOCK",
-        ] {
-            command.env_remove(name);
-        }
         let mut child = command.spawn().unwrap();
         // The program may stop before it has read everything.
         let _ = child.stdin.take().unwrap().write_all(input);

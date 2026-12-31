@@ -3,7 +3,7 @@
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
-use km_testkit::{Sandbox, have_recent_tools, have_tools};
+use km_testkit::{Sandbox, have_recent_tools, have_tools, isolate};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -44,29 +44,12 @@ impl Home {
         let own = program().parent().unwrap().to_owned();
         let usual = std::env::var_os("PATH").unwrap();
         let path = std::iter::once(own).chain(std::env::split_paths(&usual));
+        isolate(command, self.path());
         command
-            .current_dir(self.path())
             .env("PATH", std::env::join_paths(path).unwrap())
-            .env("HOME", self.path())
-            .env("KEYMANAGER_HOME", self.path())
-            .env("KEYMANAGER_NO_WINDOW", "1")
             .env("KEYMANAGER_PROMPT", "window")
             .env("GIT_CONFIG_GLOBAL", self.path().join("config/gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("SSH_ASKPASS_REQUIRE", "never")
-            .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/no/such/bus")
             .stdin(Stdio::null());
-        for name in [
-            "DISPLAY",
-            "WAYLAND_DISPLAY",
-            "WAYLAND_SOCKET",
-            "SSH_AUTH_SOCK",
-            "SSH_ASKPASS",
-            "GNUPGHOME",
-            "XDG_CONFIG_HOME",
-        ] {
-            command.env_remove(name);
-        }
     }
 
     fn command(&self, arguments: &str) -> Command {

@@ -6,7 +6,7 @@
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
-use km_testkit::{Sandbox, have_tools};
+use km_testkit::{Sandbox, have_tools, isolated};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -191,23 +191,13 @@ impl Home {
 
 /// Runs the program on the private bus, without a display.
 fn command(sandbox: &Sandbox, address: &str, arguments: &str) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_keymanager"));
+    let mut command = isolated(env!("CARGO_BIN_EXE_keymanager"), sandbox.path());
     command
-        .current_dir(sandbox.path())
-        .env("HOME", sandbox.path())
-        .env("KEYMANAGER_HOME", sandbox.path())
         .env("DBUS_SYSTEM_BUS_ADDRESS", address)
+        // This is what some tests are about. Without a display there is no window.
+        .env_remove("KEYMANAGER_NO_WINDOW")
         .stdin(Stdio::null())
         .args(arguments.split_whitespace());
-    for name in [
-        "DISPLAY",
-        "WAYLAND_DISPLAY",
-        "WAYLAND_SOCKET",
-        "SSH_AUTH_SOCK",
-        "DBUS_SESSION_BUS_ADDRESS",
-    ] {
-        command.env_remove(name);
-    }
     command
 }
 

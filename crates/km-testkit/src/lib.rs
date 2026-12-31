@@ -194,6 +194,56 @@ pub fn write_fake_tool(path: &Path, output: &str) {
     assert!(child.wait().unwrap().success());
 }
 
+/// Lets a command see only this home directory: nothing of the developer's keys,
+/// settings, agents and desktop. Whatever a test needs in addition is set afterwards.
+pub fn isolate(command: &mut Command, home: &Path) {
+    // Also those of the program that a later version adds.
+    let own = std::env::vars_os().map(|(name, _)| name);
+    for name in own.filter(|name| name.to_string_lossy().starts_with("KEYMANAGER_")) {
+        command.env_remove(name);
+    }
+    for name in [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "WAYLAND_SOCKET",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "SSH_AUTH_SOCK",
+        "SSH_AGENT_PID",
+        "SSH_ASKPASS",
+        "SSH_SK_PROVIDER",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "GNUPGHOME",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+    ] {
+        command.env_remove(name);
+    }
+    command
+        .current_dir(home)
+        .env("HOME", home)
+        .env("KEYMANAGER_HOME", home)
+        .env("KEYMANAGER_NO_WINDOW", "1")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        // Otherwise an agent would learn when the developer locks the screen.
+        .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent");
+}
+
+/// Prepares a program that sees only this home directory, see [`isolate`].
+#[must_use]
+pub fn isolated(program: impl AsRef<OsStr>, home: &Path) -> Command {
+    let mut command = Command::new(program);
+    isolate(&mut command, home);
+    command
+}
+
 /// A temporary home directory in which reference tools run.
 pub struct Sandbox {
     dir: tempfile::TempDir,
@@ -352,6 +402,27 @@ mod tests {
             ("", false),
         ] {
             assert_eq!(is_openssl_3(answer), expected, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn isolated_command_sees_nothing_of_the_developer() {
+        let home = Path::new("/home/of/a/test");
+        let mut command = Command::new("env");
+        command.env("GNUPGHOME", "/home/developer/.gnupg");
+        isolate(&mut command, home);
+        let value = |name: &str| {
+            let set = command.get_envs().find(|(found, _)| *found == name);
+            set.and_then(|(_, value)| value)
+        };
+        assert_eq!(value("KEYMANAGER_HOME"), Some(home.as_os_str()));
+        assert_eq!(value("HOME"), Some(home.as_os_str()));
+        for name in ["GNUPGHOME", "SSH_AUTH_SOCK", "WAYLAND_DISPLAY"] {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(found, value)| found == name && value.is_none())
+            );
         }
     }
 

@@ -3,18 +3,12 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
+use km_testkit::isolated;
 use serde_json::Value;
 
 /// The program without a display or terminal, with its files in `home`.
 fn keymanager(home: &tempfile::TempDir) -> Command {
-    let mut command = Command::cargo_bin("keymanager").unwrap();
-    command
-        .env("KEYMANAGER_HOME", home.path())
-        .env("KEYMANAGER_NO_WINDOW", "1")
-        .env_remove("DISPLAY")
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("WAYLAND_SOCKET");
-    command
+    Command::from_std(isolated(env!("CARGO_BIN_EXE_keymanager"), home.path()))
 }
 
 fn json(home: &tempfile::TempDir, arguments: &[&str]) -> Value {
@@ -250,7 +244,7 @@ fn completions_are_available_for_bash() {
 #[test]
 fn manual_pages_cover_every_command() {
     let dir = tempfile::tempdir().unwrap();
-    let mut command = Command::cargo_bin("keymanager").unwrap();
+    let mut command = keymanager(&dir);
     let command = command.args(["man", "--dir"]).arg(dir.path());
     command.assert().success();
     for name in ["keymanager", "keymanager-ssh-generate", "keymanager-sign"] {
@@ -262,8 +256,7 @@ fn manual_pages_cover_every_command() {
 
 #[test]
 fn manual_pages_need_an_existing_directory() {
-    let mut command = Command::cargo_bin("keymanager").unwrap();
-    command
+    keymanager(&tempfile::tempdir().unwrap())
         .args(["man", "--dir", "/nonexistent/dir"])
         .assert()
         .code(1);

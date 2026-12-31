@@ -5,6 +5,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
+use km_testkit::isolated;
 use std::process::Output;
 
 const STATUS: &str = r#"{
@@ -36,14 +37,8 @@ impl Home {
     fn run(&self, arguments: &str) -> Output {
         let mut path = vec![self.0.path().join("bin")];
         path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-        Command::cargo_bin("keymanager")
-            .unwrap()
-            .env("KEYMANAGER_HOME", self.0.path())
+        Command::from_std(isolated(env!("CARGO_BIN_EXE_keymanager"), self.0.path()))
             .env("PATH", std::env::join_paths(path).unwrap())
-            .env_remove("SSH_AUTH_SOCK")
-            .env("KEYMANAGER_NO_WINDOW", "1")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
             .args(arguments.split_whitespace())
             .output()
             .unwrap()

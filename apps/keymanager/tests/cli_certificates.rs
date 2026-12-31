@@ -4,7 +4,7 @@
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
-use km_testkit::{Sandbox, have_recent_tools, have_tools};
+use km_testkit::{Sandbox, have_recent_tools, have_tools, isolated};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -68,15 +68,9 @@ impl Home {
     }
 
     fn command(&self, arguments: &str) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_keymanager"));
+        let mut command = isolated(env!("CARGO_BIN_EXE_keymanager"), self.0.path());
         command
             .args(arguments.split_whitespace())
-            .current_dir(self.0.path())
-            .env("KEYMANAGER_HOME", self.0.path())
-            .env("HOME", self.0.path())
-            .env("KEYMANAGER_NO_WINDOW", "1")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
             .stdin(Stdio::null());
         command
     }

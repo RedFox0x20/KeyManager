@@ -3,7 +3,7 @@
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
-use km_testkit::{Sandbox, have_tools};
+use km_testkit::{Sandbox, have_tools, isolate};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -29,22 +29,8 @@ impl Home {
 
     /// Lets a program run without a display and without the bus of the system.
     fn isolate(&self, command: &mut Command) {
-        command
-            .current_dir(self.0.path())
-            .env("HOME", self.0.path())
-            .env("KEYMANAGER_HOME", self.0.path())
-            .env("KEYMANAGER_NO_WINDOW", "1")
-            .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
-            .stdin(Stdio::null());
-        for name in [
-            "DISPLAY",
-            "WAYLAND_DISPLAY",
-            "WAYLAND_SOCKET",
-            "SSH_AUTH_SOCK",
-            "DBUS_SESSION_BUS_ADDRESS",
-        ] {
-            command.env_remove(name);
-        }
+        isolate(command, self.0.path());
+        command.stdin(Stdio::null());
     }
 
     fn command(&self, arguments: &str) -> Command {

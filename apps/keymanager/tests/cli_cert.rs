@@ -4,7 +4,7 @@
 
 use assert_cmd::Command;
 use km_testkit::pebble::Pebble;
-use km_testkit::{Sandbox, have_tools};
+use km_testkit::{Sandbox, have_tools, isolated};
 use serde_json::Value;
 use std::process::Output;
 
@@ -19,13 +19,7 @@ impl Home {
     }
 
     fn run_with(&self, arguments: &str, input: &[u8]) -> Output {
-        Command::cargo_bin("keymanager")
-            .unwrap()
-            .current_dir(self.0.path())
-            .env("KEYMANAGER_HOME", self.0.path())
-            .env("KEYMANAGER_NO_WINDOW", "1")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
+        Command::from_std(isolated(env!("CARGO_BIN_EXE_keymanager"), self.0.path()))
             .arg("cert")
             .args(arguments.split_whitespace())
             .write_stdin(input)

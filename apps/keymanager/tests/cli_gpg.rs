@@ -3,7 +3,7 @@
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
-use km_testkit::{Sandbox, have_tools};
+use km_testkit::{Sandbox, have_tools, isolate};
 use serde_json::Value;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -41,19 +41,13 @@ impl Home {
     }
 
     fn isolate(&self, command: &mut Command) {
+        isolate(command, self.path());
         command
-            .current_dir(self.path())
-            .env("HOME", self.path())
-            .env("KEYMANAGER_HOME", self.path())
-            .env("KEYMANAGER_NO_WINDOW", "1")
             .env("KEYMANAGER_PROMPT", "window")
             .env("GNUPGHOME", self.path().join("gnupg"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for name in ["DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"] {
-            command.env_remove(name);
-        }
     }
 
     fn start(&self, program: impl Into<PathBuf>, arguments: &str, input: Option<&[u8]>) -> Output {

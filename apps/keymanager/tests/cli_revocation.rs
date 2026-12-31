@@ -4,7 +4,7 @@
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
-use km_testkit::{Sandbox, have_recent_tools, have_tools};
+use km_testkit::{Sandbox, have_recent_tools, have_tools, isolated};
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -40,26 +40,12 @@ impl Home {
             .unwrap();
         let usual = std::env::var_os("PATH").unwrap();
         let path = std::iter::once(own.to_owned()).chain(std::env::split_paths(&usual));
-        let mut command = Command::new(program);
+        let mut command = isolated(program, self.0.path());
         command
             .args(arguments.split_whitespace())
-            .current_dir(self.0.path())
             .env("PATH", std::env::join_paths(path).unwrap())
-            .env("HOME", self.0.path())
-            .env("KEYMANAGER_HOME", self.0.path())
-            .env("KEYMANAGER_NO_WINDOW", "1")
             .env("GIT_CONFIG_GLOBAL", self.path("config/gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .stdin(Stdio::null());
-        for name in [
-            "DISPLAY",
-            "WAYLAND_DISPLAY",
-            "SSH_AUTH_SOCK",
-            "GNUPGHOME",
-            "XDG_CONFIG_HOME",
-        ] {
-            command.env_remove(name);
-        }
         command
     }
 

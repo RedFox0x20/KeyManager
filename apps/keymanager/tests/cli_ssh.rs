@@ -3,7 +3,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
-use km_testkit::{Sandbox, have_tools};
+use km_testkit::{Sandbox, have_tools, isolated};
 use std::path::PathBuf;
 use std::process::Output;
 
@@ -24,15 +24,9 @@ impl Home {
     }
 
     fn command_words(&self, arguments: &[&str]) -> Command {
-        let mut command = Command::cargo_bin("keymanager").unwrap();
-        command
-            .env("KEYMANAGER_HOME", self.0.path())
-            .env_remove("SSH_AUTH_SOCK")
-            .env("KEYMANAGER_NO_WINDOW", "1")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .current_dir(self.0.path())
-            .args(arguments);
+        let mut command =
+            Command::from_std(isolated(env!("CARGO_BIN_EXE_keymanager"), self.0.path()));
+        command.args(arguments);
         command
     }
 

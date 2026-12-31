@@ -3,6 +3,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
+use km_testkit::isolated;
 use std::path::PathBuf;
 use std::process::Output;
 
@@ -26,17 +27,12 @@ impl Home {
     /// `PASS` stands for the file with the passphrase, `HOME` for our folder.
     fn command(&self, arguments: &str) -> Command {
         let dir = self.0.path().display().to_string();
-        let mut command = Command::cargo_bin("keymanager").unwrap();
-        command
-            .env("KEYMANAGER_HOME", self.0.path())
-            .env_remove("SSH_AUTH_SOCK")
-            .env("KEYMANAGER_NO_WINDOW", "1")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .args(arguments.split_whitespace().map(|word| {
-                word.replace("PASS", &format!("{dir}/pass"))
-                    .replace("HOME", &dir)
-            }));
+        let mut command =
+            Command::from_std(isolated(env!("CARGO_BIN_EXE_keymanager"), self.0.path()));
+        command.args(arguments.split_whitespace().map(|word| {
+            word.replace("PASS", &format!("{dir}/pass"))
+                .replace("HOME", &dir)
+        }));
         command
     }
 

@@ -4,6 +4,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
+use km_testkit::isolated;
 use serde_json::Value;
 use std::process::Output;
 
@@ -61,19 +62,12 @@ impl Home {
 
     fn command(&self, arguments: &[&str]) -> Command {
         let home = self.0.path();
-        let mut command = Command::cargo_bin("keymanager").unwrap();
+        let mut command = Command::from_std(isolated(env!("CARGO_BIN_EXE_keymanager"), home));
         command
-            .current_dir(home)
-            .env("KEYMANAGER_HOME", home)
-            .env("HOME", home)
             .env("KEYMANAGER_SIMULATED_CARD", home.join("card.json"))
             // Even a mistake must not reach the devices of the user.
             .env("PCSCLITE_CSOCK_NAME", home.join("no-service"))
             .env("SSH_SK_PROVIDER", home.join("no-provider"))
-            .env("KEYMANAGER_NO_WINDOW", "1")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .env_remove("SSH_AUTH_SOCK")
             .args(arguments);
         command
     }

@@ -5,6 +5,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed step should fail the test")]
 
 use assert_cmd::Command;
+use km_testkit::isolated;
 use std::path::{Path, PathBuf};
 
 struct Home(tempfile::TempDir);
@@ -25,19 +26,7 @@ impl Home {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::cargo_bin("keymanager").unwrap();
-        for name in [
-            "DISPLAY",
-            "WAYLAND_DISPLAY",
-            "WAYLAND_SOCKET",
-            "SSH_AUTH_SOCK",
-        ] {
-            command.env_remove(name);
-        }
-        command
-            .env("KEYMANAGER_HOME", self.0.path())
-            .env("KEYMANAGER_NO_WINDOW", "1");
-        command
+        Command::from_std(isolated(env!("CARGO_BIN_EXE_keymanager"), self.0.path()))
     }
 
     fn run(&self, arguments: &str) -> String {
