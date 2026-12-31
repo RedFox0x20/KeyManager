@@ -1,9 +1,11 @@
 //! Obtains passphrases without exposing them to other processes.
 
 use crate::messages::read_secret_text;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::Args;
 use secrecy::{ExposeSecret, SecretString};
+use std::cell::OnceCell;
+use std::fs::File;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
@@ -38,14 +40,32 @@ pub struct Source {
     // Known on every system, because other options refer to it.
     #[arg(long, value_name = "NUMBER", hide = cfg!(not(unix)))]
     passphrase_fd: Option<u32>,
+
+    /// What was read. A pipe has it only once.
+    #[arg(skip)]
+    read: OnceCell<SecretString>,
+}
+
+fn first_line(file: std::io::Result<File>) -> std::io::Result<SecretString> {
+    let text = file.and_then(read_secret_text)?;
+    Ok(SecretString::from(text.lines().next().unwrap_or_default()))
 }
 
 /// First line of a file or pipe.
 pub fn read_file(path: &Path) -> Result<SecretString> {
-    let text = std::fs::File::open(path)
-        .and_then(read_secret_text)
-        .with_context(|| format!("cannot read the passphrase from {}", path.display()))?;
-    Ok(SecretString::from(text.lines().next().unwrap_or_default()))
+    first_line(File::open(path))
+        .with_context(|| format!("cannot read the passphrase from {}", path.display()))
+}
+
+#[cfg(unix)]
+fn read_descriptor(number: u32) -> Result<SecretString> {
+    first_line(km_platform::descriptor::reader(number))
+        .with_context(|| format!("cannot read the passphrase from the file descriptor {number}"))
+}
+
+#[cfg(not(unix))]
+fn read_descriptor(_: u32) -> Result<SecretString> {
+    anyhow::bail!("this system has no --passphrase-fd; use --passphrase-file")
 }
 
 /// Asks for a passphrase once.
@@ -64,14 +84,15 @@ impl Source {
 
     /// The passphrase, unless it has to be asked for.
     pub fn given(&self) -> Result<Option<SecretString>> {
-        match (&self.passphrase_file, self.passphrase_fd) {
-            (Some(path), _) => read_file(path).map(Some),
-            (None, Some(_)) if cfg!(not(unix)) => {
-                bail!("this system has no --passphrase-fd; use --passphrase-file")
-            }
-            (None, Some(fd)) => read_file(Path::new(&format!("/dev/fd/{fd}"))).map(Some),
-            (None, None) => Ok(None),
+        if let Some(passphrase) = self.read.get() {
+            return Ok(Some(passphrase.clone()));
         }
+        let passphrase = match (&self.passphrase_file, self.passphrase_fd) {
+            (Some(path), _) => read_file(path)?,
+            (None, Some(fd)) => read_descriptor(fd)?,
+            (None, None) => return Ok(None),
+        };
+        Ok(Some(self.read.get_or_init(|| passphrase).clone()))
     }
 
     /// The passphrase of an existing key.

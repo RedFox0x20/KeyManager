@@ -2,6 +2,8 @@
 #![deny(missing_docs)]
 
 pub mod batch;
+#[cfg(unix)]
+pub mod descriptor;
 pub mod fs;
 pub mod http;
 pub mod paths;
