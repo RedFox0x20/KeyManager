@@ -296,7 +296,19 @@ fn program_name(process: i32) -> Option<String> {
     Some(name.trim_end().to_owned())
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn program_name(process: i32) -> Option<String> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let process = Pid::from_u32(process.try_into().ok()?);
+    let mut system = System::new().ok()?;
+    // Only the name, and only of this one.
+    let (which, what) = (&[process], ProcessRefreshKind::nothing());
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(which), false, what);
+    let name = system.process(process)?.name().to_string_lossy();
+    (!name.is_empty()).then(|| name.into_owned())
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 const fn program_name(_process: i32) -> Option<String> {
     None
 }
