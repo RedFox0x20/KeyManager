@@ -310,7 +310,7 @@ pub enum ReleaseOutcome {
 }
 
 impl ReleaseOutcome {
-    pub const fn summary(self) -> &'static str {
+    const fn summary(self) -> &'static str {
         match self {
             Self::InvalidSignature => {
                 "A signature of the list of files is wrong. Do not use these files."
@@ -334,6 +334,18 @@ pub struct ReleaseReport {
     pub outcome: ReleaseOutcome,
     pub signatures: Vec<Report>,
     pub files: Vec<Checked>,
+}
+
+impl ReleaseReport {
+    /// The result in a sentence or two.
+    pub fn summary(&self) -> &'static str {
+        let is_missing = |file: &Checked| file.state == State::Missing;
+        if self.outcome == ReleaseOutcome::Valid && self.files.iter().any(is_missing) {
+            // The user accepted that.
+            return "The files that are here are genuine. Others are missing.";
+        }
+        self.outcome.summary()
+    }
 }
 
 /// What to accept in a release.

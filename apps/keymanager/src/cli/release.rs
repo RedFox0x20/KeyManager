@@ -185,7 +185,7 @@ fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
     let _ = writeln!(
         text,
         "{} {} of {} files are intact.",
-        report.outcome.summary(),
+        report.summary(),
         intact.count(),
         report.files.len()
     );

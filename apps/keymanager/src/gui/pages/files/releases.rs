@@ -78,7 +78,7 @@ const fn tone_of(outcome: ReleaseOutcome) -> Tone {
 }
 
 fn show_report(ui: &mut Ui, report: &ReleaseReport) {
-    callout(ui, tone_of(report.outcome), report.outcome.summary());
+    callout(ui, tone_of(report.outcome), report.summary());
     let count = |state| report.files.iter().filter(|f| f.state == state).count();
     let counts = [
         (State::Intact, "intact"),

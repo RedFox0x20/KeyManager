@@ -308,6 +308,9 @@ fn release_problems_are_told_apart() {
     std::fs::remove_file(home.path("r/app")).unwrap();
     assert_eq!(verify(""), is(3, "files-missing"));
     assert_eq!(verify(" --ignore-missing"), is(0, "valid"));
+    let text = String::from_utf8(home.ok("release verify r --ignore-missing")).unwrap();
+    assert!(text.contains("Others are missing"), "{text}");
+    assert!(!text.contains("complete"), "{text}");
     home.write("r/app", "apP");
     assert_eq!(verify(" --ignore-missing"), is(3, "files-changed"));
     home.write("r/app", "app");
