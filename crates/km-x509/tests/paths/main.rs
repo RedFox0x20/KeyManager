@@ -4,5 +4,7 @@
 // whole file is for tests. A panic there is a failed test and harms nothing.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
+mod hostile;
 mod make;
+mod random;
 mod table;

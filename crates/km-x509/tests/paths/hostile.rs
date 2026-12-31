@@ -1,0 +1,95 @@
+//! Sets of certificates that are made to keep the search busy.
+
+use crate::make::{Der, Party, Question, ca, dns, outcome, permit, person, word};
+use km_x509::weak::Weak;
+use rcgen::GeneralSubtree;
+use std::time::{Duration, Instant};
+
+/// Far more than needed, even on a busy computer in a debug build.
+const LONGEST: Duration = Duration::from_secs(20);
+
+/// Alice, and above her `levels` authorities with `count` certificates each. All
+/// certificates of an authority have the same name and key, so everyone could have
+/// been issued by everyone above.
+fn ladder(levels: usize, count: usize, top: &Party) -> Vec<Der> {
+    let name = |level| format!("Level {level}");
+    let people: Vec<_> = (0..levels).map(|level| Party::new(&name(level))).collect();
+    let above = |level: usize| people.get(level).unwrap_or(top);
+    let mut all = vec![above(0).issue(&Party::new("Alice"), |params| {
+        person(params);
+        params.subject_alt_names = vec![dns("www.example.com")];
+    })];
+    for (level, party) in people.iter().enumerate() {
+        all.extend((0..count).map(|_| above(level + 1).issue(party, ca)));
+    }
+    all
+}
+
+/// Asks both checks, which may take only so long. Returns their answers.
+fn ask(chain: &[Der], own: &[&Der]) -> String {
+    let chain: Vec<_> = chain.iter().collect();
+    let question = Question::new(&chain, own);
+    let start = Instant::now();
+    let judgement = question.judge(Weak::NONE);
+    let report = question.report(Weak::NONE);
+    let time = start.elapsed();
+    assert!(time < LONGEST, "{time:?}");
+    format!("{} {}", word(&judgement), outcome(&report))
+}
+
+#[test]
+fn many_ways_to_nowhere_are_given_up() {
+    let top = Party::new("Top");
+    let namesake = Party::new("Top").root();
+    // An authority that does not allow the name at the bottom.
+    let strict = top.issue(&top, |params| {
+        ca(params);
+        permit(params, GeneralSubtree::DnsName("example.org".to_owned()));
+    });
+    // The first two can be searched completely, the others have too many ways.
+    for (levels, count, stranger) in [
+        (6, 3, "unknown unknown"),
+        (6, 4, "unknown unknown"),
+        (6, 5, "refused invalid"),
+        (2, 60, "refused invalid"),
+        (1, 101, "refused invalid"),
+    ] {
+        let chain = ladder(levels, count, &top);
+        let place = format!("{levels} levels with {count} certificates");
+        assert_eq!(ask(&chain, &[]), stranger, "{place}");
+        assert_eq!(ask(&chain, &[&namesake]), "refused invalid", "{place}");
+        assert_eq!(ask(&chain, &[&strict]), "refused invalid", "{place}");
+    }
+}
+
+#[test]
+fn authorities_that_certify_each_other_are_given_up() {
+    let [one, other, root] = ["One", "Other", "Root"].map(Party::new);
+    let mut chain = vec![one.issue(&Party::new("Alice"), person)];
+    for _ in 0..40 {
+        chain.push(one.issue(&other, ca));
+        chain.push(other.issue(&one, ca));
+        chain.push(one.issue(&one, ca));
+    }
+    assert_eq!(ask(&chain, &[&root.root()]), "refused invalid");
+}
+
+#[test]
+fn unrelated_certificates_do_no_harm() {
+    let [root, middle] = ["Root", "Middle"].map(Party::new);
+    let mut chain = vec![middle.issue(&Party::new("Alice"), person)];
+    for number in 0..200 {
+        let stranger = Party::new(&format!("Stranger {number}"));
+        chain.push(stranger.root());
+    }
+    chain.push(root.issue(&middle, ca));
+    assert_eq!(ask(&chain, &[&root.root()]), "trusted trusted");
+}
+
+#[test]
+fn only_so_many_authorities_can_be_in_the_middle() {
+    let top = Party::new("Top");
+    let root = top.root();
+    assert_eq!(ask(&ladder(6, 1, &top), &[&root]), "trusted trusted");
+    assert_eq!(ask(&ladder(7, 1, &top), &[&root]), "refused invalid");
+}
