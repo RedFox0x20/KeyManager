@@ -20,12 +20,43 @@ All changes that users can notice. The format is that of
 - When you remove a contact, the program says if git still accepts their keys.
 - `keymanager cert passwd` changes the passphrase of a certificate key.
 - `keymanager cert issue --replace` renews a certificate with your own authority.
+- `keymanager settings list`, `get`, `set`, `unset` and `path` show and change the settings.
+- `keymanager ssh host test` and `keys rotate` tell a new server key from a changed or revoked
+  one. `ssh host known-keys` lists what OpenSSH remembers, and `ssh host forget-key` removes it
+  and keeps a copy.
+- `keymanager age passwd` and `keymanager minisign passwd` change the passphrase of a key.
+- `ssh-ca user` and `ssh-ca host` also take a date for `--expires`.
+- `keymanager keys health` also checks keys on cards, mentions files that a stopped program left
+  behind, and names a command for most problems.
+- `keymanager ssh delete` says if git signs with the key.
 - Window: Enter confirms a dialog, except for deletions, and the first field has the focus.
 - Window: closing it asks first if work is running or the secrets of a new backup are shown.
 - Window: screen readers announce results, and no longer read icons.
 
 ### Changed
 
+- **Breaking:** commands and options have the same form everywhere:
+
+  | Before | Now |
+  |---|---|
+  | `ssh public` | `ssh export` |
+  | `ssh import FILE --name NAME`, `smime import FILE --name NAME` | `… import NAME FILE` |
+  | `cert sign-request FILE --name NAME` | `cert sign-request NAME FILE` |
+  | `cert authority create`, `ssh-ca create`, `hardware fido create` | `… generate` |
+  | `hardware fido load` | `hardware fido import` |
+  | `cert export --key` | `cert export --secret` |
+  | `pgp expire KEY DATE` | `pgp expire KEY --expires DATE` |
+  | `ssh-ca … --valid` | `ssh-ca … --expires` |
+  | `tls check --ca` | `tls check --trust-only` |
+  | `contacts remove NAME --key KEY` | `contacts remove NAME KEY` |
+  | `smime trust`, `trusted` and `distrust` | `cert trust`, `trusted` and `distrust` |
+  | `settings`, `settings --path` | `settings list`, `settings path` |
+
+- **Breaking:** JSON output has the same names everywhere. Every field is always there, and `null`
+  if there is nothing to say. Times are seconds since 1970. With `--json`, messages and errors
+  are JSON too, on standard error.
+- **Breaking:** a wrong passphrase always ends with exit code 5, and a server, agent, card or key
+  that cannot be reached with 6. `keymanager --help` lists all codes.
 - macOS: the program has a new identifier. If you use the agent file
   `io.keymanager.agent.plist`, turn it off and delete it before you use the new one.
 - `verify` says "Cannot be checked" about signatures with a condition that the program does
@@ -48,6 +79,9 @@ All changes that users can notice. The format is that of
 - Messages for several people open with a key in GnuPG, also if it is not the first one.
 - Archives made by `git archive` unpack.
 - An OpenPGP primary key that only certifies no longer counts as a signing key.
+- `keymanager encrypt - --password` asks for the password although the data comes from a pipe.
+- Commands go on if nobody reads their messages any more.
+- Error messages name the option that helps.
 - `keymanager agent run &` no longer stops at a question.
 - `--passphrase-fd` works with sockets.
 - Encrypted swap below LVM is recognised.
@@ -77,6 +111,7 @@ All changes that users can notice. The format is that of
 
 ### Security
 
+- `keymanager release verify --json` no longer calls changed files verified.
 - A locked agent no longer lets `gpg` use keys, neither its own nor those of GnuPG. The socket
   for other computers no longer lists keys.
 - Limits of `ssh-add` also apply to certificates.
