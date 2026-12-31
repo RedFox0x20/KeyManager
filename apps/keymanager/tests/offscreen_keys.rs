@@ -231,7 +231,10 @@ fn agent_takes_locks_and_forgets_a_key_in_the_window() {
     assert!(status().contains("only for git"), "{}", status());
     home.click("Agent", &["click:Show details of id", "click:Forget"]);
     assert!(!status().contains("only for git"), "{}", status());
+    // Only after a question, whose button has the same name.
     home.click("Agent", &["click:Stop the agent"]);
+    assert!(home.file("run/agent.sock").exists());
+    home.click("Agent", &["click:Stop the agent"; 2]);
     assert!(!home.file("run/agent.sock").exists());
 }
 
