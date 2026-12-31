@@ -64,6 +64,7 @@ mod defaults {
     use std::os::unix::fs::PermissionsExt as _;
 
     const OLD_SSH: &str = "ssh-ed25519\nssh-rsa";
+    const EXPERIMENTAL_SSH: &str = "ssh-ed25519\nssh-mldsa44-ed25519@openssh.com\nssh-rsa";
     const NEW_SSH: &str = "ssh-ed25519\nssh-mldsa44-ed25519";
     const OLD_GPG: &str = "cfg:pubkey:1;16;17;18;19;22";
     const NEW_GPG: &str = "cfg:pubkey:1;18;19;22;27;30;35";
@@ -134,6 +135,59 @@ mod defaults {
     }
 
     #[test]
+    fn experiment_with_a_similar_name_is_no_support() {
+        let home = tempfile::tempdir().unwrap();
+        let programs = &mut with_programs(&home, EXPERIMENTAL_SSH, NEW_GPG);
+        new_ssh_key(programs);
+        let key = std::fs::read_to_string(home.path().join("ssh/id_new.pub")).unwrap();
+        assert!(key.starts_with("ssh-ed25519 "), "{key}");
+    }
+
+    #[test]
+    fn algorithm_that_other_programs_lack_is_created_with_a_warning() {
+        let warns = |ssh: &str, gpg: &str, arguments: &[&str]| {
+            let home = tempfile::tempdir().unwrap();
+            let mut command = with_programs(&home, ssh, gpg);
+            let output = command.args(arguments).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("warning: Your ")
+        };
+        let ssh = |algorithm| {
+            [
+                "ssh",
+                "generate",
+                "id",
+                "--no-passphrase",
+                "--algorithm",
+                algorithm,
+            ]
+        };
+        assert!(warns(EXPERIMENTAL_SSH, NEW_GPG, &ssh("mldsa44-ed25519")));
+        assert!(!warns(NEW_SSH, NEW_GPG, &ssh("mldsa44-ed25519")));
+        assert!(!warns(OLD_SSH, NEW_GPG, &ssh("ed25519")));
+        // Nobody knows whether this one can.
+        assert!(!warns("", "", &ssh("mldsa44-ed25519")));
+
+        let pgp = |algorithm| {
+            [
+                "pgp",
+                "generate",
+                "Me",
+                "--no-passphrase",
+                "--algorithm",
+                algorithm,
+            ]
+        };
+        assert!(warns(NEW_SSH, OLD_GPG, &pgp("mldsa65-mlkem768")));
+        assert!(!warns(NEW_SSH, NEW_GPG, &pgp("mldsa65-mlkem768")));
+        // Each kind needs other algorithms.
+        assert!(warns(NEW_SSH, NEW_GPG, &pgp("mldsa87-mlkem1024")));
+        assert!(!warns(NEW_SSH, OLD_GPG, &pgp("gnupg-compatible")));
+    }
+
+    #[test]
     fn algorithm_from_the_settings_needs_no_explanation() {
         let home = tempfile::tempdir().unwrap();
         let config = home.path().join("config");
@@ -142,6 +196,10 @@ mod defaults {
         std::fs::write(config.join("settings.toml"), settings).unwrap();
         let messages = new_ssh_key(&mut with_programs(&home, OLD_SSH, OLD_GPG));
         assert!(!messages.contains("--algorithm"), "{messages}");
+        assert!(
+            messages.contains("warning: Your OpenSSH cannot use"),
+            "{messages}"
+        );
         let key = std::fs::read_to_string(home.path().join("ssh/id_new.pub")).unwrap();
         assert!(key.starts_with("ssh-mldsa44-ed25519"), "{key}");
     }

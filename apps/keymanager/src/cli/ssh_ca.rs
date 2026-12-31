@@ -610,7 +610,12 @@ pub fn setup_steps(authority: &Authority, hosts: &str) -> [(String, String); 4] 
 fn create(args: &Create, authorities: &Authorities, cx: &Context) -> Result<()> {
     // Checked before asking for a passphrase twice.
     check_name(&args.name)?;
-    let algorithm = super::algorithm(args.algorithm, new_keys::ssh_authority, cx)?;
+    let algorithm = super::algorithm(
+        args.algorithm,
+        new_keys::ssh_authority,
+        new_keys::ssh_authority_warning,
+        cx,
+    )?;
     let secret = if args.no_passphrase {
         None
     } else {

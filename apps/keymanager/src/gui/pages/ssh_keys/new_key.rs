@@ -1,7 +1,10 @@
 //! The fields for a new SSH key, which several forms have, and what creates it.
 
 use crate::activity::record;
-use crate::gui::widgets::{NewPassphrase, description, labelled, strength_badge, text_field};
+use crate::gui::widgets::{
+    NewPassphrase, algorithm_label, algorithm_warning, description, labelled, strength_badge,
+    text_field,
+};
 use crate::new_keys::{self, Choice};
 use crate::rotation::free_name;
 use egui::{ComboBox, Ui};
@@ -82,7 +85,8 @@ impl NewKey {
                         .width(220.0)
                         .show_ui(ui, |ui| {
                             for algorithm in SshAlgorithm::ALL {
-                                let label = algorithm.label();
+                                let warning = new_keys::ssh_warning(*algorithm);
+                                let label = algorithm_label(algorithm.label(), warning);
                                 ui.selectable_value(&mut self.algorithm, *algorithm, label);
                             }
                         });
@@ -98,6 +102,7 @@ impl NewKey {
         if let Some(why) = self.suggested.why(&self.algorithm).filter(|_| classical) {
             description(ui, why);
         }
+        algorithm_warning(ui, new_keys::ssh_warning(self.algorithm));
     }
 
     /// Hands over what to create, with the passphrase, and clears its fields.

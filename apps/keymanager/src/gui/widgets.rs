@@ -41,6 +41,22 @@ pub fn description_text(text: impl Into<String>) -> RichText {
     text.weak()
 }
 
+/// An algorithm in a list, marked if there is a warning about it.
+pub fn algorithm_label(label: &str, warning: Option<&str>) -> String {
+    if warning.is_some() {
+        format!("{label} (not supported here)")
+    } else {
+        label.to_owned()
+    }
+}
+
+/// Says why the programs of this computer cannot use the selected algorithm.
+pub fn algorithm_warning(ui: &mut Ui, warning: Option<&str>) {
+    if let Some(warning) = warning {
+        callout(ui, Tone::Warning, warning);
+    }
+}
+
 /// Space between two sections, in addition to the usual one.
 pub fn section_gap(ui: &mut Ui) {
     ui.add_space(ui.spacing().item_spacing.y * 0.66);

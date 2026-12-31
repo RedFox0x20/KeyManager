@@ -84,7 +84,8 @@ subkeys are not post-quantum, because SSH and OpenPGP have different algorithms 
 
 GnuPG 2.4 can neither read post-quantum messages nor use post-quantum keys. For people who
 use it, create a second key with `--algorithm gnupg-compatible`. If GnuPG 2.4 is installed
-here, new keys are of that kind, unless you choose another.
+here, new keys are of that kind, unless you choose another. A warning tells if the GnuPG here
+cannot use the kind that you chose.
 
 Keys on the curves secp256k1 and brainpoolP512 stay in GnuPG. `sign`, `verify` and `decrypt`
 let GnuPG do the work with them, and so does `encrypt --sign`. GnuPG 2.5 itself only signs with

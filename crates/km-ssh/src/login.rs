@@ -5,7 +5,7 @@
 //! whether there is one, and runs nothing until then. On Unix, the scripts then
 //! use the very same connection.
 
-use crate::session::{Client, Outcome, SessionError, TestReport};
+use crate::session::{Accepted, Client, Outcome, SessionError, TestReport};
 use km_platform::tools::background_command;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
@@ -153,6 +153,7 @@ pub(crate) struct Finished {
 pub struct Login {
     process: Child,
     commands: Commands,
+    accepted: Accepted,
     /// Starts another `ssh` that runs a command, which has to be added.
     arguments: Vec<OsString>,
     /// Holds the socket through which other processes use the connection.
@@ -238,6 +239,7 @@ impl Login {
         Ok(Self {
             process: attempt.child,
             commands,
+            accepted: Accepted::parse(&attempt.log),
             arguments: later,
             directory,
         })
@@ -249,6 +251,12 @@ impl Login {
     #[must_use]
     pub const fn commands(&self) -> Commands {
         self.commands
+    }
+
+    /// What the server accepts from keys.
+    #[must_use]
+    pub const fn accepted(&self) -> &Accepted {
+        &self.accepted
     }
 
     /// Runs a script, which must contain no single quotes.

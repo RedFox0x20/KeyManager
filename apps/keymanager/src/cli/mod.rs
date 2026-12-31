@@ -62,16 +62,24 @@ pub enum Exit {
 fn algorithm<T: Copy>(
     named: Option<T>,
     usual: impl FnOnce(&Defaults) -> Choice<T>,
+    warning: impl FnOnce(T) -> Option<&'static str>,
     cx: &Context,
 ) -> Result<T> {
-    if let Some(algorithm) = named {
-        return Ok(algorithm);
+    let algorithm = if let Some(algorithm) = named {
+        algorithm
+    } else {
+        let choice = usual(&Settings::load(&cx.paths)?.defaults);
+        if let Some(reason) = choice.reason {
+            cx.message(&format!("{} {}", reason.why, reason.instead));
+            return Ok(choice.algorithm);
+        }
+        choice.algorithm
+    };
+    // The user chose it, maybe for another computer.
+    if let Some(warning) = warning(algorithm) {
+        cx.message(&format!("warning: {warning}"));
     }
-    let choice = usual(&Settings::load(&cx.paths)?.defaults);
-    if let Some(reason) = choice.reason {
-        cx.message(&format!("{} {}", reason.why, reason.instead));
-    }
-    Ok(choice.algorithm)
+    Ok(algorithm)
 }
 
 /// How sure a check has to be.

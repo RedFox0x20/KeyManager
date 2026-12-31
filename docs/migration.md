@@ -94,6 +94,9 @@ signer, add `--require-trusted`**, which ends with 4 in that case.
 - The JSON output of the first three has the new fields `verified` and `trusted`.
 - In the JSON output of `ssh list`, keys in an older format are now described like others.
 - New OpenPGP keys are classical if GnuPG 2.4 is installed.
+- A warning on standard error tells if the OpenSSH or GnuPG here cannot use the algorithm that you
+  chose, or if a server does not accept the kind of a key. The exit code stays the same.
+- With `--both-ways`, a host with OpenSSH 10.4 or 10.5 gets an Ed25519 key. Before, this failed.
 - The authorities of the system are trusted for certificates, S/MIME and timestamps.
 - OpenPGP signatures with SHA-1, MD5 or RIPEMD-160 are refused. Earlier versions showed them as
   valid.

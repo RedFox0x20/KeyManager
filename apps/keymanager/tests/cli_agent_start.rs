@@ -363,11 +363,15 @@ fn first_connection_starts_the_agent() {
     let home = Home::new();
     home.make_protected_key_for_gnupg();
     let run = home.socket().parent().unwrap().to_owned();
-    std::fs::create_dir(&run).unwrap();
-    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
-    std::fs::set_permissions(&run, mode).unwrap();
-    std::fs::create_dir_all(home.0.path().join("gnupg")).unwrap();
-    let place = home.0.path().join("gnupg").display().to_string();
+    let gnupg_home = home.0.path().join("gnupg");
+    // Without a folder in /run/user, as in a container, the socket of GnuPG is in its
+    // home. The agent uses neither folder if others can open it.
+    for directory in [&run, &gnupg_home] {
+        std::fs::create_dir_all(directory).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(directory, mode).unwrap();
+    }
+    let place = gnupg_home.display().to_string();
     let find = home.0.run(
         "gpgconf",
         &["--homedir", &place, "--list-dirs", "agent-socket"],

@@ -15,7 +15,12 @@ everywhere, see [Key care](key-care.md#replace-an-ssh-key).
 
 If your OpenSSH supports it, a new key has the post-quantum type `ssh-mldsa44-ed25519`. It needs
 OpenSSH 10.6 or compatible software on both sides. For older servers, create an Ed25519 key as
-well. With an older OpenSSH here, new keys are of the type Ed25519.
+well. With an older OpenSSH here, new keys are of the type Ed25519. You can still choose another
+type, for example for another computer. A warning then tells that the OpenSSH here cannot use it.
+
+OpenSSH 10.4 and 10.5 only have an experiment with a similar name,
+`ssh-mldsa44-ed25519@openssh.com`. Its keys have another format, so these versions count as older
+ones.
 
 A name can contain spaces. Put it in quotes: `keymanager ssh public "my key"`.
 
@@ -40,6 +45,9 @@ A server that is not added to the configuration does not appear in the list late
 
     keymanager ssh host list
     keymanager ssh host deploy-key server --key id_work
+
+Most servers tell which kinds of keys they accept. If yours does not accept the kind of this key,
+a warning says so. The key is installed anyway, and works once the server is upgraded.
     keymanager ssh host test server
 
 The test also tells whether the connection uses a post-quantum key exchange.

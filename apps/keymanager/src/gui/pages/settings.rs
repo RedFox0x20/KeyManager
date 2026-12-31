@@ -6,8 +6,8 @@ use super::parts::FileField;
 use crate::gui::logo;
 use crate::gui::theme::{self, Tone};
 use crate::gui::widgets::{
-    callout, card, columns, description, field_width, icon_button, item_title, labelled,
-    page_header, section_gap, strength_badge, text_field,
+    algorithm_label, algorithm_warning, callout, card, columns, description, field_width,
+    icon_button, item_title, labelled, page_header, section_gap, strength_badge, text_field,
 };
 use crate::gui::worker::Task;
 use crate::new_keys;
@@ -428,10 +428,16 @@ fn defaults(ui: &mut Ui, defaults: &mut Defaults) {
         ui.selectable_value(value, None, &*automatic)
             .on_hover_text(AUTOMATIC);
         for a in SshAlgorithm::ALL {
-            ui.selectable_value(value, Some(*a), a.label())
-                .on_hover_text(a.note());
+            ui.selectable_value(
+                value,
+                Some(*a),
+                algorithm_label(a.label(), new_keys::ssh_warning(*a)),
+            )
+            .on_hover_text(a.note());
         }
     });
+    // The automatic choice always fits.
+    algorithm_warning(ui, value.and_then(new_keys::ssh_warning));
 
     let best = new_keys::pgp(&usual).algorithm;
     let automatic = format!("Automatic: {}", best.label());
@@ -442,10 +448,16 @@ fn defaults(ui: &mut Ui, defaults: &mut Defaults) {
         ui.selectable_value(value, None, &*automatic)
             .on_hover_text(AUTOMATIC);
         for a in PgpProfile::ALL {
-            ui.selectable_value(value, Some(*a), a.label())
-                .on_hover_text(a.note());
+            ui.selectable_value(
+                value,
+                Some(*a),
+                algorithm_label(a.label(), new_keys::pgp_warning(*a)),
+            )
+            .on_hover_text(a.note());
         }
     });
+    // The automatic choice always fits.
+    algorithm_warning(ui, value.and_then(new_keys::pgp_warning));
 
     let value = &mut defaults.certificate;
     let (chosen, strength) = (value.label(), value.strength());

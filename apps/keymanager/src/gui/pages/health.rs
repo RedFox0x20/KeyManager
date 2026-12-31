@@ -6,8 +6,9 @@ use crate::activity::record;
 use crate::gui::commands::Intent;
 use crate::gui::theme::{Tone, tone_colors};
 use crate::gui::widgets::{
-    NewPassphrase, buttons, callout, card, description, dialog, field_width, item_title, labelled,
-    loaded, page_header, primary_button, section_gap, strength_badge, text_field,
+    NewPassphrase, algorithm_label, algorithm_warning, buttons, callout, card, description, dialog,
+    field_width, item_title, labelled, loaded, page_header, primary_button, section_gap,
+    strength_badge, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::health::{ALL_GOOD, Area, Finding, Severity, check};
@@ -501,7 +502,9 @@ impl Form {
                     .width(220.0)
                     .show_ui(ui, |ui| {
                         for algorithm in SshAlgorithm::ALL {
-                            ui.selectable_value(&mut self.algorithm, *algorithm, algorithm.label());
+                            let warning = new_keys::ssh_warning(*algorithm);
+                            let label = algorithm_label(algorithm.label(), warning);
+                            ui.selectable_value(&mut self.algorithm, *algorithm, label);
                         }
                     });
                 strength_badge(ui, self.algorithm.strength());
@@ -514,6 +517,7 @@ impl Form {
             self.name = free_name(self.algorithm, &state.keys);
         }
         description(ui, self.algorithm.note());
+        algorithm_warning(ui, new_keys::ssh_warning(self.algorithm));
         self.passphrase.show(ui);
     }
 }

@@ -6,7 +6,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use km_core::algorithm::SshAlgorithm;
-use km_platform::tools::ssh_accepts_post_quantum_authorities;
+use km_platform::tools::{POST_QUANTUM_SSH_KEY, SshSupport, Support};
 use km_ssh::authority::{Authorities, Certificate, Kind, Request, Status};
 use km_ssh::login::{Commands, Login};
 use km_ssh::rotation::{
@@ -33,7 +33,7 @@ fn now() -> u64 {
 /// Kinds of authorities that OpenSSH accepts by itself, the best one first. Version
 /// 10.6p1 knows post-quantum keys, but does not accept them for authorities.
 fn accepted_algorithms() -> Vec<SshAlgorithm> {
-    if ssh_accepts_post_quantum_authorities() == Some(true) {
+    if SshSupport::ask().authority(POST_QUANTUM_SSH_KEY) == Support::Yes {
         return vec![SshAlgorithm::default(), SshAlgorithm::Ed25519];
     }
     let reason = "OpenSSH does not accept post-quantum authorities";

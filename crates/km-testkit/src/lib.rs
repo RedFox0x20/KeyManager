@@ -11,6 +11,7 @@
 
 pub mod pebble;
 
+use km_platform::tools::{POST_QUANTUM_SSH_KEY, SshSupport, Support};
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -130,12 +131,9 @@ fn is_recent(name: &str) -> bool {
     static OPENSSL: LazyLock<bool> = LazyLock::new(|| {
         output_of("openssl", &["list", "-signature-algorithms"]).contains("ML-DSA-65")
     });
-    // Versions 10.4 and 10.5 have an experiment with another format, whose name only
-    // adds `@openssh.com`.
-    static OPENSSH: LazyLock<bool> = LazyLock::new(|| {
-        let keys = output_of("ssh", &["-Q", "key"]);
-        keys.lines().any(|key| key.trim() == "ssh-mldsa44-ed25519")
-    });
+    // The same check as in the program, so that both always agree.
+    static OPENSSH: LazyLock<bool> =
+        LazyLock::new(|| SshSupport::ask().key(POST_QUANTUM_SSH_KEY) == Support::Yes);
     static GNUPG: LazyLock<bool> =
         LazyLock::new(|| is_recent_gnupg(&output_of("gpg", &["--version"])));
     // Version 2 added post-quantum keys, and the option for the others.

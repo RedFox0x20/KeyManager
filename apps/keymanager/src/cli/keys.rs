@@ -16,6 +16,7 @@ use crate::rotation::{
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
 use km_core::algorithm::SshAlgorithm;
+use km_platform::tools::POST_QUANTUM_SSH_KEY;
 use km_ssh::authorized_keys::{self, Restrictions};
 use km_ssh::login::{Commands, Login};
 use km_ssh::rotation::{
@@ -223,6 +224,20 @@ pub fn may_run_commands(login: &Login, host: &str, cx: &Context) -> Result<bool>
     }
 }
 
+/// Warns that a server does not accept a key, whoever has it in the list there.
+pub fn refused_kind(host: &str, name: &str, public_key: &str) -> String {
+    let instead = if public_key.starts_with(POST_QUANTUM_SSH_KEY) {
+        " Post-quantum keys need OpenSSH 10.6 or newer there. For older servers, create a key with \
+         `--algorithm ed25519`."
+    } else {
+        ""
+    };
+    format!(
+        "warning: {host} does not accept keys of this kind, so {name} cannot log in there \
+         yet.{instead}"
+    )
+}
+
 /// Everything that the steps of a rotation need.
 struct Work<'a> {
     cx: &'a Context,
@@ -238,7 +253,7 @@ struct Work<'a> {
 /// Creates the successor, or finds it, and returns its passphrase if known.
 fn begin(args: &Rotate, cx: &Context) -> Result<(Rotation, Option<SecretString>)> {
     let keys = KeyStore::new(cx.paths.ssh());
-    let algorithm = super::algorithm(args.algorithm, new_keys::ssh, cx)?;
+    let algorithm = super::algorithm(args.algorithm, new_keys::ssh, new_keys::ssh_warning, cx)?;
     keys.get(&args.name)?;
     let existing = keys.list()?;
     let name = match &args.to {
@@ -310,7 +325,11 @@ impl Work<'_> {
 
     /// Explains why the new key does not work.
     fn explain(&mut self, host: &str, test: &KeyTest) {
+        let accepts = test.report.accepted.accepts(&self.rotation.new_public_key);
         let reason = match test.report.outcome {
+            Outcome::Success | Outcome::AuthenticationFailed if accepts == Some(false) => {
+                "The server does not accept keys of this kind."
+            }
             Outcome::Success | Outcome::AuthenticationFailed => {
                 "The server does not accept the new key."
             }
@@ -377,6 +396,10 @@ impl Work<'_> {
     /// whether that worked.
     fn add_key(&mut self, host: &str, login: &Login, found: &Restrictions) -> Result<bool> {
         let public_key = &self.rotation.new_public_key;
+        if login.accepted().accepts(public_key) == Some(false) {
+            let warning = refused_kind(host, &self.new.name, public_key);
+            self.cx.message(&warning);
+        }
         if let Err(error) = authorized_keys::install(login, found, public_key) {
             let reason = printable(&error.to_string());
             self.fail(host, &reason);

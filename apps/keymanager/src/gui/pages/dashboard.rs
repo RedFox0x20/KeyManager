@@ -258,6 +258,8 @@ impl Pages {
         }
         if !matches!(self.tools, Some(Task::Running(_))) && ui.button("Check again").clicked() {
             self.tools = None;
+            let context = ui.ctx().clone();
+            crate::new_keys::refresh(true, move || context.request_repaint());
         }
     }
 }
