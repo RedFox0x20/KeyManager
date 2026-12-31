@@ -129,7 +129,13 @@ impl Report {
             lines.push(format!("Issued by: {issuer}"));
         }
         if let Some((authority, by)) = self.authority.as_ref().zip(self.trusted_by) {
-            lines.push(format!("Authority: {authority}, {}", by.label()));
+            let by = by.label();
+            // Nobody else vouches for a certificate that the user has or chose.
+            lines.push(if self.authority == self.signer {
+                format!("This certificate is {by}")
+            } else {
+                format!("Authority: {authority}, {by}")
+            });
         }
         if let Some(fingerprint) = &self.fingerprint {
             lines.push(format!("Certificate: {fingerprint}"));
@@ -1047,13 +1053,15 @@ impl Sealed {
 
     /// Decrypts the message. With `unpack`, a signed message inside is checked
     /// and replaced by its contents. `accepted` says which weak signatures the user
-    /// accepts.
+    /// accepts. `more` are files with authorities and with revocation lists for this
+    /// check.
     pub fn open(
         &self,
         own: &Stored,
         passphrase: Option<&SecretString>,
         unpack: bool,
         accepted: Weak,
+        [authorities, lists]: [&[PathBuf]; 2],
         paths: &Paths,
     ) -> Result<Opened> {
         let key = store(paths).load_key(&own.name, passphrase)?;
@@ -1068,7 +1076,7 @@ impl Sealed {
         let is_signed = mail::read(&contents)
             .is_ok_and(|found| cms::kind(&found.message) == Some(Kind::Signed));
         if is_signed {
-            let trusted = trusted(paths, &[], &[])?;
+            let trusted = trusted(paths, authorities, lists)?;
             match verify_from(&contents, None, self.sender.as_deref(), &trusted, accepted) {
                 Ok(Checked {
                     reports,

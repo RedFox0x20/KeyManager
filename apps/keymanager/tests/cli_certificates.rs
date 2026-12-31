@@ -244,6 +244,45 @@ fn messages_are_encrypted_signed_and_opened_again() {
 }
 
 #[test]
+fn signer_inside_an_encrypted_message_is_checked_with_given_files() {
+    if !have_recent_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.import("bob", "RSA", ENCRYPTION);
+    home.issue("alice", "RSA", SIGNING, "-days 30");
+    home.openssl(
+        "cms -sign -nodetach -binary -in letter -signer alice.pem -inkey alice.key -outform DER \
+         -out signed",
+    );
+    home.openssl("cms -encrypt -binary -in signed -aes256 -outform DER -out sealed.p7m bob.pem");
+    let decrypt = |options: &str| {
+        let output = home.run(&format!(
+            "smime decrypt sealed.p7m --passphrase-file pw -o - {options}"
+        ));
+        assert_eq!(output.stdout, b"Dear Bob\n", "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let messages = decrypt("");
+    assert!(!messages.contains("Valid signature"), "{messages}");
+    let messages = decrypt("--ca root.pem");
+    assert!(messages.contains("Valid signature by alice."), "{messages}");
+    assert!(messages.contains("Authority: Root"), "{messages}");
+    // The certificate is the user's own now, so no authority is needed.
+    home.import("alice", "RSA", SIGNING);
+    home.openssl(
+        "cms -sign -nodetach -binary -in letter -signer alice.pem -inkey alice.key -outform DER \
+         -out signed",
+    );
+    home.openssl("cms -encrypt -binary -in signed -aes256 -outform DER -out sealed.p7m bob.pem");
+    let messages = decrypt("");
+    assert!(
+        messages.contains("This certificate is trusted by you"),
+        "{messages}"
+    );
+}
+
+#[test]
 fn messages_with_triple_des_are_opened_with_a_warning() {
     if !have_tools(&["openssl"]) {
         return;

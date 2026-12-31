@@ -181,6 +181,12 @@ pub struct Decrypt {
     /// signature, which is not checked then
     #[arg(long)]
     raw: bool,
+    /// Also trust the authorities in this file; can be repeated
+    #[arg(long, value_name = "FILE", conflicts_with = "raw")]
+    ca: Vec<PathBuf>,
+    /// Also use the revocation lists in this file; can be repeated
+    #[arg(long, value_name = "FILE", conflicts_with = "raw")]
+    crl: Vec<PathBuf>,
     #[command(flatten)]
     old: AllowWeak,
     #[command(flatten)]
@@ -493,6 +499,7 @@ fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
         passphrase.as_ref(),
         !args.raw,
         args.old.choice(),
+        [&args.ca, &args.crl],
         &cx.paths,
     )?;
     warn_system(opened.system_problem.as_ref(), cx);

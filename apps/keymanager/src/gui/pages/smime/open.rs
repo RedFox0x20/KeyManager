@@ -153,10 +153,18 @@ fn decrypt(
     passphrase: Option<&SecretString>,
     source: &Source,
     replace: bool,
+    [authorities, lists]: [Vec<PathBuf>; 2],
     accepted: Weak,
 ) -> Result<Opened> {
     let sealed = Sealed::read(&load(source)?)?;
-    let opened = sealed.open(own, passphrase, true, accepted, paths)?;
+    let opened = sealed.open(
+        own,
+        passphrase,
+        true,
+        accepted,
+        [&authorities, &lists],
+        paths,
+    )?;
     if let Some(report) = opened.reports.as_deref().and_then(forged) {
         if !report.needs.is_none() {
             // The user can still decide to accept it.
@@ -298,6 +306,7 @@ impl Open {
                     let text = "Replace the decrypted file if there is one";
                     ui.checkbox(&mut self.replace, text);
                 }
+                self.more.show(ui, "message-files", shared);
                 self.weak.show(ui, needs(self.opened.get()));
                 let ready = idle && (!locked || !self.passphrase.is_empty());
                 primary_button(ui, "Decrypt", ready)
@@ -356,7 +365,7 @@ impl Open {
                 let own = own.clone();
                 let passphrase =
                     (own.private == PrivatePart::Encrypted).then(|| self.passphrase.take());
-                let replace = self.replace;
+                let (replace, more) = (self.replace, self.more.files());
                 Task::action(ui.ctx(), move || {
                     decrypt(
                         &paths,
@@ -364,6 +373,7 @@ impl Open {
                         passphrase.as_ref(),
                         &source,
                         replace,
+                        more,
                         accepted,
                     )
                 })
