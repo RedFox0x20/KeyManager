@@ -3,7 +3,7 @@
 
 use crate::activity;
 use crate::dates;
-use crate::messages::{printable, shell_quote};
+use crate::messages::{allowed_signers_file, printable, shell_quote};
 use crate::own::PGP_HINT;
 use anyhow::{Context as _, Result, bail};
 use km_agent::git::{Plan, Scope};
@@ -17,7 +17,7 @@ use km_files::{PrivatePart, identities};
 use km_pgp::certificate::{self, Certificate};
 use km_pgp::info::{Status, now};
 use km_pgp::store::{KeyEntry, KeyStore};
-use km_platform::fs::lock;
+use km_platform::fs::{is_same_file, lock};
 use km_platform::paths::Paths;
 use km_ssh::key::{PublicInfo, describe_public};
 use std::path::{Path, PathBuf};
@@ -50,6 +50,8 @@ pub struct Candidate {
     /// Name on the key, if there is one.
     pub name: Option<String>,
     pub address: Option<String>,
+    /// All names on the key. Anyone can put the name of someone else after the first.
+    names: Vec<String>,
     pub algorithm: Option<String>,
     pub strength: Option<Strength>,
     /// Why the key cannot be used, if that is so.
@@ -82,6 +84,7 @@ impl Candidate {
             key: ContactKey::open_pgp(&info.fingerprint, source),
             address: address.map(str::to_owned),
             name,
+            names: info.user_ids.iter().map(|user| user.name.clone()).collect(),
             algorithm: Some(info.algorithm.clone()),
             strength: info.strength,
             problem,
@@ -94,6 +97,7 @@ impl Candidate {
         Ok(Self {
             key: ContactKey::ssh(&info.public_key, source)?,
             address: certificate::address(&info.comment).map(str::to_owned),
+            names: vec![info.comment.clone()],
             name: (!info.comment.is_empty()).then_some(info.comment),
             algorithm: Some(info.algorithm),
             strength: info.strength,
@@ -116,6 +120,7 @@ impl Candidate {
             key: ContactKey::age(recipient, source)?,
             name: None,
             address: None,
+            names: Vec::new(),
             algorithm: None,
             strength,
             problem: None,
@@ -230,7 +235,7 @@ pub enum Notice {
 }
 
 /// Compares a key with what is known about the person. `name` is the contact it
-/// would be added to; the address on the key also counts.
+/// would be added to; all names and addresses on the key also count.
 pub fn compare(book: &Book, name: Option<&str>, candidate: &Candidate) -> Option<Notice> {
     let notice = compare_known(book, name, candidate);
     let Some(subkey) = &candidate.subkey else {
@@ -259,9 +264,15 @@ fn compare_known(book: &Book, name: Option<&str>, candidate: &Candidate) -> Opti
         });
     }
     let named = name.and_then(|name| book.named(name));
-    let address = candidate.address.as_deref();
-    let addressed = address.and_then(|address| book.with_address(address));
-    let mut people = named.into_iter().chain(addressed);
+    let on_key = candidate.names.iter().flat_map(|text| {
+        let address = certificate::address(text);
+        let name = text.split('<').next().unwrap_or_default();
+        [
+            address.and_then(|address| book.with_address(address)),
+            book.named(name),
+        ]
+    });
+    let mut people = named.into_iter().chain(on_key.flatten());
     people.find_map(|person| changed(person, key))
 }
 
@@ -366,6 +377,33 @@ fn is_listed(file: &Path, key: &ContactKey) -> bool {
             .filter(|line| !line.trim_start().starts_with('#'))
             .any(|line| line.split_whitespace().any(|word| word == data))
     })
+}
+
+/// The lists because of which git still accepts one of these keys, whatever the user
+/// thinks of it: the usual one, and the one that git is set up to read.
+pub fn accepting_lists(paths: &Paths, keys: &[ContactKey]) -> Vec<PathBuf> {
+    let is_wanted = |line: &str| {
+        let mut data = keys
+            .iter()
+            .filter_map(|key| key.public_key.as_deref()?.split_whitespace().nth(1));
+        !line.trim_start().starts_with('#')
+            && data.any(|data| line.split_whitespace().any(|word| word == data))
+    };
+    if !keys.iter().any(|key| key.kind == Kind::Ssh) {
+        return Vec::new();
+    }
+    let usual = allowed_signers_file(paths);
+    let other = crate::signing_setup::signers(paths)
+        .ok()
+        .map(|list| list.file)
+        .filter(|other| !is_same_file(other, &usual));
+    let lists = std::iter::once(usual).chain(other);
+    lists
+        .filter(|list| {
+            let text = std::fs::read(list).unwrap_or_default();
+            String::from_utf8_lossy(&text).lines().any(is_wanted)
+        })
+        .collect()
 }
 
 /// Lets git and `ssh-keygen` accept signatures by a verified SSH key. Returns what the
@@ -543,7 +581,6 @@ pub fn in_groups(fingerprint: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::messages::allowed_signers_file;
     use km_core::algorithm::SshAlgorithm;
 
     fn ssh_line(comment: &str) -> String {
@@ -642,6 +679,48 @@ mod tests {
         assert!(found[0].contains("Anna already has"), "{found:?}");
         let found = warnings(&book, "Ben", &read(&ssh_line("ben@x.org")));
         assert_eq!(found, [] as [String; 0]);
+    }
+
+    #[test]
+    fn every_name_on_a_key_is_compared() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let theirs = KeyStore::new(dir.path().join("theirs"));
+        let make = |name: &str| {
+            let profile = km_core::algorithm::PgpProfile::GnupgCompatible;
+            theirs.generate(profile, name, None, None).unwrap()
+        };
+        let read = |id: &str| {
+            let text = theirs.export_public(id).unwrap();
+            read_candidates(text.as_bytes(), "file").unwrap()
+        };
+        let anna = make("Anna <anna@x.org>").info.fingerprint;
+        add(&paths, "Anna Berg", &[], &read(&anna), &[]).unwrap();
+        add(
+            &paths,
+            "Carl",
+            &[],
+            &read(&make("Carl").info.fingerprint),
+            &[],
+        )
+        .unwrap();
+        let book = open_book(&paths).unwrap();
+        for (second, owner) in [("A <ANNA@x.org>", "Anna Berg"), ("carl <c@y.org>", "Carl")] {
+            let id = make("Mallory <mallory@y.org>").info.fingerprint;
+            let found = warnings(&book, "Mallory", &read(&id));
+            assert_eq!(found, [] as [String; 0]);
+            theirs
+                .edit(&id, None, |key, password| {
+                    km_pgp::edit::add_user_id(key, password, second)
+                })
+                .unwrap();
+            let found = warnings(&book, "Mallory", &read(&id));
+            assert_eq!(found.len(), 1, "{second}");
+            assert!(
+                found[0].contains(&format!("{owner} already has")),
+                "{found:?}"
+            );
+        }
     }
 
     #[test]

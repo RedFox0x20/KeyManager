@@ -2,8 +2,8 @@
 
 use super::{Context, Exit};
 use crate::contacts::{
-    Candidate, Notice, Search, add, allow_signing, compare, export, grouped, is_allowed_signer,
-    open_book, publish, read_candidates, remove, set_trust,
+    Candidate, Notice, Search, accepting_lists, add, allow_signing, compare, export, grouped,
+    is_allowed_signer, open_book, publish, read_candidates, remove, set_trust,
 };
 use crate::dates;
 use crate::messages::printable;
@@ -342,10 +342,16 @@ fn trust(
 fn forget(contact: &str, key: Option<&str>, cx: &Context) -> Result<()> {
     let book = open_book(&cx.paths)?;
     let contact = book.find(contact)?;
-    let what = match key {
-        Some(key) => format!("the key {} of {}", contact.key(Some(key))?.id, contact.name),
-        None => contact.name.clone(),
+    let (what, keys) = match key {
+        Some(key) => {
+            let key = contact.key(Some(key))?;
+            let what = format!("the key {} of {}", key.id, contact.name);
+            (what, std::slice::from_ref(key))
+        }
+        None => (contact.name.clone(), &contact.keys[..]),
     };
+    // Afterwards, nobody would find the key in this program any more.
+    warn_about_list(keys, cx);
     cx.confirm(&format!("Remove {}?", printable(&what)))?;
     remove(&cx.paths, &contact.name, key)?;
     cx.message(&format!("Removed {}.", printable(&what)));
@@ -416,7 +422,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         } => {
             let (name, key) = select(contact, key.as_deref(), cx)?;
             set_trust(&cx.paths, &name, &key.id, Trust::Unknown)?;
-            warn_about_list(&key, cx);
+            warn_about_list(std::slice::from_ref(&key), cx);
             show(&name, cx)?;
         }
         Command::Trust {
@@ -435,7 +441,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Reject { contact, key } => {
             let (name, key) = select(contact, key.as_deref(), cx)?;
             set_trust(&cx.paths, &name, &key.id, Trust::Rejected)?;
-            warn_about_list(&key, cx);
+            warn_about_list(std::slice::from_ref(&key), cx);
             show(&name, cx)?;
         }
         Command::Remove { contact, key } => forget(contact, key.as_deref(), cx)?,
@@ -450,11 +456,15 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
 }
 
 /// Other programs do not know what the user thinks of a key.
-fn warn_about_list(key: &ContactKey, cx: &Context) {
-    if is_allowed_signer(&cx.paths, key) {
-        let file = crate::messages::allowed_signers_file(&cx.paths);
+fn warn_about_list(keys: &[ContactKey], cx: &Context) {
+    for file in accepting_lists(&cx.paths, keys) {
+        let what = if keys.len() == 1 {
+            "this key"
+        } else {
+            "a key of this person"
+        };
         cx.message(&format!(
-            "WARNING: git still accepts this key. Remove its line from {}.",
+            "WARNING: git still accepts {what}. Remove its line from {}.",
             file.display()
         ));
     }

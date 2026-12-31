@@ -459,3 +459,297 @@ fn older_ssh_key_from_paper_gets_the_current_format_among_those_of_ssh() {
     home.ok(&["backup", "from-paper", "typed", "-o", "elsewhere"]);
     assert_eq!(home.read("elsewhere"), old);
 }
+
+#[test]
+fn everything_returns_to_its_place_on_request() {
+    let (old, new) = (Home::new(), Home::empty());
+    old.ok(&with_passphrase(&["backup", "create", "-o", "b"]));
+    new.write("b", old.read("b"));
+    let restore = with_passphrase(&["backup", "restore", "b", "--in-place"]);
+    let with = |rest: &[&'static str]| new.run(&[&restore[..], rest].concat());
+    let both = with(&["--all", "--item", "ssh"]);
+    assert_eq!(both.status.code(), Some(2));
+    assert!(with(&["--all"]).status.success());
+    for name in ["ssh/id_a", "data/contacts.json"] {
+        assert_eq!(new.read(name), old.read(name), "{name}");
+    }
+    new.write("ssh/id_a", "mine");
+    let output = with(&["--all"]);
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        message.contains("ssh/id_a. Nothing was restored"),
+        "{message}"
+    );
+    assert!(message.contains("--force"), "{message}");
+    assert_eq!(new.read("ssh/id_a"), b"mine");
+    assert!(with(&["--all", "--force"]).status.success());
+    assert_eq!(new.read("ssh/id_a"), old.read("ssh/id_a"));
+}
+
+/// Restores everything from `b` to where it belongs, and returns the messages.
+fn restore_all(home: &Home) -> String {
+    let restore = ["backup", "restore", "b", "--in-place", "--all", "--force"];
+    let output = home.run(&with_passphrase(&restore));
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{message}");
+    message
+}
+
+fn make_backup(home: &Home) {
+    home.ok(&with_passphrase(&["backup", "create", "-o", "b"]));
+}
+
+/// Trust in the only key of a contact.
+fn trust_in(home: &Home, name: &str) -> String {
+    let contact = home.json(&["contacts", "show", name]);
+    contact["keys"][0]["trust"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn older_backup_does_not_make_revoked_certificates_valid_again() {
+    let home = Home::empty();
+    home.ok(&["cert", "authority", "create", "ca", "--no-passphrase"]);
+    for name in ["one", "two"] {
+        let issue = ["cert", "issue", name, "--issuer", "ca", "--for", "a.org"];
+        home.ok(&[&issue[..], &["--no-passphrase"]].concat());
+    }
+    home.ok(&["cert", "revoke", "one", "--yes"]);
+    make_backup(&home);
+    let list = home.ok(&["cert", "revoke", "two", "--yes"]);
+    restore_all(&home);
+    for name in ["one", "two"] {
+        assert_eq!(
+            home.code(&["cert", "verify", "--stored", name]),
+            3,
+            "{name}"
+        );
+    }
+    assert_eq!(home.ok(&["cert", "crl", "ca", "--latest"]), list);
+
+    // The authority is lost, but not the record of what it revoked.
+    let folder = home.0.path().join("data/certificates/ca");
+    std::fs::remove_file(folder.join("crl.pem")).unwrap();
+    std::fs::remove_file(folder.join("certificate.pem")).unwrap();
+    std::fs::remove_file(folder.join("key.pem")).unwrap();
+    restore_all(&home);
+    home.write("list.pem", home.ok(&["cert", "crl", "ca"]));
+    let info = home.json(&["cert", "inspect", "list.pem"]);
+    assert_eq!(info[0]["revoked"].as_array().unwrap().len(), 2);
+}
+
+/// Another computer has only the backup, so the numbers of later lists are unknown.
+#[test]
+fn list_after_a_restore_has_a_higher_number_than_all_before() {
+    let (old, new) = (Home::empty(), Home::empty());
+    old.ok(&["cert", "authority", "create", "ca", "--no-passphrase"]);
+    let number = |home: &Home| -> u64 {
+        home.write("list.pem", home.ok(&["cert", "crl", "ca"]));
+        let info = home.json(&["cert", "inspect", "list.pem"]);
+        info[0]["number"].as_str().unwrap().parse().unwrap()
+    };
+    number(&old);
+    make_backup(&old);
+    let last = (0..2).map(|_| number(&old)).max().unwrap();
+    // The numbers follow the clock once it is ahead of them.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    new.write("b", old.read("b"));
+    restore_all(&new);
+    assert!(number(&new) > last);
+}
+
+#[test]
+fn older_backup_does_not_undo_what_the_user_thinks_of_others() {
+    let home = Home::empty();
+    let list = "ssh/allowed_signers";
+    for name in ["Anna", "Bert", "Carl"] {
+        let other = Home::empty();
+        other.ok(&["ssh", "generate", "id", "--no-passphrase"]);
+        home.write("key.pub", other.read("ssh/id.pub"));
+        let address = format!("{name}@example.org");
+        home.ok(&["contacts", "add", name, "--address", &address]);
+        home.ok(&["contacts", "import", name, "key.pub"]);
+        home.ok(&["contacts", "trust", name, "--allow-signing", "--yes"]);
+    }
+    let other = Home::empty();
+    other.ok(&["cert", "authority", "create", "root", "--no-passphrase"]);
+    home.write("root.pem", other.ok(&["cert", "export", "root"]));
+    home.ok(&["cert", "trust", "root.pem", "--yes"]);
+    assert_eq!(home.code(&["cert", "verify", "root.pem"]), 0);
+    std::fs::create_dir_all(home.0.path().join("config")).unwrap();
+    home.write("config/settings.toml", "[appearance]\ntheme = \"dark\"\n");
+    make_backup(&home);
+
+    home.ok(&["contacts", "reject", "Anna"]);
+    home.ok(&["contacts", "add", "Dora"]);
+    let signers = String::from_utf8(home.read(list)).unwrap();
+    let kept: Vec<_> = signers.lines().filter(|l| !l.contains("Anna@")).collect();
+    home.write(list, kept.join("\n"));
+    home.write(
+        "config/settings.toml",
+        "[certificates]\ntrust_system = false\n",
+    );
+    let trusted = home.read("data/trusted-authorities.pem");
+    std::fs::rename(
+        home.0.path().join("data/trusted-authorities.pem"),
+        home.0.path().join("data/distrusted-authorities.pem"),
+    )
+    .unwrap();
+
+    let message = restore_all(&home);
+    assert!(message.contains("do not trust here"), "{message}");
+    assert_eq!(trust_in(&home, "Anna"), "rejected");
+    assert_eq!(trust_in(&home, "Bert"), "verified");
+    home.ok(&["contacts", "show", "Dora"]);
+    let signers = String::from_utf8(home.read(list)).unwrap();
+    assert!(
+        !signers.contains("Anna@") && signers.contains("Bert@"),
+        "{signers}"
+    );
+    assert_eq!(home.code(&["cert", "verify", "root.pem"]), 4);
+    assert_eq!(home.read("data/distrusted-authorities.pem"), trusted);
+    let settings = String::from_utf8(home.read("config/settings.toml")).unwrap();
+    assert!(settings.contains("dark"), "{settings}");
+    assert!(settings.contains("trust_system = false"), "{settings}");
+    // Doing it again changes nothing.
+    let again = home.json(&with_passphrase(&[
+        "backup",
+        "restore",
+        "b",
+        "--in-place",
+        "--all",
+        "--force",
+    ]));
+    assert_eq!(again["written"].as_array().unwrap().len(), 0, "{again}");
+}
+
+#[test]
+fn older_backup_does_not_bring_a_revoked_key_back_to_life() {
+    let friend = Home::empty();
+    friend.ok(&["pgp", "generate", "Friend", "--no-passphrase"]);
+    let home = Home::new();
+    home.write("friend.asc", friend.ok(&["pgp", "export", "Friend"]));
+    home.ok(&["pgp", "import", "friend.asc"]);
+    make_backup(&home);
+    friend.ok(&["pgp", "revoke", "Friend", "--yes"]);
+    home.write("friend.asc", friend.ok(&["pgp", "export", "Friend"]));
+    home.ok(&["pgp", "import", "friend.asc"]);
+    home.ok(&with_passphrase(&["pgp", "revoke", "Me", "--yes"]));
+    let before = home.json(&["pgp", "list"]);
+    restore_all(&home);
+    assert_eq!(home.json(&["pgp", "list"]), before);
+
+    // Nothing remembers whether a deleted key was revoked, so the user has to know.
+    home.ok(&["pgp", "delete", "Me", "--yes"]);
+    let message = restore_all(&home);
+    assert!(message.contains("You deleted the OpenPGP key"), "{message}");
+    let start = message.find("data/openpgp/revocation/").unwrap();
+    let file = message[start..].split_whitespace().next().unwrap();
+    home.ok(&["pgp", "import", file]);
+    assert_eq!(home.json(&["pgp", "show", "Me"])["status"], "revoked");
+}
+
+#[test]
+fn servers_and_logins_are_not_accepted_again_in_silence() {
+    let home = Home::new();
+    let key = String::from_utf8(home.read("ssh/id_a.pub")).unwrap();
+    home.write("ssh/known_hosts", format!("a.org {key}"));
+    home.write("ssh/authorized_keys", &key);
+    make_backup(&home);
+    home.write("ssh/known_hosts", format!("@revoked * {key}"));
+    home.write("ssh/authorized_keys", "");
+    let message = restore_all(&home);
+    let hosts = String::from_utf8(home.read("ssh/known_hosts")).unwrap();
+    assert!(
+        hosts.starts_with("@revoked * ") && hosts.contains("\na.org "),
+        "{hosts}"
+    );
+    assert!(
+        message.contains("may log in to this account again"),
+        "{message}"
+    );
+}
+
+#[test]
+fn replaced_key_keeps_a_copy() {
+    let home = Home::new();
+    make_backup(&home);
+    home.ok(&["ssh", "delete", "id_a", "--yes"]);
+    home.ok(&["ssh", "generate", "id_a", "--no-passphrase"]);
+    let newer = home.read("ssh/id_a");
+
+    // The way out is named.
+    let restore = ["backup", "restore", "b", "--in-place", "--all"];
+    let output = home.run(&with_passphrase(&restore));
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(message.contains("--force"), "{message}");
+    assert_eq!(home.read("ssh/id_a"), newer);
+
+    let message = restore_all(&home);
+    assert!(message.contains("Kept a copy"), "{message}");
+    assert_ne!(home.read("ssh/id_a"), newer);
+    let copies = std::fs::read_dir(home.0.path().join("ssh/backups")).unwrap();
+    let copies = copies.map(|copy| std::fs::read(copy.unwrap().path()).unwrap());
+    assert_eq!(copies.filter(|copy| *copy == newer).count(), 1);
+}
+
+/// What was damaged is why people need a backup.
+#[test]
+fn backup_repairs_damaged_lists() {
+    let home = Home::new();
+    make_backup(&home);
+    home.write("data/contacts.json", "{ \"version\": 1, \"cont");
+    let message = restore_all(&home);
+    assert!(message.contains("was damaged here"), "{message}");
+    home.ok(&["contacts", "show", "Anna"]);
+    // A later version of the program knows more than this one.
+    home.write("data/contacts.json", "{ \"version\": 99 }");
+    let message = restore_all(&home);
+    assert!(message.contains("newer version"), "{message}");
+    assert_eq!(home.read("data/contacts.json"), b"{ \"version\": 99 }");
+}
+
+/// Files that version 0.1.0 made, see the README next to them.
+#[test]
+fn files_of_the_first_version_are_understood() {
+    const FILES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/0.1.0");
+    let fixture = |name: &str| std::fs::read(format!("{FILES}/{name}")).unwrap();
+    let home = Home::empty();
+    home.write("pw", "fixture passphrase\n");
+    home.write("b", fixture("backup.tar.pgp"));
+    home.ok(&with_passphrase(&["backup", "test", "b"]));
+    restore_all(&home);
+    for (name, path) in [
+        ("contacts.json", "data/contacts.json"),
+        ("revoked.json", "data/certificates/root/revoked.json"),
+        ("rotation.json", "data/ssh-rotations/id_old.json"),
+    ] {
+        assert_eq!(home.read(path), fixture(name), "{name}");
+    }
+
+    let log = km_core::activity::Log::new(format!("{FILES}/activity.jsonl"));
+    assert_eq!(log.entries().unwrap().len(), 16);
+
+    assert_eq!(trust_in(&home, "Colleague"), "verified");
+    assert!(
+        home.read("config/settings.toml")
+            .starts_with(b"[appearance]")
+    );
+    // The passphrase opens every key that has one.
+    home.write("note", "hello");
+    home.ok(&with_passphrase(&["sign", "note", "--ssh-key", "id_old"]));
+    home.ok(&["verify", "note.sig"]);
+    home.ok(&with_passphrase(&["sign", "note", "--key", "Fixture"]));
+    home.ok(&["verify", "note.asc"]);
+    home.ok(&["age", "export", "files"]);
+    home.ok(&["minisign", "export", "release"]);
+    let issued = home.ok(&["ssh-ca", "issued", "people"]);
+    assert!(issued.contains("revoked"), "{issued}");
+    home.write(
+        "list.pem",
+        home.ok(&["cert", "crl", "root", "--issuer-passphrase-file", "pw"]),
+    );
+    let info = home.json(&["cert", "inspect", "list.pem"]);
+    assert_eq!(info[0]["revoked"].as_array().unwrap().len(), 1);
+}

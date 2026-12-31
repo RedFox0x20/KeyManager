@@ -24,6 +24,7 @@ serde.workspace = true
 tar.workspace = true
 qrcode.workspace = true
 blahaj.workspace = true
+km-core.workspace = true
 km-pgp.workspace = true
 km-platform.workspace = true
 secrecy.workspace = true

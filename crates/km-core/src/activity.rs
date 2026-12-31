@@ -6,7 +6,7 @@
 use km_platform::fs::{Existing, WriteError, lock, write_private};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -60,6 +60,18 @@ fn shorten(text: &str) -> String {
     }
 }
 
+/// Whether the last line was not written completely, because the computer stopped
+/// or the disk was full.
+fn ends_within_a_line(file: &mut File) -> io::Result<bool> {
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    let mut last = [0];
+    file.seek(SeekFrom::End(-1))?;
+    file.read_exact(&mut last)?;
+    Ok(last != *b"\n")
+}
+
 /// The newer half of the text, starting with a whole line.
 fn newer_half(text: &str) -> &str {
     let half = text.len() / 2;
@@ -109,9 +121,13 @@ impl Log {
             Err(error) => return Err(error.into()),
         }
         let size = OpenOptions::new()
+            .read(true)
             .append(true)
             .open(&self.path)
             .and_then(|mut file| {
+                if ends_within_a_line(&mut file)? {
+                    line.insert(0, b'\n');
+                }
                 file.write_all(&line)?;
                 Ok(file.metadata()?.len())
             })
@@ -199,6 +215,19 @@ mod tests {
         file.write_all(b"{\"time\": 1, \"act\n\xff\xfe\n").unwrap();
         log.record("a", "two").unwrap();
         assert_eq!(subjects(&log), ["one", "two"]);
+    }
+
+    #[test]
+    fn entry_after_a_half_written_line_is_not_lost() {
+        let (_dir, log) = log();
+        log.record("a", "one").unwrap();
+        let mut file = OpenOptions::new().append(true).open(&log.path).unwrap();
+        file.write_all(b"{\"time\": 1, \"act").unwrap();
+        log.record("a", "two").unwrap();
+        log.record("a", "three").unwrap();
+        assert_eq!(subjects(&log), ["one", "two", "three"]);
+        let text = std::fs::read_to_string(&log.path).unwrap();
+        assert_eq!(text.lines().count(), 4, "{text}");
     }
 
     #[test]

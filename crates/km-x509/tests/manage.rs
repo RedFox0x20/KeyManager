@@ -274,7 +274,7 @@ fn simultaneous_changes_do_not_get_lost() {
     let pem = km_x509::revocation::latest(&home.store, "issuer").unwrap();
     let list = inspect::read_revocation_lists(pem.unwrap().as_bytes()).unwrap();
     let list = inspect::revocation_list(&list[0]).unwrap();
-    assert_eq!(list.number.as_deref(), Some("12"));
+    assert_eq!(list.revoked.len(), 12);
 
     let roots: Vec<_> = (0..12).map(|number| format!("other{number}")).collect();
     for name in &roots {
@@ -355,10 +355,22 @@ fn revocation_lists_have_increasing_numbers_and_an_end() {
         let pem = manage::renew_list(&home.store, &home.open("issuer"), 7).unwrap();
         inspect::read_revocation_lists(pem.as_bytes()).unwrap()
     };
-    let number = |list: &[Vec<u8>]| inspect::revocation_list(&list[0]).unwrap().number;
-    let (first, second) = (renew(), renew());
-    assert_eq!(number(&first).as_deref(), Some("1"));
-    assert_eq!(number(&second).as_deref(), Some("2"));
+    let number = |list: &[Vec<u8>]| -> u64 {
+        let list = inspect::revocation_list(&list[0]).unwrap();
+        list.number.unwrap().parse().unwrap()
+    };
+    // The record of a new authority, or one from the first days in an old backup.
+    let start = home.store.read("issuer", "revoked.json").unwrap();
+    let first = renew();
+    let old = home.store.read("issuer", "revoked.json").unwrap();
+    let second = renew();
+    assert!(number(&second) > number(&first));
+    assert_eq!(start, None);
+    let old = old.unwrap().replace(&number(&first).to_string(), "1");
+    home.store.write("issuer", "revoked.json", &old).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let third = renew();
+    assert!(number(&third) > number(&first), "{}", number(&third));
 
     let mut check = manage::check(&home.store, &home.trusted(), home.chain("web")).unwrap();
     check.records.clear();

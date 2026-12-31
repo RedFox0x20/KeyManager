@@ -3,14 +3,17 @@
 use crate::ca::CertError;
 use crate::issue::{Issuer, now};
 use crate::store::Store;
+use km_core::stored::{self, StoredError};
 use rcgen::{
     CertificateRevocationListParams, KeyIdMethod, RevocationReason, RevokedCertParams, SerialNumber,
 };
+use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 const RECORD: &str = "revoked.json";
 const LIST: &str = "crl.pem";
+const VERSION: u32 = 1;
 
 /// How long others may use a revocation list before they need a newer one.
 pub const DEFAULT_LIST_DAYS: u32 = 30;
@@ -121,8 +124,41 @@ impl Record {
     /// Fails when it exists but is damaged. It is never taken for empty then.
     pub fn load(store: &Store, authority: &str) -> Result<Self, CertError> {
         match store.read(authority, RECORD)? {
-            Some(text) => serde_json::from_str(&text).map_err(|e| CertError::Record(RECORD, e)),
+            Some(text) => Self::read(text.as_bytes()).map_err(|error| {
+                let error = match error {
+                    StoredError::Damaged(error) => error,
+                    StoredError::TooNew => serde_json::Error::custom(error),
+                };
+                CertError::Record(RECORD, error)
+            }),
             None => Ok(Self::default()),
+        }
+    }
+
+    /// Reads the contents of the file.
+    ///
+    /// # Errors
+    /// Fails when they are damaged or come from a newer program.
+    pub fn read(data: &[u8]) -> Result<Self, StoredError> {
+        stored::read(data, stored::VERSION, VERSION)
+    }
+
+    /// The contents of the file.
+    ///
+    /// # Errors
+    /// Never fails in practice, since everything in it can be written as JSON.
+    pub fn to_text(&self) -> serde_json::Result<String> {
+        stored::write(self, VERSION)
+    }
+
+    /// Adds what an older record of the same authority says, such as one from a
+    /// backup. What is withdrawn in one of them stays withdrawn.
+    pub fn add_older(&mut self, older: Self) {
+        self.number = self.number.max(older.number);
+        for entry in older.revoked {
+            if self.find(&entry.serial).is_none() {
+                self.revoked.push(entry);
+            }
         }
     }
 
@@ -160,7 +196,9 @@ pub(crate) fn publish(
     if !(1..=MAX_LIST_DAYS).contains(&days) {
         return Err(CertError::ListDays(MAX_LIST_DAYS));
     }
-    record.number += 1;
+    // The time as well, because the record may come from an old backup. Programs that
+    // know a list with a higher number would ignore this one.
+    record.number = record.number.saturating_add(1).max(now());
     let start = rcgen::date_time_ymd(1970, 1, 1);
     let this_update = start + Duration::from_secs(now());
     let revoked = record.revoked.iter().map(|entry| {
@@ -183,7 +221,7 @@ pub(crate) fn publish(
             .map_or(KeyIdMethod::Sha256, KeyIdMethod::PreSpecified),
     };
     let text = list.signed_by(issuer.signer())?.pem()?;
-    let json = serde_json::to_string_pretty(&record).map_err(|e| CertError::Record(RECORD, e))?;
+    let json = record.to_text().map_err(|e| CertError::Record(RECORD, e))?;
     // The record first: a number must never be used for two lists.
     store.write(issuer.name(), RECORD, &json)?;
     store.write(issuer.name(), LIST, &text)?;
@@ -207,6 +245,49 @@ mod tests {
         assert_eq!(bytes("00FF10"), Some(vec![0, 255, 16]));
         assert_eq!(bytes("0G"), None);
         assert_eq!(bytes("123"), None);
+    }
+
+    fn revoked(serial: &str, time: u64) -> Revoked {
+        Revoked {
+            serial: serial.to_owned(),
+            subject: "CN=a".to_owned(),
+            time,
+            reason: Reason::Superseded,
+        }
+    }
+
+    #[test]
+    fn older_record_adds_and_changes_nothing_else() {
+        let mut record = Record {
+            number: 5,
+            revoked: vec![revoked("01", 10), revoked("02", 20)],
+        };
+        record.add_older(Record {
+            number: 3,
+            revoked: vec![revoked("02", 7), revoked("03", 8)],
+        });
+        assert_eq!(record.number, 5);
+        let expected = [revoked("01", 10), revoked("02", 20), revoked("03", 8)];
+        assert_eq!(record.revoked, expected);
+        assert_eq!(
+            Record::read(record.to_text().unwrap().as_bytes()).unwrap(),
+            record
+        );
+    }
+
+    #[test]
+    fn record_of_a_newer_program_is_not_taken_for_an_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store
+            .write("ca", RECORD, r#"{"number":4,"revoked":[]}"#)
+            .unwrap();
+        assert_eq!(Record::load(&store, "ca").unwrap().number, 4);
+        store
+            .write("ca", RECORD, r#"{"version":2,"lists":[]}"#)
+            .unwrap();
+        let error = Record::load(&store, "ca").unwrap_err().to_string();
+        assert!(error.contains("newer version"), "{error}");
     }
 
     #[test]

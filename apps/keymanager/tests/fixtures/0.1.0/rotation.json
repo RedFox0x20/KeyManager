@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "old": "id_old",
+  "old_public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBQbaWuRcAEdwWXMk6+VIQWWvQM2VZUPaJ/pQohl+8Xu",
+  "new": "id_new",
+  "new_public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAOS6emopr+F2mR2Kir5MWMFWDIbRsYGM0Z0SS5ljFIg",
+  "hosts": [],
+  "skipped": []
+}
