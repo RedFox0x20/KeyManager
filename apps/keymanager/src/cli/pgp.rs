@@ -31,7 +31,7 @@ pub enum Command {
     List,
     /// Show a key with its names and subkeys
     Show { key: String },
-    /// Create a key, post-quantum by default
+    /// Create a key. It is post-quantum, unless your GnuPG cannot use such keys
     Generate(Generate),
     /// Import keys or revocations from a file
     Import {
@@ -559,10 +559,10 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Show { key } => show(&keys.find(key)?)?,
         Command::Generate(args) => generate(args, &keys, cx)?,
         Command::Import { file, mine } => {
-            let imported = report_import(keys.import(&read(file)?)?, *mine, &keys, cx)?;
-            let rows: Vec<_> = imported.iter().map(|i| KeyRow::from(&i.key)).collect();
-            let text: String = imported.iter().map(|i| line(&i.key)).collect();
-            cx.out.print(&rows, &text)?;
+            print_imported(
+                &report_import(keys.import(&read(file)?)?, *mine, &keys, cx)?,
+                cx,
+            )?;
         }
         Command::Claim { key } => {
             let key = keys.find(key)?;
@@ -670,6 +670,12 @@ fn report_import(
     Ok(import.keys)
 }
 
+fn print_imported(imported: &[Imported], cx: &Context) -> Result<()> {
+    let rows: Vec<_> = imported.iter().map(|i| KeyRow::from(&i.key)).collect();
+    let text: String = imported.iter().map(|i| line(&i.key)).collect();
+    cx.out.print(&rows, &text)
+}
+
 type Change =
     Box<dyn FnOnce(&mut km_pgp::SecretKey, &km_pgp::Password) -> Result<(), km_pgp::key::KeyError>>;
 
@@ -727,10 +733,7 @@ fn exchange(command: &Exchange, keys: &KeyStore, cx: &Context) -> Result<()> {
             } else {
                 keys.import(&gnupg.export_public(key)?)?
             };
-            for imported in &report_import(imported, *mine, keys, cx)? {
-                cx.out
-                    .print(KeyRow::from(&imported.key), &details(&imported.key))?;
-            }
+            print_imported(&report_import(imported, *mine, keys, cx)?, cx)?;
         }
         Exchange::Export { key, secret } => {
             let key = keys.find(key)?;

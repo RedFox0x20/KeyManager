@@ -409,6 +409,7 @@ fn check(args: &Verify, cx: &Context) -> Result<shared::Checked> {
 }
 
 fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
+    args.target.check_contents(cx)?;
     let checked = check(args, cx)?;
     warn_outdated(&checked.reports, args.old.choice(), cx);
     let outcome = overall(&checked.reports);

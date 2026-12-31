@@ -217,7 +217,8 @@ fn keys_go_to_gnupg_and_back() {
         let output = home.run(&[&import[..], &[file]].concat());
         assert_eq!(output.status.code(), Some(5), "{file}: {output:?}");
     }
-    home.ok(&[&import[..], &["pw"]].concat());
+    let imported = home.json(&[&import[..], &["pw"]].concat());
+    assert_eq!(imported[0]["fingerprint"], id);
     assert_eq!(home.json(&["show", id])["secret_key"], "encrypted");
 }
 

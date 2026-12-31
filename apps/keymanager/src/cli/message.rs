@@ -262,6 +262,14 @@ impl Target {
         Ok(file)
     }
 
+    /// Refuses to print contents in the place of the JSON output.
+    pub(super) fn check_contents(&self, cx: &Context) -> Result<()> {
+        if cx.out.is_json() && self.output.as_deref().is_some_and(is_stream) {
+            bail!("--json needs a file for the contents; choose one with --output");
+        }
+        Ok(())
+    }
+
     /// Writes the result of `write` once it is complete.
     pub(super) fn write<T>(
         &self,
@@ -525,6 +533,7 @@ pub(super) fn describe(reports: &[Report]) -> String {
 }
 
 pub fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
+    args.target.check_contents(cx)?;
     let known = KnownKeys::load(&cx.paths, args.allowed_signers.as_deref())?
         .accept_sha1(args.old.allow_sha1);
     let mut input = open(&args.signature)?;

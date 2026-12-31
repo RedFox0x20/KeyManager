@@ -566,3 +566,14 @@ fn a_password_is_typed_while_the_data_comes_from_a_pipe() {
     assert_eq!(output.status.code(), Some(5));
     assert!(shown.contains("use --password-file"), "{shown}");
 }
+
+#[test]
+fn json_and_contents_do_not_share_an_output() {
+    let home = Home::new("Me");
+    home.write("text", "hello\n");
+    home.ok(&["sign", "text", "--clear-text", "--passphrase-file", "pw"]);
+    let output = home.run(&["--json", "verify", "text.asc", "-o", "-"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(home.ok(&["verify", "text.asc", "-o", "-"]), b"hello\n");
+}
