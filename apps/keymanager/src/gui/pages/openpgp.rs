@@ -8,7 +8,6 @@ use super::{Page, Shared};
 use crate::activity::record;
 use crate::contacts::in_groups;
 use crate::dates;
-use crate::gnupg_setup::news_note;
 use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, view_switch};
 use crate::gui::commands::Intent;
 use crate::gui::dialogs::{Action, Dialogs};
@@ -799,10 +798,14 @@ fn with_news(
     let paths = places.paths.clone();
     move |key| {
         let text = message(&key);
-        match news_note(&paths, &key) {
-            Some(note) => format!("{text} {note}"),
-            None => text,
+        #[cfg(unix)]
+        if let Some(note) = crate::gnupg_setup::news_note(&paths, &key) {
+            return format!("{text} {note}");
         }
+        // Our agent cannot stand in for that of GnuPG there.
+        #[cfg(not(unix))]
+        let _ = &paths;
+        text
     }
 }
 

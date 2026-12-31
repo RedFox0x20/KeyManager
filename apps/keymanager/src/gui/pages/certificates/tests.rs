@@ -535,6 +535,7 @@ fn dns_records_are_shown_and_awaited() {
 }
 
 /// Chooses a program that changes the DNS records, and starts the order.
+#[cfg(unix)]
 fn order_with_hook(window: &mut Window, program: &str) {
     window
         .harness
