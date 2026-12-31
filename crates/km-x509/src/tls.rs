@@ -431,6 +431,18 @@ fn system_trust(
                     Trust::Refused("it is not valid yet".to_owned())
                 }
                 CertificateError::Revoked => Trust::Refused("it was revoked".to_owned()),
+                // Not a fault of the certificate: macOS does not know these keys yet.
+                CertificateError::Other(_)
+                    if cfg!(target_os = "macos")
+                        && let Some(new) =
+                            chain.iter().find(|c| c.algorithm.starts_with("ML-DSA")) =>
+                {
+                    return Err(format!(
+                        "This system cannot check certificates with {} keys, so nobody vouches \
+                         for this one. If you know its authority, name it with `--ca`.",
+                        new.algorithm
+                    ));
+                }
                 other => Trust::Refused(other.to_string()),
             },
             Err(error) => Trust::Refused(error.to_string()),
