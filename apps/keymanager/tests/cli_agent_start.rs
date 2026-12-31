@@ -577,6 +577,12 @@ fn gnupg_learns_about_changes_of_a_key() {
         assert_eq!(validity(), (state.to_owned(), ends, subkeys), "{change}");
         assert!(!ok("agent gnupg setup").contains("Changed key"), "{change}");
     }
+    let undone = ok("agent gnupg undo");
+    assert!(
+        undone.contains("disable --now keymanager-agent-gnupg.socket"),
+        "{undone}"
+    );
+    assert!(undone.contains("enable --now gpg-agent.socket"), "{undone}");
 }
 
 #[test]

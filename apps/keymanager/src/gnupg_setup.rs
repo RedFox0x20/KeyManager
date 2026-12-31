@@ -183,6 +183,26 @@ systemctl --user disable --now gpg-agent.socket gpg-agent-extra.socket \\
     gpg-agent-ssh.socket gpg-agent-browser.socket gpg-agent.service
 gpgconf --kill gpg-agent";
 
+/// The same for the sockets that systemd opens for our agent.
+const TURN_OFF_OURS: &str = "\
+systemctl --user disable --now keymanager-agent-gnupg.socket \\
+    keymanager-agent-gnupg-extra.socket";
+
+/// How to give GnuPG its own agent back.
+const TURN_ON: &str = "\
+systemctl --user enable --now gpg-agent.socket gpg-agent-extra.socket \\
+    gpg-agent-ssh.socket gpg-agent-browser.socket";
+
+/// What the user has to do after [`set`] turned the setting off.
+pub fn undo_steps() -> String {
+    format!(
+        "Start the agent again, so that it leaves GnuPG alone. If systemd opens the sockets for \
+         it, turn them off first, or it goes on:\n\n{TURN_OFF_OURS}\n{RESTART}\n\nIf you turned \
+         the agent of GnuPG off, turn it on again. With systemd:\n\n{TURN_ON}\n\nThe public keys \
+         stay in GnuPG."
+    )
+}
+
 /// How to start ours again.
 pub const RESTART: &str = "keymanager agent stop && keymanager agent start";
 

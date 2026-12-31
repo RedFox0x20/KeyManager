@@ -688,11 +688,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Gnupg(GnupgCommand::Undo) => {
             gnupg_setup::set(&cx.paths, false)?;
             record(&cx.paths, "Left GnuPG to its own agent", "");
-            cx.message(&format!(
-                "Saved. It takes effect when the agent starts the next time:\n\n{}\n\nTurn the \
-                 agent of GnuPG on again if you turned it off. The public keys stay in GnuPG.",
-                gnupg_setup::RESTART
-            ));
+            cx.message(&format!("Saved. {}", gnupg_setup::undo_steps()));
         }
         Command::Env => print_env(&socket, cx)?,
         #[cfg(feature = "gui")]
