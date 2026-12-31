@@ -437,7 +437,7 @@ fn list(keys: &KeyStore, cx: &Context) -> Result<()> {
 fn generate(args: &Generate, keys: &KeyStore, cx: &Context) -> Result<()> {
     // Checked before asking for a passphrase twice.
     km_pgp::key::check_user_id(&args.name)?;
-    let algorithm = super::algorithm(args.algorithm, new_keys::pgp, cx)?;
+    let algorithm = super::algorithm(args.algorithm, new_keys::pgp, new_keys::pgp_warning, cx)?;
     let secret = if args.no_passphrase {
         None
     } else {

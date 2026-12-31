@@ -144,10 +144,16 @@ impl App {
     /// Writes changed settings, once the user has finished the change, and takes
     /// over what other processes changed.
     fn sync_settings(&mut self, ui: &Ui) {
-        self.outdated |= ui.input(|input| {
+        let came_back = ui.input(|input| {
             let focus = |event: &Event| matches!(event, Event::WindowFocused(true));
             input.events.iter().any(focus)
         });
+        if came_back {
+            self.outdated = true;
+            // The user may have installed another version of a program meanwhile.
+            let context = ui.ctx().clone();
+            crate::new_keys::refresh(false, move || context.request_repaint());
+        }
         if self.is_changing(ui) {
             return;
         }
@@ -630,6 +636,40 @@ mod tests {
         harness.run_steps(2);
         harness.get_by_label(label).type_text(text);
         harness.run_steps(2);
+    }
+
+    #[test]
+    fn key_that_openssh_cannot_use_has_a_warning_until_openssh_changes() {
+        let openssh = |keys: &str| {
+            let support = km_platform::tools::SshSupport::parse(keys, "");
+            crate::new_keys::SAMPLE.set(Some(support));
+        };
+        let warning = "Your OpenSSH cannot use this kind of key. It needs version 10.6 or newer.";
+        openssh("ssh-ed25519\nssh-mldsa44-ed25519@openssh.com");
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        harness.state_mut().content.shared.settings.defaults.ssh = Some(SshAlgorithm::default());
+        open(&mut harness, Page::SshKeys);
+        harness.get_by_label_contains("New key").click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label(warning).is_some());
+        harness.get_by_label("Algorithm").click();
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label("ML-DSA-44 + Ed25519 (not supported here)")
+                .is_some()
+        );
+        // An upgrade, while the form stays open.
+        openssh("ssh-ed25519\nssh-mldsa44-ed25519");
+        harness.run_steps(3);
+        assert!(harness.query_by_label(warning).is_none());
+        assert!(
+            harness
+                .query_by_label("ML-DSA-44 + Ed25519 (not supported here)")
+                .is_none()
+        );
+        crate::new_keys::SAMPLE.set(None);
     }
 
     #[test]

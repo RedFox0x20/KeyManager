@@ -406,7 +406,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Generate(args) => {
             // Checked before asking for a passphrase twice.
             store::check_new_name(&args.name)?;
-            let algorithm = super::algorithm(args.algorithm, new_keys::ssh, cx)?;
+            let algorithm =
+                super::algorithm(args.algorithm, new_keys::ssh, new_keys::ssh_warning, cx)?;
             let secret = if args.no_passphrase {
                 None
             } else {

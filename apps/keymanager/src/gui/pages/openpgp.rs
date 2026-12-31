@@ -9,10 +9,10 @@ use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, vie
 use crate::gui::commands::Intent;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, badge, buttons, callout, card, columns, description,
-    dialog as dialog_window, field_width, item_title, labelled, loaded, page_header,
-    primary_button, search_field, secret_text, section_gap, strength_badge, symbol_button,
-    text_field,
+    Action, NewPassphrase, SecretInput, algorithm_label, algorithm_warning, badge, buttons,
+    callout, card, columns, description, dialog as dialog_window, field_width, item_title,
+    labelled, loaded, page_header, primary_button, search_field, secret_text, section_gap,
+    strength_badge, symbol_button, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
@@ -741,7 +741,8 @@ fn create(ui: &mut Ui, form: &mut CreateForm, places: &Places) -> Action {
         let field = field.selected_text(form.profile.label());
         let field = field.width(field_width(ui)).show_ui(ui, |ui| {
             for profile in PgpProfile::ALL {
-                ui.selectable_value(&mut form.profile, *profile, profile.label());
+                let label = algorithm_label(profile.label(), new_keys::pgp_warning(*profile));
+                ui.selectable_value(&mut form.profile, *profile, label);
             }
         });
         field.response
@@ -755,6 +756,7 @@ fn create(ui: &mut Ui, form: &mut CreateForm, places: &Places) -> Action {
     if let Some(why) = form.suggested.why(&form.profile).filter(|_| classical) {
         description(ui, why);
     }
+    algorithm_warning(ui, new_keys::pgp_warning(form.profile));
     text_field(ui, "Expires", &mut form.expires, "3y, 90d, never or a date");
     form.passphrase.show(ui);
     let problem = form.problem();

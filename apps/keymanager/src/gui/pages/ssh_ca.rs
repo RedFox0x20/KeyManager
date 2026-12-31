@@ -11,9 +11,10 @@ use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, vie
 use crate::gui::commands::{Intent, Request as Started};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, buttons, callout, card, columns, description,
-    dialog as dialog_window, field_width, item_title, labelled, loaded, page_header,
-    primary_button, search_field, section_gap, strength_badge, symbol_button, text_field,
+    Action, NewPassphrase, SecretInput, algorithm_label, algorithm_warning, buttons, callout, card,
+    columns, description, dialog as dialog_window, field_width, item_title, labelled, loaded,
+    page_header, primary_button, search_field, section_gap, strength_badge, symbol_button,
+    text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::health::ends_soon;
@@ -885,7 +886,9 @@ fn create(
             .width(field_width(ui))
             .show_ui(ui, |ui| {
                 for choice in SshAlgorithm::ALL {
-                    ui.selectable_value(algorithm, *choice, choice.label());
+                    let warning = new_keys::ssh_authority_warning(*choice);
+                    let label = algorithm_label(choice.label(), warning);
+                    ui.selectable_value(algorithm, *choice, label);
                 }
             })
             .response
@@ -899,6 +902,7 @@ fn create(
             description(ui, why);
         }
     });
+    algorithm_warning(ui, new_keys::ssh_authority_warning(*algorithm));
     passphrase.show(ui);
     let problem = if name.is_empty() {
         Some("Enter a name.".to_owned())

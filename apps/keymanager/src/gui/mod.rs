@@ -27,7 +27,7 @@ pub fn run(paths: Paths) -> Result<()> {
         bail!("no graphical display is available; see `keymanager --help` for commands");
     }
     km_platform::fs::create_private_dir(paths.data())?;
-    crate::new_keys::prepare();
+    crate::new_keys::refresh(false, || ());
 
     // A broken settings file must not lock the user out of the application, but
     // they need to know why their settings are missing.

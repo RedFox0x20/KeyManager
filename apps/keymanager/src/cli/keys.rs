@@ -238,7 +238,7 @@ struct Work<'a> {
 /// Creates the successor, or finds it, and returns its passphrase if known.
 fn begin(args: &Rotate, cx: &Context) -> Result<(Rotation, Option<SecretString>)> {
     let keys = KeyStore::new(cx.paths.ssh());
-    let algorithm = super::algorithm(args.algorithm, new_keys::ssh, cx)?;
+    let algorithm = super::algorithm(args.algorithm, new_keys::ssh, new_keys::ssh_warning, cx)?;
     keys.get(&args.name)?;
     let existing = keys.list()?;
     let name = match &args.to {
