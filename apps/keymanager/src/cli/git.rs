@@ -18,6 +18,9 @@ pub enum Command {
     /// Show how git signs now
     Status(Place),
     /// Make git sign all commits and tags; only shows the change without --save
+    ///
+    /// With an SSH key, git also gets `km-gpg` to check commits that others signed
+    /// with OpenPGP, unless you chose another program for that.
     Setup {
         /// Sign with this SSH key from ~/.ssh
         #[arg(long, value_name = "NAME", conflicts_with = "key")]

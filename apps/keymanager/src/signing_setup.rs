@@ -127,7 +127,9 @@ pub fn plan_ssh(paths: &Paths, scope: &Scope, name: &str) -> Result<Plan> {
         public_key: key.public_key,
     };
     let signers = allowed_signers_file(paths);
-    Ok(git(paths).plan(scope, &key, None, &signers)?)
+    // Without this program, OpenPGP signatures are checked as before.
+    let program = signing_program(GPG_PROGRAM).ok();
+    Ok(git(paths).plan(scope, &key, program.as_deref(), &signers)?)
 }
 
 /// Plans to sign with one of the application's OpenPGP keys.

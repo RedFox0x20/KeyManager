@@ -279,6 +279,8 @@ fn setup_with_an_ssh_key_changes_nothing_before_it_is_saved() {
     home.ok("git test");
     let list = std::fs::read_to_string(&signers).unwrap();
     assert!(list.starts_with("\"me@example.org\" namespaces=\"git\" ssh-ed25519 "));
+    // So that OpenPGP commits of contacts can be checked too.
+    assert_eq!(home.git("config --global gpg.program").trim(), "km-gpg");
     // Doing it again finds nothing to do.
     let plan = home.json("git setup --ssh-key id --save");
     assert_eq!(plan["changes"], Value::Array(Vec::new()));
