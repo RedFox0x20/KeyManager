@@ -158,6 +158,18 @@ impl Content {
     }
 }
 
+/// Renews a certificate with the authority that issued it.
+pub struct RenewForm {
+    name: String,
+    authority: String,
+    /// What the old one says. The expiry is not set yet.
+    template: Template,
+    expires: String,
+    algorithm: CertAlgorithm,
+    passphrase: NewPassphrase,
+    unlock: Unlock,
+}
+
 /// The request that was read, and what it says.
 type ReadRequest = Task<Result<(Vec<u8>, Box<RequestInfo>), String>>;
 
@@ -170,6 +182,11 @@ pub enum Dialog {
         work: Option<ReadRequest>,
     },
     Import(Box<ImportForm>),
+    Renew(Box<RenewForm>),
+    Passphrase {
+        name: String,
+        change: parts::PassphraseChange,
+    },
     Revoke {
         name: String,
         chain: String,
@@ -283,6 +300,31 @@ impl Dialog {
         }))
     }
 
+    pub fn renew(
+        stored: &Stored,
+        authority: &Stored,
+        template: Template,
+        algorithm: CertAlgorithm,
+    ) -> Self {
+        Self::Renew(Box::new(RenewForm {
+            name: stored.entry.name.clone(),
+            authority: authority.entry.name.clone(),
+            template,
+            expires: LIFETIME.to_owned(),
+            algorithm,
+            passphrase: NewPassphrase::default(),
+            unlock: Unlock::new(authority),
+        }))
+    }
+
+    pub fn change_passphrase(stored: &Stored) -> Self {
+        let is_locked = stored.entry.private == PrivatePart::Encrypted;
+        Self::Passphrase {
+            name: stored.entry.name.clone(),
+            change: parts::PassphraseChange::new(is_locked),
+        }
+    }
+
     pub fn revoke(stored: &Stored, authority: &Stored) -> Self {
         Self::Revoke {
             name: stored.entry.name.clone(),
@@ -344,6 +386,8 @@ impl Dialog {
                 Err(action) => action,
             },
             Self::Import(form) => form.show(ui, shared, places),
+            Self::Renew(form) => form.show(ui, places),
+            Self::Passphrase { name, change } => change_passphrase(ui, name, change, places),
             Self::Revoke {
                 name,
                 chain,
@@ -409,6 +453,14 @@ pub fn choose_algorithm(ui: &mut Ui, chosen: &mut CertAlgorithm, choices: &[Cert
         strength_badge(ui, chosen.strength());
         description(ui, chosen.note());
     });
+}
+
+/// The kinds of keys that are possible. `issued_for` tells what a certificate from an
+/// authority is used for.
+fn possible_algorithms(issued_for: Option<&[Usage]>) -> Vec<CertAlgorithm> {
+    let all = CertAlgorithm::ALL.iter().copied();
+    all.filter(|algorithm| kem::check(*algorithm, issued_for).is_ok())
+        .collect()
 }
 
 /// Tells when the authority ends earlier than the user asked for.
@@ -577,11 +629,7 @@ impl Form {
     fn show_algorithm(&mut self, ui: &mut Ui) {
         let is_issued = matches!(self.purpose, Purpose::Certificate) && self.issuer.is_some();
         let issued_for = is_issued.then_some(&self.usages[..]);
-        let choices: Vec<_> = CertAlgorithm::ALL
-            .iter()
-            .copied()
-            .filter(|algorithm| kem::check(*algorithm, issued_for).is_ok())
-            .collect();
+        let choices = possible_algorithms(issued_for);
         if !choices.contains(&self.algorithm) {
             // The use or the issuer was changed.
             self.algorithm = CertAlgorithm::default();
@@ -919,6 +967,109 @@ impl ImportForm {
                 None => done,
             })
         })
+    }
+}
+
+impl RenewForm {
+    /// Explains why the form cannot be submitted yet.
+    fn problem(&self) -> Option<String> {
+        let end = last_second(&self.expires).err();
+        end.map(|error| format!("Expiry: {error}."))
+            .or_else(|| self.unlock.problem())
+            .or_else(|| self.passphrase.problem().map(str::to_owned))
+    }
+
+    fn show(&mut self, ui: &mut Ui, places: &Places) -> Action {
+        ui.heading(format!("Renew {}", self.name));
+        scrolling(ui, |ui| {
+            let names: Vec<_> = self
+                .template
+                .names
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            let usages: Vec<_> = self
+                .template
+                .usages
+                .iter()
+                .map(|usage| usage.label())
+                .collect();
+            let parts = [
+                ("Valid for", names.join(", ")),
+                ("Used for", usages.join(", ")),
+                ("Signed by", self.authority.clone()),
+            ];
+            show_parts(ui, "renewal", &parts);
+            description(ui, "It gets a new key, and replaces the old certificate.");
+            text_field(ui, "Expires", &mut self.expires, "1y, 90d or a date");
+            let choices = possible_algorithms(Some(&self.template.usages));
+            if !choices.contains(&self.algorithm) {
+                self.algorithm = CertAlgorithm::default();
+            }
+            choose_algorithm(ui, &mut self.algorithm, &choices);
+            self.passphrase.show(ui);
+            self.unlock.show(ui);
+        });
+        let problem = self.problem();
+        if let Some(problem) = &problem
+            && ui.is_enabled()
+        {
+            description(ui, printable(problem));
+        }
+        match buttons(ui, "Renew", problem.is_none()) {
+            (true, _) => Action::Close,
+            (_, true) => self.submit(ui, places),
+            _ => Action::None,
+        }
+    }
+
+    fn submit(&mut self, ui: &Ui, places: &Places) -> Action {
+        let Ok(end) = last_second(&self.expires) else {
+            return Action::None;
+        };
+        let mut template = self.template.clone();
+        template.not_after = end;
+        let (name, authority) = (self.name.clone(), self.authority.clone());
+        let (algorithm, passphrase) = (self.algorithm, self.passphrase.take());
+        let unlock = self.unlock.take();
+        let subject = name.clone();
+        places.run(ui, "Renewed a certificate", subject, move |store| {
+            let issuer = manage::open_authority(store, &authority, unlock.as_ref())?;
+            let key = NewKey {
+                name: &name,
+                algorithm,
+                passphrase: passphrase.as_ref(),
+            };
+            let (signed, kept) = manage::replace_certificate(store, &key, &issuer, &template)?;
+            let kept = kept.map(|kept| {
+                format!(
+                    " The old key is stored as {kept}, because messages that were encrypted for \
+                     it need it."
+                )
+            });
+            let (end, kept) = (lifetime_note(&signed), kept.unwrap_or_default());
+            Ok(format!("Renewed {name}.{end}{kept}"))
+        })
+    }
+}
+
+fn change_passphrase(
+    ui: &mut Ui,
+    name: &str,
+    change: &mut parts::PassphraseChange,
+    places: &Places,
+) -> Action {
+    match change.show(ui, name) {
+        (true, _) => Action::Close,
+        (_, true) => {
+            let name = name.to_owned();
+            let [old, new] = change.take();
+            places.run(ui, "Changed a passphrase", name.clone(), move |store| {
+                store.change_passphrase(&name, old.as_ref(), new.as_ref())?;
+                Ok(parts::passphrase_changed(&name, new.is_some()))
+            })
+        }
+        _ => Action::None,
     }
 }
 

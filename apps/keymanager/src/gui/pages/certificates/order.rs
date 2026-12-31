@@ -7,8 +7,8 @@ use crate::certificates::client;
 use crate::gui::pages::{Shared, parts::FileField};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    NewPassphrase, SecretInput, callout, card, columns, description, field_width, item_title,
-    labelled, primary_button, section_gap, text_field,
+    NewPassphrase, SecretInput, announced_callout, card, columns, description, field_width,
+    item_title, labelled, primary_button, section_gap, text_field,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
@@ -16,7 +16,7 @@ use anyhow::{Context as _, Result};
 use egui::{ComboBox, RichText, TextEdit, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::CertAlgorithm;
-use km_x509::acme::{self, DnsRecord, Method, Observer, Server, Settings};
+use km_x509::acme::{self, DnsRecord, Method, Observer, Server, Settings, Stop};
 use km_x509::manage::Stored;
 use km_x509::store::{PrivatePart, check_name};
 use secrecy::SecretString;
@@ -27,6 +27,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 pub enum Progress {
     Open,
     Closed,
+    /// It ended without success. The user can try again.
+    Failed,
     /// The certificate with this name is stored.
     Finished(String),
 }
@@ -137,6 +139,8 @@ struct Running {
     events: Receiver<Event>,
     /// Tells whether the records are in place. Dropping it ends the wait.
     answers: Sender<bool>,
+    stop: Stop,
+    is_cancelled: bool,
     work: Option<Task<Result<()>>>,
 }
 
@@ -189,6 +193,8 @@ pub struct Order {
     step: Step,
     /// Why the last attempt failed.
     failure: Option<String>,
+    /// What was said during the last attempt. It can tell what stayed behind.
+    notes: Vec<String>,
 }
 
 impl Form {
@@ -408,8 +414,10 @@ impl Running {
         ui: &Ui,
         name: String,
         host: String,
-        work: impl FnOnce(&mut Reporter) -> Result<()> + Send + 'static,
+        work: impl FnOnce(Stop, &mut Reporter) -> Result<()> + Send + 'static,
     ) -> Step {
+        let stop = Stop::default();
+        let stopped = stop.clone();
         let (event_sender, events) = channel();
         let (answers, answer_receiver) = channel();
         let mut reporter = Reporter {
@@ -424,28 +432,19 @@ impl Running {
             records: Vec::new(),
             events,
             answers,
-            work: Some(Task::action(ui.ctx(), move || work(&mut reporter))),
+            stop,
+            is_cancelled: false,
+            work: Some(Task::action(ui.ctx(), move || work(stopped, &mut reporter))),
         })
     }
 
     /// Returns the result once there is one.
-    fn show(&mut self, ui: &mut Ui, shared: &mut Shared) -> Option<Result<(), String>> {
+    fn collect(&mut self) -> Option<Result<(), String>> {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Note(text) => self.notes.push(text),
                 Event::Records(records) => self.records = records,
             }
-        }
-        for note in &self.notes {
-            ui.label(printable(note));
-        }
-        if self.records.is_empty() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(format!("Working with {}", printable(&self.host)));
-            });
-        } else {
-            self.show_records(ui, shared);
         }
         let work = self.work.as_mut()?;
         work.poll();
@@ -456,6 +455,37 @@ impl Running {
             Task::Done(result) => result.map_err(|error| format!("{error:#}")),
             _ => Err("The operation failed unexpectedly.".to_owned()),
         })
+    }
+
+    fn cancel(&mut self) {
+        self.is_cancelled = true;
+        self.stop.stop();
+        // The work has ended if nobody waits for this.
+        let _ = self.answers.send(false);
+        self.records.clear();
+    }
+
+    fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
+        for note in &self.notes {
+            ui.label(printable(note));
+        }
+        if self.records.is_empty() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                if self.is_cancelled {
+                    ui.label("Cancelling, and cleaning up");
+                } else {
+                    ui.label(format!("Working with {}", printable(&self.host)));
+                }
+            });
+            section_gap(ui);
+            let button = egui::Button::new("Cancel");
+            if ui.add_enabled(!self.is_cancelled, button).clicked() {
+                self.cancel();
+            }
+        } else {
+            self.show_records(ui, shared);
+        }
     }
 
     fn show_records(&mut self, ui: &mut Ui, shared: &mut Shared) {
@@ -481,11 +511,11 @@ impl Running {
             "It can take some minutes until all name servers know them.",
         );
         ui.horizontal(|ui| {
-            let give_up = ui.button("Give up").clicked();
-            let ready = primary_button(ui, "The records are in place", true);
-            if give_up || ready {
-                // The work has ended if nobody waits for this.
-                let _ = self.answers.send(ready);
+            if ui.button("Cancel").clicked() {
+                self.cancel();
+            }
+            if primary_button(ui, "The records are in place", true) {
+                let _ = self.answers.send(true);
                 self.records.clear();
             }
         });
@@ -506,6 +536,7 @@ impl Order {
             purpose,
             step: Step::Start,
             failure: None,
+            notes: Vec::new(),
         }
     }
 
@@ -518,7 +549,10 @@ impl Order {
         };
         card(ui, &title, |ui| {
             if let Some(failure) = &self.failure {
-                callout(ui, Tone::Error, &printable(failure));
+                announced_callout(ui, Tone::Error, &printable(failure));
+                for note in &self.notes {
+                    description(ui, printable(note));
+                }
             }
             match &self.step {
                 Step::Start | Step::Asking(_) => self.show_start(ui, shared, places),
@@ -526,6 +560,27 @@ impl Order {
                 Step::Running(_) => self.show_running(ui, shared),
             }
         })
+    }
+
+    /// Takes the result of work that has ended, also while another page is open.
+    pub fn collect(&mut self, shared: &mut Shared) -> Progress {
+        let Step::Running(running) = &mut self.step else {
+            return Progress::Open;
+        };
+        match running.collect() {
+            None => Progress::Open,
+            Some(Ok(())) => Progress::Finished(running.name.clone()),
+            Some(Err(error)) => {
+                let is_cancelled = running.is_cancelled;
+                let title = format!("{} was not ordered.", running.name);
+                self.notes = std::mem::take(&mut running.notes);
+                self.fail(&error);
+                if !is_cancelled {
+                    shared.notices.error(title);
+                }
+                Progress::Failed
+            }
+        }
     }
 
     fn fail(&mut self, error: &str) {
@@ -573,6 +628,7 @@ impl Order {
             };
             if primary_button(ui, label, problem.is_none() && !asking) {
                 self.failure = None;
+                self.notes.clear();
                 self.begin(ui, places);
             }
             if asking {
@@ -596,8 +652,12 @@ impl Order {
                 let host = host.unwrap_or_default().to_owned();
                 let passphrase = (!passphrase.is_empty()).then(|| passphrase.take());
                 let places = places.clone();
-                self.step = Running::start(ui, name.clone(), host, move |reporter| {
-                    client(&places.paths).renew(&name, passphrase.as_ref(), reporter)?;
+                self.step = Running::start(ui, name.clone(), host, move |stop, reporter| {
+                    client(&places.paths).stopped_by(stop).renew(
+                        &name,
+                        passphrase.as_ref(),
+                        reporter,
+                    )?;
                     activity::record(&places.paths, "Renewed a certificate", &name);
                     Ok(())
                 });
@@ -681,9 +741,9 @@ impl Order {
         let places = places.clone();
         let host = prepared.settings.server.host().to_owned();
         let name = prepared.name.clone();
-        self.step = Running::start(ui, name, host, move |reporter| {
+        self.step = Running::start(ui, name, host, move |stop, reporter| {
             let Prepared { name, settings } = prepared;
-            let client = client(&places.paths);
+            let client = client(&places.paths).stopped_by(stop);
             if accept {
                 client.accept_terms(&settings.server, &contact)?;
             }
@@ -697,14 +757,8 @@ impl Order {
         let Step::Running(running) = &mut self.step else {
             return Progress::Open;
         };
-        match running.show(ui, shared) {
-            None => Progress::Open,
-            Some(Ok(())) => Progress::Finished(running.name.clone()),
-            Some(Err(error)) => {
-                self.fail(&error);
-                Progress::Open
-            }
-        }
+        running.show(ui, shared);
+        Progress::Open
     }
 }
 

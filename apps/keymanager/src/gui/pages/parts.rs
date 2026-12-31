@@ -286,6 +286,11 @@ impl<T: Send + 'static> Reading<T> {
         self.last.as_ref()?.as_ref().ok().cloned()
     }
 
+    /// Whether nothing changed since it was read.
+    pub const fn is_current(&self) -> bool {
+        self.is_current
+    }
+
     fn finish(&mut self, result: Result<Arc<T>, String>) {
         self.last = Some(result);
         self.is_current = true;
