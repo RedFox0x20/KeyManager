@@ -16,6 +16,8 @@ All changes that users can notice. The format is that of
 - If you sign with SSH, git also checks commits that others signed with OpenPGP.
 - `keymanager agent gnupg setup` brings changed keys to GnuPG, for example with a new end date.
 - `keymanager keys rotate` warns if git signs with the old key, and names the command to change it.
+- `keymanager backup restore --in-place --all` restores everything to its place.
+- When you remove a contact, the program says if git still accepts their keys.
 
 ### Changed
 
@@ -52,6 +54,10 @@ All changes that users can notice. The format is that of
 - Certificates with a mail address are accepted if their authority may vouch for that address,
   also after it has changed its key.
 - An outdated revocation list is reported even if another authority has the same name.
+- Backups made on macOS restore the settings on other systems, and the other way round.
+- A private key that a restore replaces is kept as a copy.
+- The warning about a different key looks at all names on the key.
+- The activity log no longer loses an entry after one that was interrupted.
 
 ### Security
 
@@ -83,4 +89,7 @@ All changes that users can notice. The format is that of
 - `tls check` never shows a server as trusted if it relies on an authority that you do not trust.
 - An empty list of the authorities that you do not trust is reported as damaged.
 - Messages with very many or very long certificates no longer keep the program busy.
+- Restoring an older backup no longer undoes what you revoked, distrusted or rejected since. This
+  also applies to OpenPGP keys that you revoked and then deleted, and to importing them again.
+- After a restore, a new revocation list gets a higher number than all earlier ones.
 - The library that tells the agent about the locked screen has no known vulnerabilities any more.
