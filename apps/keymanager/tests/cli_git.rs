@@ -287,6 +287,24 @@ fn setup_with_an_ssh_key_changes_nothing_before_it_is_saved() {
 }
 
 #[test]
+fn place_of_an_appimage_is_not_saved() {
+    if !have_tools(&["git"]) {
+        return;
+    }
+    let home = Home::new();
+    home.ok("pgp generate Me --no-passphrase");
+    let mut setup = home.command("git setup --save");
+    // Such an image is somewhere else at the next start.
+    setup.env("APPDIR", program().parent().unwrap());
+    setup.env("APPIMAGE", "/home/me/Key Manager.AppImage");
+    let refused = setup.output().unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    let expected = "ln -s '/home/me/Key Manager.AppImage' ~/.local/bin/km-gpg";
+    assert!(error(&refused).contains(expected), "{refused:?}");
+    assert!(!home.git("config --global --list").contains("gpg."));
+}
+
+#[test]
 fn repository_uses_the_list_of_its_team() {
     if !have_tools(&["git", "ssh-keygen"]) {
         return;

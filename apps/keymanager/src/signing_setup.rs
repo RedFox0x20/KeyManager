@@ -1,7 +1,8 @@
 //! What the command line and the graphical interface have in common when they
 //! set up git and the agent.
 
-use crate::messages::{allowed_signers_file, printable};
+use crate::messages::{allowed_signers_file, printable, shell_quote};
+use crate::program;
 use anyhow::{Context as _, Result, bail};
 use km_agent::client::{HeldKey, OtherAgent, Status};
 use km_agent::git::{self, GPG_PROGRAM, GPGSM_PROGRAM, Git, Plan, Scope};
@@ -14,19 +15,55 @@ use km_platform::tools::find_program;
 use km_ssh::store::KeyStore as SshKeyStore;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
 /// The command for git to make signatures with one of our programs.
 fn signing_program(name: &str) -> Result<String> {
-    if find_program(name).is_some() {
+    let image = std::env::var_os("APPDIR").filter(|folder| !folder.is_empty());
+    let image = image.map(PathBuf::from);
+    choose_program(name, find_program(name), program::path()?, image.as_deref())
+}
+
+/// `found` is the program in the search path, `own` this one, and `image` the place
+/// of an `AppImage` that runs now.
+fn choose_program(
+    name: &str,
+    found: Option<PathBuf>,
+    own: &Path,
+    image: Option<&Path>,
+) -> Result<String> {
+    // Each start puts the image into another folder, which is gone afterwards.
+    let is_temporary = |file: &Path| {
+        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        image.is_some_and(|image| real(file).starts_with(real(image)))
+    };
+    if found.is_some_and(|file| !is_temporary(&file)) {
         // Stays right when an update moves the program.
         return Ok(name.to_owned());
     }
-    let name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    let file = std::env::current_exe()?.with_file_name(name);
-    if !file.is_file() {
+    let file_name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    // On macOS, the path can be a link that somebody made only for this program.
+    let real = own.canonicalize();
+    let places = std::iter::once(own).chain(real.as_deref().ok());
+    let file = places
+        .map(|own| own.with_file_name(&file_name))
+        .find(|file| file.is_file());
+    let Some(file) = file else {
         bail!(
-            "{} is missing; it belongs next to this program",
-            file.display()
+            "{file_name} is missing; it belongs next to {}",
+            own.display()
+        );
+    };
+    if is_temporary(&file) {
+        let image = std::env::var_os("APPIMAGE").map(PathBuf::from);
+        let image = image.map_or_else(
+            || "KeyManager.AppImage".to_owned(),
+            |image| shell_quote(&image.display().to_string()),
+        );
+        bail!(
+            "git needs the command {name}, and an AppImage has no fixed place for it. Make a link \
+             with this name to the AppImage, in a folder of your search path, and try again:\n\n\
+             ln -s {image} ~/.local/bin/{name}"
         );
     }
     Ok(file.display().to_string())
@@ -82,7 +119,7 @@ pub fn plan_ssh(paths: &Paths, scope: &Scope, name: &str) -> Result<Plan> {
     let key = SshKeyStore::new(paths.ssh()).get(name)?;
     let mut file = key.path.into_os_string();
     file.push(".pub");
-    if !std::path::Path::new(&file).is_file() {
+    if !Path::new(&file).is_file() {
         bail!("{} is missing", file.display());
     }
     let key = git::Key::Ssh {
@@ -201,4 +238,50 @@ fn describe_policy(policy: &Policy) -> String {
         let _ = write!(text, ", {} left", crate::dates::span(left));
     }
     text
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn place_that_disappears_is_not_given_to_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("mount/usr/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("km-gpg"), "").unwrap();
+        let (own, image) = (bin.join("keymanager"), dir.path().join("mount"));
+        std::fs::write(&own, "").unwrap();
+        let inside = || Some(bin.join("km-gpg"));
+        for found in [None, inside()] {
+            let error = choose_program("km-gpg", found, &own, Some(&image)).unwrap_err();
+            let text = error.to_string();
+            assert!(
+                text.contains("ln -s ") && text.contains("/km-gpg"),
+                "{text}"
+            );
+        }
+        // The user made the link already.
+        let link = dir.path().join("km-gpg");
+        std::fs::write(&link, "").unwrap();
+        let chosen = choose_program("km-gpg", Some(link), &own, Some(&image));
+        assert_eq!(chosen.unwrap(), "km-gpg");
+        // Another program runs from an image, such as a terminal.
+        let other = dir.path().join("other");
+        let chosen = choose_program("km-gpg", None, &own, Some(&other)).unwrap();
+        assert_eq!(Path::new(&chosen), bin.join("km-gpg"));
+    }
+
+    #[test]
+    fn companion_is_found_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("application");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(bin.join("keymanager"), "").unwrap();
+        std::fs::write(bin.join("km-gpg"), "").unwrap();
+        let link = dir.path().join("keymanager");
+        std::os::unix::fs::symlink(bin.join("keymanager"), &link).unwrap();
+        let chosen = choose_program("km-gpg", None, &link, None).unwrap();
+        assert!(Path::new(&chosen).is_file(), "{chosen}");
+    }
 }
