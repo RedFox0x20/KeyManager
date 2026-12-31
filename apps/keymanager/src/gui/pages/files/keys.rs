@@ -5,11 +5,11 @@ use crate::contacts::{Advice, open_book};
 use crate::files::{age_keys, minisign_keys};
 use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::pages::Shared;
-use crate::gui::pages::parts::{FileField, danger_button};
+use crate::gui::pages::parts::{FileField, Reading, danger_button};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     NewPassphrase, SecretInput, badge, buttons, callout, card, delete_buttons, description,
-    item_title, labelled, loaded, strength_badge, text_field,
+    item_title, labelled, strength_badge, text_field,
 };
 use crate::gui::worker::Task;
 use anyhow::{Context as _, Result, ensure};
@@ -20,6 +20,7 @@ use km_files::{PrivatePart, age, check_name, identities, minisign};
 use km_platform::paths::Paths;
 use secrecy::SecretString;
 use std::path::Path;
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 /// Which keys a list shows.
@@ -235,21 +236,21 @@ enum Dialog {
 
 pub struct Keys {
     kind: Kind,
-    list: Option<Task<Result<Vec<Key>, String>>>,
+    list: Reading<Vec<Key>>,
     dialogs: Dialogs<Dialog>,
 }
 
 impl Keys {
-    pub const fn new(kind: Kind) -> Self {
+    pub fn new(kind: Kind) -> Self {
         Self {
             kind,
-            list: None,
+            list: Reading::default(),
             dialogs: Dialogs::new(),
         }
     }
 
     pub fn refresh(&mut self) {
-        self.list = None;
+        self.list.refresh();
     }
 
     /// Asks for the name of a key to import.
@@ -265,22 +266,27 @@ impl Keys {
         });
     }
 
-    pub fn collect(&mut self, shared: &mut Shared) {
-        if self.dialogs.collect(&mut shared.notices) {
-            self.list = None;
+    #[cfg(test)]
+    pub fn has(&self, name: &str) -> bool {
+        let keys = self.list.last();
+        keys.is_some_and(|keys| keys.iter().any(|key| key.name == name))
+    }
+
+    /// Returns whether the keys may have changed.
+    pub fn collect(&mut self, shared: &mut Shared) -> bool {
+        let is_changed = self.dialogs.collect(&mut shared.notices);
+        if is_changed {
+            self.refresh();
         }
+        is_changed
     }
 
     /// Returns the keys once they are there, and shows progress or errors.
-    pub fn load(&mut self, ui: &mut Ui, paths: &Paths) -> Option<Vec<Key>> {
+    pub fn load(&mut self, ui: &mut Ui, paths: &Paths) -> Option<Arc<Vec<Key>>> {
         let kind = self.kind;
-        let task = self.list.get_or_insert_with(|| {
-            let paths = paths.clone();
-            Task::spawn(ui.ctx(), move || {
-                kind.list(&paths).map_err(|error| format!("{error:#}"))
-            })
-        });
-        loaded(ui, task, "The keys could not be read.").cloned()
+        self.list.show(ui, paths, move |paths| {
+            kind.list(paths).map_err(|error| format!("{error:#}"))
+        })
     }
 
     /// Shows the card with all keys.
@@ -292,7 +298,7 @@ impl Keys {
                     let text = "Create a key, or import the public key of someone else.";
                     description(ui, text);
                 }
-                for key in &keys {
+                for key in keys.iter() {
                     self.row(ui, key, shared);
                     ui.separator();
                 }

@@ -30,6 +30,7 @@ use secrecy::SecretString;
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 enum Output {
@@ -46,6 +47,15 @@ enum Need {
     Password,
 }
 
+/// Everything that an encrypted text depends on, apart from the text itself.
+#[derive(Default, PartialEq, Eq)]
+struct Question {
+    /// `None` if it is for a password.
+    recipients: Option<BTreeSet<String>>,
+    /// Whether another password was typed since. The used one is forgotten.
+    has_password: bool,
+}
+
 pub struct Age {
     keys: Keys,
     input: Input,
@@ -56,6 +66,8 @@ pub struct Age {
     repeat: SecretInput,
     replace: bool,
     encrypting: Slow<Output>,
+    /// What the encrypted text is the answer to.
+    asked: (Subject, Question),
     encrypted: Option<Zeroizing<String>>,
     sealed: Input,
     need: Option<(Subject, Task<Result<Need, String>>)>,
@@ -85,6 +97,7 @@ impl Default for Age {
             repeat: SecretInput::default(),
             replace: false,
             encrypting: Slow::default(),
+            asked: Default::default(),
             encrypted: None,
             sealed: input(),
             need: None,
@@ -330,7 +343,7 @@ impl Age {
             ui.radio_value(&mut self.with_password, false, "For chosen people");
             ui.radio_value(&mut self.with_password, true, "With a password");
         });
-        let mut keys = Vec::new();
+        let mut keys = Arc::default();
         if self.with_password {
             self.password.show(ui, "Password of the new file");
             self.repeat.show(ui, "Repeat the password");
@@ -364,8 +377,21 @@ impl Age {
         if let Some(problem) = problem.filter(|_| !self.encrypting.is_running()) {
             description(ui, problem);
         }
+        if self.encrypted.is_some()
+            && !(self.input.is_about(&self.asked.0) && self.asked.1 == self.question())
+        {
+            // The text would seem to be for the new recipients.
+            self.encrypted = None;
+        }
         if let Some(text) = &self.encrypted {
             output_box(ui, "Encrypted", text, shared);
+        }
+    }
+
+    fn question(&self) -> Question {
+        Question {
+            recipients: (!self.with_password).then(|| self.recipients.clone()),
+            has_password: self.with_password && !self.password.is_empty(),
         }
     }
 
@@ -375,6 +401,8 @@ impl Age {
         let recipients = self.recipients.clone();
         let password = self.with_password.then(|| self.password.take());
         self.repeat = SecretInput::default();
+        // The password was taken out above.
+        self.asked = (self.input.subject(), self.question());
         let (source, replace) = (self.input.source(), self.replace);
         self.encrypting.start(ui, move |progress| {
             seal(&paths, &recipients, password, &source, replace, progress)
@@ -383,20 +411,26 @@ impl Age {
 
     /// Finds out what the file needs whenever the user changes it.
     fn update_need(&mut self, ui: &Ui, paths: &Paths) {
-        let subject = self.sealed.subject();
-        if self.decrypted.is_some() && self.opened != subject {
+        if !self.sealed.is_about(&self.opened) {
             // The result would seem to be about the new file.
             self.decrypted = None;
         }
         if self.sealed.is_empty() {
             self.need = None;
-        } else if self.need.as_ref().is_none_or(|(old, _)| *old != subject) {
+        } else if self
+            .need
+            .as_ref()
+            .is_none_or(|(old, _)| !self.sealed.is_about(old))
+        {
+            let subject = self.sealed.subject();
             let (paths, source) = (paths.clone(), self.sealed.source());
             let task = Task::spawn(ui.ctx(), move || {
                 find_need(&paths, &source).map_err(|error| format!("{error:#}"))
             });
             self.need = Some((subject, task));
             self.candidate = 0;
+            // It was meant for the file before.
+            self.secret = SecretInput::default();
         }
         if let Some((_, task)) = &mut self.need {
             task.poll();
@@ -427,6 +461,7 @@ impl Age {
                 if keys.len() > 1 {
                     let text = "The file does not say which key opens it. Try one after another.";
                     description(ui, text);
+                    let before = self.candidate;
                     let name = |index: usize| keys.get(index).map_or("", |(name, _)| name);
                     labelled(ui, "Decrypt with", |ui| {
                         let field = ComboBox::from_id_salt("age-key");
@@ -439,6 +474,10 @@ impl Age {
                         });
                         field.response
                     });
+                    if self.candidate != before {
+                        // It was meant for the other key.
+                        self.secret = SecretInput::default();
+                    }
                 }
                 let Some((name, locked)) = keys.get(self.candidate) else {
                     return (None, false);
@@ -487,5 +526,50 @@ impl Age {
                 self.decrypted = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::pages::Page;
+    use crate::gui::pages::testing::{open, wait};
+    use egui_kittest::kittest::Queryable;
+    use km_files::age::Algorithm;
+
+    #[test]
+    fn encrypted_text_disappears_when_the_recipients_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        for name in ["anna", "bob"] {
+            let store = crate::files::age_keys(&paths);
+            store.generate(name, Algorithm::X25519, None).unwrap();
+        }
+        let mut harness = open(Page::Files, paths);
+        wait(&mut harness, |h| h.query_by_label("bob (you)").is_some());
+        let age = &mut harness.state_mut().files.age;
+        age.input.is_file = false;
+        age.input.text.push_str("hello");
+        harness.run_steps(3);
+        harness.get_by_label("anna (you)").click();
+        harness.run_steps(3);
+        let button = egui::Role::Button;
+        harness.get_by_role_and_label(button, "Encrypt").click();
+        wait(&mut harness, |h| h.state().files.age.encrypted.is_some());
+        harness.get_by_label("bob (you)").click();
+        harness.run_steps(3);
+        assert!(harness.state().files.age.encrypted.is_none());
+    }
+
+    #[test]
+    fn passphrase_for_another_file_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = open(Page::Files, Paths::below(dir.path()));
+        harness.state_mut().files.age.sealed.file.path = "/a.age".to_owned();
+        harness.run_steps(3);
+        harness.state_mut().files.age.secret = SecretInput::typed("secret");
+        harness.state_mut().files.age.sealed.file.path = "/b.age".to_owned();
+        harness.run_steps(3);
+        assert!(harness.state().files.age.secret.is_empty());
     }
 }
