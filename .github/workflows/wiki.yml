@@ -19,7 +19,7 @@ jobs:
   publish:
     # Forks have their own wiki, or none.
     if: github.repository == 'RedFox0x20/KeyManager' && github.ref == 'refs/heads/master'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       # The wiki belongs to the contents of the repository.
