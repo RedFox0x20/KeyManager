@@ -188,6 +188,13 @@ pub fn pack(folder: &Path, output: impl Write, progress: &Progress) -> Result<()
         .map_err(Error::Output)
 }
 
+const SPARSE_REASON: &str = "files that are stored with holes are not supported";
+
+/// Whether a setting of a file says that its data has a list of holes in front.
+fn is_sparse(key: &[u8]) -> bool {
+    key.starts_with(b"GNU.sparse.")
+}
+
 /// Files that were unpacked into a private folder.
 struct Staging {
     folder: tempfile::TempDir,
@@ -198,9 +205,20 @@ struct Staging {
 impl Staging {
     fn add(&mut self, entry: &mut tar::Entry<'_, impl Read>) -> Result<(), Error> {
         let path = entry.path().map_err(Error::Archive)?.into_owned();
+        let kind = entry.header().entry_type();
         let names =
             names(&path).ok_or_else(|| refuse(&path, "this name leads out of the folder"))?;
-        let kind = entry.header().entry_type();
+        // A few bytes could claim a file that fills the disk. There is an old and a
+        // new way to write this.
+        let settings = entry.pax_extensions().map_err(Error::Archive)?;
+        let has_holes = settings
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .any(|setting| is_sparse(setting.key_bytes()));
+        if has_holes || kind.is_gnu_sparse() {
+            return Err(refuse(&path, SPARSE_REASON));
+        }
         let Some((_, parents)) = names.split_last() else {
             // The folder itself, as in archives of `tar -c .`
             return if kind.is_dir() {
@@ -217,7 +235,7 @@ impl Staging {
         if kind.is_dir() {
             fs::create_dir_all(&target).map_err(at(&target))?;
             restrict(&target, mode | 0o700)
-        } else if kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse() {
+        } else if kind.is_file() || kind.is_contiguous() {
             let mut file = File::create_new(&target).map_err(|error| {
                 if error.kind() == io::ErrorKind::AlreadyExists {
                     refuse(&path, "this name occurs twice")
@@ -525,6 +543,65 @@ mod tests {
             assert!(result.is_err(), "{name} {kind:?} {link}: {result:?}");
             assert!(is_empty(&target), "{name} {kind:?} {link}");
             assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1, "{name}");
+        }
+    }
+
+    /// An archive with one file that has these settings in front, of this kind.
+    fn with_settings(kind: EntryType, settings: &[(&str, &str)]) -> Vec<u8> {
+        let mut records = Vec::new();
+        for (key, value) in settings {
+            let rest = format!(" {key}={value}\n");
+            let mut length = rest.len();
+            while length != rest.len() + length.to_string().len() {
+                length = rest.len() + length.to_string().len();
+            }
+            records.extend_from_slice(format!("{length}{rest}").as_bytes());
+        }
+        let mut archive = Builder::new(Vec::new());
+        for (name, kind, data) in [
+            ("settings", kind, &records[..]),
+            ("photos/file", EntryType::Regular, b"data"),
+        ] {
+            let mut header = Header::new_ustar();
+            header.set_path(name).unwrap();
+            header.set_entry_type(kind);
+            header.set_mode(0o600);
+            header.set_size(data.len() as u64);
+            header.set_cksum();
+            archive.append(&header, data).unwrap();
+        }
+        archive.into_inner().unwrap()
+    }
+
+    #[test]
+    fn files_with_holes_are_refused_without_creating_them() {
+        let target = tempfile::tempdir().unwrap();
+        // The old way: a header that claims 2 GiB, with nothing behind it.
+        let mut header = Header::new_gnu();
+        header.set_path("photos/huge").unwrap();
+        header.set_entry_type(EntryType::GNUSparse);
+        header.set_mode(0o600);
+        header.set_size(0);
+        let gnu = header.as_gnu_mut().unwrap();
+        gnu.sparse[0].offset.copy_from_slice(b"20000000000\0");
+        gnu.sparse[0].numbytes.copy_from_slice(b"00000000000\0");
+        gnu.realsize.copy_from_slice(b"20000000000\0");
+        header.set_cksum();
+        let mut archive = Builder::new(Vec::new());
+        archive.append(&header, io::empty()).unwrap();
+        let old = archive.into_inner().unwrap();
+        // The new way, where a program that knows nothing of it writes the list of
+        // holes into the file.
+        let new = with_settings(
+            EntryType::XHeader,
+            &[("GNU.sparse.major", "1"), ("GNU.sparse.realsize", "9999")],
+        );
+        for archive in [old, new] {
+            let start = std::time::Instant::now();
+            let error = unpack(&archive[..], target.path(), Existing::Keep).unwrap_err();
+            assert!(error.to_string().contains("holes"), "{error}");
+            assert!(is_empty(target.path()));
+            assert!(start.elapsed() < Duration::from_secs(5));
         }
     }
 
