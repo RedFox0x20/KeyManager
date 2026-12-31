@@ -3,6 +3,7 @@
 
 use crate::{RECOVERY_TEXT, passphrase};
 use jiff::Timestamp;
+use km_core::stored::{self, StoredError};
 use km_pgp::message::{self, MessageError, Options, Sealed};
 use km_platform::batch::{Batch, BatchError};
 use km_platform::fs::{Access, Existing, Staged, TEMPORARY, WriteError};
@@ -183,6 +184,8 @@ impl Entry {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Manifest {
+    /// Checked by [`stored::read`]. Without a number it is the first one.
+    #[serde(default)]
     format: u32,
     /// In the form `2026-12-31T23:59:59Z`.
     created: String,
@@ -674,10 +677,11 @@ fn unpack(archive: Zeroizing<Vec<u8>>) -> Result<Backup, BackupError> {
     }
     let manifest = manifest
         .ok_or_else(|| BackupError::NotABackup("the list of files is missing".to_owned()))?;
-    let manifest: Manifest = serde_json::from_slice(&archive[manifest]).map_err(damaged)?;
-    if manifest.format != FORMAT {
-        return Err(BackupError::TooNew);
-    }
+    let manifest: Manifest =
+        stored::read(&archive[manifest], "format", FORMAT).map_err(|error| match error {
+            StoredError::TooNew => BackupError::TooNew,
+            StoredError::Damaged(error) => damaged(error),
+        })?;
     let mut contents = BTreeMap::new();
     for entry in &manifest.entries {
         let path = &entry.path;
@@ -1112,6 +1116,24 @@ mod tests {
             let text = problem(&[("ssh/a", kind, b"")], &["ssh/a"]);
             assert!(text.contains("neither a file nor a folder"), "{text}");
         }
+    }
+
+    #[test]
+    fn backup_of_a_newer_program_is_not_called_damaged() {
+        let open = |manifest: &str| {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut header = Header::new_gnu();
+            header.set_size(manifest.len() as u64);
+            builder
+                .append_data(&mut header, MANIFEST, manifest.as_bytes())
+                .unwrap();
+            unpack(Zeroizing::new(builder.into_inner().unwrap()))
+        };
+        // The rest may look different by then.
+        let error = open(r#"{"format":2,"files":{}}"#).err().unwrap();
+        assert!(matches!(error, BackupError::TooNew), "{error}");
+        let error = open(r#"{"format":1,"files":{}}"#).err().unwrap();
+        assert!(matches!(error, BackupError::Damaged(_)), "{error}");
     }
 
     #[test]
