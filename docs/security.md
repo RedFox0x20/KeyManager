@@ -16,6 +16,11 @@
 - Decrypted contents are written after the whole message was checked.
 - Passphrases are never arguments of a command, because other programs could see them.
 - Other programs are started with separate arguments, never through a shell.
+- A secret that you copy in the window stays out of the history of the clipboard. It is removed
+  after 60 seconds, and when the program ends. Where that is not possible, the window says so: then
+  copy something else after you used it.
+- Passphrases that you typed in the window are erased when you open another page. Before the window
+  closes, it asks if work is running or if the secrets of a new backup are still shown.
 
 ## The network
 
@@ -70,18 +75,50 @@ as an administrator, can thereby vouch for certificates here too. You can
   agent out of the swap space, and so does the agent itself if the system lets you lock
   unlimited memory. Otherwise `keymanager agent status` warns on Linux when the swap space is
   not encrypted. Nothing helps against hibernation but an encrypted disk.
-- **On macOS and Windows** the agent looks every 10 seconds whether the screen is locked. This
-  was not tried on a real computer yet.
+- **On macOS and Windows** the agent looks every 10 seconds whether the screen is locked. Nobody has
+  tried this on a real computer yet, so do not rely on it: use `keymanager agent lock`, or stop the
+  agent, before you leave.
+- **On Linux** the agent notices a locked screen only if logind knows of it, see
+  [When it forgets keys](git-signing.md#when-it-forgets-keys).
+- **`keymanager agent lock`** does not lock other agents. If the agent stands in for that of GnuPG,
+  the one of GnuPG runs behind it, and a program of yours can still find its socket.
+- **After an update**, the old agent runs until you [start it again](updates.md#update). Corrections
+  take effect only then.
 - **Agent forwarding** lets the administrator of the other computer use your keys while you are
   connected, within the limits you set. A key that needs approval asks each time then, also if
   you have already allowed it here, and OpenPGP keys neither sign nor open messages from there,
   but their subkeys for logging in work like SSH keys. The only exception is the socket for
   other computers that [stands in for
   GnuPG](openpgp.md#use-your-keys-in-programs-that-need-gpg): if you forward it, each use needs
-  your approval.
+  your approval. The agent recognises such a connection only with OpenSSH 8.9 or newer here.
+- **Signatures with an unknown condition** cannot be checked, and the program says so. If only GnuPG
+  can open the message, it reports such a signature as wrong.
+- **Revoked by somebody else:** if the owner of an OpenPGP key allowed another person to revoke it,
+  such a revocation is shown as a note. The program cannot check it, and goes on using the key.
+- **Backslashes** in values of the SSH configuration are taken as they are, although OpenSSH gives
+  some of them a meaning. Check such lines with `ssh -G HOST`.
 - **Deleting a file** does not erase it from backups, snapshots or flash storage.
 - **The program has not been reviewed** by an independent party. Its results are tested
   against OpenSSH, GnuPG, Sequoia and OpenSSL, which finds mistakes in formats but not every
   weakness.
+- **Nine libraries are used before their final release**, because no final one has what is needed:
+  `cms`, `cmpv2`, `crmf`, `pkcs12`, `x509-tsp`, `ed448-goldilocks`, `x448`, `sha1-checked` and
+  `ssh-agent-lib`. Except for the last two, they are for certificates, S/MIME and rare kinds of keys.
 - The default key type for SSH and post-quantum OpenPGP are recent. Keep a classical key for
   systems that you cannot do without.
+
+## What was tested
+
+| System | How |
+|---|---|
+| Linux | automatic tests of everything, with the programs that it works together with |
+| macOS | some automatic tests, and a person tried the program |
+| Windows | some automatic tests, and virtual machines. Nobody used it on a real computer |
+
+Forgetting keys when the screen is locked counts as untested on macOS and Windows.
+Security keys and cards were only [simulated](hardware-test.md).
+
+## Report a problem
+
+[SECURITY.md](https://github.com/RedFox0x20/KeyManager/blob/master/SECURITY.md) says how to report a
+weakness in private.
