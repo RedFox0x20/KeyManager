@@ -603,6 +603,24 @@ fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Resul
     Ok(())
 }
 
+/// Asks the user in a window.
+#[cfg(feature = "gui")]
+fn ask(
+    #[cfg(feature = "offscreen")] offscreen: &crate::gui::offscreen::Options,
+    cx: &Context,
+) -> Result<Exit> {
+    let prompt = serde_json::from_reader(std::io::stdin().lock())?;
+    #[cfg(feature = "offscreen")]
+    if offscreen.run_prompt(&cx.paths, &prompt)? {
+        return Ok(Exit::Success);
+    }
+    let Some(answer) = crate::gui::prompt::run(&cx.paths, prompt)? else {
+        return Ok(Exit::Failure);
+    };
+    cx.out.raw(answer.as_bytes())?;
+    Ok(Exit::Success)
+}
+
 /// Chooses whether the agent asks its questions in this terminal.
 #[cfg(unix)]
 fn ask_here(socket: &Path, off: bool, wait: bool, cx: &Context) -> Result<()> {
@@ -674,15 +692,16 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             #[cfg(feature = "offscreen")]
             offscreen,
         } => {
-            let prompt = serde_json::from_reader(std::io::stdin().lock())?;
-            #[cfg(feature = "offscreen")]
-            if offscreen.run_prompt(&cx.paths, &prompt)? {
-                return Ok(Exit::Success);
-            }
-            let Some(answer) = crate::gui::prompt::run(&cx.paths, prompt)? else {
-                return Ok(Exit::Failure);
-            };
-            cx.out.raw(answer.as_bytes())?;
+            let answered = ask(
+                #[cfg(feature = "offscreen")]
+                offscreen,
+                cx,
+            );
+            // The agent must not take a failure for a refusal.
+            return Ok(answered.unwrap_or_else(|error| {
+                cx.message(&format!("error: {error:#}"));
+                Exit::CannotAsk
+            }));
         }
     }
     Ok(Exit::Success)

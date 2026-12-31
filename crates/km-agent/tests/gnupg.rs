@@ -7,7 +7,7 @@
 use km_agent::cards::ReadCards;
 use km_agent::client::Client;
 use km_agent::gnupg;
-use km_agent::policy::{Approval, Approver, Policy, Purpose, Request};
+use km_agent::policy::{Approval, Approver, CannotAsk, Policy, Purpose, Request};
 use km_agent::server::{self, Offer, Preferences, Setup};
 use km_core::algorithm::PgpProfile;
 use km_pgp::edit;
@@ -29,6 +29,8 @@ use std::time::Duration;
 struct User {
     refuses: AtomicBool,
     absent: AtomicBool,
+    /// Whether no window opens, although there is a display.
+    fails: AtomicBool,
     unlocked: Mutex<Vec<Request>>,
     approved: Mutex<Vec<Request>>,
     /// How many signatures used SHA-1.
@@ -36,19 +38,25 @@ struct User {
 }
 
 impl Approver for User {
-    fn approve(&self, request: &Request) -> bool {
+    fn approve(&self, request: &Request) -> Result<bool, CannotAsk> {
+        if self.fails.load(Ordering::SeqCst) {
+            return Err(CannotAsk::Failed);
+        }
         self.approved.lock().unwrap().push(request.clone());
-        !self.refuses.load(Ordering::SeqCst)
+        Ok(!self.refuses.load(Ordering::SeqCst))
     }
 
-    fn passphrase(&self, request: &Request, _: bool) -> Option<SecretString> {
+    fn passphrase(&self, request: &Request, _: bool) -> Result<Option<SecretString>, CannotAsk> {
+        if self.fails.load(Ordering::SeqCst) {
+            return Err(CannotAsk::Failed);
+        }
         self.unlocked.lock().unwrap().push(request.clone());
         let answer = if request.card.is_some() {
             "123456"
         } else {
             "secret"
         };
-        (!self.refuses.load(Ordering::SeqCst)).then(|| answer.into())
+        Ok((!self.refuses.load(Ordering::SeqCst)).then(|| answer.into()))
     }
 
     fn signed_with_sha1(&self, _: &str, purpose: &Purpose) {
@@ -572,6 +580,12 @@ fn users_no_reaches_gpg() {
     assert!(!output.status.success());
     let message = String::from_utf8_lossy(&output.stderr);
     assert!(message.contains("cancelled"), "{message}");
+    // Without a question, the user has cancelled nothing.
+    agent.user.fails.store(true, Ordering::SeqCst);
+    let output = agent.run(&format!("-u {id} -bs"), b"hello");
+    assert!(!output.status.success());
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("No pinentry"), "{message}");
 }
 
 #[test]

@@ -656,6 +656,23 @@ fn key_that_needs_an_answer_is_refused_without_anybody_to_ask() {
     home.ok(sign);
 }
 
+/// A refusal has code 1.
+#[cfg(feature = "gui")]
+#[test]
+fn window_that_cannot_open_is_no_refusal() {
+    let sandbox = Sandbox::new();
+    let mut window = isolated(env!("CARGO_BIN_EXE_keymanager"), sandbox.path());
+    let mut window = window
+        .args(["agent", "ask"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let question = br#"{"TouchCard":"Me"}"#;
+    window.stdin.take().unwrap().write_all(question).unwrap();
+    assert_eq!(window.wait().unwrap().code(), Some(6));
+}
+
 #[test]
 fn key_added_for_ssh_asks_at_its_first_use_too() {
     if !have_tools(&["dbus-daemon", "ssh-add"]) {

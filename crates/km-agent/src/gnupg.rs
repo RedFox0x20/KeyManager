@@ -3,7 +3,7 @@
 //! Our own keys are used here, under the same rules as for SSH. Everything else
 //! goes to the real agent, which runs behind this one on a socket of its own.
 
-use crate::access::{Caller, Denied, Origin, Shared};
+use crate::access::{Caller, Denied, NoKey, Origin, Shared};
 use crate::assuan::{
     LONGEST_PASSPHRASE, MOST_DATA, Refusal, data_lines, decode, read_line, read_option,
     read_secret_line, split,
@@ -686,7 +686,10 @@ impl Client {
         };
         let work = self.shared.authorize(&chosen.id, wish.purpose, from);
         let secret = self.shared.ask_for(&caller, work, gone).await;
-        let secret = secret.map_err(|_| Refusal::Canceled)?;
+        let secret = secret.map_err(|reason| match reason {
+            NoKey::Unasked(_) => Refusal::NoPinentry,
+            NoKey::Refused(_) => Refusal::Canceled,
+        })?;
         Ok((secret, chosen.part.clone()))
     }
 

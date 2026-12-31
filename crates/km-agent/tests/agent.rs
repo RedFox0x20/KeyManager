@@ -7,7 +7,7 @@
 use km_agent::cards::ReadCards;
 use km_agent::client::{Client, ClientError};
 use km_agent::devices;
-use km_agent::policy::{Approval, Approver, Policy, Purpose, Request};
+use km_agent::policy::{Approval, Approver, CannotAsk, Policy, Purpose, Request};
 use km_agent::server::{self, Offer, Preferences, ReadOffers, Setup};
 use km_core::algorithm::{PgpProfile, SshAlgorithm};
 use km_hardware::card::{
@@ -36,20 +36,40 @@ struct User {
     /// Which passphrases were asked for, and whether the one before was wrong.
     unlocked: Mutex<Vec<(Request, bool)>>,
     absent: AtomicBool,
+    /// Whether no window opens, although there is a display.
+    fails: AtomicBool,
     /// The names of keys that signed with SHA-1.
     outdated: Mutex<Vec<String>>,
 }
 
+impl User {
+    fn show(&self) -> Result<(), CannotAsk> {
+        if self.absent.load(Ordering::SeqCst) {
+            Err(CannotAsk::Nowhere)
+        } else if self.fails.load(Ordering::SeqCst) {
+            Err(CannotAsk::Failed)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl Approver for User {
-    fn approve(&self, request: &Request) -> bool {
+    fn approve(&self, request: &Request) -> Result<bool, CannotAsk> {
+        self.show()?;
         self.asked.lock().unwrap().push(request.clone());
-        self.agrees.load(Ordering::SeqCst)
+        Ok(self.agrees.load(Ordering::SeqCst))
     }
 
-    fn passphrase(&self, request: &Request, wrong: bool) -> Option<SecretString> {
+    fn passphrase(
+        &self,
+        request: &Request,
+        wrong: bool,
+    ) -> Result<Option<SecretString>, CannotAsk> {
+        self.show()?;
         self.unlocked.lock().unwrap().push((request.clone(), wrong));
         let mut types = self.types.lock().unwrap();
-        (!types.is_empty()).then(|| types.remove(0).into())
+        Ok((!types.is_empty()).then(|| types.remove(0).into()))
     }
 
     fn signed_with_sha1(&self, key: &str, purpose: &Purpose) {
@@ -1700,6 +1720,8 @@ fn refusal_without_anybody_to_ask_says_what_to_do() {
     assert!(!client.status().unwrap().cannot_ask);
     let refused = |client: &mut Client| client.sign_pgp(&id, b"hello").unwrap_err().to_string();
     assert!(refused(&mut client).contains("not approved"));
+    agent.user.fails.store(true, Ordering::SeqCst);
+    assert!(refused(&mut client).contains("could not show its question"));
     agent.user.absent.store(true, Ordering::SeqCst);
     assert!(client.status().unwrap().cannot_ask);
     assert!(refused(&mut client).contains("--approval always"));

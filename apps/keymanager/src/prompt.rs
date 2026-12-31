@@ -4,12 +4,12 @@
 #[cfg(feature = "gui")]
 use crate::gui::can_open_window;
 use crate::messages::{printable, write_stdout};
-#[cfg(not(feature = "gui"))]
-use anyhow::bail;
 #[cfg(unix)]
 use anyhow::ensure;
-use anyhow::{Context as _, Result};
-use km_agent::policy::{Approver, CardPin, KeyKind, Purpose, Request, is_until_forgotten};
+use anyhow::{Context as _, Result, bail};
+use km_agent::policy::{
+    Approver, CannotAsk, CardPin, KeyKind, Purpose, Request, is_until_forgotten,
+};
 use km_core::outdated::Outdated;
 use km_hardware::fido::ASKPASS_MARKER;
 use km_platform::paths::Paths;
@@ -224,8 +224,14 @@ fn close(window: &Mutex<Child>) {
 /// How often to look for the answer of a window.
 const LOOK: Duration = Duration::from_millis(50);
 
+/// The exit code of a window that the user closed without an answer.
+const REFUSAL: i32 = 1;
+
 /// Waits for the answer of a window, and closes it if the question is `withdrawn`.
-fn wait_for_answer(mut window: Child, withdrawn: &AtomicBool) -> Result<Option<Vec<u8>>> {
+fn wait_for_answer(
+    mut window: Child,
+    withdrawn: &AtomicBool,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
     while window.try_wait()?.is_none() {
         if withdrawn.load(Ordering::SeqCst) {
             close(&Mutex::new(window));
@@ -235,13 +241,19 @@ fn wait_for_answer(mut window: Child, withdrawn: &AtomicBool) -> Result<Option<V
     }
     // An answer is so short that the window did not have to wait for us.
     let output = window.wait_with_output()?;
-    Ok(output.status.success().then_some(output.stdout))
+    let answer = Zeroizing::new(output.stdout);
+    match output.status.code() {
+        Some(0) => Ok(Some(answer)),
+        Some(REFUSAL) => Ok(None),
+        // For example, no window appeared, or it was ended by force.
+        _ => bail!("the window with the question failed"),
+    }
 }
 
 /// Asks in a new window. Returns the answer, or `None` when the user refuses.
-fn ask_in_window(prompt: &Prompt, withdrawn: &AtomicBool) -> Result<Option<Vec<u8>>> {
+fn ask_in_window(prompt: &Prompt, withdrawn: &AtomicBool) -> Result<Option<Zeroizing<Vec<u8>>>> {
     if let Some(answer) = simulated_answer() {
-        return Ok((!answer.is_empty()).then_some(answer));
+        return Ok((!answer.is_empty()).then(|| Zeroizing::new(answer)));
     }
     wait_for_answer(open_window(prompt)?, withdrawn)
 }
@@ -666,13 +678,12 @@ impl User {
         has_window().then_some(Place::Window)
     }
 
-    fn ask_to_approve(&self, request: &Request) -> Result<bool> {
+    fn ask_to_approve(&self, place: Place, request: &Request) -> Result<bool> {
         let words = Wording::approval(request);
         let text = format!("{}{}? [y/N] ", words.in_terminal(), words.button);
         let is_yes = |answer: &str| matches!(answer.trim(), "y" | "Y" | "yes");
-        match self.place() {
-            None => Ok(false),
-            Some(Place::Here) => {
+        match place {
+            Place::Here => {
                 eprint!("{text}");
                 std::io::stderr().flush()?;
                 let mut answer = String::new();
@@ -680,12 +691,12 @@ impl User {
                 Ok(is_yes(&answer))
             }
             #[cfg(unix)]
-            Some(Place::Terminal(mut terminal, _)) => {
+            Place::Terminal(mut terminal, _) => {
                 let ask = |withdrawn: &_| terminal.ask(&text, false, PATIENCE, withdrawn);
                 let answer = self.open.ask(ask)?;
                 Ok(answer.is_some_and(|answer| is_yes(&answer)))
             }
-            Some(Place::Window) => {
+            Place::Window => {
                 let prompt = Prompt::Approve(request.clone());
                 let answer = self.open.ask(|w| ask_in_window(&prompt, w))?;
                 Ok(answer.is_some())
@@ -693,27 +704,30 @@ impl User {
         }
     }
 
-    fn ask_for_passphrase(&self, request: &Request, wrong: bool) -> Result<Option<SecretString>> {
+    fn ask_for_passphrase(
+        &self,
+        place: Place,
+        request: &Request,
+        wrong: bool,
+    ) -> Result<Option<SecretString>> {
         let words = Wording::unlocking(request, wrong);
         let text = format!("{}{}: ", words.in_terminal(), words.field);
-        let answer = match self.place() {
-            None => return Ok(None),
-            Some(Place::Here) => Zeroizing::new(rpassword::prompt_password(text)?),
+        let answer = match place {
+            Place::Here => Zeroizing::new(rpassword::prompt_password(text)?),
             #[cfg(unix)]
-            Some(Place::Terminal(mut terminal, _)) => {
+            Place::Terminal(mut terminal, _) => {
                 let ask = |withdrawn: &_| terminal.ask(&text, true, PATIENCE, withdrawn);
                 match self.open.ask(ask)? {
                     Some(answer) => answer,
                     None => return Ok(None),
                 }
             }
-            Some(Place::Window) => {
+            Place::Window => {
                 let request = request.clone();
                 let prompt = Prompt::Unlock { request, wrong };
                 let Some(answer) = self.open.ask(|w| ask_in_window(&prompt, w))? else {
                     return Ok(None);
                 };
-                let answer = Zeroizing::new(answer);
                 Zeroizing::new(std::str::from_utf8(&answer)?.to_owned())
             }
         };
@@ -721,9 +735,10 @@ impl User {
         Ok((!answer.is_empty()).then(|| SecretString::from(answer.as_str())))
     }
 
-    /// What the log says about a key that was not used.
-    fn refusal(&self) -> &'static str {
-        if self.can_ask() { REFUSED } else { UNASKED }
+    /// Asks at the right place.
+    fn ask<T>(&self, ask: impl FnOnce(Place) -> Result<T>) -> Result<T, CannotAsk> {
+        let place = self.place().ok_or(CannotAsk::Nowhere)?;
+        ask(place).map_err(|_| CannotAsk::Failed)
     }
 
     fn record(&self, request: &Request, action: &str) {
@@ -735,28 +750,40 @@ impl User {
 
 /// What the log says when the user did not agree or did not answer.
 const REFUSED: &str = "Refused the use of a key";
-/// The same when there was nowhere to ask.
-const UNASKED: &str = "Refused the use of a key, since nobody could be asked";
+
+/// The same when the user was not asked.
+const fn unasked(reason: CannotAsk) -> &'static str {
+    match reason {
+        CannotAsk::Nowhere => "Refused the use of a key, since nobody could be asked",
+        CannotAsk::Failed => "Refused the use of a key, since the question could not be shown",
+    }
+}
 
 /// What the log says when a server accepts, or `gpg` wants, no better signature.
 const SIGNED_WITH_SHA1: &str = "Used an outdated SHA-1 signature";
 
 impl Approver for User {
-    fn approve(&self, request: &Request) -> bool {
-        let allowed = self.ask_to_approve(request).unwrap_or(false);
-        let action = if allowed {
-            "Allowed the use of a key"
-        } else {
-            self.refusal()
+    fn approve(&self, request: &Request) -> Result<bool, CannotAsk> {
+        let answer = self.ask(|place| self.ask_to_approve(place, request));
+        let action = match answer {
+            Ok(true) => "Allowed the use of a key",
+            Ok(false) => REFUSED,
+            Err(reason) => unasked(reason),
         };
         self.record(request, action);
-        allowed
+        answer
     }
 
-    fn passphrase(&self, request: &Request, wrong: bool) -> Option<SecretString> {
-        let answer = self.ask_for_passphrase(request, wrong).ok().flatten();
-        if answer.is_none() {
-            self.record(request, self.refusal());
+    fn passphrase(
+        &self,
+        request: &Request,
+        wrong: bool,
+    ) -> Result<Option<SecretString>, CannotAsk> {
+        let answer = self.ask(|place| self.ask_for_passphrase(place, request, wrong));
+        match &answer {
+            Ok(Some(_)) => {}
+            Ok(None) => self.record(request, REFUSED),
+            Err(reason) => self.record(request, unasked(*reason)),
         }
         answer
     }
@@ -880,8 +907,7 @@ fn secret(text: &str, prompt: &Prompt) -> Result<Option<SecretString>> {
     if !has_window() {
         return Ok(None);
     }
-    let answer =
-        Zeroizing::new(ask_in_window(prompt, &AtomicBool::new(false))?.context("cancelled")?);
+    let answer = ask_in_window(prompt, &AtomicBool::new(false))?.context("cancelled")?;
     Ok(Some(std::str::from_utf8(&answer)?.into()))
 }
 
@@ -1160,9 +1186,14 @@ mod tests {
         let window = |line: &str| {
             let mut shell = Command::new("sh");
             let shell = shell.args(["-c", line]).stdout(Stdio::piped());
-            wait_for_answer(shell.spawn().unwrap(), &AtomicBool::new(false)).unwrap()
+            wait_for_answer(shell.spawn().unwrap(), &AtomicBool::new(false))
         };
-        assert_eq!(window("printf secret"), Some(b"secret".to_vec()));
-        assert_eq!(window("exit 1"), None);
+        let answer = window("printf secret").unwrap();
+        assert_eq!(answer.unwrap().as_slice(), b"secret");
+        assert!(window("exit 1").unwrap().is_none());
+        // The user has not refused in these cases.
+        for failure in ["exit 2", "exit 101", "kill -9 $$"] {
+            assert!(window(failure).is_err(), "{failure}");
+        }
     }
 }

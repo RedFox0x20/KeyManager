@@ -338,7 +338,8 @@ impl Connection {
             remote: false,
             sha1,
         };
-        self.shared.authorize(id, purpose, from).await
+        let secret = self.shared.authorize(id, purpose, from).await;
+        secret.map_err(String::from)
     }
 
     /// Longest message to accept. Nobody else may fill our memory.
@@ -1439,16 +1440,16 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
 mod tests {
     use super::*;
     use crate::keys::State;
-    use crate::policy::Request;
+    use crate::policy::{CannotAsk, Request};
 
     /// Agrees to everything and counts the questions.
     #[derive(Default)]
     struct User(Mutex<Vec<Request>>);
 
     impl Approver for User {
-        fn approve(&self, request: &Request) -> bool {
+        fn approve(&self, request: &Request) -> Result<bool, CannotAsk> {
             self.0.lock().unwrap().push(request.clone());
-            true
+            Ok(true)
         }
     }
 

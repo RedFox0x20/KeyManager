@@ -6,7 +6,9 @@ use crate::destination::Bindings;
 use crate::devices::Devices;
 use crate::keys::{self, Approved, Deadline, Held, LoadError, Secret, Source, State};
 use crate::others::Behind;
-use crate::policy::{Approval, Approver, KeyKind, Policy, Purpose, Request, is_until_forgotten};
+use crate::policy::{
+    Approval, Approver, CannotAsk, KeyKind, Policy, Purpose, Request, is_until_forgotten,
+};
 use crate::protocol::GnupgStatus;
 use crate::server::{ReadOffers, ReadPreferences};
 use km_pgp::store::{KeyEntry, KeyStore};
@@ -386,7 +388,7 @@ impl Shared {
         id: &[u8],
         purpose: Purpose,
         from: Origin<'_>,
-    ) -> Result<Secret, String> {
+    ) -> Result<Secret, NoKey> {
         let found = self.lookup(id, &purpose, &from)?;
         if let (Some(secret), Question::None) = (found.secret, found.ask) {
             return Ok(secret);
@@ -408,7 +410,7 @@ impl Shared {
                 let approver = Arc::clone(&self.approver);
                 let ask = move || approve(&*approver, &request);
                 let answer = tokio::task::spawn_blocking(ask).await;
-                answer.map_err(|_| "the question failed unexpectedly".to_owned())??;
+                answer.map_err(|_| CannotAsk::Failed)??;
                 // Meanwhile, the agent may have been locked, or the time be over.
                 found = self.lookup(id, &purpose, &from)?;
             }
@@ -416,7 +418,7 @@ impl Shared {
         }
         found
             .secret
-            .ok_or_else(|| "the agent has just forgotten the key".to_owned())
+            .ok_or_else(|| "the agent has just forgotten the key".into())
     }
 
     /// Remembers that a key signed with SHA-1, so that the user learns of it even
@@ -535,7 +537,7 @@ impl Shared {
 
     /// Reads a forgotten key again, for which the user types the passphrase.
     /// Returns whether that was necessary.
-    async fn unlock(&self, found: &Found, request: &Request) -> Result<bool, String> {
+    async fn unlock(&self, found: &Found, request: &Request) -> Result<bool, NoKey> {
         let source = found.source.clone();
         let source = source.ok_or("the agent does not hold this key")?;
         let (approver, mut request) = (Arc::clone(&self.approver), request.clone());
@@ -563,23 +565,21 @@ impl Shared {
                     Err(LoadError::Pin(card)) => Some(card.clone()),
                     _ => break,
                 };
-                let Some(passphrase) = approver.passphrase(&request, wrong) else {
-                    return Err(refusal(&*approver, "the key was not unlocked"));
-                };
+                let answer = approver.passphrase(&request, wrong)?;
+                let passphrase = answer.ok_or("the key was not unlocked")?;
                 before = absences.load(Ordering::Relaxed);
                 loaded = load(Some(&passphrase));
                 approver.unlocked(&request, loaded.is_ok());
             }
             loaded
                 .map(|secret| (secret, before, has_typed))
-                .map_err(|error| error.to_string())
+                .map_err(|error| NoKey::from(error.to_string()))
         };
         let secret = tokio::task::spawn_blocking(work).await;
-        let (secret, before, has_typed) =
-            secret.map_err(|_| "unlocking failed unexpectedly".to_owned())??;
+        let (secret, before, has_typed) = secret.map_err(|_| "unlocking failed unexpectedly")??;
         let mut state = self.state();
         if state.absences().load(Ordering::Relaxed) != before {
-            return Err("the user left while the key was read".to_owned());
+            return Err("the user left while the key was read".into());
         }
         state.restore(&found.fingerprint, &known, &secret);
         Ok(has_typed)
@@ -587,22 +587,57 @@ impl Shared {
 }
 
 /// Asks whether the key may be used.
-fn approve(approver: &dyn Approver, request: &Request) -> Result<(), String> {
-    if approver.approve(request) {
-        return Ok(());
+fn approve(approver: &dyn Approver, request: &Request) -> Result<(), NoKey> {
+    if approver.approve(request)? {
+        Ok(())
+    } else {
+        Err("the use of the key was not approved".into())
     }
-    Err(refusal(approver, "the use of the key was not approved"))
 }
 
-/// Why a key is not used. Without anybody to ask, `usual` would help nobody.
-fn refusal(approver: &dyn Approver, usual: &str) -> String {
-    let text = if approver.can_ask() {
-        usual
-    } else {
-        "the agent has no terminal or display to ask in; let it ask with `keymanager agent \
-         terminal`, or add the key with `keymanager agent add --approval always`"
-    };
-    text.to_owned()
+/// Why a program gets no key.
+#[derive(Debug)]
+pub enum NoKey {
+    /// The user knows nothing of the request.
+    Unasked(CannotAsk),
+    /// The user refused, or there was no reason to ask.
+    Refused(String),
+}
+
+impl From<CannotAsk> for NoKey {
+    fn from(reason: CannotAsk) -> Self {
+        Self::Unasked(reason)
+    }
+}
+
+impl From<String> for NoKey {
+    fn from(reason: String) -> Self {
+        Self::Refused(reason)
+    }
+}
+
+impl From<&str> for NoKey {
+    fn from(reason: &str) -> Self {
+        Self::Refused(reason.to_owned())
+    }
+}
+
+/// For the message to the user.
+impl From<NoKey> for String {
+    fn from(reason: NoKey) -> Self {
+        let text = match reason {
+            NoKey::Refused(text) => return text,
+            NoKey::Unasked(CannotAsk::Nowhere) => {
+                "the agent has no terminal or display to ask in; let it ask with `keymanager \
+                 agent terminal`, or add the key with `keymanager agent add --approval always`"
+            }
+            NoKey::Unasked(CannotAsk::Failed) => {
+                "the agent could not show its question; let it ask in a terminal with \
+                 `keymanager agent terminal`"
+            }
+        };
+        text.to_owned()
+    }
 }
 
 /// Why a program that forbids to ask the user gets no key.
