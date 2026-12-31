@@ -289,14 +289,21 @@ fn undo(done: Vec<Done>) -> Vec<Stuck> {
     for Done { path, old } in done.into_iter().rev() {
         match old {
             Some(old) => {
-                if let Err(error) = replace(old, &path) {
-                    // The only copy, so it must not disappear.
-                    let old = error.path.to_path_buf();
-                    let _ = error.path.keep();
-                    stuck.push(Stuck {
-                        path,
-                        old: Some(old),
-                    });
+                let name = old.to_path_buf();
+                match replace(old, &path) {
+                    // If the file was not changed yet, both names belong to it, and
+                    // the system leaves both.
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(name);
+                    }
+                    Err(error) => {
+                        // The only copy, so it must not disappear.
+                        let _ = error.path.keep();
+                        stuck.push(Stuck {
+                            path,
+                            old: Some(name),
+                        });
+                    }
                 }
             }
             None => {
@@ -403,6 +410,26 @@ mod tests {
         ]);
         let error = batch.commit().unwrap_err();
         assert!(matches!(error.cause, WriteError::Exists(_)), "{error}");
+        assert!(error.stuck.is_empty(), "{error}");
+        assert_eq!(tree(dir.path()), before);
+    }
+
+    #[test]
+    fn failed_replacement_leaves_no_second_copy() {
+        let dir = folder();
+        let before = tree(dir.path());
+        let mut batch = Batch::default();
+        let replace = Existing::Replace;
+        batch
+            .write(&dir.path().join("a"), b"a", replace, None)
+            .unwrap();
+        // Without the new contents, the change fails after the old file got its
+        // second name.
+        let Some(Change::Write { new, .. }) = batch.changes.first() else {
+            panic!("the change is missing");
+        };
+        std::fs::remove_file(new).unwrap();
+        let error = batch.commit().unwrap_err();
         assert!(error.stuck.is_empty(), "{error}");
         assert_eq!(tree(dir.path()), before);
     }
