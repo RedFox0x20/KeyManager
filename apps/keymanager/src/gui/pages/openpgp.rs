@@ -1,10 +1,14 @@
 //! OpenPGP keys: list, create, change, and exchange with others and GnuPG.
 
-use super::parts::{danger_button, danger_zone, facts, identifier, outdated_notes};
+use super::parts::{
+    FileField, Groups, PassphraseChange, Reading, danger_button, danger_zone, facts, identifier,
+    outdated_notes, passphrase_changed,
+};
 use super::{Page, Shared};
 use crate::activity::record;
 use crate::contacts::in_groups;
 use crate::dates;
+use crate::gnupg_setup::news_note;
 use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, view_switch};
 use crate::gui::commands::Intent;
 use crate::gui::dialogs::{Action, Dialogs};
@@ -16,7 +20,7 @@ use crate::gui::widgets::{
     text_field,
 };
 use crate::gui::worker::Task;
-use crate::messages::printable;
+use crate::messages::{other_revocation, printable};
 use crate::new_keys::{self, Choice};
 use crate::outdated_pgp;
 use crate::pgp_import::{copies_note, old_passphrase_note, replaced_note, settle, unclaimed_note};
@@ -30,6 +34,7 @@ use km_pgp::key::{KeyError, check_user_id};
 use km_pgp::store::{Import, KeyEntry, KeyStore, Listing, SecretPart, StoreError};
 use km_platform::paths::Paths;
 use secrecy::{ExposeSecret, SecretString};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use zeroize::Zeroizing;
 
@@ -86,13 +91,23 @@ enum Change {
     RevokeName(String),
     RotateEncryption,
     AddLogin,
-    Revoke { reason: Reason, message: String },
+}
+
+/// Withdraws a whole key.
+struct RevokeForm {
+    key: KeyEntry,
+    /// Whether to use the revocation that was made together with the key. `None` if there
+    /// is none.
+    uses_prepared: Option<bool>,
+    reason: Reason,
+    message: String,
+    passphrase: SecretInput,
 }
 
 enum Dialog {
     Create(CreateForm),
     Import {
-        path: String,
+        file: FileField,
         text: Zeroizing<String>,
         mine: bool,
     },
@@ -102,11 +117,10 @@ enum Dialog {
         change: Change,
         passphrase: SecretInput,
     },
+    Revoke(RevokeForm),
     Passphrase {
         key: KeyEntry,
-        old: SecretInput,
-        new: SecretInput,
-        repeat: SecretInput,
+        change: PassphraseChange,
     },
     Export {
         key: KeyEntry,
@@ -126,6 +140,8 @@ enum Dialog {
     },
     Delete {
         key: KeyEntry,
+        /// Tells about earlier copies of its secret.
+        copies: Option<String>,
         typed: String,
     },
 }
@@ -138,9 +154,25 @@ struct Places {
     gnupg: Gnupg,
 }
 
+/// What the page shows.
+struct Stored {
+    listing: Listing,
+    /// Fingerprints of the keys whose revocation was made together with them.
+    prepared: HashSet<String>,
+}
+
+fn read(store: &KeyStore) -> Result<Stored, String> {
+    let listing = store.list().map_err(|error| error.to_string())?;
+    let ids = listing.keys.iter().map(|key| &key.info.fingerprint);
+    let prepared = ids.filter(|id| store.revocation_path(id).is_file());
+    let prepared = prepared.cloned().collect();
+    Ok(Stored { listing, prepared })
+}
+
 #[derive(Default)]
 pub struct OpenPgp {
-    list: Option<Task<Result<Listing, String>>>,
+    list: Reading<Stored>,
+    groups: Groups<Stored>,
     search: String,
     browser: Browser,
     dialogs: Dialogs<Dialog>,
@@ -149,7 +181,7 @@ pub struct OpenPgp {
 impl OpenPgp {
     /// Reads the keys again the next time the page is visible.
     pub fn refresh(&mut self) {
-        self.list = None;
+        self.list.refresh();
     }
 
     /// Takes the results of work that has ended.
@@ -175,7 +207,7 @@ impl OpenPgp {
         }
         self.toolbar(ui, shared, &places);
         self.keys(ui, shared, &places);
-        self.dialog(ui, &places);
+        self.dialog(ui, shared, &places);
     }
 
     fn toolbar(&mut self, ui: &mut Ui, shared: &mut Shared, places: &Places) {
@@ -206,7 +238,7 @@ impl OpenPgp {
                 .button(format!("{}  Refresh", icon::ARROWS_CLOCKWISE))
                 .clicked()
             {
-                self.list = None;
+                self.refresh();
             }
             search_field(ui, &mut self.search);
             view_switch(ui, &mut shared.settings.lists.view);
@@ -217,13 +249,12 @@ impl OpenPgp {
     }
 
     fn keys(&mut self, ui: &mut Ui, shared: &mut Shared, places: &Places) {
-        let list = self.list.get_or_insert_with(|| {
-            let store = places.store.clone();
-            Task::spawn(ui.ctx(), move || store.list().map_err(|e| e.to_string()))
-        });
-        let Some(listing) = loaded(ui, list, "The keys could not be read.").cloned() else {
+        let store = places.store.clone();
+        let read = move |_: &Paths| read(&store);
+        let Some(stored) = self.list.show(ui, &places.paths, read) else {
             return;
         };
+        let listing = &stored.listing;
         if !listing.damaged.is_empty() {
             let line = |path: &PathBuf| format!("Cannot read {}", path.display());
             let lines: Vec<_> = listing.damaged.iter().map(line).collect();
@@ -235,7 +266,9 @@ impl OpenPgp {
             });
             return;
         }
-        let groups = groups(&listing.keys, &self.search.to_lowercase());
+        let groups = self.groups.get(&stored, &self.search, |search| {
+            groups(&listing.keys, search).into()
+        });
         if groups.iter().all(|group| group.entries.is_empty()) {
             description(ui, "No key matches the search.");
             return;
@@ -244,16 +277,25 @@ impl OpenPgp {
         let mut browser = std::mem::take(&mut self.browser);
         browser.show(ui, view, &groups, |ui, id, place| {
             if let Some(key) = listing.keys.iter().find(|key| key.info.fingerprint == id) {
+                let is_prepared = stored.prepared.contains(id);
                 match place {
-                    Place::Card => self.card(ui, key, shared, places),
-                    Place::Details => self.details(ui, key, shared, places),
+                    Place::Card => self.card(ui, key, is_prepared, shared, places),
+                    Place::Details => self.details(ui, key, is_prepared, shared, places),
                 }
             }
         });
         self.browser = browser;
     }
 
-    fn details(&mut self, ui: &mut Ui, key: &KeyEntry, shared: &mut Shared, places: &Places) {
+    /// `is_prepared` tells whether the key can be revoked without its passphrase.
+    fn details(
+        &mut self,
+        ui: &mut Ui,
+        key: &KeyEntry,
+        is_prepared: bool,
+        shared: &mut Shared,
+        places: &Places,
+    ) {
         about(ui, key);
         let next = [
             ui.horizontal_wrapped(|ui| share_buttons(ui, key, shared, places))
@@ -262,7 +304,7 @@ impl OpenPgp {
             dates_of(ui, key),
             subkeys(ui, key),
             secret_key(ui, key),
-            danger_zone(ui, |ui| danger_buttons(ui, key)),
+            danger_zone(ui, |ui| danger_buttons(ui, key, is_prepared, places)),
         ];
         if let Some(dialog) = next.into_iter().flatten().next() {
             self.dialogs.open(dialog);
@@ -271,7 +313,14 @@ impl OpenPgp {
 
     /// How long a key lasts, and the actions for the whole key. Those for its
     /// names and subkeys are in the details.
-    fn card(&mut self, ui: &mut Ui, key: &KeyEntry, shared: &mut Shared, places: &Places) {
+    fn card(
+        &mut self,
+        ui: &mut Ui,
+        key: &KeyEntry,
+        is_prepared: bool,
+        shared: &mut Shared,
+        places: &Places,
+    ) {
         let end = dates::format_expiry(key.info.expires);
         description(ui, format!("Expires: {end}"));
         card_actions(ui, |ui| {
@@ -279,7 +328,7 @@ impl OpenPgp {
                 share_buttons(ui, key, shared, places),
                 expiry_button(ui, key),
                 secret_buttons(ui, key),
-                danger_buttons(ui, key),
+                danger_buttons(ui, key, is_prepared, places),
             ];
             if let Some(dialog) = next.into_iter().flatten().next() {
                 self.dialogs.open(dialog);
@@ -287,26 +336,22 @@ impl OpenPgp {
         });
     }
 
-    fn dialog(&mut self, ui: &Ui, places: &Places) {
+    fn dialog(&mut self, ui: &Ui, shared: &Shared, places: &Places) {
         self.dialogs.show(
             ui.ctx(),
             "openpgp-dialog",
             460.0,
             |ui, dialog| match dialog {
                 Dialog::Create(form) => create(ui, form, places),
-                Dialog::Import { path, text, mine } => import(ui, path, text, mine, places),
+                Dialog::Import { file, text, mine } => import(ui, file, text, mine, shared, places),
                 Dialog::Claim(key) => claim(ui, key, places),
                 Dialog::Change {
                     key,
                     change,
                     passphrase,
                 } => change_key(ui, key, change, passphrase, places),
-                Dialog::Passphrase {
-                    key,
-                    old,
-                    new,
-                    repeat,
-                } => change_passphrase(ui, key, [old, new, repeat], places),
+                Dialog::Revoke(form) => revoke(ui, form, places),
+                Dialog::Passphrase { key, change } => change_passphrase(ui, key, change, places),
                 Dialog::Export { key, path, secret } => export(ui, key, path, secret, places),
                 Dialog::ToGnupg { key, secret } => to_gnupg(ui, key, secret, places),
                 Dialog::FromGnupg {
@@ -316,7 +361,9 @@ impl OpenPgp {
                     mine,
                     passphrase,
                 } => from_gnupg(ui, list, selected, [secret, mine], passphrase, places),
-                Dialog::Delete { key, typed } => delete(ui, key, typed, places),
+                Dialog::Delete { key, copies, typed } => {
+                    delete(ui, key, copies.as_deref(), typed, places)
+                }
             },
         );
     }
@@ -606,27 +653,37 @@ fn secret_buttons(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
         && symbol_button(ui, true, icon::PASSWORD, "Change passphrase").clicked();
     clicked.then(|| Dialog::Passphrase {
         key: key.clone(),
-        old: SecretInput::default(),
-        new: SecretInput::default(),
-        repeat: SecretInput::default(),
+        change: PassphraseChange::new(key.secret == SecretPart::Encrypted),
     })
 }
 
 /// Buttons for what cannot be undone. Returns the dialog to open.
-fn danger_buttons(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
-    let revoke =
-        can_change(key) && danger_button(ui, format!("{}  Revoke", icon::PROHIBIT)).clicked();
+fn danger_buttons(
+    ui: &mut Ui,
+    key: &KeyEntry,
+    is_prepared: bool,
+    places: &Places,
+) -> Option<Dialog> {
+    let is_prepared = is_prepared && key.info.revoked.is_none();
+    let revoke = (can_change(key) || is_prepared)
+        && danger_button(ui, format!("{}  Revoke", icon::PROHIBIT)).clicked();
     if danger_button(ui, format!("{}  Delete", icon::TRASH)).clicked() {
         return Some(Dialog::Delete {
             key: key.clone(),
+            copies: copies_note(&places.store, &key.info.fingerprint),
             typed: String::new(),
         });
     }
-    let change = Change::Revoke {
-        reason: Reason::Unspecified,
-        message: String::new(),
-    };
-    revoke.then(|| change_dialog(key, change))
+    revoke.then(|| {
+        Dialog::Revoke(RevokeForm {
+            key: key.clone(),
+            // The only way if the secret key is on a card or somewhere else.
+            uses_prepared: is_prepared.then(|| !can_change(key)),
+            reason: Reason::Unspecified,
+            message: String::new(),
+            passphrase: SecretInput::default(),
+        })
+    })
 }
 
 fn create_dialog(shared: &Shared) -> Dialog {
@@ -642,8 +699,10 @@ fn create_dialog(shared: &Shared) -> Dialog {
 }
 
 fn import_dialog(file: Option<PathBuf>) -> Dialog {
+    let mut field = FileField::default();
+    field.path = file.unwrap_or_default().display().to_string();
     Dialog::Import {
-        path: file.unwrap_or_default().display().to_string(),
+        file: field,
         text: Zeroizing::default(),
         mine: false,
     }
@@ -657,7 +716,8 @@ fn claim(ui: &mut Ui, key: &KeyEntry, places: &Places) -> Action {
         "Signatures by your own keys count as trusted. Say no if somebody sent you this key: they \
          have it too.",
     );
-    match buttons(ui, "It is my key", true) {
+    // This decides whom to trust, so Enter is not enough.
+    match delete_buttons(ui, "It is my key", true) {
         (true, _) => Action::Close,
         (_, true) => {
             let (store, id) = (places.store.clone(), key.info.fingerprint.clone());
@@ -698,6 +758,9 @@ fn about(ui: &mut Ui, key: &KeyEntry) {
     if let Some(reason) = &info.revoked {
         callout(ui, Tone::Error, &format!("Revoked: {}", printable(reason)));
     }
+    if let Some(note) = other_revocation(info) {
+        callout(ui, Tone::Warning, &note);
+    }
     if key.secret == SecretPart::Unencrypted {
         let text = "This key has no passphrase. Anyone who copies the file can use it.";
         callout(ui, Tone::Warning, text);
@@ -726,6 +789,21 @@ fn run<T: 'static>(
             .map(message)
             .map_err(|e| e.to_string())
     }))
+}
+
+/// Adds that GnuPG has to be told, if it uses our agent.
+fn with_news(
+    places: &Places,
+    message: impl FnOnce(&KeyEntry) -> String + Send + 'static,
+) -> impl FnOnce(KeyEntry) -> String + Send + 'static {
+    let paths = places.paths.clone();
+    move |key| {
+        let text = message(&key);
+        match news_note(&paths, &key) {
+            Some(note) => format!("{text} {note}"),
+            None => text,
+        }
+    }
 }
 
 fn create(ui: &mut Ui, form: &mut CreateForm, places: &Places) -> Action {
@@ -779,7 +857,9 @@ fn create(ui: &mut Ui, form: &mut CreateForm, places: &Places) -> Action {
                 places,
                 ("Created an OpenPGP key", user_id.clone()),
                 move || store.generate(profile, &user_id, expires, passphrase.as_ref()),
-                |key| format!("Created the key for {}.", name_of(&key)),
+                with_news(places, |key| {
+                    format!("Created the key for {}.", name_of(key))
+                }),
             )
         }
         _ => Action::None,
@@ -831,15 +911,16 @@ fn describe_import(import: &Import) -> String {
 
 fn import(
     ui: &mut Ui,
-    path: &mut String,
+    file: &mut FileField,
     text: &mut Zeroizing<String>,
     mine: &mut bool,
+    shared: &Shared,
     places: &Places,
 ) -> Action {
     ui.heading("Import OpenPGP keys");
     let hint = "Also reads revocations. You can drop a file on the window as well.";
     description(ui, hint);
-    text_field(ui, "File", path, "/path/to/key.asc");
+    file.show(ui, "File", "/path/to/key.asc", shared);
     labelled(ui, "Or paste the key here", |ui| {
         let area = ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
             let field = egui::TextEdit::multiline(&mut **text)
@@ -852,12 +933,15 @@ fn import(
         area.inner
     });
     ui.checkbox(mine, "If there is a secret key in it, it is my own");
-    let ready = !path.trim().is_empty() || !text.trim().is_empty();
-    match buttons(ui, "Import", ready) {
+    let (has_file, has_text) = (!file.is_empty(), !text.trim().is_empty());
+    if has_file && has_text {
+        description(ui, "Choose a file or paste a key, not both.");
+    }
+    match buttons(ui, "Import", has_file != has_text) {
         (true, _) => Action::Close,
         (_, true) => {
             let (store, mine) = (places.store.clone(), *mine);
-            let path = PathBuf::from(path.trim());
+            let path = file.path();
             // It stays in the field, in case this fails.
             let text = text.clone();
             run_import(ui, places, mine, move || {
@@ -937,31 +1021,8 @@ fn change_key(
             );
             ("Create subkey", true)
         }
-        Change::Revoke { reason, message } => {
-            ui.heading(format!("Revoke the key of {}?", name_of(key)));
-            let text = "This cannot be undone. You can still read old messages, but nobody should \
-                        use the key any more.";
-            callout(ui, Tone::Warning, text);
-            let current = REASONS.iter().find(|(value, _)| value == reason);
-            labelled(ui, "Reason", |ui| {
-                let field = ComboBox::from_id_salt("revocation-reason");
-                let field = field.selected_text(current.map_or("", |(_, label)| label));
-                let field = field.width(field_width(ui)).show_ui(ui, |ui| {
-                    for (value, label) in REASONS {
-                        ui.selectable_value(reason, value, label);
-                    }
-                });
-                field.response
-            });
-            text_field(ui, "Explanation that everyone can read", message, "");
-            ("Revoke permanently", true)
-        }
     };
     let complete = passphrase_field(ui, key, passphrase);
-    let buttons = match change {
-        Change::Revoke { .. } => delete_buttons,
-        _ => buttons,
-    };
     match buttons(ui, label, ready && complete) {
         (true, _) => Action::Close,
         (_, true) => {
@@ -972,6 +1033,70 @@ fn change_key(
             apply(ui, places, name, change, move |edit| {
                 store.edit(&id, secret.as_ref(), edit)
             })
+        }
+        _ => Action::None,
+    }
+}
+
+fn choose_reason(ui: &mut Ui, reason: &mut Reason) {
+    let current = REASONS.iter().find(|(value, _)| value == reason);
+    labelled(ui, "Reason", |ui| {
+        let field = ComboBox::from_id_salt("revocation-reason");
+        let field = field.selected_text(current.map_or("", |(_, label)| label));
+        let field = field.width(field_width(ui)).show_ui(ui, |ui| {
+            for (value, label) in REASONS {
+                ui.selectable_value(reason, value, label);
+            }
+        });
+        field.response
+    });
+}
+
+fn revoke(ui: &mut Ui, form: &mut RevokeForm, places: &Places) -> Action {
+    let key = &form.key;
+    ui.heading(format!("Revoke the key of {}?", name_of(key)));
+    let text = "This cannot be undone. You can still read old messages, but nobody should use \
+                the key any more.";
+    callout(ui, Tone::Warning, text);
+    if let Some(uses_prepared) = &mut form.uses_prepared {
+        if can_change(key) {
+            ui.radio_value(uses_prepared, false, "Say why, with the secret key");
+            ui.radio_value(uses_prepared, true, "Use the prepared revocation");
+        }
+        if *uses_prepared {
+            let text = "It was made together with the key. It needs no passphrase and gives no \
+                        reason.";
+            description(ui, text);
+        }
+    }
+    let uses_prepared = form.uses_prepared == Some(true);
+    let complete = uses_prepared || {
+        choose_reason(ui, &mut form.reason);
+        let label = "Explanation that everyone can read";
+        text_field(ui, label, &mut form.message, "");
+        passphrase_field(ui, key, &mut form.passphrase)
+    };
+    match delete_buttons(ui, "Revoke permanently", complete) {
+        (true, _) => Action::Close,
+        (_, true) => {
+            let (store, id) = (places.store.clone(), key.info.fingerprint.clone());
+            let secret = take_passphrase(key, &mut form.passphrase);
+            let (reason, message) = (form.reason, form.message.clone());
+            run(
+                ui,
+                places,
+                ("Revoked an OpenPGP key", key.info.name().to_owned()),
+                move || {
+                    if uses_prepared {
+                        store.revoke_prepared(&id)
+                    } else {
+                        store.revoke(&id, secret.as_ref(), reason, &message)
+                    }
+                },
+                with_news(places, |_| {
+                    "Revoked the key. Others need your public key again to see it.".to_owned()
+                }),
+            )
         }
         _ => Action::None,
     }
@@ -993,7 +1118,6 @@ fn apply(
         Change::RevokeName(_) => "Withdrew a name from an OpenPGP key",
         Change::RotateEncryption => "Added an encryption subkey",
         Change::AddLogin => "Added a subkey for logging in",
-        Change::Revoke { .. } => "Revoked an OpenPGP key",
     };
     let (edit, message): (Edit, &'static str) = match change {
         Change::Expiry(date) => {
@@ -1021,51 +1145,38 @@ fn apply(
             let edit = |key: &mut _, password: &_| edit::add_login_subkey(key, password, None);
             (Box::new(edit), "Created a subkey for logging in.")
         }
-        Change::Revoke { reason, message } => {
-            let (reason, message) = (*reason, message.clone());
-            let edit =
-                move |key: &mut _, password: &_| edit::revoke(key, password, reason, &message);
-            (Box::new(edit), "Revoked the key.")
-        }
     };
     run(
         ui,
         places,
         (action, name),
         move || store(edit),
-        move |_| format!("{message} Others need your public key again to see it."),
+        with_news(places, move |_| {
+            format!("{message} Others need your public key again to see it.")
+        }),
     )
 }
 
 fn change_passphrase(
     ui: &mut Ui,
     key: &KeyEntry,
-    [old, new, repeat]: [&mut SecretInput; 3],
+    change: &mut PassphraseChange,
     places: &Places,
 ) -> Action {
-    ui.heading("Change passphrase");
-    ui.label(name_of(key));
-    let encrypted = key.secret == SecretPart::Encrypted;
-    if encrypted {
-        old.show(ui, "Current passphrase");
-    }
-    new.show(ui, "New passphrase");
-    repeat.show(ui, "Repeat the new passphrase");
-    let ready = !new.is_empty() && new.matches(repeat) && !(encrypted && old.is_empty());
-    match buttons(ui, "Change passphrase", ready) {
+    match change.show(ui, &name_of(key)) {
         (true, _) => Action::Close,
         (_, true) => {
             let (store, id) = (places.store.clone(), key.info.fingerprint.clone());
-            let (old, new) = (encrypted.then(|| old.take()), new.take());
-            *repeat = SecretInput::default();
+            let [old, new] = change.take();
+            let is_protected = new.is_some();
             let copies = store.clone();
             run(
                 ui,
                 places,
                 ("Changed a passphrase", key.info.name().to_owned()),
-                move || store.change_passphrase(&id, old.as_ref(), Some(&new)),
+                move || store.change_passphrase(&id, old.as_ref(), new.as_ref()),
                 move |key| {
-                    let text = format!("Changed the passphrase of {}.", name_of(&key));
+                    let text = passphrase_changed(&name_of(&key), is_protected);
                     match old_passphrase_note(&copies, &key.info.fingerprint) {
                         Some(note) => format!("{text} {note}"),
                         None => text,
@@ -1210,10 +1321,15 @@ fn from_gnupg(
     }
 }
 
-fn delete(ui: &mut Ui, key: &KeyEntry, typed: &mut String, places: &Places) -> Action {
+fn delete(
+    ui: &mut Ui,
+    key: &KeyEntry,
+    copies: Option<&str>,
+    typed: &mut String,
+    places: &Places,
+) -> Action {
     ui.heading(format!("Delete the key of {}?", name_of(key)));
     let id = &key.info.fingerprint;
-    let copies = copies_note(&places.store, id);
     let confirmed = if key.secret == SecretPart::Missing && copies.is_none() {
         ui.label("You can import the public key again later.");
         true
@@ -1248,14 +1364,16 @@ fn delete(ui: &mut Ui, key: &KeyEntry, typed: &mut String, places: &Places) -> A
 
 #[cfg(test)]
 mod tests {
-    use super::{Badge, Dialog, SecretInput, badges, groups};
-    use crate::gui::pages::Page;
+    use super::{Badge, Dialog, PassphraseChange, badges, groups};
     use crate::gui::pages::testing::{open, wait};
+    use crate::gui::pages::{Page, Pages};
     use egui::Role;
+    use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
     use km_core::algorithm::PgpProfile;
     use km_pgp::store::KeyStore;
     use km_platform::paths::Paths;
+    use secrecy::ExposeSecret;
 
     #[test]
     fn new_passphrase_reminds_of_copies_with_an_old_one() {
@@ -1277,12 +1395,10 @@ mod tests {
             .dialogs
             .open(Dialog::Passphrase {
                 key,
-                old: SecretInput::default(),
-                new: SecretInput::default(),
-                repeat: SecretInput::default(),
+                change: PassphraseChange::new(false),
             });
         harness.run_steps(6);
-        for label in ["New passphrase", "Repeat the new passphrase"] {
+        for label in ["Passphrase", "Repeat the passphrase"] {
             let field = |h: &egui_kittest::Harness<'_, _>, text: Option<&str>| {
                 let field = h.get_by_role_and_label(Role::PasswordInput, label);
                 match text {
@@ -1302,6 +1418,73 @@ mod tests {
             h.query_by_label_contains("Changed the passphrase of Anna. This computer still has")
                 .is_some()
         });
+    }
+
+    /// The page with one key that has a passphrase, whose details are shown.
+    fn with_locked_key(own: bool) -> (tempfile::TempDir, KeyStore, Harness<'static, Pages>) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let store = KeyStore::new(paths.openpgp());
+        let passphrase = "forgotten".into();
+        let profile = PgpProfile::GnupgCompatible;
+        if own {
+            store
+                .generate(profile, "Anna", None, Some(&passphrase))
+                .unwrap();
+        } else {
+            let theirs = KeyStore::new(dir.path().join("theirs"));
+            let key = theirs.generate(profile, "Anna", None, None).unwrap();
+            let secret = theirs.export_secret(&key.info.fingerprint).unwrap();
+            store.import(secret.expose_secret().as_bytes()).unwrap();
+        }
+        let mut harness = open(Page::OpenPgp, paths);
+        let button = Role::Button;
+        wait(&mut harness, |h| {
+            h.query_by_role_and_label(button, "Anna").is_some()
+        });
+        harness.get_by_role_and_label(button, "Anna").click();
+        harness.run_steps(3);
+        (dir, store, harness)
+    }
+
+    #[test]
+    fn key_with_a_forgotten_passphrase_can_be_revoked() {
+        let (_dir, store, mut harness) = with_locked_key(true);
+        harness.get_by_label_contains("  Revoke").click();
+        harness.run_steps(6);
+        harness.get_by_label("Use the prepared revocation").click();
+        harness.run_steps(6);
+        assert!(harness.query_by_label("Passphrase").is_none());
+        harness.get_by_label("Revoke permanently").click();
+        wait(&mut harness, |h| {
+            h.query_by_label_contains("Revoked the key.").is_some()
+        });
+        assert!(store.list().unwrap().keys[0].info.revoked.is_some());
+    }
+
+    #[test]
+    fn enter_does_not_make_a_key_the_users_own() {
+        let (_dir, store, mut harness) = with_locked_key(false);
+        assert!(!store.find("Anna").unwrap().own);
+        harness.get_by_label_contains("This is my key").click();
+        harness.run_steps(6);
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(6);
+        assert!(!harness.state().openpgp.dialogs.is_working());
+        harness.get_by_label("It is my key").click();
+        wait(&mut harness, |h| {
+            h.query_by_label_contains("is your own key now").is_some()
+        });
+        assert!(store.find("Anna").unwrap().own);
+    }
+
+    #[test]
+    fn dialog_stays_filled_in_while_the_keys_are_read_again() {
+        let (_dir, _store, mut harness) = with_locked_key(true);
+        harness.state_mut().openpgp.refresh();
+        harness.step();
+        // The page does not become empty for a moment.
+        assert!(harness.query_by_label("Secret key").is_some());
     }
 
     #[test]

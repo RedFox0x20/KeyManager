@@ -4,6 +4,7 @@ use super::Shared;
 use crate::agent_keys::InAgent;
 use crate::cards::{self, OnCard};
 use crate::contacts::{Advice, open_book};
+use crate::gui::browser::Group;
 use crate::gui::card_pin::{CardPin, Unlock};
 use crate::gui::clipboard::copy_secret;
 use crate::gui::theme::Tone;
@@ -320,6 +321,39 @@ impl<T: Send + 'static> Reading<T> {
                 ui.spinner();
             }
         }
+    }
+}
+
+/// The groups of a list. They are made again only if the list or the search changed, as
+/// that takes long with many entries.
+pub struct Groups<T> {
+    source: Option<(Arc<T>, String)>,
+    groups: Arc<[Group]>,
+}
+
+impl<T> Default for Groups<T> {
+    fn default() -> Self {
+        Self {
+            source: None,
+            groups: Arc::new([]),
+        }
+    }
+}
+
+impl<T> Groups<T> {
+    /// `make` gets the search in lower case.
+    pub fn get(
+        &mut self,
+        list: &Arc<T>,
+        search: &str,
+        make: impl FnOnce(&str) -> Vec<Group>,
+    ) -> Arc<[Group]> {
+        let is_same = |(old, text): &(Arc<T>, String)| Arc::ptr_eq(old, list) && text == search;
+        if !self.source.as_ref().is_some_and(is_same) {
+            self.groups = make(&search.to_lowercase()).into();
+            self.source = Some((Arc::clone(list), search.to_owned()));
+        }
+        Arc::clone(&self.groups)
     }
 }
 
