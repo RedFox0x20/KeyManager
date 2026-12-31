@@ -191,6 +191,19 @@ pub enum Command {
         #[arg(long)]
         der: bool,
     },
+    /// Change, add or remove the passphrase of a private key
+    Passwd {
+        name: String,
+        /// Current passphrase
+        #[command(flatten)]
+        source: Source,
+        /// Read the new passphrase from the first line of a file
+        #[arg(long, value_name = "FILE", conflicts_with = "no_passphrase")]
+        new_passphrase_file: Option<PathBuf>,
+        /// Store the key without protection
+        #[arg(long)]
+        no_passphrase: bool,
+    },
     /// Delete a certificate and its private key
     Delete { name: String },
     /// Get certificates from Let's Encrypt and other public authorities
@@ -842,6 +855,19 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             single,
             der,
         } => session.export(name, *key, *single, *der)?,
+        Command::Passwd {
+            name,
+            source,
+            new_passphrase_file,
+            no_passphrase,
+        } => {
+            session.change_passphrase(
+                name,
+                source,
+                new_passphrase_file.as_deref(),
+                *no_passphrase,
+            )?;
+        }
         Command::Delete { name } => session.delete(name)?,
         Command::Acme(AcmeCommand::Issue(order)) => session.order(order)?,
         Command::Acme(AcmeCommand::Renew {
@@ -1226,6 +1252,36 @@ impl Session<'_> {
             entry.chain
         };
         self.cx.out.print(&text, &text)
+    }
+
+    fn change_passphrase(
+        &self,
+        name: &str,
+        source: &Source,
+        new_file: Option<&Path>,
+        no_passphrase: bool,
+    ) -> Result<()> {
+        let old = match self.store.get(name)?.private {
+            PrivatePart::Missing => return Err(StoreError::NoPrivateKey(name.to_owned()).into()),
+            PrivatePart::Encrypted => {
+                let question = format!("Current passphrase of {name}: ");
+                Some(source.existing(&question, self.cx.batch)?)
+            }
+            PrivatePart::Unencrypted => None,
+        };
+        let new = match new_file {
+            _ if no_passphrase => None,
+            Some(file) => Some(passphrase::read_file(file)?),
+            None => Some(passphrase::ask_new(self.cx.batch)?),
+        };
+        self.store
+            .change_passphrase(name, old.as_ref(), new.as_ref())?;
+        self.record("Changed a passphrase", name);
+        self.cx.message(&match new {
+            Some(_) => format!("Changed the passphrase of {name}."),
+            None => format!("The private key of {name} has no passphrase now."),
+        });
+        Ok(())
     }
 
     fn delete(&self, name: &str) -> Result<()> {

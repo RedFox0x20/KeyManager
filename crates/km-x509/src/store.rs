@@ -2,12 +2,12 @@
 
 use km_legacy::{Description, LegacyError};
 use km_platform::batch::{Batch, BatchError};
-use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
+use km_platform::fs::{Access, Existing, Staged, WriteError, create_private_dir, write_private};
 use pkcs8::der::pem::LineEnding;
 use pkcs8::{PrivateKeyInfoRef, SecretDocument};
 use secrecy::{ExposeSecret, SecretString};
 use std::fs::File;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -354,6 +354,36 @@ impl Store {
         decrypt_key(&Zeroizing::new(text), passphrase)
     }
 
+    /// Changes, adds or removes the passphrase of a private key. `old` is ignored if
+    /// the key has none.
+    ///
+    /// # Errors
+    /// Fails when the old passphrase is missing or wrong, or the new one is empty.
+    /// The file then stays as it is.
+    pub fn change_passphrase(
+        &self,
+        name: &str,
+        old: Option<&SecretString>,
+        new: Option<&SecretString>,
+    ) -> Result<Entry, StoreError> {
+        // Says whether the key is here, before the lock creates the folder.
+        self.get(name)?;
+        let _lock = self.lock()?;
+        let key = self.load_key(name, old)?;
+        let pem = encrypt_key(&key, new)?;
+        let path = self.directory(name)?.join(KEY);
+        let mut file = Staged::new(&path, Existing::Replace, Access::Private)?;
+        file.write_all(pem.as_bytes()).map_err(io_error(&path))?;
+        file.flush().map_err(io_error(&path))?;
+        // Read again from the disk. The only copy of a key is at stake.
+        let written = std::fs::read_to_string(file.temporary_path()).map(Zeroizing::new);
+        if decrypt_key(&written.map_err(io_error(&path))?, new)? != key {
+            return Err(StoreError::Key("the new file is damaged".to_owned()));
+        }
+        file.commit()?;
+        self.get(name)
+    }
+
     /// Deletes a certificate with its private key. This cannot be undone.
     ///
     /// # Errors
@@ -446,6 +476,51 @@ mod tests {
             ));
             assert!(store.save_key(&name, &key, None).is_err());
         }
+    }
+
+    #[test]
+    fn a_passphrase_can_be_changed_added_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        let (first, second) = (SecretString::from("first"), SecretString::from("second"));
+        let key = generate_key(CertAlgorithm::EcdsaP256)
+            .unwrap()
+            .serialize_der();
+        store.add("web", "chain", Some(&key), Some(&first)).unwrap();
+
+        let empty = SecretString::from("");
+        for (old, new) in [
+            (None, Some(&second)),
+            (Some(&second), Some(&second)),
+            (Some(&first), Some(&empty)),
+        ] {
+            assert!(store.change_passphrase("web", old, new).is_err());
+            assert_eq!(*store.load_key("web", Some(&first)).unwrap(), key);
+        }
+
+        let change = |old, new| store.change_passphrase("web", old, new).unwrap();
+        let entry = change(Some(&first), Some(&second));
+        assert_eq!(entry.private, PrivatePart::Encrypted);
+        assert_eq!(entry.chain, "chain");
+        assert!(store.load_key("web", Some(&first)).is_err());
+        assert_eq!(*store.load_key("web", Some(&second)).unwrap(), key);
+        assert_eq!(
+            change(Some(&second), None).private,
+            PrivatePart::Unencrypted
+        );
+        assert_eq!(*store.load_key("web", None).unwrap(), key);
+        assert_eq!(change(None, Some(&first)).private, PrivatePart::Encrypted);
+        assert_eq!(*store.load_key("web", Some(&first)).unwrap(), key);
+
+        store.add("foreign", "chain", None, None).unwrap();
+        assert!(matches!(
+            store.change_passphrase("foreign", None, Some(&first)),
+            Err(StoreError::NoPrivateKey(_))
+        ));
+        assert!(matches!(
+            store.change_passphrase("other", None, Some(&first)),
+            Err(StoreError::NotFound(_))
+        ));
     }
 
     #[cfg(unix)]

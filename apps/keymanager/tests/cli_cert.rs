@@ -415,3 +415,35 @@ fn key_in_an_old_format_is_imported_with_a_warning() {
     let messages = String::from_utf8(output.stderr).unwrap();
     assert!(!messages.contains("WARNING"), "{messages}");
 }
+
+#[test]
+fn the_passphrase_of_a_key_can_be_changed() {
+    let home = Home::with_authorities();
+    home.0.write("new", "another\n");
+    home.ok("issue web --issuer ca --for www.example.org --passphrase-file pw");
+    let before = home.ok("export web --key");
+    // Without the old or the new passphrase, nobody is there to ask.
+    assert_eq!(home.code("passwd web --new-passphrase-file new"), Some(5));
+    assert_eq!(home.code("passwd web --passphrase-file pw"), Some(5));
+    let change = "passwd web --new-passphrase-file new --passphrase-file";
+    assert_eq!(home.code(&format!("{change} bad")), Some(5));
+    assert_eq!(home.ok("export web --key"), before);
+
+    home.ok(&format!("{change} pw"));
+    assert_eq!(home.json("show web")["private_key"], "encrypted");
+    assert_eq!(home.code(&format!("{change} pw")), Some(5));
+    home.ok("passwd web --passphrase-file new --no-passphrase");
+    assert_eq!(home.json("show web")["private_key"], "unencrypted");
+    // An authority still signs afterwards.
+    home.ok("passwd ca --new-passphrase-file new");
+    let issue = "issue mail --issuer ca --for a@example.org --usage email --no-passphrase";
+    assert_eq!(home.code(issue), Some(5));
+    home.ok(&format!("{issue} --issuer-passphrase-file new"));
+
+    home.0.write("mail.pem", home.ok("export mail"));
+    home.ok("import copy mail.pem");
+    let output = home.run("passwd copy --no-passphrase");
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(text.contains("no private key"), "{text}");
+}
