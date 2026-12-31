@@ -89,8 +89,9 @@ impl Authorities {
     /// Fails when the file is damaged or cannot be read.
     pub fn distrusted(&self) -> Result<Vec<Certificate>, ChainError> {
         match read_list(&self.distrusted)? {
-            // This program never leaves an empty one, and nobody may be trusted
-            // again because a file was cut off.
+            // This version never leaves an empty one, and nobody may be trusted again
+            // because a file was cut off. Earlier versions left one after the last
+            // entry was removed. That looks the same, so only the user can tell.
             Some(list) if list.is_empty() => Err(ChainError::EmptyList(self.distrusted.clone())),
             list => Ok(list.unwrap_or_default()),
         }

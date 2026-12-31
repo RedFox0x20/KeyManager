@@ -43,8 +43,9 @@ pub enum ChainError {
     },
     /// The list of authorities that the user does not trust has lost its contents.
     #[error(
-        "{0} is empty, so it may be damaged. It lists the authorities that you do not trust. \
-         Delete it if there are none"
+        "{0} is empty. It lists the authorities that you do not trust, so it may be damaged. \
+         Earlier versions also left it empty after the last entry was removed. In that case, \
+         delete the file"
     )]
     EmptyList(PathBuf),
     /// The list could not be written.
