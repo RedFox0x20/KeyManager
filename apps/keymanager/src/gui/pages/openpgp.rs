@@ -1026,6 +1026,11 @@ fn change_key(
         }
     };
     let complete = passphrase_field(ui, key, passphrase);
+    // A withdrawn name cannot come back, so Enter is not enough.
+    let buttons = match change {
+        Change::RevokeName(_) => delete_buttons,
+        _ => buttons,
+    };
     match buttons(ui, label, ready && complete) {
         (true, _) => Action::Close,
         (_, true) => {
@@ -1291,9 +1296,12 @@ fn from_gnupg(
                     let row = ui
                         .selectable_label(current, format!("{symbol}  {}", printable(name)))
                         .on_hover_text(&key.fingerprint);
-                    if row.clicked() {
+                    if row.clicked() && !current {
                         *selected = Some(key.clone());
                         *secret = key.secret;
+                        // They were meant for the other key.
+                        *mine = false;
+                        *passphrase = SecretInput::default();
                     }
                 }
             });
@@ -1311,7 +1319,8 @@ fn from_gnupg(
         ((_, true), Some(key)) => {
             let (own, id) = (places.clone(), key.fingerprint.clone());
             let passphrase = (*secret && key.secret).then(|| passphrase.take());
-            let mine = *mine;
+            // Without the secret key, nobody was asked.
+            let mine = *mine && passphrase.is_some();
             run_import(ui, places, mine, move || match passphrase {
                 Some(passphrase) => {
                     let key = own.gnupg.export_secret(&id, Some(&passphrase))?;
@@ -1367,13 +1376,16 @@ fn delete(
 
 #[cfg(test)]
 mod tests {
-    use super::{Badge, Dialog, PassphraseChange, badges, groups};
+    use super::{Badge, Change, Dialog, PassphraseChange, badges, groups};
     use crate::gui::pages::testing::{open, wait};
     use crate::gui::pages::{Page, Pages};
+    use crate::gui::widgets::SecretInput;
+    use crate::gui::worker::Task;
     use egui::Role;
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
     use km_core::algorithm::PgpProfile;
+    use km_pgp::gnupg::GnupgKey;
     use km_pgp::store::KeyStore;
     use km_platform::paths::Paths;
     use secrecy::ExposeSecret;
@@ -1479,6 +1491,57 @@ mod tests {
             h.query_by_label_contains("is your own key now").is_some()
         });
         assert!(store.find("Anna").unwrap().own);
+    }
+
+    #[test]
+    fn enter_does_not_withdraw_a_name() {
+        let (_dir, store, mut harness) = with_locked_key(true);
+        let dialog = Dialog::Change {
+            key: store.find("Anna").unwrap(),
+            change: Change::RevokeName("Anna".to_owned()),
+            passphrase: SecretInput::typed("forgotten"),
+        };
+        harness.state_mut().openpgp.dialogs.open(dialog);
+        harness.run_steps(6);
+        assert!(harness.query_by_label("Passphrase").is_some());
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(6);
+        assert!(!harness.state().openpgp.dialogs.is_working());
+        assert!(harness.query_by_label("Passphrase").is_some());
+    }
+
+    #[test]
+    fn answers_about_one_key_in_gnupg_do_not_count_for_another() {
+        let key = |name: &str| GnupgKey {
+            fingerprint: name.repeat(8),
+            user_ids: vec![name.to_owned()],
+            secret: true,
+            unusable: false,
+            owner_judged: false,
+            parts: Vec::new(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = open(Page::OpenPgp, Paths::below(dir.path()));
+        let dialog = Dialog::FromGnupg {
+            list: Task::Done(Ok(vec![key("Anna"), key("Ben")])),
+            selected: Some(key("Anna")),
+            secret: true,
+            mine: true,
+            passphrase: SecretInput::typed("secret"),
+        };
+        harness.state_mut().openpgp.dialogs.open(dialog);
+        harness.run_steps(6);
+        let own = |h: &Harness<'_, Pages>| {
+            h.get_by_label("This is my own key")
+                .accesskit_node()
+                .toggled()
+        };
+        assert_eq!(own(&harness), Some(egui::accesskit::Toggled::True));
+        harness.get_by_label_contains("  Ben").click();
+        harness.run_steps(6);
+        assert_eq!(own(&harness), Some(egui::accesskit::Toggled::False));
+        let field = harness.get_by_label("Passphrase in GnuPG, if it has one");
+        assert_eq!(field.value().unwrap_or_default(), "");
     }
 
     #[test]

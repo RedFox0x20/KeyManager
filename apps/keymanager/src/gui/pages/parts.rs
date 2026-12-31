@@ -700,6 +700,7 @@ impl SignerField {
         choices: Vec<Choice>,
         none: Option<&str>,
     ) -> bool {
+        let before = self.chosen.clone();
         if !choices.iter().any(|c| Some(&c.key) == self.chosen.as_ref()) {
             // Signing is the purpose where it is not optional.
             let first = choices.first().filter(|_| none.is_none());
@@ -710,7 +711,6 @@ impl SignerField {
             callout(ui, Tone::Info, text);
             return false;
         }
-        let before = self.chosen.clone();
         let current = choices
             .iter()
             .find(|c| Some(&c.key) == self.chosen.as_ref());
@@ -912,6 +912,32 @@ mod tests {
             assert_eq!(field.take_passphrase().is_some(), locked);
             assert!(field.passphrase.is_empty());
         }
+    }
+
+    #[test]
+    fn passphrase_goes_when_its_key_vanishes() {
+        let field = SignerField {
+            chosen: Some(SigningKey::Pgp("deleted".to_owned())),
+            passphrase: SecretInput::typed("secret"),
+            locked: true,
+            ..SignerField::default()
+        };
+        let harness = egui_kittest::Harness::new_ui_state(
+            |ui, field: &mut SignerField| {
+                let choice = Choice {
+                    key: SigningKey::Pgp("other".to_owned()),
+                    in_gnupg: None,
+                    label: "Other".to_owned(),
+                    locked: true,
+                    place: None,
+                };
+                field.choose(ui, "Sign with", &Keys::default(), vec![choice], None);
+            },
+            field,
+        );
+        let field = harness.state();
+        assert_eq!(field.chosen, Some(SigningKey::Pgp("other".to_owned())));
+        assert!(field.passphrase.is_empty());
     }
 
     #[test]

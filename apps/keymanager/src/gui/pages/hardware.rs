@@ -916,7 +916,14 @@ fn move_key(
         )
     };
     let names = choices.iter().map(label).enumerate();
+    let before = form.chosen;
     choose(ui, "Key", &mut form.chosen, &names.collect::<Vec<_>>());
+    if form.chosen != before {
+        // They were meant for the other key.
+        form.passphrase = SecretInput::default();
+        form.has_backup = false;
+        form.replace = false;
+    }
     let Some((key, parts)) = choices.get(form.chosen) else {
         return Action::Close;
     };
@@ -1039,6 +1046,49 @@ mod tests {
         harness.get_by_label("Close").click();
         harness.run_steps(3);
         assert!(harness.query_by_label("Move a key to the card").is_none());
+    }
+
+    #[test]
+    fn choices_for_one_key_do_not_count_for_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let store = KeyStore::new(paths.openpgp());
+        let profile = km_core::algorithm::PgpProfile::GnupgCompatible;
+        for name in ["Anna", "Ben"] {
+            store.generate(profile, name, None, None).unwrap();
+        }
+        let form = MoveForm {
+            choices: Task::Done(Ok(movable_keys(&paths).unwrap())),
+            chosen: 0,
+            passphrase: SecretInput::typed("secret"),
+            keep: false,
+            replace: true,
+            has_backup: true,
+        };
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size([600.0, 900.0])
+            .with_context_setup(crate::gui::theme::install_fonts)
+            .build_ui_state(
+                move |ui, (form, pin): &mut (MoveForm, PinField)| {
+                    move_key(ui, &card(), form, pin, &paths);
+                },
+                (form, PinField::default()),
+            );
+        harness.run_steps(3);
+        assert!(harness.state().0.has_backup);
+        harness.get_by_role(egui::Role::ComboBox).click();
+        harness.run_steps(3);
+        let Task::Done(Ok(choices)) = &harness.state().0.choices else {
+            panic!("the keys are gone");
+        };
+        let other = format!("{} (", choices[1].0.info.name());
+        let entries = harness.query_all_by_label_contains(&other);
+        entries.last().unwrap().click();
+        harness.run_steps(3);
+        let form = &harness.state().0;
+        assert_eq!(form.chosen, 1);
+        assert!(form.passphrase.is_empty());
+        assert!(!form.has_backup && !form.replace);
     }
 
     #[cfg(unix)]

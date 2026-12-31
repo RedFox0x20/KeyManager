@@ -1020,14 +1020,21 @@ fn show_preview(
             .any(|known| known.eq_ignore_ascii_case(address))
     };
     let notices = &preview.notices;
+    let mut has_changed = false;
     egui::ScrollArea::vertical()
         .max_height(360.0)
         .show(ui, |ui| {
             for ((candidate, chosen), notice) in preview.keys.iter_mut().zip(notices) {
                 let is_new = !candidate.address.as_ref().is_some_and(has_address);
+                let before = *chosen;
                 show_candidate(ui, candidate, chosen, notice.as_ref(), is_new);
+                has_changed |= *chosen != before;
             }
         });
+    if has_changed {
+        // The user agreed to something else.
+        preview.confirmed = false;
+    }
     let suspicious = preview
         .keys
         .iter()
@@ -1407,6 +1414,38 @@ mod tests {
             h.query_by_label_contains("Git still accepts a key of this person")
                 .is_some()
         });
+    }
+
+    #[test]
+    fn agreement_does_not_count_for_other_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        meet(&paths, "Anna Berg", "anna@example.org");
+        let candidate = |name: &str| {
+            let key = km_ssh::key::generate(SshAlgorithm::Ed25519, name, None).unwrap();
+            let line = key.public_key().to_openssh().unwrap();
+            let mut found = read_candidates(line.as_bytes(), "file").unwrap();
+            found[0].address = Some("anna@example.org".to_owned());
+            found.remove(0)
+        };
+        let preview = Preview::new(vec![candidate("one"), candidate("two")], None);
+        let mut harness = open(Page::Contacts, paths);
+        let dialogs = &mut harness.state_mut().contacts.dialogs;
+        dialogs.open(Dialog::Preview(preview));
+        let text = "I know why this key is different, and want to add it";
+        wait(&mut harness, |h| h.query_by_label(text).is_some());
+        let agreed = |h: &Harness<'_, Pages>| h.get_by_label(text).accesskit_node().toggled();
+        harness.get_by_label(text).click();
+        harness.run_steps(3);
+        assert_eq!(agreed(&harness), Some(egui::accesskit::Toggled::True));
+        let is_key = |node: &egui_kittest::Node<'_>| {
+            let label = node.accesskit_node().label();
+            label.is_some_and(|label| label != text)
+        };
+        let key = harness.query_all_by_role(Role::CheckBox).find(is_key);
+        key.unwrap().click();
+        harness.run_steps(3);
+        assert_eq!(agreed(&harness), Some(egui::accesskit::Toggled::False));
     }
 
     #[test]
