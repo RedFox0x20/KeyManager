@@ -10,6 +10,9 @@ pub mod issue;
 pub mod kem;
 pub mod manage;
 pub mod name;
+// The checks start to use it one after the other.
+#[allow(dead_code)]
+mod path;
 pub mod pkcs12;
 pub mod revocation;
 pub mod store;

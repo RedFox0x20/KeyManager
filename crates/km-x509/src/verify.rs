@@ -7,6 +7,7 @@ use crate::inspect::{
 };
 use crate::issue::Usage;
 use crate::name::Name;
+use crate::path::names::{is_excluded, is_within};
 use crate::revocation::{Reason, Record};
 use crate::text::one_line;
 use crate::trust::TrustedBy;
@@ -17,7 +18,6 @@ use aws_lc_rs::signature::{
     VerificationAlgorithm,
 };
 use km_core::outdated::Outdated;
-use std::net::IpAddr;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::{GeneralName, IssuingDistributionPoint, ParsedExtension};
 use x509_parser::parse_x509_crl;
@@ -54,8 +54,18 @@ pub enum SignatureError {
 }
 
 impl SignatureError {
+    /// Why a signature that fits is refused, if it is.
+    pub(crate) const fn for_weak(refused: Weak, bits: usize) -> Option<Self> {
+        match (refused.sha1, refused.short_rsa) {
+            (false, false) => None,
+            (true, false) => Some(Self::Weak),
+            (false, true) => Some(Self::ShortKey(bits)),
+            (true, true) => Some(Self::WeakShortKey(bits)),
+        }
+    }
+
     /// What the user would have to accept.
-    const fn reasons(self) -> Weak {
+    pub(crate) const fn reasons(self) -> Weak {
         match self {
             Self::Weak => Weak::SHA1,
             Self::ShortKey(bits) if bits >= SHORTEST_RSA => Weak::SHORT_RSA,
@@ -79,12 +89,7 @@ fn check_weak(
     ours.verify_signature(&key.subject_public_key.data, data, signature)
         .map_err(|_| SignatureError::Wrong)?;
     let bits = rsa_bits(key).unwrap_or_default();
-    match (refused.sha1, refused.short_rsa) {
-        (false, false) => Ok(()),
-        (true, false) => Err(SignatureError::Weak),
-        (false, true) => Err(SignatureError::ShortKey(bits)),
-        (true, true) => Err(SignatureError::WeakShortKey(bits)),
-    }
+    SignatureError::for_weak(refused, bits).map_or(Ok(()), Err)
 }
 
 /// Checks a signature over `data`, including ML-DSA. `accepted` says which weak
@@ -186,9 +191,28 @@ pub enum Problem {
     /// It has rules that we do not know, so it has to be refused.
     #[error("it has an extension that cannot be checked here ({0})")]
     UnknownExtension(String),
+    /// It has a name that cannot be compared with the rules of an authority above.
+    #[error("a certificate below it has a name that cannot be read")]
+    UnreadableName,
+    /// It has an old version, which cannot say what it is for.
+    #[error("it has the old version {0}, which does not say what it may be used for")]
+    Version(u32),
+    /// There are more authorities above it than ever needed.
+    #[error("there are too many authorities above it")]
+    TooManyLevels,
+    /// Checking everything that came with it would take too long.
+    #[error("it comes with too many other certificates")]
+    TooManyIssuers,
+    /// The library that checks everything a second time found something else.
+    #[error("a second check refused it ({0})")]
+    SecondCheck(String),
     /// It was withdrawn.
     #[error("it was revoked: {0}")]
     Revoked(String),
+    /// An authority that is not on the way was withdrawn, although it signed one of
+    /// these certificates. The text says which one.
+    #[error("{0}")]
+    RevokedAuthority(String),
     /// The newest revocation list that we have is too old.
     #[error("the revocation list is out of date")]
     OldRevocationList,
@@ -310,7 +334,7 @@ struct Path<'a> {
 }
 
 /// Whether the certificate names the key of another issuer of the same name.
-fn names_other_key(certificate: &X509Certificate, issuer: &X509Certificate) -> bool {
+pub(crate) fn names_other_key(certificate: &X509Certificate, issuer: &X509Certificate) -> bool {
     let wanted =
         certificate
             .iter_extensions()
@@ -455,7 +479,7 @@ fn find_path<'a>(
     path
 }
 
-fn check_dates(certificate: &X509Certificate, time: u64) -> Option<Problem> {
+pub(crate) fn check_dates(certificate: &X509Certificate, time: u64) -> Option<Problem> {
     if seconds(certificate.validity().not_after) < time {
         Some(Problem::Expired)
     } else if seconds(certificate.validity().not_before) > time {
@@ -537,51 +561,6 @@ fn allows(certificate: &X509Certificate, usage: Usage, is_owner: bool) -> bool {
 pub(crate) fn own_names(certificate: &X509Certificate) -> Vec<Name> {
     let extensions = certificate.extensions().iter();
     comparable_names(extensions.map(x509_parser::extensions::X509Extension::parsed_extension))
-}
-
-fn in_network(address: IpAddr, network: &[u8]) -> bool {
-    let bytes = match address {
-        IpAddr::V4(address) => address.octets().to_vec(),
-        IpAddr::V6(address) => address.octets().to_vec(),
-    };
-    let (base, mask) = network.split_at(network.len() / 2);
-    let matches = |((own, base), mask): ((&u8, &u8), &u8)| own & mask == base & mask;
-    base.len() == bytes.len() && bytes.iter().zip(base).zip(mask).all(matches)
-}
-
-/// Whether a name is in a part of the name space. `None` means that the rule is
-/// for names of another kind.
-fn is_within(name: &Name, rule: &GeneralName) -> Option<bool> {
-    let below = |host: &str, rule: &str| {
-        let (host, rule) = (host.to_ascii_lowercase(), rule.to_ascii_lowercase());
-        let suffix = rule.strip_prefix('.').unwrap_or(&rule);
-        let parent = host.strip_suffix(suffix);
-        rule.is_empty()
-            || parent.is_some_and(|rest| {
-                rest.ends_with('.') || rest.is_empty() && !rule.starts_with('.')
-            })
-    };
-    match (name, rule) {
-        (Name::Dns(name), GeneralName::DNSName(rule)) => Some(below(name, rule)),
-        (Name::Email(name), GeneralName::RFC822Name(rule)) => {
-            let host = name.rsplit('@').next().unwrap_or_default();
-            Some(if rule.contains('@') {
-                name.eq_ignore_ascii_case(rule)
-            } else if rule.starts_with('.') {
-                below(host, rule)
-            } else {
-                host.eq_ignore_ascii_case(rule)
-            })
-        }
-        (Name::Ip(name), GeneralName::IPAddress(rule)) => Some(in_network(*name, rule)),
-        _ => None,
-    }
-}
-
-/// Whether an exception is about a name, or about one that it covers.
-fn is_excluded(name: &Name, rule: &GeneralName) -> bool {
-    is_within(name, rule) == Some(true)
-        || matches!(rule, GeneralName::DNSName(host) if name.covers(&Name::Dns((*host).to_owned())))
 }
 
 /// Checks the names against the rules of an authority above.
@@ -876,39 +855,9 @@ impl Check {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inspect::address;
 
     fn name(text: &str) -> Name {
         text.parse().unwrap()
-    }
-
-    #[test]
-    fn host_rules_cover_whole_labels() {
-        let within = |host, rule| is_within(&name(host), &GeneralName::DNSName(rule));
-        assert_eq!(within("www.example.org", "example.org"), Some(true));
-        assert_eq!(within("example.org", "example.org"), Some(true));
-        assert_eq!(within("example.org", ".example.org"), Some(false));
-        assert_eq!(within("badexample.org", "example.org"), Some(false));
-        assert_eq!(within("me@example.org", "example.org"), None);
-    }
-
-    #[test]
-    fn network_rules_use_their_mask() {
-        let rule = GeneralName::IPAddress(&[10, 0, 0, 0, 255, 0, 0, 0]);
-        assert_eq!(is_within(&name("10.1.2.3"), &rule), Some(true));
-        assert_eq!(is_within(&name("11.1.2.3"), &rule), Some(false));
-        assert_eq!(is_within(&name("::1"), &rule), Some(false));
-        let network = [192, 168, 1, 0, 255, 255, 255, 0];
-        assert_eq!(address(&network), None);
-    }
-
-    #[test]
-    fn email_rules_cover_a_mailbox_a_host_or_its_children() {
-        let within = |rule| is_within(&name("me@mail.example.org"), &GeneralName::RFC822Name(rule));
-        assert_eq!(within("me@mail.example.org"), Some(true));
-        assert_eq!(within("mail.example.org"), Some(true));
-        assert_eq!(within(".example.org"), Some(true));
-        assert_eq!(within("example.org"), Some(false));
     }
 
     #[test]
