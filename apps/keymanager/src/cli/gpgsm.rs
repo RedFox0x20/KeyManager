@@ -7,7 +7,7 @@ use super::gpg::{
     Action, BAD_SIGNATURE, FAILURE, Options, leave_to, read_file, read_input, report,
 };
 use crate::activity;
-use crate::messages::printable;
+use crate::messages::{printable, tell, write_stdout};
 use crate::prompt::{self, KeyUse, Subject};
 use crate::smime::{check_signer, find_signing, now, signer, stored, trusted};
 use anyhow::{Result, anyhow, bail};
@@ -182,7 +182,7 @@ fn check(options: &Options, arguments: &[OsString], paths: &Paths) -> Result<Exi
     let data = read(data_file)?;
     let trusted = trusted(paths, &[], &[])?;
     if let Some(problem) = &trusted.system_problem {
-        eprintln!("km-gpgsm: {problem}");
+        tell(&format!("km-gpgsm: {problem}"));
     }
     let signed = verify(
         &signature.message,
@@ -198,9 +198,12 @@ fn check(options: &Options, arguments: &[OsString], paths: &Paths) -> Result<Exi
     };
     let (lines, text, code) = describe(signature);
     report(options.status, &lines)?;
-    eprintln!("km-gpgsm: {}", printable(&text));
+    tell(&format!("km-gpgsm: {}", printable(&text)));
     if let Some(certificate) = &signature.certificate {
-        eprintln!("km-gpgsm: certificate {}", certificate.fingerprint());
+        tell(&format!(
+            "km-gpgsm: certificate {}",
+            certificate.fingerprint()
+        ));
     }
     Ok(ExitCode::from(code))
 }
@@ -217,7 +220,7 @@ pub fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
         };
         match action {
             Action::Version => {
-                println!("km-gpgsm {}", env!("CARGO_PKG_VERSION"));
+                write_stdout(concat!("km-gpgsm ", env!("CARGO_PKG_VERSION"), "\n").as_bytes())?;
                 Ok(ExitCode::SUCCESS)
             }
             Action::Verify => check(&options, &arguments, &paths),

@@ -15,7 +15,7 @@ pub(super) use options::{Action, Options};
 
 use super::output;
 use crate::contacts::open_book;
-use crate::messages::{other_revocation, printable};
+use crate::messages::{other_revocation, printable, tell, write_stdout};
 use anyhow::{Context as _, Result, bail};
 use km_discovery::contacts::{Book, Contact, Kind, Trust};
 use km_pgp::PublicKey;
@@ -327,15 +327,17 @@ impl Known {
                 ),
             };
             let key = checked.details.issuer.as_deref().unwrap_or("unknown");
-            eprintln!("km-gpg: {text} \"{name}\"\nkm-gpg: key {key}");
+            tell(&format!("km-gpg: {text} \"{name}\"\nkm-gpg: key {key}"));
             if checked.verdict == Verdict::Valid && trust == "UNDEFINED" {
-                eprintln!("km-gpg: WARNING: you have not verified that the key is theirs");
+                tell("km-gpg: WARNING: you have not verified that the key is theirs");
             }
             if let Some(note) = signer.and_then(other_revocation) {
-                eprintln!("km-gpg: WARNING: {note}");
+                tell(&format!("km-gpg: WARNING: {note}"));
             }
             if let Some(hash) = broken_hash(checked.details.hash_algorithm) {
-                eprintln!("km-gpg: the signature uses the hash algorithm {hash}, which is broken");
+                tell(&format!(
+                    "km-gpg: the signature uses the hash algorithm {hash}, which is broken"
+                ));
             }
             code = code.max(result);
         }
@@ -385,7 +387,7 @@ pub fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
         };
         match action {
             Action::Version => {
-                println!("km-gpg {}", env!("CARGO_PKG_VERSION"));
+                write_stdout(concat!("km-gpg ", env!("CARGO_PKG_VERSION"), "\n").as_bytes())?;
                 Ok(ExitCode::SUCCESS)
             }
             Action::SignDetached | Action::Sign | Action::SignText => call.sign(action),

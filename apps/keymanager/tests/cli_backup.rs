@@ -298,7 +298,7 @@ fn settings_that_cannot_be_written_do_not_stop_a_restore() {
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     let skipped = result["data"]["skipped"].as_array().unwrap();
     assert_eq!(skipped.len(), 1);
-    assert_eq!(skipped[0]["path"], link.to_str().unwrap());
+    assert_eq!(skipped[0]["file"], link.to_str().unwrap());
     assert!(new.exists("data/contacts.json"));
 }
 
@@ -339,7 +339,7 @@ fn restored_ssh_key_stays_unconfirmed() {
     stranger.write("note", "hello");
     stranger.ok(&["sign", "note", "--ssh-key", "id_a"]);
     old.write("sent", stranger.read("ssh/id_a"));
-    old.ok(&["ssh", "import", "sent", "--name", "sent"]);
+    old.ok(&["ssh", "import", "sent", "sent"]);
     old.ok(&with_passphrase(&["backup", "create", "-o", "b"]));
     let bring = |home: &Home| {
         for (name, from) in [("b", &old), ("note", &stranger), ("note.sig", &stranger)] {
@@ -446,7 +446,7 @@ fn older_ssh_key_from_paper_gets_the_current_format_among_those_of_ssh() {
     let restored = home.read("ssh/old");
     assert!(restored.starts_with(b"-----BEGIN OPENSSH PRIVATE KEY-----"));
     let public = std::fs::read_to_string(sandbox.path().join("made.pub")).unwrap();
-    let key = home.ok(&["ssh", "public", "old"]);
+    let key = home.ok(&["ssh", "export", "old"]);
     assert!(public.starts_with(key.trim()), "{key}");
     // A link in the folder of ssh leads to the file.
     #[cfg(unix)]
@@ -509,7 +509,7 @@ fn trust_in(home: &Home, name: &str) -> String {
 #[test]
 fn older_backup_does_not_make_revoked_certificates_valid_again() {
     let home = Home::empty();
-    home.ok(&["cert", "authority", "create", "ca", "--no-passphrase"]);
+    home.ok(&["cert", "authority", "generate", "ca", "--no-passphrase"]);
     for name in ["one", "two"] {
         let issue = ["cert", "issue", name, "--issuer", "ca", "--for", "a.org"];
         home.ok(&[&issue[..], &["--no-passphrase"]].concat());
@@ -542,7 +542,7 @@ fn older_backup_does_not_make_revoked_certificates_valid_again() {
 #[test]
 fn list_after_a_restore_has_a_higher_number_than_all_before() {
     let (old, new) = (Home::empty(), Home::empty());
-    old.ok(&["cert", "authority", "create", "ca", "--no-passphrase"]);
+    old.ok(&["cert", "authority", "generate", "ca", "--no-passphrase"]);
     let number = |home: &Home| -> u64 {
         home.write("list.pem", home.ok(&["cert", "crl", "ca"]));
         let info = home.json(&["cert", "inspect", "list.pem"]);
@@ -572,7 +572,7 @@ fn older_backup_does_not_undo_what_the_user_thinks_of_others() {
         home.ok(&["contacts", "trust", name, "--allow-signing", "--yes"]);
     }
     let other = Home::empty();
-    other.ok(&["cert", "authority", "create", "root", "--no-passphrase"]);
+    other.ok(&["cert", "authority", "generate", "root", "--no-passphrase"]);
     home.write("root.pem", other.ok(&["cert", "export", "root"]));
     home.ok(&["cert", "trust", "root.pem", "--yes"]);
     assert_eq!(home.code(&["cert", "verify", "root.pem"]), 0);
@@ -765,4 +765,19 @@ fn files_of_the_first_version_are_understood() {
     );
     let info = home.json(&["cert", "inspect", "list.pem"]);
     assert_eq!(info[0]["revoked"].as_array().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_backup_reads_its_passphrase_from_a_pipe_only_once() {
+    let home = Home::new();
+    let source = ["--passphrase-file", "/dev/stdin"];
+    let create = ["backup", "create", "-o", "all.pgp"];
+    let output = home.run_with(&[&create[..], &source].concat(), b"secret\n");
+    assert!(output.status.success(), "{output:?}");
+    let output = home.run_with(
+        &[&["backup", "test", "all.pgp"][..], &source].concat(),
+        b"secret\n",
+    );
+    assert!(output.status.success(), "{output:?}");
 }

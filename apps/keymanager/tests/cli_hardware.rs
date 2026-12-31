@@ -100,6 +100,11 @@ impl Home {
 #[test]
 fn a_new_key_on_the_card_signs_and_decrypts() {
     let home = Home::with_card_key();
+    let fields = "{admin_pin_tries holder keys[{algorithm created fingerprint slot stored_key \
+                  touch}] manufacturer name pin_tries signatures url version}";
+    assert_eq!(km_testkit::json_fields(&home.card()), fields);
+    let list = home.json(&["hardware", "list"]);
+    assert_eq!(km_testkit::json_fields(&list), format!("[{fields}]"));
     home.ok(&["sign", "note", "--passphrase-file", "pin"]);
     home.ok(&["verify", "note.asc"]);
     home.ok(&["encrypt", "note", "-r", "Alice"]);
@@ -256,7 +261,7 @@ fn a_reset_needs_the_serial_number_and_a_confirmation() {
     assert_eq!(home.code(&[&reset[..], &["12345678"]].concat()), 1);
     assert_eq!(
         home.code(&[&["--yes"], &reset[..], &["00000000"]].concat()),
-        1
+        6
     );
     assert!(home.card()["keys"][0]["fingerprint"].is_string());
     home.ok(&[&["--yes"], &reset[..], &["12345678"]].concat());
@@ -311,8 +316,8 @@ fn a_missing_card_and_a_missing_service_are_explained() {
     let home = Home::with_card_key();
     home.write("card.json", "[]");
     assert_eq!(home.json(&["hardware", "list"]), serde_json::json!([]));
-    assert_eq!(home.code(&["hardware", "show"]), 1);
-    assert_eq!(home.code(&["sign", "note", "--passphrase-file", "pin"]), 1);
+    assert_eq!(home.code(&["hardware", "show"]), 6);
+    assert_eq!(home.code(&["sign", "note", "--passphrase-file", "pin"]), 6);
     // The real implementation, with a socket that does not exist.
     if cfg!(target_os = "linux") {
         let mut command = home.command(&["hardware", "list"]);
@@ -320,7 +325,7 @@ fn a_missing_card_and_a_missing_service_are_explained() {
             .env_remove("KEYMANAGER_SIMULATED_CARD")
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.status.code(), Some(6));
         let text = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(text.contains("smart card service is not running"), "{text}");
     }
@@ -351,7 +356,7 @@ fn an_ssh_key_on_a_security_key_is_created_listed_and_signs() {
         "--json",
         "hardware",
         "fido",
-        "create",
+        "generate",
         "id_sk",
         "--passphrase-file",
         "pw",
@@ -368,7 +373,7 @@ fn an_ssh_key_on_a_security_key_is_created_listed_and_signs() {
         "--passphrase-file",
         "pw",
     ]);
-    let public = run(&["ssh", "public", "id_sk"]).stdout;
+    let public = run(&["ssh", "export", "id_sk"]).stdout;
     let public = String::from_utf8(public).unwrap();
     home.write("signers", format!("alice@example.org {public}"));
     home.ok(&["verify", "note.sig", "note", "--allowed-signers", "signers"]);
@@ -385,7 +390,7 @@ fn a_security_key_asks_for_its_pin_only_if_the_user_wants_that() {
     let home = Home::new();
     // The library of the device is missing, so all of them fail.
     let error = |options: &[&str]| {
-        let create = ["hardware", "fido", "create", "id_sk", "--no-passphrase"];
+        let create = ["hardware", "fido", "generate", "id_sk", "--no-passphrase"];
         let output = home.run(&[&create[..], options].concat());
         assert!(!output.status.success(), "{options:?}");
         String::from_utf8(output.stderr).unwrap()

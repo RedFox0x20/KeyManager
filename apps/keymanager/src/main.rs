@@ -1,5 +1,8 @@
 //! Key manager with a graphical interface and a command line for scripts.
 
+// These end the program if nobody reads the output. `messages` has functions for it.
+#![warn(clippy::print_stderr, clippy::print_stdout)]
+
 mod activity;
 mod agent_keys;
 mod agent_process;

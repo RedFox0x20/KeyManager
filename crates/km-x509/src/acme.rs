@@ -66,9 +66,12 @@ pub const NOT_POST_QUANTUM: &str =
 /// A certificate could not be ordered.
 #[derive(Debug, thiserror::Error)]
 pub enum AcmeError {
-    /// The server refused or could not be reached.
+    /// The server refused.
     #[error("{0}")]
     Server(String),
+    /// The server could not be reached, or did not finish in time.
+    #[error("{0}")]
+    Unreachable(String),
     /// The server's description could not be loaded.
     #[error(transparent)]
     Http(#[from] HttpError),
@@ -181,7 +184,13 @@ impl From<AcmeProblem> for AcmeError {
             }
             source = inner.source();
         }
-        Self::Server(one_line(&text))
+        let text = one_line(&text);
+        match error {
+            AcmeProblem::Hyper(_) | AcmeProblem::Other(_) | AcmeProblem::Timeout(_) => {
+                Self::Unreachable(text)
+            }
+            _ => Self::Server(text),
+        }
     }
 }
 

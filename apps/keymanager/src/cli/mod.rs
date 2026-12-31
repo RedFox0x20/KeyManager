@@ -6,11 +6,14 @@ mod age;
 mod agent;
 mod backup;
 mod cert;
+mod cert_rows;
 mod contacts;
+mod exit;
 mod git;
 mod gpg;
 mod gpgsm;
 mod hardware;
+mod host_keys;
 mod keys;
 pub mod log;
 mod message;
@@ -19,6 +22,8 @@ mod output;
 mod passphrase;
 mod pgp;
 mod release;
+mod rows;
+mod settings;
 mod smime;
 pub mod ssh;
 pub mod ssh_ca;
@@ -26,40 +31,19 @@ mod tailscale;
 mod timestamp;
 mod tls;
 
-use crate::messages::{Outcome, printable, printable_lines};
+use crate::messages::{self, Outcome, printable, printable_lines, tell};
 use crate::new_keys::Choice;
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
+use exit::Exit;
 use km_core::settings::{Defaults, Settings};
 use km_platform::paths::Paths;
 use output::Output;
 use serde::Serialize;
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
-
-/// Exit codes that scripts can rely on.
-///
-/// Usage errors end with 2, which `clap` returns itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Exit {
-    Success = 0,
-    Failure = 1,
-    #[cfg(not(feature = "gui"))]
-    Usage = 2,
-    /// A signature is wrong, or there is none.
-    BadSignature = 3,
-    /// The key that signed is not known, or nobody confirmed whose it is and the
-    /// user insists on that.
-    UnknownSigner = 4,
-    /// A passphrase is missing or wrong.
-    Passphrase = 5,
-    /// The agent's window with a question failed, which is no refusal.
-    #[cfg(feature = "gui")]
-    CannotAsk = 6,
-}
 
 /// Takes the algorithm that the user named, or the usual one, and tells why.
 fn algorithm<T: Copy>(
@@ -98,7 +82,7 @@ impl Demand {
     /// The exit code for something genuine by somebody whom nobody confirmed.
     fn unconfirmed(&self, cx: &Context) -> Exit {
         if self.require_trusted {
-            return Exit::UnknownSigner;
+            return Exit::Unknown;
         }
         cx.message(
             "warning: Nobody confirmed whose key this is. In a script, add --require-trusted to \
@@ -111,8 +95,8 @@ impl Demand {
         match outcome {
             Outcome::Valid => Exit::Success,
             Outcome::Unconfirmed => self.unconfirmed(cx),
-            Outcome::UnknownKey => Exit::UnknownSigner,
-            Outcome::Invalid => Exit::BadSignature,
+            Outcome::UnknownKey => Exit::Unknown,
+            Outcome::Invalid => Exit::Wrong,
         }
     }
 }
@@ -120,7 +104,8 @@ impl Demand {
 /// What a check proved, for scripts.
 #[derive(Debug, Clone, Copy, Serialize)]
 struct Proof {
-    /// Whether the signature is genuine.
+    /// Whether it is genuine, so far as this can be known here: without the key, or
+    /// an authority that vouches for it, it is not.
     verified: bool,
     /// Whether it is also certain whose key it is.
     trusted: bool,
@@ -147,10 +132,8 @@ pub struct Context {
 
 impl Context {
     /// Tells the user what happened, without disturbing the results.
-    // An unused `self` does no harm, and shows that messages need a command.
-    #[expect(clippy::unused_self, reason = "all messages go through this type")]
     pub fn message(&self, text: &str) {
-        eprintln!("{}", printable_lines(text));
+        self.out.message(text);
     }
 
     /// Asks whether an imported secret key belongs to the user. Scripts get no
@@ -184,18 +167,23 @@ impl Context {
 
 /// Asks a question in the terminal. Anything but yes counts as no.
 fn ask(question: &str) -> Result<bool> {
-    eprint!("{} [y/N] ", printable_lines(question));
-    std::io::stderr().flush()?;
+    let answer = answer(&format!("{} [y/N] ", printable_lines(question)))?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+}
+
+/// Shows a question, and reads the line that the user types.
+fn answer(question: &str) -> std::io::Result<String> {
+    messages::ask(question);
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
-    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+    Ok(answer)
 }
 
 /// Manage SSH and OpenPGP keys, certificates, signing and encryption.
 ///
 /// Without a command, the graphical interface opens.
 #[derive(Debug, Parser)]
-#[command(name = "keymanager", version)]
+#[command(name = "keymanager", version, after_long_help = exit::TABLE)]
 struct Cli {
     /// Print results as JSON
     #[arg(long, global = true)]
@@ -290,12 +278,9 @@ enum Command {
     Decrypt(message::Decrypt),
     /// Check which external programs are available
     Health,
-    /// Show the settings in use
-    Settings {
-        /// Print only the location of the settings file
-        #[arg(long)]
-        path: bool,
-    },
+    /// Show and change the settings
+    #[command(subcommand)]
+    Settings(settings::Command),
     /// Print a completion script for a shell
     Completions {
         /// The shell that will load the script
@@ -322,21 +307,44 @@ pub fn run() -> ExitCode {
     if std::env::var_os(km_hardware::fido::ASKPASS_MARKER).is_some() {
         return askpass();
     }
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => return wrong_arguments(&error),
+    };
     let exit = execute(&cli).unwrap_or_else(|error| {
         if output::is_closed_pipe(&error) {
             // The reader, such as `head`, has seen enough.
             return Exit::Success;
         }
-        print_error("error", &error);
-        exit_code(&error)
+        let exit = exit::code(&error);
+        Output::new(cli.json).error(&format!("{error:#}"), exit);
+        exit
     });
     ExitCode::from(exit as u8)
 }
 
+/// Explains the arguments, which is an error unless the user asked for that.
+fn wrong_arguments(error: &clap::Error) -> ExitCode {
+    let wants_json = std::env::args_os().any(|argument| argument == "--json");
+    if error.use_stderr() && wants_json {
+        let text = error.render().to_string();
+        let text = text.trim_end();
+        let text = text.strip_prefix("error: ").unwrap_or(text);
+        Output::new(true).error(text, Exit::Usage);
+    } else {
+        // If nobody reads this, there is nothing to tell.
+        let _ = error.print();
+    }
+    ExitCode::from(if error.use_stderr() {
+        Exit::Usage as u8
+    } else {
+        Exit::Success as u8
+    })
+}
+
 /// Shows an error, which can contain text from a server or another program.
 fn print_error(prefix: &str, error: &anyhow::Error) {
-    eprintln!("{prefix}: {}", printable_lines(&format!("{error:#}")));
+    tell(&printable_lines(&format!("{prefix}: {error:#}")));
 }
 
 /// Shows the question that OpenSSH passes as the only argument.
@@ -349,93 +357,6 @@ fn askpass() -> ExitCode {
             print_error("error", &error);
             ExitCode::FAILURE
         }
-    }
-}
-
-/// Tells scripts apart what they can react to.
-fn exit_code(error: &anyhow::Error) -> Exit {
-    use km_hardware::card::CardError;
-    use km_hardware::fido::FidoError;
-    use km_pgp::key::KeyError as PgpKeyError;
-    use km_pgp::message::MessageError;
-    use km_pgp::store::StoreError as PgpError;
-    use km_ssh::key::KeyError;
-    use km_ssh::store::StoreError;
-    use km_x509::pkcs12::Pkcs12Error;
-    use km_x509::store::StoreError as CertificateError;
-
-    if error.is::<message::BadSignature>() {
-        return Exit::BadSignature;
-    }
-    let passphrase = error.is::<passphrase::PassphraseError>()
-        || error
-            .downcast_ref()
-            .is_some_and(km_files::Error::is_passphrase)
-        || matches!(
-            error.downcast_ref(),
-            Some(km_backup::archive::BackupError::WrongPassphrase)
-        )
-        || cert::is_passphrase_problem(error)
-        || matches!(
-            error.downcast_ref(),
-            Some(StoreError::Key(
-                KeyError::EmptyPassphrase | KeyError::PassphraseNeeded | KeyError::WrongPassphrase
-            ))
-        )
-        || matches!(
-            error.downcast_ref(),
-            Some(PgpError::Key(
-                PgpKeyError::EmptyPassphrase
-                    | PgpKeyError::PassphraseNeeded
-                    | PgpKeyError::WrongPassphrase
-            ))
-        )
-        || matches!(
-            error.downcast_ref(),
-            Some(
-                MessageError::WrongPassword
-                    | MessageError::Key(
-                        PgpKeyError::EmptyPassphrase
-                            | PgpKeyError::PassphraseNeeded
-                            | PgpKeyError::WrongPassphrase
-                    )
-            )
-        )
-        || matches!(
-            error.downcast_ref(),
-            Some(
-                CertificateError::EmptyPassphrase
-                    | CertificateError::PassphraseNeeded
-                    | CertificateError::WrongPassphrase
-            )
-        )
-        || matches!(
-            error.downcast_ref(),
-            Some(
-                Pkcs12Error::WrongPassword
-                    | Pkcs12Error::EmptyPassword
-                    | Pkcs12Error::Store(
-                        CertificateError::EmptyPassphrase
-                            | CertificateError::PassphraseNeeded
-                            | CertificateError::WrongPassphrase
-                    )
-            )
-        )
-        || matches!(
-            error.downcast_ref(),
-            Some(
-                CardError::WrongPin { .. }
-                    | CardError::LastTry(_)
-                    | CardError::Blocked(_)
-                    | CardError::PinLength { .. }
-                    | CardError::Key(PgpKeyError::PassphraseNeeded | PgpKeyError::WrongPassphrase)
-            )
-        )
-        || matches!(error.downcast_ref(), Some(FidoError::WrongPin));
-    if passphrase {
-        Exit::Passphrase
-    } else {
-        Exit::Failure
     }
 }
 
@@ -456,7 +377,7 @@ fn execute(cli: &Cli) -> Result<Exit> {
         None | Some(Command::Gui { .. }) => crate::gui::run(Paths::for_user()?)?,
         #[cfg(not(feature = "gui"))]
         None => {
-            eprint!("{}", Cli::command().render_help());
+            messages::ask(&Cli::command().render_help().to_string());
             return Ok(Exit::Usage);
         }
         Some(Command::Algorithms) => {
@@ -485,14 +406,7 @@ fn execute(cli: &Cli) -> Result<Exit> {
         Some(Command::Encrypt(args)) => return message::encrypt(args, &context(out)?),
         Some(Command::Decrypt(args)) => return message::decrypt(args, &context(out)?),
         Some(Command::Health) => out.tools(&km_platform::tools::detect())?,
-        Some(Command::Settings { path }) => {
-            let paths = Paths::for_user()?;
-            if *path {
-                out.path(&paths.settings_file())?;
-            } else {
-                out.settings(&Settings::load(&paths)?)?;
-            }
-        }
+        Some(Command::Settings(command)) => return settings::run(command, &context(out)?),
         Some(Command::Completions { shell }) => {
             let mut script = Vec::new();
             clap_complete::generate(*shell, &mut Cli::command(), "keymanager", &mut script);
@@ -502,6 +416,13 @@ fn execute(cli: &Cli) -> Result<Exit> {
             .with_context(|| format!("cannot write to {}", dir.display()))?,
     }
     Ok(Exit::Success)
+}
+
+/// Whether there is such a command with these options.
+#[cfg(test)]
+pub fn check_arguments(arguments: &[&str]) -> Result<()> {
+    Cli::try_parse_from(["keymanager"].iter().chain(arguments))?;
+    Ok(())
 }
 
 /// Runs a command line with files in another place, to prepare tests.

@@ -1,5 +1,6 @@
 //! `keymanager contacts`: other people, their keys, and whom to trust.
 
+use super::rows::{known, time};
 use super::{Context, Exit};
 use crate::contacts::{
     Candidate, Notice, Search, accepting_lists, add, allow_signing, compare, export, grouped,
@@ -67,8 +68,7 @@ pub enum Command {
     /// Remove a person, or only one key
     Remove {
         contact: String,
-        /// Fingerprint of the key
-        #[arg(long)]
+        /// Remove only this key
         key: Option<String>,
     },
     /// Send your own public OpenPGP key to a server, which cannot be undone
@@ -112,14 +112,75 @@ pub struct Find {
     key: Option<String>,
 }
 
+/// A name for scripts, as in other commands.
+const fn kind_id(kind: Kind) -> &'static str {
+    match kind {
+        Kind::OpenPgp => "openpgp",
+        Kind::Ssh => "ssh",
+        Kind::Age => "age",
+    }
+}
+
+/// The fingerprint of a key, if it has one. Those of age are known by themselves.
+fn fingerprint(key: &ContactKey) -> Option<&str> {
+    (key.kind != Kind::Age).then_some(&key.id)
+}
+
+/// The key itself, if it is stored with the person.
+fn public_key(key: &ContactKey) -> Option<&str> {
+    match key.kind {
+        Kind::Age => Some(&key.id),
+        Kind::OpenPgp | Kind::Ssh => key.public_key.as_deref(),
+    }
+}
+
+#[derive(Serialize)]
+struct KeyRow<'a> {
+    kind: &'static str,
+    fingerprint: Option<&'a str>,
+    public_key: Option<&'a str>,
+    trust: Trust,
+    source: Option<&'a str>,
+    added: Option<u64>,
+    /// Whether git and `ssh-keygen` accept signatures by it.
+    allowed_signer: bool,
+}
+
+#[derive(Serialize)]
+struct ContactRow<'a> {
+    name: &'a str,
+    addresses: &'a [String],
+    keys: Vec<KeyRow<'a>>,
+}
+
+impl<'a> ContactRow<'a> {
+    fn new(contact: &'a Contact, cx: &Context) -> Self {
+        let keys = contact.keys.iter().map(|key| KeyRow {
+            kind: kind_id(key.kind),
+            fingerprint: fingerprint(key),
+            public_key: public_key(key),
+            trust: key.trust,
+            source: known(&key.source),
+            added: time(key.added),
+            allowed_signer: is_allowed_signer(&cx.paths, key),
+        });
+        Self {
+            name: &contact.name,
+            addresses: &contact.addresses,
+            keys: keys.collect(),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct CandidateRow<'a> {
-    kind: Kind,
-    id: &'a str,
+    kind: &'static str,
+    fingerprint: Option<&'a str>,
+    public_key: Option<&'a str>,
     name: Option<&'a str>,
     algorithm: Option<&'a str>,
     strength: Option<&'static str>,
-    source: &'a str,
+    source: Option<&'a str>,
     problem: Option<&'a str>,
     warning: Option<String>,
 }
@@ -159,7 +220,8 @@ fn describe(contact: &Contact, cx: &Context) -> String {
 fn show(name: &str, cx: &Context) -> Result<()> {
     let book = open_book(&cx.paths)?;
     let contact = book.find(name)?;
-    cx.out.print(contact, &describe(contact, cx))
+    cx.out
+        .print(ContactRow::new(contact, cx), &describe(contact, cx))
 }
 
 fn describe_candidate(candidate: &Candidate) -> String {
@@ -190,12 +252,13 @@ fn preview(
         let rows = candidates.iter().zip(&notices).map(|(candidate, notice)| {
             let key = &candidate.key;
             CandidateRow {
-                kind: key.kind,
-                id: &key.id,
+                kind: kind_id(key.kind),
+                fingerprint: fingerprint(key),
+                public_key: public_key(key),
                 name: candidate.name.as_deref(),
                 algorithm: candidate.algorithm.as_deref(),
                 strength: candidate.strength.map(Strength::id),
-                source: &key.source,
+                source: known(&key.source),
                 problem: candidate.problem.as_deref(),
                 warning: match notice {
                     Some(Notice::Warning(text)) => Some(text.clone()),
@@ -389,7 +452,9 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::List => {
             let book = open_book(&cx.paths)?;
             let texts: Vec<_> = book.contacts().iter().map(|c| describe(c, cx)).collect();
-            cx.out.print(book.contacts(), &texts.join("\n"))?;
+            let rows = book.contacts().iter().map(|c| ContactRow::new(c, cx));
+            let rows: Vec<_> = rows.collect();
+            cx.out.print(rows, &texts.join("\n"))?;
         }
         Command::Show { contact } => show(contact, cx)?,
         Command::Add {
@@ -449,7 +514,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Export { contact } => {
             let book = open_book(&cx.paths)?;
             let text = export(&cx.paths, book.find(contact)?)?;
-            cx.out.print(&text, &text)?;
+            cx.out.text(&text)?;
         }
     }
     Ok(Exit::Success)

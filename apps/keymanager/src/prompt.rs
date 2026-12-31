@@ -690,8 +690,7 @@ impl User {
         let is_yes = |answer: &str| matches!(answer.trim(), "y" | "Y" | "yes");
         match place {
             Place::Here => {
-                eprint!("{text}");
-                std::io::stderr().flush()?;
+                crate::messages::ask(&text);
                 let mut answer = String::new();
                 std::io::stdin().read_line(&mut answer)?;
                 Ok(is_yes(&answer))
@@ -812,7 +811,7 @@ impl Approver for User {
         let text = format!("Touch the card with the key of {key} now if it blinks.");
         match self.place() {
             None => {}
-            Some(Place::Here) => eprintln!("{text}"),
+            Some(Place::Here) => crate::messages::tell(&text),
             #[cfg(unix)]
             Some(Place::Terminal(mut terminal, _)) => {
                 let _ = terminal.show(&format!("\n{text}\n"));
@@ -892,7 +891,7 @@ impl Approver for User {
 
 /// Whether there is a terminal, even if all of our streams lead elsewhere, as
 /// they do when git starts us.
-fn has_terminal() -> bool {
+pub fn has_terminal() -> bool {
     if cfg!(unix) {
         std::fs::File::open("/dev/tty").is_ok()
     } else {
@@ -958,7 +957,7 @@ pub fn notice(text: &str) {
         Some(mut terminal) => {
             let _ = writeln!(terminal, "{text}");
         }
-        None => eprintln!("{text}"),
+        None => crate::messages::tell(text),
     }
 }
 
@@ -1168,6 +1167,32 @@ mod wording_tests {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    /// `scripts/test-prompts.sh` is for people, so nobody else would notice.
+    #[test]
+    fn samples_for_the_windows_are_complete_questions() {
+        let script = include_str!("../../../scripts/test-prompts.sh");
+        let samples = script.split("question='").skip(1);
+        let mut kinds = std::collections::BTreeSet::new();
+        for sample in samples {
+            let sample = sample.split('\'').next().unwrap();
+            let prompt: Prompt = serde_json::from_str(sample).expect(sample);
+            // Fields with a default may be missing in a question, but not here.
+            let complete = serde_json::to_value(&prompt).unwrap();
+            let sample: serde_json::Value = serde_json::from_str(sample).unwrap();
+            assert_eq!(sample, complete);
+            kinds.insert(match prompt {
+                Prompt::Approve(_) => 0,
+                Prompt::Passphrase(_) => 1,
+                Prompt::CardPin { .. } => 2,
+                Prompt::Unlock { .. } => 3,
+                Prompt::Pin(_) => 4,
+                Prompt::Touch(_) => 5,
+                Prompt::TouchCard(_) => 6,
+            });
+        }
+        assert_eq!(kinds.len(), 7);
+    }
 
     #[test]
     fn window_closes_when_its_question_is_taken_back() {

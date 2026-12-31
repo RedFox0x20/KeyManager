@@ -1,11 +1,13 @@
 //! `keymanager ssh`: keys, agent, hosts and configuration.
 
+use super::host_keys::{self, KnownRow};
 use super::output::{Output, lines};
 use super::passphrase::{self, Source};
+use super::rows::{OldRow, known, outdated};
 use super::{Context, Exit, tailscale};
 use crate::activity::{INSTALLED_SSH_KEY, LET_HOST_IN, record};
 use crate::agent_keys;
-use crate::messages::printable;
+use crate::messages::{ask, printable};
 use crate::new_keys;
 use crate::own;
 use crate::prompt::Subject;
@@ -22,7 +24,7 @@ use km_ssh::config_file::{self, ConfigFile};
 use km_ssh::health::{Unlisted, unlisted_keys};
 use km_ssh::login::Login;
 use km_ssh::server::Account;
-use km_ssh::session::{Client, Outcome};
+use km_ssh::session::{Client, HostKeyIssue, Outcome, TestReport};
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart};
 use km_ssh::{agent_client, store, way_back};
 use secrecy::SecretString;
@@ -36,18 +38,17 @@ use std::time::Duration;
 pub enum Command {
     /// List the keys in ~/.ssh
     List,
-    /// Create a key pair, post-quantum by default
+    /// Create a key pair. It is post-quantum if your OpenSSH knows such keys
     Generate(Generate),
     /// Copy a private key into ~/.ssh
     ///
     /// A key in an older format, such as `BEGIN RSA PRIVATE KEY`, is stored in the
     /// current one with the same passphrase. Only this needs the passphrase.
     Import {
+        /// Name of the new key
+        name: String,
         /// The private key to copy
         file: PathBuf,
-        /// Name of the new key
-        #[arg(long)]
-        name: String,
         /// The key is your own. Otherwise signatures by it count as not verified
         #[arg(long)]
         mine: bool,
@@ -72,17 +73,13 @@ pub enum Command {
         /// Current passphrase
         #[command(flatten)]
         source: Source,
-        /// Read the new passphrase from the first line of a file
-        #[arg(long, value_name = "FILE", conflicts_with = "no_passphrase")]
-        new_passphrase_file: Option<PathBuf>,
-        /// Store the key without protection
-        #[arg(long)]
-        no_passphrase: bool,
+        #[command(flatten)]
+        new: passphrase::New,
     },
     /// Delete a key with its certificate
     Delete { name: String },
     /// Print the public key
-    Public { name: String },
+    Export { name: String },
     /// Manage the keys held by the running SSH agent
     #[command(subcommand)]
     Agent(Agent),
@@ -145,7 +142,18 @@ pub enum Host {
         wait_on_error: bool,
     },
     /// Check whether logging in with a key works
+    ///
+    /// Ends with 3 if the server has another key than before or a revoked one, 4 if
+    /// OpenSSH does not know its key yet, and 6 if it cannot be reached.
     Test { host: String },
+    /// Show which keys of a server OpenSSH remembers
+    KnownKeys { host: String },
+    /// Make OpenSSH forget the key of a server that has a new one
+    ///
+    /// Do this only if you know why the key changed, and have the new fingerprint
+    /// from the administrator. Otherwise somebody may be between you and the server.
+    /// The files are copied to ~/.ssh/backups first.
+    ForgetKey { host: String },
     /// Add a public key to your account on the host
     DeployKey {
         host: String,
@@ -247,14 +255,13 @@ struct KeyRow<'a> {
     algorithm: &'a str,
     strength: Option<&'static str>,
     fingerprint: &'a str,
-    comment: &'a str,
+    comment: Option<&'a str>,
     private_key: &'static str,
     /// Whether `ssh convert` has something to do.
     old_format: bool,
     /// What should be replaced or converted.
-    outdated: Vec<Outdated>,
+    outdated: Vec<OldRow<'a>>,
     public_key: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
     security_key: Option<SecurityKeyRow<'a>>,
 }
 
@@ -275,17 +282,17 @@ const fn private_state(private: PrivatePart) -> &'static str {
     }
 }
 
-impl<'a> From<&'a KeyEntry> for KeyRow<'a> {
-    fn from(key: &'a KeyEntry) -> Self {
+impl<'a> KeyRow<'a> {
+    fn new(key: &'a KeyEntry, warnings: &'a [Outdated]) -> Self {
         Self {
             name: &key.name,
             algorithm: &key.algorithm,
             strength: key.strength.map(km_core::algorithm::Strength::id),
             fingerprint: &key.fingerprint,
-            comment: &key.comment,
+            comment: known(&key.comment),
             private_key: private_state(key.private),
             old_format: key.private.is_old(),
-            outdated: ssh_keys::warnings(key),
+            outdated: outdated(warnings),
             public_key: &key.public_key,
             security_key: key.security_key.as_ref().map(|device| SecurityKeyRow {
                 application: &device.application,
@@ -297,17 +304,22 @@ impl<'a> From<&'a KeyEntry> for KeyRow<'a> {
 }
 
 pub fn print_key(key: &KeyEntry, out: &Output) -> Result<()> {
-    out.print(KeyRow::from(key), &describe(key))
+    out.print(KeyRow::new(key, &ssh_keys::warnings(key)), &describe(key))
 }
 
 pub fn print_keys(keys: &[KeyEntry], out: &Output) -> Result<()> {
-    let rows: Vec<_> = keys.iter().map(KeyRow::from).collect();
-    out.print(rows, &keys.iter().map(describe).collect::<String>())
+    print_list(keys, &keys.iter().map(describe).collect::<String>(), out)
+}
+
+fn print_list(keys: &[KeyEntry], text: &str, out: &Output) -> Result<()> {
+    let warnings: Vec<_> = keys.iter().map(ssh_keys::warnings).collect();
+    let rows = keys.iter().zip(&warnings);
+    let rows: Vec<_> = rows.map(|(key, old)| KeyRow::new(key, old)).collect();
+    out.print(rows, text)
 }
 
 /// Lists the keys, and those about which only the name is known.
 fn list(keys: &[KeyEntry], unlisted: &[Unlisted], cx: &Context) -> Result<()> {
-    let rows: Vec<_> = keys.iter().map(KeyRow::from).collect();
     let mut text: String = keys.iter().map(describe).collect();
     let locked: Vec<_> = unlisted.iter().filter(|k| k.problem.is_none()).collect();
     if !locked.is_empty() {
@@ -320,7 +332,7 @@ fn list(keys: &[KeyEntry], unlisted: &[Unlisted], cx: &Context) -> Result<()> {
             writeln!(text, "{:<20} {command}", printable(&key.name))
         });
     }
-    cx.out.print(rows, &text)?;
+    print_list(keys, &text, &cx.out)?;
     for key in keys {
         warn_about(&key.name, ssh_keys::warnings(key), cx);
     }
@@ -418,11 +430,11 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             print_key(&key, out)?;
         }
         Command::Import {
-            file,
             name,
+            file,
             mine,
             source,
-        } => import(file, name, *mine, source, cx)?,
+        } => import(name, file, *mine, source, cx)?,
         Command::Convert { name, source } => convert(name, source, &keys, cx)?,
         Command::Claim { name } => {
             let key = keys.get(name)?;
@@ -437,12 +449,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             record(&cx.paths, "Confirmed an own SSH key", name);
             cx.message(&format!("{name} counts as your own key now."));
         }
-        Command::Passwd {
-            name,
-            source,
-            new_passphrase_file,
-            no_passphrase,
-        } => {
+        Command::Passwd { name, source, new } => {
             let old = if keys.private_part(name)?.is_encrypted() {
                 let name = printable(name);
                 let question = format!("Current passphrase of the SSH key {name}: ");
@@ -450,11 +457,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             } else {
                 None
             };
-            let new = match new_passphrase_file {
-                _ if *no_passphrase => None,
-                Some(file) => Some(passphrase::read_file(file)?),
-                None => Some(passphrase::ask_new(cx.batch)?),
-            };
+            let new = new.read(cx.batch)?;
             let original = keys.change_passphrase(name, old.as_ref(), new.as_ref())?;
             record(&cx.paths, "Changed a passphrase", name);
             cx.message(&ssh_keys::changed_passphrase(name, original.as_deref()));
@@ -473,12 +476,14 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 }
                 (None, None) => format!("Delete {name} ({id}) permanently?"),
             };
+            if let Some(note) = crate::rotation::git_note(&cx.paths, &key, None) {
+                cx.message(&note);
+            }
             cx.confirm(&question)?;
             cx.message(&delete_key(&cx.paths, &key)?);
         }
-        Command::Public { name } => {
-            let key = keys.get(name)?.public_key;
-            out.print(&key, &format!("{key}\n"))?;
+        Command::Export { name } => {
+            out.text(&format!("{}\n", keys.get(name)?.public_key))?;
         }
         Command::Agent(command) => agent(command, &keys, cx)?,
         Command::Host(command) => return host(command, &keys, cx),
@@ -489,7 +494,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
 }
 
 /// Copies a key into the folder of SSH.
-fn import(file: &Path, name: &str, mine: bool, source: &Source, cx: &Context) -> Result<()> {
+fn import(name: &str, file: &Path, mine: bool, source: &Source, cx: &Context) -> Result<()> {
     let is_locked = own::import_needs_passphrase(file)?;
     let secret = if is_locked {
         // Checked before asking.
@@ -540,22 +545,21 @@ fn agent(command: &Agent, keys: &KeyStore, cx: &Context) -> Result<()> {
     match command {
         Agent::List => {
             #[derive(Serialize)]
-            struct Row {
-                algorithm: String,
-                fingerprint: String,
-                comment: String,
+            struct Row<'a> {
+                algorithm: &'a str,
+                fingerprint: &'a str,
+                comment: Option<&'a str>,
             }
-            let rows: Vec<_> = agent_client::list()?
-                .into_iter()
-                .map(|key| Row {
-                    algorithm: key.algorithm,
-                    fingerprint: key.fingerprint,
-                    comment: key.comment,
-                })
-                .collect();
-            let text = lines(&rows, |text, row| {
-                let (algorithm, comment) = (printable(&row.algorithm), printable(&row.comment));
-                writeln!(text, "{algorithm:<20} {} {comment}", row.fingerprint)
+            let keys = agent_client::list()?;
+            let rows = keys.iter().map(|key| Row {
+                algorithm: &key.algorithm,
+                fingerprint: &key.fingerprint,
+                comment: known(&key.comment),
+            });
+            let rows: Vec<_> = rows.collect();
+            let text = lines(&keys, |text, key| {
+                let (algorithm, comment) = (printable(&key.algorithm), printable(&key.comment));
+                writeln!(text, "{algorithm:<20} {} {comment}", key.fingerprint)
             });
             cx.out.print(&rows, &text)
         }
@@ -586,7 +590,7 @@ fn agent(command: &Agent, keys: &KeyStore, cx: &Context) -> Result<()> {
 /// Keeps a terminal window open so that messages can be read.
 pub fn wait_for_enter() {
     if std::io::stdin().is_terminal() {
-        eprint!("\nPress Enter to close this window. ");
+        ask("\nPress Enter to close this window. ");
         let _ = std::io::stdin().read_line(&mut String::new());
     }
 }
@@ -598,7 +602,7 @@ fn list_hosts(cx: &Context) -> Result<()> {
         host: String,
         host_name: Option<String>,
         user: Option<String>,
-        port: Option<String>,
+        port: Option<u16>,
         file: PathBuf,
     }
     let mut rows = Vec::new();
@@ -615,7 +619,7 @@ fn list_hosts(cx: &Context) -> Result<()> {
                 host: name.clone(),
                 host_name: get("HostName"),
                 user: get("User"),
-                port: get("Port"),
+                port: get("Port").and_then(|port| port.parse().ok()),
                 file: file.path.clone(),
             }));
         }
@@ -627,27 +631,49 @@ fn list_hosts(cx: &Context) -> Result<()> {
             .as_deref()
             .map(|u| format!("{u}@"))
             .unwrap_or_default();
-        let port = row
-            .port
-            .as_deref()
-            .map(|p| format!(":{p}"))
-            .unwrap_or_default();
+        let port = row.port.map(|p| format!(":{p}")).unwrap_or_default();
         writeln!(text, "{:<24} {user}{name}{port}", row.host)
     });
     cx.out.print(&rows, &text)
 }
 
+/// The word for the result of a test, and the exit code.
+const fn test_result(report: &TestReport) -> (&'static str, Exit) {
+    match (report.outcome, report.host_key_issue) {
+        (Outcome::Success, _) => ("success", Exit::Success),
+        (Outcome::Unreachable, _) => ("unreachable", Exit::Unreachable),
+        (Outcome::AuthenticationFailed, _) => ("authentication-failed", Exit::Failure),
+        (Outcome::HostKeyProblem, Some(HostKeyIssue::Changed)) => ("changed-host-key", Exit::Wrong),
+        (Outcome::HostKeyProblem, Some(HostKeyIssue::Revoked)) => ("revoked-host-key", Exit::Wrong),
+        (Outcome::HostKeyProblem, Some(HostKeyIssue::New) | None) => {
+            ("unknown-host-key", Exit::Unknown)
+        }
+        // This says nothing about the server itself.
+        (Outcome::HostKeyProblem, Some(HostKeyIssue::OnTheWay)) => {
+            ("host-key-on-the-way", Exit::Failure)
+        }
+    }
+}
+
 fn test_host(client: &Client, host: &str, cx: &Context) -> Result<Exit> {
     #[derive(Serialize)]
-    struct Row {
-        success: bool,
-        key_exchange: Option<String>,
-        quantum_safe: Option<bool>,
-        messages: String,
+    struct Row<'a> {
+        outcome: &'static str,
+        /// Fingerprint of the key that the server has.
+        host_key: Option<&'a str>,
+        /// What OpenSSH remembers, if the server has another key now.
+        known_keys: Vec<KnownRow<'a>>,
+        key_exchange: Option<&'a str>,
+        post_quantum: Option<bool>,
+        /// What OpenSSH said.
+        messages: Option<&'a str>,
     }
     let report = client.test(host)?;
-    let success = report.outcome == Outcome::Success;
-    let mut text = format!("{}\n", explain(report.outcome));
+    let (outcome, exit) = test_result(&report);
+    let known_keys = host_keys::known(client, host, &report);
+    let mut text = host_keys::explain(host, &report, &known_keys)
+        .unwrap_or_else(|| explain(report.outcome).to_owned());
+    text.push('\n');
     if let Some(kex) = &report.key_exchange {
         let kind = match report.is_quantum_safe() {
             Some(true) => "post-quantum",
@@ -656,24 +682,22 @@ fn test_host(client: &Client, host: &str, cx: &Context) -> Result<Exit> {
         // Writing to a string cannot fail.
         let _ = writeln!(text, "Key exchange: {kex} ({kind})");
     }
-    if !success && !report.messages.is_empty() {
+    if report.outcome != Outcome::Success && !report.messages.is_empty() {
         // The server can put text of its own in here.
         for line in report.messages.lines() {
             let _ = writeln!(text, "{}", printable(line));
         }
     }
     let row = Row {
-        success,
-        quantum_safe: report.is_quantum_safe(),
-        key_exchange: report.key_exchange,
-        messages: report.messages,
+        outcome,
+        host_key: report.host_key.as_deref(),
+        known_keys: host_keys::rows(&known_keys),
+        key_exchange: report.key_exchange.as_deref(),
+        post_quantum: report.is_quantum_safe(),
+        messages: known(&report.messages),
     };
     cx.out.print(row, &text)?;
-    Ok(if success {
-        Exit::Success
-    } else {
-        Exit::Failure
-    })
+    Ok(exit)
 }
 
 fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
@@ -695,6 +719,8 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
             }
         }
         Host::Test { host } => return test_host(&client, host, cx),
+        Host::KnownKeys { host } => return host_keys::show(&client, host, cx),
+        Host::ForgetKey { host } => return host_keys::forget(&client, host, cx),
         Host::DeployKey {
             host,
             key,
@@ -709,7 +735,8 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
             if let Err(error) = &result
                 && *wait
             {
-                cx.message(&format!("error: {error:#}"));
+                cx.out
+                    .error(&format!("{error:#}"), super::exit::code(error));
             }
             if *wait {
                 wait_for_enter();
@@ -885,10 +912,9 @@ fn config(command: &Config, cx: &Context) -> Result<()> {
     let mut file = ConfigFile::open(path)?;
     let mut document = Document::parse(file.text());
     let save = match &command.action {
-        ConfigAction::Show => return cx.out.print(file.text(), file.text()),
+        ConfigAction::Show => return cx.out.text(file.text()),
         ConfigAction::Nix => {
-            let nix = to_home_manager(&document);
-            return cx.out.print(&nix, &nix);
+            return cx.out.text(&to_home_manager(&document));
         }
         ConfigAction::Check => {
             let message = if config_file::check(file.text())? {
@@ -900,13 +926,18 @@ fn config(command: &Config, cx: &Context) -> Result<()> {
             return Ok(());
         }
         ConfigAction::Backups => {
-            let names: Vec<_> = file
-                .backups()
-                .iter()
-                .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
-                .collect();
-            let text = lines(&names, |text, name| writeln!(text, "{name}"));
-            return cx.out.print(&names, &text);
+            #[derive(Serialize)]
+            struct Row {
+                name: String,
+                file: PathBuf,
+            }
+            let rows = file.backups().into_iter().filter_map(|file| {
+                let name = file.file_name()?.to_string_lossy().into_owned();
+                Some(Row { name, file })
+            });
+            let rows: Vec<_> = rows.collect();
+            let text = lines(&rows, |text, row| writeln!(text, "{}", row.name));
+            return cx.out.print(&rows, &text);
         }
         ConfigAction::AddHost {
             host,

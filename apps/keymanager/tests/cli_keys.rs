@@ -150,8 +150,8 @@ fn world_with(settings: &str, options: &str, keys: &[&str]) -> (Home, Server) {
     assert!(host_key.status.success(), "{host_key:?}");
     let list = format!(
         "{}{options}{}",
-        home.ok("ssh public admin"),
-        home.ok("ssh public id")
+        home.ok("ssh export admin"),
+        home.ok("ssh export id")
     );
     home.write("remote/.ssh/authorized_keys", &list);
     let server = serve(&home, settings);
@@ -188,7 +188,7 @@ fn restrictions_of_the_old_key_are_carried_over() {
     let before = home.read(LIST);
     let admin = before.lines().next().unwrap();
     home.ok("keys rotate id --to next --no-passphrase --yes");
-    let new = home.ok("ssh public next");
+    let new = home.ok("ssh export next");
     assert_eq!(home.read(LIST), format!("{before}{options}{new}"));
     home.ok("keys rotate id --yes --finish");
     assert_eq!(home.read(LIST), format!("{admin}\n{options}{new}"));
@@ -204,7 +204,7 @@ fn old_key_stays(home: &Home) -> String {
     assert_eq!(code, 1, "{messages}");
     assert!(home.file("ssh/id").exists(), "{messages}");
     // The usual list was changed, so only this server is left to do.
-    let old = home.ok("ssh public id");
+    let old = home.ok("ssh export id");
     assert!(!home.read(LIST).contains(&old), "{messages}");
     let state = home.ok("keys rotations");
     assert!(state.contains("works with the new key"), "{state}");
@@ -222,7 +222,7 @@ fn old_key_in_a_second_list_is_not_gone() {
         let dir = home.0.path().display().to_string();
         let settings = TWO_LISTS.replace("DIR", &dir);
         home.write("remote/etc/ssh/sshd_config", &settings);
-        let line = format!("{options}{}", home.ok("ssh public id"));
+        let line = format!("{options}{}", home.ok("ssh export id"));
         home.write("remote/etc/keys", &line);
         let messages = old_key_stays(&home);
         let expected = format!("still in {dir}/remote/etc/keys on the server");
@@ -242,7 +242,7 @@ fn old_key_that_the_server_still_accepts_is_not_gone() {
     }
     // Nothing on the server tells about the second list.
     let (home, _server) = world_with(TWO_LISTS, "", &["id"]);
-    home.write("remote/etc/keys", &home.ok("ssh public id"));
+    home.write("remote/etc/keys", &home.ok("ssh export id"));
     let messages = old_key_stays(&home);
     assert!(messages.contains("still accepts the old key"), "{messages}");
     // A passphrase that nobody told us does not matter for the question.
@@ -318,9 +318,9 @@ fn key_for_one_command_is_replaced_through_another_login() {
     }
     let options = "command=\"backup --all\",no-pty ";
     let (home, _server) = world(options, &["admin", "id"]);
-    let admin = home.ok("ssh public admin");
+    let admin = home.ok("ssh export admin");
     home.ok("keys rotate id --to next --no-passphrase --yes --finish");
-    let new = home.ok("ssh public next");
+    let new = home.ok("ssh export next");
     assert_eq!(home.read(LIST), format!("{admin}{options}{new}"));
     // Testing the new key must not start a backup.
     assert!(!home.file("remote/ran").exists());
@@ -339,7 +339,7 @@ fn unreadable_restrictions_stop_the_work_on_a_host() {
     let (code, messages) = home.fail(rotate);
     assert_eq!(code, 1);
     assert!(messages.contains("only one command"), "{messages}");
-    let new = home.ok("ssh public next");
+    let new = home.ok("ssh export next");
     assert!(messages.contains(new.trim()), "{messages}");
     assert_eq!(home.read(LIST), before);
     assert!(home.file("ssh/id").exists());
@@ -349,7 +349,7 @@ fn unreadable_restrictions_stop_the_work_on_a_host() {
     // Added by hand, but without the restriction.
     let (home, _server) = world("no-pty ", &["id"]);
     home.ok("ssh generate next --no-passphrase");
-    let before = home.read(LIST) + &home.ok("ssh public next");
+    let before = home.read(LIST) + &home.ok("ssh export next");
     home.write(LIST, &before);
     let (_, messages) = home.fail(rotate.replace(" --no-passphrase", "").as_str());
     assert!(messages.contains("restrictions differ"), "{messages}");
@@ -364,8 +364,8 @@ fn several_lines_of_the_old_key_are_shown_as_lines() {
     }
     let (home, _server) = world("no-pty ", &["id"]);
     home.ok("ssh generate next --no-passphrase");
-    let new = home.ok("ssh public next");
-    let more = format!("no-user-rc {}{new}", home.ok("ssh public id"));
+    let new = home.ok("ssh export next");
+    let more = format!("no-user-rc {}{new}", home.ok("ssh export id"));
     home.write(LIST, &(home.read(LIST) + &more));
     let messages = home.fail("keys rotate id --to next --yes").1;
     let expected = format!("\nno-pty {new}no-user-rc {}\n", new.trim_end());
@@ -585,7 +585,7 @@ fn key_that_git_signs_with_is_not_retired_silently() {
     let home = Home::new();
     home.ok("ssh generate id --algorithm ed25519 --no-passphrase");
     let dir = home.0.path().display().to_string();
-    let literal = home.ok("ssh public id");
+    let literal = home.ok("ssh export id");
     let rotate = "keys rotate id --to next --no-passphrase --no-hosts --yes";
     home.ok(rotate);
     let retire = |format: &str, key: &str| {
@@ -739,7 +739,7 @@ fn keys_are_set_up_both_ways() {
     }
     let (home, _server) = world("", &["id"]);
     home.ok("ssh generate next --no-passphrase");
-    let own = home.ok("ssh public next");
+    let own = home.ok("ssh export next");
     let deploy = "ssh host deploy-key test --key next --both-ways";
     let before = home.read(LIST);
 
@@ -780,7 +780,7 @@ fn key_that_the_server_does_not_know_is_installed_with_a_warning() {
     );
     assert!(messages.contains("--algorithm ed25519"), "{messages}");
     assert!(!messages.contains("can now log in"), "{messages}");
-    assert!(home.read(LIST).ends_with(&home.ok("ssh public next")));
+    assert!(home.read(LIST).ends_with(&home.ok("ssh export next")));
     let messages = deploy("small");
     assert!(!messages.contains("does not accept"), "{messages}");
     assert!(messages.contains("can now log in"), "{messages}");
@@ -820,7 +820,7 @@ fn both_ways_never_use_the_same_key() {
     home.ok("ssh host deploy-key test --key next --both-ways --yes");
     let list = home.read("ssh/authorized_keys");
     assert_eq!(list, home.read("remote/.ssh/id_ed25519.pub"));
-    assert_ne!(list, home.ok("ssh public next"));
+    assert_ne!(list, home.ok("ssh export next"));
 }
 
 #[test]
@@ -858,7 +858,7 @@ fn host_needs_no_entry_in_the_configuration() {
     home.ok(&format!(
         "ssh host deploy-key 127.0.0.1 --port {port} --key next --both-ways --yes"
     ));
-    assert!(home.read(LIST).ends_with(&home.ok("ssh public next")));
+    assert!(home.read(LIST).ends_with(&home.ok("ssh export next")));
     let theirs = home.read("remote/.ssh/id_mldsa44_ed25519.pub");
     assert_eq!(home.read("ssh/authorized_keys"), theirs);
 }
@@ -880,7 +880,7 @@ fn keys_managed_by_nixos_are_left_to_the_user() {
     }
     let (code, messages) = home.fail(deploy);
     assert_eq!(code, 1);
-    let own = home.ok("ssh public next");
+    let own = home.ok("ssh export next");
     let theirs = home.read("remote/.ssh/id_mldsa44_ed25519.pub");
     for key in [&own, &theirs] {
         assert!(
@@ -974,4 +974,65 @@ fn health_names_the_command_for_an_old_file() {
         command("other", "weak-algorithm"),
         "keymanager keys rotate other"
     );
+}
+
+#[test]
+fn a_changed_host_key_is_shown_and_forgotten_after_a_yes() {
+    if !have_recent_tools(&TOOLS) {
+        return;
+    }
+    let (home, _server) = world("", &["id"]);
+    let data = |arguments: &str| {
+        let output = home.run(&format!("--json {arguments}"));
+        let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code(), document["data"].clone())
+    };
+    let explained = || String::from_utf8(home.run("ssh host test test").stdout).unwrap();
+    let real = home.read("known");
+    let (code, report) = data("ssh host test test");
+    assert_eq!((code, &report["outcome"]), (Some(0), &"success".into()));
+
+    // Another key than the one that the server has.
+    home.write("known", &format!("test {}", home.ok("ssh export admin")));
+    let known = data("ssh host known-keys test").1;
+    let fields = "[{algorithm file fingerprint line meaning}]";
+    assert_eq!(km_testkit::json_fields(&known), fields);
+    let old = known[0]["fingerprint"].as_str().unwrap();
+    let (code, report) = data("ssh host test test");
+    assert_eq!(
+        (code, &report["outcome"]),
+        (Some(3), &"changed-host-key".into())
+    );
+    assert_eq!(report["known_keys"], known);
+    let new = report["host_key"].as_str().unwrap();
+    let messages = explained();
+    for part in [old, new, "administrator", "ssh host forget-key test"] {
+        assert!(messages.contains(part), "{part}: {messages}");
+    }
+
+    // Nothing goes without a yes.
+    let (_, messages) = home.fail("ssh host forget-key test");
+    assert!(messages.contains("--yes"), "{messages}");
+    assert_eq!(data("ssh host known-keys test").1, known);
+    let (code, forgotten) = data("ssh host forget-key test --yes");
+    assert_eq!(code, Some(0));
+    let expected = format!("{{backups host left removed{fields}}}");
+    assert_eq!(km_testkit::json_fields(&forgotten), expected);
+    assert_eq!(forgotten["removed"], known);
+    let copy = forgotten["backups"][0].as_str().unwrap();
+    assert!(std::fs::read_to_string(copy).unwrap().starts_with("test "));
+    assert_eq!(data("ssh host known-keys test").1, serde_json::json!([]));
+    assert_eq!(home.fail("ssh host forget-key test --yes").0, 1);
+    assert_eq!(data("ssh host test test").1["outcome"], "unknown-host-key");
+    let messages = explained();
+    assert!(
+        messages.contains(new) && !messages.contains("forget-key"),
+        "{messages}"
+    );
+
+    home.write(
+        "known",
+        &format!("@revoked * {}", real.trim_start_matches("test ")),
+    );
+    assert_eq!(data("ssh host test test").1["outcome"], "revoked-host-key");
 }

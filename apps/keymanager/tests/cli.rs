@@ -261,3 +261,194 @@ fn manual_pages_need_an_existing_directory() {
         .assert()
         .code(1);
 }
+
+#[test]
+fn a_closed_standard_error_does_not_stop_a_command() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |arguments: &[&str]| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut command = isolated(env!("CARGO_BIN_EXE_keymanager"), home.path());
+        command.args(arguments).stderr(writer).output().unwrap()
+    };
+    let arguments = ["ssh", "generate", "id", "--algorithm", "ed25519"];
+    let output = run(&[&arguments[..], &["--no-passphrase"]].concat());
+    assert_eq!(output.status.code(), Some(0));
+    assert!(home.path().join("ssh/id.pub").exists());
+    // It says where the backup is, and fails if there is no key.
+    let output = run(&["ssh", "delete", "id", "--yes"]);
+    assert_eq!(output.status.code(), Some(0));
+    let output = run(&["ssh", "delete", "id", "--yes"]);
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn a_missing_passphrase_names_the_option_that_helps() {
+    let home = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(home.path().join(name), text).unwrap();
+    write("pw", "secret\n");
+    write("empty", "\n");
+    let run = |arguments: &str| {
+        let output = keymanager(&home).args(arguments.split(' ')).output();
+        let output = output.unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let made = run("cert authority generate ca --passphrase-file pw");
+    assert_eq!(made.0, Some(0), "{}", made.1);
+    let made = run("ssh generate id --no-passphrase");
+    assert_eq!(made.0, Some(0), "{}", made.1);
+    for (arguments, option) in [
+        ("ssh generate two", "use --passphrase-file or"),
+        ("ssh passwd id", "use --new-passphrase-file"),
+        (
+            "cert issue web --issuer ca --for a.example.org --no-passphrase",
+            "use --issuer-passphrase-file",
+        ),
+        ("encrypt pw --password", "use --password-file"),
+        (
+            "ssh generate two --passphrase-file empty",
+            "is empty; use --no-passphrase",
+        ),
+        (
+            "ssh passwd id --new-passphrase-file empty",
+            "is empty; use --no-passphrase",
+        ),
+        // There is no such option.
+        ("backup create --passphrase-file empty", "is empty\n"),
+    ] {
+        let (code, text) = run(arguments);
+        assert_eq!(code, Some(5), "{arguments}: {text}");
+        assert!(text.contains(option), "{arguments}: {text}");
+    }
+}
+
+#[test]
+fn an_unreachable_server_or_agent_has_an_exit_code_of_its_own() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("note"), "hello").unwrap();
+    for arguments in [
+        &["agent", "lock", "--passphrase-file", "/dev/null"][..],
+        &["tls", "check", "127.0.0.1:1"],
+        &["timestamp", "get", "note", "--server", "http://127.0.0.1:1"],
+    ] {
+        let output = keymanager(&home).args(arguments).output().unwrap();
+        assert_eq!(output.status.code(), Some(6), "{arguments:?}: {output:?}");
+    }
+}
+
+/// The lines on standard error, with their versions.
+fn messages(output: &std::process::Output) -> Vec<Value> {
+    let text = std::str::from_utf8(&output.stderr).unwrap();
+    text.lines()
+        .map(|line| {
+            let line: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(line["version"], 1);
+            line
+        })
+        .collect()
+}
+
+#[test]
+fn errors_and_messages_are_json_too() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |arguments: &[&str]| keymanager(&home).args(arguments).output().unwrap();
+
+    let output = run(&["--json", "ssh", "generate", "id"]);
+    assert_eq!(output.status.code(), Some(5));
+    let lines = messages(&output);
+    let error = &lines.last().unwrap()["error"];
+    assert_eq!(error["code"], 5);
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("--passphrase-file"), "{message}");
+    assert!(!message.starts_with("error"), "{message}");
+
+    let arguments = ["ssh", "generate", "id", "--no-passphrase", "--json"];
+    let old = ["--algorithm", "ed25519"];
+    let output = run(&[&arguments[..], &old].concat());
+    assert_eq!(output.status.code(), Some(0));
+    let output = run(&["ssh", "delete", "id", "--yes", "--json"]);
+    let lines = messages(&output);
+    assert_eq!(lines[0]["message"], "Deleted id.");
+
+    // Also for arguments that cannot be understood.
+    let output = run(&["ssh", "nothing", "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    let error = &messages(&output)[0]["error"];
+    assert_eq!(error["code"], 2);
+    let output = run(&["ssh", "nothing"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stderr.starts_with(b"error: "), "{output:?}");
+    assert_eq!(run(&["--help"]).status.code(), Some(0));
+}
+
+#[test]
+fn settings_are_read_and_changed_one_by_one() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("config/settings.toml");
+    std::fs::create_dir(home.path().join("config")).unwrap();
+    let old = "# mine\nlater = 1 # stays\n\n[appearance]\n# large\nfont_size = 18\n";
+    std::fs::write(&file, old).unwrap();
+    let run = |arguments: &str| {
+        let mut command = keymanager(&home);
+        let output = command
+            .args(["--json", "settings"])
+            .args(arguments.split(' '))
+            .output();
+        let output = output.unwrap();
+        let text = String::from_utf8(output.stderr).unwrap();
+        let data = serde_json::from_slice::<Value>(&output.stdout);
+        (
+            output.status.code(),
+            data.unwrap_or_default()["data"].take(),
+            text,
+        )
+    };
+    let (_, list, _) = run("list");
+    let rows = list.as_array().unwrap();
+    assert!(
+        rows.iter()
+            .all(|row| !row["description"].as_str().unwrap().is_empty())
+    );
+    let own: Vec<_> = rows.iter().filter(|row| row["own"] == true).collect();
+    assert_eq!(own.len(), 1);
+    assert_eq!(
+        (&own[0]["name"], &own[0]["value"]),
+        (&"appearance.font_size".into(), &18.0.into())
+    );
+
+    let (_, row, _) = run("set appearance.theme dark");
+    assert_eq!((&row["value"], &row["own"]), (&"dark".into(), &true.into()));
+    let new = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        new.contains("# mine\nlater = 1 # stays") && new.contains("# large"),
+        "{new}"
+    );
+    assert_eq!(run("get appearance.theme").1["value"], "dark");
+    let (_, row, _) = run("unset appearance.theme");
+    assert_eq!(
+        (&row["value"], &row["own"]),
+        (&row["default"], &false.into())
+    );
+
+    // Nothing is written for a mistake, and the right words are named.
+    let kept = std::fs::read(&file).unwrap();
+    for (arguments, hint) in [
+        ("set appearance.font 3", "appearance.font_size"),
+        ("get nothing", "appearance.font_size"),
+        ("set appearance.theme purple", "dark"),
+        ("set appearance.font_size large", "font_size"),
+    ] {
+        let (code, _, text) = run(arguments);
+        assert_eq!(code, Some(1), "{arguments}: {text}");
+        assert!(text.contains(hint), "{arguments}: {text}");
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), kept);
+    for broken in ["defaults = 3", "[appearance"] {
+        std::fs::write(&file, broken).unwrap();
+        assert_eq!(run("set appearance.theme dark").0, Some(1), "{broken}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+    }
+}

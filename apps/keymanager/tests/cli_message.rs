@@ -405,7 +405,7 @@ fn imported_private_ssh_key_is_trusted_only_after_a_confirmation() {
     stranger.ok(&["sign", "note", "--ssh-key", "id"]);
     me.write("note.sig", stranger.read("note.sig"));
     me.write("sent", stranger.read("ssh/id"));
-    let output = me.run(&["ssh", "import", "sent", "--name", "sent"]);
+    let output = me.run(&["ssh", "import", "sent", "sent"]);
     assert!(output.status.success(), "{output:?}");
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(message.contains("is not verified"), "{message}");
@@ -413,15 +413,15 @@ fn imported_private_ssh_key_is_trusted_only_after_a_confirmation() {
     me.ok(&["--yes", "ssh", "claim", "sent"]);
     me.ok(&["verify", "note.sig"]);
     // A second copy of an own key is no news.
-    me.ok(&["ssh", "import", "sent", "--name", "copy"]);
+    me.ok(&["ssh", "import", "copy", "sent"]);
     me.ok(&["verify", "note.sig"]);
     me.ok(&["--yes", "ssh", "delete", "copy"]);
     // The confirmation goes with the key.
     me.ok(&["--yes", "ssh", "delete", "sent"]);
-    me.ok(&["ssh", "import", "sent", "--name", "again"]);
+    me.ok(&["ssh", "import", "again", "sent"]);
     assert_eq!(me.code(&["verify", "note.sig", "--require-trusted"]), 4);
     me.ok(&["--yes", "ssh", "delete", "again"]);
-    me.ok(&["ssh", "import", "sent", "--name", "mine", "--mine"]);
+    me.ok(&["ssh", "import", "mine", "sent", "--mine"]);
     me.ok(&["verify", "note.sig"]);
 }
 
@@ -445,8 +445,8 @@ fn unconfirmed_ssh_key_stays_so_until_its_last_copy_is_deleted() {
     stranger.ok(&["sign", "note", "--ssh-key", "id"]);
     me.write("note.sig", stranger.read("note.sig"));
     me.write("sent", stranger.read("ssh/id"));
-    me.ok(&["ssh", "import", "sent", "--name", "one"]);
-    me.ok(&["ssh", "import", "sent", "--name", "two"]);
+    me.ok(&["ssh", "import", "one", "sent"]);
+    me.ok(&["ssh", "import", "two", "sent"]);
     me.ok(&["--yes", "ssh", "delete", "one"]);
     assert_eq!(me.code(&["verify", "note.sig", "--require-trusted"]), 4);
 }
@@ -536,4 +536,44 @@ fn signal_leaves_no_part_of_a_file_behind() {
     let status = program.wait().unwrap();
     assert_eq!(status.signal(), Some(15));
     assert_eq!(parts(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_password_is_typed_while_the_data_comes_from_a_pipe() {
+    if !have_tools(&["script"]) {
+        return;
+    }
+    let home = Home::new("Me");
+    let encrypt = |options: &str| {
+        let line = format!("printf data | $PROGRAM {options} encrypt - --password > out.asc");
+        Command::from_std(isolated("script", home.0.path()))
+            .args(["-qec", &line, "/dev/null"])
+            .env("SHELL", "/bin/sh")
+            .env("PROGRAM", env!("CARGO_BIN_EXE_keymanager"))
+            .env_remove("KEYMANAGER_NO_TERMINAL")
+            .write_stdin("typed\ntyped\n")
+            .output()
+            .unwrap()
+    };
+    let output = encrypt("");
+    assert!(output.status.success(), "{output:?}");
+    home.write("typed", "typed");
+    let decrypt = ["decrypt", "out.asc", "-o", "-", "--password-file", "typed"];
+    assert_eq!(home.ok(&decrypt), b"data");
+    let output = encrypt("--batch");
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(5));
+    assert!(shown.contains("use --password-file"), "{shown}");
+}
+
+#[test]
+fn json_and_contents_do_not_share_an_output() {
+    let home = Home::new("Me");
+    home.write("text", "hello\n");
+    home.ok(&["sign", "text", "--clear-text", "--passphrase-file", "pw"]);
+    let output = home.run(&["--json", "verify", "text.asc", "-o", "-"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(home.ok(&["verify", "text.asc", "-o", "-"]), b"hello\n");
 }

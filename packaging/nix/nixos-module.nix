@@ -47,7 +47,7 @@ in
       '';
       description = ''
         Values for the settings that a user has not changed. The program
-        can still change every setting. `keymanager settings` shows the names.
+        can still change every setting. `keymanager settings list` shows the names.
       '';
     };
 

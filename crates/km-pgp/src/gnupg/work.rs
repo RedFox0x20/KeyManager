@@ -11,8 +11,8 @@ use km_platform::fs::private_temp_dir;
 use pgp::composed::SignedPublicKey;
 use pgp::ser::Serialize as _;
 use secrecy::{ExposeSecret, SecretString};
+use std::ffi::OsStr;
 use std::io::{self, Read, Write};
-use std::path::Path;
 use std::process::{Child, Stdio};
 use zeroize::Zeroizing;
 
@@ -23,6 +23,8 @@ const HASHES: &str = "SHA512 SHA384 SHA256";
 /// The agent was not allowed to ask for the passphrase.
 const NO_PINENTRY: u32 = 85;
 const BAD_PASSPHRASE: u32 = 11;
+/// The one that it got was empty.
+const NO_PASSPHRASE: u32 = 177;
 
 /// What GnuPG thinks about whose key it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,7 +109,7 @@ impl Answer {
             // The upper half tells which program found the error.
             .map(|code| code & 0xffff);
         let codes: Vec<_> = codes.collect();
-        if codes.contains(&NO_PINENTRY) {
+        if codes.contains(&NO_PINENTRY) || codes.contains(&NO_PASSPHRASE) {
             KeyError::PassphraseNeeded.into()
         } else if codes.contains(&BAD_PASSPHRASE) {
             KeyError::WrongPassphrase.into()
@@ -310,11 +312,34 @@ impl Gnupg {
         Ok(signatures)
     }
 
+    /// Writes a key with its secret, as text.
+    pub(super) fn write_secret(
+        &self,
+        fingerprint: &str,
+        passphrase: &SecretString,
+        output: &mut impl Write,
+    ) -> Result<(), GnupgError> {
+        let arguments = ["--armor", "--export-secret-keys"];
+        let operands = [OsStr::new(fingerprint)];
+        let answer = self.work(&arguments, &operands, Some(passphrase), io::empty(), output);
+        let error = match answer {
+            Ok(answer) if answer.success => return Ok(()),
+            Ok(answer) => answer.error(),
+            Err(error) => error,
+        };
+        Err(match error {
+            MessageError::Key(error) => error.into(),
+            MessageError::Gnupg(error) => error,
+            MessageError::Io(error) => error.into(),
+            other => GnupgError::Failed(other.to_string()),
+        })
+    }
+
     /// Runs `gpg` on `input`, and collects what it reports for programs.
     fn work(
         &self,
         arguments: &[&str],
-        file: Option<&Path>,
+        operands: &[&OsStr],
         passphrase: Option<&SecretString>,
         input: impl Read + Send,
         output: &mut impl Write,
@@ -336,10 +361,7 @@ impl Gnupg {
             // Otherwise, GnuPG would open a window of its own.
             command.args(["--pinentry-mode", "error"]);
         }
-        command.args(arguments).arg("--");
-        if let Some(file) = file {
-            command.arg(file).arg("-");
-        }
+        command.args(arguments).arg("--").args(operands);
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -389,7 +411,7 @@ impl Gnupg {
             form,
         ];
         let mut signature = Vec::new();
-        let answer = self.work(&arguments, None, passphrase, input, &mut signature)?;
+        let answer = self.work(&arguments, &[], passphrase, input, &mut signature)?;
         answer.check_signed()?;
         String::from_utf8(signature).map_err(|_| MessageError::Unrecognized("signature"))
     }
@@ -439,7 +461,7 @@ impl Gnupg {
         for file in &files {
             arguments.extend(["--recipient-file", file]);
         }
-        let answer = self.work(&arguments, None, passphrase, input, output)?;
+        let answer = self.work(&arguments, &[], passphrase, input, output)?;
         answer.check_signed()?;
         if answer.has("END_ENCRYPTION") {
             Ok(())
@@ -460,7 +482,8 @@ impl Gnupg {
         let folder = private_temp_dir("keymanager-")?;
         let file = folder.path().join("signature");
         std::fs::write(&file, signature)?;
-        let answer = self.work(&["--verify"], Some(&file), None, data, &mut io::sink())?;
+        let operands = [file.as_os_str(), OsStr::new("-")];
+        let answer = self.work(&["--verify"], &operands, None, data, &mut io::sink())?;
         let signatures = self.judge(&answer)?;
         if !answer.success && !explain_failure(&signatures) {
             return Err(GnupgError::Failed(answer.problem).into());
@@ -478,7 +501,7 @@ impl Gnupg {
         message: &[u8],
     ) -> Result<(Vec<Judged>, Zeroizing<Vec<u8>>), MessageError> {
         let mut contents = Zeroizing::new(Vec::new());
-        let answer = self.work(&["--decrypt"], None, None, message, &mut *contents)?;
+        let answer = self.work(&["--decrypt"], &[], None, message, &mut *contents)?;
         let signatures = self.judge(&answer)?;
         let is_encrypted = answer.has("BEGIN_DECRYPTION");
         if is_encrypted || (!answer.success && !explain_failure(&signatures)) {
@@ -498,7 +521,7 @@ impl Gnupg {
         input: impl Read + Send,
         output: &mut impl Write,
     ) -> Result<Vec<Judged>, MessageError> {
-        let answer = self.work(&["--decrypt"], None, passphrase, input, output)?;
+        let answer = self.work(&["--decrypt"], &[], passphrase, input, output)?;
         let is_open = answer.has("DECRYPTION_OKAY") && !answer.has("DECRYPTION_FAILED");
         let signatures = self.judge(&answer)?;
         if is_open && (answer.success || explain_failure(&signatures)) {

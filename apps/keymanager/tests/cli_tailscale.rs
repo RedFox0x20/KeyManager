@@ -70,6 +70,10 @@ fn list_shows_what_can_be_reached() {
     assert!(lines[0].ends_with("Tailscale SSH, configured as storage"));
     assert!(lines[1].contains("web.example.ts.net"), "{list}");
     assert_eq!(home.ok("ssh tailscale list --all").lines().count(), 4);
+    let list = home.ok("--json ssh tailscale list --all");
+    let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+    let fields = km_testkit::json_fields(&list["data"]);
+    assert_eq!(fields, "[{address host name online os tailscale_ssh}]");
 }
 
 #[test]

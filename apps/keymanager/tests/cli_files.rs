@@ -292,8 +292,12 @@ fn release_problems_are_told_apart() {
     let home = Home::with_release();
     let verify = |arguments: &str| {
         let arguments = format!("release verify r{arguments}");
-        let outcome = home.json(&arguments)["outcome"].take();
-        (home.code(&arguments), outcome.as_str().unwrap().to_owned())
+        let (code, mut report) = (home.code(&arguments), home.json(&arguments));
+        // Whoever looks only at these must not use changed files.
+        assert_eq!(report["verified"], code == 0, "{report}");
+        assert_eq!(report["trusted"], code == 0, "{report}");
+        let outcome = report["outcome"].take();
+        (code, outcome.as_str().unwrap().to_owned())
     };
     let is = |code, outcome: &str| (code, outcome.to_owned());
     assert_eq!(verify(""), is(0, "valid"));
@@ -418,4 +422,34 @@ fn contents_of_an_age_file_cannot_control_the_terminal() {
         shown.contains("--output") && !shown.contains("ELF"),
         "{shown:?}"
     );
+}
+
+#[test]
+fn passphrases_of_age_and_minisign_keys_are_changed_and_removed() {
+    let home = Home::new();
+    home.ok("age generate a --no-passphrase");
+    home.ok("minisign generate m --no-passphrase");
+    for (kind, name, secret) in [
+        ("age", "a", "age export a"),
+        ("minisign", "m", "minisign export m"),
+    ] {
+        let public = home.ok(secret);
+        let passwd = format!("{kind} passwd {name}");
+        let state = || home.json(&format!("{kind} list"))[0]["private_key"].take();
+        assert_eq!(state(), "unencrypted");
+        // Nobody can be asked for the new one.
+        assert_eq!(home.code(&passwd), 5);
+        home.ok(&format!("{passwd} --new-passphrase-file pw"));
+        assert_eq!(state(), "encrypted");
+        let remove = format!("{passwd} --no-passphrase --passphrase-file");
+        assert_eq!(home.code(&format!("{remove} bad")), 5);
+        assert_eq!(state(), "encrypted");
+        home.ok(&format!("{remove} pw"));
+        assert_eq!(state(), "unencrypted");
+        assert_eq!(home.ok(secret), public);
+        assert_ne!(
+            home.code(&format!("{kind} passwd other --no-passphrase")),
+            0
+        );
+    }
 }

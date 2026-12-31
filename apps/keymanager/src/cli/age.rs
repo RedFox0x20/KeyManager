@@ -1,7 +1,6 @@
 //! `keymanager age`: keys, files and folders in the format of age.
 
-use super::message::{Target, is_stream, open, say_where};
-use super::output::lines;
+use super::message::{Target, is_stream, open};
 use super::passphrase::{self, Source};
 use super::{Context, Exit};
 use crate::activity;
@@ -19,7 +18,6 @@ use km_files::progress::Progress;
 use km_platform::fs::Access;
 use secrecy::SecretString;
 use serde::Serialize;
-use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
@@ -37,6 +35,15 @@ pub enum Command {
         /// Print the private key, still protected by its passphrase
         #[arg(long)]
         secret: bool,
+    },
+    /// Change, add or remove the passphrase of a private key
+    Passwd {
+        name: String,
+        /// Current passphrase
+        #[command(flatten)]
+        source: Source,
+        #[command(flatten)]
+        new: passphrase::New,
     },
     /// Delete a key
     Delete { name: String },
@@ -77,7 +84,7 @@ pub struct Import {
     /// Passphrase that opens a private key, or will protect it
     #[command(flatten)]
     source: Source,
-    /// Store a private key without protection
+    /// Store a private key without protection. One that has a passphrase keeps it
     #[arg(long, conflicts_with_all = ["passphrase_file", "passphrase_fd"])]
     no_passphrase: bool,
 }
@@ -187,12 +194,29 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Export { name, secret } => {
             if *secret {
                 let text = keys.export_private(name)?;
-                cx.out.print(&*text, &text)?;
+                cx.out.text(&text)?;
                 activity::record(&cx.paths, "Exported a private age key", name);
             } else {
                 let text = keys.get(name)?.recipient.to_string();
-                cx.out.print(&text, &format!("{text}\n"))?;
+                cx.out.text(&format!("{text}\n"))?;
             }
+        }
+        Command::Passwd { name, source, new } => {
+            let old = match keys.get(name)?.private {
+                PrivatePart::Missing => bail!("only the public part of {name} is here"),
+                PrivatePart::Encrypted => {
+                    let question = format!("Current passphrase of {name}: ");
+                    Some(source.existing(&question, cx.batch)?)
+                }
+                PrivatePart::Unencrypted => None,
+            };
+            let new = new.read(cx.batch)?;
+            keys.change_passphrase(name, old.as_ref(), new.as_ref())?;
+            activity::record(&cx.paths, "Changed a passphrase", name);
+            cx.message(&match new {
+                Some(_) => format!("Changed the passphrase of {name}."),
+                None => format!("The private key of {name} has no passphrase now."),
+            });
         }
         Command::Delete { name } => {
             // Also if its public file is lost.
@@ -238,7 +262,10 @@ fn audience(args: &Encrypt, keys: &Identities, cx: &Context) -> Result<Audience>
         return Ok(Audience::Password(passphrase::read_file(file)?));
     }
     if args.password {
-        return Ok(Audience::Password(passphrase::ask_new(cx.batch)?));
+        return Ok(Audience::Password(passphrase::ask_new(
+            "--password-file",
+            cx.batch,
+        )?));
     }
     let mut recipients = Vec::new();
     for key in &args.recipients {
@@ -281,7 +308,7 @@ fn encrypt_file(args: &Encrypt, keys: &Identities, cx: &Context) -> Result<()> {
         encrypt_path(&args.file, &audience, armor, output, &Progress::default())
     })?;
     record(&cx.paths, "Encrypted with age", &args.file);
-    say_where(file, None, cx)
+    file.map_or(Ok(()), |file| cx.out.file(file))
 }
 
 fn record(paths: &km_platform::paths::Paths, action: &str, file: &Path) {
@@ -364,7 +391,7 @@ fn decrypt_file(args: &Decrypt, keys: &Identities, cx: &Context) -> Result<()> {
     if is_folder_name(&args.file) {
         cx.message("This is a folder in one file. Use --unpack to get its contents.");
     }
-    say_where(file, None, cx)
+    file.map_or(Ok(()), |file| cx.out.file(file))
 }
 
 fn unpack_file(args: &Decrypt, keys: &Identities, cx: &Context) -> Result<()> {
@@ -381,9 +408,5 @@ fn unpack_file(args: &Decrypt, keys: &Identities, cx: &Context) -> Result<()> {
     let opener = find_opener(args, &sealed, keys, cx)?;
     let created = unpack(sealed, &opener, &folder, args.target.force)?;
     record(&cx.paths, "Decrypted with age", &args.file);
-    let text = lines(&created, |text, path| {
-        let path = path.display().to_string();
-        writeln!(text, "{}", crate::messages::printable(&path))
-    });
-    cx.out.print(&created, &text)
+    cx.out.files(&created)
 }

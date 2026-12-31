@@ -897,7 +897,8 @@ mod tests {
                     .collect();
                 times.sort();
                 let time = times[times.len() / 2];
-                println!("{view:?}, everything: {draws_everything}: {time:?}");
+                let line = format!("{view:?}, everything: {draws_everything}: {time:?}");
+                crate::messages::tell(&line);
             }
         }
     }

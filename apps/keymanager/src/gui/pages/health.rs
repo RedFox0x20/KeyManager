@@ -84,7 +84,7 @@ const fn page_of(area: Area) -> Page {
         Area::Openpgp => Page::OpenPgp,
         Area::Certificate => Page::Certificates,
         Area::Age | Area::Minisign => Page::Files,
-        Area::Backup => Page::Backup,
+        Area::Backup | Area::File => Page::Backup,
     }
 }
 

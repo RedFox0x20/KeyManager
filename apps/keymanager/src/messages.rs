@@ -69,6 +69,20 @@ pub fn for_terminal(contents: &[u8]) -> Option<Zeroizing<String>> {
     Some(clean)
 }
 
+/// Shows a line on standard error. If nobody reads that any more, there is nothing to
+/// tell, and what the command does goes on.
+pub fn tell(text: &str) {
+    ask(&format!("{text}\n"));
+}
+
+/// Like [`tell`], without a line break, for a question.
+pub fn ask(text: &str) {
+    let mut stderr = io::stderr().lock();
+    let _ = stderr
+        .write_all(text.as_bytes())
+        .and_then(|()| stderr.flush());
+}
+
 /// Writes to standard output. The buffer of the standard library would keep
 /// copies of secrets, so this goes around it where that is possible.
 pub fn write_stdout(bytes: &[u8]) -> io::Result<()> {
@@ -140,9 +154,6 @@ pub enum Outcome {
     /// verified, or one in the list of allowed signers.
     Valid,
     /// Genuine, but nobody confirmed whose key it is.
-    // Scripts know both kinds of doubt by this name. Two more fields of the JSON
-    // output tell them apart.
-    #[serde(rename = "unknown-key")]
     Unconfirmed,
     /// The key is not here, or not in the list that has to be used.
     UnknownKey,
@@ -168,7 +179,7 @@ pub enum Standing {
 }
 
 /// The result of checking a signature, in words.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub outcome: Outcome,
     pub trust: Standing,
@@ -179,16 +190,12 @@ pub struct Report {
     pub created: Option<u64>,
     /// Whether the signature fits the contents. It may still be worthless, for
     /// example because the key was revoked.
-    #[serde(skip)]
     pub intact: bool,
     /// Whether GnuPG checked it, and not this program.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub by_gnupg: bool,
     /// Whether it was refused only because of SHA-1, which the user can accept.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub needs_sha1: bool,
     /// What the result relies on although it is outdated.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Outdated>,
 }
 

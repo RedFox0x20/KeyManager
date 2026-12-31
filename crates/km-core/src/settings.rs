@@ -11,6 +11,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use toml::{Table, Value};
 
+mod named;
+
+pub use named::{NamedError, Setting};
+pub use toml::Value as SettingValue;
+
 /// Settings could not be read or written.
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsError {
@@ -115,7 +120,16 @@ pub struct Appearance {
     /// Corner radius of cards and buttons, in points.
     pub corner_radius: u8,
     /// Size of normal text, in points.
+    #[serde(serialize_with = "as_typed")]
     pub font_size: f32,
+}
+
+/// Writes 14.3 and not 14.300000190734863, which is what the number is in a file.
+// Serde passes every field by reference, and that costs nothing here.
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde calls it so")]
+fn as_typed<S: serde::Serializer>(number: &f32, serializer: S) -> Result<S::Ok, S::Error> {
+    let exact = f64::from(*number);
+    serializer.serialize_f64(number.to_string().parse().unwrap_or(exact))
 }
 
 impl Default for Appearance {
@@ -443,14 +457,6 @@ impl Settings {
         Ok(settings)
     }
 
-    /// The settings as the text of a settings file.
-    ///
-    /// # Errors
-    /// Fails when a value cannot be expressed as TOML.
-    pub fn to_toml(&self) -> Result<String, SettingsError> {
-        Ok(toml::to_string_pretty(self)?)
-    }
-
     /// Changes the settings in the file and returns the ones in use then.
     ///
     /// The file is read again right before, while other processes wait, so that
@@ -499,9 +505,7 @@ impl Settings {
         if before == after {
             return Ok(after);
         }
-        // Where backups leave out such files.
-        let path = paths.data().join("settings.lock");
-        let _lock = lock(&path).map_err(|source| WriteError::Io { path, source })?;
+        let _lock = lock_file(paths)?;
         let (before, after) = changed()?;
         if before != after {
             after.write(&before, paths)?;
@@ -516,22 +520,34 @@ impl Settings {
     /// other text.
     fn write(&self, before: &Self, paths: &Paths) -> Result<(), SettingsError> {
         let usual = Table::try_from(Self::usual(paths)?)?;
-        let path = paths.settings_file();
-        let (text, file) = read(&path)?;
         let (before, after) = (Table::try_from(before)?, Table::try_from(self)?);
-        let mut changed = file.clone();
-        edit(&mut changed, &before, &after, &usual);
-        let text = patch(&text, &file, &changed);
-        let text = text.ok_or_else(|| SettingsError::Change(path.clone()))?;
-        if let Some(parent) = path.parent() {
-            create_private_dir(parent).map_err(|source| WriteError::Io {
-                path: parent.to_owned(),
-                source,
-            })?;
-        }
-        write_private(&path, text.as_bytes(), Existing::Replace)?;
-        Ok(())
+        rewrite(paths, |file| edit(file, &before, &after, &usual))
     }
+}
+
+/// Keeps other processes from changing the settings.
+fn lock_file(paths: &Paths) -> Result<std::fs::File, SettingsError> {
+    // Where backups leave out such files.
+    let path = paths.data().join("settings.lock");
+    Ok(lock(&path).map_err(|source| WriteError::Io { path, source })?)
+}
+
+/// Changes what the file of the user contains, and keeps all other text in it.
+fn rewrite(paths: &Paths, change: impl FnOnce(&mut Table)) -> Result<(), SettingsError> {
+    let path = paths.settings_file();
+    let (text, file) = read(&path)?;
+    let mut changed = file.clone();
+    change(&mut changed);
+    let text = patch(&text, &file, &changed);
+    let text = text.ok_or_else(|| SettingsError::Change(path.clone()))?;
+    if let Some(parent) = path.parent() {
+        create_private_dir(parent).map_err(|source| WriteError::Io {
+            path: parent.to_owned(),
+            source,
+        })?;
+    }
+    write_private(&path, text.as_bytes(), Existing::Replace)?;
+    Ok(())
 }
 
 /// Changes an older settings file, such as one from a backup, so that it does not

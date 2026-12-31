@@ -33,8 +33,10 @@ use zeroize::Zeroizing;
 #[serde(rename_all = "kebab-case")]
 pub enum Outcome {
     /// Genuine, and a trusted authority vouches for the signer.
+    #[serde(rename = "valid")]
     Trusted,
     /// Intact, but nobody trusted vouches for the signer.
+    #[serde(rename = "unknown-authority")]
     UnknownSigner,
     /// Intact, but a certificate has expired.
     Expired,
@@ -43,7 +45,7 @@ pub enum Outcome {
 }
 
 /// The result of checking a signature or timestamp, in words.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub outcome: Outcome,
     pub summary: String,
@@ -51,10 +53,8 @@ pub struct Report {
     pub signer: Option<String>,
     pub issuer: Option<String>,
     /// The authority that vouches for the signer.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub authority: Option<String>,
     /// Who trusts that authority.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub trusted_by: Option<TrustedBy>,
     /// Fingerprint of the certificate.
     pub fingerprint: Option<String>,
@@ -64,20 +64,15 @@ pub struct Report {
     /// What is known about the revocation of the certificate.
     pub revocation: Option<String>,
     /// Mail addresses that the certificate confirms. `None` for timestamps.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub emails: Option<Vec<String>>,
     /// What the user should notice about the sender of a mail.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
     /// What the result relies on although it should be replaced.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub outdated: Vec<Outdated>,
     /// What the user would have to accept, if it was refused only because of weak
     /// signatures.
-    #[serde(skip)]
     pub needs: Weak,
     /// Whether the signature fits the contents.
-    #[serde(skip)]
     pub intact: bool,
 }
 
@@ -451,16 +446,6 @@ pub fn find_authority(paths: &Paths, name: &str) -> Result<Certificate> {
             });
     }
     read_authority(Path::new(name))
-}
-
-/// Like [`find_authority`], but without the names of stored certificates.
-pub fn find_trustable(paths: &Paths, file: &Path) -> Result<Certificate> {
-    let distrusted = authorities(paths).distrusted()?;
-    let query = file.to_str().filter(|_| !file.is_file());
-    match query.and_then(|query| find_certificate(&distrusted, query)) {
-        Some(found) => Ok(found.clone()),
-        None => read_authority(file),
-    }
 }
 
 /// What the user should know before trusting an authority.

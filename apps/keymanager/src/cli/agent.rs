@@ -2,6 +2,7 @@
 
 use super::passphrase::Source;
 use super::pgp::current_passphrase;
+use super::rows::{self, OldRow};
 use super::{Context, Exit};
 use crate::activity::record;
 use crate::agent_keys;
@@ -218,11 +219,11 @@ struct KeyRow<'a> {
     /// SSH fingerprints of the subkeys of an OpenPGP key that log in.
     logs_in_with: &'a [String],
     /// What the user should replace.
-    outdated: Option<Outdated>,
+    outdated: Vec<OldRow<'a>>,
 }
 
-impl<'a> From<&'a HeldKey> for KeyRow<'a> {
-    fn from(key: &'a HeldKey) -> Self {
+impl<'a> KeyRow<'a> {
+    fn new(key: &'a HeldKey, old: Option<&'a Outdated>) -> Self {
         let (approval, remember) = match key.policy.approval {
             Approval::Always => ("always", None),
             Approval::Ask => ("ask", None),
@@ -241,7 +242,7 @@ impl<'a> From<&'a HeldKey> for KeyRow<'a> {
             waiting: key.waiting,
             device: key.device.as_deref(),
             logs_in_with: &key.logs_in_with,
-            outdated: outdated(key),
+            outdated: rows::outdated(old),
         }
     }
 }
@@ -250,7 +251,7 @@ impl<'a> From<&'a HeldKey> for KeyRow<'a> {
 struct OtherRow<'a> {
     socket: &'a Path,
     /// `None` when the agent does not answer.
-    keys: Option<usize>,
+    count: Option<usize>,
 }
 
 // The same facts as in the answer of the agent, which are independent of each other.
@@ -323,16 +324,20 @@ fn status(socket: &Path, cx: &Context) -> Result<()> {
         text += CAN_BE_SWAPPED;
         text.push('\n');
     }
+    let old: Vec<_> = status.keys.iter().map(outdated).collect();
+    let keys = status.keys.iter().zip(&old);
     let row = StatusRow {
         socket,
         locked: status.locked,
-        keys: status.keys.iter().map(KeyRow::from).collect(),
+        keys: keys
+            .map(|(key, old)| KeyRow::new(key, old.as_ref()))
+            .collect(),
         others: status
             .others
             .iter()
             .map(|other| OtherRow {
                 socket: &other.socket,
-                keys: other.keys,
+                count: other.keys,
             })
             .collect(),
         misses_lock: status.misses_lock,
@@ -481,7 +486,8 @@ fn leave(socket: &Path, cx: &Context) -> Result<()> {
 #[derive(Serialize)]
 struct GnupgPlanRow<'a> {
     socket: &'a Path,
-    public_keys: Vec<&'a str>,
+    /// Fingerprints of the keys whose public halves GnuPG gets.
+    keys: Vec<&'a str>,
     /// Keys of which GnuPG has an older copy.
     changed: Vec<&'a str>,
     /// Keys that `GnuPG` will trust as the user's own.
@@ -507,7 +513,7 @@ fn set_up_gnupg(save: bool, cx: &Context) -> Result<()> {
     }
     let row = GnupgPlanRow {
         socket: &plan.place.socket,
-        public_keys: fingerprints(&plan.keys),
+        keys: fingerprints(&plan.keys),
         changed: fingerprints(&plan.changed),
         trusted: fingerprints(plan.newly_trusted()),
         unconfirmed: fingerprints(plan.unconfirmed()),
@@ -526,6 +532,12 @@ fn set_up_gnupg(save: bool, cx: &Context) -> Result<()> {
     Ok(())
 }
 
+/// Where the agent listens, for `SSH_AUTH_SOCK`.
+#[derive(Serialize)]
+struct EnvRow<'a> {
+    socket: &'a Path,
+}
+
 /// Prints how SSH programs find the agent.
 fn print_env(socket: &Path, cx: &Context) -> Result<()> {
     // Understood by fish as well as by POSIX shells.
@@ -533,7 +545,7 @@ fn print_env(socket: &Path, cx: &Context) -> Result<()> {
         "export SSH_AUTH_SOCK={}\n",
         shell_quote(&socket.display().to_string())
     );
-    cx.out.print(socket, &text)
+    cx.out.print(EnvRow { socket }, &text)
 }
 
 /// Runs the agent until it is stopped.
@@ -666,7 +678,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Remove { key } => remove(key, &mut Client::connect(&socket)?, cx)?,
         Command::Lock { source } => {
             let mut client = Client::connect(&socket)?;
-            client.lock(&source.new_one(cx.batch)?)?;
+            client.lock(&source.required(cx.batch)?)?;
             cx.message("The agent is locked.");
         }
         Command::Unlock { source } => {

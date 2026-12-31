@@ -254,7 +254,7 @@ fn agent_lets_git_sign_with_protected_keys() {
     let status = home.json("agent status");
     assert_eq!(status["keys"].as_array().unwrap().len(), 1, "{status}");
     home.ok("agent stop");
-    assert_eq!(home.run("agent status").status.code(), Some(1));
+    assert_eq!(home.run("agent status").status.code(), Some(6));
 }
 
 #[test]
@@ -431,7 +431,7 @@ fn import_certificate(home: &Home, algorithm: &str) {
     let issue = "x509 -req -in me.csr -CA root.pem -CAkey root.key -days 20 -out me.pem";
     openssl(issue);
     openssl("pkcs12 -export -in me.pem -inkey me.key -passout pass:secret -out me.p12");
-    home.ok("smime import me.p12 --name work --password-file pw --no-passphrase");
+    home.ok("smime import work me.p12 --password-file pw --no-passphrase");
 }
 
 #[test]
@@ -460,7 +460,7 @@ fn git_signs_and_accepts_commits_with_a_certificate() {
         let checked = home.try_git("-C repository verify-commit HEAD");
         assert!(!checked.status.success(), "{checked:?}");
         assert!(error(&checked).contains("vouches"), "{checked:?}");
-        home.ok("--yes smime trust root.pem");
+        home.ok("--yes cert trust root.pem");
         home.git("-C repository verify-commit HEAD");
 
         // The same signature for another message.
@@ -640,9 +640,23 @@ fn keys_of_gnupg_are_offered_and_not_said_to_be_removed() {
     assert!(error(&removed).contains("sshcontrol"), "{removed:?}");
     assert!(joined.status.success(), "{joined:?}");
     assert_eq!(status["others"][0]["socket"], socket.as_str());
-    assert_eq!(status["others"][0]["keys"], 1);
+    assert_eq!(status["others"][0]["count"], 1);
     assert!(!itself.status.success(), "{itself:?}");
     assert!(settings.contains(&socket), "{settings}");
     assert!(left.status.success(), "{left:?}");
     assert_eq!(after["others"], serde_json::json!([]));
+}
+
+#[test]
+fn deleting_the_key_that_git_uses_says_so() {
+    if !have_tools(&["git", "ssh-keygen"]) {
+        return;
+    }
+    let home = Home::new();
+    home.ok("ssh generate id --no-passphrase");
+    home.ok("git setup --ssh-key id --save");
+    let refused = home.run("ssh delete id");
+    assert_eq!(refused.status.code(), Some(1));
+    let text = error(&refused);
+    assert!(text.contains("Git signs with id"), "{text}");
 }

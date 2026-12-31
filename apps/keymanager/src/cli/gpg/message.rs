@@ -8,8 +8,8 @@ use super::{
 use crate::cli::message::{Input, open};
 use crate::contacts::open_book;
 use crate::messages::{
-    contact_of, for_terminal, keys_for, other_revocation, printable, with_extension, write_file,
-    write_stdout,
+    contact_of, for_terminal, keys_for, other_revocation, printable, tell, with_extension,
+    write_file, write_stdout,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use km_discovery::contacts::{Kind as ContactKind, Trust};
@@ -310,7 +310,7 @@ impl Call<'_> {
                 _ => {}
             }
             if let Some(note) = other_revocation(&key.info) {
-                eprintln!("km-gpg: WARNING: {note}");
+                tell(&format!("km-gpg: WARNING: {note}"));
             }
             recipients.push(Recipient::new(&store.public_key(id)?)?);
         }
@@ -359,7 +359,7 @@ impl Call<'_> {
         if self.options.list_only {
             for (id, _) in sealed.addressees() {
                 // The words and the name that programs look for.
-                eprintln!("gpg: public key is {id}");
+                tell(&format!("gpg: public key is {id}"));
             }
             return Ok(ExitCode::SUCCESS);
         }

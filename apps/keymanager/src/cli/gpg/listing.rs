@@ -5,6 +5,7 @@ use super::{
     FAILURE, Options, has_real, leave_to, real_command, trust_for, trust_in_name, trust_of,
 };
 use crate::contacts::open_book;
+use crate::messages::tell;
 use anyhow::{Result, anyhow};
 use km_discovery::contacts::Book;
 use km_pgp::info::{KeyInfo, Status, key_id, now};
@@ -256,7 +257,7 @@ pub(super) fn list(
             code = super::exit_code(output.status);
         }
     } else if !has_all {
-        eprintln!("km-gpg: no such key");
+        tell("km-gpg: no such key");
         code = ExitCode::from(FAILURE);
     }
     io::stdout().write_all(text.as_bytes())?;

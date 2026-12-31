@@ -1,6 +1,7 @@
 //! `keymanager log`: what this program did.
 
 use super::output::lines;
+use super::rows::known;
 use super::{Context, Exit};
 use crate::dates;
 use crate::messages::printable;
@@ -8,6 +9,7 @@ use anyhow::Result;
 use clap::Subcommand;
 use km_core::activity::{Entry, Log};
 use km_core::settings::Settings;
+use serde::Serialize;
 use std::fmt::Write as _;
 
 #[derive(Debug, Subcommand)]
@@ -23,6 +25,24 @@ pub enum Command {
     },
     /// Delete all entries
     Clear,
+}
+
+#[derive(Serialize)]
+struct Row<'a> {
+    time: u64,
+    action: &'a str,
+    /// What it was done with.
+    subject: Option<&'a str>,
+}
+
+impl<'a> From<&'a Entry> for Row<'a> {
+    fn from(entry: &'a Entry) -> Self {
+        Self {
+            time: entry.time,
+            action: &entry.action,
+            subject: known(&entry.subject),
+        }
+    }
 }
 
 /// Whether an entry contains a text, in any case.
@@ -49,7 +69,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 let time = dates::format_time(entry.time);
                 writeln!(text, "{time}  {action}: {subject}")
             });
-            cx.out.print(&entries, &text)?;
+            let rows: Vec<_> = entries.iter().map(Row::from).collect();
+            cx.out.print(rows, &text)?;
             if !Settings::load(&cx.paths)?.activity.enabled {
                 cx.message("The log is turned off in the settings, so nothing is added.");
             }

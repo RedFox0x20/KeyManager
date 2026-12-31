@@ -303,8 +303,6 @@ pub enum ReleaseOutcome {
     /// Files are there that the list does not mention.
     AdditionalFiles,
     /// Everything fits, but nobody confirmed whose key signed the list.
-    // Like the outcome of a single signature.
-    #[serde(rename = "unknown-key")]
     Unconfirmed,
     /// Everything fits, but the key is not known here.
     UnknownKey,
@@ -331,11 +329,10 @@ impl ReleaseOutcome {
 }
 
 /// Everything that was found out about a release.
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct ReleaseReport {
     pub outcome: ReleaseOutcome,
     pub signatures: Vec<Report>,
-    #[serde(skip)]
     pub files: Vec<Checked>,
 }
 

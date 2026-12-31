@@ -1,15 +1,17 @@
 //! Results for people and for scripts.
 
-use crate::messages::{clean_lines, write_stdout};
+use super::exit::Exit;
+use super::rows;
+use crate::messages::{clean_lines, printable, printable_lines, tell, write_stdout};
 use crate::new_keys;
 use anyhow::Result;
 use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm, Strength};
-use km_core::settings::{Defaults, Settings};
+use km_core::settings::Defaults;
 use km_platform::tools::Tool;
 use serde::Serialize;
 use std::fmt::{self, Write as _};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 /// Version of the JSON format. Adding fields does not change it; removing or
@@ -20,6 +22,35 @@ const JSON_VERSION: u32 = 1;
 struct Document<T> {
     version: u32,
     data: T,
+}
+
+/// A line on standard error for scripts.
+#[derive(Serialize)]
+struct Message<'a> {
+    version: u32,
+    message: &'a str,
+}
+
+/// The last line on standard error for scripts, if a command failed.
+#[derive(Serialize)]
+struct Failure<'a> {
+    version: u32,
+    error: Problem<'a>,
+}
+
+#[derive(Serialize)]
+struct Problem<'a> {
+    message: &'a str,
+    /// The exit code.
+    code: u8,
+}
+
+/// Shows something for scripts in one line on standard error.
+fn tell_json(data: &impl Serialize) {
+    // Texts and numbers can always be written.
+    if let Ok(line) = serde_json::to_string(data) {
+        tell(&line);
+    }
 }
 
 #[derive(Serialize)]
@@ -111,6 +142,34 @@ impl Output {
         self.json
     }
 
+    /// Tells the user something apart from the result.
+    pub fn message(&self, text: &str) {
+        let message = &printable_lines(text);
+        if self.json {
+            let version = JSON_VERSION;
+            tell_json(&Message { version, message });
+        } else {
+            tell(message);
+        }
+    }
+
+    /// Tells why the command fails. The reason can contain text from a server or
+    /// another program.
+    pub fn error(&self, reason: &str, exit: Exit) {
+        let message = &printable_lines(reason);
+        if self.json {
+            tell_json(&Failure {
+                version: JSON_VERSION,
+                error: Problem {
+                    message,
+                    code: exit as u8,
+                },
+            });
+        } else {
+            tell(&format!("error: {message}"));
+        }
+    }
+
     /// Prints bytes unchanged.
     // An unused `self` does no harm, and keeps all output in this one place.
     #[expect(clippy::unused_self, reason = "all output goes through this type")]
@@ -130,12 +189,22 @@ impl Output {
         }
     }
 
-    pub fn path(&self, path: &Path) -> Result<()> {
-        self.print(path, &format!("{}\n", path.display()))
+    /// Prints a text that stays as it is, for example an exported key.
+    pub fn text(&self, text: &str) -> Result<()> {
+        self.print(rows::Text { text }, text)
     }
 
-    pub fn settings(&self, settings: &Settings) -> Result<()> {
-        self.print(settings, &settings.to_toml()?)
+    /// Says where the result is.
+    pub fn file(&self, file: &Path) -> Result<()> {
+        self.print(rows::File { file }, &format!("{}\n", file.display()))
+    }
+
+    /// Says where the results are.
+    pub fn files(&self, files: &[PathBuf]) -> Result<()> {
+        let text = lines(files, |text, file| {
+            writeln!(text, "{}", printable(&file.display().to_string()))
+        });
+        self.print(rows::Files { files }, &text)
     }
 
     pub fn algorithms(&self, defaults: &Defaults) -> Result<()> {

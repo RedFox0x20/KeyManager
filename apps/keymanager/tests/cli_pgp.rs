@@ -88,9 +88,23 @@ fn unusable_expiry_is_a_usage_error() {
 fn wrong_passphrase_has_its_own_exit_code() {
     let home = Home::new();
     home.ok(&[&["generate", ME, "--passphrase-file", "pw"], &FAST[..]].concat());
-    let output = home.run(&["expire", "me", "never", "--passphrase-file", "bad"]);
+    let output = home.run(&[
+        "expire",
+        "me",
+        "--expires",
+        "never",
+        "--passphrase-file",
+        "bad",
+    ]);
     assert_eq!(output.status.code(), Some(5), "{output:?}");
-    home.ok(&["expire", "me", "never", "--passphrase-file", "pw"]);
+    home.ok(&[
+        "expire",
+        "me",
+        "--expires",
+        "never",
+        "--passphrase-file",
+        "pw",
+    ]);
     assert!(home.json(&["show", "me"])["expires"].is_null());
 }
 
@@ -112,7 +126,7 @@ fn public_key_reaches_another_person_through_a_pipe() {
     let public = mine.ok(&["export", "me"]);
     let output = theirs.run_with(&["import", "-"], public.as_bytes());
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(theirs.json(&["show", "me"])["secret_key"], "missing");
+    assert_eq!(theirs.json(&["show", "me"])["private_key"], "missing");
     let output = theirs.run(&["export", "me", "--secret"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
 }
@@ -169,7 +183,14 @@ fn secret_key_that_an_import_replaced_can_be_restored() {
     let newer = other.ok(&["export", "me", "--secret"]);
     let output = mine.run_with(&["import", "-"], newer.as_bytes());
     assert!(output.status.success(), "{output:?}");
-    let expire = ["expire", "me", "never", "--passphrase-file", "pw"];
+    let expire = [
+        "expire",
+        "me",
+        "--expires",
+        "never",
+        "--passphrase-file",
+        "pw",
+    ];
     assert_eq!(mine.run(&expire).status.code(), Some(5));
 
     // One by one, because the message has the separators of the system.
@@ -210,12 +231,16 @@ fn keys_go_to_gnupg_and_back() {
     home.ok(&["gnupg", "export", "me", "--secret"]);
     home.ok(&["delete", "me", "--yes"]);
     let keys = home.json(&["gnupg", "list"]);
-    assert_eq!(keys[0]["secret_key"], true);
+    assert_eq!(keys[0]["private_key"], "present");
     let id = keys[0]["fingerprint"].as_str().unwrap();
     let import = ["gnupg", "import", id, "--secret", "--passphrase-file"];
-    assert!(!home.run(&[&import[..], &["bad"]].concat()).status.success());
-    home.ok(&[&import[..], &["pw"]].concat());
-    assert_eq!(home.json(&["show", id])["secret_key"], "encrypted");
+    for file in ["bad", "/dev/null"] {
+        let output = home.run(&[&import[..], &[file]].concat());
+        assert_eq!(output.status.code(), Some(5), "{file}: {output:?}");
+    }
+    let imported = home.json(&[&import[..], &["pw"]].concat());
+    assert_eq!(imported[0]["fingerprint"], id);
+    assert_eq!(home.json(&["show", id])["private_key"], "encrypted");
 }
 
 #[test]
