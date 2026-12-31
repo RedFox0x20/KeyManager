@@ -5,7 +5,7 @@ use crate::messages::{allowed_signers_file, printable, shell_quote};
 use crate::program;
 use anyhow::{Context as _, Result, bail};
 use km_agent::client::{HeldKey, OtherAgent, Status};
-use km_agent::git::{self, GPG_PROGRAM, GPGSM_PROGRAM, Git, Plan, Scope};
+use km_agent::git::{self, GPG_PROGRAM, GPGSM_PROGRAM, Git, GitError, Plan, Scope, Signers};
 use km_agent::policy::{Approval, Policy, is_until_forgotten};
 use km_core::outdated::Outdated;
 use km_pgp::store::KeyStore;
@@ -98,6 +98,19 @@ pub fn git(paths: &Paths) -> Git {
 pub fn lock_signers(paths: &Paths) -> Result<std::fs::File> {
     let file = paths.data().join("allowed_signers.lock");
     lock(&file).context("cannot wait for other changes to the allowed signers")
+}
+
+/// The list of people whose SSH signatures git accepts. Without git, it is the usual
+/// one of OpenSSH.
+pub fn signers(paths: &Paths) -> Result<Signers> {
+    let usual = allowed_signers_file(paths);
+    match git(paths).signers(&Scope::Global, &usual) {
+        Err(GitError::Start(_)) => Ok(Signers {
+            file: usual,
+            change: None,
+        }),
+        result => Ok(result?),
+    }
 }
 
 /// Changes the settings of git and the list of allowed signers.
