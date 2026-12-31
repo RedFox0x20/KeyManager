@@ -733,13 +733,17 @@ fn programs_learn_that_the_agent_cannot_help() {
     let status = agent.client().status().unwrap().gnupg.unwrap();
     assert_eq!(status.problem.as_deref(), Some("no\nGnuPG"));
     assert_eq!(status.socket, agent.socket);
-    for socket in [&agent.socket, &agent.extra] {
+    // Another computer does not learn the reason.
+    for (socket, reason) in [
+        (&agent.socket, "no GnuPG"),
+        (&agent.extra, "this agent cannot serve GnuPG"),
+    ] {
         let stream = UnixStream::connect(socket).unwrap();
         let patience = Some(Duration::from_secs(10));
         stream.set_read_timeout(patience).unwrap();
         let mut answer = String::new();
         BufReader::new(stream).read_to_string(&mut answer).unwrap();
-        assert!(answer.starts_with("ERR ") && answer.ends_with("no GnuPG\n"));
+        assert!(answer.starts_with("ERR ") && answer.ends_with(&format!("{reason}\n")));
     }
 }
 
@@ -1003,4 +1007,116 @@ fn script_cannot_send_the_pin_of_a_card() {
     agent.gpg(&sign, b"");
     // The card is unlocked, and this use of it was approved.
     agent.with_passphrase("wrong", &sign).unwrap();
+}
+
+/// Sends `ssh-add -x` or `-X` without its question.
+fn lock(agent: &Agent, kind: u8, password: &str) {
+    let length = |length: usize| u32::try_from(length).unwrap().to_be_bytes();
+    let password = [&length(password.len())[..], password.as_bytes()].concat();
+    let message = [&length(1 + password.len())[..], &[kind], &password].concat();
+    let mut stream = UnixStream::connect(agent.sandbox.path().join("run/agent.sock")).unwrap();
+    stream.write_all(&message).unwrap();
+    let mut answer = [0; 5];
+    stream.read_exact(&mut answer).unwrap();
+    assert_eq!(answer, [0, 0, 0, 1, 6]);
+}
+
+#[test]
+fn locked_agent_uses_no_key_of_gnupg() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let create = "--passphrase EMPTY --quick-gen-key other default default never";
+    agent.gpg(create, b"");
+    let listed = agent.gpg("--with-colons --with-keygrip -K other", b"");
+    let listed = String::from_utf8(listed).unwrap();
+    let grip = listed.lines().find_map(|line| line.strip_prefix("grp:"));
+    let grip = grip.unwrap().trim_matches(':');
+    // Chosen before, and in the middle of a request.
+    let mut signs = Talk::start(&agent.socket);
+    assert_eq!(signs.ask(&format!("SIGKEY {grip}")), "OK");
+    assert_eq!(signs.ask(DIGEST), "OK");
+    let mut decrypts = Talk::start(&agent.socket);
+    assert_eq!(decrypts.ask(&format!("SETKEY {grip}")), "OK");
+    decrypts.send(b"PKDECRYPT");
+    while decrypts.line() != "INQUIRE CIPHERTEXT" {}
+    lock(&agent, 22, "password");
+    let missing = "67108881 No secret key";
+    for command in [
+        format!("HAVEKEY {grip}"),
+        format!("KEYINFO {grip}"),
+        "HAVEKEY --list".to_owned(),
+        "KEYINFO --list".to_owned(),
+        "PKSIGN".to_owned(),
+        format!("SIGKEY {grip}"),
+        format!("READKEY {grip}"),
+    ] {
+        let answer = signs.ask(&command);
+        assert!(answer.contains(missing), "{command}: {answer}");
+    }
+    for command in [
+        "GETINFO pid",
+        "KILLAGENT",
+        "CLEAR_PASSPHRASE x",
+        "PUT_SECRET x",
+        "nonsense",
+    ] {
+        let answer = signs.ask(command);
+        assert!(answer.contains("Forbidden"), "{command}: {answer}");
+    }
+    for command in [
+        "OPTION ttyname=/dev/null",
+        "GETINFO version",
+        "NOP",
+        "RESET",
+    ] {
+        assert_eq!(signs.ask(command), "OK", "{command}");
+    }
+    decrypts.send(b"D 1");
+    decrypts.send(b"END");
+    // It ends without an answer from the real agent.
+    assert_eq!(decrypts.line(), "");
+    lock(&agent, 23, "password");
+    assert_eq!(signs.ask(&format!("HAVEKEY {grip}")), "OK");
+    agent.signs("other");
+}
+
+#[test]
+fn other_computers_learn_as_little_as_from_gnupg() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let [sign, _] = keygrips(&agent.generate(), &agent);
+    let mut talk = Talk::start(&agent.extra);
+    // The first one starts the agent of GnuPG, which stands behind ours.
+    let mut real = Talk::start(&agent.sandbox.path().join("run/gnupg/S.extra"));
+    for command in [
+        "HAVEKEY --list",
+        "HAVEKEY --list=1000",
+        "GETINFO pid",
+        "GETINFO socket_name",
+        "READKEY 0000000000000000000000000000000000000000",
+    ] {
+        for talk in [&mut talk, &mut real] {
+            let answer = talk.ask(command);
+            assert!(answer.contains("Forbidden"), "{command}: {answer}");
+        }
+    }
+    let answer = talk.ask(&format!("READKEY {sign}"));
+    assert!(answer.contains("Forbidden"), "{answer}");
+    for command in ["KEYINFO --list", "KEYINFO --ssh-list"] {
+        for talk in [&mut talk, &mut real] {
+            talk.send(command.as_bytes());
+            assert_eq!(talk.line(), "OK", "{command}");
+        }
+    }
+    // It must know the name of a key to use it.
+    assert_eq!(talk.ask(&format!("HAVEKEY {sign}")), "OK");
+    let mut greeting = String::new();
+    BufReader::new(UnixStream::connect(&agent.extra).unwrap())
+        .read_line(&mut greeting)
+        .unwrap();
+    assert_eq!(greeting, "OK Pleased to meet you\n");
 }

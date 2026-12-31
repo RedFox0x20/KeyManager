@@ -256,6 +256,30 @@ struct Client {
     pinentry: Pinentry,
 }
 
+/// Why a command is refused while our agent is locked. The real agent knows nothing
+/// of this, so none of the others may reach it.
+fn refuse_locked(command: &str, arguments: &[String]) -> Option<Refusal> {
+    match command {
+        "OPTION" | "RESET" | "NOP" | "BYE" => None,
+        "GETINFO" if arguments == ["version"] => None,
+        "HAVEKEY" | "KEYINFO" | "READKEY" | "SIGKEY" | "SETKEY" | "PKSIGN" | "PKDECRYPT" => {
+            Some(Refusal::NoSecretKey)
+        }
+        _ => Some(Refusal::Forbidden),
+    }
+}
+
+/// Whether another computer may not know this. The agent of `GnuPG` keeps it to
+/// itself as well.
+fn is_private(command: &str, arguments: &[String]) -> bool {
+    match command {
+        "HAVEKEY" => arguments.iter().any(|a| a.starts_with("--list")),
+        "GETINFO" => matches!(arguments, [what] if what == "pid" || what == "socket_name"),
+        "READKEY" => true,
+        _ => false,
+    }
+}
+
 fn unhex(text: &str) -> Option<Vec<u8>> {
     let (pairs, rest) = text.as_bytes().as_chunks::<2>();
     let digit = |byte: u8| char::from(byte).to_digit(16);
@@ -420,13 +444,27 @@ impl Client {
         upstream.output.write_all(&whole).await
     }
 
+    fn is_locked(&self) -> bool {
+        self.shared.state().locked.is_some()
+    }
+
     /// Lets the real agent do it. Returns its last line, which is not passed on,
     /// and the lines before if `keep` is set.
     async fn ask_real(&mut self, line: &[u8], keep: bool) -> io::Result<Vec<Vec<u8>>> {
+        let (command, arguments) = split(line);
+        let refusal = refuse_locked(&command, &arguments);
+        // If our agent is locked in the meantime, the connection ends, which also
+        // ends the work of the real one.
+        let check = |client: &Self| match refusal {
+            Some(_) if client.is_locked() => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            _ => Ok(()),
+        };
+        check(self)?;
         self.tell(line).await?;
         let mut kept = Vec::new();
         loop {
             let answer = self.hear().await?;
+            check(self)?;
             if answer.starts_with(b"INQUIRE ") {
                 self.say(&answer).await?;
                 loop {
@@ -438,6 +476,7 @@ impl Client {
                         read_secret_line(&mut self.input).await?
                     };
                     let line = line.ok_or(gone)?;
+                    check(self)?;
                     self.tell(&line).await?;
                     if matches!(&line[..], b"END" | b"CAN") {
                         break;
@@ -528,6 +567,11 @@ impl Client {
             format!("S KEYINFO {} D - - {ready} P - - -", chosen.part.keygrip)
         };
         let is_data = arguments.iter().any(|argument| argument == "--data");
+        let lists = |a: &String| a.starts_with("--list") || a.starts_with("--ssh-list");
+        if self.extra && arguments.iter().any(lists) {
+            // An empty list, as from the agent of `GnuPG`.
+            return self.say(b"OK").await;
+        }
         if arguments.iter().any(|a| a.starts_with("--list")) && !is_data {
             let ours: Vec<_> = self.parts().into_iter().map(describe).collect();
             for line in &ours {
@@ -790,6 +834,16 @@ impl Client {
     /// Answers one command. Returns whether more may come.
     async fn answer(&mut self, line: &[u8]) -> io::Result<bool> {
         let (command, arguments) = split(line);
+        if self.is_locked()
+            && let Some(refusal) = refuse_locked(&command, &arguments)
+        {
+            self.refuse(refusal).await?;
+            return Ok(true);
+        }
+        if self.extra && is_private(&command, &arguments) {
+            self.refuse(Refusal::Forbidden).await?;
+            return Ok(true);
+        }
         match &command[..] {
             "BYE" => {
                 self.say(b"OK closing connection").await?;
@@ -897,6 +951,8 @@ impl Client {
     }
 
     async fn serve(mut self, greeting: Option<Vec<u8>>) -> io::Result<()> {
+        // The one of the real agent contains the number of its process.
+        let greeting = greeting.filter(|_| !self.extra);
         let greeting = greeting.unwrap_or_else(|| b"OK Pleased to meet you".to_vec());
         self.say(&greeting).await?;
         while let Some(line) = read_line(&mut self.input).await? {
@@ -920,11 +976,15 @@ pub(crate) struct Service {
     real: Option<Arc<Real>>,
 }
 
+/// What another computer learns. The real reason can contain paths.
+const NO_SERVICE: &str = "this agent cannot serve GnuPG";
+
 /// Opens a socket. If that fails, programs that wait at the one that the service
-/// manager `passed` are told so.
+/// manager `passed` are told so. `extra` is for the one for other computers.
 async fn open(
     path: &Path,
     passed: Option<Passed>,
+    extra: bool,
 ) -> Result<Socket, (String, Option<(UnixListener, String)>)> {
     let spare = passed.as_ref().and_then(|passed| passed.try_clone().ok());
     Socket::open(path, passed).await.map_err(|error| {
@@ -932,7 +992,8 @@ async fn open(
             ServeError::AlreadyRunning => "the agent of GnuPG is running".to_owned(),
             error => error.to_string(),
         };
-        (problem.clone(), refuse(spare, &problem))
+        let refusing = refuse(spare, if extra { NO_SERVICE } else { &problem });
+        (problem, refusing)
     })
 }
 
@@ -962,23 +1023,24 @@ impl Service {
                 let address = passed[0].as_ref().and_then(|main| main.local_addr().ok());
                 let path = address.as_ref().and_then(|address| address.as_pathname());
                 status.socket = path.map(Path::to_owned).unwrap_or_default();
-                service.refusing = passed.map(|passed| refuse(passed, &problem));
+                let [main, extra] = passed;
+                service.refusing = [refuse(main, &problem), refuse(extra, NO_SERVICE)];
                 status.problem = Some(problem);
                 return (service, status);
             }
         };
         let [main, extra] = std::mem::take(&mut setup.passed);
         status.socket.clone_from(&setup.socket);
-        match open(&setup.socket, main).await {
+        match open(&setup.socket, main, false).await {
             Ok(socket) => service.main = Some(socket),
             Err((problem, refusing)) => {
-                service.refusing = [refusing, refuse(extra, &problem)];
+                service.refusing = [refusing, refuse(extra, NO_SERVICE)];
                 status.problem = Some(problem);
                 return (service, status);
             }
         }
         if let Some(path) = &setup.extra {
-            match open(path, extra).await {
+            match open(path, extra, true).await {
                 Ok(socket) => service.extra = Some(socket),
                 Err((problem, refusing)) => {
                     service.refusing[1] = refusing;
