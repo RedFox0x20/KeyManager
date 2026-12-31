@@ -7,9 +7,8 @@ Key Manager keeps its OpenPGP keys in its own folder, apart from GnuPG.
     keymanager pgp export me@example.org > me.asc       # give this to others
     keymanager pgp import alice.asc
 
-A new key expires after three years; you can extend it at any time. A revocation is stored
-with every new key. With it you can declare the key invalid, even after you lost the
-passphrase. Whoever has that file can revoke your key, so keep it private.
+A new key expires after three years; you can extend it at any time. With every new key, the program
+also prepares a [revocation](#revoke-a-key), with which you can declare the key invalid later.
 
 A secret key whose parts are only partly protected by a passphrase cannot be imported. Set one
 passphrase for the whole key in the program that it comes from, then export it again. If such a
@@ -46,7 +45,13 @@ that nobody confirmed. In scripts:
 |---|---|
 | 0 | the signature is genuine; a warning says if nobody confirmed whose key it is |
 | 3 | the signature is wrong, or refused because others can forge it |
-| 4 | the key is not here, so nothing could be checked |
+| 4 | nothing is certain: the key is not here, or the signature cannot be checked |
+
+"Cannot be checked" means that nothing speaks against the signature, but the program cannot judge
+it. In most cases, the key of the signer is missing: get it, and [compare its
+fingerprint](contacts.md#find-keys). Or the signer attached a condition that the program does not know.
+Then ask the signer. If GnuPG opens an encrypted message with such a signature, because only GnuPG
+has your key, it calls the signature wrong.
 
 With `--require-trusted`, it also ends with 4 if nobody confirmed whose key it is. Use that
 whenever a script relies on the signer. If you name people with `--allowed-signers`, a
@@ -66,15 +71,38 @@ file never leaves a half-written result.
 
 ## Care
 
-    keymanager pgp expire me@example.org 2y
+    keymanager pgp expire me@example.org --expires 2y
     keymanager pgp add-name me@example.org "Me <me@work.example>"
     keymanager pgp rotate-encryption me@example.org     # new subkey; old messages still open
-    keymanager pgp revoke me@example.org --reason superseded
     keymanager pgp add-login me@example.org           # subkey that logs in over SSH
     keymanager pgp export me@example.org --ssh        # its line for authorized_keys
 
+After a change, give the public key to others again. If GnuPG uses the agent of Key Manager, run
+`keymanager agent gnupg setup --save`, so that it learns of the change.
+
 Once the agent knows a key with a login subkey, it offers the subkey to SSH programs. Login
 subkeys are not post-quantum, because SSH and OpenPGP have different algorithms for that.
+
+### Revoke a key
+
+    keymanager pgp revoke me@example.org --reason superseded
+    keymanager pgp revoke me@example.org --prepared
+    keymanager contacts publish me@example.org --server keys.openpgp.org
+<!-- H2 -->
+
+This cannot be undone. The first command needs the passphrase. The second one does not: it uses the
+revocation that was prepared together with the key, which gives no reason. Then tell others, by
+publishing the key or by sending them the output of `keymanager pgp export`. Keep the key, because it
+still opens old messages.
+
+The prepared revocation is in the folder `openpgp/revocation` of the data of the program, on Linux
+`~/.local/share/keymanager/openpgp/revocation/FINGERPRINT.asc`. It stays there when you delete the key,
+and it is in every [backup](backup.md). Print it or copy it to a safe place as well. If you have only
+that file, and the public key, import both with `keymanager pgp import FILE`. Whoever has the file can
+revoke your key, so keep it private.
+
+A key can also name somebody else who may revoke it. The program shows such a revocation as a note
+only, because it cannot check it. Ask the owner of the key.
 
 ## GnuPG
 
@@ -82,10 +110,11 @@ subkeys are not post-quantum, because SSH and OpenPGP have different algorithms 
     keymanager pgp gnupg import FINGERPRINT --secret
     keymanager encrypt report.pdf --password --for-gnupg
 
-GnuPG 2.4 can neither read post-quantum messages nor use post-quantum keys. For people who
-use it, create a second key with `--algorithm gnupg-compatible`. If GnuPG 2.4 is installed
-here, new keys are of that kind, unless you choose another. A warning tells if the GnuPG here
-cannot use the kind that you chose.
+GnuPG 2.4 and 2.5 can neither read the post-quantum messages of the OpenPGP standard nor use such
+keys. Version 2.5 has post-quantum keys of its own, in a format that only GnuPG knows. For people who
+use GnuPG, create a second key with `--algorithm gnupg-compatible`. If GnuPG is installed here and
+cannot use the new keys, yours are of that kind too, unless you choose another. A warning tells if
+the GnuPG here cannot use the kind that you chose.
 
 Keys on the curves secp256k1 and brainpoolP512 stay in GnuPG. `sign`, `verify` and `decrypt`
 let GnuPG do the work with them, and so does `encrypt --sign`. GnuPG 2.5 itself only signs with
@@ -120,7 +149,11 @@ commands for your situation. `keymanager agent status` says whether it worked, a
   as well, after you typed the PIN.
 - With systemd, `keymanager-agent-gnupg.socket` starts the agent when `gpg` needs it, see
   [Start it when you log in](git-signing.md#start-it-when-you-log-in).
-- Run the setup again after you created a key, so that GnuPG learns its public half.
+- Run the setup again after you created or changed a key, for example its end date. GnuPG has a copy
+  of the public half, which does not change by itself.
+- `keymanager agent lock` also stops `gpg`, for your keys and for those of GnuPG. But the agent of
+  GnuPG behind it does not know of the lock. A program of yours that looks for its socket can still
+  use the keys that GnuPG has unlocked.
 - If the restricted socket below cannot be used, only programs on other computers notice, and
   `keymanager agent status` says why. If nothing works, `gpg` gets an error at once.
 - GnuPG gets an imported key without trust, because somebody may have sent it to you. If it
@@ -158,7 +191,9 @@ Manager, lead to the real `gpg`. So a message is encrypted here only if all reci
   `gpg` is asked instead. Other commands of Key Manager also accept a part of a name.
 - If several keys match, it stops. Name the fingerprint then.
 - It encrypts only for your own keys and those that you
-  [confirmed](contacts.md), unless the program says `--always-trust`.
+  [confirmed](contacts.md), unless the program says `--always-trust`. An address counts only if you
+  gave it to the contact. Add a second one with
+  `keymanager contacts add NAME --address ADDRESS`.
 - With `--batch`, it does not ask for a passphrase. The agent asks if it knows the key: add the
   key with `keymanager agent add --pgp KEY`, or set `offer_keys`.
 - It withholds the contents of a message whose signature is wrong. `gpg` only warns.

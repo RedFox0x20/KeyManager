@@ -1,7 +1,8 @@
 # km-agent
 
-An agent that holds unlocked keys and signs for other programs, and the setup of git to use it.
-It can stand in for `ssh-agent` and `gpg-agent`.
+An agent that holds unlocked keys and works with them for other programs. It can stand in for
+`ssh-agent` and `gpg-agent`. It also uses OpenPGP cards, security keys and PKCS#11 tokens, and passes
+on the keys of other agents. The setup of git to sign with these keys is here too.
 
 This crate is an internal part of [Key Manager](https://github.com/RedFox0x20/KeyManager). It is published
 because the program `keymanager` needs it. Its interface can change with every version.

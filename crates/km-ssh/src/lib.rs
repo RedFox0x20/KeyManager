@@ -1,4 +1,8 @@
-//! SSH keys, hosts, configuration and the SSH agent.
+//! SSH keys, hosts and the configuration of OpenSSH.
+//!
+//! Also here: a client for the SSH agent, certificates and their authorities,
+//! signatures, host keys, installing and replacing keys on servers, and the devices
+//! of a Tailscale network.
 #![deny(missing_docs)]
 
 pub mod agent_client;

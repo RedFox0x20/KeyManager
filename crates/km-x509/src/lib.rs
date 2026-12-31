@@ -1,4 +1,7 @@
-//! X.509 certificates.
+//! X.509 certificates: creating, checking, storing and revoking them.
+//!
+//! Also here: S/MIME messages, timestamps, PKCS#12 files, certificates from public
+//! authorities (ACME), and the check of TLS servers.
 #![deny(missing_docs)]
 
 pub mod acme;

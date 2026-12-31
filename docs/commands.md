@@ -21,7 +21,7 @@ Each has `--help` and a manual page, such as `man keymanager-ssh-generate`.
 | `hardware` | security keys and smart cards | [Hardware keys](hardware.md) |
 | `algorithms` | available algorithms and the defaults | |
 | `health` | which external programs are installed | |
-| `settings` | settings in use, and where the file is | [Customising](customising.md) |
+| `settings` | show and change the settings | [Customising](customising.md) |
 | `completions` | completion script for a shell | below |
 
 ## In scripts
@@ -33,17 +33,37 @@ Each has `--help` and a manual page, such as `man keymanager-ssh-generate`.
 
 | Exit code | Meaning |
 |---|---|
-| 0 | success; for a signature: it is genuine |
-| 1 | failure |
-| 2 | wrong usage |
-| 3 | signature or certificate wrong, or missing; or `keys health` or `tls check` found a problem |
-| 4 | signer or authority not known, so nothing is certain |
-| 5 | passphrase missing or wrong |
+| 0 | done, or everything that was checked is right |
+| 1 | failed for another reason |
+| 2 | the arguments are wrong |
+| 3 | what was checked is wrong: a signature, a certificate, or changed files. Also if `keys health` finds something serious, or `tls check` a problem |
+| 4 | nothing is wrong, but it cannot be checked: the signer, the authority or the server is not known here |
+| 5 | the passphrase, password or PIN is missing or wrong |
+| 6 | a server, the agent, a card or a security key cannot be reached |
 
 A genuine signature by a key that nobody confirmed ends with 0 and a warning. `verify`,
 `release verify`, `minisign verify` and `ssh-ca inspect` have `--require-trusted`, which makes
 that a 4. Certificates, S/MIME and timestamps always need an authority that is trusted, as
-with OpenSSL. In JSON, `verified` and `trusted` say the same.
+with OpenSSL.
+
+### JSON
+
+With `--json`, the result is one object on standard output:
+
+    {"version":1,"data":…}
+
+- Every field is always there. It is `null` if there is nothing to say.
+- Times are seconds since 1970, in UTC.
+- Checks have the same three fields: `outcome` is the result in one word, `verified` says whether
+  everything is right, and `trusted` whether the signer is confirmed.
+- Messages are on standard error, one object in each line. If the command fails, the last one has
+  the exit code:
+
+      {"version":1,"error":{"message":"…","code":5}}
+
+- Contents of files are not part of the result. Where a command would print some, add `--output`.
+- Later versions may add fields. If a field changes its meaning or goes away, `version` gets a
+  higher number.
 
 ## Completions
 
