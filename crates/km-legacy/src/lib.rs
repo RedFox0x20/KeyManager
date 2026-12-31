@@ -32,6 +32,9 @@ pub enum LegacyError {
     /// The passphrase does not match.
     #[error("the passphrase is wrong")]
     WrongPassphrase,
+    /// Finding out whether the passphrase is right would take unreasonably long.
+    #[error("the key file demands too much work to check a passphrase, so it was not opened")]
+    ExcessiveWork,
     /// Current programs do not accept such keys any more.
     #[error("this is a DSA key, which is insecure and which OpenSSH no longer accepts; replace it")]
     Dsa,
@@ -201,6 +204,9 @@ fn name_curve(key: &[u8], curve: Option<AnyRef<'_>>) -> Result<Zeroizing<Vec<u8>
 fn library_decrypt(der: &[u8], passphrase: &[u8]) -> Result<Zeroizing<Vec<u8>>, LegacyError> {
     let info = EncryptedPrivateKeyInfoRef::try_from(der)
         .map_err(|_| LegacyError::Unsupported("an unknown kind of encryption".to_owned()))?;
+    if !decrypt::is_affordable(&info.encryption_algorithm) {
+        return Err(LegacyError::ExcessiveWork);
+    }
     let key = info
         .decrypt(passphrase)
         .map_err(|_| LegacyError::WrongPassphrase)?;
