@@ -90,7 +90,9 @@ fn device_is_added_to_the_configuration() {
     assert!(config.starts_with(start), "{config}");
 
     open(&mut harness, Page::SshConfig);
-    assert_eq!(output(&harness, "File contents"), Some(config));
+    wait_for(&mut harness, |h| {
+        output(h, "File contents").as_ref() == Some(&config)
+    });
 }
 
 /// The form for a new host, in a home with a key.
