@@ -16,3 +16,4 @@ shellcheck -x scripts/*.sh packaging/*.sh packaging/*/*.sh packaging/appimage/Ap
 wiki=$(mktemp -d)
 trap 'rm -rf "$wiki"' EXIT
 scripts/wiki.sh "$wiki"
+scripts/licenses.sh --check

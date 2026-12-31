@@ -24,6 +24,7 @@ New-Item $stage, $output -ItemType Directory -Force | Out-Null
 Copy-Item "$target\release\keymanager.exe", "$target\release\keymanager-window.exe", "$target\release\km-*.exe" $stage
 Copy-Item "$PSScriptRoot\start-agent.vbs" $stage
 Copy-Item "$root\LICENSE" "$stage\LICENSE.txt"
+Copy-Item "$root\packaging\THIRD-PARTY-LICENSES.txt" $stage
 # The font is inside the program.
 Copy-Item "$root\apps\keymanager\assets\fonts\Inter-LICENSE.txt" $stage
 & "$stage\keymanager.exe" completions powershell |

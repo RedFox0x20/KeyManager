@@ -94,6 +94,7 @@ assets = [
     ["../../target/stage/share/keymanager/**/*", "usr/share/keymanager/", "644"],
     # Debian wants our own licence in the file `copyright`, which cargo-deb writes.
     ["assets/fonts/Inter-LICENSE.txt", "usr/share/doc/keymanager/", "644"],
+    ["../../packaging/THIRD-PARTY-LICENSES.txt", "usr/share/doc/keymanager/", "644"],
     ["../../target/stage/share/man/man1/*", "usr/share/man/man1/", "644"],
     # Debian has a place of its own for this one.
     ["../../target/stage/share/zsh/site-functions/*", "usr/share/zsh/vendor-completions/", "644"],

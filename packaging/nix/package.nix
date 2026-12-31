@@ -49,6 +49,7 @@ rustPlatform.buildRustPackage {
       ../../packaging/icons
       ../../packaging/linux
       ../../packaging/stage.sh
+      ../../packaging/THIRD-PARTY-LICENSES.txt
     ];
   };
   cargoLock.lockFile = ../../Cargo.lock;
