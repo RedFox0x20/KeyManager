@@ -1170,6 +1170,32 @@ mod tests {
         panic!("the expected change did not happen");
     }
 
+    #[test]
+    fn keys_made_elsewhere_are_there_when_a_page_opens_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let mut harness = harness(&dir);
+        for (page, empty) in [
+            (Page::SshKeys, "No SSH keys yet"),
+            (Page::OpenPgp, "No OpenPGP keys yet"),
+        ] {
+            open(&mut harness, page);
+            wait_for(&mut harness, |h| h.query_by_label(empty).is_some());
+        }
+        let ssh = km_ssh::store::KeyStore::new(paths.ssh());
+        ssh.generate("made", SshAlgorithm::Ed25519, "", None)
+            .unwrap();
+        let pgp = km_pgp::store::KeyStore::new(paths.openpgp());
+        pgp.generate(PgpProfile::GnupgCompatible, "Anna", None, None)
+            .unwrap();
+        for (page, name) in [(Page::SshKeys, "made"), (Page::OpenPgp, "Anna")] {
+            open(&mut harness, page);
+            wait_for(&mut harness, |h| {
+                h.query_all_by_label(name).next().is_some()
+            });
+        }
+    }
+
     fn press(harness: &mut Harness<'static, App>, label: &str) {
         harness
             .get_by_role_and_label(egui::Role::Button, label)

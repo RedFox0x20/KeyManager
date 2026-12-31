@@ -391,9 +391,15 @@ impl Pages {
     pub fn opened(&mut self, page: Page) {
         match page {
             Page::Dashboard => self.progress = None,
-            Page::Hosts => self.hosts.refresh(),
+            Page::SshKeys => self.ssh_keys.refresh(),
+            Page::Hosts => {
+                self.hosts.refresh();
+                // They can be installed there.
+                self.ssh_keys.refresh();
+            }
             Page::Agent => self.agent.refresh(),
             Page::Git => self.git.refresh(),
+            Page::OpenPgp => self.openpgp.refresh(),
             Page::Signing => self.signing.refresh(),
             Page::Encryption => self.encryption.refresh(),
             Page::Certificates => self.certificates.refresh(),
