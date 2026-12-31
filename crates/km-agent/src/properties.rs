@@ -81,7 +81,7 @@ fn limits() -> [Destination; 2] {
 }
 
 fn expression() -> impl Strategy<Value = Sexp> {
-    let text = vec(any::<u8>(), 0..20).prop_map(Sexp::Text);
+    let text = vec(any::<u8>(), 0..20).prop_map(|text| Sexp::Text(text.into()));
     text.prop_recursive(8, 64, 6, |inner| vec(inner, 0..6).prop_map(Sexp::List))
 }
 
