@@ -12,7 +12,9 @@ use km_x509::issue::{Subject, Template, Usage, now};
 use km_x509::manage::{self, NewKey, find};
 use km_x509::store::{PrivatePart, Store};
 use secrecy::SecretString;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 struct World {
     pebble: Pebble,
@@ -99,6 +101,13 @@ impl World {
             .accept_terms(&world.server, "me@example.org")
             .unwrap();
         Some(world)
+    }
+
+    /// Reaches the server through a proxy from now on.
+    fn move_behind_proxy(&mut self) -> Proxy {
+        let proxy = Proxy::start(self.pebble.port());
+        self.server.url = format!("https://127.0.0.1:{}/dir", proxy.port);
+        proxy
     }
 
     fn settings(&self, names: &[&str], method: Method) -> Settings {
@@ -381,4 +390,100 @@ fn server_with_an_unknown_certificate_is_refused() {
         assert!(world.client.terms(&server).is_err());
         assert!(world.client.accept_terms(&server, "").is_err());
     }
+}
+
+/// Stands between us and the server, and can go away for a moment.
+struct Proxy {
+    port: u16,
+    /// Port of the server, or nothing while it is away.
+    target: Arc<Mutex<Option<u16>>>,
+    connections: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl Proxy {
+    fn start(target: u16) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let proxy = Self {
+            port: listener.local_addr().unwrap().port(),
+            target: Arc::new(Mutex::new(Some(target))),
+            connections: Arc::default(),
+        };
+        let target = Arc::clone(&proxy.target);
+        let connections = Arc::clone(&proxy.connections);
+        std::thread::spawn(move || {
+            for client in listener.incoming().map(Result::unwrap) {
+                // Held, so that no connection starts while the server goes away.
+                let target = target.lock().unwrap();
+                let Some(port) = *target else { continue };
+                let server = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+                let pair = [&client, &server].map(|stream| stream.try_clone().unwrap());
+                connections.lock().unwrap().extend(pair);
+                for (mut from, mut to) in [
+                    (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                    (server, client),
+                ] {
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(Shutdown::Both);
+                    });
+                }
+            }
+        });
+        proxy
+    }
+
+    fn connect_to(&self, target: Option<u16>) {
+        *self.target.lock().unwrap() = target;
+        for connection in self.connections.lock().unwrap().drain(..) {
+            let _ = connection.shutdown(Shutdown::Both);
+        }
+    }
+
+    /// Goes away for about a second.
+    fn interrupt(&self) {
+        let back = self.target.lock().unwrap().unwrap();
+        self.connect_to(None);
+        let target = Arc::clone(&self.target);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            *target.lock().unwrap() = Some(back);
+        });
+    }
+}
+
+/// Interrupts the connection whenever something new begins.
+struct Interrupted<'a> {
+    proxy: &'a Proxy,
+    times: usize,
+}
+
+impl Observer for Interrupted<'_> {
+    fn note(&mut self, text: &str) {
+        if !text.starts_with("Contacting") {
+            self.proxy.interrupt();
+            self.times += 1;
+        }
+    }
+
+    fn add_records(&mut self, _: &[DnsRecord]) -> bool {
+        false
+    }
+}
+
+#[test]
+fn an_order_survives_a_lost_connection() {
+    let Some(mut world) = World::new() else {
+        return;
+    };
+    let proxy = world.move_behind_proxy();
+    world.client.accept_terms(&world.server, "").unwrap();
+    let settings = world.settings(&["a.example.org", "b.example.org"], world.listen());
+    let mut observer = Interrupted {
+        proxy: &proxy,
+        times: 0,
+    };
+    let result = world.client.obtain("web", &settings, None, &mut observer);
+    result.unwrap();
+    assert_eq!(observer.times, 2);
+    assert_eq!(world.certificate("web").names.len(), 2);
 }

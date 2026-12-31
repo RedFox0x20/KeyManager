@@ -114,6 +114,12 @@ impl Pebble {
         format!("https://127.0.0.1:{}/dir", self.port)
     }
 
+    /// Port of the ACME server.
+    #[must_use]
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
+
     /// Port that accepts changes of the DNS records.
     #[must_use]
     pub fn dns_control(&self) -> u16 {
