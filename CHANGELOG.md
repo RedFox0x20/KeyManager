@@ -119,6 +119,7 @@ All changes that users can notice. The format is that of
 - The warning about a different key looks at all names on the key.
 - The activity log no longer loses an entry after one that was interrupted.
 - `tls check --crl` works for authorities of the system.
+- An outdated revocation list about other certificates no longer makes a certificate invalid.
 - `tls check` says in plain words why the system refuses a certificate.
 - `release verify --ignore-missing` no longer calls a release complete if files are missing.
 - `pgp gnupg import --secret` says if GnuPG does not have the key, before it asks for a passphrase.
@@ -167,6 +168,7 @@ All changes that users can notice. The format is that of
   those of version 1, are refused, and so are unusual names below an authority with limits.
 - A revoked authority is noticed even if it has another certificate that was not revoked.
 - `tls check` never shows a server as trusted if it relies on an authority that you do not trust.
+- A revocation list that covers only some certificates no longer counts as a complete one.
 - An empty list of the authorities that you do not trust is reported as damaged.
 - Messages with very many or very long certificates no longer keep the program busy.
 - Restoring an older backup no longer undoes what you revoked, distrusted or rejected since. This

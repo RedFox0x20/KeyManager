@@ -95,6 +95,8 @@ as an administrator, can thereby vouch for certificates here too. You can
   can open the message, it reports such a signature as wrong.
 - **Revoked by somebody else:** if the owner of an OpenPGP key allowed another person to revoke it,
   such a revocation is shown as a note. The program cannot check it, and goes on using the key.
+- **An authority with a new key:** a revocation list signed with the new key does not count for
+  certificates signed with the old one. The program then says that nothing is known about a revocation.
 - **Backslashes** in values of the SSH configuration are taken as they are, although OpenSSH gives
   some of them a meaning. Check such lines with `ssh -G HOST`.
 - **Deleting a file** does not erase it from backups, snapshots or flash storage.
