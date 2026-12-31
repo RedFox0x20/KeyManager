@@ -23,8 +23,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How long to wait for background work before giving up.
-const PATIENCE: Duration = Duration::from_secs(20);
+/// How long to wait for background work before giving up. On a busy computer, writing
+/// a few files safely can take many seconds.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// Size of the main window in pictures.
 const MAIN_WINDOW: Vec2 = Vec2::new(1180.0, 760.0);
