@@ -209,6 +209,15 @@ pub fn current() -> Option<PathBuf> {
         .or_else(|| name(&io::stdout()))
 }
 
+/// Whether this program runs in the background of the terminal at its standard input.
+/// The system stops it if it reads there or changes the modes.
+#[must_use]
+pub fn in_background() -> bool {
+    let own = rustix::process::getpgrp();
+    // Fails if this is not the terminal of this program. Then nothing stops it.
+    rustix::termios::tcgetpgrp(io::stdin()).is_ok_and(|front| front != own)
+}
+
 impl Tty {
     /// Opens a terminal without making it that of this program.
     ///

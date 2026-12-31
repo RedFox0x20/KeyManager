@@ -18,7 +18,7 @@ use clap::{Args, Subcommand};
 #[cfg(unix)]
 use km_agent::client::{self, Ended};
 use km_agent::client::{Client, ClientError, HeldKey};
-use km_agent::policy::{Approval, Policy, is_until_forgotten};
+use km_agent::policy::{Approval, Approver as _, Policy, is_until_forgotten};
 use km_agent::server::{Preferences, Setup};
 use km_core::outdated::Outdated;
 use km_core::settings::{Agent as AgentSettings, Settings};
@@ -47,7 +47,7 @@ pub enum Command {
     /// Run the agent in the foreground, for service managers
     ///
     /// Questions appear in this terminal, or in a window when there is no
-    /// terminal.
+    /// terminal or the agent runs in its background.
     Run {
         /// Offer the keys of this SSH agent too, besides those that `join`
         /// added; can be repeated
@@ -554,7 +554,7 @@ fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Resul
         terminal: !cx.batch && std::io::stdin().is_terminal(),
         paths: cx.paths.clone(),
     };
-    if !user.terminal && !prompt::has_window() {
+    if !user.can_ask() {
         cx.message("There is no terminal or display, so keys that need approval are refused.");
     }
     // A mistake in the settings must not leave the user without an agent.

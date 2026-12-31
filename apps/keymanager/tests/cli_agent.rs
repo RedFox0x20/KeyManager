@@ -656,6 +656,30 @@ fn key_that_needs_an_answer_is_refused_without_anybody_to_ask() {
     home.ok(sign);
 }
 
+#[test]
+fn agent_in_the_background_leaves_the_terminal_alone() {
+    if !have_tools(&["dbus-daemon", "script", "ssh-keygen", "timeout"]) {
+        return;
+    }
+    let home = home_with_forgotten_key();
+    home.ok("agent stop");
+    // The shell gives each program a group of its own, and the terminal to those in
+    // front. The system would stop the agent if it asked there from the background.
+    let line = "set -m; $PROGRAM agent run & \
+                until $PROGRAM agent status > /dev/null 2>&1; do sleep 0.1; done; \
+                $PROGRAM agent add id --approval ask --passphrase-file pw; \
+                timeout 10 ssh-keygen -Y sign -n git -f id.pub < pw; echo code $?; sleep 0.5; fg";
+    let terminal = Waiting::open(&home, line);
+    let shown = terminal.sees("code 255");
+    assert!(!shown.contains("[y/N]"), "{shown}");
+    // In front, it asks there, also for programs elsewhere.
+    terminal.sees("agent run");
+    let program = sign(&home);
+    terminal.sees("[y/N]");
+    terminal.types("y\n");
+    assert!(signs(program));
+}
+
 /// A refusal has code 1.
 #[cfg(feature = "gui")]
 #[test]

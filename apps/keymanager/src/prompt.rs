@@ -574,7 +574,7 @@ const PATIENCE: Duration = Duration::from_secs(120);
 
 /// The person at the terminal or the desktop.
 pub struct User {
-    /// Whether to ask in the terminal of this program.
+    /// Whether to ask in the terminal of this program, while it is in front there.
     pub terminal: bool,
     /// Another terminal that the user chose for questions.
     #[cfg(unix)]
@@ -650,7 +650,12 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 impl User {
     /// Finds out where to ask, or `None` if nobody can be asked.
     fn place(&self) -> Option<Place> {
-        if self.terminal {
+        // The user can move the agent there and back at any time.
+        #[cfg(unix)]
+        let in_background = km_platform::tty::in_background();
+        #[cfg(not(unix))]
+        let in_background = false;
+        if self.terminal && !in_background {
             #[cfg(unix)]
             if let Some(path) = km_platform::tty::current()
                 && let Ok(terminal) = Tty::open(&path)
