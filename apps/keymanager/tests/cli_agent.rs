@@ -580,7 +580,11 @@ fn terminal_shows_what_is_typed_after_the_agent_ends_during_a_question() {
         terminal.sees(QUESTION);
         home.ok("agent stop");
         let modes = terminal.sees("end of modes");
-        assert!(modes.contains(" echo "), "{modes}");
+        // GNU puts many modes on a line, and the coreutils in Rust only one.
+        assert!(
+            modes.split_whitespace().any(|mode| mode == "echo"),
+            "{modes}"
+        );
     };
     let home = home_with_forgotten_key();
     let line = "$PROGRAM agent terminal; ssh-keygen -Y sign -n git -f id.pub < pw; stty -a; \

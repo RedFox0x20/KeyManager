@@ -15,7 +15,7 @@ env:
 
 jobs:
   version:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,28 +35,45 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # An older system, so that the programs also run on others.
         include:
-          - os: ubuntu-22.04
+          - os: ubuntu-26.04
             arch: x86_64
+            rustup: dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
             tool: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
             runtime: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
-          - os: ubuntu-22.04-arm
+          - os: ubuntu-26.04-arm
             arch: aarch64
+            rustup: 62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125
             tool: f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158
             runtime: 00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444
     runs-on: ${{ matrix.os }}
+    # An older system, so that the programs also run on others.
+    container: ubuntu:jammy-20261214.1@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
     timeout-minutes: 120
     env:
       ARCH: ${{ matrix.arch }}
+      RUSTUP_HASH: ${{ matrix.rustup }}
       TOOL_HASH: ${{ matrix.tool }}
       RUNTIME_HASH: ${{ matrix.runtime }}
     steps:
+      - name: Install what the image lacks
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          # The image leaves out manuals, and a step below looks for ours.
+          rm /etc/dpkg/dpkg.cfg.d/excludes
+          apt-get update
+          apt-get install --yes --no-install-recommends build-essential ca-certificates clang cmake curl desktop-file-utils file git libclang-dev libpcsclite-dev pkg-config
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install --yes libpcsclite-dev desktop-file-utils
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Install Rust
+        run: |
+          curl --fail --location --output "$RUNNER_TEMP/rustup-init" "https://static.rust-lang.org/rustup/archive/1.29.4/$ARCH-unknown-linux-gnu/rustup-init"
+          printf '%s  %s\n' "$RUSTUP_HASH" "$RUNNER_TEMP/rustup-init" | sha256sum --check --strict
+          chmod +x "$RUNNER_TEMP/rustup-init"
+          "$RUNNER_TEMP/rustup-init" -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - run: cargo install --locked cargo-deb@3.8.0 cargo-generate-rpm@0.21.1
       - name: Get appimagetool
         run: |
@@ -71,11 +88,11 @@ jobs:
           echo "APPIMAGE_RUNTIME=$PWD/runtime" >> "$GITHUB_ENV"
       - run: packaging/linux/packages.sh
         env:
-          # The runner has no FUSE to mount the tool.
+          # The container has no FUSE to mount the tool.
           APPIMAGE_EXTRACT_AND_RUN: "1"
       - name: Install the package and run the program
         run: |
-          sudo apt-get install --yes ./target/packages/*.deb
+          apt-get install --yes ./target/packages/*.deb
           keymanager --version
           test -s /usr/share/man/man1/keymanager.1.gz || test -s /usr/share/man/man1/keymanager.1
           desktop-file-validate /usr/share/applications/keymanager.desktop
@@ -89,7 +106,7 @@ jobs:
 
   arch:
     needs: version
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     container: archlinux:base-devel-20261220.0.641360@sha256:754e5935939a70ad97ee24578ecab61bd0d04575d9d6ad0a4063bda57c825d36
     timeout-minutes: 90
     steps:
@@ -112,7 +129,7 @@ jobs:
 
   nix:
     needs: version
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -123,7 +140,7 @@ jobs:
 
   macos:
     needs: version
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -159,7 +176,7 @@ jobs:
   # One list of checksums for all files, and what the program is made of.
   checksums:
     needs: [linux, arch, macos, windows]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
