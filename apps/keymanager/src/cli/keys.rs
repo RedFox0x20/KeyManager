@@ -631,6 +631,9 @@ impl Work<'_> {
     }
 
     fn retire(&self) -> Result<Option<PathBuf>> {
+        if let Some(note) = shared::git_note(&self.cx.paths, &self.old, Some(&self.new.name)) {
+            self.cx.message(&format!("warning: {note}"));
+        }
         let question = format!(
             "Move {} to the folder `retired`, where OpenSSH no longer uses it?",
             self.old.name

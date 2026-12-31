@@ -578,6 +578,50 @@ fn a_key_is_replaced_in_two_steps() {
 }
 
 #[test]
+fn key_that_git_signs_with_is_not_retired_silently() {
+    if !have_tools(&["git", "ssh"]) {
+        return;
+    }
+    let home = Home::new();
+    home.ok("ssh generate id --algorithm ed25519 --no-passphrase");
+    let dir = home.0.path().display().to_string();
+    let literal = home.ok("ssh public id");
+    let rotate = "keys rotate id --to next --no-passphrase --no-hosts --yes";
+    home.ok(rotate);
+    let retire = |format: &str, key: &str| {
+        let config = format!("[gpg]\nformat = {format}\n[user]\nsigningKey = \"{key}\"\n");
+        home.write("config/gitconfig", &config);
+        let output = home.run("keys rotate id --no-hosts --yes --finish");
+        assert!(output.status.success(), "{output:?}");
+        // Back again for the next try.
+        for ending in ["", ".pub"] {
+            let (from, to) = (format!("ssh/retired/id{ending}"), format!("ssh/id{ending}"));
+            std::fs::rename(home.file(&from), home.file(&to)).unwrap();
+        }
+        home.ok(rotate);
+        String::from_utf8(output.stderr).unwrap()
+    };
+    home.write("copy.pub", &literal);
+    for key in [
+        format!("{dir}/ssh/id.pub"),
+        format!("{dir}/ssh/id"),
+        "~/ssh/id.pub".to_owned(),
+        format!("{dir}/copy.pub"),
+        format!("key::{}", literal.trim()),
+    ] {
+        let messages = retire("ssh", &key);
+        let command = "keymanager git setup --ssh-key next --save";
+        assert!(messages.contains("Git signs with id"), "{key}: {messages}");
+        assert!(messages.contains(command), "{key}: {messages}");
+    }
+    let other = format!("{dir}/ssh/next.pub");
+    for (format, key) in [("ssh", other.as_str()), ("openpgp", "id")] {
+        let messages = retire(format, key);
+        assert!(!messages.contains("Git signs"), "{messages}");
+    }
+}
+
+#[test]
 fn unreachable_server_leaves_everything_as_it_was() {
     if !have_tools(&["ssh"]) {
         return;

@@ -2,8 +2,12 @@
 //! replace SSH keys.
 
 use crate::cli::ssh::client;
+use crate::messages::printable;
+use crate::ssh_keys::word;
 use anyhow::{Result, bail};
+use km_agent::git::Scope;
 use km_core::algorithm::SshAlgorithm;
+use km_platform::fs::is_same_file;
 use km_platform::paths::Paths;
 use km_ssh::config_file::ConfigFile;
 use km_ssh::config_tree::{Root, Tree, TreeFile, Usage};
@@ -109,6 +113,45 @@ pub fn start(paths: &Paths, old: &str, successor: &Successor) -> Result<Rotation
     })?;
     crate::activity::record(paths, "Started to replace an SSH key", &old.name);
     Ok(rotation)
+}
+
+/// Says that git signs with a key that is about to go away, and how to change that.
+/// `successor` is the key that takes its place, if there is one.
+///
+/// Only the settings for all repositories count. Nobody knows where all the
+/// repositories are.
+pub fn git_note(paths: &Paths, key: &KeyEntry, successor: Option<&str>) -> Option<String> {
+    let current = crate::signing_setup::git(paths).current(&Scope::Global);
+    // Without git, nothing signs with it either.
+    let current = current.ok().filter(|current| current.format == "ssh")?;
+    if !is_signing_key(&current.key?, key) {
+        return None;
+    }
+    let name = printable(&key.name);
+    let new = successor.map_or_else(|| "NAME".to_owned(), word);
+    Some(format!(
+        "Git signs with {name}, which fails once the key is gone. Choose {} with `keymanager git \
+         setup --ssh-key {new} --save`.",
+        successor.map_or_else(|| "another key".to_owned(), printable)
+    ))
+}
+
+/// Whether the value of `user.signingKey` stands for an SSH key. It is a public key,
+/// or the name of a file with either part of the key.
+fn is_signing_key(value: &str, key: &KeyEntry) -> bool {
+    let data = |line: &str| line.split_whitespace().nth(1).map(str::to_owned);
+    let own = data(&key.public_key);
+    let literal = value.strip_prefix("key::").unwrap_or(value);
+    if own.is_some() && data(literal) == own {
+        return true;
+    }
+    let file = match (value.strip_prefix("~/"), std::env::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(value),
+    };
+    let public = std::fs::read_to_string(&file).ok();
+    let is_copy = public.is_some_and(|text| own.is_some() && data(&text) == own);
+    is_copy || is_same_file(&file, &key.path)
 }
 
 /// A change to a configuration file that was not saved yet.
