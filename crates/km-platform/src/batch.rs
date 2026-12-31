@@ -117,7 +117,10 @@ impl Batch {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             self.create_dir(parent, None)?;
         }
+        // Held meanwhile, so that no signal comes between the two steps.
+        let mut kept = temporary::keep();
         create_private_dir(path).map_err(io_error(path))?;
+        kept.add_folder(path);
         self.folders.push(Folder {
             path: path.to_owned(),
             mode,
@@ -168,7 +171,7 @@ impl Batch {
         // Ctrl+C has to wait, or else it could leave only some of the changes. This
         // also protects the old files, which are not among the temporary ones, since
         // each can be the only copy.
-        let _kept = temporary::keep();
+        let mut kept = temporary::keep();
         let mut done = Vec::new();
         let changes = std::mem::take(&mut self.changes);
         let result = changes
@@ -192,7 +195,9 @@ impl Batch {
         let mut folders = BTreeSet::new();
         folders.extend(done.iter().map(|done| folder_of(&done.path)));
         folders.into_iter().for_each(keep_names);
-        self.folders.clear();
+        for folder in self.folders.drain(..) {
+            kept.forget_folder(&folder.path);
+        }
         // The old files disappear together with `done`.
         Ok(())
     }
@@ -205,6 +210,7 @@ impl Drop for Batch {
         for folder in self.folders.iter().rev() {
             // Fails for folders that someone else uses by now.
             let _ = std::fs::remove_dir(&folder.path);
+            temporary::keep().forget_folder(&folder.path);
         }
     }
 }

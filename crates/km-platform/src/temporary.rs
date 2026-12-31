@@ -6,22 +6,24 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
 
 /// The temporary files and folders of this program.
 struct Files {
     paths: BTreeSet<PathBuf>,
+    /// New folders of an unfinished change, the outer ones first.
+    folders: Vec<PathBuf>,
     /// How many paths there may be before those that are gone are looked for.
     limit: usize,
     /// Whether signals are to be handled, and nothing does that yet.
-    #[cfg(unix)]
     wants_signals: bool,
 }
 
 static FILES: Mutex<Files> = Mutex::new(Files {
     paths: BTreeSet::new(),
+    folders: Vec::new(),
     limit: 0,
-    #[cfg(unix)]
     wants_signals: false,
 });
 
@@ -36,6 +38,29 @@ pub(crate) fn keep() -> Kept {
     Kept { files }
 }
 
+impl Kept {
+    /// Remembers a new folder, which goes at a signal if nothing else is in it.
+    pub fn add_folder(&mut self, path: &Path) {
+        self.files.watch();
+        self.files.folders.push(path.to_owned());
+    }
+
+    /// The folder stays from now on, or is gone already.
+    pub fn forget_folder(&mut self, path: &Path) {
+        self.files.folders.retain(|folder| folder != path);
+    }
+}
+
+impl Files {
+    /// Starts to wait for signals, if that is wanted.
+    fn watch(&mut self) {
+        if std::mem::take(&mut self.wants_signals) {
+            // Without it, files can stay behind, as after an end by force.
+            let _ = on_signal::watch();
+        }
+    }
+}
+
 /// Makes a file or folder with a random name, and remembers it.
 pub(crate) fn make<T>(
     make: impl FnOnce() -> io::Result<T>,
@@ -43,11 +68,7 @@ pub(crate) fn make<T>(
 ) -> io::Result<T> {
     // Held meanwhile, so that no signal comes between the two steps.
     let mut files = keep().files;
-    #[cfg(unix)]
-    if std::mem::take(&mut files.wants_signals) {
-        // Without it, files can stay behind, as after an end by force.
-        let _ = on_signal::watch();
-    }
+    files.watch();
     let new = make()?;
     // Nobody tells when a file has got its final name or was removed.
     if files.paths.len() >= files.limit {
@@ -59,24 +80,17 @@ pub(crate) fn make<T>(
 }
 
 /// Lets Ctrl+C, SIGTERM and SIGHUP remove the temporary files before they end this
-/// program. Signals that are ignored now stay so, for example after `nohup`.
-///
-/// Has no effect on Windows.
+/// program. Signals that are ignored now stay so, for example after `nohup`. On
+/// Windows, this is for Ctrl+C, Ctrl+Break, and the end of the terminal or session.
 pub fn remove_at_signals() {
-    #[cfg(unix)]
-    {
-        // The thread for this starts only with the first temporary file.
-        keep().files.wants_signals = true;
-    }
+    // The thread for this starts only with the first temporary file.
+    keep().files.wants_signals = true;
 }
 
 /// For a program that reacts to signals in its own way. Call this before the first
 /// temporary file, and [`remove_all`] at the end.
 pub fn leave_signals_alone() {
-    #[cfg(unix)]
-    {
-        keep().files.wants_signals = false;
-    }
+    keep().files.wants_signals = false;
 }
 
 /// Removes all temporary files of this program, right before its end.
@@ -96,20 +110,57 @@ fn remove(files: &mut Files) {
             let _ = std::fs::remove_file(&path);
         }
     }
+    // The inner ones first. Fails for those that someone else uses by now.
+    for folder in std::mem::take(&mut files.folders).into_iter().rev() {
+        let _ = std::fs::remove_dir(folder);
+    }
+}
+
+/// How long the end waits for a change of files that has begun.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Removes everything because of a signal, and ends the program with `end`.
+fn finish(end: impl FnOnce()) {
+    let start = Instant::now();
+    let mut files = loop {
+        match FILES.try_lock().map_err(|error| match error {
+            TryLockError::Poisoned(error) => Some(PoisonError::into_inner(error)),
+            TryLockError::WouldBlock => None,
+        }) {
+            Ok(files) | Err(Some(files)) => break Some(files),
+            // For example, a network drive does not answer.
+            Err(None) if start.elapsed() > PATIENCE => break None,
+            Err(None) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    // Held until the end, so that no new file appears and no old one is missed.
+    if let Some(files) = &mut files {
+        remove(files);
+    }
+    end();
+}
+
+#[cfg(windows)]
+mod on_signal {
+    use std::io;
+
+    /// What Windows itself reports for a program that Ctrl+C ended:
+    /// `STATUS_CONTROL_C_EXIT`, 0xC000013A.
+    const ENDED: i32 = -0x3FFF_FEC6;
+
+    pub fn watch() -> io::Result<()> {
+        ctrlc::try_set_handler(|| super::finish(|| std::process::exit(ENDED)))
+            .map_err(io::Error::other)
+    }
 }
 
 #[cfg(unix)]
 mod on_signal {
-    use super::{FILES, remove};
+    use super::finish;
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
     use signal_hook::iterator::Signals;
     use signal_hook::low_level::emulate_default_handler;
     use std::io;
-    use std::sync::{PoisonError, TryLockError};
-    use std::time::{Duration, Instant};
-
-    /// How long the end waits for a change of files that has begun.
-    const PATIENCE: Duration = Duration::from_secs(5);
 
     pub fn watch() -> io::Result<()> {
         let signals = [SIGINT, SIGTERM, SIGHUP].into_iter();
@@ -125,26 +176,11 @@ mod on_signal {
     }
 
     fn end(signal: i32) {
-        let start = Instant::now();
-        let files = loop {
-            match FILES.try_lock().map_err(|error| match error {
-                TryLockError::Poisoned(error) => Some(PoisonError::into_inner(error)),
-                TryLockError::WouldBlock => None,
-            }) {
-                Ok(files) | Err(Some(files)) => break Some(files),
-                // For example, a network drive does not answer.
-                Err(None) if start.elapsed() > PATIENCE => break None,
-                Err(None) => std::thread::sleep(Duration::from_millis(10)),
+        finish(|| {
+            if emulate_default_handler(signal).is_err() {
+                std::process::exit(128 + signal);
             }
-        };
-        // Held until the end, so that no new file appears and no old one is missed.
-        let mut files = files;
-        if let Some(files) = &mut files {
-            remove(files);
-        }
-        if emulate_default_handler(signal).is_err() {
-            std::process::exit(128 + signal);
-        }
+        });
     }
 
     /// Whether whoever started this program wants it to survive a signal.
@@ -173,7 +209,6 @@ mod tests {
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::{Child, Command, Stdio};
-    use std::time::Duration;
 
     const FOLDER: &str = "KM_TEST_TEMPORARY";
     const READY: &str = "the files are there";
@@ -193,6 +228,13 @@ mod tests {
         let mut batch = Batch::default();
         let old = folder.join("old");
         batch.write(&old, b"new", Existing::Replace, None).unwrap();
+        // Folders that this change creates, and one that is finished.
+        batch.create_dir(&folder.join("outer/inner"), None).unwrap();
+        let file = folder.join("outer/inner/file");
+        batch.write(&file, b"new", Existing::Keep, None).unwrap();
+        let mut finished = Batch::default();
+        finished.create_dir(&folder.join("done"), None).unwrap();
+        finished.commit().unwrap();
         println!("\n{READY}");
         std::thread::sleep(Duration::from_secs(60));
     }
@@ -223,13 +265,14 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("old"), "old").unwrap();
             let mut program = start(dir.path(), "exec \"$0\" \"$@\"");
-            assert_eq!(dir.path().read_dir().unwrap().count(), 4);
+            assert_eq!(dir.path().read_dir().unwrap().count(), 6);
             send(&program, signal);
             // The shell learns that a signal ended it, and stops a script too.
             let status = program.wait().unwrap();
             assert_eq!(status.signal(), Some(signal.as_raw()));
             let left: Vec<_> = dir.path().read_dir().unwrap().collect();
-            assert_eq!(left.len(), 1, "{left:?}");
+            assert_eq!(left.len(), 2, "{left:?}");
+            assert!(dir.path().join("done").is_dir());
             assert_eq!(std::fs::read(dir.path().join("old")).unwrap(), b"old");
         }
     }
@@ -242,12 +285,12 @@ mod tests {
         send(&program, Signal::HUP);
         std::thread::sleep(Duration::from_millis(300));
         assert!(program.try_wait().unwrap().is_none());
-        assert_eq!(dir.path().read_dir().unwrap().count(), 3);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 5);
         send(&program, Signal::TERM);
         assert_eq!(
             program.wait().unwrap().signal(),
             Some(Signal::TERM.as_raw())
         );
-        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
     }
 }

@@ -26,6 +26,7 @@ signal-hook.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+ctrlc.workspace = true
 windows-permissions.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
