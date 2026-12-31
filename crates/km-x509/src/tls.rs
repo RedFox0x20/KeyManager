@@ -466,7 +466,7 @@ fn system_trust(
                 CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. } => {
                     Trust::Refused("it is not valid yet".to_owned())
                 }
-                CertificateError::Revoked => Trust::Refused("it was revoked".to_owned()),
+                CertificateError::Revoked => Trust::Revoked("it was revoked".to_owned()),
                 // Not a fault of the certificate: macOS does not know these keys yet.
                 CertificateError::Other(_)
                     if cfg!(target_os = "macos")
@@ -643,6 +643,20 @@ fn without_distrusted(
     }
 }
 
+/// Combines the answers for the authorities of the user and for those of the system. One
+/// of them is enough to trust a server.
+fn either(user: Trust, system: Result<Trust, String>) -> Result<Trust, String> {
+    match (user, system) {
+        // The system may know of a revocation that we do not.
+        (_, Ok(Trust::Revoked(reason))) => Ok(Trust::Revoked(reason)),
+        (Trust::Trusted, _) | (_, Ok(Trust::Trusted)) => Ok(Trust::Trusted),
+        (Trust::Unknown, system) => system,
+        // The user trusts an authority above it that the system does not know.
+        (user, Ok(Trust::Unknown) | Err(_)) => Ok(user),
+        (_, system) => system,
+    }
+}
+
 /// Asks whoever the user wants to rely on about the certificates. The last value is
 /// the name of an authority that only the user trusts, if the answer depends on it.
 fn ask_trust(
@@ -667,17 +681,11 @@ fn ask_trust(
     let system = system_trust(chain, name, provider, now)
         .map(|trust| without_distrusted(trust, end, chain, trusted, now));
     let only_user = match (&user.trust, &system) {
-        (Trust::Trusted, Ok(Trust::Trusted) | Err(_)) => None,
+        (Trust::Trusted, Ok(Trust::Trusted | Trust::Revoked(_)) | Err(_)) => None,
         (Trust::Trusted, _) => user.voucher.map(|voucher| voucher.name),
         _ => None,
     };
-    let trust = match (user.trust, system) {
-        (Trust::Trusted, _) | (_, Ok(Trust::Trusted)) => Ok(Trust::Trusted),
-        (Trust::Unknown, system) => system,
-        // The user trusts an authority above it that the system does not know.
-        (user, Ok(Trust::Unknown) | Err(_)) => Ok(user),
-        (_, system) => system,
-    };
+    let trust = either(user.trust, system);
     // Being revoked counts even if the system could not be asked.
     let trust = match (&revocation, trust) {
         (Revocation::Revoked(reason), Err(_)) => Ok(Trust::Revoked(reason.clone())),
@@ -808,6 +816,18 @@ mod tests {
         let own = self::params(name, true);
         let signed = params.signed_by(key, &Issuer::from_params(&own, by));
         Certificate::from_der(signed.unwrap().der()).unwrap()
+    }
+
+    #[test]
+    fn revocation_known_to_the_system_counts_for_trusted_authorities_too() {
+        let revoked = || Trust::Revoked("it was revoked".to_owned());
+        assert_eq!(either(Trust::Trusted, Ok(revoked())), Ok(revoked()));
+        // The system need not know a private authority, or accept what it issues.
+        for system in [Ok(Trust::Unknown), Ok(Trust::Refused(String::new()))] {
+            assert_eq!(either(Trust::Trusted, system), Ok(Trust::Trusted));
+        }
+        let failed = Err("cannot ask".to_owned());
+        assert_eq!(either(Trust::Trusted, failed), Ok(Trust::Trusted));
     }
 
     #[test]

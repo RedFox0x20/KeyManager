@@ -157,7 +157,7 @@ All changes that users can notice. The format is that of
 - Key files that demand too much work for the check of the passphrase are refused.
 - Temporary folders are private, whatever your defaults are, and Ctrl+C removes them.
 - `git setup --repository` no longer changes files that only the configuration of the repository
-  names, and replaces signing programs that it names.
+  names, and replaces all programs for making and checking signatures that it names.
 - `km-gpg` no longer trusts a name on a verified key that is not one of the contact.
 - Windows: private folders are restricted reliably, and programs talk only to an agent that
   belongs to you, the administrators or the system.
@@ -167,6 +167,8 @@ All changes that users can notice. The format is that of
 - `cert verify`, `smime verify` and `tls check` follow the same rules. Rare certificates, such as
   those of version 1, are refused, and so are unusual names below an authority with limits.
 - A revoked authority is noticed even if it has another certificate that was not revoked.
+- `tls check` believes Windows and macOS that a certificate was revoked, also if you trust its
+  authority yourself.
 - `tls check` never shows a server as trusted if it relies on an authority that you do not trust.
 - A revocation list that covers only some certificates no longer counts as a complete one.
 - An empty list of the authorities that you do not trust is reported as damaged.
@@ -179,6 +181,7 @@ All changes that users can notice. The format is that of
 - Window: passphrases that you typed are erased when you open another page.
 - Window: a passphrase typed for one key or message is never tried on another.
 - Window: trusting an authority, or calling a key your own, needs a click. Enter is not enough.
+- Window: what you confirmed for one key does not count after you choose another.
 - Window: the page S/MIME notices if the file next to a signature is not what was signed.
 - Window: copied secrets stay out of the clipboard history, and are removed after 60 seconds.
 - The library that tells the agent about the locked screen has no known vulnerabilities any more.

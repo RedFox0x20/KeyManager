@@ -221,6 +221,7 @@ async fn bind(path: &Path) -> Result<Socket, ServeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn socket_of_a_busy_agent_is_left_alone() {
@@ -256,8 +257,16 @@ mod tests {
             matches!(refused, Some(ServeError::AlreadyRunning)),
             "{refused:?}"
         );
-        // It was killed, so the next one takes over.
+        // It was killed, so the next one takes over. A program that another test
+        // starts can have a copy of the lock for a moment.
         drop(own);
+        let free = async {
+            while is_alive(&path).unwrap() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let limit = Duration::from_secs(20);
+        tokio::time::timeout(limit, free).await.unwrap();
         let next = Socket::open(&path, None).await.unwrap();
         UnixStream::connect(&path).await.unwrap();
         next.remove();

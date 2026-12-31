@@ -53,8 +53,8 @@ pub struct Health {
     hosts: BTreeMap<String, String>,
     /// Old keys that no server accepts, as the user says.
     used_nowhere: BTreeSet<String>,
-    /// Old keys whose unresolved parts the user has checked.
-    checked: BTreeSet<String>,
+    /// The unresolved parts that the user has checked, for each old key.
+    checked: BTreeMap<String, Vec<String>>,
     /// Whether to ask which key to replace, once the keys are loaded.
     replaces: bool,
 }
@@ -301,7 +301,7 @@ impl Health {
                 ui.label(format!("{}  {}", icon::DOT_OUTLINE, printable(part)));
             }
             let text = format!("I checked them: no other server needs {}", rotation.old);
-            checked = remembered(ui, &mut self.checked, &rotation.old, text);
+            checked = all_checked(ui, &mut self.checked, &rotation.old, unresolved, text);
         }
         ui.horizontal_wrapped(|ui| {
             let button = format!("{}  Continue in a terminal", icon::TERMINAL_WINDOW);
@@ -323,6 +323,8 @@ impl Health {
             let hint = "Both keys stay as they are, here and on the servers";
             let button = ui.button(format!("{}  Stop", icon::X)).on_hover_text(hint);
             if button.clicked() {
+                self.used_nowhere.remove(&rotation.old);
+                self.checked.remove(&rotation.old);
                 self.change(ui, shared, rotation, None);
             }
         });
@@ -415,6 +417,26 @@ fn remembered(ui: &mut Ui, keys: &mut BTreeSet<String>, key: &str, text: String)
             keys.insert(key.to_owned());
         } else {
             keys.remove(key);
+        }
+    }
+    chosen
+}
+
+/// The same for what the user has checked. The answer does not count for other parts,
+/// for example after a change of the configuration.
+fn all_checked(
+    ui: &mut Ui,
+    checked: &mut BTreeMap<String, Vec<String>>,
+    key: &str,
+    parts: &[String],
+    text: String,
+) -> bool {
+    let mut chosen = checked.get(key).is_some_and(|seen| seen == parts);
+    if ui.checkbox(&mut chosen, text).changed() {
+        if chosen {
+            checked.insert(key.to_owned(), parts.to_vec());
+        } else {
+            checked.remove(key);
         }
     }
     chosen
@@ -547,8 +569,9 @@ mod tests {
     use crate::cli::run_for_test;
     use crate::gui::pages::Pages;
     use crate::gui::pages::testing::{open, wait};
+    use egui::accesskit::Toggled;
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     /// The page with two keys, one of which is being replaced by the other.
     fn page(dir: &tempfile::TempDir) -> Harness<'static, Pages> {
@@ -573,6 +596,25 @@ mod tests {
         let harness = page(&dir);
         harness.get_by_label("Done: The new key id_new exists.");
         harness.get_by_label("Not done yet: Move the old key to the folder \"retired\".");
+    }
+
+    #[test]
+    fn checked_parts_do_not_count_after_they_changed() {
+        let parts = |text: &str| vec![text.to_owned()];
+        let state = (parts("first"), BTreeMap::new());
+        let mut harness = Harness::new_ui_state(
+            |ui, (parts, checked)| {
+                all_checked(ui, checked, "id_old", parts, "Checked".to_owned());
+            },
+            state,
+        );
+        harness.get_by_label("Checked").click();
+        harness.run();
+        let toggled = |h: &Harness<'_, _>| h.get_by_label("Checked").accesskit_node().toggled();
+        assert_eq!(toggled(&harness), Some(Toggled::True));
+        harness.state_mut().0 = parts("second");
+        harness.run();
+        assert_eq!(toggled(&harness), Some(Toggled::False));
     }
 
     #[test]

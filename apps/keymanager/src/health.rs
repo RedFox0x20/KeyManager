@@ -23,7 +23,7 @@ use km_ssh::health::{
 use km_ssh::store::{KeyEntry as SshKey, KeyStore as SshStore, PrivatePart};
 use km_x509::acme;
 use km_x509::manage::{Kind, find, issuer_of, replaceable, request_of};
-use km_x509::store::{Entry as CertificateEntry, PrivatePart as CertificateKey, Store};
+use km_x509::store::{Entry as CertificateEntry, LOCKS, PrivatePart as CertificateKey, Store};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -890,6 +890,10 @@ fn find_leftovers(folder: &Path, depth: u8, found: &mut BTreeSet<PathBuf>) {
     };
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         let name = entry.file_name();
+        // These always stay, and hold nothing.
+        if LOCKS.iter().any(|lock| name == *lock) {
+            continue;
+        }
         // Both do not follow links.
         if name.to_string_lossy().starts_with(TEMPORARY) {
             let changed = entry.metadata().and_then(|data| data.modified());
@@ -1015,6 +1019,12 @@ mod tests {
             km_platform::fs::write_private(&path, b"", km_platform::fs::Existing::Keep).unwrap();
             let file = std::fs::File::options().write(true).open(path).unwrap();
             files.push(file);
+        }
+        // These always stay, also when nobody holds the lock.
+        for folder in [home.paths.certificates(), home.paths.data().to_owned()] {
+            for name in LOCKS {
+                files.push(std::fs::File::create(folder.join(name)).unwrap());
+            }
         }
         // Someone may be writing them just now.
         assert_eq!(home.found(), []);

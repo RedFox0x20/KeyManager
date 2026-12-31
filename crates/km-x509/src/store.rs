@@ -14,6 +14,8 @@ use zeroize::Zeroizing;
 const CERTIFICATE: &str = "certificate.pem";
 /// Backups leave out files with such names.
 const LOCK: &str = ".keymanager-lock";
+/// Names of the files that are only locked. They always stay, and hold nothing.
+pub const LOCKS: [&str; 2] = [LOCK, crate::authorities::LOCK];
 /// Name of the file with the private key.
 pub const KEY: &str = "key.pem";
 const PLAIN: &str = "PRIVATE KEY";

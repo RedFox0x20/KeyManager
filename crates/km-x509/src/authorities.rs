@@ -8,7 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Backups leave out files with such names.
-const LOCK: &str = ".keymanager-authorities";
+pub(crate) const LOCK: &str = ".keymanager-authorities";
 
 /// The authorities that the user trusts, kept in one file in PEM format. Another
 /// one beside it has those that the user does not trust.

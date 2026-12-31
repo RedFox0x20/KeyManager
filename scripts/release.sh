@@ -26,10 +26,12 @@ last=$(git tag --list 'v[0-9]*' --sort=-version:refname | sed -n '1s/^v//p')
   fail "$version is not newer than $last"
 scripts/release-notes.sh Unreleased >/dev/null
 
+made=none
 undo() {
   echo "error: no release was made" >&2
-  # Only what this script changed. The commit exists if making the tag failed.
-  [ "$(git rev-parse HEAD)" = "$start" ] || git reset --quiet --soft "$start"
+  # Only what this script changed. Its commit exists if making the tag failed.
+  # Commits that somebody else made in the meantime stay.
+  [ "$(git rev-parse HEAD)" != "$made" ] || git reset --quiet --soft "$start"
   git restore --staged --worktree -- "${files[@]}"
 }
 trap undo EXIT
@@ -43,6 +45,7 @@ nix build --no-link --print-build-logs .#keymanager .#keymanager-cli
 
 [ "$(git rev-parse HEAD)" = "$start" ] || fail "someone else made a commit"
 git commit --quiet --message "chore: release $version" -- "${files[@]}"
+made=$(git rev-parse HEAD)
 git tag --sign --message "Key Manager $version" "$tag"
 trap - EXIT
 

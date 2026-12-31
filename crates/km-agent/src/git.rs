@@ -158,6 +158,9 @@ const SSH_PROGRAM: &str = "ssh-keygen";
 /// The two names of the same option.
 const OPENPGP_PROGRAMS: [&str; 2] = ["gpg.program", "gpg.openpgp.program"];
 
+const X509_PROGRAM: &str = "gpg.x509.program";
+const SSH_PROGRAM_OPTION: &str = "gpg.ssh.program";
+
 /// Whether a command starts one of our programs, wherever it is.
 fn is_program(command: &str, name: &str) -> bool {
     let file = Path::new(command).file_stem();
@@ -382,6 +385,9 @@ impl Git {
         };
         set("commit.gpgsign", "true")?;
         set("tag.gpgsign", "true")?;
+        for (option, program) in self.foreign_checkers(scope, key)? {
+            set(option, program)?;
+        }
         match key {
             Key::OpenPgp(fingerprint) => {
                 set("gpg.format", "openpgp")?;
@@ -397,14 +403,14 @@ impl Git {
             Key::Certificate(name) => {
                 set("gpg.format", "x509")?;
                 set("user.signingkey", name)?;
-                set("gpg.x509.program", program.unwrap_or(GPGSM_PROGRAM))?;
+                set(X509_PROGRAM, program.unwrap_or(GPGSM_PROGRAM))?;
             }
             Key::Ssh { file, public_key } => {
                 set("gpg.format", "ssh")?;
                 set("user.signingkey", &file.display().to_string())?;
                 // Another program would not use this key. A path to the same one can be
                 // needed, for example on Windows to reach the agent.
-                let option = "gpg.ssh.program";
+                let option = SSH_PROGRAM_OPTION;
                 if let Some(old) = self.get(scope, option)?
                     && (!is_program(&old, SSH_PROGRAM) || self.is_from_repository(scope, option)?)
                 {
@@ -426,6 +432,32 @@ impl Git {
             }
         }
         Ok(plan)
+    }
+
+    /// The programs that a repository names for signatures of other kinds than those of
+    /// the key, each with what git uses by itself. They can come from a stranger, and
+    /// git starts them to check commits.
+    fn foreign_checkers(
+        &self,
+        scope: &Scope,
+        key: &Key,
+    ) -> Result<Vec<(&'static str, &'static str)>, GitError> {
+        let [openpgp, alias] = OPENPGP_PROGRAMS.map(|option| (option, "gpg"));
+        let x509 = (X509_PROGRAM, "gpgsm");
+        let ssh = (SSH_PROGRAM_OPTION, SSH_PROGRAM);
+        let others = match key {
+            Key::OpenPgp(_) => vec![x509, ssh],
+            Key::Certificate(_) => vec![openpgp, alias, ssh],
+            // The plan for these keys takes care of OpenPGP too.
+            Key::Ssh { .. } => vec![x509],
+        };
+        let mut found = Vec::new();
+        for (option, program) in others {
+            if self.is_from_repository(scope, option)? {
+                found.push((option, program));
+            }
+        }
+        Ok(found)
     }
 
     /// The options with which git also checks OpenPGP signatures of others by our
@@ -943,6 +975,36 @@ mod tests {
             matches!(applied, Err(GitError::Overridden(_))),
             "{applied:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn programs_for_other_signatures_are_replaced_too() {
+        if !km_testkit::have_tools(&["git"]) {
+            return;
+        }
+        let evil = "[gpg]\nprogram = /evil\n[gpg \"openpgp\"]\nprogram = /evil\n\
+                    [gpg \"x509\"]\nprogram = /evil\n[gpg \"ssh\"]\nprogram = /evil\n";
+        for key in [
+            Key::OpenPgp("AAAA".to_owned()),
+            Key::Certificate("me".to_owned()),
+            ssh_key(),
+        ] {
+            let (dir, git, scope) = repository(evil);
+            let usual = dir.path().join("signers");
+            let plan = git.plan(&scope, &key, None, &usual).unwrap();
+            git.apply(&scope, &plan).unwrap();
+            let config = dir.path().join("repository/.git/config");
+            let text = std::fs::read_to_string(config).unwrap();
+            assert!(!text.contains("/evil"), "{text}");
+            // What the user chose stays.
+            let (dir, git, scope) = repository("");
+            let mine = "[user]\nemail = me@a.org\n[gpg \"x509\"]\nprogram = /mine\n";
+            std::fs::write(dir.path().join("gitconfig"), mine).unwrap();
+            let plan = git.plan(&scope, &key, None, &usual).unwrap();
+            let is_kept = plan.changes.iter().all(|c| c.name != X509_PROGRAM);
+            assert_eq!(is_kept, !matches!(key, Key::Certificate(_)));
+        }
     }
 
     #[test]
