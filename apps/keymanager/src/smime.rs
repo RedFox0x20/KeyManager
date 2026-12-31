@@ -5,7 +5,7 @@ use crate::messages::printable;
 use crate::{activity, dates};
 use anyhow::{Context as _, Result, bail};
 use km_core::outdated::Outdated;
-use km_core::settings::Settings;
+use km_core::settings::{Settings, SettingsError};
 use km_platform::paths::Paths;
 use km_x509::chain::{
     Authorities, Certificate, ChainError, Purpose, Trust, check as check_trust, find_certificate,
@@ -372,24 +372,35 @@ pub fn all_system_authorities(paths: &Paths) -> SystemAuthorities {
     })
 }
 
+/// Whether the user wants to trust the authorities that the system trusts.
+///
+/// # Errors
+/// Fails if the settings cannot be read. The user may have turned them off.
+pub fn trusts_system(paths: &Paths) -> Result<bool, SettingsError> {
+    Ok(Settings::load(paths)?.certificates.trust_system)
+}
+
+/// Why authorities of the system do not count, as a sentence for the user.
+pub fn system_problem(reason: &str) -> String {
+    format!(
+        "Not all authorities that this system trusts can be used: {}",
+        printable(reason)
+    )
+}
+
 /// The authorities that the system trusts, unless the user turned them off.
 /// The problem is a sentence for the user.
 pub fn system_authorities(paths: &Paths) -> SystemAuthorities {
-    let mut found = match Settings::load(paths) {
-        Ok(settings) if settings.certificates.trust_system => all_system_authorities(paths),
-        Ok(_) => SystemAuthorities::default(),
+    let mut found = match trusts_system(paths) {
+        Ok(true) => all_system_authorities(paths),
+        Ok(false) => SystemAuthorities::default(),
         // The user may have turned them off.
         Err(error) => SystemAuthorities {
             certificates: Vec::new(),
             problem: Some(error.to_string()),
         },
     };
-    found.problem = found.problem.map(|problem| {
-        format!(
-            "Not all authorities that this system trusts can be used: {}",
-            printable(&problem)
-        )
-    });
+    found.problem = found.problem.map(|problem| system_problem(&problem));
     found
 }
 
@@ -672,7 +683,7 @@ pub fn trusted(paths: &Paths, files: &[PathBuf], lists: &[PathBuf]) -> Result<Tr
 }
 
 /// What the user names for one check counts more than an earlier decision.
-fn excuse(distrusted: &mut Vec<Certificate>, given: &[Certificate]) {
+pub fn excuse(distrusted: &mut Vec<Certificate>, given: &[Certificate]) {
     distrusted.retain(|other| !given.iter().any(|given| given.is_same_owner(other)));
 }
 

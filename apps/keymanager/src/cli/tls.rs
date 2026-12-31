@@ -15,6 +15,9 @@ use std::path::PathBuf;
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Connect to a server, and show its certificate and encryption
+    ///
+    /// Trusted are the authorities of this system and those of `cert trust`, except
+    /// those of `cert distrust`.
     Check(Check),
 }
 
@@ -23,8 +26,7 @@ pub struct Check {
     /// Host name or network address, and the port if it is not the usual one
     #[arg(value_name = "HOST[:PORT]")]
     server: Target,
-    /// Trust only the authorities in this file or stored certificate, and not
-    /// those of the system
+    /// Trust only the authorities in this file or stored certificate
     #[arg(long, value_name = "FILE|NAME")]
     ca: Option<String>,
     /// Also use the revocation lists in this file; can be repeated
