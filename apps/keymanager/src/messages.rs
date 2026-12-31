@@ -214,6 +214,19 @@ pub fn forged(reports: &[Report]) -> Option<&Report> {
         .find(|report| report.outcome == Outcome::Invalid && !report.intact)
 }
 
+/// Whom a key belongs to according to the contacts, and its trust.
+pub fn contact_of(contacts: &Book, kind: Kind, id: &str) -> Option<(String, Trust)> {
+    let (contact, key) = contacts.owner(kind, id)?;
+    Some((printable(&contact.name), key.trust))
+}
+
+/// Whose OpenPGP key it is. The name on a key can be anything, so the one that the
+/// user chose for the contact comes first.
+pub fn name_of(contacts: &Book, info: &KeyInfo) -> String {
+    contact_of(contacts, Kind::OpenPgp, &info.fingerprint)
+        .map_or_else(|| printable(info.name()), |(name, _)| name)
+}
+
 /// A note about a key that somebody else seems to have revoked for the owner.
 pub fn other_revocation(info: &KeyInfo) -> Option<String> {
     // Nothing is left to doubt if the owner did it too.
@@ -393,8 +406,7 @@ impl KnownKeys {
 
     /// Whom a key belongs to according to the contacts, and its trust.
     fn contact(&self, kind: Kind, id: &str) -> Option<(String, Trust)> {
-        let (contact, key) = self.contacts.owner(kind, id)?;
-        Some((printable(&contact.name), key.trust))
+        contact_of(&self.contacts, kind, id)
     }
 
     /// Describes signatures. For those by keys that are not here, `ask` lets GnuPG
@@ -486,11 +498,7 @@ impl KnownKeys {
             Some((_, Trust::Verified)) => Standing::Verified,
             _ => Standing::Unverified,
         };
-        let name = match contact {
-            // The name on a key can be anything; this one is from the user.
-            Some((name, _)) => name,
-            None => info.map_or_else(String::new, |info| printable(info.name())),
-        };
+        let name = info.map_or_else(String::new, |info| name_of(&self.contacts, info));
         let hash = checked.details.hash_algorithm;
         let accepted = self.accepts(&checked.verdict, hash);
         let (outcome, summary) = match checked.verdict {
