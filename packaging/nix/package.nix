@@ -97,6 +97,7 @@ rustPlatform.buildRustPackage {
 
   meta = {
     description = "Manage SSH and OpenPGP keys, certificates, signing and encryption";
+    homepage = "https://github.com/RedFox0x20/KeyManager";
     # The second one is for the font of the graphical interface.
     license = [ lib.licenses.mit ] ++ lib.optional withGui lib.licenses.ofl;
     mainProgram = "keymanager";
