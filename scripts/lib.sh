@@ -14,6 +14,7 @@ command -v "$keymanager" >/dev/null ||
   fail "$keymanager was not found; install it, or set KEYMANAGER to the path of a build"
 keymanager=$(command -v "$keymanager")
 
+# Only on Linux do variables tell whether there is a desktop.
 require_display() {
-  [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] || fail "this test opens windows and needs a desktop"
+  [ "$(uname)" != Linux ] || [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] || fail "this test opens windows and needs a desktop"
 }

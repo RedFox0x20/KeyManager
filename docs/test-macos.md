@@ -42,8 +42,7 @@ Now do the [test plan](test-plan.md). On this system, also look at these points:
 4. *Browse* can open files in *Documents*, *Desktop* and *Downloads*. macOS asks once for each.
 5. The question windows of the agent are in front of all others, also over a program that fills the
    screen. They are not at the place of the main window.
-6. The source code has `scripts/test-prompts.sh`, which needs a variable here, since it looks for a
-   desktop of Linux: `DISPLAY=:0 scripts/test-prompts.sh`. It shows
+6. The source code has `scripts/test-prompts.sh`. It shows
    [all question windows](test-linux.md#desktops) with sample text.
 
 ## The agent when you log in

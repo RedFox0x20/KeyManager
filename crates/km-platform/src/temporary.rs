@@ -259,9 +259,20 @@ mod tests {
         kill_process(Pid::from_child(program), signal).unwrap();
     }
 
+    /// Shells start programs in the background so that they ignore Ctrl+C, and the
+    /// programs that those start do the same.
+    fn ignores_interrupts() -> bool {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let mask = status.lines().find_map(|line| line.strip_prefix("SigIgn:"));
+        let mask = mask.and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok());
+        mask.is_some_and(|mask| mask & (1 << (Signal::INT.as_raw() - 1)) != 0)
+    }
+
     #[test]
     fn signal_removes_temporary_files_only() {
-        for signal in [Signal::INT, Signal::TERM] {
+        let signals = [Signal::INT, Signal::TERM];
+        let skipped = usize::from(ignores_interrupts());
+        for &signal in &signals[skipped..] {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("old"), "old").unwrap();
             let mut program = start(dir.path(), "exec \"$0\" \"$@\"");
