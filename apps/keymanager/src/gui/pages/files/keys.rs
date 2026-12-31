@@ -5,11 +5,13 @@ use crate::contacts::{Advice, open_book};
 use crate::files::{age_keys, minisign_keys};
 use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::pages::Shared;
-use crate::gui::pages::parts::{FileField, Reading, danger_button};
+use crate::gui::pages::parts::{
+    FileField, PassphraseChange, Reading, danger_button, passphrase_changed,
+};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     NewPassphrase, SecretInput, badge, buttons, callout, card, delete_buttons, description,
-    item_title, labelled, strength_badge, text_field,
+    item_title, labelled, strength_badge, symbol_button, text_field,
 };
 use crate::gui::worker::Task;
 use anyhow::{Context as _, Result, ensure};
@@ -155,6 +157,24 @@ impl Kind {
         Ok(())
     }
 
+    fn change_passphrase(
+        self,
+        paths: &Paths,
+        name: &str,
+        [old, new]: [Option<&SecretString>; 2],
+    ) -> Result<()> {
+        match self {
+            Self::Age => {
+                age_keys(paths).change_passphrase(name, old, new)?;
+            }
+            Self::Minisign => {
+                minisign_keys(paths).change_passphrase(name, old, new)?;
+            }
+        }
+        activity::record(paths, "Changed a passphrase", name);
+        Ok(())
+    }
+
     fn delete(self, paths: &Paths, name: &str) -> Result<()> {
         match self {
             Self::Age => age_keys(paths).delete(name)?,
@@ -227,6 +247,10 @@ enum Dialog {
         name: String,
         file: FileField,
         passphrase: SecretInput,
+    },
+    Passphrase {
+        name: String,
+        change: PassphraseChange,
     },
     Delete {
         key: Key,
@@ -331,7 +355,7 @@ impl Keys {
 
     fn row(&mut self, ui: &mut Ui, key: &Key, shared: &mut Shared) {
         /// Least width for the buttons beside the name.
-        const WIDE: f32 = 620.0;
+        const WIDE: f32 = 800.0;
         if ui.available_width() < WIDE {
             ui.horizontal_wrapped(|ui| about(ui, key));
             ui.horizontal_wrapped(|ui| self.row_buttons(ui, key, shared));
@@ -347,25 +371,36 @@ impl Keys {
     /// Shows the buttons of a key, in the opposite order where a row starts at
     /// its end.
     fn row_buttons(&mut self, ui: &mut Ui, key: &Key, shared: &mut Shared) {
-        let deletes = if ui.layout().prefer_right_to_left() {
-            [true, false]
-        } else {
-            [false, true]
-        };
-        for deletes in deletes {
-            if deletes {
-                if danger_button(ui, format!("{}  Delete", icon::TRASH)).clicked() {
-                    self.dialogs.open(Dialog::Delete {
-                        key: key.clone(),
-                        typed: String::new(),
-                    });
+        let mut buttons = [RowButton::Copy, RowButton::Passphrase, RowButton::Delete];
+        if ui.layout().prefer_right_to_left() {
+            buttons.reverse();
+        }
+        for button in buttons {
+            match button {
+                RowButton::Copy => {
+                    if symbol_button(ui, true, icon::COPY, "Copy public key").clicked() {
+                        ui.ctx().copy_text(key.public.clone());
+                        shared.notices.success("Public key copied.");
+                    }
                 }
-            } else if ui
-                .button(format!("{}  Copy public key", icon::COPY))
-                .clicked()
-            {
-                ui.ctx().copy_text(key.public.clone());
-                shared.notices.success("Public key copied.");
+                RowButton::Passphrase => {
+                    if key.is_own()
+                        && symbol_button(ui, true, icon::PASSWORD, "Change passphrase").clicked()
+                    {
+                        self.dialogs.open(Dialog::Passphrase {
+                            name: key.name.clone(),
+                            change: PassphraseChange::new(key.is_locked()),
+                        });
+                    }
+                }
+                RowButton::Delete => {
+                    if danger_button(ui, format!("{}  Delete", icon::TRASH)).clicked() {
+                        self.dialogs.open(Dialog::Delete {
+                            key: key.clone(),
+                            typed: String::new(),
+                        });
+                    }
+                }
             }
         }
     }
@@ -385,9 +420,20 @@ impl Keys {
                 file,
                 passphrase,
             } => import(ui, kind, name, file, passphrase, shared),
+            Dialog::Passphrase { name, change } => {
+                change_passphrase(ui, kind, name, change, shared)
+            }
             Dialog::Delete { key, typed } => delete(ui, kind, key, typed, shared),
         });
     }
+}
+
+/// What can be done with a key in the list.
+#[derive(Clone, Copy)]
+enum RowButton {
+    Copy,
+    Passphrase,
+    Delete,
 }
 
 /// Name and state of a key.
@@ -497,6 +543,27 @@ fn import(
     }
 }
 
+fn change_passphrase(
+    ui: &mut Ui,
+    kind: Kind,
+    name: &str,
+    change: &mut PassphraseChange,
+    shared: &Shared,
+) -> Action {
+    match change.show(ui, name) {
+        (true, _) => Action::Close,
+        (_, true) => {
+            let (paths, name) = (shared.paths.clone(), name.to_owned());
+            let [old, new] = change.take();
+            let text = passphrase_changed(&name, new.is_some());
+            run(ui, text, move || {
+                kind.change_passphrase(&paths, &name, [old.as_ref(), new.as_ref()])
+            })
+        }
+        _ => Action::None,
+    }
+}
+
 fn delete(ui: &mut Ui, kind: Kind, key: &Key, typed: &mut String, shared: &Shared) -> Action {
     ui.heading(format!("Delete {}?", key.name));
     let text = match (key.is_own(), kind) {
@@ -524,5 +591,48 @@ fn delete(ui: &mut Ui, kind: Kind, key: &Key, typed: &mut String, shared: &Share
             })
         }
         _ => Action::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::pages::Page;
+    use crate::gui::pages::testing::{open, wait};
+    use egui::Role;
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn passphrase_of_a_key_can_be_changed() {
+        for (section, kind) in [Kind::Age, Kind::Minisign].into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = Paths::below(dir.path());
+            let algorithm = Algorithm::default_of(kind);
+            algorithm.generate(&paths, "work", None).unwrap();
+            let mut harness = open(Page::Files, paths.clone());
+            harness.state_mut().files.open = [section == 0, section == 1, false];
+            let button = Role::Button;
+            let label = "  Change passphrase";
+            wait(&mut harness, |h| h.query_by_label_contains(label).is_some());
+            harness.get_by_label_contains(label).click();
+            harness.run_steps(6);
+            for label in ["Passphrase", "Repeat the passphrase"] {
+                harness
+                    .get_by_role_and_label(Role::PasswordInput, label)
+                    .focus();
+                harness.run_steps(2);
+                harness
+                    .get_by_role_and_label(Role::PasswordInput, label)
+                    .type_text("secret");
+                harness.run_steps(6);
+            }
+            let buttons = harness.query_all_by_role_and_label(button, "Change passphrase");
+            buttons.last().unwrap().click();
+            wait(&mut harness, |h| {
+                h.query_by_label("Changed the passphrase of work.")
+                    .is_some()
+            });
+            assert!(kind.list(&paths).unwrap()[0].is_locked());
+        }
     }
 }

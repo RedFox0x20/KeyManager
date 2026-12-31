@@ -8,8 +8,8 @@ use crate::gui::card_pin::{CardPin, Unlock};
 use crate::gui::clipboard::copy_secret;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    SecretInput, announced_callout, callout, description, field_width, labelled, secret_text,
-    section_gap,
+    NewPassphrase, SecretInput, announced_callout, buttons, callout, description, field_width,
+    item_title, labelled, secret_text, section_gap,
 };
 use crate::gui::worker::Task;
 use crate::messages::{Outcome, Report, can_sign, can_sign_somehow, printable};
@@ -323,6 +323,15 @@ impl<T: Send + 'static> Reading<T> {
     }
 }
 
+/// What to say after the passphrase of a key changed.
+pub fn passphrase_changed(name: &str, is_protected: bool) -> String {
+    if is_protected {
+        format!("Changed the passphrase of {name}.")
+    } else {
+        format!("The private key of {name} has no passphrase now.")
+    }
+}
+
 /// The keys, read in the background.
 #[derive(Default)]
 pub struct KeyList(Reading<Keys>);
@@ -391,6 +400,53 @@ impl<T> Finding<T> {
             callout(ui, Tone::Info, text);
         }
         Some(value)
+    }
+}
+
+/// Fields that change the passphrase of a key.
+#[derive(Default)]
+pub struct PassphraseChange {
+    /// Whether the key has a passphrase now.
+    locked: bool,
+    old: SecretInput,
+    new: NewPassphrase,
+}
+
+impl PassphraseChange {
+    pub fn new(locked: bool) -> Self {
+        Self {
+            locked,
+            ..Self::default()
+        }
+    }
+
+    /// Shows the dialog for the key with this name. The result is as for [`buttons`].
+    pub fn show(&mut self, ui: &mut Ui, name: &str) -> (bool, bool) {
+        ui.heading("Change passphrase");
+        ui.label(name);
+        if self.locked {
+            self.old.show(ui, "Current passphrase");
+            section_gap(ui);
+        }
+        item_title(ui, "New passphrase");
+        self.new.show(ui);
+        let problem = if self.locked && self.old.is_empty() {
+            Some("Enter the current passphrase.")
+        } else {
+            self.new.problem()
+        };
+        if let Some(problem) = problem
+            && ui.is_enabled()
+        {
+            description(ui, problem);
+        }
+        buttons(ui, "Change passphrase", problem.is_none())
+    }
+
+    /// Hands over the old and the new passphrase, and clears the fields.
+    pub fn take(&mut self) -> [Option<SecretString>; 2] {
+        let old = self.old.take();
+        [self.locked.then_some(old), self.new.take()]
     }
 }
 
