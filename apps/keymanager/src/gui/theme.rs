@@ -193,29 +193,35 @@ pub fn readable_on(background: Color32) -> Color32 {
 }
 
 /// Draws a frame around the control that has the keyboard focus. The colour of
-/// text stands out from every background and accent colour.
+/// text stands out from every background and accent colour. A text field that got the
+/// focus in another way, such as by opening a dialog, only has a border in the accent
+/// colour, because the cursor is in it.
 pub fn show_focus(ctx: &egui::Context) {
-    let by_keyboard = ctx.memory(|memory| {
-        memory
-            .focused_via()
-            .is_some_and(|direction| direction != egui::FocusDirection::None)
-    });
-    let focused = ctx.memory(egui::Memory::focused);
+    let (focused, direction) = ctx.memory(|memory| (memory.focused(), memory.focused_via()));
+    let by_keyboard = direction.is_some_and(|direction| direction != egui::FocusDirection::None);
     let Some(control) = focused
-        .filter(|_| by_keyboard)
+        .filter(|id| by_keyboard || egui::text_edit::TextEditState::load(ctx, *id).is_some())
         .and_then(|id| ctx.read_response(id))
     else {
         return;
     };
     let style = ctx.global_style();
+    let visuals = &style.visuals;
+    let (stroke, side) = if by_keyboard {
+        let stroke = Stroke::new(2.0, visuals.strong_text_color());
+        (stroke, egui::StrokeKind::Outside)
+    } else {
+        let stroke = Stroke::new(1.5, visuals.widgets.active.bg_stroke.color);
+        (stroke, egui::StrokeKind::Inside)
+    };
     let visible = control.interact_rect.expand(3.0);
     ctx.layer_painter(control.layer_id)
         .with_clip_rect(visible)
         .rect_stroke(
             control.rect,
-            style.visuals.widgets.inactive.corner_radius,
-            Stroke::new(2.0, style.visuals.strong_text_color()),
-            egui::StrokeKind::Outside,
+            visuals.widgets.inactive.corner_radius,
+            stroke,
+            side,
         );
 }
 
@@ -378,6 +384,29 @@ mod tests {
                 assert!(contrast(colors.control, background) >= ENOUGH_CONTRAST);
             }
         }
+    }
+
+    #[test]
+    fn field_with_the_cursor_has_a_border_in_the_accent_colour() {
+        let draw = |ui: &mut egui::Ui, text: &mut String| {
+            apply(ui.ctx(), &Appearance::default());
+            let label = ui.label("Name");
+            let field = ui.text_edit_singleline(text).labelled_by(label.id);
+            if text.is_empty() {
+                field.request_focus();
+                "x".clone_into(text);
+            }
+            show_focus(ui.ctx());
+        };
+        let mut harness = egui_kittest::Harness::new_ui_state(draw, String::new());
+        harness.run_steps(3);
+        let visuals = &harness.ctx.global_style().visuals;
+        let expected = Stroke::new(1.5, visuals.widgets.active.bg_stroke.color);
+        assert_eq!(expected.color, accent(&Appearance::default()));
+        let mut shapes = harness.output().shapes.iter();
+        assert!(shapes.any(
+            |shape| matches!(&shape.shape, egui::Shape::Rect(rect) if rect.stroke == expected)
+        ));
     }
 
     #[test]
