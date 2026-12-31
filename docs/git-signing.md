@@ -127,6 +127,17 @@ line into the start file of your shell, such as `~/.bashrc`:
 It starts the agent unless it is running already, so all your shells share one. If a service
 starts the agent, use `agent env` instead, which only prints where the agent is.
 
+On Windows, put this into the start file of PowerShell, whose path is in `$PROFILE`:
+
+    keymanager agent start | Out-Null
+    keymanager agent env | Invoke-Expression
+
+Only the OpenSSH of Windows can use the agent there, not the one that comes with Git for Windows. Tell
+git to use it:
+
+    git config --global gpg.ssh.program C:/Windows/System32/OpenSSH/ssh-keygen.exe
+    git config --global core.sshCommand C:/Windows/System32/OpenSSH/ssh.exe
+
 To stop it, use `keymanager agent stop`, or *Stop the agent* on the page *Agent*, which asks first. It
 then forgets all keys, and programs cannot use them until you start it again.
 
