@@ -2205,7 +2205,7 @@ fn requests_that_wait_for_a_card_do_not_use_up_its_tries() {
     card.change_pin();
     card.is_slow.store(true, Ordering::SeqCst);
     std::thread::scope(|scope| {
-        let work: Vec<_> = (0..3).map(|_| scope.spawn(|| card.signs())).collect();
+        let work = [(); 3].map(|()| scope.spawn(|| card.signs()));
         assert!(work.into_iter().all(|work| work.join().unwrap().is_err()));
     });
     assert_eq!(card.cards.tries(PinKind::User), 2);

@@ -48,14 +48,14 @@ pub(crate) fn make<T>(
         // Without it, files can stay behind, as after an end by force.
         let _ = on_signal::watch();
     }
-    let made = make()?;
+    let new = make()?;
     // Nobody tells when a file has got its final name or was removed.
     if files.paths.len() >= files.limit {
         files.paths.retain(|path| path.symlink_metadata().is_ok());
         files.limit = 2 * files.paths.len() + 16;
     }
-    files.paths.insert(path(&made).to_owned());
-    Ok(made)
+    files.paths.insert(path(&new).to_owned());
+    Ok(new)
 }
 
 /// Lets Ctrl+C, SIGTERM and SIGHUP remove the temporary files before they end this
@@ -163,7 +163,8 @@ mod on_signal {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(unix)]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::batch::Batch;

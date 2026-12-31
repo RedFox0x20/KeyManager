@@ -355,7 +355,7 @@ pub fn is_exposed(path: &Path) -> io::Result<bool> {
     let exposed = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o077 != 0;
     #[cfg(not(unix))]
     let exposed = {
-        drop(metadata);
+        let _ = metadata;
         false
     };
     Ok(exposed)

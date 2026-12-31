@@ -48,7 +48,7 @@ pub(crate) fn restrict_to_owner(path: &Path) -> io::Result<()> {
     let user = current_process_sid()?;
     let inherited = if path.is_dir() { "OICI" } else { "" };
     // "P" keeps the rules of the folder above from being added.
-    let rules = format!("D:P(A;{inherited};FA;;;{})", &*user);
+    let rules = format!("D:P(A;{inherited};FA;;;{})", *user);
     let rules: LocalBox<SecurityDescriptor> = rules.parse()?;
     // Without a list of rules, everybody could open the file.
     let list = rules.dacl().ok_or(io::ErrorKind::InvalidData)?;

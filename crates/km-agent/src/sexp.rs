@@ -88,9 +88,9 @@ impl Sexp {
             }
             Self::List(elements) => {
                 written.push(b'(');
-                elements
-                    .iter()
-                    .for_each(|element| element.write_to(written));
+                for element in elements {
+                    element.write_to(written);
+                }
                 written.push(b')');
             }
         }

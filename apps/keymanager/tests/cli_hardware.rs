@@ -591,8 +591,8 @@ fn the_agent_learns_of_a_changed_pin() {
     home.ok(&[&change[..], &["new", "--pin-file", "pin"]].concat());
     assert_eq!(key()["waiting"], true);
     unlock("654321");
-    let unblock = ["pin", "--unblock", "--pin-file", "admin"];
-    home.ok(&[&change[..], &unblock].concat());
+    let by_admin = ["pin", "--unblock", "--pin-file", "admin"];
+    home.ok(&[&change[..], &by_admin].concat());
     assert_eq!(key()["waiting"], true);
     assert_eq!(home.card()["pin_tries"], 3);
 }

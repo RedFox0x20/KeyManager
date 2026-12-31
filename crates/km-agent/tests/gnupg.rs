@@ -1139,10 +1139,10 @@ fn other_computers_learn_as_little_as_from_gnupg() {
 /// it is not found itself.
 #[cfg(target_os = "linux")]
 fn copies(hidden: &[u8]) -> usize {
+    use std::os::unix::fs::FileExt as _;
     // Encoded, some bytes of it look different.
     let parts = hidden.as_chunks::<8>().0;
     let parts: Vec<_> = parts.iter().map(|part| u64::from_be_bytes(*part)).collect();
-    use std::os::unix::fs::FileExt as _;
     let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
     let memory = std::fs::File::open("/proc/self/mem").unwrap();
     let mut found = 0;
