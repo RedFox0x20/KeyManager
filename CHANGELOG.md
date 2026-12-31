@@ -37,6 +37,8 @@ All changes that users can notice. The format is that of
   fingerprint, and can forget the old key.
 - Window: contacts can be refreshed, and verifying a key asks for an address if git needs one.
 - Window: Browse when you import an SSH key.
+- Documentation: how to check a download, update and remove the program, what to do after a loss or
+  theft, and how to check a commit of a colleague. `SECURITY.md` says how to report a weakness.
 
 ### Changed
 
@@ -110,6 +112,9 @@ All changes that users can notice. The format is that of
 - The warning about a different key looks at all names on the key.
 - The activity log no longer loses an entry after one that was interrupted.
 - `tls check --crl` works for authorities of the system.
+- `tls check` says in plain words why the system refuses a certificate.
+- `release verify --ignore-missing` no longer calls a release complete if files are missing.
+- `pgp gnupg import --secret` says if GnuPG does not have the key, before it asks for a passphrase.
 - A renewed key and its certificate are saved together.
 - Certificates from public authorities: orders survive a lost connection, servers and hooks that
   hang no longer block the program, an account that the server has lost is replaced, and
