@@ -760,14 +760,14 @@ mod tests {
         harness
             .get_by_role_and_label(egui::Role::Button, "Encrypt & decrypt")
             .click();
-        harness.run_steps(5);
+        harness.run_steps(2);
+        // The keys are read again first.
+        wait_for(&mut harness, |h| h.query_by_label("Password").is_some());
         assert_ne!(value(&harness, "Password"), "");
         harness.get_by_label("Settings").click();
         harness.run_steps(2);
         open(&mut harness, Page::Encryption);
-        wait_for(&mut harness, |harness| {
-            harness.query_by_label(CHOICE).is_some()
-        });
+        wait_for(&mut harness, |h| h.query_by_label("Password").is_some());
         assert_eq!(value(&harness, "Password"), "");
         assert_eq!(value(&harness, TEXT), "some text");
     }
