@@ -28,6 +28,12 @@ const RECORD: &str = "activity.jsonl";
 /// change.
 const PROVIDED: &str = "defaults.toml";
 
+/// Where the settings are in every backup.
+const SETTINGS: &str = "config/settings.toml";
+/// Where they were in backups of the first version from a system that keeps
+/// settings and data in the same folder, which is macOS.
+const OLD_SETTINGS: &str = "data/settings.toml";
+
 const FORMAT: u32 = 1;
 const README: &str = "README.txt";
 const MANIFEST: &str = "manifest.json";
@@ -392,6 +398,20 @@ impl Collection {
                 collection.folder(name, path)?;
             }
         }
+        // Found among the data if both are in the same folder. A backup must not
+        // depend on the system on which it was made.
+        let mut items = collection.items.iter();
+        if let Some(index) = items.position(|item| item.entry.path == OLD_SETTINGS)
+            && places.config == places.data
+        {
+            let mut settings = collection.items.remove(index);
+            SETTINGS.clone_into(&mut settings.entry.path);
+            collection.items.push(Collected {
+                entry: settings_folder(),
+                contents: Zeroizing::default(),
+            });
+            collection.items.push(settings);
+        }
         Ok(collection)
     }
 
@@ -641,6 +661,37 @@ fn noted_key(path: &str) -> Option<String> {
     Some(format!("data/openpgp/{id}.key.asc"))
 }
 
+/// The entry for the folder of the settings.
+fn settings_folder() -> Entry {
+    Entry {
+        path: "config".to_owned(),
+        size: 0,
+        mode: 0o700,
+        sha256: None,
+    }
+}
+
+/// Gives the settings in an older backup from macOS the name that they have in
+/// all others.
+fn name_settings(entries: &mut Vec<Entry>, contents: &mut BTreeMap<String, Range<usize>>) {
+    if contents.contains_key(SETTINGS) {
+        return;
+    }
+    let (Some(range), Some(index)) = (
+        contents.remove(OLD_SETTINGS),
+        entries.iter().position(|entry| entry.path == OLD_SETTINGS),
+    ) else {
+        return;
+    };
+    let mut settings = entries.remove(index);
+    SETTINGS.clone_into(&mut settings.path);
+    if !entries.iter().any(|entry| entry.path == "config") {
+        entries.push(settings_folder());
+    }
+    entries.push(settings);
+    contents.insert(SETTINGS.to_owned(), range);
+}
+
 /// Reads the archive and checks it against its manifest.
 fn unpack(archive: Zeroizing<Vec<u8>>) -> Result<Backup, BackupError> {
     let mut manifest = None;
@@ -705,9 +756,11 @@ fn unpack(archive: Zeroizing<Vec<u8>>) -> Result<Backup, BackupError> {
     if let Some(path) = found.into_keys().next() {
         return Err(damaged(format!("`{path}` is not in the list of files")));
     }
+    let mut entries = manifest.entries;
+    name_settings(&mut entries, &mut contents);
     Ok(Backup {
         created: manifest.created.parse().map_err(damaged)?,
-        entries: manifest.entries,
+        entries,
         archive,
         contents,
     })
@@ -1055,7 +1108,7 @@ mod tests {
                 .map(|(path, kind, data)| Entry {
                     path: (*path).to_owned(),
                     size: data.len() as u64,
-                    mode: 0o600,
+                    mode: if kind.is_dir() { 0o700 } else { 0o600 },
                     sha256: (!kind.is_dir()).then(|| hash(data)),
                 })
                 .collect(),
@@ -1329,6 +1382,58 @@ mod tests {
                 let now = std::fs::read_to_string(places.locate(&path)).ok();
                 assert_eq!(now.as_deref(), here);
             }
+        }
+    }
+
+    /// Places as on macOS, where settings and data share a folder.
+    fn shared(folder: &Path) -> Places {
+        Places {
+            config: folder.join("data"),
+            ..Places::below(folder)
+        }
+    }
+
+    #[test]
+    fn settings_travel_between_all_systems() {
+        for (from, to) in [
+            (
+                shared as fn(&Path) -> Places,
+                Places::below as fn(&Path) -> Places,
+            ),
+            (Places::below, shared),
+            (shared, shared),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (old, new) = (from(&dir.path().join("old")), to(&dir.path().join("new")));
+            put(&old, &[(SETTINGS, "mine"), ("data/contacts.json", "{}")]);
+            let file = dir.path().join("backup");
+            create(&old, &secret("pw"), &file, Existing::Keep).unwrap();
+            let backup = Backup::open(&file, &secret("pw")).unwrap();
+            let paths: Vec<_> = backup.files().map(|entry| entry.path.as_str()).collect();
+            assert!(paths.contains(&SETTINGS), "{paths:?}");
+            assert!(!paths.contains(&OLD_SETTINGS), "{paths:?}");
+            backup.restore(&new, &[], Existing::Keep).unwrap();
+            assert_eq!(std::fs::read(new.locate(SETTINGS)).unwrap(), b"mine");
+            assert!(new.locate("data/contacts.json").exists());
+            for places in [&old, &new] {
+                let comparison = backup.compare(places).unwrap();
+                assert!(comparison.files.iter().all(|(_, s)| *s == State::Same));
+                assert_eq!(comparison.not_in_backup, [] as [String; 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn settings_in_an_older_backup_from_macos_are_found() {
+        let (file, folder) = (EntryType::Regular, EntryType::Directory);
+        let entries = [("data", folder, &b""[..]), (OLD_SETTINGS, file, b"mine")];
+        let open = || unpack(archive(&entries, &["data", OLD_SETTINGS])).unwrap();
+        for places in [Places::below as fn(&Path) -> Places, shared] {
+            let dir = tempfile::tempdir().unwrap();
+            let places = places(dir.path());
+            let restored = open().restore(&places, &[], Existing::Keep).unwrap();
+            assert_eq!(restored.written, [SETTINGS]);
+            assert_eq!(std::fs::read(places.locate(SETTINGS)).unwrap(), b"mine");
         }
     }
 
