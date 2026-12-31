@@ -76,7 +76,7 @@ fn is_running(socket: &Path) -> Result<bool, ClientError> {
 
 fn spawn(paths: &Paths, messages: &File) -> Result<Child> {
     // Absolute, since the agent runs in another directory.
-    let program = std::path::absolute(std::env::current_exe()?)?;
+    let program = std::path::absolute(crate::program::path()?)?;
     let mut command = background_command(program);
     command
         .args(["agent", "run", "--detached"])

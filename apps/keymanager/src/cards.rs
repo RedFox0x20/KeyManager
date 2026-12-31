@@ -116,7 +116,7 @@ pub fn security_keys(prompts: Prompts) -> Result<SecurityKeys> {
 /// Questions of `ssh-keygen` appear in windows of this program.
 #[cfg(feature = "gui")]
 pub fn window_prompts() -> Result<Prompts> {
-    Ok(Prompts::Window(std::env::current_exe()?))
+    Ok(Prompts::Window(crate::program::path()?.to_owned()))
 }
 
 /// A part of a stored key whose secret is on a card.

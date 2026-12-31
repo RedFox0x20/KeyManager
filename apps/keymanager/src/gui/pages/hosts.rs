@@ -107,8 +107,8 @@ fn open_terminal(shared: &Shared, arguments: &[&str]) -> Result<(), String> {
     if !shared.may_open_windows {
         return Err("Opening a terminal is turned off here.".to_owned());
     }
-    let program = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut command = vec![program.into_os_string()];
+    let program = crate::program::path().map_err(|e| e.to_string())?;
+    let mut command = vec![program.as_os_str().to_owned()];
     command.extend(arguments.iter().map(OsString::from));
     km_platform::terminal::open(shared.settings.terminal.as_deref(), &command)
         .map_err(|e| e.to_string())

@@ -20,6 +20,7 @@ mod new_keys;
 mod outdated_pgp;
 mod own;
 mod pgp_import;
+mod program;
 mod prompt;
 mod rotation;
 mod signing_setup;
@@ -31,5 +32,6 @@ mod through_gnupg;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    program::remember();
     cli::run()
 }

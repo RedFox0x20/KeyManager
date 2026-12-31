@@ -22,7 +22,7 @@ use std::io::{IsTerminal, Write as _};
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -175,7 +175,7 @@ fn can_open_window() -> bool {
 }
 
 fn open_window(prompt: &Prompt) -> Result<Child> {
-    let mut child = Command::new(std::env::current_exe()?)
+    let mut child = crate::program::again()?
         .args(["agent", "ask"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -775,7 +775,7 @@ impl Approver for User {
 
     fn device_prompts(&self) -> Vec<(OsString, OsString)> {
         let nobody = || vec![("SSH_ASKPASS_REQUIRE".into(), "never".into())];
-        let (Some(place), Ok(program)) = (self.place(), std::env::current_exe()) else {
+        let (Some(place), Ok(program)) = (self.place(), crate::program::path()) else {
             return nobody();
         };
         let mut variables = vec![
@@ -1078,6 +1078,7 @@ mod wording_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn window_closes_when_its_question_is_taken_back() {
