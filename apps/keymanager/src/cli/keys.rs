@@ -20,7 +20,8 @@ use km_platform::tools::POST_QUANTUM_SSH_KEY;
 use km_ssh::authorized_keys::{self, Restrictions};
 use km_ssh::login::{Commands, Login};
 use km_ssh::rotation::{
-    Identity, KeyTest, Rotation, RotationError, Rotations, Step, remove_old_key, retire,
+    Identity, KeyTest, Rotation, RotationError, Rotations, Step, check_old_key_gone,
+    remove_old_key, retire,
 };
 use km_ssh::session::{Client, Outcome};
 use km_ssh::store::{KeyEntry, KeyStore, check_new_name};
@@ -44,7 +45,8 @@ pub enum Command {
     /// Replace an SSH key, on this computer and on your servers
     ///
     /// Asks before it connects to a server, and removes the old key there only
-    /// after a login with nothing but the new one. Run it again to continue.
+    /// after a login with nothing but the new one. A server is done once it no
+    /// longer accepts the old key. Run this again to continue.
     Rotate(Rotate),
     /// Show the SSH keys that are being replaced
     Rotations,
@@ -551,7 +553,10 @@ impl Work<'_> {
             let own = own.is_ok_and(|login| login.commands() == Commands::Allowed);
             let identity = own.then_some(identity);
             let login = self.log_in(&host, identity)?;
-            let result = login.map(|login| remove_old_key(&login, &self.rotation));
+            let result = login.map(|login| {
+                remove_old_key(&login, &self.rotation)?;
+                check_old_key_gone(&login, &self.client, &host, &self.rotation, &self.old)
+            });
             match result {
                 Some(Ok(())) => {
                     self.save(&host, Step::Finished)?;

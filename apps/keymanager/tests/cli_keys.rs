@@ -76,20 +76,22 @@ impl Drop for Server {
 }
 
 /// Starts a server on the loopback interface, whose sessions use a home
-/// directory of their own.
+/// directory of their own. The first value of a setting counts, so that `settings`
+/// can replace the usual ones. `DIR` in them stands for the test directory.
 fn serve(home: &Home, settings: &str) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
     let dir = home.0.path().display();
+    let settings = settings.replace("DIR", &dir.to_string());
     home.write(
         "sshd_config",
         &format!(
-            "Port {port}\nListenAddress 127.0.0.1\nPidFile none\nStrictModes no\nUsePAM no\n\
+            "{settings}\nPort {port}\nListenAddress 127.0.0.1\nPidFile none\nStrictModes no\nUsePAM no\n\
              PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitUserRC no\n\
              PerSourcePenalties no\nHostKey {dir}/host/ssh/host\n\
              AuthorizedKeysFile {dir}/remote/.ssh/authorized_keys\n\
-             ExposeAuthInfo yes\nForceCommand sh {dir}/session\n{settings}\n"
+             ExposeAuthInfo yes\nForceCommand sh {dir}/session\n"
         ),
     );
     // Sessions run as the developer's own account, so nothing may run in the
@@ -190,6 +192,108 @@ fn restrictions_of_the_old_key_are_carried_over() {
     assert_eq!(home.read(LIST), format!("{before}{options}{new}"));
     home.ok("keys rotate id --yes --finish");
     assert_eq!(home.read(LIST), format!("{admin}\n{options}{new}"));
+}
+
+const FINISH: &str = "keys rotate id --to next --no-passphrase --yes --finish";
+/// A second list, which only settings that we can read lead to.
+const TWO_LISTS: &str = "AuthorizedKeysFile DIR/remote/.ssh/authorized_keys DIR/remote/etc/keys";
+
+/// Checks that the old key was not given up, and returns the messages.
+fn old_key_stays(home: &Home) -> String {
+    let (code, messages) = home.fail(FINISH);
+    assert_eq!(code, 1, "{messages}");
+    assert!(home.file("ssh/id").exists(), "{messages}");
+    // The usual list was changed, so only this server is left to do.
+    let old = home.ok("ssh public id");
+    assert!(!home.read(LIST).contains(&old), "{messages}");
+    let state = home.ok("keys rotations");
+    assert!(state.contains("works with the new key"), "{state}");
+    messages
+}
+
+#[test]
+fn old_key_in_a_second_list_is_not_gone() {
+    if !have_recent_tools(&TOOLS) {
+        return;
+    }
+    // From another address the key would work, which asking the server cannot tell.
+    for options in ["", "from=\"192.0.2.1\"\t"] {
+        let (home, _server) = world_with(TWO_LISTS, "", &["id"]);
+        let dir = home.0.path().display().to_string();
+        let settings = TWO_LISTS.replace("DIR", &dir);
+        home.write("remote/etc/ssh/sshd_config", &settings);
+        let line = format!("{options}{}", home.ok("ssh public id"));
+        home.write("remote/etc/keys", &line);
+        let messages = old_key_stays(&home);
+        let expected = format!("still in {dir}/remote/etc/keys on the server");
+        assert!(messages.contains(&expected), "{messages}");
+
+        // Continues once the user has removed it.
+        home.write("remote/etc/keys", "");
+        home.ok("keys rotate id --yes --finish");
+        assert!(home.file("ssh/retired/id").exists());
+    }
+}
+
+#[test]
+fn old_key_that_the_server_still_accepts_is_not_gone() {
+    if !have_recent_tools(&TOOLS) {
+        return;
+    }
+    // Nothing on the server tells about the second list.
+    let (home, _server) = world_with(TWO_LISTS, "", &["id"]);
+    home.write("remote/etc/keys", &home.ok("ssh public id"));
+    let messages = old_key_stays(&home);
+    assert!(messages.contains("still accepts the old key"), "{messages}");
+    // A passphrase that nobody told us does not matter for the question.
+    let args = ["-q", "-p", "-P", "", "-N", "secret", "-f"];
+    let mut keygen = isolated("ssh-keygen", home.0.path());
+    let changed = keygen.args(args).arg(home.file("ssh/id")).status();
+    assert!(changed.unwrap().success());
+    let messages = old_key_stays(&home);
+    assert!(messages.contains("still accepts the old key"), "{messages}");
+}
+
+#[test]
+fn old_key_with_a_certificate_is_not_gone() {
+    if !have_recent_tools(&TOOLS) {
+        return;
+    }
+    let (home, _server) = world_with("TrustedUserCAKeys DIR/ssh/admin.pub", "", &["id"]);
+    let output = std::process::Command::new("id").arg("-un").output();
+    let me = String::from_utf8(output.unwrap().stdout).unwrap();
+    let args = format!("-q -s ssh/admin -I me -V +1h -n {} ssh/id.pub", me.trim());
+    let mut keygen = isolated("ssh-keygen", home.0.path());
+    let signed = keygen.args(args.split(' ')).status();
+    assert!(signed.unwrap().success());
+    let messages = old_key_stays(&home);
+    assert!(messages.contains("still accepts the old key"), "{messages}");
+    std::fs::remove_file(home.file("ssh/id-cert.pub")).unwrap();
+    home.ok("keys rotate id --yes --finish");
+}
+
+#[test]
+fn list_that_cannot_be_read_leaves_the_old_key_uncertain() {
+    use std::os::unix::fs::PermissionsExt as _;
+    if !have_recent_tools(&TOOLS) {
+        return;
+    }
+    let (home, _server) = world_with(TWO_LISTS, "", &["id"]);
+    let dir = home.0.path().display().to_string();
+    home.write(
+        "remote/etc/ssh/sshd_config",
+        &TWO_LISTS.replace("DIR", &dir),
+    );
+    home.write("remote/etc/keys", "");
+    let closed = std::fs::Permissions::from_mode(0o000);
+    std::fs::set_permissions(home.file("remote/etc/keys"), closed).unwrap();
+    if std::fs::read(home.file("remote/etc/keys")).is_ok() {
+        // An administrator can read everything.
+        return;
+    }
+    let messages = old_key_stays(&home);
+    assert!(messages.contains("not certain"), "{messages}");
+    assert!(messages.contains("--skip test"), "{messages}");
 }
 
 #[test]

@@ -5,15 +5,18 @@
 //! can continue later.
 
 use crate::agent_client::{self, AgentError};
+use crate::authority::certificate_path;
 use crate::authorized_keys::blob;
 use crate::config::{Document, EditError, Scope};
 use crate::login::{Login, path_option, try_login};
+use crate::server::Listed;
 use crate::session::{Client, Outcome, SessionError, TestReport, is_complete};
 use crate::store::{KeyEntry, StoreError, check_existing_name};
 use km_platform::fs::{Existing, WriteError, create_private_dir, private_temp_dir, write_private};
 use km_platform::tools::background_command;
 use serde::{Deserialize, Serialize};
-use ssh_key::PrivateKey;
+use ssh_key::{HashAlg, PrivateKey, PublicKey};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -101,6 +104,18 @@ pub enum RotationError {
     /// The remote command failed.
     #[error("the old key could not be removed: {0}")]
     Remove(String),
+    /// The server has further lists.
+    #[error("the old key is still in {0} on the server")]
+    StillListed(String),
+    /// The key is in none of the lists that we know of.
+    #[error(
+        "the server still accepts the old key, although it is no longer in the lists of keys that \
+         we can see there"
+    )]
+    StillAccepted,
+    /// Nobody knows whether the old key is gone.
+    #[error("it is not certain that the server no longer accepts the old key: {0}")]
+    Unclear(&'static str),
     /// `ssh-agent` does not work.
     #[error("cannot run ssh-agent: {0}")]
     Agent(String),
@@ -553,6 +568,81 @@ fn accepted_key(log: &str) -> Option<&str> {
         .find(|word| word.starts_with("SHA256:"))
 }
 
+/// What a server says when a key is offered to it, before anything is signed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Accepted,
+    Refused,
+    /// It never came to that, or the connection broke.
+    Unknown,
+}
+
+/// Finds the answer to a key in the messages of `ssh -v`. The key and a certificate
+/// for it are offered one after the other, with the same fingerprint.
+fn answer_to(log: &str, fingerprint: &str) -> Answer {
+    // Servers on the way come first.
+    let Some(start) = log.rfind("debug1: Remote protocol version ") else {
+        return Answer::Unknown;
+    };
+    // The kind of what was offered last, if it was this key.
+    let mut offered = None;
+    // Whether each kind was refused.
+    let mut refused = BTreeMap::new();
+    for line in log[start..].lines() {
+        if let Some(offer) = line.strip_prefix("debug1: Offering public key: ") {
+            let words: Vec<_> = offer.split_whitespace().collect();
+            let position = words.iter().position(|word| *word == fingerprint);
+            offered = position.map(|position| words[..position].last().copied());
+            if let Some(kind) = offered {
+                refused.entry(kind).or_insert(false);
+            }
+        } else if line.starts_with("debug1: Server accepts key: ") {
+            if offered.is_some() {
+                return Answer::Accepted;
+            }
+        } else if line.starts_with("debug1: Authentications that can continue: ")
+            && let Some(kind) = offered.take()
+        {
+            refused.insert(kind, true);
+        }
+    }
+    if !refused.is_empty() && refused.values().all(|refused| *refused) {
+        Answer::Refused
+    } else {
+        Answer::Unknown
+    }
+}
+
+/// Asks a server whether it accepts a key, without logging in with it. This needs
+/// only the public key, so no passphrase and no touch of a security key.
+fn offer(
+    client: &Client,
+    host: &str,
+    public_key: &str,
+    certificate: Option<&[u8]>,
+) -> Result<Answer, RotationError> {
+    let Ok(key) = PublicKey::from_openssh(public_key.trim()) else {
+        return Ok(Answer::Unknown);
+    };
+    let folder = private_temp_dir("km-").map_err(SessionError::Start)?;
+    let file = folder.path().join("key");
+    write_private(
+        &file.with_extension("pub"),
+        public_key.as_bytes(),
+        Existing::Keep,
+    )?;
+    if let Some(certificate) = certificate {
+        write_private(&certificate_path(&file), certificate, Existing::Keep)?;
+    }
+    let identity = Identity {
+        file,
+        fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+        agent: None,
+    };
+    let (_, log) = identity.log_in_alone(client, host)?;
+    Ok(answer_to(&log, &identity.fingerprint))
+}
+
 impl Identity {
     /// Prepares a key. `unlocked` is needed when its file has a passphrase; it
     /// goes to an agent that nobody else knows and that ends with this value.
@@ -591,6 +681,23 @@ impl Identity {
     /// # Errors
     /// Fails when the host name is not usable or OpenSSH cannot be started.
     pub fn test(&self, client: &Client, host: &str) -> Result<KeyTest, RotationError> {
+        let (code, log) = self.log_in_alone(client, host)?;
+        let report = TestReport::parse(code, &log);
+        // The configuration may name more keys, and those are tried later.
+        let own = accepted_key(&log) == Some(self.fingerprint.as_str());
+        Ok(KeyTest {
+            works: own && report.outcome == Outcome::Success,
+            report,
+        })
+    }
+
+    /// Logs in and out, over a connection of its own. Returns the exit code and
+    /// the messages of `ssh`.
+    fn log_in_alone(
+        &self,
+        client: &Client,
+        host: &str,
+    ) -> Result<(Option<i32>, String), RotationError> {
         let mut command = background_command("ssh");
         command.args(["-T", "-v", "-N"]);
         let more = [
@@ -604,14 +711,7 @@ impl Identity {
             command.arg("-o").arg(option);
         }
         command.args(client.arguments(host)?);
-        let (code, log) = try_login(&mut command).map_err(SessionError::Start)?;
-        let report = TestReport::parse(code, &log);
-        // The configuration may name more keys, and those are tried later.
-        let own = accepted_key(&log) == Some(self.fingerprint.as_str());
-        Ok(KeyTest {
-            works: own && report.outcome == Outcome::Success,
-            report,
-        })
+        Ok(try_login(&mut command).map_err(SessionError::Start)?)
     }
 
     /// Opens a connection with this key. The configuration may name more keys,
@@ -634,6 +734,41 @@ pub fn remove_old_key(login: &Login, rotation: &Rotation) -> Result<(), Rotation
     let input = format!("{}\n{}\n", blob(old), blob(new));
     let result = login.run(REMOVE_KEY, &input)?;
     check_removal(result.code, &result.output, &result.messages)
+}
+
+/// Makes sure that a server no longer accepts the old key, after
+/// [`remove_old_key`]. Other lists can have it too, some of which only the server
+/// knows, and a line can allow it from another computer than this one. So this looks
+/// into all lists that can be found, and offers the key to the server once more.
+///
+/// # Errors
+/// Fails unless both say that the key is gone.
+pub fn check_old_key_gone(
+    login: &Login,
+    client: &Client,
+    host: &str,
+    rotation: &Rotation,
+    old: &KeyEntry,
+) -> Result<(), RotationError> {
+    let public_key = &rotation.old_public_key;
+    let listed = match login.account()? {
+        Some(account) => login.listed(&account, public_key)?,
+        None => Listed::Unknown,
+    };
+    if let Listed::In(files) = listed {
+        return Err(RotationError::StillListed(files.join(" and ")));
+    }
+    let certificate = std::fs::read(certificate_path(&old.path)).ok();
+    match offer(client, host, public_key, certificate.as_deref())? {
+        Answer::Accepted => Err(RotationError::StillAccepted),
+        Answer::Unknown => Err(RotationError::Unclear(
+            "it gave no clear answer when the key was offered",
+        )),
+        Answer::Refused if listed == Listed::Unknown => Err(RotationError::Unclear(
+            "not all lists of keys there could be read",
+        )),
+        Answer::Refused => Ok(()),
+    }
 }
 
 /// Judges the end of [`REMOVE_KEY`]. Something else can end in the same way, but
@@ -834,6 +969,54 @@ mod tests {
                    debug1: Server accepts key: /k/a b ED25519 SHA256:bbb explicit agent\n";
         assert_eq!(accepted_key(log), Some("SHA256:bbb"));
         assert_eq!(accepted_key("Permission denied"), None);
+    }
+
+    #[test]
+    fn only_a_clear_answer_to_a_key_counts() {
+        const START: &str = "debug1: Remote protocol version 2.0\n";
+        const NEXT: &str = "debug1: Authentications that can continue: publickey\n";
+        let offer = |what: &str| format!("debug1: Offering public key: /k/a b {what} explicit\n");
+        let accept = |what: &str| format!("debug1: Server accepts key: /k/a b {what} explicit\n");
+        let (old, new) = (offer("ED25519 SHA256:old"), offer("ED25519 SHA256:new"));
+        let certificate = offer("ED25519-CERT SHA256:old");
+        let answer = |parts: &[&str]| answer_to(&parts.concat(), "SHA256:old");
+        assert_eq!(answer(&[START, NEXT, &old, NEXT]), Answer::Refused);
+        let accepted = accept("ED25519 SHA256:old");
+        // Without its passphrase, the login goes on with other keys.
+        let next = accept("ED25519 SHA256:new");
+        for log in [
+            [START, &old, &accepted, "", "", "", ""],
+            [START, &old, &accepted, &new, &next, "", ""],
+            [START, &certificate, NEXT, &old, &accepted, "", ""],
+            [
+                START,
+                &old,
+                "debug1: Server accepts key: pkalg x\n",
+                "",
+                "",
+                "",
+                "",
+            ],
+        ] {
+            assert_eq!(answer(&log), Answer::Accepted, "{log:?}");
+        }
+        for log in [
+            ["", "", "", "", "", ""],
+            [START, NEXT, "", "", "", ""],
+            [START, NEXT, &old, "", "", ""],
+            // OpenSSH had no way to sign with this key, and went on.
+            [START, NEXT, &old, &new, NEXT, ""],
+            [START, NEXT, &new, &next, "", ""],
+            [START, &certificate, NEXT, &old, "", ""],
+            // The answer of a server on the way.
+            [START, &old, NEXT, START, "", ""],
+        ] {
+            assert_eq!(answer(&log), Answer::Unknown, "{log:?}");
+        }
+        assert_eq!(
+            answer(&[START, &old, NEXT, START, &old, NEXT]),
+            Answer::Refused
+        );
     }
 
     #[test]

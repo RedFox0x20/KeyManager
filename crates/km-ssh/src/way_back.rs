@@ -122,12 +122,18 @@ impl Login {
 
 /// Whether a line of a list of keys lets this key log in, with or without
 /// options. An authority signs certificates, but cannot log in itself.
+pub(crate) fn has_key(line: &str, key: &PublicKey) -> bool {
+    options_for(line, key).is_some_and(|options| !is_authority(options))
+}
+
+/// The options in front of this key, or `None` if the line is about something
+/// else. Without options, the text is empty.
 ///
 /// Like OpenSSH, this allows any number of spaces and tabs between the parts.
-pub(crate) fn has_key(line: &str, key: &PublicKey) -> bool {
+pub(crate) fn options_for<'a>(line: &'a str, key: &PublicKey) -> Option<&'a str> {
     let line = line.trim();
     if line.starts_with('#') {
-        return false;
+        return None;
     }
     let is_key = |text: &str| {
         let mut words = text.split_whitespace();
@@ -137,11 +143,11 @@ pub(crate) fn has_key(line: &str, key: &PublicKey) -> bool {
         PublicKey::from_openssh(&format!("{kind} {data}"))
             .is_ok_and(|found| found.key_data() == key.key_data())
     };
-    is_key(line)
-        || end_of_options(line).is_some_and(|end| {
-            let (options, rest) = line.split_at(end);
-            !is_authority(options) && is_key(rest)
-        })
+    if is_key(line) {
+        return Some("");
+    }
+    let (options, rest) = line.split_at(end_of_options(line)?);
+    is_key(rest).then_some(options)
 }
 
 /// Adds a public key to a list of authorized keys on this computer. Returns
