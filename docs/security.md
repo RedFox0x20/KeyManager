@@ -114,11 +114,12 @@ as an administrator, can thereby vouch for certificates here too. You can
 | System | How |
 |---|---|
 | Linux | automatic tests of everything, with the programs that it works together with |
-| macOS | some automatic tests, and a person tried the program |
+| macOS | some automatic tests, and a person tried earlier builds |
 | Windows | some automatic tests, and virtual machines. Nobody used it on a real computer |
 
 Forgetting keys when the screen is locked counts as untested on macOS and Windows.
-Security keys and cards were only [simulated](hardware-test.md).
+Security keys and cards were only [simulated](hardware-test.md). The packages for Linux were not
+installed on real systems. The [test plan](test-plan.md) lists what to try by hand.
 
 ## Report a problem
 

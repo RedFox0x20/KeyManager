@@ -23,6 +23,26 @@ pub struct Paths {
     relocated: bool,
 }
 
+/// The pipe of the agent. With a `place` of its own, a copy of the program does not
+/// use the agent for the usual files.
+fn pipe(user: &str, place: Option<&Path>) -> PathBuf {
+    let mut name = format!(r"\\.\pipe\keymanager-agent-{user}");
+    if let Some(place) = place {
+        let place = std::path::absolute(place).unwrap_or_else(|_| place.to_owned());
+        // Windows does not tell capital letters apart. Going through the parts leaves
+        // out a separator at the end.
+        let place: PathBuf = place.components().collect();
+        let place = place.to_string_lossy().to_lowercase();
+        // FNV-1a. Later versions have to find the same name, which the hash of the
+        // standard library does not promise. Nothing depends on it being hard to guess.
+        let hash = place.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+        });
+        name = format!("{name}-{hash:016x}");
+    }
+    name.into()
+}
+
 impl Paths {
     /// Standard locations for the current user.
     ///
@@ -162,7 +182,8 @@ impl Paths {
         if cfg!(windows) {
             // Pipes have names of their own, which all users share.
             let user = std::env::var("USERNAME").unwrap_or_default();
-            return PathBuf::from(format!(r"\\.\pipe\keymanager-agent-{user}"));
+            let place = self.relocated.then_some(self.home.as_path());
+            return pipe(&user, place);
         }
         self.runtime.join("agent.sock")
     }
@@ -188,5 +209,24 @@ impl Paths {
             .chain([&self.config])
             .map(|directory| directory.join("defaults.toml"))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_place_has_a_pipe_of_its_own() {
+        let name = |place: Option<&str>| pipe("me", place.map(Path::new));
+        assert_eq!(name(None), Path::new(r"\\.\pipe\keymanager-agent-me"));
+        // Another version of the program has to find this one.
+        #[cfg(unix)]
+        assert_eq!(
+            name(Some("/portable")),
+            Path::new(r"\\.\pipe\keymanager-agent-me-a0e8134bca3fa169")
+        );
+        assert_eq!(name(Some("/portable/")), name(Some("/Portable")));
+        assert_ne!(name(Some("/portable")), name(Some("/other")));
     }
 }

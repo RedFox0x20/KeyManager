@@ -1,6 +1,7 @@
 //! `keymanager ssh`: keys, agent, hosts and configuration.
 
 use super::host_keys::{self, KnownRow};
+use super::message::Target;
 use super::output::{Output, lines};
 use super::passphrase::{self, Source};
 use super::rows::{OldRow, known, outdated};
@@ -18,6 +19,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use km_core::algorithm::SshAlgorithm;
 use km_core::outdated::Outdated;
 use km_core::settings::Settings;
+use km_platform::fs::Access;
 use km_platform::paths::Paths;
 use km_ssh::config::{Document, Scope, to_home_manager};
 use km_ssh::config_file::{self, ConfigFile};
@@ -79,7 +81,11 @@ pub enum Command {
     /// Delete a key with its certificate
     Delete { name: String },
     /// Print the public key
-    Export { name: String },
+    Export {
+        name: String,
+        #[command(flatten)]
+        target: Target,
+    },
     /// Manage the keys held by the running SSH agent
     #[command(subcommand)]
     Agent(Agent),
@@ -482,8 +488,9 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             cx.confirm(&question)?;
             cx.message(&delete_key(&cx.paths, &key)?);
         }
-        Command::Export { name } => {
-            out.text(&format!("{}\n", keys.get(name)?.public_key))?;
+        Command::Export { name, target } => {
+            let text = format!("{}\n", keys.get(name)?.public_key);
+            target.export(text.as_bytes(), Access::Default, cx, || out.text(&text))?;
         }
         Command::Agent(command) => agent(command, &keys, cx)?,
         Command::Host(command) => return host(command, &keys, cx),

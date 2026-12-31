@@ -287,6 +287,25 @@ impl Target {
         Ok(())
     }
 
+    /// Writes something that is printed unless the user chose a file.
+    pub(super) fn export(
+        &self,
+        data: &[u8],
+        access: Access,
+        cx: &Context,
+        print: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        match self.output.as_deref().filter(|path| !is_stream(path)) {
+            None => print(),
+            Some(path) => {
+                write_file(path, self.force, access, |output| {
+                    Ok(output.write_all(data)?)
+                })?;
+                cx.out.file(path)
+            }
+        }
+    }
+
     /// Writes the result of `write` once it is complete.
     pub(super) fn write<T>(
         &self,

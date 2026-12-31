@@ -19,7 +19,9 @@ Your computer is broken or gone, and you have a [backup](backup.md). If someone 
    - signing in git, with `keymanager git setup`
    - keys that only GnuPG had, from your backup of GnuPG
 5. Run `keymanager keys health`, and log in to a server with `keymanager ssh host test server`.
-6. Make a new backup.
+6. If your home folder has another name than before, correct full paths in `~/.ssh/config`. Relative
+   ones and those with `~` are right.
+7. Make a new backup.
 
 If files are in the way, nothing is restored, and the program names them. `--force` replaces them.
 Private keys that it replaces are kept as copies.
@@ -57,7 +59,7 @@ replace the keys, the most important ones first. The names below are examples.
    checks them. Then issue new ones:
 
        keymanager cert revoke web --reason key-compromise
-       keymanager cert crl home > home.crl
+       keymanager cert crl home --output home.crl
        keymanager cert issue web --replace
 
    If the key of the authority itself was on the laptop, create a new authority. Every device that

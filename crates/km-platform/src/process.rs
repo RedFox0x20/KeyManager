@@ -79,15 +79,41 @@ pub fn can_be_swapped() -> bool {
 
 #[cfg(target_os = "linux")]
 mod swap {
-    use std::fs::read_to_string;
+    use std::fs::{read_link, read_to_string};
+    use std::os::unix::fs::MetadataExt as _;
     use std::path::Path;
 
     /// Whether some swap space would keep data as it is.
     pub fn is_open() -> bool {
         let list = read_to_string("/proc/swaps").unwrap_or_default();
-        devices(&list).any(|device| {
-            let name = device.strip_prefix("/dev/").unwrap_or_default();
-            !is_encrypted(Path::new("/sys/class/block"), name, DEPTH)
+        devices(&list).any(|place| {
+            let name = match place.strip_prefix("/dev/") {
+                Some(name) => name.to_owned(),
+                None => disk_of(&unescape(place)).unwrap_or_default(),
+            };
+            !is_encrypted(Path::new("/sys/class/block"), &name, DEPTH)
+        })
+    }
+
+    /// The device with the file system of a swap file. Some file systems, such as
+    /// btrfs, do not tell.
+    fn disk_of(file: &str) -> Option<String> {
+        let device = std::fs::metadata(file).ok()?.dev();
+        let (major, minor) = (rustix::fs::major(device), rustix::fs::minor(device));
+        let link = read_link(format!("/sys/dev/block/{major}:{minor}")).ok()?;
+        Some(link.file_name()?.to_str()?.to_owned())
+    }
+
+    /// The kernel writes white space and backslashes in paths as octal numbers.
+    pub fn unescape(path: &str) -> String {
+        let codes = [
+            ("\\040", " "),
+            ("\\011", "\t"),
+            ("\\012", "\n"),
+            ("\\134", "\\"),
+        ];
+        codes.iter().fold(path.to_owned(), |path, (code, text)| {
+            path.replace(code, text)
         })
     }
 
@@ -99,7 +125,7 @@ mod swap {
     pub fn is_encrypted(devices: &Path, name: &str, depth: u8) -> bool {
         // These only check the data.
         const CHECKS: [&str; 3] = ["CRYPT-VERITY", "CRYPT-INTEGRITY", "CRYPT-SUBDEV"];
-        // A swap file is not a device.
+        // Such a name is not one of a device.
         if name.is_empty() || name.contains('/') {
             return false;
         }
@@ -124,7 +150,7 @@ mod swap {
             })
     }
 
-    /// The swap spaces on a disk.
+    /// The swap spaces on a disk, which are devices or files.
     pub fn devices(list: &str) -> impl Iterator<Item = &str> {
         let names = list.lines().skip(1);
         let names = names.filter_map(|line| line.split_whitespace().next());
@@ -166,7 +192,7 @@ mod swap {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::swap::{DEPTH, devices, is_encrypted, locked};
+    use super::swap::{DEPTH, devices, is_encrypted, locked, unescape};
 
     #[test]
     fn volumes_on_an_encrypted_disk_are_encrypted() {
@@ -201,6 +227,11 @@ mod tests {
                     /dev/zram0 partition 16377340 3240084 5\n\
                     /dev/dm-1 partition 36036724 0 -1\n";
         assert_eq!(devices(list).collect::<Vec<_>>(), ["/dev/dm-1"]);
+    }
+
+    #[test]
+    fn swap_file_can_have_an_unusual_name() {
+        assert_eq!(unescape(r"/my\040swap\134file"), r"/my swap\file");
     }
 
     #[test]

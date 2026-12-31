@@ -26,6 +26,10 @@ installed, a list of all components (SBOM, in the format of CycloneDX).
 On Windows, the start menu opens `keymanager-window.exe`, which starts `keymanager.exe`
 without a console. Use `keymanager.exe` on the command line.
 
+On macOS, the command is inside the application. This line in `~/.zshrc` makes the terminal find it:
+
+    export PATH="/Applications/Key Manager.app/Contents/MacOS:$PATH"
+
 The programs for macOS and Windows are not signed by a known publisher, so the system warns when
 you open them. [What was tested](security.md#what-was-tested) says how far each system was tried.
 

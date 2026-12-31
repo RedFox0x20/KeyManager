@@ -44,6 +44,7 @@ pub enum Command {
     /// It keeps unlocked keys in memory only, and runs until `stop` or until
     /// the computer is turned off. Prints the same shell command as `env`, so
     /// the start file of a shell can contain `eval "$(keymanager agent start)"`.
+    /// In `PowerShell`, add `keymanager agent env | Invoke-Expression`.
     Start,
     /// Run the agent in the foreground, for service managers
     ///
@@ -540,12 +541,18 @@ struct EnvRow<'a> {
 
 /// Prints how SSH programs find the agent.
 fn print_env(socket: &Path, cx: &Context) -> Result<()> {
-    // Understood by fish as well as by POSIX shells.
-    let text = format!(
-        "export SSH_AUTH_SOCK={}\n",
-        shell_quote(&socket.display().to_string())
-    );
+    let text = environment(&socket.display().to_string(), cfg!(windows));
     cx.out.print(EnvRow { socket }, &text)
+}
+
+fn environment(socket: &str, for_power_shell: bool) -> String {
+    if for_power_shell {
+        // Two quotation marks stand for one in the text.
+        format!("$env:SSH_AUTH_SOCK = '{}'\n", socket.replace('\'', "''"))
+    } else {
+        // Understood by fish as well as by POSIX shells.
+        format!("export SSH_AUTH_SOCK={}\n", shell_quote(socket))
+    }
 }
 
 /// Runs the agent until it is stopped.
@@ -743,6 +750,17 @@ fn wait_for_questions(socket: &Path, terminal: &Path, cx: &Context) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_shell_gets_a_command_that_it_understands() {
+        let pipe = r"\\.\pipe\keymanager-agent-O'Neil";
+        let text = "$env:SSH_AUTH_SOCK = '\\\\.\\pipe\\keymanager-agent-O''Neil'\n";
+        assert_eq!(environment(pipe, true), text);
+        assert_eq!(
+            environment("/run/a", false),
+            "export SSH_AUTH_SOCK='/run/a'\n"
+        );
+    }
 
     #[test]
     fn approval_is_a_word_or_a_time() {

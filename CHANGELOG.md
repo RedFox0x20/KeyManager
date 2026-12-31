@@ -46,6 +46,8 @@ All changes that users can notice. The format is that of
 - `smime decrypt --ca` and `--crl` check the signer inside the message with these files.
 - Documentation: how to check a download, update and remove the program, what to do after a loss or
   theft, and how to check a commit of a colleague. `SECURITY.md` says how to report a weakness.
+- `ssh export`, `pgp export`, `cert export` and `cert crl` write into a file with `--output`.
+- Plans for [testing by hand](docs/test-plan.md) on Linux, macOS and Windows.
 
 ### Changed
 
@@ -101,7 +103,10 @@ All changes that users can notice. The format is that of
 - Error messages name the option that helps.
 - `keymanager agent run &` no longer stops at a question.
 - `--passphrase-fd` works with sockets.
-- Encrypted swap below LVM is recognised.
+- Encrypted swap below LVM is recognised, and so are swap files on most encrypted file systems.
+- Windows: `agent start` and `agent env` print a command for PowerShell, and a copy of the program
+  with its own `KEYMANAGER_HOME` has an agent of its own.
+- Window: it no longer offers to take dropped files on Wayland, where that does not work.
 - `git setup` works in an AppImage, or says what is missing.
 - "Allow for git" uses the list of signers that git reads.
 - `km-gpg` and `km-gpgsm` accept pipes as files, and sockets for `--status-fd`.

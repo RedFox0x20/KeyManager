@@ -1,6 +1,6 @@
 //! `keymanager pgp`: OpenPGP keys and their exchange with GnuPG.
 
-use super::message::{open, warn};
+use super::message::{Target, open, warn};
 use super::output::{Output, lines};
 use super::passphrase::{self, Source};
 use super::rows::{OldRow, outdated};
@@ -19,6 +19,7 @@ use km_pgp::edit;
 use km_pgp::gnupg::Gnupg;
 use km_pgp::info::{Status, now};
 use km_pgp::store::{Import, Imported, KeyEntry, KeyStore, SecretPart};
+use km_platform::fs::Access;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -54,6 +55,8 @@ pub enum Command {
         /// Print the subkeys that log in, as lines for `authorized_keys`
         #[arg(long, conflicts_with = "secret")]
         ssh: bool,
+        #[command(flatten)]
+        target: Target,
     },
     /// Change, add or remove the passphrase of a key
     Passwd {
@@ -483,20 +486,26 @@ fn tell_gnupg(key: &KeyEntry, cx: &Context) {
     let _ = (key, cx);
 }
 
-fn export(key: &str, secret: bool, ssh: bool, keys: &KeyStore, cx: &Context) -> Result<()> {
+fn export(
+    key: &str,
+    [secret, ssh]: [bool; 2],
+    target: &Target,
+    keys: &KeyStore,
+    cx: &Context,
+) -> Result<()> {
     let id = keys.find(key)?.info.fingerprint;
-    if ssh {
-        let text = keys.export_login(&id)?;
-        cx.out.text(&text)?;
-    } else if secret {
+    if secret {
         let text = keys.export_secret(&id)?;
+        let text = text.expose_secret();
         record(&cx.paths, "Exported a secret OpenPGP key", &id);
-        cx.out.text(text.expose_secret())?;
-    } else {
-        let text = keys.export_public(&id)?;
-        cx.out.text(&text)?;
+        return target.export(text.as_bytes(), Access::Private, cx, || cx.out.text(text));
     }
-    Ok(())
+    let text = if ssh {
+        keys.export_login(&id)?
+    } else {
+        keys.export_public(&id)?
+    };
+    target.export(text.as_bytes(), Access::Default, cx, || cx.out.text(&text))
 }
 
 /// Asks for the new passphrase only after the current one.
@@ -593,7 +602,12 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             record(&cx.paths, "Confirmed an own OpenPGP key", key.info.name());
             show(&key)?;
         }
-        Command::Export { key, secret, ssh } => export(key, *secret, *ssh, &keys, cx)?,
+        Command::Export {
+            key,
+            secret,
+            ssh,
+            target,
+        } => export(key, [*secret, *ssh], target, &keys, cx)?,
         Command::Passwd { key, source, new } => {
             change_passphrase(key, source, || new.read(cx.batch), &keys, cx)?;
         }

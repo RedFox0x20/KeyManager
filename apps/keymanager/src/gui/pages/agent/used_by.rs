@@ -24,7 +24,11 @@ use km_agent::client::Status;
 use km_ssh::agent_client;
 use std::path::Path;
 
+#[cfg(not(windows))]
 const FOR_SHELL: &str = "eval \"$(keymanager agent start)\"";
+#[cfg(windows)]
+const FOR_SHELL: &str = "keymanager agent start | Out-Null\n\
+                         keymanager agent env | Invoke-Expression";
 
 /// Name of a program, and in a few words how it stands with our agent.
 fn state(ui: &mut Ui, name: &str, tone: Tone, text: &str) {
@@ -110,7 +114,7 @@ impl Agent {
         if self.shows_command {
             description(
                 ui,
-                "Add this line to the start file of your shell. It also starts the agent if \
+                "Add this to the start file of your shell. It also starts the agent if \
                  necessary. Git needs it only for SSH keys, and finds OpenPGP keys by itself.",
             );
             commands(ui, "Use this agent for SSH", FOR_SHELL, shared);

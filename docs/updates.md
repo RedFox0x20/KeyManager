@@ -32,6 +32,7 @@ can write a list too.
        keymanager agent stop && keymanager agent start
 
    If systemd starts it, use `systemctl --user restart keymanager-agent.service`.
+   On Windows, enter the two commands one after the other, and stop the agent before you install.
 4. Close the window and open it again.
 
 The agent then asks for your passphrases once more.

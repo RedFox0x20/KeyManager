@@ -66,7 +66,7 @@ and has the options for NixOS and home-manager.
     keymanager --json ssh list
 
 `keymanager help` lists all commands. In the graphical interface, Ctrl+K finds every page and
-action, F1 shows the shortcuts, and files can be dropped onto the window.
+action, F1 shows the shortcuts, and files can be dropped onto the window (on Linux only with X11).
 
 In scripts, add `--batch` so that a missing value is an error instead of a
 question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
@@ -162,10 +162,10 @@ Every area below was tested on Linux. The tests compare the results with other p
 | Recovery shares | nothing else; only our own tests |
 | Security keys and smart cards | simulated devices and OpenSSH |
 
-Not tested yet:
+Not tested yet. The [test plan](docs/test-plan.md) says how to try it by hand:
 
 - Windows on a real computer. It only had automatic tests, and was tried in virtual machines. On
-  macOS, a person tried the program.
+  macOS, a person tried earlier builds.
 - Forgetting keys when the screen is locked, on macOS and Windows.
 - Real security keys and smart cards. [This list](docs/hardware-test.md) says what to try.
 - Logging in from a server to this computer after `--both-ways`. Only the exchange of the keys

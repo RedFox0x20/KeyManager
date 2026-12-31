@@ -74,7 +74,16 @@ pub fn can_open_window() -> bool {
 }
 
 fn has_display() -> bool {
-    ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+    is_any_set(&["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"])
+}
+
+/// Whether files can be dropped on the window. The library for windows has no support
+/// for that on Wayland, which it prefers to X11.
+pub fn takes_dropped_files() -> bool {
+    !cfg!(target_os = "linux") || !is_any_set(&["WAYLAND_DISPLAY", "WAYLAND_SOCKET"])
+}
+
+fn is_any_set(names: &[&str]) -> bool {
+    let mut values = names.iter().filter_map(std::env::var_os);
+    values.any(|value| !value.is_empty())
 }

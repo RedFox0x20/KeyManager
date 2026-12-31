@@ -23,7 +23,8 @@ You can hide a card of the dashboard. *Show hidden cards* brings it back.
 - `F1` or `?` lists the shortcuts. Enter confirms a dialog, unless it deletes something, and Escape
   closes it.
 - Drop a file on the window to see what can be done with it. The program recognises
-  keys, signatures, certificates and encrypted files by their contents.
+  keys, signatures, certificates and encrypted files by their contents. On Linux, this works only
+  with X11, not with Wayland.
 
 ## Which algorithm?
 
