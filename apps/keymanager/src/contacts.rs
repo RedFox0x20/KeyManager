@@ -52,6 +52,8 @@ pub struct Candidate {
     /// Name on the key, if there is one.
     pub name: Option<String>,
     pub address: Option<String>,
+    /// All names on the key. Anyone can put the name of someone else after the first.
+    names: Vec<String>,
     pub algorithm: Option<String>,
     pub strength: Option<Strength>,
     /// Why the key cannot be used, if that is so.
@@ -84,6 +86,7 @@ impl Candidate {
             key: ContactKey::open_pgp(&info.fingerprint, source),
             address: address.map(str::to_owned),
             name,
+            names: info.user_ids.iter().map(|user| user.name.clone()).collect(),
             algorithm: Some(info.algorithm.clone()),
             strength: info.strength,
             problem,
@@ -96,6 +99,7 @@ impl Candidate {
         Ok(Self {
             key: ContactKey::ssh(&info.public_key, source)?,
             address: certificate::address(&info.comment).map(str::to_owned),
+            names: vec![info.comment.clone()],
             name: (!info.comment.is_empty()).then_some(info.comment),
             algorithm: Some(info.algorithm),
             strength: info.strength,
@@ -118,6 +122,7 @@ impl Candidate {
             key: ContactKey::age(recipient, source)?,
             name: None,
             address: None,
+            names: Vec::new(),
             algorithm: None,
             strength,
             problem: None,
@@ -232,7 +237,7 @@ pub enum Notice {
 }
 
 /// Compares a key with what is known about the person. `name` is the contact it
-/// would be added to; the address on the key also counts.
+/// would be added to; all names and addresses on the key also count.
 pub fn compare(book: &Book, name: Option<&str>, candidate: &Candidate) -> Option<Notice> {
     let notice = compare_known(book, name, candidate);
     let Some(subkey) = &candidate.subkey else {
@@ -261,9 +266,15 @@ fn compare_known(book: &Book, name: Option<&str>, candidate: &Candidate) -> Opti
         });
     }
     let named = name.and_then(|name| book.named(name));
-    let address = candidate.address.as_deref();
-    let addressed = address.and_then(|address| book.with_address(address));
-    let mut people = named.into_iter().chain(addressed);
+    let on_key = candidate.names.iter().flat_map(|text| {
+        let address = certificate::address(text);
+        let name = text.split('<').next().unwrap_or_default();
+        [
+            address.and_then(|address| book.with_address(address)),
+            book.named(name),
+        ]
+    });
+    let mut people = named.into_iter().chain(on_key.flatten());
     people.find_map(|person| changed(person, key))
 }
 
@@ -656,6 +667,48 @@ mod tests {
         assert!(found[0].contains("Anna already has"), "{found:?}");
         let found = warnings(&book, "Ben", &read(&ssh_line("ben@x.org")));
         assert_eq!(found, [] as [String; 0]);
+    }
+
+    #[test]
+    fn every_name_on_a_key_is_compared() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let theirs = KeyStore::new(dir.path().join("theirs"));
+        let make = |name: &str| {
+            let profile = km_core::algorithm::PgpProfile::GnupgCompatible;
+            theirs.generate(profile, name, None, None).unwrap()
+        };
+        let read = |id: &str| {
+            let text = theirs.export_public(id).unwrap();
+            read_candidates(text.as_bytes(), "file").unwrap()
+        };
+        let anna = make("Anna <anna@x.org>").info.fingerprint;
+        add(&paths, "Anna Berg", &[], &read(&anna), &[]).unwrap();
+        add(
+            &paths,
+            "Carl",
+            &[],
+            &read(&make("Carl").info.fingerprint),
+            &[],
+        )
+        .unwrap();
+        let book = open_book(&paths).unwrap();
+        for (second, owner) in [("A <ANNA@x.org>", "Anna Berg"), ("carl <c@y.org>", "Carl")] {
+            let id = make("Mallory <mallory@y.org>").info.fingerprint;
+            let found = warnings(&book, "Mallory", &read(&id));
+            assert_eq!(found, [] as [String; 0]);
+            theirs
+                .edit(&id, None, |key, password| {
+                    km_pgp::edit::add_user_id(key, password, second)
+                })
+                .unwrap();
+            let found = warnings(&book, "Mallory", &read(&id));
+            assert_eq!(found.len(), 1, "{second}");
+            assert!(
+                found[0].contains(&format!("{owner} already has")),
+                "{found:?}"
+            );
+        }
     }
 
     #[test]
