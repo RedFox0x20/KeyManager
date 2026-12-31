@@ -398,9 +398,18 @@ fn read_point(data: &Sexp) -> Option<Encrypted> {
     }))
 }
 
+/// The line with its end. Written at once, so that no line waits for the rest of it.
+/// This can be a passphrase or the key of a message.
+fn whole(line: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut whole = Zeroizing::new(Vec::with_capacity(line.len() + 1));
+    whole.extend_from_slice(line);
+    whole.push(b'\n');
+    whole
+}
+
 impl Client {
     async fn say(&mut self, line: &[u8]) -> io::Result<()> {
-        self.output.write_all(&[line, b"\n"].concat()).await
+        self.output.write_all(&whole(line)).await
     }
 
     async fn refuse(&mut self, reason: Refusal) -> io::Result<()> {
@@ -415,11 +424,19 @@ impl Client {
     }
 
     /// The next line of the real agent. Ends the connection when the program is
-    /// gone, so that no question for it stays open.
-    async fn hear(&mut self) -> io::Result<Vec<u8>> {
+    /// gone, so that no question for it stays open. A line that can be `secret`
+    /// leaves nothing behind, but takes longer to read.
+    async fn hear(&mut self, secret: bool) -> io::Result<Zeroizing<Vec<u8>>> {
         let gone = || io::Error::from(io::ErrorKind::UnexpectedEof);
         let upstream = self.upstream.as_mut().ok_or_else(gone)?;
-        let mut line = std::pin::pin!(read_line(&mut upstream.input));
+        let input = &mut upstream.input;
+        let mut line = std::pin::pin!(async {
+            if secret {
+                read_secret_line(input).await
+            } else {
+                Ok(read_line(input).await?.map(Zeroizing::new))
+            }
+        });
         let mut watching = true;
         loop {
             tokio::select! {
@@ -436,12 +453,7 @@ impl Client {
 
     async fn tell(&mut self, line: &[u8]) -> io::Result<()> {
         let upstream = self.upstream.as_mut().ok_or(io::ErrorKind::NotConnected)?;
-        // Written at once, so that no line waits for the rest of it. This can be a
-        // passphrase.
-        let mut whole = Zeroizing::new(Vec::with_capacity(line.len() + 1));
-        whole.extend_from_slice(line);
-        whole.push(b'\n');
-        upstream.output.write_all(&whole).await
+        upstream.output.write_all(&whole(line)).await
     }
 
     fn is_locked(&self) -> bool {
@@ -450,7 +462,7 @@ impl Client {
 
     /// Lets the real agent do it. Returns its last line, which is not passed on,
     /// and the lines before if `keep` is set.
-    async fn ask_real(&mut self, line: &[u8], keep: bool) -> io::Result<Vec<Vec<u8>>> {
+    async fn ask_real(&mut self, line: &[u8], keep: bool) -> io::Result<Vec<Zeroizing<Vec<u8>>>> {
         let (command, arguments) = split(line);
         let refusal = refuse_locked(&command, &arguments);
         // If our agent is locked in the meantime, the connection ends, which also
@@ -460,17 +472,22 @@ impl Client {
             _ => Ok(()),
         };
         check(self)?;
+        // The other commands do not tell anything about a message.
+        let secret = !matches!(
+            &command[..],
+            "OPTION" | "RESET" | "NOP" | "GETINFO" | "HAVEKEY" | "KEYINFO" | "READKEY" | "LEARN"
+        );
         self.tell(line).await?;
         let mut kept = Vec::new();
         loop {
-            let answer = self.hear().await?;
+            let answer = self.hear(secret).await?;
             check(self)?;
             if answer.starts_with(b"INQUIRE ") {
                 self.say(&answer).await?;
                 loop {
                     let gone = io::ErrorKind::UnexpectedEof;
                     // Anything else can be a passphrase.
-                    let line = if answer == b"INQUIRE CIPHERTEXT" {
+                    let line = if *answer == b"INQUIRE CIPHERTEXT" {
                         read_line(&mut self.input).await?.map(Zeroizing::new)
                     } else {
                         read_secret_line(&mut self.input).await?
@@ -484,7 +501,8 @@ impl Client {
                 }
                 continue;
             }
-            let ends = answer == b"OK" || answer.starts_with(b"OK ") || answer.starts_with(b"ERR ");
+            let ends =
+                *answer == b"OK" || answer.starts_with(b"OK ") || answer.starts_with(b"ERR ");
             if ends || keep {
                 kept.push(answer);
             } else {

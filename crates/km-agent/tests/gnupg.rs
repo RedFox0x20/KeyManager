@@ -1120,3 +1120,79 @@ fn other_computers_learn_as_little_as_from_gnupg() {
         .unwrap();
     assert_eq!(greeting, "OK Pleased to meet you\n");
 }
+
+/// How often parts of a secret are in the memory of this process. It is hidden, so that
+/// it is not found itself.
+#[cfg(target_os = "linux")]
+fn copies(hidden: &[u8]) -> usize {
+    // Encoded, some bytes of it look different.
+    let parts = hidden.as_chunks::<8>().0;
+    let parts: Vec<_> = parts.iter().map(|part| u64::from_be_bytes(*part)).collect();
+    use std::os::unix::fs::FileExt as _;
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let memory = std::fs::File::open("/proc/self/mem").unwrap();
+    let mut found = 0;
+    for line in maps.lines().filter(|line| line.contains(" rw-p ")) {
+        let (start, end) = line.split_once(' ').unwrap().0.split_once('-').unwrap();
+        let [start, end] = [start, end].map(|n| u64::from_str_radix(n, 16).unwrap());
+        let mut part = vec![0; usize::try_from(end - start).unwrap()];
+        // Some parts cannot be read.
+        if memory.read_exact_at(&mut part, start).is_ok() {
+            let mut last = 0;
+            for byte in &part {
+                last = last << 8 | u64::from(*byte);
+                found += usize::from(parts.contains(&!last));
+            }
+        }
+        part.fill(0);
+    }
+    found
+}
+
+/// Opens a message with an RSA key, for which the agent gives the whole session
+/// key to `gpg`.
+#[cfg(target_os = "linux")]
+#[test]
+fn session_keys_are_erased() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    // One key stays with the agent of GnuPG, the other one moves to us.
+    agent.gpg(
+        "--passphrase EMPTY --quick-gen-key Theirs rsa2048 encr never",
+        b"",
+    );
+    let origin = Sandbox::new();
+    let gpg = |arguments: &str| {
+        let common = "--batch --yes --pinentry-mode loopback --passphrase secret";
+        let arguments: Vec<_> = common.split(' ').chain(arguments.split(' ')).collect();
+        origin.run_ok("gpg", &arguments, b"")
+    };
+    gpg("--quick-gen-key Ours rsa2048 sign never");
+    let listed = String::from_utf8(gpg("--with-colons -k")).unwrap();
+    let id = listed.lines().find(|line| line.starts_with("fpr")).unwrap();
+    let id = id.split(':').nth(9).unwrap();
+    gpg(&format!("--quick-add-key {id} rsa2048 encr never"));
+    agent.import(&gpg("--export-secret-keys"), &gpg("--export"));
+    for user in ["Theirs", "Ours"] {
+        let mut left = 0;
+        for _ in 0..3 {
+            let sealed = agent.gpg(&format!("-r {user} -e"), b"text");
+            let opened = agent.run("--show-session-key -d", &sealed);
+            let shown = String::from_utf8(opened.stderr).unwrap();
+            let key = shown.split_once("session key: '9:");
+            let (_, key) = key.unwrap_or_else(|| panic!("{user}: {shown}"));
+            let key = &key.as_bytes()[..64];
+            let digit = |byte: u8| char::from(byte).to_digit(16).unwrap();
+            let hidden: Vec<u8> = key
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[a, b]| !u8::try_from(digit(*a) << 4 | digit(*b)).unwrap())
+                .collect();
+            left += copies(&hidden);
+        }
+        assert_eq!(left, 0, "{user}");
+    }
+}
