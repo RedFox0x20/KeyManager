@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result, bail};
 use km_agent::client::{Client, ClientError};
 use km_agent::devices;
 use km_agent::server::Offer;
-use km_core::settings::Settings;
+use km_core::settings::{Agent as AgentSettings, Settings};
 use km_platform::paths::Paths;
 use km_platform::tools::{background_command, find_program};
 use km_ssh::authority::certificate_for;
@@ -14,6 +14,7 @@ use std::io::{Read as _, Seek as _};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Child, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Time the agent gets to start.
@@ -132,10 +133,32 @@ pub fn start(paths: &Paths) -> Result<Started> {
     bail!("the agent does not answer")
 }
 
+/// The settings of an agent that is running. While their file cannot be read, for
+/// example since an editor is writing it, the ones before stay in use. The built-in
+/// ones could be less strict.
+pub struct Current {
+    paths: Paths,
+    last: Mutex<AgentSettings>,
+}
+
+impl Current {
+    pub const fn new(paths: Paths, first: AgentSettings) -> Self {
+        let last = Mutex::new(first);
+        Self { paths, last }
+    }
+
+    pub fn read(&self) -> AgentSettings {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Ok(settings) = Settings::load(&self.paths) {
+            *last = settings.agent;
+        }
+        last.clone()
+    }
+}
+
 /// The keys that the agent offers without being given them, as the settings say.
 /// Those that cannot be read are left out.
-pub fn offers(paths: &Paths) -> Vec<Offer> {
-    let settings = Settings::load(paths).unwrap_or_default().agent;
+pub fn offers(paths: &Paths, settings: &AgentSettings) -> Vec<Offer> {
     let mut offers = Vec::new();
     if settings.offer_keys {
         offers.extend(ssh_offers(paths));

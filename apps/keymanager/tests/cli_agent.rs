@@ -297,6 +297,37 @@ fn agent_keeps_keys_at_the_lock_if_the_user_wants_that() {
     assert_eq!(home.keys(), 1);
 }
 
+#[test]
+fn agent_keeps_the_settings_that_it_could_read() {
+    if !have_tools(&["dbus-daemon", "ssh-add"]) {
+        return;
+    }
+    let home = Home::start("");
+    home.delays.recv_timeout(PATIENCE).unwrap();
+    home.ok("ssh generate id --no-passphrase");
+    home.ok("ssh generate other --no-passphrase");
+    let settings = "[agent]\nforget_on_lock = false\nforget_after_minutes = 5\n";
+    home.sandbox.write("config/settings.toml", settings);
+    home.ok("agent add id");
+    // For example, an editor has written only a part of the file so far.
+    home.sandbox.write("config/settings.toml", "[agent");
+    home.lock(OWN_SESSION);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(home.keys(), 1);
+    let added = home
+        .sandbox
+        .command("ssh-add")
+        .arg("ssh/other")
+        .env("SSH_AUTH_SOCK", home.sandbox.path().join("run/agent.sock"))
+        .status();
+    assert!(added.unwrap().success());
+    let keys = home.status()["keys"].take();
+    for key in keys.as_array().unwrap() {
+        let left = key["seconds_left"].as_u64();
+        assert!(left.is_some_and(|left| left <= 300), "{key}");
+    }
+}
+
 /// Runs a line of shell in a terminal of its own, where `$PROGRAM` is ours.
 fn open_terminal(home: &Home, line: &str) -> Child {
     home.sandbox

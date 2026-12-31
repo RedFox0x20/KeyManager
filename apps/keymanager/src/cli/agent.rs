@@ -5,7 +5,7 @@ use super::pgp::current_passphrase;
 use super::{Context, Exit};
 use crate::activity::record;
 use crate::agent_keys;
-use crate::agent_process::{self, Started};
+use crate::agent_process::{self, Current, Started};
 #[cfg(unix)]
 use crate::gnupg_setup;
 use crate::messages::{printable, shell_quote};
@@ -562,8 +562,9 @@ fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Resul
         .inspect_err(|error| cx.message(&format!("error: {error}")))
         .unwrap_or_default()
         .agent;
-    let paths = cx.paths.clone();
-    let offers = Box::new(move || agent_process::offers(&paths));
+    let current = Arc::new(Current::new(cx.paths.clone(), settings.clone()));
+    let (known, paths) = (Arc::clone(&current), cx.paths.clone());
+    let offers = Box::new(move || agent_process::offers(&paths, &known.read()));
     #[cfg(unix)]
     let gnupg = (settings.gnupg || passed.gnupg.iter().any(Option::is_some))
         .then(|| gnupg_setup::for_agent(&cx.paths, passed.gnupg));
@@ -574,9 +575,8 @@ fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Resul
     }
     let mut others = settings.join;
     others.extend(join.iter().cloned());
-    let paths = cx.paths.clone();
     let preferences = Box::new(move || {
-        let agent = Settings::load(&paths).unwrap_or_default().agent;
+        let agent = current.read();
         Preferences {
             lifetime: agent.lifetime(),
             forget_on_lock: agent.forget_on_lock,
