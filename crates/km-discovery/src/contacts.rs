@@ -4,6 +4,7 @@
 //! store of the application, where all other functions find them; the list
 //! refers to them by their fingerprints.
 
+use km_core::stored::{self, StoredError};
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
 use km_ssh::key::describe_public;
 use serde::{Deserialize, Serialize};
@@ -280,8 +281,15 @@ pub struct Added {
 
 #[derive(Serialize, Deserialize)]
 struct File {
+    /// Checked by [`stored::read`]. Without a number it is the first one.
+    #[serde(default)]
     version: u32,
     contacts: Vec<Contact>,
+}
+
+fn read(data: &[u8]) -> Result<Vec<Contact>, StoredError> {
+    let file: File = stored::read(data, stored::VERSION, VERSION)?;
+    Ok(file.contacts)
 }
 
 /// All contacts.
@@ -298,17 +306,13 @@ impl Book {
     /// Fails when the file is unreadable or damaged.
     pub fn open(path: &Path) -> Result<Self, ContactError> {
         let contacts = match std::fs::read(path) {
-            Ok(data) => {
-                let file: File =
-                    serde_json::from_slice(&data).map_err(|source| ContactError::Damaged {
-                        path: path.to_owned(),
-                        source,
-                    })?;
-                if file.version > VERSION {
-                    return Err(ContactError::TooNew(path.to_owned()));
-                }
-                file.contacts
-            }
+            Ok(data) => read(&data).map_err(|error| match error {
+                StoredError::TooNew => ContactError::TooNew(path.to_owned()),
+                StoredError::Damaged(source) => ContactError::Damaged {
+                    path: path.to_owned(),
+                    source,
+                },
+            })?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(source) => {
                 return Err(ContactError::Io {
@@ -563,6 +567,11 @@ mod tests {
         ));
         std::fs::write(&path, r#"{"version":2,"contacts":[]}"#).unwrap();
         assert!(matches!(Book::open(&path), Err(ContactError::TooNew(_))));
+        // A later version may look different, and is still not called damaged.
+        std::fs::write(&path, r#"{"version":2,"people":{}}"#).unwrap();
+        assert!(matches!(Book::open(&path), Err(ContactError::TooNew(_))));
+        std::fs::write(&path, r#"{"contacts":[]}"#).unwrap();
+        assert_eq!(Book::open(&path).unwrap().contacts(), []);
     }
 
     #[test]

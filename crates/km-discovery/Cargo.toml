@@ -19,13 +19,13 @@ sha1.workspace = true
 jiff.workspace = true
 serde_json.workspace = true
 serde.workspace = true
+km-core.workspace = true
 km-pgp.workspace = true
 km-ssh.workspace = true
 km-platform.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-km-core.workspace = true
 pgp.workspace = true
 rand.workspace = true
 tempfile.workspace = true
