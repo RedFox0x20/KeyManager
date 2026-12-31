@@ -1,8 +1,9 @@
 //! Encrypting for people or with a password, and decrypting.
 
 use super::parts::{
-    Input, KeyList, Keys, SignerField, SigningKey, Source, Subject, collect, gnupg_passphrase,
-    outdated_notes, output_box, recipient_box, reports, secret_box, unverified_notes,
+    Finding, Input, KeyList, Keys, SignerField, SigningKey, Source, Subject, collect,
+    gnupg_passphrase, outdated_notes, output_box, recipient_box, reports, secret_box,
+    unverified_notes,
 };
 use super::{Page, Shared};
 use crate::activity::record;
@@ -68,10 +69,9 @@ enum Need {
     Password,
 }
 
-/// Everything that an encrypted text depends on.
+/// Everything that an encrypted text depends on, apart from the text itself.
 #[derive(Default, PartialEq, Eq)]
 struct Question {
-    input: Subject,
     recipients: BTreeSet<String>,
     with_password: bool,
     /// Whether another password was typed since. The used one is forgotten.
@@ -96,7 +96,7 @@ pub struct Encryption {
     replace: bool,
     encrypting: Option<Task<Result<Output>>>,
     /// What the encrypted text is the answer to.
-    asked: Question,
+    asked: (Subject, Question),
     encrypted: Option<Zeroizing<String>>,
     sealed: Input,
     need: Option<(Subject, Task<Result<Need, String>>)>,
@@ -108,7 +108,7 @@ pub struct Encryption {
     decrypting: Option<Task<Result<Decrypted>>>,
     /// The message that is or was decrypted.
     opened: Subject,
-    decrypted: Option<Decrypted>,
+    decrypted: Finding<Decrypted>,
 }
 
 struct Job {
@@ -357,6 +357,26 @@ impl Encryption {
     pub fn refresh(&mut self) {
         self.keys.refresh();
         self.need = None;
+        self.decrypted.page_opened();
+    }
+
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        match collect(&mut self.encrypting, shared) {
+            Some(Output::Text(text)) => self.encrypted = Some(text),
+            Some(Output::File(path)) => {
+                let text = format!("Saved the encrypted file as {}.", path.display());
+                shared.notices.success(text);
+            }
+            None => {}
+        }
+        if let Some(decrypted) = collect(&mut self.decrypting, shared) {
+            if let Output::File(path) = &decrypted.output {
+                let text = format!("Saved the decrypted file as {}.", path.display());
+                shared.notices.success(text);
+            }
+            self.decrypted.set(decrypted);
+        }
     }
 
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
@@ -376,21 +396,6 @@ impl Encryption {
                 };
                 input.choose(&path);
             }
-        }
-        match collect(&mut self.encrypting, shared) {
-            Some(Output::Text(text)) => self.encrypted = Some(text),
-            Some(Output::File(path)) => {
-                let text = format!("Saved the encrypted file as {}.", path.display());
-                shared.notices.success(text);
-            }
-            None => {}
-        }
-        if let Some(decrypted) = collect(&mut self.decrypting, shared) {
-            if let Output::File(path) = &decrypted.output {
-                let text = format!("Saved the decrypted file as {}.", path.display());
-                shared.notices.success(text);
-            }
-            self.decrypted = Some(decrypted);
         }
         columns(ui, 2, 380.0, |ui, index| {
             if index == 0 {
@@ -518,7 +523,9 @@ impl Encryption {
                 description(ui, "Unlock the signing key.");
             }
         });
-        if self.encrypted.is_some() && self.asked != self.question() {
+        if self.encrypted.is_some()
+            && !(self.input.is_about(&self.asked.0) && self.asked.1 == self.question())
+        {
             // The text would seem to be for the new recipients.
             self.encrypted = None;
         }
@@ -529,7 +536,6 @@ impl Encryption {
 
     fn question(&self) -> Question {
         Question {
-            input: self.input.subject(),
             recipients: self.recipients.clone(),
             with_password: self.with_password,
             has_password: !self.password.is_empty(),
@@ -557,7 +563,7 @@ impl Encryption {
             source: self.input.source(),
         };
         // The password was taken out above.
-        self.asked = self.question();
+        self.asked = (self.input.subject(), self.question());
         self.encrypting = Some(Task::action(ui.ctx(), move || {
             let (paths, subject) = (job.paths.clone(), job.source.describe());
             let output = encrypt(job)?;
@@ -568,20 +574,26 @@ impl Encryption {
 
     /// Finds out what the message needs whenever the user changes it.
     fn update_need(&mut self, ui: &Ui, paths: &Paths) {
-        let subject = self.sealed.subject();
-        if self.decrypted.is_some() && self.opened != subject {
+        if !self.sealed.is_about(&self.opened) {
             // The result would seem to be about the new message.
-            self.decrypted = None;
+            self.decrypted.clear();
         }
         if self.sealed.is_empty() {
             self.need = None;
-        } else if self.need.as_ref().is_none_or(|(old, _)| *old != subject) {
+        } else if self
+            .need
+            .as_ref()
+            .is_none_or(|(old, _)| !self.sealed.is_about(old))
+        {
+            let subject = self.sealed.subject();
             let (paths, source) = (paths.clone(), self.sealed.source());
             let task = Task::spawn(ui.ctx(), move || {
                 find_need(&paths, &source).map_err(|error| format!("{error:#}"))
             });
             self.need = Some((subject, task));
             self.candidate = 0;
+            // It was meant for the message before.
+            self.secret = SecretInput::default();
         }
         if let Some((_, task)) = &mut self.need {
             task.poll();
@@ -593,6 +605,7 @@ impl Encryption {
         self.update_need(ui, &shared.paths);
         let mut with = With::Password;
         let mut on_card = None;
+        let mut needs_secret = true;
         let mut ready = false;
         match self.need.as_ref().map(|(_, task)| task) {
             None => {}
@@ -610,7 +623,12 @@ impl Encryption {
                     let text =
                         "The message does not say which key opens it. Try one after another.";
                     description(ui, text);
+                    let before = self.candidate;
                     choose_key(ui, entries, &mut self.candidate);
+                    if self.candidate != before {
+                        // It was meant for the other key.
+                        self.secret = SecretInput::default();
+                    }
                 }
                 let Some(Candidate {
                     entry,
@@ -625,6 +643,7 @@ impl Encryption {
                 let name = printable(entry.info.name());
                 if let Some(found) = place.as_ref().filter(|_| !in_agent) {
                     ui.label(format!("Opens with the key of {name}."));
+                    needs_secret = false;
                     ready = self.card.show(ui, &found.card);
                     on_card = Some(found.clone());
                 } else if entry.secret == SecretPart::Encrypted && !in_agent {
@@ -632,6 +651,7 @@ impl Encryption {
                     ready = !self.secret.is_empty();
                 } else {
                     ui.label(format!("Opens with the key of {name}."));
+                    needs_secret = false;
                     ready = true;
                 }
             }
@@ -652,12 +672,15 @@ impl Encryption {
         }
         ui.horizontal(|ui| {
             if primary_button(ui, "Decrypt", ready && self.decrypting.is_none()) {
-                self.decrypted = None;
+                self.decrypted.clear();
                 self.opened = self.sealed.subject();
                 let paths = shared.paths.clone();
                 let source = self.sealed.source();
+                let is_typed = !self.secret.is_empty();
+                let secret = self.secret.take();
                 let unlock = Unlock {
-                    passphrase: (!self.secret.is_empty()).then(|| self.secret.take()),
+                    // One that was typed for something else would not fit.
+                    passphrase: (needs_secret && is_typed).then_some(secret),
                     card: on_card.map(|place| self.card.take(ui.ctx(), place)),
                 };
                 let replace = self.replace_opened;
@@ -672,10 +695,17 @@ impl Encryption {
                 self.card.light.show(ui);
             }
         });
-        let Some(decrypted) = &self.decrypted else {
+        self.show_decrypted(ui);
+    }
+
+    fn show_decrypted(&mut self, ui: &mut Ui) {
+        if self.decrypted.get().is_none() {
+            return;
+        }
+        section_gap(ui);
+        let Some(decrypted) = self.decrypted.show(ui) else {
             return;
         };
-        section_gap(ui);
         reports(ui, &decrypted.reports);
         match &decrypted.output {
             Output::Text(text) => secret_box(ui, "Decrypted", text),
@@ -684,7 +714,7 @@ impl Encryption {
             }
         }
         if ui.button("Clear").clicked() {
-            self.decrypted = None;
+            self.decrypted.clear();
         }
     }
 }
@@ -695,6 +725,7 @@ mod tests {
     use crate::files::age_keys;
     use crate::gui::pages::testing::{open, wait};
     use crate::gui::pages::{Page, Pages};
+    use crate::gui::widgets::SecretInput;
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
     use km_core::algorithm::PgpProfile;
@@ -733,6 +764,20 @@ mod tests {
         harness.state_mut().encryption.input.text.push('!');
         harness.run_steps(3);
         assert!(harness.state().encryption.encrypted.is_none());
+    }
+
+    #[test]
+    fn passphrase_for_another_message_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = open(Page::Encryption, Paths::below(dir.path()));
+        harness.state_mut().encryption.sealed.text.push('a');
+        harness.run_steps(3);
+        harness.state_mut().encryption.secret = SecretInput::typed("secret");
+        harness.run_steps(3);
+        assert!(!harness.state().encryption.secret.is_empty());
+        harness.state_mut().encryption.sealed.text.push('b');
+        harness.run_steps(3);
+        assert!(harness.state().encryption.secret.is_empty());
     }
 
     /// Someone whose OpenPGP key and age key are here, but nothing else of whom.
