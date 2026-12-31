@@ -83,7 +83,7 @@ impl Drop for Server {
 
 /// Starts a server on the loopback interface, whose sessions use a home
 /// directory of their own.
-fn serve(home: &Home) -> Server {
+fn serve(home: &Home, settings: &str) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
@@ -95,7 +95,7 @@ fn serve(home: &Home) -> Server {
              PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitUserRC no\n\
              PerSourcePenalties no\nHostKey {dir}/host/ssh/host\n\
              AuthorizedKeysFile {dir}/remote/.ssh/authorized_keys\n\
-             ExposeAuthInfo yes\nForceCommand sh {dir}/session\n"
+             ExposeAuthInfo yes\nForceCommand sh {dir}/session\n{settings}\n"
         ),
     );
     // Sessions run as the developer's own account, so nothing may run in the
@@ -134,6 +134,11 @@ fn serve(home: &Home) -> Server {
 /// options. The key `admin` is accepted without any, but only used when the
 /// configuration names it.
 fn world(options: &str, keys: &[&str]) -> (Home, Server) {
+    world_with("", options, keys)
+}
+
+/// The same with more settings for the server.
+fn world_with(settings: &str, options: &str, keys: &[&str]) -> (Home, Server) {
     let home = Home::new();
     home.ok("ssh generate id --algorithm ed25519 --no-passphrase");
     home.ok("ssh generate admin --algorithm ed25519 --no-passphrase");
@@ -152,7 +157,7 @@ fn world(options: &str, keys: &[&str]) -> (Home, Server) {
         home.ok("ssh public id")
     );
     home.write("remote/.ssh/authorized_keys", &list);
-    let server = serve(&home);
+    let server = serve(&home, settings);
     let dir = home.0.path().display();
     let host_key = home.read("host/ssh/host.pub");
     home.write("known", &format!("test {host_key}"));
@@ -595,6 +600,54 @@ fn keys_are_set_up_both_ways() {
         let theirs = home.read("remote/.ssh/id_mldsa44_ed25519.pub");
         assert_eq!(home.read("ssh/authorized_keys"), theirs);
     }
+}
+
+/// Like an older server, which does not know post-quantum keys.
+const OLD_SERVER: &str = "PubkeyAcceptedAlgorithms ssh-ed25519,rsa-sha2-512";
+
+#[test]
+fn key_that_the_server_does_not_know_is_installed_with_a_warning() {
+    if !have_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let (home, _server) = world_with(OLD_SERVER, "", &["id"]);
+    home.ok("ssh generate next --no-passphrase");
+    home.ok("ssh generate small --no-passphrase --algorithm ed25519");
+    let deploy = |key: &str| {
+        let output = home.run(&format!("ssh host deploy-key test --key {key} --yes"));
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let messages = deploy("next");
+    assert!(
+        messages.contains("does not accept keys of this kind"),
+        "{messages}"
+    );
+    assert!(messages.contains("--algorithm ed25519"), "{messages}");
+    assert!(!messages.contains("can now log in"), "{messages}");
+    assert!(home.read(LIST).ends_with(&home.ok("ssh public next")));
+    let messages = deploy("small");
+    assert!(!messages.contains("does not accept"), "{messages}");
+    assert!(messages.contains("can now log in"), "{messages}");
+}
+
+#[test]
+fn rotation_on_an_old_server_says_why_the_new_key_does_not_work() {
+    if !have_recent_tools(&TOOLS) {
+        return;
+    }
+    let (home, _server) = world_with(OLD_SERVER, "", &["id"]);
+    let (code, messages) = home.fail("keys rotate id --to next --no-passphrase --yes --finish");
+    assert_eq!(code, 1);
+    assert!(
+        messages.contains("warning: test does not accept"),
+        "{messages}"
+    );
+    assert!(
+        messages.contains("test: The server does not accept keys of this kind."),
+        "{messages}"
+    );
+    assert!(home.file("ssh/id").exists());
 }
 
 #[test]

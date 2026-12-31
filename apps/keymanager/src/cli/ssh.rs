@@ -752,6 +752,10 @@ fn deploy(
 /// Installs a key on a host. Returns false if the user has to do it instead.
 fn install(login: &Login, host: &str, key: &KeyEntry, cx: &Context) -> Result<bool> {
     let name = &key.name;
+    let is_refused = login.accepted().accepts(&key.public_key) == Some(false);
+    if is_refused {
+        cx.message(&super::keys::refused_kind(host, name, &key.public_key));
+    }
     let account = login.account()?;
     if let Some(account) = account.filter(|account| !account.takes_keys()) {
         if login.knows(&account, &key.public_key)? {
@@ -767,7 +771,11 @@ fn install(login: &Login, host: &str, key: &KeyEntry, cx: &Context) -> Result<bo
     }
     login.install_key(&key.public_key)?;
     record(&cx.paths, INSTALLED_SSH_KEY, &format!("{name} on {host}"));
-    cx.message(&format!("{name} can now log in to {host}."));
+    cx.message(&if is_refused {
+        format!("{name} is now in the list of keys on {host}.")
+    } else {
+        format!("{name} can now log in to {host}.")
+    });
     Ok(true)
 }
 

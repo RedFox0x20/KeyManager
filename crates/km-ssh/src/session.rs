@@ -179,6 +179,40 @@ pub struct TestReport {
     pub key_exchange: Option<String>,
     /// Messages from OpenSSH, without its debugging output.
     pub messages: String,
+    /// What the server accepts from keys.
+    pub accepted: Accepted,
+}
+
+/// The kinds of signatures that a server accepts from keys. Many servers tell, and
+/// so does every current OpenSSH.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Accepted(Option<Vec<String>>);
+
+impl Accepted {
+    /// Reads the messages of `ssh -v`.
+    pub(crate) fn parse(log: &str) -> Self {
+        // Servers on the way come first, and what they accept does not matter.
+        let start = log.rfind("debug1: Remote protocol version ").unwrap_or(0);
+        let list = log[start..].lines().rev().find_map(|line| {
+            let text = line.strip_prefix("debug1: kex_ext_info")?;
+            let (_, list) = text.split_once("server-sig-algs=<")?;
+            list.trim_end().strip_suffix('>')
+        });
+        Self(list.map(|list| list.split(',').map(str::to_owned).collect()))
+    }
+
+    /// Whether the server accepts keys of the same kind as this public key. `None`
+    /// if it did not tell.
+    #[must_use]
+    pub fn accepts(&self, public_key: &str) -> Option<bool> {
+        let kind = public_key.split_whitespace().next()?;
+        let list = self.0.as_ref()?;
+        Some(list.iter().any(|algorithm| match kind {
+            // The name for signatures with SHA-1, which hardly any server accepts.
+            "ssh-rsa" => algorithm.starts_with("rsa-sha2-") || algorithm == kind,
+            _ => algorithm == kind,
+        }))
+    }
 }
 
 impl TestReport {
@@ -230,6 +264,7 @@ impl TestReport {
                 .filter(|line| !Self::is_debugging(line))
                 .collect::<Vec<_>>()
                 .join("\n"),
+            accepted: Accepted::parse(log),
         }
     }
 }
@@ -284,6 +319,35 @@ mod tests {
         let log = "debug1: kex: algorithm: mlkem768x25519-sha256\r\n";
         let report = TestReport::parse(Some(0), log);
         assert_eq!(report.is_quantum_safe(), Some(true));
+    }
+
+    #[test]
+    fn server_tells_which_keys_it_accepts() {
+        // From OpenSSH 10.6, shortened.
+        let server = |list: &str| {
+            format!(
+                "debug1: Remote protocol version 2.0, remote software version OpenSSH_10.6\r\n\
+                 debug1: kex_ext_info_client_parse: server-sig-algs=<{list}>\r\n\
+                 debug1: kex_ext_info_check_ver: ping@openssh.com=<0>\r\n"
+            )
+        };
+        let accepts = |log: &str, key: &str| Accepted::parse(log).accepts(key);
+        let new = "ssh-mldsa44-ed25519 AAAA me";
+        let old = server("ssh-ed25519,rsa-sha2-512,ssh-mldsa44-ed25519@openssh.com");
+        assert_eq!(accepts(&old, "ssh-ed25519 AAAA"), Some(true));
+        assert_eq!(accepts(&old, "ssh-rsa AAAA"), Some(true));
+        assert_eq!(accepts(&old, new), Some(false));
+        let current = server("ssh-ed25519,ssh-mldsa44-ed25519");
+        assert_eq!(accepts(&current, new), Some(true));
+        assert_eq!(accepts(&current, "ssh-rsa AAAA"), Some(false));
+
+        // Only the last server matters, also if it does not tell.
+        assert_eq!(accepts(&format!("{old}{current}"), new), Some(true));
+        let silent = "debug1: Remote protocol version 2.0, remote software version Go\r\n";
+        assert_eq!(accepts(&format!("{old}{silent}"), new), None);
+        assert_eq!(accepts("", new), None);
+        // A greeting of the server is no message of ours.
+        assert_eq!(accepts("server-sig-algs=<ssh-ed25519>\r\n", new), None);
     }
 
     #[test]
