@@ -27,7 +27,7 @@ use ssh_key::{Algorithm, Certificate, HashAlg, PrivateKey, PublicKey, Signature}
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroizing;
 
@@ -227,24 +227,26 @@ pub fn load(
             // Nobody is asked when the answer could block the card.
             let tries = cards.tries_left(card).map_err(|e| other(&e))?;
             let pin = Pin::new(passphrase.ok_or_else(|| question(tries))?.clone());
+            let changes = cards.changes(card);
             match cards.check_pin(card, &pin) {
                 Ok(()) => {}
                 Err(CardError::WrongPin { left, .. }) if left > 1 => return Err(question(left)),
                 Err(CardError::PinLength { .. }) => return Err(question(tries)),
                 Err(error) => return Err(other(&error)),
             }
-            on_card(card, fingerprint, store, cards, pin).map_err(|e| other(&e))
+            on_card(card, fingerprint, store, cards, (pin, changes)).map_err(|e| other(&e))
         }
     }
 }
 
-/// The parts of a key on this card, whose PIN is known.
+/// The parts of a key on this card, whose PIN is known. It comes with what
+/// [`Cards::changes`] said before it was checked.
 pub fn on_card(
     card: &str,
     fingerprint: &str,
     store: &KeyStore,
     cards: &Arc<Cards>,
-    pin: Pin,
+    (pin, changes): (Pin, u64),
 ) -> Result<Secret, StoreError> {
     let entry = store.find(fingerprint)?;
     Ok(Secret::Card(Arc::new(CardKey {
@@ -254,7 +256,7 @@ pub fn on_card(
         parts: parts_on(&entry.on_card, card),
         card: card.to_owned(),
         pin,
-        spoiled: AtomicBool::new(false),
+        changes,
     })))
 }
 
@@ -696,11 +698,11 @@ pub struct State {
 impl State {
     pub fn clean(&mut self) {
         self.forget(|key| {
-            let is_spoiled = match &key.secret {
-                Some(Secret::Card(card)) => card.spoiled.load(Ordering::Relaxed),
+            let is_outdated = match &key.secret {
+                Some(Secret::Card(card)) => card.is_outdated(),
                 _ => false,
             };
-            is_spoiled || key.expires.is_some_and(|end| end.is_over())
+            is_outdated || key.expires.is_some_and(|end| end.is_over())
         });
     }
 

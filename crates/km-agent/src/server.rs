@@ -612,6 +612,9 @@ impl Connection {
                 self.shared.close_devices().await;
             }
             Command::ForgetCard { card } => {
+                if let Some(cards) = &self.shared.cards {
+                    cards.pin_changed(&card);
+                }
                 let source = Some(Source::Card(card));
                 self.shared.state().forget(|key| key.source == source);
             }
@@ -1047,7 +1050,7 @@ fn add_pgp(
     let secret = match (&source, passphrase) {
         (Source::Card(card), Some(pin)) => {
             let cards = cards.ok_or("this agent does not use cards")?;
-            let pin = Pin::new(pin);
+            let pin = (Pin::new(pin), cards.changes(card));
             // The card has checked the PIN, and may still be in use.
             Some(on_card(card, id, &store, cards, pin).map_err(|e| e.to_string())?)
         }

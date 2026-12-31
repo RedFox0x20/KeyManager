@@ -14,7 +14,7 @@ use km_pgp::raw::Encrypted;
 use km_pgp::remote::RawSignature;
 use ssh_agent_lib::proto::{SignRequest, signature};
 use ssh_key::Signature;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use zeroize::Zeroizing;
 
@@ -27,6 +27,9 @@ pub(crate) struct Cards {
     approver: Arc<dyn Approver>,
     /// Held while a card is in use, since it does one thing at a time.
     turn: Mutex<()>,
+    /// How often the PIN of each card stopped being right. A PIN from before that
+    /// must not use up the tries.
+    changes: Mutex<HashMap<String, u64>>,
 }
 
 impl Cards {
@@ -35,7 +38,22 @@ impl Cards {
             read,
             approver,
             turn: Mutex::default(),
+            changes: Mutex::default(),
         }
+    }
+
+    /// Read this before a PIN is checked, and keep it together with the PIN.
+    pub(crate) fn changes(&self, card: &str) -> u64 {
+        let changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+        changes.get(card).copied().unwrap_or_default()
+    }
+
+    /// Makes the PINs useless that are known for this card, also for requests that
+    /// wait for it.
+    pub(crate) fn pin_changed(&self, card: &str) {
+        let mut changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = changes.entry(card.to_owned()).or_default();
+        *count = count.wrapping_add(1);
     }
 
     fn with<T, E: From<CardError>>(
@@ -68,18 +86,32 @@ pub(crate) struct CardKey {
     /// Fingerprints of the parts.
     pub(crate) parts: Vec<String>,
     pub(crate) pin: Pin,
-    /// Set when the PIN is no longer right. It must not use up the tries.
-    pub(crate) spoiled: AtomicBool,
+    /// What [`Cards::changes`] said before the PIN was checked.
+    pub(crate) changes: u64,
+}
+
+/// Why a card did not do its work.
+enum Failure {
+    OutdatedPin,
+    Card(CardKeyError),
+}
+
+impl From<CardError> for Failure {
+    fn from(error: CardError) -> Self {
+        Self::Card(error.into())
+    }
 }
 
 impl CardKey {
+    /// Whether the PIN is no longer right.
+    pub(crate) fn is_outdated(&self) -> bool {
+        self.cards.changes(&self.card) != self.changes
+    }
+
     fn use_card<T>(
         &self,
         work: impl FnOnce(&dyn CardSource, TouchNow) -> Result<T, CardKeyError>,
     ) -> Result<T, String> {
-        if self.spoiled.load(Ordering::Relaxed) {
-            return Err("the PIN of the card has changed".to_owned());
-        }
         // The message to the user goes away when the card is done.
         let notice = Arc::new(Mutex::new(None));
         let touch_now: TouchNow = {
@@ -90,15 +122,25 @@ impl CardKey {
                 *notice.lock().unwrap_or_else(PoisonError::into_inner) = Some(shown);
             })
         };
-        let result = self.cards.with(|source| work(source, touch_now));
+        let result = self.cards.with(|source| {
+            // Only now, since the request before may have found out.
+            if self.is_outdated() {
+                return Err(Failure::OutdatedPin);
+            }
+            let result = work(source, touch_now);
+            if let Err(CardKeyError::Card(
+                CardError::WrongPin { .. } | CardError::LastTry(_) | CardError::Blocked(_),
+            )) = &result
+            {
+                self.cards.pin_changed(&self.card);
+            }
+            result.map_err(Failure::Card)
+        });
         drop(notice.lock().unwrap_or_else(PoisonError::into_inner).take());
-        if let Err(CardKeyError::Card(
-            CardError::WrongPin { .. } | CardError::LastTry(_) | CardError::Blocked(_),
-        )) = &result
-        {
-            self.spoiled.store(true, Ordering::Relaxed);
-        }
-        result.map_err(|error| error.to_string())
+        result.map_err(|failure| match failure {
+            Failure::OutdatedPin => "the PIN of the card has changed".to_owned(),
+            Failure::Card(error) => error.to_string(),
+        })
     }
 
     fn place<'a>(&'a self, source: &'a dyn CardSource, part: &'a str) -> Place<'a> {

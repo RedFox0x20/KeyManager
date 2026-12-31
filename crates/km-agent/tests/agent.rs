@@ -1963,6 +1963,8 @@ struct Card {
     cards: SimulatedCards,
     /// How often the agent used the card.
     uses: Arc<AtomicUsize>,
+    /// Lets the agent wait for the card.
+    is_slow: Arc<AtomicBool>,
     store: KeyStore,
     id: String,
 }
@@ -1974,6 +1976,7 @@ fn pin(text: &str) -> Pin {
 impl Card {
     fn new(policy: Policy) -> Self {
         let (cards, uses) = (SimulatedCards::new(&[1]), Arc::<AtomicUsize>::default());
+        let is_slow = Arc::<AtomicBool>::default();
         let mut made = None;
         let prepare = |sandbox: &Sandbox| {
             let store = KeyStore::new(sandbox.path().join("openpgp"));
@@ -1988,8 +1991,12 @@ impl Card {
             let entry = card::store_generated(&info, &key.unwrap(), &store).unwrap();
             made = Some((store, entry.info.fingerprint));
             let (cards, uses) = (cards.clone(), Arc::clone(&uses));
+            let is_slow = Arc::clone(&is_slow);
             let read = move || -> Result<Box<dyn CardSource>, CardError> {
                 uses.fetch_add(1, Ordering::SeqCst);
+                if is_slow.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
                 Ok(Box::new(cards.clone()))
             };
             Extras {
@@ -2004,9 +2011,17 @@ impl Card {
             agent,
             cards,
             uses,
+            is_slow,
             store,
             id,
         }
+    }
+
+    /// Changes the PIN without telling the agent.
+    fn change_pin(&self) {
+        let mut open = OpenCard::open(&self.cards, None).unwrap();
+        open.change_pin(PinKind::User, &pin("123456"), &"222222".into())
+            .unwrap();
     }
 
     fn signs(&self) -> Result<String, ClientError> {
@@ -2124,14 +2139,47 @@ fn agent_forgets_a_pin_that_was_changed() {
     let card = Card::new(Policy::default());
     card.agent.types(&["123456"]);
     card.signs().unwrap();
-    let mut open = OpenCard::open(&card.cards, None).unwrap();
-    open.change_pin(PinKind::User, &pin("123456"), &"222222".into())
-        .unwrap();
-    drop(open);
+    card.change_pin();
     assert!(card.signs().is_err());
     assert_eq!(card.cards.tries(PinKind::User), 2);
     assert!(card.agent.is_waiting());
     card.agent.types(&["222222"]);
     card.signs().unwrap();
     assert_eq!(card.cards.tries(PinKind::User), 3);
+}
+
+#[test]
+fn requests_that_wait_for_a_card_do_not_use_up_its_tries() {
+    let card = Card::new(Policy::default());
+    card.agent.types(&["123456"]);
+    card.signs().unwrap();
+    card.change_pin();
+    card.is_slow.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let work: Vec<_> = (0..3).map(|_| scope.spawn(|| card.signs())).collect();
+        assert!(work.into_iter().all(|work| work.join().unwrap().is_err()));
+    });
+    assert_eq!(card.cards.tries(PinKind::User), 2);
+}
+
+#[test]
+fn request_that_waits_for_a_card_learns_of_a_new_pin() {
+    let card = Card::new(Policy::default());
+    card.agent.types(&["123456"]);
+    card.signs().unwrap();
+    card.is_slow.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let before = card.uses.load(Ordering::SeqCst);
+        let first = scope.spawn(|| card.signs());
+        while card.uses.load(Ordering::SeqCst) == before {
+            std::thread::yield_now();
+        }
+        // It has the PIN already, and waits for the first one.
+        let second = scope.spawn(|| card.signs());
+        std::thread::sleep(Duration::from_millis(200));
+        card.agent.client().forget_card("FFFE:00000001").unwrap();
+        // It may have been too early for this one.
+        let _ = first.join().unwrap();
+        assert!(second.join().unwrap().is_err());
+    });
 }
