@@ -1,10 +1,13 @@
 //! Named keys in a directory: `NAME.pub` for everyone, `NAME.key` for the owner.
 
 use crate::error::{Error, at};
-use km_platform::fs::{Existing, create_private_dir, write_private};
-use std::io;
+use km_platform::fs::{Access, Existing, Staged, create_private_dir, lock, write_private};
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 use zeroize::Zeroizing;
+
+/// Taken from reading a private key until the changed one is written.
+const LOCK: &str = ".lock";
 
 /// Protection of a private key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,11 +156,44 @@ impl Shelf {
         Ok(written?)
     }
 
+    fn lock(&self) -> Result<std::fs::File, Error> {
+        let path = self.dir.join(LOCK);
+        lock(&path).map_err(at(&path))
+    }
+
+    /// Writes a private key in another form. `change` makes it from the stored
+    /// one, and `check` makes sure that the new file still holds the same key. The
+    /// old file stays as it is until then.
+    pub fn change_private(
+        &self,
+        name: &str,
+        change: impl FnOnce(&str) -> Result<Zeroizing<String>, Error>,
+        check: impl FnOnce(&str) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        // Says whether the key is here, before the lock creates the folder.
+        self.public(name)?;
+        let _lock = self.lock()?;
+        let old = self
+            .private(name)?
+            .ok_or_else(|| Error::NoPrivateKey(name.to_owned()))?;
+        let new = change(&old)?;
+        let path = self.file(name, "key")?;
+        let mut file = Staged::new(&path, Existing::Replace, Access::Private)?;
+        file.write_all(new.as_bytes()).map_err(at(&path))?;
+        file.flush().map_err(at(&path))?;
+        // Read again from the disk. The only copy of a key is at stake.
+        let written = std::fs::read_to_string(file.temporary_path()).map(Zeroizing::new);
+        check(&written.map_err(at(&path))?)?;
+        Ok(file.commit()?)
+    }
+
     /// Deletes both files of a key, or the one that is left.
     pub fn delete(&self, name: &str) -> Result<(), Error> {
         if self.check_free(name).is_ok() {
             return Err(Error::NotFound(name.to_owned()));
         }
+        // Otherwise a change that runs right now would bring the key back.
+        let _lock = self.lock()?;
         for extension in ["key", "pub"] {
             let path = self.file(name, extension)?;
             match std::fs::remove_file(&path) {
@@ -225,9 +261,37 @@ mod tests {
         assert_eq!(*shelf.public("b").unwrap(), "public");
         shelf.delete("b").unwrap();
         assert!(matches!(shelf.delete("b"), Err(Error::NotFound(_))));
-        assert_eq!(
-            std::fs::read_dir(dir.path().join("keys")).unwrap().count(),
-            1
-        );
+        assert_eq!(shelf.names().unwrap(), ["a"]);
+        assert!(!dir.path().join("keys/b.key").exists());
+    }
+
+    #[test]
+    fn changed_key_replaces_the_old_one_only_after_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = Shelf::new(dir.path().join("keys"));
+        shelf.save("me", "public", Some("old")).unwrap();
+        shelf.save("friend", "public", None).unwrap();
+        let new = |_: &str| Ok(Zeroizing::new("new".to_owned()));
+        let refuse = |text: &str| {
+            assert_eq!(text, "new");
+            assert_eq!(*shelf.private("me").unwrap().unwrap(), "old");
+            Err(Error::Damaged)
+        };
+        assert!(shelf.change_private("me", new, refuse).is_err());
+        assert_eq!(*shelf.private("me").unwrap().unwrap(), "old");
+        shelf.change_private("me", new, |_| Ok(())).unwrap();
+        assert_eq!(*shelf.private("me").unwrap().unwrap(), "new");
+        assert!(matches!(
+            shelf.change_private("friend", new, |_| Ok(())),
+            Err(Error::NoPrivateKey(_))
+        ));
+        assert!(matches!(
+            shelf.change_private("nobody", new, |_| Ok(())),
+            Err(Error::NotFound(_))
+        ));
+        // Nothing half-finished is left behind.
+        assert_eq!(shelf.names().unwrap(), ["friend", "me"]);
+        let files = std::fs::read_dir(dir.path().join("keys")).unwrap();
+        assert_eq!(files.count(), 4);
     }
 }

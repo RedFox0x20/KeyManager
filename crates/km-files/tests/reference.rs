@@ -269,6 +269,51 @@ fn minisign_opens_our_protected_key() {
     sandbox.run_ok("minisign", &["-V", "-m", "data", "-P", &line], b"");
 }
 
+#[test]
+fn others_open_our_keys_after_their_passphrase_was_changed() {
+    let (old, new) = (SecretString::from("old"), SecretString::from(PASSWORD));
+    if have_tools(&["minisign"]) {
+        let sandbox = Sandbox::new();
+        let keys = Keys::new(sandbox.path().join("keys"));
+        let entry = keys
+            .generate("me", minisign::Algorithm::Ed25519, Some(&old))
+            .unwrap();
+        let line = entry.key.line();
+        sandbox.write("data", "hello");
+        let sign = |options: &[&str], input: &str| {
+            sandbox.write("me.key", keys.export_private("me").unwrap().as_bytes());
+            let _ = std::fs::remove_file(sandbox.path().join("data.minisig"));
+            let arguments = [&["-S", "-s", "me.key", "-m", "data"], options].concat();
+            let signed = sandbox.run("minisign", &arguments, input.as_bytes());
+            let verify = ["-V", "-m", "data", "-P", &line];
+            signed.status.success() && sandbox.run("minisign", &verify, b"").status.success()
+        };
+        keys.change_passphrase("me", Some(&old), Some(&new))
+            .unwrap();
+        assert!(sign(&[], "correct horse\n"));
+        assert!(!sign(&[], "old\n"));
+        keys.change_passphrase("me", Some(&new), None).unwrap();
+        assert!(sign(&[], ""));
+    }
+    if have_tools(&["age", "age-plugin-batchpass"]) {
+        let sandbox = Sandbox::new();
+        let store = Identities::new(sandbox.path().join("keys"));
+        store
+            .generate("me", Algorithm::default(), Some(&old))
+            .unwrap();
+        let options = ["-d", "-j", "batchpass"];
+        let protected = |name| store.export_private(name).unwrap();
+        assert!(age(&sandbox, &options, protected("me").as_bytes()).is_none());
+        store
+            .change_passphrase("me", Some(&old), Some(&new))
+            .unwrap();
+        let opened = age(&sandbox, &options, protected("me").as_bytes()).unwrap();
+        let identity = store.load("me", Some(&new)).unwrap();
+        let line = format!("# public key: {}", identity.recipient());
+        assert!(String::from_utf8(opened).unwrap().contains(&line));
+    }
+}
+
 /// Both kinds of keys and signatures travel in both directions.
 #[test]
 fn minisign_understands_both_kinds_of_keys() {
