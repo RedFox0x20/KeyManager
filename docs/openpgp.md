@@ -88,7 +88,8 @@ subkeys are not post-quantum, because SSH and OpenPGP have different algorithms 
     keymanager pgp revoke me@example.org --reason superseded
     keymanager pgp revoke me@example.org --prepared
     keymanager contacts publish me@example.org --server keys.openpgp.org
-<!-- H2 -->
+
+In the window, *Revoke* offers both ways, if the key has a prepared revocation.
 
 This cannot be undone. The first command needs the passphrase. The second one does not: it uses the
 revocation that was prepared together with the key, which gives no reason. Then tell others, by

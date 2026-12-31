@@ -24,7 +24,7 @@ font_size = 15.0        # 10 to 24
 ```
 
 Values that are missing have their usual setting.
-<!-- H2 -->
+The window can also delete a saved theme, and asks first.
 
 The colours of the icon apply inside the program and, on Windows and X11, to its window.
 Application menus, and task bars on Wayland, take the icon from the menu entry instead. To change

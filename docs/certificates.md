@@ -16,8 +16,7 @@ Keys use ML-DSA-65, which is post-quantum. Browsers and older programs do not ac
 certificates yet; choose `--algorithm ecdsa-p256` for them, also for the authority.
 
 `cert export` never prints a private key unless you add `--secret`. `cert passwd web` changes the
-passphrase of the key.
-<!-- H2 -->
+passphrase of the key. In the window, *Change passphrase* is in the details of a certificate.
 
 ### Renew a certificate
 
@@ -27,12 +26,16 @@ This makes a new key and a new certificate with the same names, purposes and aut
 certificate for mail opens old messages too, so the old one is kept as `NAME-old`. Install the
 new files where the old ones were in use.
 
+In the window, *Renew* does the same. For a certificate of a public authority, it starts a new order.
+
 ### Revoke a certificate
 
 `cert revoke` only writes the certificate into the list of your authority. Others learn about it
 from the file that `cert crl` prints, so give them the new list each time. They need a fresh one
 before it runs out, which is after 30 days unless you choose `--list-days`.
-<!-- H2 -->
+
+In the window, *Revoke* is at the entry of the certificate. If you deleted it and somebody else still
+has the file, choose *Inspect* and revoke it there. Afterwards, export the new list of the authority.
 
 ## Requests
 
@@ -65,7 +68,8 @@ connection to it.
 A server that does not answer within a minute, a step that takes longer than 3 minutes, or a hook
 that takes longer than 10 minutes ends the attempt. If the connection breaks, run the same command
 again: it goes on with the order. If the server has lost your account, the program creates a new one.
-<!-- H2 -->
+In the window, *Cancel* ends an order, and what was published for it is removed again. A hook that is
+running ends first.
 
 The program does not renew certificates in the background. Run `renew` from a daily timer; it
 does something only when less than a third of the lifetime is left, or with `--early`. The key must
@@ -81,7 +85,9 @@ reported.
 
 `cert verify` ends with 0 if everything is right, with 3 if something is wrong, and with 4 if only
 the authority is not known here.
-<!-- H2 -->
+
+`--ca FILE` and `--crl FILE` add an authority or a list of revoked certificates for one check. In the
+window, choose *Inspect*, and then *More to check with*.
 
 ### Whom the program trusts
 
@@ -130,7 +136,10 @@ Signs and encrypts files with certificates, as many mail programs do.
 
 `report.pdf.p7s` contains the file. If `report.pdf` lies beside it, `smime verify` compares the two,
 and ends with 3 if they differ. A message with more than 32 signatures is refused.
-<!-- H2 -->
+
+`smime verify` and `smime decrypt` take `--ca` and `--crl` too, and the page *S/MIME* has the fields under
+*More to check with*. The window shows what is in a message: save it to a file, or press *Clear* when
+you have read it.
 
 Encryption needs a recipient whose certificate can receive it: RSA, ECDSA or ML-KEM. The usual
 keys of `cert issue` only sign, so to receive files, issue another certificate with

@@ -36,7 +36,14 @@ All changes that users can notice. The format is that of
 - Window: the page Hosts tells a new, a changed and a revoked server key apart, shows the
   fingerprint, and can forget the old key.
 - Window: contacts can be refreshed, and verifying a key asks for an address if git needs one.
-- Window: Browse when you import an SSH key.
+- Window: Browse when you import an SSH key or an OpenPGP key.
+- Window: an OpenPGP key can be revoked without its passphrase, with the prepared revocation.
+- Window: certificates of your own authorities can be renewed, and an inspected one revoked.
+- Window: the passphrases of certificates, age keys and minisign keys can be changed.
+- Window: an order at a public authority and a check with minisign can be cancelled.
+- Window: the contents of an S/MIME message can be saved or cleared. Certificates, messages and
+  timestamps can be checked with another authority or a revocation list.
+- `smime decrypt --ca` and `--crl` check the signer inside the message with these files.
 - Documentation: how to check a download, update and remove the program, what to do after a loss or
   theft, and how to check a commit of a colleague. `SECURITY.md` says how to report a weakness.
 
@@ -126,6 +133,10 @@ All changes that users can notice. The format is that of
 - Window: dialogs no longer disappear while a list is read again.
 - Window: the dashboard counts OpenPGP keys that only GnuPG has.
 - Window: a new SSH key no longer gets a suggested name that is taken.
+- Window: work that ends while another page is open reports its result, and old results say so.
+- Window: the page Backup keeps the chosen key when the list changes, instead of printing another.
+- Window: a restore tells about combined files and copies of replaced ones.
+- Window: a damaged list of trusted authorities, or a damaged order, is shown.
 
 ### Security
 
@@ -164,5 +175,8 @@ All changes that users can notice. The format is that of
 - `smime verify x.p7s` notices if the file `x` is something else than what was signed.
 - Imported authorities no longer issue certificates that their limits forbid.
 - Window: passphrases that you typed are erased when you open another page.
+- Window: a passphrase typed for one key or message is never tried on another.
+- Window: trusting an authority, or calling a key your own, needs a click. Enter is not enough.
+- Window: the page S/MIME notices if the file next to a signature is not what was signed.
 - Window: copied secrets stay out of the clipboard history, and are removed after 60 seconds.
 - The library that tells the agent about the locked screen has no known vulnerabilities any more.

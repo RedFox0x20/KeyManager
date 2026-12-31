@@ -12,9 +12,8 @@ and `km-gpgsm` leave everything else, and all keys that are not in Key Manager, 
 Git has to know your address first: `git config --global user.email me@example.org`.
 
 In the window, the section *Git signing* does the same. From then on, git signs every commit
-and tag. To set up a single repository, or to sign with OpenPGP, see
-`keymanager git setup --help`.
-<!-- H2 -->
+and tag. For a single repository, choose *One repository* there, or add `--repository FOLDER`. To sign
+with OpenPGP, see `keymanager git setup --help`.
 
 A certificate works too, and git then uses the format of S/MIME:
 
@@ -23,8 +22,8 @@ A certificate works too, and git then uses the format of S/MIME:
 If your git configuration is read-only, use the home-manager module described in
 [Packages](packages.md), or copy the options that the program shows.
 
-To stop signing, use `keymanager git setup --undo --save`. The list of people whose signatures git
-accepts stays.
+To stop signing, use `keymanager git setup --undo --save`, or *Stop signing* in the window. The list of
+people whose signatures git accepts stays.
 
 ## The agent
 
@@ -128,7 +127,9 @@ line into the start file of your shell, such as `~/.bashrc`:
 It starts the agent unless it is running already, so all your shells share one. If a service
 starts the agent, use `agent env` instead, which only prints where the agent is.
 
-<!-- H2 -->
+To stop it, use `keymanager agent stop`, or *Stop the agent* on the page *Agent*, which asks first. It
+then forgets all keys, and programs cannot use them until you start it again.
+
 The agent stays when you close the terminal. It can show its questions in a window only if it
 was started inside of the desktop. On a text console or through SSH, let it ask in your
 terminal instead:

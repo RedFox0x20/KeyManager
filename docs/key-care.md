@@ -59,7 +59,7 @@ certificate.
 | age | `keymanager age passwd NAME` |
 | minisign | `keymanager minisign passwd NAME` |
 
-<!-- H2 -->
+In the window, each of these keys has *Change passphrase*. For a certificate, it is in the details.
 
 Each asks for the old and the new one. With `--no-passphrase`, the key has none afterwards. Older copies of
 the file, such as those in a backup, still open with the old passphrase.

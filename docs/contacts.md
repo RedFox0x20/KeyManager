@@ -23,6 +23,8 @@ another channel, for example by telephone, then say so:
     keymanager contacts trust "Anna Berg" --fingerprint SHA256:... --allow-signing
 
 `--allow-signing` also lets git and `ssh-keygen` accept signatures by that SSH key.
+Git finds the key by the mail address, so the contact needs the one that is in the commits. The window
+asks for it if there is none.
 `keymanager contacts reject` warns about everything that a key signed, and nothing is encrypted
 for that key any more.
 

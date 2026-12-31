@@ -29,6 +29,8 @@ first. This works as with `ssh-keygen`, which has to support security keys.
 a card cannot give a key back. If an [import replaced](openpgp.md#when-an-import-replaces-your-secret-key)
 the secret key before, the previous one stays in a file, and `move` says where.
 
+After you change the PIN, the agent asks for the new one at the next use.
+
 **If the PIN is blocked** after a few wrong tries, set a new one with the admin PIN:
 
     keymanager hardware pgp pin --unblock

@@ -69,7 +69,9 @@ These commands show what OpenSSH remembers, and forget the keys of one server:
 
     keymanager ssh host known-keys server
     keymanager ssh host forget-key server
-<!-- H2 -->
+
+In the window, use *Test* on the page *Hosts*. If the key changed, *Forget the old key* is below the
+result.
 
 `forget-key` changes `~/.ssh/known_hosts` and first makes a copy in `~/.ssh/backups`. Lines of the
 system, and those about authorities or revoked keys, stay.
