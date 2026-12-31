@@ -26,6 +26,10 @@ impl Home {
         };
         home.sandbox.write("pw", "secret\n");
         std::fs::create_dir(home.path().join("config")).unwrap();
+        // The screen of whoever runs the tests may be locked, and macOS and Windows tell the
+        // agent, which would forget its keys.
+        let settings = "[agent]\nforget_on_lock = false\n";
+        home.sandbox.write("config/settings.toml", settings);
         home.git("config --global user.name Me");
         home.git("config --global user.email me@example.org");
         home

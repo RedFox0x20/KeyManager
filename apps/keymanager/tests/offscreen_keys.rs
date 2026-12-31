@@ -11,7 +11,13 @@ struct Home(tempfile::TempDir);
 
 impl Home {
     fn new() -> Self {
-        Self(tempfile::tempdir().unwrap())
+        let home = Self(tempfile::tempdir().unwrap());
+        std::fs::create_dir(home.file("config")).unwrap();
+        // The screen of whoever runs the tests may be locked, and macOS and Windows tell the
+        // agent, which would forget its keys.
+        let settings = "[agent]\nforget_on_lock = false\n";
+        std::fs::write(home.file("config/settings.toml"), settings).unwrap();
+        home
     }
 
     fn file(&self, name: &str) -> PathBuf {

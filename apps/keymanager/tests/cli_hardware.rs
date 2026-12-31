@@ -28,6 +28,10 @@ impl Home {
         ] {
             home.write(name, text);
         }
+        std::fs::create_dir(home.0.path().join("config")).unwrap();
+        // The screen of whoever runs the tests may be locked, and macOS and Windows tell the
+        // agent, which would forget its keys.
+        home.write("config/settings.toml", "[agent]\nforget_on_lock = false\n");
         home
     }
 
