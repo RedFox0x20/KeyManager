@@ -1,6 +1,6 @@
 //! Backups, shares of their passphrases, and keys on paper.
 
-use super::parts::{FileField, collect, output_box};
+use super::parts::{FileField, collect, secret_box};
 use super::{Page, Shared};
 use crate::backups::{
     self, PAPER_HINT, PaperKey, Target, combine_text, passphrase_page, print_key, share_pages,
@@ -359,7 +359,7 @@ impl Backup {
             }
             if !made.secrets.is_empty() {
                 let label = "Write this down now. It is not stored anywhere";
-                output_box(ui, label, &made.secrets, shared);
+                secret_box(ui, label, &made.secrets);
             }
             let text = "Copy the backup to another device, and keep the passphrase elsewhere.";
             callout(ui, Tone::Warning, text);

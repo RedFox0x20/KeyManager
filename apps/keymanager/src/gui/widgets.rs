@@ -1,8 +1,11 @@
 //! Small building blocks shared by the pages.
 
+use super::clipboard::copy_secret;
 use super::theme::{self, Tone};
 use super::worker::{Task, Work};
-use egui::{CornerRadius, Frame, Margin, Response, RichText, Role, Stroke, Ui, WidgetInfo};
+use egui::{
+    CornerRadius, Frame, Margin, OutputCommand, Response, RichText, Role, Stroke, Ui, WidgetInfo,
+};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::Strength;
 use secrecy::SecretString;
@@ -382,9 +385,23 @@ impl SecretInput {
 }
 
 /// Shows a field whose text is secret. Its undo history would keep every
-/// version of the text, also when the field is gone, so there is none.
+/// version of the text, also when the field is gone, so there is none. What the user
+/// copies from it is copied as a secret, and selecting a part does not copy it, as it
+/// would do elsewhere on Linux.
 pub fn secret_text(ui: &mut Ui, field: egui::TextEdit<'_>) -> Response {
+    let before = ui.output(|output| output.commands.len());
     let mut output = field.show(ui);
+    let new = ui.output_mut(|output| {
+        let before = before.min(output.commands.len());
+        output.commands.split_off(before)
+    });
+    for command in new {
+        match command {
+            OutputCommand::CopyText(text) => copy_secret(ui.ctx(), &Zeroizing::new(text)),
+            OutputCommand::TextSelectionSettled(text) => drop(Zeroizing::new(text)),
+            other => ui.ctx().send_cmd(other),
+        }
+    }
     output.state.clear_undoer();
     output.state.store(ui.ctx(), output.response.id);
     output.response.response.clone()

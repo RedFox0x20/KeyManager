@@ -35,6 +35,8 @@ aes = "0.9"
 aes-kw = { version = "0.3", features = ["zeroize"] }
 anyhow = "1"
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+# The toolkit uses it too. Only this way, secrets stay out of the history of the clipboard.
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 assert_cmd = "2"
 cbc = { version = "0.2", features = ["alloc", "block-padding"] }
 clap = { version = "4.5", features = ["derive"] }

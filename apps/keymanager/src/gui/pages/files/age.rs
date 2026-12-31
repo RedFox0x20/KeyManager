@@ -9,7 +9,7 @@ use crate::files::{
 };
 use crate::gui::pages::Shared;
 use crate::gui::pages::parts::{
-    Input, Source, Subject, output_box, recipient_box, unverified_notes,
+    Input, Source, Subject, output_box, recipient_box, secret_box, unverified_notes,
 };
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
@@ -482,7 +482,7 @@ impl Age {
             self.decrypting.show(ui);
         });
         if let Some(text) = &self.decrypted {
-            output_box(ui, "Decrypted", text, shared);
+            secret_box(ui, "Decrypted", text);
             if ui.button("Clear").clicked() {
                 self.decrypted = None;
             }

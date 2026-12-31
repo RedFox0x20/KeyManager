@@ -14,7 +14,7 @@ mod hardware;
 mod health;
 mod hosts;
 mod openpgp;
-mod parts;
+pub mod parts;
 pub mod settings;
 mod signing;
 mod smime;

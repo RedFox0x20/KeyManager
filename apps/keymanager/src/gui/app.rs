@@ -2,6 +2,7 @@
 
 mod sidebar;
 
+use super::clipboard::{Clipboard, Outcome, take_copied};
 use super::commands::Command;
 use super::dropped::Dropped;
 use super::logo;
@@ -49,6 +50,8 @@ pub struct App {
     palette: Option<Palette>,
     help: bool,
     dropped: Dropped,
+    /// Where secrets are copied to. There is none without a real window.
+    clipboard: Option<Clipboard>,
 }
 
 /// Removes a typed question mark, and tells whether there was one. Its key
@@ -117,6 +120,42 @@ impl App {
             palette: None,
             help: false,
             dropped: Dropped::default(),
+            clipboard: None,
+        }
+    }
+
+    /// Lets the user copy secrets to this clipboard.
+    pub fn use_clipboard(&mut self, clipboard: Clipboard) {
+        self.clipboard = Some(clipboard);
+    }
+
+    /// Copies the secret that the user wanted to have, and says what became of it.
+    fn copy_secrets(&mut self, ui: &Ui) {
+        let notices = &mut self.content.shared.notices;
+        let secret = take_copied(ui.ctx());
+        let Some(clipboard) = &self.clipboard else {
+            if secret.is_some() {
+                notices.error("The clipboard cannot be used.");
+            }
+            return;
+        };
+        if let Some(secret) = secret {
+            clipboard.copy(secret);
+        }
+        while let Some(outcome) = clipboard.outcome() {
+            match outcome {
+                Outcome::Copied => {
+                    notices.success("Copied. It stays in the clipboard for one minute.");
+                }
+                Outcome::Unreachable(secret) => {
+                    ui.ctx().copy_text(secret.to_string());
+                    notices.success(
+                        "Copied. It cannot be removed later, so copy something else after you \
+                         used it.",
+                    );
+                }
+                Outcome::Failed(error) => notices.error(format!("Not copied: {error}")),
+            }
         }
     }
 
@@ -381,6 +420,7 @@ impl App {
             self.show_page(page);
         }
         self.forget_secrets(ui);
+        self.copy_secrets(ui);
         self.content.shared.notices.show(ui);
         self.confirm_close(ui);
         self.sync_settings(ui);
@@ -402,6 +442,12 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, PAGE_KEY, &self.page);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(clipboard) = self.clipboard.take() {
+            clipboard.finish();
+        }
     }
 }
 
@@ -681,6 +727,55 @@ mod tests {
         });
         assert_eq!(value(&harness, "Password"), "");
         assert_eq!(value(&harness, TEXT), "some text");
+    }
+
+    #[test]
+    fn secrets_are_copied_apart_from_other_texts() {
+        let copied = |harness: &Harness<'static, App>| {
+            let commands = &harness.output().platform_output.commands;
+            commands.iter().any(|command| {
+                use egui::OutputCommand::{CopyText, TextSelectionSettled};
+                matches!(command, CopyText(_) | TextSelectionSettled(_))
+            })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(Paths::below(dir.path()), Settings::default(), None, None);
+        let show = |ui: &mut Ui, app: &mut App| {
+            crate::gui::pages::parts::secret_box(ui, "Decrypted", "secret text");
+            app.copy_secrets(ui);
+            app.content.shared.notices.show(ui);
+        };
+        let mut harness = Harness::builder()
+            .with_context_setup(theme::install_fonts)
+            .build_ui_state(show, app);
+        let board = crate::gui::clipboard::fake::Fake::default();
+        let lifetime = std::time::Duration::from_secs(600);
+        let clipboard = board.start(&harness.ctx, lifetime);
+        harness.state_mut().use_clipboard(clipboard);
+        for with_button in [true, false] {
+            board.copy_elsewhere("");
+            if with_button {
+                harness.get_by_label_contains("Copy").click();
+            } else {
+                harness.get_by_label("Decrypted").focus();
+                harness.run_steps(2);
+                harness.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+                harness.step();
+                harness.event(Event::Copy);
+            }
+            for _ in 0..500 {
+                harness.step();
+                assert!(!copied(&harness));
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                if board.content().as_deref() == Some("secret text") {
+                    break;
+                }
+            }
+            assert_eq!(board.content().as_deref(), Some("secret text"));
+        }
+        let clipboard = harness.state_mut().clipboard.take().unwrap();
+        clipboard.finish();
+        assert_eq!(board.content(), None);
     }
 
     #[test]

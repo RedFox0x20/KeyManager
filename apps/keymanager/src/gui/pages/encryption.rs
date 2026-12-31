@@ -2,7 +2,7 @@
 
 use super::parts::{
     Input, KeyList, Keys, SignerField, SigningKey, Source, Subject, collect, gnupg_passphrase,
-    outdated_notes, output_box, recipient_box, reports, unverified_notes,
+    outdated_notes, output_box, recipient_box, reports, secret_box, unverified_notes,
 };
 use super::{Page, Shared};
 use crate::activity::record;
@@ -678,7 +678,7 @@ impl Encryption {
         section_gap(ui);
         reports(ui, &decrypted.reports);
         match &decrypted.output {
-            Output::Text(text) => output_box(ui, "Decrypted", text, shared),
+            Output::Text(text) => secret_box(ui, "Decrypted", text),
             Output::File(path) => {
                 ui.label(format!("Saved as {}", path.display()));
             }
