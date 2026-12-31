@@ -193,7 +193,7 @@ fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
     Ok(match report.outcome {
         ReleaseOutcome::Valid => Exit::Success,
         ReleaseOutcome::Unconfirmed => args.demand.unconfirmed(cx),
-        ReleaseOutcome::UnknownKey => Exit::UnknownSigner,
-        _ => Exit::BadSignature,
+        ReleaseOutcome::UnknownKey => Exit::Unknown,
+        _ => Exit::Wrong,
     })
 }

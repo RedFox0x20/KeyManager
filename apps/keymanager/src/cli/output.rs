@@ -1,6 +1,7 @@
 //! Results for people and for scripts.
 
-use crate::messages::{clean_lines, write_stdout};
+use super::exit::Exit;
+use crate::messages::{clean_lines, printable_lines, tell, write_stdout};
 use crate::new_keys;
 use anyhow::Result;
 use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm, Strength};
@@ -20,6 +21,35 @@ const JSON_VERSION: u32 = 1;
 struct Document<T> {
     version: u32,
     data: T,
+}
+
+/// A line on standard error for scripts.
+#[derive(Serialize)]
+struct Message<'a> {
+    version: u32,
+    message: &'a str,
+}
+
+/// The last line on standard error for scripts, if a command failed.
+#[derive(Serialize)]
+struct Failure<'a> {
+    version: u32,
+    error: Problem<'a>,
+}
+
+#[derive(Serialize)]
+struct Problem<'a> {
+    message: &'a str,
+    /// The exit code.
+    code: u8,
+}
+
+/// Shows something for scripts in one line on standard error.
+fn tell_json(data: &impl Serialize) {
+    // Texts and numbers can always be written.
+    if let Ok(line) = serde_json::to_string(data) {
+        tell(&line);
+    }
 }
 
 #[derive(Serialize)]
@@ -109,6 +139,34 @@ impl Output {
 
     pub const fn is_json(&self) -> bool {
         self.json
+    }
+
+    /// Tells the user something apart from the result.
+    pub fn message(&self, text: &str) {
+        let message = &printable_lines(text);
+        if self.json {
+            let version = JSON_VERSION;
+            tell_json(&Message { version, message });
+        } else {
+            tell(message);
+        }
+    }
+
+    /// Tells why the command fails. The reason can contain text from a server or
+    /// another program.
+    pub fn error(&self, reason: &str, exit: Exit) {
+        let message = &printable_lines(reason);
+        if self.json {
+            tell_json(&Failure {
+                version: JSON_VERSION,
+                error: Problem {
+                    message,
+                    code: exit as u8,
+                },
+            });
+        } else {
+            tell(&format!("error: {message}"));
+        }
     }
 
     /// Prints bytes unchanged.

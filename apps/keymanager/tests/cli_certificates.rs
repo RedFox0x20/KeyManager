@@ -458,7 +458,7 @@ fn servers_are_checked_against_the_system_or_a_given_authority() {
     assert_eq!((code, &report["trusted"]), (3, &false.into()), "{report}");
     assert_eq!(check("--ca root.pem", "root.pem").0, 0);
     drop(server);
-    home.fails(1, &format!("tls check localhost:{port} --ca root.pem"));
+    home.fails(6, &format!("tls check localhost:{port} --ca root.pem"));
     home.fails(2, "tls check localhost:port");
 }
 

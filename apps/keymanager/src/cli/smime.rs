@@ -291,8 +291,8 @@ pub(super) fn describe(reports: &[Report]) -> String {
 pub(super) const fn exit(outcome: Outcome) -> Exit {
     match outcome {
         Outcome::Trusted => Exit::Success,
-        Outcome::UnknownSigner => Exit::UnknownSigner,
-        Outcome::Expired | Outcome::Invalid => Exit::BadSignature,
+        Outcome::UnknownSigner => Exit::Unknown,
+        Outcome::Expired | Outcome::Invalid => Exit::Wrong,
     }
 }
 
@@ -530,7 +530,7 @@ fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
     activity::record(&cx.paths, "Decrypted with a certificate", &own.name);
     let outcome = opened.reports.as_deref().map(overall);
     Ok(match outcome.map(exit) {
-        Some(Exit::BadSignature) => Exit::BadSignature,
+        Some(Exit::Wrong) => Exit::Wrong,
         _ => Exit::Success,
     })
 }

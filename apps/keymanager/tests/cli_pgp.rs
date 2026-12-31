@@ -213,7 +213,10 @@ fn keys_go_to_gnupg_and_back() {
     assert_eq!(keys[0]["secret_key"], true);
     let id = keys[0]["fingerprint"].as_str().unwrap();
     let import = ["gnupg", "import", id, "--secret", "--passphrase-file"];
-    assert!(!home.run(&[&import[..], &["bad"]].concat()).status.success());
+    for file in ["bad", "/dev/null"] {
+        let output = home.run(&[&import[..], &[file]].concat());
+        assert_eq!(output.status.code(), Some(5), "{file}: {output:?}");
+    }
     home.ok(&[&import[..], &["pw"]].concat());
     assert_eq!(home.json(&["show", id])["secret_key"], "encrypted");
 }

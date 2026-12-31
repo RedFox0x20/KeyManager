@@ -324,3 +324,62 @@ fn a_missing_passphrase_names_the_option_that_helps() {
         assert!(text.contains(option), "{arguments}: {text}");
     }
 }
+
+#[test]
+fn an_unreachable_server_or_agent_has_an_exit_code_of_its_own() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("note"), "hello").unwrap();
+    for arguments in [
+        &["agent", "lock", "--passphrase-file", "/dev/null"][..],
+        &["tls", "check", "127.0.0.1:1"],
+        &["timestamp", "get", "note", "--server", "http://127.0.0.1:1"],
+    ] {
+        let output = keymanager(&home).args(arguments).output().unwrap();
+        assert_eq!(output.status.code(), Some(6), "{arguments:?}: {output:?}");
+    }
+}
+
+/// The lines on standard error, with their versions.
+fn messages(output: &std::process::Output) -> Vec<Value> {
+    let text = std::str::from_utf8(&output.stderr).unwrap();
+    text.lines()
+        .map(|line| {
+            let line: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(line["version"], 1);
+            line
+        })
+        .collect()
+}
+
+#[test]
+fn errors_and_messages_are_json_too() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |arguments: &[&str]| keymanager(&home).args(arguments).output().unwrap();
+
+    let output = run(&["--json", "ssh", "generate", "id"]);
+    assert_eq!(output.status.code(), Some(5));
+    let lines = messages(&output);
+    let error = &lines.last().unwrap()["error"];
+    assert_eq!(error["code"], 5);
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("--passphrase-file"), "{message}");
+    assert!(!message.starts_with("error"), "{message}");
+
+    let arguments = ["ssh", "generate", "id", "--no-passphrase", "--json"];
+    let old = ["--algorithm", "ed25519"];
+    let output = run(&[&arguments[..], &old].concat());
+    assert_eq!(output.status.code(), Some(0));
+    let output = run(&["ssh", "delete", "id", "--yes", "--json"]);
+    let lines = messages(&output);
+    assert_eq!(lines[0]["message"], "Deleted id.");
+
+    // Also for arguments that cannot be understood.
+    let output = run(&["ssh", "nothing", "--json"]);
+    assert_eq!(output.status.code(), Some(2));
+    let error = &messages(&output)[0]["error"];
+    assert_eq!(error["code"], 2);
+    let output = run(&["ssh", "nothing"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stderr.starts_with(b"error: "), "{output:?}");
+    assert_eq!(run(&["--help"]).status.code(), Some(0));
+}

@@ -23,7 +23,15 @@ pub enum HttpError {
         /// Where the redirect leads.
         target: String,
     },
-    /// Anything else, with the address.
+    /// Nobody could be contacted at such an address.
+    #[error("cannot load {url}: {reason}")]
+    Unusable {
+        /// The address.
+        url: String,
+        /// What is wrong with it.
+        reason: String,
+    },
+    /// The server cannot be reached, or gave no usable answer.
     #[error("cannot load {url}: {reason}")]
     Failed {
         /// The address.
@@ -62,6 +70,12 @@ fn agent_trusting(transport: Transport, roots: RootCerts) -> ureq::Agent {
 fn failed(url: &str, error: &ureq::Error) -> HttpError {
     match error {
         ureq::Error::StatusCode(404) => HttpError::NotFound(url.to_owned()),
+        ureq::Error::BadUri(_) | ureq::Error::Http(_) | ureq::Error::RequireHttpsOnly(_) => {
+            HttpError::Unusable {
+                url: url.to_owned(),
+                reason: error.to_string(),
+            }
+        }
         error => HttpError::Failed {
             url: url.to_owned(),
             reason: error.to_string(),

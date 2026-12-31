@@ -163,7 +163,7 @@ fn check(args: &Check, cx: &Context) -> Result<Exit> {
     Ok(if report.problems.is_empty() {
         Exit::Success
     } else {
-        Exit::BadSignature
+        Exit::Wrong
     })
 }
 

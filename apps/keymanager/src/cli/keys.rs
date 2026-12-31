@@ -181,11 +181,7 @@ fn check_health(fix: bool, cx: &Context) -> Result<Exit> {
         bail!("not every problem could be fixed");
     }
     let serious = findings.iter().any(|f| f.severity == Severity::Serious);
-    Ok(if serious {
-        Exit::BadSignature
-    } else {
-        Exit::Success
-    })
+    Ok(if serious { Exit::Wrong } else { Exit::Success })
 }
 
 fn is_interactive(cx: &Context) -> bool {
@@ -810,7 +806,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             let result = rotate(args, cx);
             if args.wait {
                 if let Err(error) = &result {
-                    super::print_error("error", error);
+                    cx.out
+                        .error(&format!("{error:#}"), super::exit::code(error));
                 }
                 super::ssh::wait_for_enter();
             }

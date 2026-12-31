@@ -556,6 +556,10 @@ fn terminal_that_waits_ends_only_its_own_choice() {
     home.ok("agent lock --passphrase-file pw");
     second.types("\x03");
     second.sees("no longer asks");
+    home.sandbox.write("wrong", "other\n");
+    let mut unlock = home.command("agent unlock --passphrase-file wrong");
+    let output = unlock.output().unwrap();
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
     home.ok("agent unlock --passphrase-file pw");
     assert!(!signs(sign(&home)));
 }
@@ -725,7 +729,7 @@ fn window_that_cannot_open_is_no_refusal() {
         .unwrap();
     let question = br#"{"TouchCard":"Me"}"#;
     window.stdin.take().unwrap().write_all(question).unwrap();
-    assert_eq!(window.wait().unwrap().code(), Some(6));
+    assert_eq!(window.wait().unwrap().code(), Some(7));
 }
 
 #[test]

@@ -476,28 +476,6 @@ impl From<Reason> for revocation::Reason {
     }
 }
 
-/// Whether the passphrase of a certificate key is missing or wrong.
-pub fn is_passphrase_problem(error: &anyhow::Error) -> bool {
-    let store = error.downcast_ref::<StoreError>();
-    let cert = error.downcast_ref::<CertError>();
-    let cert = cert.or(match error.downcast_ref() {
-        Some(AcmeError::Cert(error)) => Some(error),
-        _ => None,
-    });
-    let store = store.or(match cert {
-        Some(CertError::Store(error)) => Some(error),
-        _ => None,
-    });
-    matches!(
-        store,
-        Some(
-            StoreError::EmptyPassphrase
-                | StoreError::PassphraseNeeded
-                | StoreError::WrongPassphrase
-        )
-    )
-}
-
 /// Dates are in seconds since 1970.
 #[derive(Serialize)]
 struct Row<'a> {
@@ -1236,8 +1214,8 @@ impl Session<'_> {
         }
         Ok(match report.outcome() {
             Outcome::Trusted => Exit::Success,
-            Outcome::UnknownAuthority => Exit::UnknownSigner,
-            Outcome::Invalid => Exit::BadSignature,
+            Outcome::UnknownAuthority => Exit::Unknown,
+            Outcome::Invalid => Exit::Wrong,
         })
     }
 
@@ -1579,19 +1557,27 @@ impl Session<'_> {
             was_ordered(stored) && (names.is_empty() || names.contains(&stored.entry.name))
         });
         let client = self.client();
-        let mut rows = Vec::new();
+        let (mut rows, mut codes) = (Vec::new(), Vec::new());
         for stored in &all {
+            let mut code = Exit::Success;
             let (result, error) = if let Some(problem) = &stored.order_problem {
                 // Whether it is due or not, or else it would end one day without notice.
+                code = Exit::Failure;
                 ("failed", Some(problem.clone()))
             } else if !early && !is_due(stored) {
                 ("not-due", None)
             } else {
                 match self.renew_one(&client, stored, source) {
                     Ok(()) => ("renewed", None),
-                    Err(error) => ("failed", Some(format!("{error:#}"))),
+                    Err(error) => {
+                        code = super::exit::code(&error);
+                        ("failed", Some(format!("{error:#}")))
+                    }
                 }
             };
+            if code != Exit::Success {
+                codes.push(code);
+            }
             rows.push(RenewalRow {
                 name: &stored.entry.name,
                 result,
@@ -1603,7 +1589,12 @@ impl Session<'_> {
             writeln!(text, "{:<24} {:<8} {error}", row.name, row.result)
         });
         self.cx.out.print(&rows, &text)?;
-        let failed = rows.iter().any(|row| row.error.is_some());
-        Ok(if failed { Exit::Failure } else { Exit::Success })
+        codes.dedup();
+        Ok(match codes[..] {
+            [] => Exit::Success,
+            // All for the same reason.
+            [code] => code,
+            _ => Exit::Failure,
+        })
     }
 }

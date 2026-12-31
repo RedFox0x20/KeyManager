@@ -259,7 +259,7 @@ fn pebble(home: &Home) -> Option<(Pebble, String)> {
 #[test]
 fn acme_order_is_renewed_without_questions() {
     let home = Home::new();
-    let Some((_pebble, options)) = pebble(&home) else {
+    let Some((server, options)) = pebble(&home) else {
         return;
     };
     let order = |name: &str| format!("acme issue {name} --for a.example.org {options}");
@@ -287,14 +287,20 @@ fn acme_order_is_renewed_without_questions() {
 
     // One that needs a passphrase fails, and the other one is renewed.
     let output = home.run("acme renew --batch --early --json");
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(5));
     let rows: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(rows["data"][0]["result"], "failed");
     assert_eq!(rows["data"][1]["result"], "renewed");
     assert_ne!(serial("web"), web);
     assert_eq!(serial("locked"), locked);
+    assert_eq!(home.code("acme renew locked --batch --early"), Some(5));
     home.ok("acme renew locked --early --passphrase-file pw");
     assert_ne!(serial("locked"), locked);
+
+    drop(server);
+    assert_eq!(home.code("acme renew web --early"), Some(6));
+    // For several reasons.
+    assert_eq!(home.code("acme renew --batch --early"), Some(1));
 }
 
 #[test]

@@ -22,7 +22,7 @@ use km_ssh::config_file::{self, ConfigFile};
 use km_ssh::health::{Unlisted, unlisted_keys};
 use km_ssh::login::Login;
 use km_ssh::server::Account;
-use km_ssh::session::{Client, Outcome};
+use km_ssh::session::{Client, HostKeyIssue, Outcome};
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart};
 use km_ssh::{agent_client, store, way_back};
 use secrecy::SecretString;
@@ -634,6 +634,14 @@ fn test_host(client: &Client, host: &str, cx: &Context) -> Result<Exit> {
     }
     let report = client.test(host)?;
     let success = report.outcome == Outcome::Success;
+    let exit = match (report.outcome, report.host_key_issue) {
+        (Outcome::Success, _) => Exit::Success,
+        (Outcome::Unreachable, _) => Exit::Unreachable,
+        (_, Some(HostKeyIssue::Changed | HostKeyIssue::Revoked)) => Exit::Wrong,
+        (_, Some(HostKeyIssue::New)) => Exit::Unknown,
+        // One on the way says nothing about this server.
+        (_, Some(HostKeyIssue::OnTheWay) | None) => Exit::Failure,
+    };
     let mut text = format!("{}\n", explain(report.outcome));
     if let Some(kex) = &report.key_exchange {
         let kind = match report.is_quantum_safe() {
@@ -656,11 +664,7 @@ fn test_host(client: &Client, host: &str, cx: &Context) -> Result<Exit> {
         messages: report.messages,
     };
     cx.out.print(row, &text)?;
-    Ok(if success {
-        Exit::Success
-    } else {
-        Exit::Failure
-    })
+    Ok(exit)
 }
 
 fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
@@ -696,7 +700,8 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
             if let Err(error) = &result
                 && *wait
             {
-                cx.message(&format!("error: {error:#}"));
+                cx.out
+                    .error(&format!("{error:#}"), super::exit::code(error));
             }
             if *wait {
                 wait_for_enter();

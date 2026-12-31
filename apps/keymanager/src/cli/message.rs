@@ -932,7 +932,7 @@ pub fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
     finish(file, Some(&reports), used, cx)?;
     let is_invalid = |report: &Report| report.outcome == Outcome::Invalid;
     Ok(if reports.iter().any(is_invalid) {
-        Exit::BadSignature
+        Exit::Wrong
     } else {
         Exit::Success
     })

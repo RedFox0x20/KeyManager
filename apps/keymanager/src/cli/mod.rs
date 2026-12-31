@@ -7,6 +7,7 @@ mod agent;
 mod backup;
 mod cert;
 mod contacts;
+mod exit;
 mod git;
 mod gpg;
 mod gpgsm;
@@ -31,6 +32,7 @@ use crate::new_keys::Choice;
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
+use exit::Exit;
 use km_core::settings::{Defaults, Settings};
 use km_platform::paths::Paths;
 use output::Output;
@@ -38,28 +40,6 @@ use serde::Serialize;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
-
-/// Exit codes that scripts can rely on.
-///
-/// Usage errors end with 2, which `clap` returns itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Exit {
-    Success = 0,
-    Failure = 1,
-    #[cfg(not(feature = "gui"))]
-    Usage = 2,
-    /// A signature is wrong, or there is none.
-    BadSignature = 3,
-    /// The key that signed is not known, or nobody confirmed whose it is and the
-    /// user insists on that.
-    UnknownSigner = 4,
-    /// A passphrase is missing or wrong.
-    Passphrase = 5,
-    /// The agent's window with a question failed, which is no refusal.
-    #[cfg(feature = "gui")]
-    CannotAsk = 6,
-}
 
 /// Takes the algorithm that the user named, or the usual one, and tells why.
 fn algorithm<T: Copy>(
@@ -98,7 +78,7 @@ impl Demand {
     /// The exit code for something genuine by somebody whom nobody confirmed.
     fn unconfirmed(&self, cx: &Context) -> Exit {
         if self.require_trusted {
-            return Exit::UnknownSigner;
+            return Exit::Unknown;
         }
         cx.message(
             "warning: Nobody confirmed whose key this is. In a script, add --require-trusted to \
@@ -111,8 +91,8 @@ impl Demand {
         match outcome {
             Outcome::Valid => Exit::Success,
             Outcome::Unconfirmed => self.unconfirmed(cx),
-            Outcome::UnknownKey => Exit::UnknownSigner,
-            Outcome::Invalid => Exit::BadSignature,
+            Outcome::UnknownKey => Exit::Unknown,
+            Outcome::Invalid => Exit::Wrong,
         }
     }
 }
@@ -147,10 +127,8 @@ pub struct Context {
 
 impl Context {
     /// Tells the user what happened, without disturbing the results.
-    // An unused `self` does no harm, and shows that messages need a command.
-    #[expect(clippy::unused_self, reason = "all messages go through this type")]
     pub fn message(&self, text: &str) {
-        tell(&printable_lines(text));
+        self.out.message(text);
     }
 
     /// Asks whether an imported secret key belongs to the user. Scripts get no
@@ -200,7 +178,7 @@ fn answer(question: &str) -> std::io::Result<String> {
 ///
 /// Without a command, the graphical interface opens.
 #[derive(Debug, Parser)]
-#[command(name = "keymanager", version)]
+#[command(name = "keymanager", version, after_long_help = exit::TABLE)]
 struct Cli {
     /// Print results as JSON
     #[arg(long, global = true)]
@@ -327,16 +305,39 @@ pub fn run() -> ExitCode {
     if std::env::var_os(km_hardware::fido::ASKPASS_MARKER).is_some() {
         return askpass();
     }
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => return wrong_arguments(&error),
+    };
     let exit = execute(&cli).unwrap_or_else(|error| {
         if output::is_closed_pipe(&error) {
             // The reader, such as `head`, has seen enough.
             return Exit::Success;
         }
-        print_error("error", &error);
-        exit_code(&error)
+        let exit = exit::code(&error);
+        Output::new(cli.json).error(&format!("{error:#}"), exit);
+        exit
     });
     ExitCode::from(exit as u8)
+}
+
+/// Explains the arguments, which is an error unless the user asked for that.
+fn wrong_arguments(error: &clap::Error) -> ExitCode {
+    let wants_json = std::env::args_os().any(|argument| argument == "--json");
+    if error.use_stderr() && wants_json {
+        let text = error.render().to_string();
+        let text = text.trim_end();
+        let text = text.strip_prefix("error: ").unwrap_or(text);
+        Output::new(true).error(text, Exit::Usage);
+    } else {
+        // If nobody reads this, there is nothing to tell.
+        let _ = error.print();
+    }
+    ExitCode::from(if error.use_stderr() {
+        Exit::Usage as u8
+    } else {
+        Exit::Success as u8
+    })
 }
 
 /// Shows an error, which can contain text from a server or another program.
@@ -354,93 +355,6 @@ fn askpass() -> ExitCode {
             print_error("error", &error);
             ExitCode::FAILURE
         }
-    }
-}
-
-/// Tells scripts apart what they can react to.
-fn exit_code(error: &anyhow::Error) -> Exit {
-    use km_hardware::card::CardError;
-    use km_hardware::fido::FidoError;
-    use km_pgp::key::KeyError as PgpKeyError;
-    use km_pgp::message::MessageError;
-    use km_pgp::store::StoreError as PgpError;
-    use km_ssh::key::KeyError;
-    use km_ssh::store::StoreError;
-    use km_x509::pkcs12::Pkcs12Error;
-    use km_x509::store::StoreError as CertificateError;
-
-    if error.is::<message::BadSignature>() {
-        return Exit::BadSignature;
-    }
-    let passphrase = error.is::<passphrase::PassphraseError>()
-        || error
-            .downcast_ref()
-            .is_some_and(km_files::Error::is_passphrase)
-        || matches!(
-            error.downcast_ref(),
-            Some(km_backup::archive::BackupError::WrongPassphrase)
-        )
-        || cert::is_passphrase_problem(error)
-        || matches!(
-            error.downcast_ref(),
-            Some(StoreError::Key(
-                KeyError::EmptyPassphrase | KeyError::PassphraseNeeded | KeyError::WrongPassphrase
-            ))
-        )
-        || matches!(
-            error.downcast_ref(),
-            Some(PgpError::Key(
-                PgpKeyError::EmptyPassphrase
-                    | PgpKeyError::PassphraseNeeded
-                    | PgpKeyError::WrongPassphrase
-            ))
-        )
-        || matches!(
-            error.downcast_ref(),
-            Some(
-                MessageError::WrongPassword
-                    | MessageError::Key(
-                        PgpKeyError::EmptyPassphrase
-                            | PgpKeyError::PassphraseNeeded
-                            | PgpKeyError::WrongPassphrase
-                    )
-            )
-        )
-        || matches!(
-            error.downcast_ref(),
-            Some(
-                CertificateError::EmptyPassphrase
-                    | CertificateError::PassphraseNeeded
-                    | CertificateError::WrongPassphrase
-            )
-        )
-        || matches!(
-            error.downcast_ref(),
-            Some(
-                Pkcs12Error::WrongPassword
-                    | Pkcs12Error::EmptyPassword
-                    | Pkcs12Error::Store(
-                        CertificateError::EmptyPassphrase
-                            | CertificateError::PassphraseNeeded
-                            | CertificateError::WrongPassphrase
-                    )
-            )
-        )
-        || matches!(
-            error.downcast_ref(),
-            Some(
-                CardError::WrongPin { .. }
-                    | CardError::LastTry(_)
-                    | CardError::Blocked(_)
-                    | CardError::PinLength { .. }
-                    | CardError::Key(PgpKeyError::PassphraseNeeded | PgpKeyError::WrongPassphrase)
-            )
-        )
-        || matches!(error.downcast_ref(), Some(FidoError::WrongPin));
-    if passphrase {
-        Exit::Passphrase
-    } else {
-        Exit::Failure
     }
 }
 

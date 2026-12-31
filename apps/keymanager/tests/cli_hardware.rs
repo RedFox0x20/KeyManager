@@ -256,7 +256,7 @@ fn a_reset_needs_the_serial_number_and_a_confirmation() {
     assert_eq!(home.code(&[&reset[..], &["12345678"]].concat()), 1);
     assert_eq!(
         home.code(&[&["--yes"], &reset[..], &["00000000"]].concat()),
-        1
+        6
     );
     assert!(home.card()["keys"][0]["fingerprint"].is_string());
     home.ok(&[&["--yes"], &reset[..], &["12345678"]].concat());
@@ -311,8 +311,8 @@ fn a_missing_card_and_a_missing_service_are_explained() {
     let home = Home::with_card_key();
     home.write("card.json", "[]");
     assert_eq!(home.json(&["hardware", "list"]), serde_json::json!([]));
-    assert_eq!(home.code(&["hardware", "show"]), 1);
-    assert_eq!(home.code(&["sign", "note", "--passphrase-file", "pin"]), 1);
+    assert_eq!(home.code(&["hardware", "show"]), 6);
+    assert_eq!(home.code(&["sign", "note", "--passphrase-file", "pin"]), 6);
     // The real implementation, with a socket that does not exist.
     if cfg!(target_os = "linux") {
         let mut command = home.command(&["hardware", "list"]);
@@ -320,7 +320,7 @@ fn a_missing_card_and_a_missing_service_are_explained() {
             .env_remove("KEYMANAGER_SIMULATED_CARD")
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.status.code(), Some(6));
         let text = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(text.contains("smart card service is not running"), "{text}");
     }

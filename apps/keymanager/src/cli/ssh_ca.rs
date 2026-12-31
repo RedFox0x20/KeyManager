@@ -561,9 +561,9 @@ fn inspect(file: &Path, require_trusted: bool, cx: &Context) -> Result<Exit> {
     cx.out
         .print(row(&certificate, authority, revoked, None), &text)?;
     Ok(if state(&certificate, revoked) != "valid" {
-        Exit::BadSignature
+        Exit::Wrong
     } else if authority.is_none() && require_trusted {
-        Exit::UnknownSigner
+        Exit::Unknown
     } else {
         Exit::Success
     })

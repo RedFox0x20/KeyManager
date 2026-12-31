@@ -112,6 +112,7 @@ fn hosts_work_before_there_is_a_configuration() {
         return;
     }
     let output = Home::new().run("ssh host test keymanager.invalid");
+    assert_eq!(output.status.code(), Some(6));
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("cannot be reached"), "{text}");
     assert!(!text.contains("configuration file"), "{text}");
