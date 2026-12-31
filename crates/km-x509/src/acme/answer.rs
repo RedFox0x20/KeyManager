@@ -1,14 +1,16 @@
 //! Puts the answers where the authority looks for them, and removes them again.
 
 use super::{AcmeError, DnsRecord, Method, Observer};
+use crate::text::one_line;
 use km_platform::fs::{Access, Existing, Staged};
 use std::collections::HashMap;
-use std::io::{self, ErrorKind, Write as _};
+use std::io::{self, ErrorKind, Read, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
@@ -16,6 +18,10 @@ const PLACE: &str = "/.well-known/acme-challenge/";
 /// Longer requests do not come from an authority.
 const REQUEST_LIMIT: usize = 8 * 1024;
 const REQUEST_TIME: Duration = Duration::from_secs(10);
+/// Some programs wait until all name servers know a record.
+const HOOK_TIME: Duration = Duration::from_mins(10);
+/// How much of the messages of a program is kept.
+const HOOK_MESSAGES: usize = 4 * 1024;
 
 /// What the authority wants to see for a name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,7 +89,7 @@ impl Published {
                 for answer in answers {
                     // Remembered first, since a hook can fail halfway.
                     self.records.push(answer.record.clone());
-                    run_hook(command, "add", &answer.record)?;
+                    run_hook(command, "add", &answer.record, HOOK_TIME)?;
                 }
                 if *wait > 0 {
                     observer.note(&format!("Waiting {wait} seconds for the DNS records."));
@@ -156,8 +162,17 @@ impl Published {
             observer.note("You can remove the DNS records again.");
             return;
         }
+        let mut is_stuck = false;
         for record in &self.records {
-            if let Err(error) = run_hook(&self.hook, "remove", record) {
+            let start = Instant::now();
+            let result = if is_stuck {
+                Err(AcmeError::Hook("it does not end".to_owned()))
+            } else {
+                run_hook(&self.hook, "remove", record, HOOK_TIME)
+            };
+            // Waiting again for each of the others would take hours.
+            is_stuck |= start.elapsed() >= HOOK_TIME;
+            if let Err(error) = result {
                 observer.note(&format!(
                     "Cannot remove the record {}: {error}",
                     record.name
@@ -167,26 +182,67 @@ impl Published {
     }
 }
 
-/// Runs `PROGRAM ARGUMENTS add|remove NAME VALUE`. The value can start with `-`.
-fn run_hook(command: &[String], action: &str, record: &DnsRecord) -> Result<(), AcmeError> {
+/// Runs `PROGRAM ARGUMENTS add|remove NAME VALUE`. The value can start with `-`. A
+/// program that takes longer than `limit` is stopped.
+fn run_hook(
+    command: &[String],
+    action: &str,
+    record: &DnsRecord,
+    limit: Duration,
+) -> Result<(), AcmeError> {
     let (program, arguments) = command
         .split_first()
         .ok_or_else(|| AcmeError::Hook("there is no program".to_owned()))?;
-    let output = Command::new(program)
+    let failed = |error: io::Error| AcmeError::Hook(format!("cannot start {program}: {error}"));
+    let mut child = Command::new(program)
         .args(arguments)
         .args([action, &record.name, &record.value])
         .stdin(Stdio::null())
-        .output()
-        .map_err(|error| AcmeError::Hook(format!("cannot start {program}: {error}")))?;
-    if output.status.success() {
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(failed)?;
+    let (sender, messages) = mpsc::channel();
+    if let Some(stream) = child.stderr.take() {
+        std::thread::spawn(move || sender.send(read_end(stream)));
+    }
+    let end = Instant::now() + limit;
+    let status: ExitStatus = loop {
+        if let Some(status) = child.try_wait().map_err(failed)? {
+            break status;
+        }
+        if Instant::now() >= end {
+            // Fails only if it ended by itself just now.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AcmeError::Hook(format!(
+                "{program} did not end within {} seconds and was stopped",
+                limit.as_secs()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    if status.success() {
         return Ok(());
     }
-    let text = String::from_utf8_lossy(&output.stderr);
-    let last = text.lines().last().unwrap_or_default();
+    // Something that it started may keep the stream open.
+    let text = messages.recv_timeout(Duration::from_secs(1));
+    let text = text.unwrap_or_default();
+    let last = one_line(text.trim_end().lines().last().unwrap_or_default());
     Err(AcmeError::Hook(format!(
-        "{program} ended with {}: {last}",
-        output.status
+        "{program} ended with {status}: {last}"
     )))
+}
+
+/// Reads everything, so that the program can go on, and returns the end of it.
+fn read_end(mut stream: impl Read) -> String {
+    let mut end = Vec::new();
+    let mut part = [0; HOOK_MESSAGES];
+    while let Ok(length @ 1..) = stream.read(&mut part) {
+        end.extend_from_slice(&part[..length]);
+        end.drain(..end.len().saturating_sub(HOOK_MESSAGES));
+    }
+    String::from_utf8_lossy(&end).into_owned()
 }
 
 async fn serve(listener: TcpListener, texts: Arc<HashMap<String, String>>) {
@@ -337,6 +393,30 @@ mod tests {
         let expected = "add _acme-challenge.example.org value\n\
                         remove _acme-challenge.example.org value\n";
         assert_eq!(log, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_has_limited_time_and_its_messages_are_harmless() {
+        let run = |script: &str, limit| {
+            let command = ["sh", "-c", script].map(str::to_owned);
+            let record = answer("abc").unwrap().record;
+            let start = Instant::now();
+            let result = run_hook(&command, "add", &record, limit);
+            // Far less than what the scripts sleep.
+            assert!(start.elapsed() < Duration::from_secs(20), "{script}");
+            result.map_err(|error| error.to_string())
+        };
+        let (short, long) = (Duration::from_millis(200), Duration::from_secs(15));
+        let error = run("exec sleep 60", short).unwrap_err();
+        assert!(error.contains("did not end"), "{error}");
+        // What it leaves behind may keep running, and keeps its streams.
+        assert_eq!(run("sleep 30 & exit 0", long), Ok(()));
+        // More than fits into a pipe.
+        let chatty =
+            "head -c 300000 /dev/zero | tr '\\0' x >&2; printf '\\nno \\033[2J zone\\n' >&2";
+        let error = run(&format!("{chatty}; exit 1"), long).unwrap_err();
+        assert!(error.ends_with("no \u{fffd}[2J zone"), "{error}");
     }
 
     #[tokio::test]
