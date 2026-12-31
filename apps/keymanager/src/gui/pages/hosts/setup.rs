@@ -217,7 +217,7 @@ impl Setup {
             KeyChoice::New => (self.new_key.as_mut().map(NewKey::take), None),
             KeyChoice::Existing(name) => (None, Some(name.clone())),
         };
-        self.work = Some(Task::spawn(ui.ctx(), move || {
+        self.work = Some(Task::action(ui.ctx(), move || {
             carry_out(&paths, &input, request.as_ref(), existing, approved)
         }));
     }

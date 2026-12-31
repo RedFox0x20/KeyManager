@@ -156,7 +156,7 @@ fn ask(
     order: impl FnOnce(&mut Client) -> Result<(), ClientError> + Send + 'static,
 ) -> Work {
     let socket = shared.paths.agent_socket();
-    Task::spawn(ui.ctx(), move || {
+    Task::action(ui.ctx(), move || {
         Client::connect(&socket)
             .and_then(|mut client| order(&mut client))
             .map(|()| done.to_owned())
@@ -300,7 +300,7 @@ impl Agent {
                 Ok(None) => {
                     if primary_button(ui, "Start the agent", idle && shared.may_open_windows) {
                         let paths = shared.paths.clone();
-                        self.dialogs.run(Task::spawn(ui.ctx(), move || {
+                        self.dialogs.run(Task::action(ui.ctx(), move || {
                             agent_process::start(&paths)
                                 .map(|_| "The agent is running.".to_owned())
                                 .map_err(|error| sentence(&format!("{error:#}")))

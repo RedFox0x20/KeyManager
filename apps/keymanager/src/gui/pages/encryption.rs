@@ -558,7 +558,7 @@ impl Encryption {
         };
         // The password was taken out above.
         self.asked = self.question();
-        self.encrypting = Some(Task::spawn(ui.ctx(), move || {
+        self.encrypting = Some(Task::action(ui.ctx(), move || {
             let (paths, subject) = (job.paths.clone(), job.source.describe());
             let output = encrypt(job)?;
             record(&paths, "Encrypted", &subject);
@@ -661,7 +661,7 @@ impl Encryption {
                     card: on_card.map(|place| self.card.take(ui.ctx(), place)),
                 };
                 let replace = self.replace_opened;
-                self.decrypting = Some(Task::spawn(ui.ctx(), move || {
+                self.decrypting = Some(Task::action(ui.ctx(), move || {
                     let decrypted = decrypt(&paths, &source, &with, unlock, replace)?;
                     record(&paths, "Decrypted", &source.describe());
                     Ok(decrypted)

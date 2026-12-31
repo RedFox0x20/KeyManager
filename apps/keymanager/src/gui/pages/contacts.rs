@@ -278,7 +278,7 @@ pub struct Contacts {
 
 /// Starts work that ends with a message.
 fn run(ui: &Ui, work: impl FnOnce() -> Result<String> + Send + 'static) -> Step {
-    Step::Run(Task::spawn(ui.ctx(), move || {
+    Step::Run(Task::action(ui.ctx(), move || {
         work().map_err(|error| format!("{error:#}"))
     }))
 }

@@ -106,7 +106,7 @@ fn change(
     work: impl FnOnce(&Paths) -> Result<String> + Send + 'static,
 ) -> Work {
     let paths = paths.clone();
-    Task::spawn(ui.ctx(), move || {
+    Task::action(ui.ctx(), move || {
         work(&paths).map_err(|error| format!("{error:#}"))
     })
 }

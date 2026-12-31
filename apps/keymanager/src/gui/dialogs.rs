@@ -59,7 +59,7 @@ struct Open<D> {
 ///                 ui.heading(format!("Delete {name}?"));
 ///                 match delete_buttons(ui, "Delete", true) {
 ///                     (true, _) => Action::Close,
-///                     (_, true) => Action::Run(Task::spawn(ui.ctx(), move || delete(name))),
+///                     (_, true) => Action::Run(Task::action(ui.ctx(), move || delete(name))),
 ///                     _ => Action::None,
 ///                 }
 ///             }
@@ -271,7 +271,7 @@ mod tests {
                     let (sender, answer) = channel();
                     running.push(sender);
                     let answer = move || answer.recv().unwrap_or(Ok(String::new()));
-                    Action::Run(Task::spawn(ui.ctx(), answer))
+                    Action::Run(Task::action(ui.ctx(), answer))
                 }
                 _ => Action::None,
             }

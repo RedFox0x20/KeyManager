@@ -140,7 +140,7 @@ impl GitSigning {
         let hint = "Signs a commit that is not kept, and lets git check it";
         if ui.add_enabled(ready, button).on_hover_text(hint).clicked() {
             let git = git(paths);
-            self.work = Some(Task::spawn(ui.ctx(), move || {
+            self.work = Some(Task::action(ui.ctx(), move || {
                 git.test(&Scope::Global, false)
                     .map(|_| "Git signed a test commit and accepts the signature.".to_owned())
                     .map_err(|e| e.to_string())
@@ -237,7 +237,7 @@ impl GitSigning {
             if primary_button(ui, "Save to global configuration", self.work.is_none()) {
                 let plan = plan.clone();
                 let paths = shared.paths.clone();
-                self.work = Some(Task::spawn(ui.ctx(), move || {
+                self.work = Some(Task::action(ui.ctx(), move || {
                     crate::signing_setup::apply(&paths, &Scope::Global, &plan)
                         .inspect(|()| record(&paths, "Set up signing in git", "all repositories"))
                         .map(|()| "Git now signs all commits and tags.".to_owned())

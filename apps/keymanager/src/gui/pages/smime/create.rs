@@ -283,7 +283,7 @@ impl Create {
             as_mail: self.as_mail,
             replace: self.replace,
         };
-        self.work = Some(Task::spawn(ui.ctx(), move || job.run()));
+        self.work = Some(Task::action(ui.ctx(), move || job.run()));
     }
 }
 

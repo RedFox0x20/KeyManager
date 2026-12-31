@@ -84,7 +84,7 @@ impl Activity {
             delete_buttons(ui, "Delete entries", true)
         });
         if clear {
-            self.work = Some(Task::spawn(ui.ctx(), move || {
+            self.work = Some(Task::action(ui.ctx(), move || {
                 log.clear()
                     .map(|()| "The activity log is empty.".to_owned())
                     .map_err(|e| e.to_string())

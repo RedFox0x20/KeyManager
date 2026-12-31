@@ -720,7 +720,7 @@ fn run<T: 'static>(
     message: impl FnOnce(T) -> String + Send + 'static,
 ) -> Action {
     let paths = places.paths.clone();
-    Action::Run(Task::spawn(ui.ctx(), move || {
+    Action::Run(Task::action(ui.ctx(), move || {
         work()
             .inspect(|_| record(&paths, entry.0, &entry.1))
             .map(message)
@@ -795,7 +795,7 @@ fn run_import(
     work: impl FnOnce() -> Result<Import, StoreError> + Send + 'static,
 ) -> Action {
     let (paths, store) = (places.paths.clone(), places.store.clone());
-    Action::Run(Task::spawn(ui.ctx(), move || {
+    Action::Run(Task::action(ui.ctx(), move || {
         let mut import = work().map_err(|error| error.to_string())?;
         settle(&paths, &store, &mut import, |_| Ok(mine)).map_err(|e| format!("{e:#}"))?;
         Ok(describe_import(&import))

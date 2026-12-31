@@ -404,7 +404,7 @@ fn about(ui: &mut Ui, key: &Key) {
 
 /// Runs a change in the background and reports it with `message`.
 fn run(ui: &Ui, message: String, change: impl FnOnce() -> Result<()> + Send + 'static) -> Action {
-    Action::Run(Task::spawn(ui.ctx(), move || {
+    Action::Run(Task::action(ui.ctx(), move || {
         change()
             .map(|()| message)
             .map_err(|error| format!("{error:#}"))

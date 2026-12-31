@@ -428,6 +428,16 @@ impl Pages {
         self.settings.collect(shared);
     }
 
+    /// Whether the page for backups has secrets that are not stored anywhere.
+    pub fn has_new_secrets(&mut self) -> bool {
+        self.backup.has_new_secrets()
+    }
+
+    #[cfg(test)]
+    pub fn show_new_secrets(&mut self, secrets: &str) {
+        self.backup.show_made(secrets);
+    }
+
     /// Whether a page has changes that are not saved yet.
     pub fn has_unsaved_changes(&self, page: Page) -> bool {
         page == Page::SshConfig && self.ssh_config.has_changes()

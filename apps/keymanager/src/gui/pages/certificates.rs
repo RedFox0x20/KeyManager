@@ -52,7 +52,7 @@ impl Places {
         work: impl FnOnce(&Store) -> Result<String> + Send + 'static,
     ) -> Action {
         let places = self.clone();
-        Action::Run(Task::spawn(ui.ctx(), move || {
+        Action::Run(Task::action(ui.ctx(), move || {
             let message = work(&places.store).map_err(|error| format!("{error:#}"))?;
             activity::record(&places.paths, action, &subject);
             Ok(message)

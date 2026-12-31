@@ -10,6 +10,7 @@ use super::pages::{Page, Pages};
 use super::palette::{Choice, Palette};
 use super::theme;
 use super::widgets::{dialog, follow_focus, forget_secrets, item_title};
+use super::worker;
 use egui::{Event, Key, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_core::settings::{Settings, SettingsError};
@@ -23,6 +24,15 @@ const PAGE_KEY: &str = "page";
 /// Reads which page was open in the previous session.
 pub fn restore_page(storage: &dyn eframe::Storage) -> Option<Page> {
     eframe::get_value(storage, PAGE_KEY)
+}
+
+/// How far the question before closing the window is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closing {
+    NotAsked,
+    Asked,
+    /// The user agreed to lose something.
+    Agreed,
 }
 
 pub struct App {
@@ -44,8 +54,7 @@ pub struct App {
     outdated: bool,
     /// What is wrong with the settings.
     problem: Option<String>,
-    /// Whether to ask about unsaved changes before closing.
-    closing: bool,
+    closing: Closing,
     /// The command palette while it is open.
     palette: Option<Palette>,
     help: bool,
@@ -116,7 +125,7 @@ impl App {
             unsaved: None,
             outdated: false,
             problem,
-            closing: false,
+            closing: Closing::NotAsked,
             palette: None,
             help: false,
             dropped: Dropped::default(),
@@ -315,33 +324,60 @@ impl App {
         self.help = !(dismissed || close);
     }
 
-    /// Keeps the window open while the SSH configuration has unsaved changes.
+    /// Asks before something is lost by closing the window.
     fn confirm_close(&mut self, ui: &Ui) {
         let ctx = ui.ctx();
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.closing
-            && self.content.ssh_config.has_changes()
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.closing = true;
+        let is_requested = ctx.input(|input| input.viewport().close_requested());
+        match self.closing {
+            Closing::NotAsked if !is_requested => return,
+            Closing::NotAsked | Closing::Asked => {}
+            Closing::Agreed => return,
         }
-        if !self.closing {
+        let has_changes = self.content.ssh_config.has_changes();
+        let has_secrets = self.content.has_new_secrets();
+        let is_acting = worker::is_acting(ctx);
+        if !(has_changes || has_secrets || is_acting) {
+            self.closing = Closing::NotAsked;
             return;
         }
-        let (dismissed, (back, discard)) = dialog(ctx, "confirm-close", 380.0, |ui| {
-            ui.heading("Close without saving?");
-            ui.label("Your changes to the SSH configuration are not saved yet.");
-            ui.horizontal(|ui| {
-                let back = ui.button("Back to the editor").clicked();
-                (back, ui.button("Discard changes and close").clicked())
-            })
-            .inner
+        self.closing = Closing::Asked;
+        if is_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        let (title, back, close) = if has_changes {
+            let close = "Discard changes and close";
+            ("Close without saving?", "Back to the editor", close)
+        } else {
+            ("Close the window?", "Back", "Close anyway")
+        };
+        let (dismissed, (back, close)) = dialog(ctx, "confirm-close", 380.0, |ui| {
+            ui.heading(title);
+            if has_changes {
+                ui.label("Your changes to the SSH configuration are not saved yet.");
+            }
+            if has_secrets {
+                ui.label(
+                    "The secrets of your new backup are still on the screen. Without them, \
+                     nobody can open it, and they are not stored anywhere.",
+                );
+            }
+            if is_acting {
+                ui.label("Something is still running. Closing the window stops it.");
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| (ui.button(back).clicked(), ui.button(close).clicked()))
+                .inner
         });
-        if discard {
+        if close {
+            self.closing = Closing::Agreed;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if back || dismissed {
-            self.closing = false;
-            self.show_page(Page::SshConfig);
+            self.closing = Closing::NotAsked;
+            if has_changes {
+                self.show_page(Page::SshConfig);
+            } else if has_secrets {
+                self.show_page(Page::Backup);
+            }
         }
     }
 
@@ -454,6 +490,7 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    mod closing;
     mod sidebar;
     mod ssh_ca;
     #[cfg(unix)]

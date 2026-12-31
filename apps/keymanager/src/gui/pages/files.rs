@@ -41,7 +41,7 @@ impl<T: Send + 'static> Slow<T> {
     fn start(&mut self, ui: &Ui, work: impl FnOnce(&Progress) -> Result<T> + Send + 'static) {
         self.progress = Progress::default();
         let progress = self.progress.clone();
-        self.task = Some(Task::spawn(ui.ctx(), move || match work(&progress) {
+        self.task = Some(Task::action(ui.ctx(), move || match work(&progress) {
             Err(_) if progress.is_cancelled() => Ok(None),
             result => result.map(Some),
         }));

@@ -291,7 +291,7 @@ impl Open {
                 let passphrase =
                     (own.private == PrivatePart::Encrypted).then(|| self.passphrase.take());
                 let replace = self.replace;
-                Task::spawn(ui.ctx(), move || {
+                Task::action(ui.ctx(), move || {
                     decrypt(
                         &paths,
                         &own,

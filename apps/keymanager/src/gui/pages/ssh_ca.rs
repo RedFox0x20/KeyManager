@@ -917,7 +917,7 @@ fn create(
         (_, true) => {
             let (paths, name, algorithm) = (paths.clone(), name.clone(), *algorithm);
             let passphrase = passphrase.take();
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            Action::Run(Task::action(ui.ctx(), move || {
                 Authorities::new(paths.ssh_authorities())
                     .create(&name, algorithm, passphrase.as_ref())
                     .map_err(|e| e.to_string())?;
@@ -951,7 +951,7 @@ fn issue(ui: &mut Ui, form: &mut IssueForm, keys: &[String], paths: &Paths) -> A
             let name = form.authority.name.clone();
             let locked = form.authority.key.private.is_encrypted();
             let passphrase = locked.then(|| form.passphrase.take());
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            Action::Run(Task::action(ui.ctx(), move || {
                 wish.issue(&paths, &name, passphrase.as_ref())
                     .map_err(|error| format!("{error:#}"))
             }))
@@ -1038,7 +1038,7 @@ fn change_passphrase(
         (_, true) => {
             let (paths, name) = (paths.clone(), authority.name.clone());
             let (old, new) = (locked.then(|| old.take()), new.take());
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            Action::Run(Task::action(ui.ctx(), move || {
                 let original = Authorities::new(paths.ssh_authorities())
                     .change_passphrase(&name, old.as_ref(), new.as_ref())
                     .map_err(|e| e.to_string())?;
@@ -1077,7 +1077,7 @@ fn revoke(
         (_, true) => {
             let (paths, authority) = (paths.clone(), authority.to_owned());
             let (certificate, whole_key) = (certificate.clone(), *whole_key);
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            Action::Run(Task::action(ui.ctx(), move || {
                 let what = if whole_key {
                     format!("all for the key of certificate {serial}")
                 } else {

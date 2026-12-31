@@ -424,7 +424,7 @@ impl Running {
             records: Vec::new(),
             events,
             answers,
-            work: Some(Task::spawn(ui.ctx(), move || work(&mut reporter))),
+            work: Some(Task::action(ui.ctx(), move || work(&mut reporter))),
         })
     }
 

@@ -144,7 +144,7 @@ pub struct Hardware {
 
 /// Runs work in the background and reports its errors in words.
 fn run(ui: &Ui, work: impl FnOnce() -> Result<String> + Send + 'static) -> Action {
-    Action::Run(Task::spawn(ui.ctx(), move || {
+    Action::Run(Task::action(ui.ctx(), move || {
         work().map_err(|error| format!("{error:#}"))
     }))
 }

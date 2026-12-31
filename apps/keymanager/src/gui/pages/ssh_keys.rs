@@ -485,7 +485,7 @@ fn convert(
         (_, true) => {
             let (name, paths) = (name.to_owned(), paths.clone());
             let passphrase = encrypted.then(|| passphrase.take());
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            Action::Run(Task::action(ui.ctx(), move || {
                 let done = ssh_keys::convert(&paths, &name, passphrase.as_ref())
                     .map_err(|error| format!("{error:#}"))?;
                 Ok(done.unwrap_or_else(|| format!("{name} has the current format already.")))
@@ -507,7 +507,7 @@ fn claim(ui: &mut Ui, key: &KeyEntry, paths: &Paths) -> Action {
         (true, _) => Action::Close,
         (_, true) => {
             let (key, paths) = (key.clone(), paths.clone());
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            Action::Run(Task::action(ui.ctx(), move || {
                 own::claim_ssh(&paths, &key.fingerprint).map_err(|e| format!("{e:#}"))?;
                 record(&paths, "Confirmed an own SSH key", &key.name);
                 Ok(format!("{} is your own key now.", key.name))
@@ -537,7 +537,7 @@ fn create(ui: &mut Ui, form: &mut NewKey, paths: &Paths) -> Action {
         (true, _) => Action::Close,
         (_, true) => {
             let (request, paths) = (form.take(), paths.clone());
-            Action::Run(Task::spawn(ui.ctx(), move || request.run(&paths)))
+            Action::Run(Task::action(ui.ctx(), move || request.run(&paths)))
         }
         _ => Action::None,
     }
@@ -570,7 +570,7 @@ fn import(ui: &mut Ui, form: &mut ImportForm, paths: &Paths) -> Action {
             let (name, mine) = (form.name.clone(), form.mine);
             let passphrase = is_locked.then(|| form.passphrase.take());
             let paths = paths.clone();
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            Action::Run(Task::action(ui.ctx(), move || {
                 let key = own::import_ssh(&paths, &path, &name, passphrase.as_ref())
                     .map_err(|e| format!("{e:#}"))?;
                 record(&paths, "Imported an SSH key", &name);
@@ -611,7 +611,7 @@ fn change_passphrase(
             let old = encrypted.then(|| old.take());
             let new = new.take();
             *repeat = SecretInput::default();
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            Action::Run(Task::action(ui.ctx(), move || {
                 store
                     .change_passphrase(&name, old.as_ref(), Some(&new))
                     .inspect(|_| record(&paths, "Changed a passphrase", &name))
@@ -653,7 +653,7 @@ fn add_to_agent(
             let paths = paths.clone();
             let passphrase = encrypted.then(|| passphrase.take());
             let lifetime = (*minutes > 0).then(|| Duration::from_secs(*minutes * 60));
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            Action::Run(Task::action(ui.ctx(), move || {
                 let warning = add_ssh_in_use(&paths, &name, passphrase.as_ref(), lifetime)
                     .map_err(|error| format!("{error:#}"))?;
                 record(&paths, "Added a key to the SSH agent", &name);
@@ -690,7 +690,7 @@ fn delete(
         (true, _) => Action::Close,
         (_, true) => {
             let (key, paths) = (key.clone(), paths.clone());
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            Action::Run(Task::action(ui.ctx(), move || {
                 delete_key(&paths, &key).map_err(|error| format!("{error:#}"))
             }))
         }

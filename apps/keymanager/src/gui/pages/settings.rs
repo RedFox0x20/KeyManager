@@ -147,7 +147,7 @@ impl SettingsPage {
                     name: exported_name(&shared.settings, &path),
                     appearance: shared.settings.appearance.clone(),
                 };
-                self.exporting = Some(Task::spawn(ui.ctx(), move || {
+                self.exporting = Some(Task::action(ui.ctx(), move || {
                     theme
                         .save(&path)
                         .map(|()| format!("Saved the theme as {}.", path.display()))

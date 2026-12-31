@@ -201,7 +201,7 @@ impl Health {
             let button = egui::Button::new(format!("{}  {}", icon::WRENCH, fix.label()));
             if ui.add_enabled(!self.dialogs.is_working(), button).clicked() {
                 let (fix, paths) = (fix.clone(), shared.paths.clone());
-                self.dialogs.run(Task::spawn(ui.ctx(), move || {
+                self.dialogs.run(Task::action(ui.ctx(), move || {
                     fix.apply(&paths)
                         .map(|()| "Done.".to_owned())
                         .map_err(|error| format!("{error:#}"))
@@ -340,7 +340,7 @@ impl Health {
     fn change(&mut self, ui: &Ui, shared: &Shared, rotation: &Rotation, host: Option<String>) {
         let paths = shared.paths.clone();
         let old = rotation.old.clone();
-        self.dialogs.run(Task::spawn(ui.ctx(), move || {
+        self.dialogs.run(Task::action(ui.ctx(), move || {
             let rotations = Rotations::new(paths.ssh_rotations());
             let result = if let Some(host) = host {
                 rotations
@@ -462,7 +462,7 @@ impl Form {
     fn start(&mut self, ui: &Ui, paths: &Paths) -> Work {
         let (paths, old) = (paths.clone(), self.old.clone());
         let successor = self.successor();
-        Task::spawn(ui.ctx(), move || {
+        Task::action(ui.ctx(), move || {
             start(&paths, &old, &successor)
                 .map(|rotation| match rotation.hosts.len() {
                     0 => format!("{} is ready.", rotation.new),

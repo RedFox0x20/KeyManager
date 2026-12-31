@@ -155,7 +155,7 @@ impl Agent {
     #[cfg(unix)]
     fn set_up_gnupg(&mut self, ui: &Ui, shared: &Shared) {
         let paths = shared.paths.clone();
-        self.gnupg = Some(Task::spawn(ui.ctx(), move || {
+        self.gnupg = Some(Task::action(ui.ctx(), move || {
             let copy = || {
                 let plan = gnupg_setup::plan(&paths)?;
                 gnupg_setup::apply(&paths, &plan)?;
@@ -264,7 +264,7 @@ impl Agent {
             }
             if let Some((public_key, id)) = removed {
                 let paths = shared.paths.clone();
-                self.dialogs.run(Task::spawn(ui.ctx(), move || {
+                self.dialogs.run(Task::action(ui.ctx(), move || {
                     agent_client::remove(&public_key)
                         .inspect(|()| record(&paths, "Removed a key from the SSH agent", &id))
                         .map(|()| "Removed the key from the agent.".to_owned())
