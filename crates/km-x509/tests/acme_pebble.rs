@@ -18,6 +18,8 @@ use std::time::Duration;
 
 struct World {
     pebble: Pebble,
+    /// Certificate and key of the server.
+    identity: [String; 2],
     server: Server,
     store: Store,
     client: Client,
@@ -90,6 +92,7 @@ impl World {
             client: Client::new(sandbox.path().join("acme"), store.clone()),
             store,
             pebble,
+            identity: [certificate, secret],
             sandbox,
         })
     }
@@ -486,4 +489,44 @@ fn an_order_survives_a_lost_connection() {
     result.unwrap();
     assert_eq!(observer.times, 2);
     assert_eq!(world.certificate("web").names.len(), 2);
+}
+
+#[test]
+fn a_server_that_lost_the_account_gets_a_new_one() {
+    let Some(mut world) = World::new() else {
+        return;
+    };
+    let proxy = world.move_behind_proxy();
+    let contact = "me@example.org";
+    world.client.accept_terms(&world.server, contact).unwrap();
+    let file = std::fs::read_dir(world.sandbox.path().join("acme")).unwrap();
+    let file = file.map(|entry| entry.unwrap().path()).next().unwrap();
+    let file = file.join("account.json");
+    let account = || std::fs::read_to_string(&file).unwrap();
+    let old = account();
+    let version = "\"version\":1,";
+    assert!(old.contains(version) && old.contains(contact), "{old}");
+    // As the first release wrote it.
+    std::fs::write(&file, old.replace(version, "")).unwrap();
+    let [certificate, key] = &world.identity;
+    // Knows nothing about what the other one did.
+    let sandbox = Sandbox::new();
+    let other = Pebble::start(&sandbox, certificate, key);
+    proxy.connect_to(Some(other.port()));
+    let method = Method::Listen {
+        port: other.http_port,
+        address: Some(Ipv4Addr::LOCALHOST.into()),
+    };
+    let settings = world.settings(&["a.example.org"], method);
+    for (name, lost) in [("web", true), ("shop", false)] {
+        let mut user = nobody();
+        world
+            .client
+            .obtain(name, &settings, None, &mut user)
+            .unwrap();
+        let says_so = user.notes.iter().any(|note| note.contains("your account"));
+        assert_eq!(says_so, lost, "{:?}", user.notes);
+    }
+    let new = account();
+    assert!(new != old && new.contains(contact), "{new}");
 }

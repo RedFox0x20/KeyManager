@@ -35,6 +35,10 @@ use zeroize::Zeroizing;
 const ORDER: &str = "acme.json";
 /// Highest version of that file that this program knows.
 const ORDER_VERSION: u32 = 1;
+/// Highest version of the file with an account that this program knows.
+const ACCOUNT_VERSION: u32 = 1;
+/// What a server says that has lost an account.
+const LOST_ACCOUNT: &str = "urn:ietf:params:acme:error:accountDoesNotExist";
 const DIRECTORY_LIMIT: u64 = 1 << 20;
 
 /// How long to wait for a server. The library waits forever.
@@ -142,8 +146,14 @@ pub enum AcmeError {
         source: std::io::Error,
     },
     /// The account file is damaged.
-    #[error("cannot read the account: {0}")]
+    #[error(
+        "cannot read your account at the authority: {0}. Order a new certificate there to create \
+         another account"
+    )]
     Account(serde_json::Error),
+    /// The account file has contents that this program does not know.
+    #[error("your account at {0} was stored by a newer version of this program")]
+    NewerAccount(String),
     /// The connections could not be prepared.
     #[error("cannot start the network connections: {0}")]
     Runtime(std::io::Error),
@@ -418,6 +428,17 @@ pub trait Observer {
     fn add_records(&mut self, records: &[DnsRecord]) -> bool;
 }
 
+/// What is stored about an account.
+#[derive(Serialize)]
+struct AccountFile {
+    version: u32,
+    /// Where the authority can reach the user, as it was told.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contact: Option<String>,
+    #[serde(flatten)]
+    credentials: AccountCredentials,
+}
+
 /// Orders certificates, and keeps the accounts for that.
 pub struct Client {
     accounts: PathBuf,
@@ -461,10 +482,14 @@ impl Client {
         self.account_directory(server).join("account.json")
     }
 
-    /// Whether there is an account at this server already.
+    /// Whether there is an account at this server already. One that is damaged does not
+    /// count, so that the user can create another one.
     #[must_use]
     pub fn has_account(&self, server: &Server) -> bool {
-        self.account_file(server).is_file()
+        !matches!(
+            self.credentials(server),
+            Err(AcmeError::NoAccount(_) | AcmeError::Account(_))
+        )
     }
 
     /// Asks a server for the address of its terms of service.
@@ -522,25 +547,46 @@ impl Client {
                 }
             },
         };
-        let contact: Vec<_> = contact.as_deref().into_iter().collect();
+        if let Err(error @ AcmeError::NewerAccount(_)) = self.credentials(server) {
+            return Err(error);
+        }
+        runtime()?.block_on(self.create_account(server, contact))?;
+        Ok(())
+    }
+
+    /// Creates an account and stores it, instead of an earlier one.
+    async fn create_account(
+        &self,
+        server: &Server,
+        contact: Option<String>,
+    ) -> Result<Account, AcmeError> {
+        let addresses: Vec<_> = contact.as_deref().into_iter().collect();
         let account = NewAccount {
-            contact: &contact,
+            contact: &addresses,
             terms_of_service_agreed: true,
             only_return_existing: false,
         };
-        let builder = self.builder(server)?;
-        let create = builder.create(&account, server.url.clone(), None);
-        let (_, credentials) = runtime()?.block_on(self.limits.answer(create))?;
-        let text = Zeroizing::new(serde_json::to_vec(&credentials).map_err(AcmeError::Account)?);
+        let create = self
+            .builder(server)?
+            .create(&account, server.url.clone(), None);
+        let (account, credentials) = self.limits.answer(create).await?;
+        let file = AccountFile {
+            version: ACCOUNT_VERSION,
+            contact,
+            credentials,
+        };
+        let text = Zeroizing::new(serde_json::to_vec(&file).map_err(AcmeError::Account)?);
         prepare(&self.account_directory(server))?;
-        Ok(write_private(
-            &self.account_file(server),
-            &text,
-            Existing::Replace,
-        )?)
+        write_private(&self.account_file(server), &text, Existing::Replace)?;
+        Ok(account)
     }
 
-    fn credentials(&self, server: &Server) -> Result<AccountCredentials, AcmeError> {
+    fn credentials(&self, server: &Server) -> Result<AccountFile, AcmeError> {
+        #[derive(Deserialize)]
+        struct Header {
+            version: Option<u32>,
+            contact: Option<String>,
+        }
         let file = self.account_file(server);
         let text = match std::fs::read(&file) {
             Ok(text) => Zeroizing::new(text),
@@ -549,7 +595,53 @@ impl Client {
             }
             Err(source) => return Err(AcmeError::Io { path: file, source }),
         };
-        serde_json::from_slice(&text).map_err(AcmeError::Account)
+        // Read apart, so that there is no other copy of the key.
+        let header: Header = serde_json::from_slice(&text).map_err(AcmeError::Account)?;
+        // The first release wrote no number.
+        let version = header.version.unwrap_or(1);
+        if version > ACCOUNT_VERSION {
+            return Err(AcmeError::NewerAccount(server.host().to_owned()));
+        }
+        Ok(AccountFile {
+            version,
+            contact: header.contact,
+            credentials: serde_json::from_slice(&text).map_err(AcmeError::Account)?,
+        })
+    }
+
+    /// Starts an order. If the server has lost the account, as test servers do from
+    /// time to time, it gets a new one with the same address. The user has accepted
+    /// the terms for the old one.
+    async fn start_order(
+        &self,
+        settings: &Settings,
+        observer: &mut dyn Observer,
+    ) -> Result<Order, AcmeError> {
+        let identifiers: Vec<_> = settings
+            .names
+            .iter()
+            .filter_map(|name| match name {
+                Name::Dns(name) => Some(Identifier::Dns(name.clone())),
+                Name::Ip(address) => Some(Identifier::Ip(*address)),
+                Name::Email(_) => None,
+            })
+            .collect();
+        let new_order = NewOrder::new(&identifiers);
+        let server = &settings.server;
+        let AccountFile {
+            contact,
+            credentials,
+            ..
+        } = self.credentials(server)?;
+        let account = self.builder(server)?.from_credentials(credentials);
+        let account = self.limits.answer(account).await?;
+        match self.limits.answer(account.new_order(&new_order)).await {
+            Err(AcmeProblem::Api(problem)) if problem.r#type.as_deref() == Some(LOST_ACCOUNT) => {}
+            result => return Ok(result?),
+        }
+        observer.note("The authority does not know your account any more. It gets a new one.");
+        let account = self.create_account(server, contact).await?;
+        Ok(self.limits.answer(account.new_order(&new_order)).await?)
     }
 
     /// Orders a new certificate and stores it as `name`.
@@ -668,15 +760,14 @@ impl Client {
         observer: &mut dyn Observer,
     ) -> Result<(KeyPair, String), AcmeError> {
         settings.check()?;
-        let credentials = self.credentials(&settings.server)?;
-        let builder = self.builder(&settings.server)?;
+        // Known before anything is said about contacting somebody.
+        self.credentials(&settings.server)?;
         let key = generate_key(settings.algorithm)?;
         let request = plain_request(&settings.names, &key)?;
         observer.note(&format!("Contacting {}.", settings.server.description()));
         let chain = runtime()?.block_on(async {
-            let account = builder.from_credentials(credentials);
-            let account = self.limits.answer(account).await?;
-            run_order(&account, settings, &request, observer, self.limits).await
+            let order = self.start_order(settings, observer).await?;
+            run_order(order, settings, &request, observer, self.limits).await
         })?;
         let chain = check_delivery(&chain, &key, &settings.names)?;
         Ok((key, chain))
@@ -754,23 +845,12 @@ impl Limits {
 }
 
 async fn run_order(
-    account: &Account,
+    mut order: Order,
     settings: &Settings,
     request: &[u8],
     observer: &mut dyn Observer,
     limits: Limits,
 ) -> Result<String, AcmeError> {
-    let identifiers: Vec<_> = settings
-        .names
-        .iter()
-        .filter_map(|name| match name {
-            Name::Dns(name) => Some(Identifier::Dns(name.clone())),
-            Name::Ip(address) => Some(Identifier::Ip(*address)),
-            Name::Email(_) => None,
-        })
-        .collect();
-    let order = NewOrder::new(&identifiers);
-    let mut order = limits.answer(account.new_order(&order)).await?;
     limits
         .insist(async || {
             // The order remembers those that arrived.
@@ -1115,6 +1195,24 @@ mod tests {
         fn add_records(&mut self, _: &[DnsRecord]) -> bool {
             false
         }
+    }
+
+    #[test]
+    fn a_damaged_account_can_be_replaced_but_not_one_of_a_newer_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::new(dir.path(), Store::new(dir.path().join("certs")));
+        let server = Server::custom("https://127.0.0.1:1/dir", None).unwrap();
+        prepare(&client.account_directory(&server)).unwrap();
+        let file = client.account_file(&server);
+        assert!(!client.has_account(&server));
+        std::fs::write(&file, "{\"id\": \"ht").unwrap();
+        assert!(!client.has_account(&server));
+        let newer = "{\"version\": 2, \"accounts\": []}";
+        std::fs::write(&file, newer).unwrap();
+        assert!(client.has_account(&server));
+        let error = client.accept_terms(&server, "").unwrap_err();
+        assert!(matches!(error, AcmeError::NewerAccount(_)), "{error}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
     }
 
     #[test]
