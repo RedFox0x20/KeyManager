@@ -6,7 +6,7 @@
 use km_core::algorithm::SshAlgorithm;
 use km_ssh::config::Document;
 use km_ssh::key::{KeyError, generate};
-use km_ssh::signature::{FILE_NAMESPACE, sign, verify};
+use km_ssh::signature::{FILE_NAMESPACE, SignatureError, sign, verify};
 use km_ssh::store::{KeyStore, PrivatePart, StoreError};
 use km_testkit::{Sandbox, have_recent_tools, have_tools};
 use secrecy::SecretString;
@@ -141,6 +141,36 @@ fn we_read_openssh_keys_and_verify_their_signatures() {
         let public = PublicKey::from_openssh(&checked.public_key).unwrap();
         assert_eq!(public.key_data(), key.public_key().key_data());
         assert!(!check(b"changed").valid, "{algorithm}");
+    }
+}
+
+#[test]
+fn signature_by_a_certificate_is_not_called_wrong() {
+    if !have_recent_tools(&["ssh-keygen"]) {
+        return;
+    }
+    for &algorithm in SshAlgorithm::ALL {
+        let sandbox = Sandbox::new();
+        let (name, bits) = keygen_type(algorithm);
+        let bits = bits.map_or_else(String::new, |bits| format!(" -b {bits}"));
+        sandbox.write("message", MESSAGE);
+        for args in [
+            "-q -t ed25519 -f ca",
+            &format!("-q -t {name}{bits} -f id"),
+            "-q -s ca -I me -n me id.pub",
+            "-Y sign -n file -f id-cert.pub message",
+        ] {
+            let args: Vec<_> = args.split(' ').collect();
+            let args = match args[..] {
+                ["-q", "-t", ..] => [&args[..], &["-N", ""]].concat(),
+                _ => args,
+            };
+            sandbox.run_ok("ssh-keygen", &args, b"");
+        }
+        let signature = std::fs::read(sandbox.path().join("message.sig")).unwrap();
+        let error = verify(&signature, FILE_NAMESPACE, MESSAGE).unwrap_err();
+        let is_certificate = matches!(error, SignatureError::Certificate);
+        assert!(is_certificate, "{algorithm}: {error}");
     }
 }
 

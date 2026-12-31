@@ -9,6 +9,7 @@ use jiff::tz::TimeZone;
 use km_core::algorithm::Strength;
 use sha2::{Digest, Sha256, Sha512};
 use ssh_key::authorized_keys::ConfigOpts;
+use ssh_key::encoding::{Decode as _, PemDecoder};
 use ssh_key::{HashAlg, LineEnding, PrivateKey, PublicKey, SshSig};
 use std::io::{self, Read};
 
@@ -23,6 +24,9 @@ pub enum SignatureError {
     /// The input is something else.
     #[error("this is not an SSH signature")]
     Unrecognized,
+    /// The signature is by a certificate, not by a plain key.
+    #[error("signatures by SSH certificates are not supported, so this one was not checked")]
+    Certificate,
     /// The purpose of a signature cannot be empty.
     #[error("the purpose of the signature is empty")]
     EmptyNamespace,
@@ -95,18 +99,35 @@ pub struct Checked {
     pub strength: Option<Strength>,
 }
 
+/// Whether a certificate stands where the key usually is. The library does not read
+/// all kinds of them there, so this looks only at the name of the kind.
+fn is_by_certificate(signature: &[u8]) -> bool {
+    let kind = || -> ssh_key::encoding::Result<String> {
+        let mut reader = PemDecoder::from_pem(signature)?;
+        // The word `SSHSIG`, the version, and the length of the key.
+        reader.read(&mut [0; 6])?;
+        u32::decode(&mut reader)?;
+        u32::decode(&mut reader)?;
+        String::decode(&mut reader)
+    };
+    kind().is_ok_and(|kind| kind.contains("-cert"))
+}
+
 /// Checks a signature over data that was made for the purpose `namespace`.
 ///
 /// # Errors
-/// Fails when the signature or the data cannot be read. A wrong signature is
-/// not an error.
+/// Fails when the signature or the data cannot be read, or a certificate signed. A
+/// wrong signature is not an error.
 pub fn verify(
     signature: &[u8],
     namespace: &str,
     data: impl Read,
 ) -> Result<Checked, SignatureError> {
-    let signature =
-        SshSig::from_pem(signature.trim_ascii_start()).map_err(|_| SignatureError::Unrecognized)?;
+    let signature = signature.trim_ascii_start();
+    if is_by_certificate(signature) {
+        return Err(SignatureError::Certificate);
+    }
+    let signature = SshSig::from_pem(signature).map_err(|_| SignatureError::Unrecognized)?;
     let key = PublicKey::from(signature.public_key().clone());
     let digest = digest(signature.hash_alg(), data)?;
     let valid = key.verify_prehash(namespace, &digest, &signature).is_ok();
