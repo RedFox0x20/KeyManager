@@ -9,15 +9,18 @@ use crate::key::{self, KeyError};
 use crate::login::login_keys;
 use crate::transfer::{self, merge, to_public};
 use km_core::algorithm::PgpProfile;
-use km_platform::fs::{Existing, WriteError, create_private_dir, lock, write_private};
+use km_platform::fs::{
+    Access, Existing, Staged, WriteError, create_private_dir, lock, write_private,
+};
 use km_platform::tools::find_program;
 use pgp::composed::{ArmorOptions, PublicOrSecret, SignedPublicKey, SignedSecretKey};
 use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::packet::SignatureType;
 use pgp::types::{KeyDetails as _, Password, PublicParams};
 use secrecy::SecretString;
+use std::fmt;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::{fmt, io};
 
 const SECRET: &str = ".key.asc";
 const PUBLIC: &str = ".pub.asc";
@@ -291,6 +294,24 @@ fn describe(key: &PublicOrSecret) -> Option<KeyEntry> {
     })
 }
 
+/// Makes sure that a file holds this key, and that the passphrase opens all of it.
+fn opens_with(
+    file: &[u8],
+    fingerprint: &str,
+    passphrase: Option<&SecretString>,
+) -> Result<(), StoreError> {
+    let keys = transfer::read(file).keys;
+    let key = keys.into_iter().find_map(|key| match key {
+        PublicOrSecret::Secret(key) => Some(key),
+        PublicOrSecret::Public(_) => None,
+    });
+    let mut key = key.ok_or(StoreError::Unproven)?;
+    if !format!("{:X}", key.fingerprint()).eq_ignore_ascii_case(fingerprint) {
+        return Err(StoreError::Unproven);
+    }
+    Ok(edit::change_passphrase(&mut key, passphrase, None)?)
+}
+
 impl KeyStore {
     /// Uses the keys in a directory that belongs to this application.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
@@ -385,6 +406,16 @@ impl KeyStore {
     }
 
     fn save(&self, key: &PublicOrSecret) -> Result<KeyEntry, StoreError> {
+        self.save_checked(key, |_| Ok(()))
+    }
+
+    /// Like [`Self::save`], but the old file stays unless `check` accepts what the
+    /// new one says.
+    fn save_checked(
+        &self,
+        key: &PublicOrSecret,
+        check: impl FnOnce(&[u8]) -> Result<(), StoreError>,
+    ) -> Result<KeyEntry, StoreError> {
         let entry = self.describe(key).ok_or(StoreError::Unproven)?;
         create_private_dir(&self.dir).map_err(StoreError::io(&self.dir))?;
         let text = zeroize::Zeroizing::new(key.to_armored_string(ArmorOptions::default())?);
@@ -392,7 +423,13 @@ impl KeyStore {
         let is_public = matches!(key, PublicOrSecret::Public(_));
         let suffix = if is_public { PUBLIC } else { SECRET };
         let path = self.path(&entry.info.fingerprint, suffix);
-        write_private(&path, text.as_bytes(), Existing::Replace)?;
+        let mut file = Staged::new(&path, Existing::Replace, Access::Private)?;
+        file.write_all(text.as_bytes())
+            .and_then(|()| file.flush())
+            .map_err(StoreError::io(&path))?;
+        let written = std::fs::read(file.temporary_path()).map(zeroize::Zeroizing::new);
+        check(&written.map_err(StoreError::io(&path))?)?;
+        file.commit()?;
         if !is_public && public_file.exists() {
             // The new file holds everything that was in this one.
             std::fs::remove_file(&public_file).map_err(StoreError::io(&public_file))?;
@@ -788,7 +825,9 @@ impl KeyStore {
         let _lock = self.lock()?;
         let mut key = self.secret_key(fingerprint)?;
         edit::change_passphrase(&mut key, old, new)?;
-        self.save(&PublicOrSecret::Secret(key))
+        let secret = PublicOrSecret::Secret(key);
+        // Read again from the disk. The only copy of a key is at stake.
+        self.save_checked(&secret, |written| opens_with(written, fingerprint, new))
     }
 
     /// Changes a key with one of the functions in [`edit`] and stores it.
@@ -1209,6 +1248,37 @@ mod tests {
             assert!(result.is_err());
         }
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn new_file_replaces_the_old_one_only_if_it_opens() {
+        let (_dir, store) = store();
+        let (old, new) = (secret("old"), secret("new"));
+        let key = store.generate(FAST, ME, None, Some(&old)).unwrap();
+        let other = store.generate(FAST, ME, None, Some(&new)).unwrap();
+        let path = store.path(id(&key), SECRET);
+        let before = std::fs::read(&path).unwrap();
+        let count = || std::fs::read_dir(&store.dir).unwrap().count();
+        let files = count();
+        assert!(opens_with(&before, id(&key), Some(&old)).is_ok());
+        assert!(opens_with(&before, id(&key), Some(&new)).is_err());
+        assert!(opens_with(&before, id(&key), None).is_err());
+        assert!(opens_with(&before, id(&other), Some(&old)).is_err());
+        assert!(opens_with(&before[..before.len() / 2], id(&key), Some(&old)).is_err());
+
+        // As if the disk had damaged what was written.
+        let secret_key = PublicOrSecret::Secret(store.secret_key(id(&key)).unwrap());
+        let damaged = |_: &[u8]| Err(StoreError::Unproven);
+        assert!(store.save_checked(&secret_key, damaged).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(count(), files);
+
+        store
+            .change_passphrase(id(&key), Some(&old), Some(&new))
+            .unwrap();
+        let after = std::fs::read(&path).unwrap();
+        assert!(opens_with(&after, id(&key), Some(&new)).is_ok());
+        assert!(opens_with(&after, id(&key), Some(&old)).is_err());
     }
 
     #[test]
