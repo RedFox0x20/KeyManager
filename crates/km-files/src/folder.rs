@@ -13,8 +13,10 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
-use tar::{Archive, Builder, EntryType, Header};
+use tar::{Archive, Builder, EntryType, Header, PaxExtensions};
 
+/// Bytes in a header about the whole archive. Git needs 52.
+const MAX_GLOBAL_HEADER: u64 = 64 * 1024;
 /// Folders within folders, more than any sensible archive has.
 const MAX_DEPTH: usize = 200;
 
@@ -190,6 +192,28 @@ pub fn pack(folder: &Path, output: impl Write, progress: &Progress) -> Result<()
 
 const SPARSE_REASON: &str = "files that are stored with holes are not supported";
 
+/// Reads a header about the whole archive, as `git archive` writes it to name the
+/// commit. Some programs would take names or sizes from there and so see other
+/// files than we do.
+fn check_global_header(path: &Path, header: impl Read) -> Result<(), Error> {
+    let refused = || refuse(path, "a setting for all files is not supported");
+    let mut data = Vec::new();
+    header
+        .take(MAX_GLOBAL_HEADER + 1)
+        .read_to_end(&mut data)
+        .map_err(Error::Archive)?;
+    if u64::try_from(data.len()).map_or(true, |size| size > MAX_GLOBAL_HEADER) {
+        return Err(refused());
+    }
+    for setting in PaxExtensions::new(&data) {
+        let key = setting.map_err(Error::Archive)?.key_bytes().to_vec();
+        if matches!(&key[..], b"path" | b"linkpath" | b"size" | b"hdrcharset") || is_sparse(&key) {
+            return Err(refused());
+        }
+    }
+    Ok(())
+}
+
 /// Whether a setting of a file says that its data has a list of holes in front.
 fn is_sparse(key: &[u8]) -> bool {
     key.starts_with(b"GNU.sparse.")
@@ -215,6 +239,9 @@ impl Staging {
     fn add(&mut self, entry: &mut tar::Entry<'_, impl Read>) -> Result<(), Error> {
         let path = entry.path().map_err(Error::Archive)?.into_owned();
         let kind = entry.header().entry_type();
+        if kind.is_pax_global_extensions() {
+            return check_global_header(&path, entry);
+        }
         let names =
             names(&path).ok_or_else(|| refuse(&path, "this name leads out of the folder"))?;
         // A few bytes could claim a file that fills the disk. There is an old and a
@@ -609,6 +636,32 @@ mod tests {
             assert!(is_empty(target.path()));
             assert!(start.elapsed() < Duration::from_secs(5));
         }
+    }
+
+    #[test]
+    fn header_about_the_whole_archive_must_not_change_files() {
+        let target = tempfile::tempdir().unwrap();
+        let global = |settings: &[_]| with_settings(EntryType::XGlobalHeader, settings);
+        let long = "x".repeat(70_000);
+        for (setting, value) in [
+            ("path", "photos/other"),
+            ("linkpath", "/etc/passwd"),
+            ("size", "0"),
+            ("GNU.sparse.major", "1"),
+            ("comment", &long),
+        ] {
+            let archive = global(&[("comment", "harmless"), (setting, value)]);
+            let result = unpack(&archive[..], target.path(), Existing::Keep);
+            assert!(result.is_err(), "{setting}");
+            assert!(is_empty(target.path()), "{setting}");
+        }
+        let archive = global(&[("comment", "0123456789012345678901234567890123456789")]);
+        unpack(&archive[..], target.path(), Existing::Keep).unwrap();
+        assert_eq!(
+            fs::read(target.path().join("photos/file")).unwrap(),
+            b"data"
+        );
+        assert!(!target.path().join("settings").exists());
     }
 
     /// Others may be able to open the folder that the user chose.

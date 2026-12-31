@@ -365,3 +365,33 @@ fn sha256sum_agrees_with_our_list() {
     let changed = checked.iter().filter(|file| file.state == State::Changed);
     assert_eq!(changed.count(), 1);
 }
+
+/// Git writes the commit into a header about the whole archive.
+#[test]
+fn archive_of_git_is_unpacked() {
+    if !have_tools(&["git"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    sandbox.write("readme", "hello");
+    let long = format!("{}.txt", "n".repeat(120));
+    sandbox.write(&long, "long");
+    let git = |arguments: &[&str]| {
+        let mut all = vec!["-c", "user.name=Me", "-c", "user.email=me@example.org"];
+        all.extend(["-c", "commit.gpgsign=false"]);
+        all.extend(arguments);
+        sandbox.run_ok("git", &all, b"")
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "readme", &long]);
+    git(&["commit", "--quiet", "-m", "first"]);
+    let archive = git(&["archive", "--format=tar", "--prefix=project/", "HEAD"]);
+    let marker = b"pax_global_header";
+    assert!(archive.starts_with(marker), "git writes no such header");
+    let target = tempfile::tempdir().unwrap();
+    let created = folder::unpack(&archive[..], target.path(), Existing::Keep).unwrap();
+    assert_eq!(created, [target.path().join("project")]);
+    let read = |name: &str| std::fs::read(created[0].join(name)).unwrap();
+    assert_eq!(read("readme"), b"hello");
+    assert_eq!(read(&long), b"long");
+}
