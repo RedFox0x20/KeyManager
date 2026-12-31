@@ -1,6 +1,8 @@
 //! Changes to several files that happen together or not at all.
 
-use crate::fs::{Access, Existing, Staged, WriteError, create_private_dir, folder_of, keep_names};
+use crate::fs::{
+    Access, Existing, Staged, WriteError, create_private_dir, folder_of, keep_names, replace,
+};
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{self, Write as _};
@@ -246,7 +248,7 @@ fn make(change: Change, done: &mut Vec<Done>) -> Result<(), WriteError> {
                     old,
                 });
             }
-            new.persist(&path).map_err(|e| io_error(&path)(e.error))?;
+            replace(new, &path).map_err(|e| io_error(&path)(e.error))?;
             if is_new {
                 done.push(Done { path, old: None });
             }
@@ -287,7 +289,7 @@ fn undo(done: Vec<Done>) -> Vec<Stuck> {
     for Done { path, old } in done.into_iter().rev() {
         match old {
             Some(old) => {
-                if let Err(error) = old.persist(&path) {
+                if let Err(error) = replace(old, &path) {
                     // The only copy, so it must not disappear.
                     let old = error.path.to_path_buf();
                     let _ = error.path.keep();

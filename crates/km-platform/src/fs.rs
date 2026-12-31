@@ -3,6 +3,8 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tempfile::{PathPersistError, TempPath};
 
 /// What to do when the target file already exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +75,39 @@ pub(crate) fn keep_names(folder: &Path) {
     // Windows has no such request.
     #[cfg(not(unix))]
     let _ = folder;
+}
+
+/// How long to wait for other programs to close a file that is to be replaced.
+/// They usually have it open only for a moment, to read it.
+const IN_USE: Duration = Duration::from_secs(2);
+
+/// Gives a complete file its final name, in place of the file that has it now.
+///
+/// Windows refuses this while another program has the old file open, even just to
+/// read it. So this tries again for a while.
+pub(crate) fn replace(mut new: TempPath, path: &Path) -> Result<(), PathPersistError> {
+    let start = Instant::now();
+    loop {
+        match new.persist(path) {
+            Err(error) if is_in_use(&error.error) && start.elapsed() < IN_USE => {
+                new = error.path;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Whether another program may have a file open. Windows often reports only that
+/// access is denied, which can have other reasons as well.
+fn is_in_use(error: &io::Error) -> bool {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    cfg!(windows)
+        && matches!(
+            error.raw_os_error(),
+            Some(ACCESS_DENIED | SHARING_VIOLATION)
+        )
 }
 
 /// Who may read a new file.
@@ -155,7 +190,7 @@ impl Staged {
 
     /// Closes the file without giving it its final name, which is the second
     /// part of the result.
-    pub(crate) fn close(self) -> Result<(tempfile::TempPath, PathBuf), WriteError> {
+    pub(crate) fn close(self) -> Result<(TempPath, PathBuf), WriteError> {
         let Self { file, path, .. } = self;
         match file.as_file().sync_all() {
             Ok(()) => Ok((file.into_temp_path(), path)),
@@ -180,15 +215,17 @@ impl Staged {
         };
         file.as_file().sync_all().map_err(io_error)?;
         match existing {
-            Existing::Replace => file.persist(&path).map_err(|e| io_error(e.error))?,
-            Existing::Keep => file.persist_noclobber(&path).map_err(|e| {
+            Existing::Replace => {
+                replace(file.into_temp_path(), &path).map_err(|e| io_error(e.error))?;
+            }
+            Existing::Keep => drop(file.persist_noclobber(&path).map_err(|e| {
                 if e.error.kind() == io::ErrorKind::AlreadyExists {
                     WriteError::Exists(path.clone())
                 } else {
                     io_error(e.error)
                 }
-            })?,
-        };
+            })?),
+        }
         keep_names(folder_of(&path));
         Ok(())
     }
@@ -379,6 +416,26 @@ mod tests {
         let path = dir.path().join("key");
         std::fs::write(&path, "old").unwrap();
         write_private(&path, b"new", Existing::Replace).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_private_waits_until_a_reader_closes_the_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        std::fs::write(&path, "old").unwrap();
+        let mut options = std::fs::OpenOptions::new();
+        let reader = options.read(true).share_mode(FILE_SHARE_READ);
+        let reader = reader.open(&path).unwrap();
+        let reading = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(reader);
+        });
+        write_private(&path, b"new", Existing::Replace).unwrap();
+        reading.join().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
     }
 
