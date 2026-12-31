@@ -21,7 +21,7 @@ use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
 use pgp::packet::{
     Packet, PacketParser, PacketTrait, PublicKey, PublicKeyEncryptedSessionKey, PublicSubkey,
-    SecretKey, Signature,
+    SecretKey, Signature, SubpacketType,
 };
 
 use pgp::types::{
@@ -483,6 +483,9 @@ pub enum Verdict {
     /// Everything fits, but the hash algorithm is broken, so that others can make
     /// such a signature too. [`Details::hash_algorithm`] names it.
     Weak,
+    /// The signer attached a condition that this program does not know, and wants
+    /// the signature to be refused in that case.
+    UnknownCondition,
     /// The data or the signature was changed, or the key must not sign.
     Invalid,
 }
@@ -592,6 +595,13 @@ fn is_refused_without_reason(key: &PublicParams) -> bool {
     )
 }
 
+/// Whether the library refuses a signature without a look at the data, because of
+/// a part that it does not know.
+fn is_never_checked(signature: &Signature) -> bool {
+    info::protected_parts(signature)
+        .any(|part| part.is_critical && matches!(part.typ(), SubpacketType::Other(_)))
+}
+
 /// Judges a signature. `matches` tells whether it fits the data and the key.
 fn judge(
     signature: &Signature,
@@ -604,6 +614,11 @@ fn judge(
         signer: None,
         details: Details::of(signature),
     };
+    let conditional = info::has_unknown_condition(signature);
+    if conditional {
+        // Also without the key, since that would not help.
+        checked.verdict = Verdict::UnknownCondition;
+    }
     let mut found: Vec<_> = keys
         .iter()
         .filter_map(|key| Some((key, candidate(key, &issuers)?)))
@@ -618,13 +633,16 @@ fn judge(
     };
     let verdict = if matches(&candidate)? {
         match verdict(signature, key, &info, &candidate, checked.details.created) {
+            Verdict::Valid if conditional => Verdict::UnknownCondition,
             // The library accepts these.
             Verdict::Valid if broken_hash(checked.details.hash_algorithm).is_some() => {
                 Verdict::Weak
             }
             verdict => verdict,
         }
-    } else if is_refused_without_reason(candidate.key().public_params()) {
+    } else if is_refused_without_reason(candidate.key().public_params())
+        || is_never_checked(signature)
+    {
         return Ok(checked);
     } else {
         Verdict::Invalid

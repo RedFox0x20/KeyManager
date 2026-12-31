@@ -214,6 +214,13 @@ pub fn forged(reports: &[Report]) -> Option<&Report> {
         .find(|report| report.outcome == Outcome::Invalid && !report.intact)
 }
 
+/// What to say about a signature with a condition that nobody here understands.
+fn describe_conditional() -> (Outcome, String) {
+    let text = "Cannot be checked: the signer attached a condition that this program does not \
+                know.";
+    (Outcome::UnknownKey, text.to_owned())
+}
+
 /// Describes an intact signature by a key that is here.
 fn describe_valid(trust: Standing, name: &str) -> (Outcome, String) {
     match trust {
@@ -435,7 +442,10 @@ impl KnownKeys {
                 let text = "Cannot be checked: GnuPG does not have the key of the signer.";
                 (Outcome::UnknownKey, text.to_owned())
             }
-            _ => describe_worthless(&judged.verdict, &name),
+            Verdict::UnknownCondition => describe_conditional(),
+            Verdict::Revoked | Verdict::Expired | Verdict::Invalid => {
+                describe_worthless(&judged.verdict, &name)
+            }
         };
         Report {
             outcome,
@@ -455,7 +465,9 @@ impl KnownKeys {
         let id = info.map_or("", |info| &info.fingerprint);
         let contact = self.contact(Kind::OpenPgp, id);
         let trust = match &contact {
-            _ if info.is_none() => Standing::Unknown,
+            _ if info.is_none() || checked.verdict == Verdict::UnknownCondition => {
+                Standing::Unknown
+            }
             Some((_, Trust::Rejected)) => Standing::Rejected,
             _ if self.own.iter().any(|own| own == id) => Standing::Own,
             Some((_, Trust::Verified)) => Standing::Verified,
@@ -491,6 +503,7 @@ impl KnownKeys {
                     "Cannot be checked: the key of the signer is not among your OpenPGP keys.";
                 (Outcome::UnknownKey, text.to_owned())
             }
+            Verdict::UnknownCondition => describe_conditional(),
             Verdict::Revoked | Verdict::Expired | Verdict::Invalid => {
                 describe_worthless(&checked.verdict, &name)
             }

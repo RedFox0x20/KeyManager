@@ -382,3 +382,55 @@ fn folders_for_gnupg_are_private() {
         assert!(lines.all(|line| line.contains(" drwx------")), "{seen}");
     }
 }
+
+#[test]
+fn signature_with_an_unknown_condition_is_neither_right_nor_wrong() {
+    if !have_tools(&["gpg", "gpgconf"]) {
+        return;
+    }
+    let home = Home::new();
+    home.ok(&[
+        "pgp",
+        "generate",
+        "Bob",
+        "--no-passphrase",
+        "--algorithm",
+        "gnupg-compatible",
+    ]);
+    let secret = home
+        .ok(&["--yes", "pgp", "export", "Bob", "--secret"])
+        .stdout;
+    home.gpg(&["--import"], &secret);
+    let condition = ["--sig-notation", "!x@example.org=1", "-b", "note"];
+    home.gpg(&condition, b"");
+    // Everybody may trust the key as much as possible.
+    let output = home.run(&["--json", "verify", "note.sig"]);
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let signature = &result["data"]["signatures"][0];
+    assert_eq!(signature["trust"], "unknown");
+    let summary = signature["summary"].as_str().unwrap();
+    assert!(summary.contains("a condition"), "{summary}");
+    let program = [
+        "gpg-program",
+        "--status-fd=1",
+        "--verify",
+        "note.sig",
+        "note",
+    ];
+    let output = home.run(&program);
+    let status = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !output.status.success() && status.contains("ERRSIG"),
+        "{output:?}"
+    );
+    assert!(!status.contains("GOODSIG") && !status.contains("VALIDSIG"));
+
+    let known = [
+        "--yes",
+        "--sig-notation",
+        "!preferred-email-encoding@pgp.com=utf-8",
+    ];
+    home.gpg(&[&known[..], &["-b", "note"]].concat(), b"");
+    assert_eq!(home.json(&["verify", "note.sig"])["outcome"], "valid");
+}

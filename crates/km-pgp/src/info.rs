@@ -8,12 +8,19 @@ use km_core::outdated::Outdated;
 use pgp::composed::{SignedPublicKey, SignedPublicSubKey};
 use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::crypto::public_key::PublicKeyAlgorithm;
-use pgp::packet::{PublicKey, RevocationCode, Signature, SignatureType};
+use pgp::packet::{
+    PublicKey, RevocationCode, Signature, SignatureConfig, SignatureType, Subpacket, SubpacketData,
+    SubpacketType,
+};
 use pgp::ser::Serialize;
 use pgp::types::{KeyDetails, KeyVersion, PublicParams, SignedUser, Tag, Timestamp};
 
 /// Curves that few OpenPGP programs know.
 const RARE_CURVES: [&str; 2] = ["secp256k1", "brainpoolP512r1"];
+
+/// Remarks on signatures that this program understands, or may ignore although
+/// the signer marked them as critical. `GnuPG` accepts the same.
+const KNOWN_REMARKS: [&[u8]; 1] = [b"preferred-email-encoding@pgp.com"];
 
 /// Seconds since 1970.
 pub type Seconds = u64;
@@ -307,8 +314,32 @@ pub(crate) fn newest<'a>(
         .max_by_key(|signature| signature.created().map(Timestamp::as_secs))
 }
 
+/// What a signature says about itself, as far as it protects that from changes.
+pub(crate) fn protected_parts(signature: &Signature) -> impl Iterator<Item = &Subpacket> {
+    let config = signature.config().into_iter();
+    config.flat_map(SignatureConfig::hashed_subpackets)
+}
+
+/// Whether a signature has a condition that this program does not know. Its maker
+/// wants it to be refused then, whatever else it says.
+pub(crate) fn has_unknown_condition(signature: &Signature) -> bool {
+    protected_parts(signature).any(|part| {
+        part.is_critical
+            && match (&part.data, part.typ()) {
+                (SubpacketData::Notation(remark), _) => {
+                    !KNOWN_REMARKS.contains(&remark.name.as_ref())
+                }
+                (_, SubpacketType::Other(_) | SubpacketType::Experimental(_)) => true,
+                _ => false,
+            }
+    })
+}
+
 /// Whether the signature itself is still in force.
 fn in_force(signature: &Signature) -> bool {
+    if has_unknown_condition(signature) {
+        return false;
+    }
     let lifetime = signature.signature_expiration_time();
     match (
         signature.created(),
