@@ -29,7 +29,9 @@ use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
 const ORDER: &str = "acme.json";
@@ -89,7 +91,7 @@ pub enum AcmeError {
     /// The method does not work for this name.
     #[error("{0}")]
     Method(String),
-    /// Nobody was there to change the DNS records.
+    /// The user stopped the order, or did not change the DNS records.
     #[error("cancelled")]
     Cancelled,
     /// The hook program failed.
@@ -439,11 +441,36 @@ struct AccountFile {
     credentials: AccountCredentials,
 }
 
+/// Stops an order that runs in another thread.
+#[derive(Debug, Clone, Default)]
+pub struct Stop(Arc<Notify>);
+
+impl Stop {
+    /// Ends the order at the next moment at which it waits for the server.
+    pub fn stop(&self) {
+        // Remembered if the order does not wait for this yet.
+        self.0.notify_one();
+    }
+
+    /// Does something unless the user stops it.
+    async fn unless_stopped<T>(
+        &self,
+        work: impl Future<Output = Result<T, AcmeError>>,
+    ) -> Result<T, AcmeError> {
+        tokio::select! {
+            biased;
+            () = self.0.notified() => Err(AcmeError::Cancelled),
+            result = work => result,
+        }
+    }
+}
+
 /// Orders certificates, and keeps the accounts for that.
 pub struct Client {
     accounts: PathBuf,
     store: Store,
     limits: Limits,
+    stop: Stop,
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, AcmeError> {
@@ -465,7 +492,16 @@ impl Client {
             accounts: accounts.into(),
             store,
             limits: LIMITS,
+            stop: Stop::default(),
         }
+    }
+
+    /// Lets `stop` end the orders of this client. What was published for one is removed
+    /// again, and the order fails with [`AcmeError::Cancelled`].
+    #[must_use]
+    pub fn stopped_by(mut self, stop: Stop) -> Self {
+        self.stop = stop;
+        self
     }
 
     /// Directory of the account at a server.
@@ -766,11 +802,55 @@ impl Client {
         let request = plain_request(&settings.names, &key)?;
         observer.note(&format!("Contacting {}.", settings.server.description()));
         let chain = runtime()?.block_on(async {
-            let order = self.start_order(settings, observer).await?;
-            run_order(order, settings, &request, observer, self.limits).await
+            let order = self.start_order(settings, observer);
+            let mut order = self.stop.unless_stopped(order).await?;
+            self.prove_names(&mut order, settings, observer).await?;
+            observer.note("The names are confirmed. Waiting for the certificate.");
+            let chain = fetch(&mut order, &request, self.limits);
+            self.stop.unless_stopped(chain).await
         })?;
         let chain = check_delivery(&chain, &key, &settings.names)?;
         Ok((key, chain))
+    }
+
+    /// Shows the authority that the names are ours.
+    async fn prove_names(
+        &self,
+        order: &mut Order,
+        settings: &Settings,
+        observer: &mut dyn Observer,
+    ) -> Result<(), AcmeError> {
+        let limits = self.limits;
+        let answers = async {
+            limits
+                .insist(async || {
+                    // The order remembers those that arrived.
+                    let mut authorizations = order.authorizations();
+                    while limits
+                        .answer(async { authorizations.next().await.transpose() })
+                        .await?
+                        .is_some()
+                    {}
+                    Ok(())
+                })
+                .await?;
+            collect_answers(order, settings).await
+        };
+        let answers = self.stop.unless_stopped(answers).await?;
+        if answers.is_empty() {
+            return Ok(());
+        }
+        let mut published = Published::default();
+        let proof = async {
+            let method = &settings.method;
+            published.publish(method, &answers, observer).await?;
+            observer.note("The authority checks the names now.");
+            prove(order, method, limits).await
+        };
+        let proven = self.stop.unless_stopped(proof).await;
+        // Also after a failure, so that nothing stays behind.
+        published.withdraw(observer);
+        proven
     }
 }
 
@@ -844,44 +924,12 @@ impl Limits {
     }
 }
 
-async fn run_order(
-    mut order: Order,
-    settings: &Settings,
-    request: &[u8],
-    observer: &mut dyn Observer,
-    limits: Limits,
-) -> Result<String, AcmeError> {
-    limits
-        .insist(async || {
-            // The order remembers those that arrived.
-            let mut authorizations = order.authorizations();
-            while limits
-                .answer(async { authorizations.next().await.transpose() })
-                .await?
-                .is_some()
-            {}
-            Ok(())
-        })
-        .await?;
-    let answers = collect_answers(&mut order, settings).await?;
-    if !answers.is_empty() {
-        let mut published = Published::default();
-        let mut proven = published
-            .publish(&settings.method, &answers, observer)
-            .await;
-        if proven.is_ok() {
-            observer.note("The authority checks the names now.");
-            proven = prove(&mut order, &settings.method, limits).await;
-        }
-        // Also after a failure, so that nothing stays behind.
-        published.withdraw(observer);
-        proven?;
-    }
-    observer.note("The names are confirmed. Waiting for the certificate.");
+/// Asks the authority for the certificate, once it has confirmed the names.
+async fn fetch(order: &mut Order, request: &[u8], limits: Limits) -> Result<String, AcmeError> {
     let mut is_sent = false;
     let finalize = async || {
         // The first request may have arrived although its answer got lost.
-        if is_sent && limits.answer(state(&mut order)).await? != OrderStatus::Ready {
+        if is_sent && limits.answer(state(order)).await? != OrderStatus::Ready {
             return Ok(());
         }
         is_sent = true;
@@ -1239,6 +1287,47 @@ mod tests {
         let error = client.obtain("web", &order, None, &mut Notes::default());
         let error = error.unwrap_err();
         assert!(error.to_string().contains("does not answer"), "{error}");
+    }
+
+    #[test]
+    fn an_order_can_be_stopped() {
+        // The system accepts the connection, but nobody reads from it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/dir", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("certs"));
+        let stop = Stop::default();
+        let client = Client::new(dir.path().join("acme"), store).stopped_by(stop.clone());
+        let mut order = settings(&["example.org"], LISTEN);
+        order.server = Server::custom(&url, None).unwrap();
+        let key = generate_key(CertAlgorithm::EcdsaP256).unwrap();
+        let key = base64ct::Base64UrlUnpadded::encode_string(key.serialized_der());
+        let account = serde_json::json!({"id": url, "key_pkcs8": key, "directory": url});
+        prepare(&client.account_directory(&order.server)).unwrap();
+        std::fs::write(client.account_file(&order.server), account.to_string()).unwrap();
+        let start = Instant::now();
+        let other = std::thread::spawn(move || {
+            let connection = listener.accept().unwrap();
+            stop.stop();
+            // Closing it would end the order for another reason.
+            connection
+        });
+        let error = client.obtain("web", &order, None, &mut Notes::default());
+        drop(other.join().unwrap());
+        assert!(matches!(error, Err(AcmeError::Cancelled)), "{error:?}");
+        assert!(start.elapsed() < LIMITS.answer);
+    }
+
+    #[test]
+    fn an_order_can_be_stopped_before_it_waits() {
+        let stop = Stop::default();
+        stop.stop();
+        let result = runtime().unwrap().block_on(async {
+            let work = async { Ok(()) };
+            stop.unless_stopped(work).await
+        });
+        // Also if it was stopped before it waited.
+        assert!(matches!(result, Err(AcmeError::Cancelled)));
     }
 
     #[test]
