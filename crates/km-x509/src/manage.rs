@@ -174,7 +174,8 @@ pub fn open_to_revoke(
         return Err(CertError::NotAuthority(name.to_owned()));
     }
     let key = store.load_key(name, passphrase)?;
-    Issuer::new(name, &stored.entry.chain, &key)
+    let issuer = Issuer::new(name, &stored.entry.chain, &key)?;
+    Ok(issuer.with_others(authorities(store)?))
 }
 
 /// Where and how a new private key is stored.

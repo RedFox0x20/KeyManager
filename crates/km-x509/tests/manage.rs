@@ -12,6 +12,10 @@ use km_x509::manage::{self, Kind, NewKey, find, list};
 use km_x509::revocation::{MAX_LIST_DAYS, Reason};
 use km_x509::store::{PrivatePart, Store};
 use km_x509::verify::{Check, Outcome, Problem, Report, Revocation, SignatureError};
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose,
+    GeneralSubtree, IsCa, KeyPair, KeyUsagePurpose, NameConstraints,
+};
 use secrecy::SecretString;
 
 const DAY: u64 = 24 * 60 * 60;
@@ -720,4 +724,111 @@ fn a_key_that_can_only_encrypt_is_imported_with_its_certificate() {
         assert_eq!(other.chain(&name), home.chain(&name));
         assert_eq!(other.store.load_key(&name, None).unwrap(), key);
     }
+}
+
+/// Stores an authority from elsewhere with its key, limited in some way. Its issuer
+/// is the root, which is stored too.
+fn import_limited(home: &Home, limit: impl Fn(&mut CertificateParams, &str)) {
+    let params = |name: &str| {
+        let mut params = CertificateParams::default();
+        let common_name = name.to_owned();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, common_name);
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        limit(&mut params, name);
+        params
+    };
+    let (above, own) = (params("Their root"), params("Their authority"));
+    let pair = || KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let (root_key, key) = (pair(), pair());
+    let root = above.self_signed(&root_key).unwrap().der().to_vec();
+    let above = rcgen::Issuer::from_params(&above, &root_key);
+    let own = own.signed_by(&key, &above).unwrap().der().to_vec();
+    manage::import(&home.store, "root", vec![root], None, None).unwrap();
+    let key = key.serialize_der();
+    manage::import(&home.store, "ca", vec![own], Some(&key), None).unwrap();
+}
+
+fn hosts_only(allowed: &str) -> Option<NameConstraints> {
+    Some(NameConstraints {
+        permitted_subtrees: vec![GeneralSubtree::DnsName(allowed.to_owned())],
+        excluded_subtrees: Vec::new(),
+    })
+}
+
+#[test]
+fn an_authority_does_not_issue_what_its_limits_forbid() {
+    for limited in ["Their authority", "Their root"] {
+        let home = Home::new();
+        import_limited(&home, |params, name| {
+            if name == limited {
+                params.name_constraints = hosts_only("example.org");
+            }
+        });
+        let issuer = manage::open_authority(&home.store, "ca", None).unwrap();
+        let issue = |entry, algorithm, template: &Template| {
+            let key = NewKey {
+                algorithm,
+                ..key(entry)
+            };
+            manage::create_certificate(&home.store, &key, Some(&issuer), template)
+        };
+        let host = template(&["www.example.org"], Usage::Server);
+        issue("good", CertAlgorithm::default(), &host).unwrap();
+        let host = template(&["www.example.org", "www.example.com"], Usage::Server);
+        let error = issue("bad", CertAlgorithm::default(), &host).unwrap_err();
+        let CertError::ForbiddenName { authority, name } = &error else {
+            panic!("{limited}: {error}");
+        };
+        assert!(authority.contains(limited), "{authority}");
+        assert_eq!(name, "www.example.com");
+        assert!(home.store.check_free("bad").is_ok());
+        // Mail addresses are not limited, whatever the kind of key.
+        let mail = template(&["bob@example.com"], Usage::Email);
+        issue("mail", CertAlgorithm::MlKem768, &mail).unwrap();
+    }
+}
+
+#[test]
+fn limits_that_nobody_can_check_forbid_everything() {
+    let home = Home::new();
+    import_limited(&home, |params, name| {
+        if name == "Their authority" {
+            let mut firm = DistinguishedName::new();
+            firm.push(DnType::OrganizationName, "Firm");
+            params.name_constraints = Some(NameConstraints {
+                permitted_subtrees: vec![GeneralSubtree::DirectoryName(firm)],
+                excluded_subtrees: Vec::new(),
+            });
+        }
+    });
+    let issuer = manage::open_authority(&home.store, "ca", None).unwrap();
+    let host = template(&["www.example.org"], Usage::Server);
+    let result = manage::create_certificate(&home.store, &key("web"), Some(&issuer), &host);
+    assert!(
+        matches!(result, Err(CertError::UnknownLimit(_))),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn an_authority_for_one_purpose_does_not_issue_for_others() {
+    let home = Home::new();
+    import_limited(&home, |params, name| {
+        if name == "Their authority" {
+            params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        }
+    });
+    let issuer = manage::open_authority(&home.store, "ca", None).unwrap();
+    let issue = |name, template: &Template| {
+        manage::create_certificate(&home.store, &key(name), Some(&issuer), template)
+    };
+    issue("web", &template(&["www.example.org"], Usage::Server)).unwrap();
+    let result = issue("mail", &template(&["bob@example.org"], Usage::Email));
+    assert!(
+        matches!(result, Err(CertError::ForbiddenUsage(_))),
+        "{result:?}"
+    );
 }

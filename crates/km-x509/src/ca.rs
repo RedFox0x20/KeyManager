@@ -57,6 +57,23 @@ pub enum CertError {
     /// The authority does not allow more levels below.
     #[error("this authority allows {0} more levels of authorities below it")]
     PathLength(u8),
+    /// An authority may vouch only for other names.
+    #[error("{authority} may not vouch for {name}")]
+    ForbiddenName {
+        /// Name in the certificate of the authority with the limit.
+        authority: String,
+        /// The first name that it excludes.
+        name: String,
+    },
+    /// An authority has limits that we do not understand completely.
+    #[error(
+        "{0} may vouch only for some names, and this kind of limit cannot be checked here. Key \
+         Manager would not accept the certificate"
+    )]
+    UnknownLimit(String),
+    /// An authority may vouch only for other purposes.
+    #[error("{0} may not issue certificates for this purpose")]
+    ForbiddenUsage(String),
     /// The name of the authority has a form that we would change.
     #[error("the name of this authority has a form that cannot be used for issuing")]
     UnsupportedIssuer,
