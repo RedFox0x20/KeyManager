@@ -1,6 +1,6 @@
 //! Saves configuration files, always after making a backup.
 
-use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
+use km_platform::fs::{Existing, WriteError, create_private_dir, private_temp_dir, write_private};
 use km_platform::tools::background_command;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -233,16 +233,17 @@ pub fn check(text: &str) -> Result<bool, ConfigError> {
     if Tree::of_text(text, &base).runs_programs() {
         return Ok(false);
     }
-    let Ok(file) = tempfile::NamedTempFile::new() else {
+    let Ok(folder) = private_temp_dir("km-") else {
         return Ok(false);
     };
-    if std::fs::write(file.path(), text).is_err() {
+    let file = folder.path().join("config");
+    if write_private(&file, text.as_bytes(), Existing::Keep).is_err() {
         return Ok(false);
     }
     let output = background_command("ssh")
         .arg("-G")
         .arg("-F")
-        .arg(file.path())
+        .arg(&file)
         .args(["--", "keymanager-check.invalid"])
         .stdin(Stdio::null())
         .output();
@@ -250,7 +251,7 @@ pub fn check(text: &str) -> Result<bool, ConfigError> {
         Err(_) => Ok(false),
         Ok(output) if output.status.success() => Ok(true),
         Ok(output) => {
-            let name = file.path().display().to_string();
+            let name = file.display().to_string();
             let message = String::from_utf8_lossy(&output.stderr).replace(&name, "config");
             Err(ConfigError::Rejected(message.trim().to_owned()))
         }

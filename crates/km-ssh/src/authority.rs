@@ -20,7 +20,9 @@
 use crate::key::KeyError;
 use crate::store::{KeyEntry, KeyStore, StoreError, algorithm_name, check_name, strength};
 use km_core::algorithm::{SshAlgorithm, Strength};
-use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
+use km_platform::fs::{
+    Existing, TEMPORARY, WriteError, create_private_dir, private_temp_dir_in, write_private,
+};
 use km_platform::tools::background_command;
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
@@ -889,7 +891,7 @@ fn add_record(directory: &Path, name: &str, text: &str) -> Result<(), AuthorityE
 
 /// Lets OpenSSH write a list of revoked certificates.
 fn make_list(directory: &Path, public_key: &str, records: &str) -> Result<Vec<u8>, AuthorityError> {
-    let work = tempfile::tempdir_in(directory).map_err(io_error(directory))?;
+    let work = private_temp_dir_in(directory, TEMPORARY).map_err(io_error(directory))?;
     let [list, key, output] = ["list", "key.pub", "krl"].map(|file| work.path().join(file));
     write_private(&list, records.as_bytes(), Existing::Keep)?;
     write_private(&key, public_key.as_bytes(), Existing::Keep)?;

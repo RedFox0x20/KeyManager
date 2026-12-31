@@ -10,7 +10,7 @@ use crate::config::{Document, EditError, Scope};
 use crate::login::{Login, path_option, try_login};
 use crate::session::{Client, Outcome, SessionError, TestReport, is_complete};
 use crate::store::{KeyEntry, StoreError, check_existing_name};
-use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
+use km_platform::fs::{Existing, WriteError, create_private_dir, private_temp_dir, write_private};
 use km_platform::tools::background_command;
 use serde::{Deserialize, Serialize};
 use ssh_key::PrivateKey;
@@ -478,10 +478,7 @@ struct PrivateAgent {
 impl PrivateAgent {
     fn start(key: &PrivateKey) -> Result<Self, RotationError> {
         let failed = |error: io::Error| RotationError::Agent(error.to_string());
-        let directory = tempfile::Builder::new()
-            .prefix("km-")
-            .tempdir()
-            .map_err(failed)?;
+        let directory = private_temp_dir("km-").map_err(failed)?;
         let socket = directory.path().join("agent");
         let process = background_command("ssh-agent")
             .arg("-D")
@@ -708,6 +705,17 @@ mod tests {
         assert!(is_listening(&socket));
         drop(listener);
         assert!(socket.exists() && !is_listening(&socket));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nobody_else_can_open_the_folder_of_the_private_agent() {
+        if !km_testkit::have_tools(&["ssh-agent"]) {
+            return;
+        }
+        let key = crate::key::generate(SshAlgorithm::Ed25519, "", None).unwrap();
+        let agent = PrivateAgent::start(&key).unwrap();
+        assert!(!km_platform::fs::is_exposed(agent.directory.path()).unwrap());
     }
 
     fn keys(dir: &Path) -> (KeyStore, KeyEntry, KeyEntry) {
