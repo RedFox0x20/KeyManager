@@ -99,6 +99,15 @@ impl Trust {
             Self::Rejected => "Rejected",
         }
     }
+
+    /// The more careful one of two opinions.
+    const fn careful(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Rejected, _) | (_, Self::Rejected) => Self::Rejected,
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::Verified, Self::Verified) => Self::Verified,
+        }
+    }
 }
 
 /// Kind of a key.
@@ -287,11 +296,6 @@ struct File {
     contacts: Vec<Contact>,
 }
 
-fn read(data: &[u8]) -> Result<Vec<Contact>, StoredError> {
-    let file: File = stored::read(data, stored::VERSION, VERSION)?;
-    Ok(file.contacts)
-}
-
 /// All contacts.
 #[derive(Debug, Clone)]
 pub struct Book {
@@ -305,26 +309,87 @@ impl Book {
     /// # Errors
     /// Fails when the file is unreadable or damaged.
     pub fn open(path: &Path) -> Result<Self, ContactError> {
-        let contacts = match std::fs::read(path) {
-            Ok(data) => read(&data).map_err(|error| match error {
-                StoredError::TooNew => ContactError::TooNew(path.to_owned()),
-                StoredError::Damaged(source) => ContactError::Damaged {
-                    path: path.to_owned(),
-                    source,
-                },
-            })?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(source) => {
-                return Err(ContactError::Io {
-                    path: path.to_owned(),
-                    source,
+        match std::fs::read(path) {
+            Ok(data) => Self::read(path, &data),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self {
+                path: path.to_owned(),
+                contacts: Vec::new(),
+            }),
+            Err(source) => Err(ContactError::Io {
+                path: path.to_owned(),
+                source,
+            }),
+        }
+    }
+
+    /// Reads the contents of a list that belongs to this path.
+    ///
+    /// # Errors
+    /// Fails when they are damaged or come from a newer program.
+    pub fn read(path: &Path, data: &[u8]) -> Result<Self, ContactError> {
+        let path = path.to_owned();
+        match stored::read::<File>(data, stored::VERSION, VERSION) {
+            Ok(file) => Ok(Self {
+                path,
+                contacts: file.contacts,
+            }),
+            Err(StoredError::TooNew) => Err(ContactError::TooNew(path)),
+            Err(StoredError::Damaged(source)) => Err(ContactError::Damaged { path, source }),
+        }
+    }
+
+    /// The contents of the file.
+    ///
+    /// # Errors
+    /// Never fails in practice, since everything in it can be written as JSON.
+    pub fn to_text(&mut self) -> Result<String, ContactError> {
+        self.contacts
+            .sort_by_cached_key(|contact| contact.name.to_lowercase());
+        let file = File {
+            version: VERSION,
+            contacts: self.contacts.clone(),
+        };
+        let text = serde_json::to_string_pretty(&file);
+        let text = text.map_err(|source| ContactError::Damaged {
+            path: self.path.clone(),
+            source,
+        })?;
+        Ok(text + "\n")
+    }
+
+    /// Adds people, addresses and keys from an older list, such as one from a
+    /// backup. Where both have a key, the more careful opinion about it counts:
+    /// what was rejected, or is no longer verified, stays so.
+    pub fn add_older(&mut self, older: Self) {
+        for person in older.contacts {
+            let mut new = Vec::new();
+            for key in person.keys {
+                let mut own = self.contacts.iter_mut().flat_map(|own| &mut own.keys);
+                match own.find(|own| own.kind == key.kind && own.id == key.id) {
+                    Some(own) => own.trust = own.trust.careful(key.trust),
+                    None => new.push(key),
+                }
+            }
+            let name = person.name.to_lowercase();
+            let mut people = self.contacts.iter_mut();
+            if let Some(own) = people.find(|own| own.name.to_lowercase() == name) {
+                own.keys.append(&mut new);
+                for address in person.addresses {
+                    if !own
+                        .addresses
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&address))
+                    {
+                        own.addresses.push(address);
+                    }
+                }
+            } else {
+                self.contacts.push(Contact {
+                    keys: new,
+                    ..person
                 });
             }
-        };
-        Ok(Self {
-            path: path.to_owned(),
-            contacts,
-        })
+        }
     }
 
     /// Stores the list.
@@ -332,18 +397,7 @@ impl Book {
     /// # Errors
     /// Fails when the file cannot be written. The previous one is then intact.
     pub fn save(&mut self) -> Result<(), ContactError> {
-        self.contacts
-            .sort_by_cached_key(|contact| contact.name.to_lowercase());
-        let file = File {
-            version: VERSION,
-            contacts: self.contacts.clone(),
-        };
-        let mut text =
-            serde_json::to_string_pretty(&file).map_err(|source| ContactError::Damaged {
-                path: self.path.clone(),
-                source,
-            })?;
-        text.push('\n');
+        let text = self.to_text()?;
         if let Some(parent) = self.path.parent() {
             create_private_dir(parent).map_err(|source| ContactError::Io {
                 path: parent.to_owned(),
@@ -605,6 +659,43 @@ mod tests {
         assert_eq!(added.others[0].id, old.id);
         let error = book.add_key("ben", new).unwrap_err();
         assert!(matches!(error, ContactError::KeyOfAnother(_)), "{error}");
+    }
+
+    #[test]
+    fn older_list_does_not_undo_an_opinion() {
+        let (_dir, mut new) = book();
+        let mut old = new.clone();
+        let opinions = [
+            (Trust::Rejected, Trust::Verified, Trust::Rejected),
+            (Trust::Unknown, Trust::Verified, Trust::Unknown),
+            (Trust::Verified, Trust::Verified, Trust::Verified),
+            (Trust::Verified, Trust::Rejected, Trust::Rejected),
+        ];
+        for (number, (here, saved, _)) in opinions.into_iter().enumerate() {
+            let key = ContactKey::age(&format!("age{number}"), "").unwrap();
+            for (book, trust) in [(&mut new, here), (&mut old, saved)] {
+                book.add_key("Anna Berg", key.clone()).unwrap();
+                book.set_trust("Anna Berg", &key.id, trust).unwrap();
+            }
+        }
+        // Only in one of the lists.
+        old.add("Carla", &["c@x.org".to_owned()]).unwrap();
+        old.add_key("Carla", ContactKey::age("agec", "").unwrap())
+            .unwrap();
+        old.add("ben", &["ben@x.org".to_owned()]).unwrap();
+        new.add_key("Ben", ContactKey::age("ageb", "").unwrap())
+            .unwrap();
+        new.set_trust("Ben", "ageb", Trust::Rejected).unwrap();
+        new.add_older(old);
+        for (number, (.., expected)) in opinions.into_iter().enumerate() {
+            let (_, key) = new.owner(Kind::Age, &format!("age{number}")).unwrap();
+            assert_eq!(key.trust, expected, "{number}");
+        }
+        assert_eq!(new.contacts().len(), 3);
+        let ben = new.named("Ben").unwrap();
+        assert_eq!(ben.addresses, ["ben@x.org"]);
+        assert_eq!(ben.keys[0].trust, Trust::Rejected);
+        assert!(new.owner(Kind::Age, "agec").is_some());
     }
 
     #[test]

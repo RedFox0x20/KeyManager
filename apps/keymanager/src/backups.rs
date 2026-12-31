@@ -1,6 +1,8 @@
 //! What the command line and the graphical interface have in common when they
 //! back up and recover keys.
 
+mod merge;
+
 use crate::activity;
 use crate::dates;
 use crate::messages::{printable, read_secret_text};
@@ -10,13 +12,14 @@ use km_backup::archive::{Backup, Created, Places, Restored};
 use km_backup::paper::{self, Page};
 use km_backup::shares::{MAX_SHARES, Share, combine, read_all};
 use km_pgp::store::KeyStore;
-use km_platform::fs::{Existing, is_same_file, write_private};
+use km_platform::fs::{Existing, is_same_file, lock, write_private};
 use km_platform::paths::Paths;
 use km_ssh::authority::Authorities;
 use km_ssh::key::{KeyError, current, fingerprint, is_old};
 use km_ssh::store::{PrivatePart, StoreError, is_private_key};
 use km_ssh::{LineEnding, health};
 use secrecy::{ExposeSecret, SecretString};
+use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -91,35 +94,96 @@ pub enum Target {
     InPlace,
 }
 
+/// Keeps other processes from changing what a restore combines with the backup, or
+/// else a revocation at the same time could get lost.
+fn lock_stores(paths: &Paths) -> Result<Vec<File>> {
+    let data = paths.data();
+    // Whoever holds the lock of the contacts may wait for that of the OpenPGP keys, so
+    // the order matters. The names are those that the stores use.
+    let stores = [
+        "settings.lock",
+        "allowed_signers.lock",
+        "contacts.lock",
+        ".keymanager-authorities",
+        "certificates/.keymanager-lock",
+        "openpgp/.lock",
+    ];
+    let mut authorities: Vec<_> = std::fs::read_dir(paths.ssh_authorities())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path().join(".lock")))
+        .collect();
+    authorities.sort();
+    let stores = stores.iter().map(|name| data.join(name));
+    // Without the folder, there is nothing to lose. The restore creates it with the
+    // right permissions.
+    let files = stores
+        .chain(authorities)
+        .filter(|file| file.parent().is_some_and(Path::is_dir));
+    files
+        .map(|file| lock(&file).with_context(|| format!("cannot lock {}", file.display())))
+        .collect()
+}
+
+/// What a restore did.
+#[derive(Debug)]
+pub struct Outcome {
+    pub files: Restored,
+    /// What the user should know or do.
+    pub notes: Vec<String>,
+}
+
+/// Writes files from a backup. Nothing that was revoked, distrusted or rejected here
+/// is undone by an older backup, see [`merge`].
 pub fn restore(
     paths: &Paths,
     backup: &Backup,
     target: &Target,
     items: &[String],
     replace: bool,
-) -> Result<Restored> {
+) -> Result<Outcome> {
     let places = match target {
         Target::Folder(folder) => Places::below(folder),
         Target::InPlace => Places::of(paths),
     };
     let own = own::own_ssh(paths)?;
-    let restored = backup.restore(&places, &with_records(backup, items), existing(replace));
+    let merge = merge::Merge::default();
+    let restored = {
+        let _locks = match target {
+            Target::Folder(_) => Vec::new(),
+            Target::InPlace => lock_stores(paths)?,
+        };
+        let items = with_records(backup, items);
+        let existing = existing(replace);
+        backup.restore_with(&places, &items, existing, &|path, sides| {
+            merge.decide(path, sides)
+        })
+    };
+    let mut notes = merge.into_notes();
     if matches!(target, Target::InPlace) {
         // An older backup does not withdraw what the user confirmed here.
         for fingerprint in &own {
-            own::claim_ssh(paths, fingerprint)?;
+            if let Err(error) = own::claim_ssh(paths, fingerprint) {
+                notes.push(format!(
+                    "The SSH key {fingerprint} counts as unconfirmed: {error:#}"
+                ));
+            }
         }
-        // An older list would allow certificates that were revoked since. If this
-        // fails, the next use of the authority tries again.
-        let _ = Authorities::new(paths.ssh_authorities()).refresh_lists();
+        // The list has to name what was revoked here and in the backup.
+        if let Err(error) = Authorities::new(paths.ssh_authorities()).refresh_lists() {
+            notes.push(format!(
+                "Not all revocation lists for SSH servers are up to date: {error}. Try again with \
+                 `keymanager ssh-ca revocation-list`."
+            ));
+        }
     }
-    let restored = restored?;
+    let files = restored?;
     let subject = match target {
         Target::Folder(folder) => folder.display().to_string(),
-        Target::InPlace => format!("{} files in place", restored.written.len()),
+        Target::InPlace => format!("{} files in place", files.written.len()),
     };
     activity::record(paths, "Restored from a backup", &subject);
-    Ok(restored)
+    Ok(Outcome { files, notes })
 }
 
 /// The items to restore, with the records of unconfirmed SSH keys if there are

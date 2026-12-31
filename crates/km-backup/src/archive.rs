@@ -551,9 +551,79 @@ pub struct Restored {
     /// place of a secret key or would not fit it.
     pub kept: Vec<String>,
     /// Files that were left alone because they are not the user's to change:
-    /// provided settings, and links to files that cannot be written.
+    /// provided settings, and links to files that cannot be written. Also those
+    /// that [`Decision::Skip`] left out.
     pub skipped: Vec<Skipped>,
+    /// Paths of written files that also hold what was here, see
+    /// [`Decision::Combined`].
+    pub combined: Vec<String>,
+    /// Paths of files that stay as they are, see [`Decision::Keep`].
+    pub newer: Vec<String>,
+    /// Copies of files that were replaced.
+    pub copies: Vec<PathBuf>,
 }
+
+/// What happens to one file that differs from the one in the backup or is missing.
+#[derive(Debug)]
+pub enum Decision {
+    /// It gets the contents from the backup. If it holds a key, a copy of the old
+    /// file is kept.
+    Saved,
+    /// The same, and in any case with a copy of the old file.
+    SavedWithCopy,
+    /// It gets these contents, made from both sides.
+    Combined {
+        /// The new contents.
+        contents: Zeroizing<Vec<u8>>,
+        /// Whether to keep a copy of the old file.
+        copy: bool,
+    },
+    /// It stays as it is, because the backup says nothing new.
+    Keep,
+    /// It is not restored, for this reason.
+    Skip(String),
+}
+
+/// Both sides of a restore, for whoever decides about a file.
+pub struct Sides<'a> {
+    backup: &'a Backup,
+    places: &'a Places,
+    writable: &'a dyn Fn(&str) -> bool,
+}
+
+impl Sides<'_> {
+    /// The contents of a file in the backup.
+    #[must_use]
+    pub fn saved(&self, path: &str) -> Option<&[u8]> {
+        self.backup
+            .contents
+            .contains_key(path)
+            .then(|| self.backup.contents(path))
+    }
+
+    /// The contents of the file at the same place here, if there is one.
+    ///
+    /// # Errors
+    /// Fails when it exists and cannot be read.
+    pub fn here(&self, path: &str) -> Result<Option<Zeroizing<Vec<u8>>>, BackupError> {
+        let path = self.places.locate(path);
+        let size = match path.metadata() {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_error(&path)(error)),
+        };
+        read_file(&path, size).map(Some).map_err(io_error(&path))
+    }
+
+    /// Whether this restore includes a file of the backup.
+    #[must_use]
+    pub fn includes(&self, path: &str) -> bool {
+        self.backup.contents.contains_key(path) && (self.writable)(path)
+    }
+}
+
+/// Decides about a file by its path in the backup.
+pub type Decide<'a> = dyn Fn(&str, &Sides<'_>) -> Result<Decision, BackupError> + 'a;
 
 /// A backup that was decrypted and checked.
 pub struct Backup {
@@ -650,9 +720,25 @@ impl Halves {
     }
 }
 
-/// The key to which a file of the OpenPGP store belongs: the note that the key
-/// is the user's own, or its prepared revocation.
+/// The key to which a note belongs: that an OpenPGP key is the user's own, its
+/// prepared revocation, or what an authority withdrew. Without that, the authority
+/// would allow it again.
 fn noted_key(path: &str) -> Option<String> {
+    if let Some((name, file)) = path
+        .strip_prefix("data/certificates/")
+        .and_then(|rest| rest.split_once('/'))
+    {
+        let is_note = ["revoked.json", "crl.pem"].contains(&file);
+        return is_note.then(|| format!("data/certificates/{name}/key.pem"));
+    }
+    if let Some((name, file)) = path
+        .strip_prefix("data/ssh-ca/")
+        .and_then(|rest| rest.split_once('/'))
+    {
+        return file
+            .starts_with("revoked")
+            .then(|| format!("data/ssh-ca/{name}/authority"));
+    }
     let own = path.strip_prefix("data/openpgp/own/");
     let id = own.or_else(|| {
         let name = path.strip_prefix("data/openpgp/revocation/")?;
@@ -690,6 +776,25 @@ fn name_settings(entries: &mut Vec<Entry>, contents: &mut BTreeMap<String, Range
     }
     entries.push(settings);
     contents.insert(SETTINGS.to_owned(), range);
+}
+
+/// A file that will be written.
+struct Change<'a> {
+    entry: &'a Entry,
+    /// Contents other than those in the backup.
+    combined: Option<Zeroizing<Vec<u8>>>,
+    /// Whether to keep a copy of the file that is here.
+    copy: bool,
+}
+
+/// What a restore will do.
+#[derive(Default)]
+struct Plan<'a> {
+    changes: Vec<Change<'a>>,
+    /// Files here that would be replaced.
+    conflicts: Vec<String>,
+    /// The result, if everything can be written.
+    restored: Restored,
 }
 
 /// Reads the archive and checks it against its manifest.
@@ -887,6 +992,21 @@ impl Backup {
         })
     }
 
+    /// Writes files from the backup like [`Self::restore_with`], and replaces
+    /// others with the contents from the backup. Only for files that mean nothing
+    /// to the program: this can undo that something was revoked.
+    ///
+    /// # Errors
+    /// See [`Self::restore_with`].
+    pub fn restore(
+        &self,
+        places: &Places,
+        items: &[String],
+        existing: Existing,
+    ) -> Result<Restored, BackupError> {
+        self.restore_with(places, items, existing, &|_, _| Ok(Decision::Saved))
+    }
+
     /// Writes files from the backup. `items` are paths of files or folders in
     /// the backup; without any, everything is restored. A secret key brings its
     /// public half and the notes about it along.
@@ -894,23 +1014,28 @@ impl Backup {
     /// The two files of a key count as one: a secret key takes the place of its
     /// public half, but never the other way round.
     ///
+    /// `decide` is asked about each file that is missing or different, before
+    /// anything changes. So there is no moment in which a file has only the older
+    /// contents, whatever happens to the computer meanwhile.
+    ///
     /// Provided settings and links to files that cannot be written are skipped.
     ///
-    /// Before an SSH configuration is replaced, the old one is copied to the
-    /// folder `backups` next to it.
+    /// Before a key or a file of OpenSSH is replaced, the old one is copied to the
+    /// folder `backups` next to it, or `replaced` for `OpenPGP` keys.
     ///
     /// Either all files are restored or none. Only a crash in the short moment
     /// when they get their names can leave some of them; restoring once more
     /// then finishes the work.
     ///
     /// # Errors
-    /// Fails when a file exists with other contents and `existing` is
-    /// [`Existing::Keep`], or when something cannot be written.
-    pub fn restore(
+    /// Fails when a file would change and `existing` is [`Existing::Keep`], or
+    /// when something cannot be read or written.
+    pub fn restore_with(
         &self,
         places: &Places,
         items: &[String],
         existing: Existing,
+        decide: &Decide<'_>,
     ) -> Result<Restored, BackupError> {
         let items: Vec<_> = items
             .iter()
@@ -934,6 +1059,47 @@ impl Backup {
                 .or_else(|| noted_key(path));
             named(path) || secret.is_some_and(|key| self.contents.contains_key(&key) && named(&key))
         };
+        let mut plan = self.plan(places, &chosen, decide)?;
+        if existing == Existing::Keep && !plan.conflicts.is_empty() {
+            return Err(BackupError::Exists(plan.conflicts));
+        }
+        let mut batch = Batch::default();
+        self.create_folders(places, &plan.changes, chosen, &mut batch)?;
+        for change in &plan.changes {
+            let path = places.locate(&change.entry.path);
+            if change.copy {
+                let copies = &mut plan.restored.copies;
+                keep_copy(places, &change.entry.path, copies, &mut batch)?;
+            }
+            // Before the secret half, so that restoring once more finishes the
+            // work after a crash in between.
+            if let Some(halves) = Halves::of(&change.entry.path)
+                && halves.secret == change.entry.path
+                && existing == Existing::Replace
+                && !change.entry.path.starts_with("data/certificates/")
+                && self.replaces_public(&halves, places)
+            {
+                batch.remove(&places.locate(&halves.public));
+            }
+            let contents = match &change.combined {
+                Some(contents) => contents,
+                None => self.contents(&change.entry.path),
+            };
+            batch
+                .write(&path, contents, existing, Some(change.entry.mode))
+                .map_err(BatchError::from)?;
+        }
+        batch.commit()?;
+        Ok(plan.restored)
+    }
+
+    /// Finds out what has to change, and writes nothing.
+    fn plan(
+        &self,
+        places: &Places,
+        chosen: &dyn Fn(&str) -> bool,
+        decide: &Decide<'_>,
+    ) -> Result<Plan<'_>, BackupError> {
         let states = self.files().filter(|entry| chosen(&entry.path));
         let states: Vec<_> = states
             .map(|entry| (entry, self.state(entry, places)))
@@ -941,68 +1107,83 @@ impl Backup {
         // Known before the first write, so that restoring does not stop halfway.
         let blocked = blocked(&states, places);
         let writable = |path: &str| chosen(path) && !blocked.contains_key(path);
-        let mut restored = Restored::default();
-        let mut changes = Vec::new();
-        let mut conflicts = Vec::new();
+        let sides = Sides {
+            backup: self,
+            places,
+            writable: &writable,
+        };
+        let mut plan = Plan::default();
+        let restored = &mut plan.restored;
         for (entry, state) in states {
+            let skip = |reason: &str| Skipped {
+                path: places.locate(&entry.path),
+                reason: reason.to_owned(),
+            };
             if let Some(reason) = blocked.get(entry.path.as_str()) {
-                restored.skipped.push(Skipped {
-                    path: places.locate(&entry.path),
-                    reason: reason.clone(),
-                });
+                restored.skipped.push(skip(reason));
                 continue;
             }
             let halves = Halves::of(&entry.path);
             match state {
-                State::Same => restored.same += 1,
-                State::PublicOnly => restored.kept.push(entry.path.clone()),
-                // Blocked, so it was skipped above.
-                State::Provided => {}
-                _ if halves
-                    .as_ref()
-                    .is_some_and(|h| self.misfits(h, entry, places, writable)) =>
-                {
+                State::Same => {
+                    restored.same += 1;
+                    continue;
+                }
+                State::PublicOnly => {
                     restored.kept.push(entry.path.clone());
+                    continue;
                 }
-                State::Missing => changes.push(entry),
-                State::Different => {
-                    // Names the file that is there.
-                    let public = halves.filter(|halves| {
-                        halves.secret == entry.path && !places.locate(&entry.path).exists()
-                    });
-                    conflicts.push(public.map_or_else(|| entry.path.clone(), |h| h.public));
-                    changes.push(entry);
-                }
+                // Blocked, so it was skipped above.
+                State::Provided => continue,
+                State::Missing | State::Different => {}
             }
-        }
-        if existing == Existing::Keep && !conflicts.is_empty() {
-            return Err(BackupError::Exists(conflicts));
-        }
-        let mut batch = Batch::default();
-        self.create_folders(places, &changes, chosen, &mut batch)?;
-        for entry in changes {
-            if conflicts.contains(&entry.path) {
-                keep_old_configuration(places, &entry.path, &mut batch)?;
-            }
-            // Before the secret half, so that restoring once more finishes the
-            // work after a crash in between.
-            if let Some(halves) = Halves::of(&entry.path)
-                && halves.secret == entry.path
-                && existing == Existing::Replace
-                && !entry.path.starts_with("data/certificates/")
-                && self.replaces_public(&halves, places)
+            if halves
+                .as_ref()
+                .is_some_and(|h| self.misfits(h, entry, places, writable))
             {
-                batch.remove(&places.locate(&halves.public));
+                restored.kept.push(entry.path.clone());
+                continue;
             }
-            let path = places.locate(&entry.path);
-            let contents = self.contents(&entry.path);
-            batch
-                .write(&path, contents, existing, Some(entry.mode))
-                .map_err(BatchError::from)?;
+            let here = sides.here(&entry.path)?;
+            let (combined, copy) = match decide(&entry.path, &sides)? {
+                Decision::Saved => {
+                    let is_key = |here: &Zeroizing<Vec<u8>>| holds_key(&entry.path, here);
+                    (None, here.as_ref().is_some_and(is_key))
+                }
+                Decision::SavedWithCopy => (None, true),
+                Decision::Combined { contents, .. } if here.as_ref() == Some(&contents) => {
+                    restored.newer.push(entry.path.clone());
+                    continue;
+                }
+                Decision::Combined { contents, copy } => (Some(contents), copy),
+                Decision::Keep => {
+                    restored.newer.push(entry.path.clone());
+                    continue;
+                }
+                Decision::Skip(reason) => {
+                    restored.skipped.push(skip(&reason));
+                    continue;
+                }
+            };
+            if state == State::Different {
+                // Names the file that is there.
+                let public = halves.filter(|halves| {
+                    halves.secret == entry.path && !places.locate(&entry.path).exists()
+                });
+                let conflict = public.map_or_else(|| entry.path.clone(), |h| h.public);
+                plan.conflicts.push(conflict);
+            }
+            if combined.is_some() {
+                restored.combined.push(entry.path.clone());
+            }
             restored.written.push(entry.path.clone());
+            plan.changes.push(Change {
+                entry,
+                combined,
+                copy: copy && here.is_some(),
+            });
         }
-        batch.commit()?;
-        Ok(restored)
+        Ok(plan)
     }
 
     /// Whether this is a public half restored without the secret one, which
@@ -1025,13 +1206,13 @@ impl Backup {
     fn create_folders(
         &self,
         places: &Places,
-        changes: &[&Entry],
+        changes: &[Change<'_>],
         chosen: impl Fn(&str) -> bool,
         batch: &mut Batch,
     ) -> Result<(), BatchError> {
         let mut needed = BTreeSet::new();
-        for entry in changes {
-            let mut path = entry.path.as_str();
+        for change in changes {
+            let mut path = change.entry.path.as_str();
             while let Some((parent, _)) = path.rsplit_once('/') {
                 needed.insert(parent);
                 path = parent;
@@ -1063,30 +1244,62 @@ fn blocked<'a>(states: &[(&'a Entry, State)], places: &Places) -> BTreeMap<&'a s
         .collect()
 }
 
-/// Copies an SSH configuration to the folder for its old versions.
-fn keep_old_configuration(
+/// Whether a file that is here may hold a secret key, or is one of OpenSSH, which
+/// people write by hand. A certificate belongs to its key.
+fn holds_key(path: &str, contents: &[u8]) -> bool {
+    // Keys can be anywhere below ~/.ssh.
+    const MARK: &[u8] = b"PRIVATE KEY";
+    let is_half = Halves::of(path)
+        .is_some_and(|halves| halves.secret == path || path.starts_with("data/certificates/"));
+    let is_account = path.starts_with("data/acme/") && path.ends_with("/account.json");
+    is_half || is_account || contents.windows(MARK.len()).any(|part| part == MARK)
+}
+
+/// Copies a file that is here, before another one takes its place. The names are
+/// those that the stores for these keys use themselves.
+fn keep_copy(
     places: &Places,
     path: &str,
+    copies: &mut Vec<PathBuf>,
     batch: &mut Batch,
 ) -> Result<(), BackupError> {
-    let name = match path {
-        "ssh/config" => "config",
-        "ssh/keymanager.conf" => "keymanager.conf",
-        _ => return Ok(()),
-    };
+    const PGP: &str = "data/openpgp";
+    const PGP_COPIES: &str = "data/openpgp/replaced";
     let file = places.locate(path);
-    let old = std::fs::read(&file).map_err(io_error(&file))?;
-    let folder = places.ssh.join("backups");
+    let size = file.metadata().map_err(io_error(&file))?.len();
+    let contents = read_file(&file, size).map_err(io_error(&file))?;
+    let (folder, name) = path.rsplit_once('/').unwrap_or(("data", path));
+    let time = jiff::ZonedDateTime::now().strftime("%Y-%m-%dT%H-%M-%S");
+    let (folder, start, end) = if [PGP, PGP_COPIES].contains(&folder) {
+        // `ID.key.asc`, or a copy with the name `ID-1.asc`.
+        let id = name.split(['.', '-']).next().unwrap_or(name);
+        (PGP_COPIES.to_owned(), format!("{id}-"), ".asc")
+    } else if folder.ends_with("/backups") {
+        let name = name.rsplit_once('.').map_or(name, |(name, _)| name);
+        (folder.to_owned(), format!("{name}.{time}"), "")
+    } else {
+        (format!("{folder}/backups"), format!("{name}.{time}"), "")
+    };
+    let folder = places.locate(&folder);
     batch.create_dir(&folder, None).map_err(BatchError::from)?;
-    let time = jiff::ZonedDateTime::now()
-        .strftime("%Y-%m-%dT%H-%M-%S")
-        .to_string();
-    let copy = folder.join(format!("{name}.{time}"));
-    match batch.write(&copy, &old, Existing::Keep, None) {
-        // Made in the same second, so there is a copy of it.
-        Ok(()) | Err(WriteError::Exists(_)) => Ok(()),
-        Err(error) => Err(BatchError::from(error).into()),
-    }
+    let mut number = 1_u32;
+    let copy = loop {
+        let name = match (end, number) {
+            ("", 1) => start.clone(),
+            ("", _) => format!("{start}-{number:02}"),
+            _ => format!("{start}{number}{end}"),
+        };
+        let copy = folder.join(name);
+        if copy.symlink_metadata().is_err() && !copies.contains(&copy) {
+            break copy;
+        }
+        number += 1;
+    };
+    batch
+        .write(&copy, &contents, Existing::Keep, None)
+        .map_err(BatchError::from)?;
+    copies.push(copy);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1248,6 +1461,7 @@ mod tests {
             .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
             .collect();
         assert_eq!(old, [b"Host b\n"]);
+        assert_eq!(restored.copies.len(), 1);
 
         let unknown = ["ssh/i".to_owned()];
         let error = backup.restore(&places, &unknown, Existing::Keep);
@@ -1347,6 +1561,149 @@ mod tests {
         let items = ["ssh/id".to_owned()];
         let restored = backup.restore(&here, &items, Existing::Replace).unwrap();
         assert_eq!(restored.written, ["ssh/id", "ssh/id.pub"]);
+    }
+
+    fn copies(here: &Places, folder: &str) -> Vec<(String, String)> {
+        let entries = std::fs::read_dir(here.locate(folder)).into_iter().flatten();
+        let mut found: Vec<_> = entries
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                (name, std::fs::read_to_string(path).unwrap())
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn every_replaced_key_keeps_a_copy() {
+        for (path, folder) in [
+            ("ssh/id", "ssh/backups"),
+            ("ssh/authorized_keys", "ssh/backups"),
+            ("data/age/me.key", "data/age/backups"),
+            ("data/minisign/me.key", "data/minisign/backups"),
+            ("data/ssh-ca/work/authority", "data/ssh-ca/work/backups"),
+            (
+                "data/certificates/ca/key.pem",
+                "data/certificates/ca/backups",
+            ),
+            (
+                "data/certificates/ca/certificate.pem",
+                "data/certificates/ca/backups",
+            ),
+            ("data/acme/ab/account.json", "data/acme/ab/backups"),
+            (SECRET, "data/openpgp/replaced"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let backup = backup_of(dir.path(), &[(path, "old")]);
+            let here = Places::below(&dir.path().join("new"));
+            // Twice within a second.
+            for text in ["first", "second"] {
+                put(&here, &[(path, text)]);
+                let restored = backup.restore(&here, &[], Existing::Replace).unwrap();
+                assert_eq!(restored.copies.len(), 1, "{path}");
+                assert_eq!(std::fs::read_to_string(&restored.copies[0]).unwrap(), text);
+                assert_eq!(std::fs::read(here.locate(path)).unwrap(), b"old");
+            }
+            let copies = copies(&here, folder);
+            assert_eq!(copies.len(), 2, "{path}: {copies:?}");
+            // Nothing is replaced, so there is nothing to copy.
+            let restored = backup.restore(&here, &[], Existing::Replace).unwrap();
+            assert_eq!((restored.copies.len(), restored.same), (0, 1));
+        }
+    }
+
+    #[test]
+    fn copies_are_no_exception() {
+        const COPY: &str = "data/openpgp/replaced/A-1.asc";
+        const OTHER: &str = "ssh/deep/key";
+        let text = |key| format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\n{key}");
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (text("one"), text("two"));
+        let backup = backup_of(dir.path(), &[(COPY, &one), (OTHER, &one)]);
+        let here = Places::below(&dir.path().join("new"));
+        put(&here, &[(COPY, &two), (OTHER, &two), (SECRET, "x")]);
+        backup.restore(&here, &[], Existing::Replace).unwrap();
+        let found = copies(&here, "data/openpgp/replaced");
+        let expected = [("A-1.asc".to_owned(), one), ("A-2.asc".to_owned(), two)];
+        assert_eq!(found, expected);
+        assert_eq!(copies(&here, "ssh/deep/backups").len(), 1);
+    }
+
+    #[test]
+    fn decisions_are_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = [
+            ("data/combined", "old"),
+            ("data/equal", "old"),
+            ("data/keep", "old"),
+            ("data/new", "old"),
+            ("data/skip", "old"),
+            ("data/copy", "old"),
+        ];
+        let backup = backup_of(dir.path(), &saved);
+        let here = Places::below(&dir.path().join("new"));
+        for (path, _) in saved.iter().filter(|(path, _)| *path != "data/new") {
+            put(&here, &[(path, "here")]);
+        }
+        let combined = |text: &str| Decision::Combined {
+            contents: Zeroizing::new(text.as_bytes().to_vec()),
+            copy: false,
+        };
+        let decide = |path: &str, sides: &Sides<'_>| {
+            assert_eq!(sides.saved(path), Some(&b"old"[..]));
+            assert_eq!(sides.saved("data/other"), None);
+            assert!(sides.includes(path));
+            let text = sides.here(path)?;
+            assert_eq!(text.is_none(), path == "data/new");
+            Ok(match path {
+                "data/combined" => combined("both"),
+                "data/new" => combined("changed"),
+                "data/equal" => combined("here"),
+                "data/keep" => Decision::Keep,
+                "data/skip" => Decision::Skip("because".to_owned()),
+                _ => Decision::SavedWithCopy,
+            })
+        };
+        // Only what would change is in the way.
+        let error = backup.restore_with(&here, &[], Existing::Keep, &decide);
+        let Err(BackupError::Exists(files)) = error else {
+            panic!("nothing was in the way")
+        };
+        assert_eq!(files, ["data/combined", "data/copy"]);
+        let restored = backup
+            .restore_with(&here, &[], Existing::Replace, &decide)
+            .unwrap();
+        assert_eq!(restored.combined, ["data/combined", "data/new"]);
+        assert_eq!(restored.newer, ["data/equal", "data/keep"]);
+        assert_eq!(restored.skipped[0].reason, "because");
+        assert_eq!(restored.copies.len(), 1);
+        let read = |path| std::fs::read_to_string(here.locate(path)).unwrap();
+        let texts = saved.map(|(path, _)| read(path));
+        assert_eq!(texts, ["both", "here", "here", "changed", "here", "old"]);
+    }
+
+    /// Without its record, an authority would allow again what it withdrew.
+    #[test]
+    fn authority_brings_the_record_of_what_it_withdrew() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            ("data/certificates/ca/key.pem", "k"),
+            ("data/certificates/ca/certificate.pem", "c"),
+            ("data/certificates/ca/revoked.json", "r"),
+            ("data/certificates/ca/crl.pem", "l"),
+            ("data/certificates/ca/other", "o"),
+            ("data/ssh-ca/work/authority", "k"),
+            ("data/ssh-ca/work/revoked/1", ""),
+            ("data/ssh-ca/work/revoked.krl", "l"),
+        ];
+        let backup = backup_of(dir.path(), &files);
+        let here = Places::below(&dir.path().join("new"));
+        let items = [files[0].0.to_owned(), files[5].0.to_owned()];
+        let restored = backup.restore(&here, &items, Existing::Keep).unwrap();
+        assert_eq!(restored.written.len(), files.len() - 1);
+        assert!(!here.locate("data/certificates/ca/other").exists());
     }
 
     /// Older versions saved the provided settings, in the folder for data on

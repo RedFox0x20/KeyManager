@@ -555,6 +555,7 @@ impl Backup {
                 let replace = form.replace;
                 self.restored = Some(Task::spawn(ui.ctx(), move || {
                     let done = backups::restore(&paths, &archive, &target, &items, replace)?;
+                    let (done, notes) = (done.files, done.notes);
                     let count = |n: usize| match n {
                         1 => "1 file".to_owned(),
                         n => format!("{n} files"),
@@ -574,6 +575,9 @@ impl Backup {
                     for skipped in &done.skipped {
                         let path = printable(&skipped.path.display().to_string());
                         let _ = write!(text, " Skipped {path}: {}.", skipped.reason);
+                    }
+                    for note in &notes {
+                        let _ = write!(text, " {}", printable(note));
                     }
                     Ok((text, archive.compare(&Places::of(&paths))?))
                 }));

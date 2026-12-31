@@ -534,6 +534,45 @@ impl Settings {
     }
 }
 
+/// Changes an older settings file, such as one from a backup, so that it does not
+/// undo that the user no longer trusts the authorities of the system. `None` means
+/// that nothing has to change.
+///
+/// # Errors
+/// Fails when a text is no settings file, or the older one cannot be changed.
+pub fn keep_distrust(
+    path: &Path,
+    older: &str,
+    here: &str,
+) -> Result<Option<String>, SettingsError> {
+    const SECTION: &str = "certificates";
+    const OPTION: &str = "trust_system";
+    let read = |text: &str| -> Result<Table, SettingsError> {
+        toml::from_str(text).map_err(|source| SettingsError::Parse {
+            path: path.to_owned(),
+            source: Box::new(source),
+        })
+    };
+    let (table, here) = (read(older)?, read(here)?);
+    let is_off = |table: &Table| {
+        let option = table.get(SECTION).and_then(|section| section.get(OPTION));
+        option.and_then(Value::as_bool) == Some(false)
+    };
+    if !is_off(&here) || is_off(&table) {
+        return Ok(None);
+    }
+    let mut changed = table.clone();
+    let section = changed
+        .entry(SECTION)
+        .or_insert_with(|| Value::Table(Table::new()));
+    if let Value::Table(section) = section {
+        section.insert(OPTION.to_owned(), Value::Boolean(false));
+    }
+    let text = patch(older, &table, &changed).filter(|_| is_off(&changed));
+    text.map(Some)
+        .ok_or_else(|| SettingsError::Change(path.to_owned()))
+}
+
 /// Reads a settings file, which may be missing, and checks it. Returns the text
 /// and what it contains.
 fn read(path: &Path) -> Result<(String, Table), SettingsError> {
@@ -982,5 +1021,27 @@ mod tests {
         assert!(load("name = \"a\\nb\"\n[appearance]\n").is_err());
         let extreme = load("name = \"Big\"\n[appearance]\nfont_size = 900.0\n").unwrap();
         assert_eq!(extreme.appearance.font_size, *Appearance::FONT_SIZES.end());
+    }
+
+    #[test]
+    fn older_settings_do_not_bring_back_the_trust_in_the_system() {
+        let off = "[certificates]\ntrust_system = false\n";
+        let keep = |older: &str, here: &str| keep_distrust(Path::new("s"), older, here);
+        for (older, here) in [(off, ""), (off, off), ("", ""), ("[a]\nb = 1\n", "x = 2")] {
+            assert_eq!(keep(older, here).unwrap(), None);
+        }
+        for older in [
+            "",
+            "# mine\n[agent]\nnew = 1\n",
+            "[certificates]\ntrust_system = true\n",
+        ] {
+            let text = keep(older, off).unwrap().unwrap();
+            let settings: Settings = toml::from_str(&text).unwrap();
+            assert!(!settings.certificates.trust_system, "{text}");
+            assert_eq!(text.contains("# mine"), older.contains("# mine"));
+            assert_eq!(text.contains("new = 1"), older.contains("new = 1"));
+        }
+        assert!(keep("certificates = 1", off).is_err());
+        assert!(keep("[", off).is_err());
     }
 }
