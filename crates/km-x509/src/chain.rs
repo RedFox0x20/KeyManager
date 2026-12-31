@@ -646,15 +646,3 @@ fn explain_weak(weak: Weak, short: &[ShortKey]) -> String {
             .to_owned(),
     }
 }
-
-/// Like [`check`], but without asking whether anything was revoked.
-pub(crate) fn check_path(
-    certificate: &Certificate,
-    others: &[Certificate],
-    trusted: &Trusted,
-    purpose: Purpose,
-    time: u64,
-    accepted: Weak,
-) -> PathResult {
-    Case::new(certificate, others, trusted, purpose, accepted).follow(time)
-}

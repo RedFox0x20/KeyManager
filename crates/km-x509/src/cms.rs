@@ -48,6 +48,9 @@ pub enum CmsError {
     /// The signature does not contain what was signed.
     #[error("the signed file is needed to check this signature")]
     ContentNeeded,
+    /// Checking so many signatures would take too long.
+    #[error("the message has {0} signatures, but only {MOST_SIGNERS} can be checked")]
+    TooManySigners(usize),
     /// A certificate cannot be used.
     #[error(transparent)]
     Certificate(#[from] ChainError),
@@ -98,6 +101,9 @@ pub enum CmsError {
     #[error("the message cannot be encoded: {0}")]
     Encoding(#[from] der::Error),
 }
+
+/// More than any message needs, and few enough to be checked quickly.
+const MOST_SIGNERS: usize = 32;
 
 /// Encodes data as text in PEM format.
 pub(crate) fn encode_pem(label: &str, data: &[u8]) -> String {
