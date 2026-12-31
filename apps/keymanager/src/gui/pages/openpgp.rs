@@ -10,9 +10,9 @@ use crate::gui::commands::Intent;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     Action, NewPassphrase, SecretInput, algorithm_label, algorithm_warning, badge, buttons,
-    callout, card, columns, description, dialog as dialog_window, field_width, item_title,
-    labelled, loaded, page_header, primary_button, search_field, secret_text, section_gap,
-    strength_badge, symbol_button, text_field,
+    callout, card, columns, delete_buttons, description, field_width, form_dialog as dialog_window,
+    item_title, labelled, loaded, page_header, primary_button, search_field, secret_text,
+    section_gap, strength_badge, symbol_button, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
@@ -954,6 +954,10 @@ fn change_key(
         }
     };
     let complete = passphrase_field(ui, key, passphrase);
+    let buttons = match change {
+        Change::Revoke { .. } => delete_buttons,
+        _ => buttons,
+    };
     match buttons(ui, label, ready && complete) {
         (true, _) => Action::Close,
         (_, true) => {
@@ -1220,7 +1224,7 @@ fn delete(ui: &mut Ui, key: &KeyEntry, typed: &mut String, places: &Places) -> A
         text_field(ui, "Type these four characters to confirm", typed, "");
         typed.trim().eq_ignore_ascii_case(end)
     };
-    match buttons(ui, "Delete permanently", confirmed) {
+    match delete_buttons(ui, "Delete permanently", confirmed) {
         (true, _) => Action::Close,
         (_, true) => {
             let (store, id) = (places.store.clone(), id.clone());

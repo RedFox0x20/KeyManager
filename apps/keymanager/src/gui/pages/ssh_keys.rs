@@ -12,8 +12,9 @@ use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, lin
 use crate::gui::commands::Intent;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, SecretInput, buttons, callout, card, description, dialog as dialog_window, loaded,
-    page_header, primary_button, search_field, strength_badge, symbol_button, text_field,
+    Action, SecretInput, buttons, callout, card, delete_buttons, description,
+    form_dialog as dialog_window, loaded, page_header, primary_button, search_field,
+    strength_badge, symbol_button, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::own;
@@ -686,7 +687,7 @@ fn delete(
     }
     ui.label(RichText::new(&key.fingerprint).monospace());
     text_field(ui, "Type the name of the key to confirm", typed, "");
-    match buttons(ui, "Delete permanently", *typed == key.name) {
+    match delete_buttons(ui, "Delete permanently", *typed == key.name) {
         (true, _) => Action::Close,
         (_, true) => {
             let (key, paths) = (key.clone(), paths.clone());

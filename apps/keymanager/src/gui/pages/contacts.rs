@@ -11,9 +11,9 @@ use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, lin
 use crate::gui::commands::Intent;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    badge, buttons, callout, card, description, description_text, dialog as dialog_window,
-    field_width, item_text, item_title, labelled, loaded, page_header, primary_button,
-    search_field, section_gap, strength_badge, symbol_button, text_field,
+    badge, buttons, callout, card, delete_buttons, description, description_text, field_width,
+    form_dialog as dialog_window, item_text, item_title, labelled, loaded, page_header,
+    primary_button, search_field, section_gap, strength_badge, symbol_button, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
@@ -975,7 +975,7 @@ fn confirm_removal(ui: &mut Ui, name: &str, key: Option<&ContactKey>, paths: &Pa
     ui.label(
         "This also forgets whether you trust the key. OpenPGP keys stay on the page OpenPGP keys.",
     );
-    match buttons(ui, "Remove", true) {
+    match delete_buttons(ui, "Remove", true) {
         (true, _) => Step::Close,
         (_, true) => {
             let (paths, name) = (paths.clone(), name.to_owned());

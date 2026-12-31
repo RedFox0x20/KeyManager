@@ -9,8 +9,8 @@ use crate::dates;
 use crate::gui::pages::{Shared, parts};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, buttons, callout, columns, description, field_width,
-    item_title, labelled, section_gap, strength_badge, text_field,
+    Action, NewPassphrase, SecretInput, buttons, callout, columns, delete_buttons, description,
+    field_width, item_title, labelled, section_gap, strength_badge, text_field,
 };
 use crate::gui::worker::Task;
 use crate::messages::{printable, write_file};
@@ -960,7 +960,10 @@ fn revoke(
     if let Some(problem) = &problem {
         description(ui, problem);
     }
-    match (buttons(ui, "Revoke", problem.is_none()), read_days(days)) {
+    match (
+        delete_buttons(ui, "Revoke", problem.is_none()),
+        read_days(days),
+    ) {
         ((true, _), _) => Action::Close,
         ((_, true), Ok(days)) => {
             let (chain, authority) = (chain.to_owned(), authority.to_owned());
@@ -1085,7 +1088,7 @@ fn delete(
         text_field(ui, "Type the name to confirm", typed, "");
         typed.trim() == name
     };
-    match buttons(ui, "Delete permanently", confirmed) {
+    match delete_buttons(ui, "Delete permanently", confirmed) {
         (true, _) => Action::Close,
         (_, true) => {
             let name = name.to_owned();

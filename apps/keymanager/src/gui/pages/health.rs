@@ -6,9 +6,9 @@ use crate::activity::record;
 use crate::gui::commands::Intent;
 use crate::gui::theme::{Tone, tone_colors};
 use crate::gui::widgets::{
-    NewPassphrase, algorithm_label, algorithm_warning, buttons, callout, card, description, dialog,
-    field_width, item_title, labelled, loaded, page_header, primary_button, section_gap,
-    strength_badge, text_field,
+    NewPassphrase, algorithm_label, algorithm_warning, buttons, callout, card, description,
+    field_width, form_dialog, item_title, labelled, loaded, page_header, primary_button,
+    section_gap, strength_badge, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::health::{ALL_GOOD, Area, Finding, Severity, check};
@@ -350,7 +350,7 @@ impl Health {
 
     fn dialog(&mut self, ui: &Ui, state: &State, shared: &Shared) {
         let Some(form) = &mut self.form else { return };
-        let (dismissed, (cancel, submit)) = dialog(ui.ctx(), "rotate-key", 440.0, |ui| {
+        let (dismissed, (cancel, submit)) = form_dialog(ui.ctx(), "rotate-key", 440.0, |ui| {
             form.show(ui, state);
             let problem = form.problem();
             if let Some(problem) = &problem {

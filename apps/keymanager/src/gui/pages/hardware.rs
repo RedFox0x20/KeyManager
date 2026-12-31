@@ -8,8 +8,9 @@ use crate::cards::{self, Movable, NOT_QUANTUM_SAFE, PRIMARY_MOVES, describe_secu
 use crate::gui::card_pin::{PinField, TouchLight};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, buttons, callout, card, columns, description, dialog,
-    field_width, item_title, labelled, page_header, primary_button, text_field,
+    Action, NewPassphrase, SecretInput, buttons, callout, card, columns, delete_buttons,
+    description, field_width, form_dialog, item_title, labelled, page_header, primary_button,
+    text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
@@ -363,14 +364,15 @@ impl Hardware {
         let Some(open) = &mut self.dialog else { return };
         let light = &self.light;
         let on_card = matches!(open, Dialog::Card { .. });
-        let (dismissed, action) = dialog(ui.ctx(), "hardware-dialog", 460.0, |ui| match open {
-            Dialog::CreateFido(form) => create_fido(ui, form, &shared.paths),
-            Dialog::LoadFido(passphrase) => load_fido(ui, passphrase, &shared.paths),
-            Dialog::Card { info, form, pin } => {
-                let touch_now = light.signal(ui.ctx());
-                card_dialog(ui, info, form, pin, &shared.paths, touch_now)
-            }
-        });
+        let (dismissed, action) =
+            form_dialog(ui.ctx(), "hardware-dialog", 460.0, |ui| match open {
+                Dialog::CreateFido(form) => create_fido(ui, form, &shared.paths),
+                Dialog::LoadFido(passphrase) => load_fido(ui, passphrase, &shared.paths),
+                Dialog::Card { info, form, pin } => {
+                    let touch_now = light.signal(ui.ctx());
+                    card_dialog(ui, info, form, pin, &shared.paths, touch_now)
+                }
+            });
         match action {
             Action::Run(work) => {
                 self.work = Some(work);
@@ -705,7 +707,7 @@ fn reset(ui: &mut Ui, info: &CardInfo, typed: &mut String, paths: &Paths) -> Act
     ui.label(format!("Serial number: {name}"));
     text_field(ui, "Type the serial number to confirm", typed, "");
     let serial = typed.trim().to_owned();
-    match buttons(ui, "Delete everything", serial.eq_ignore_ascii_case(&name)) {
+    match delete_buttons(ui, "Delete everything", serial.eq_ignore_ascii_case(&name)) {
         (true, _) => Action::Close,
         (_, true) => change_card(ui, info, "Reset a card", paths, move |card| {
             card.factory_reset(&serial)?;

@@ -7,8 +7,8 @@ use crate::gui::pages::parts::{FileField, danger_button};
 use crate::gui::pages::{Shared, finish_work};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, badge, buttons, callout, card, description,
-    dialog as dialog_window, item_title, labelled, loaded, strength_badge, text_field,
+    Action, NewPassphrase, SecretInput, badge, buttons, callout, card, delete_buttons, description,
+    form_dialog as dialog_window, item_title, labelled, loaded, strength_badge, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use anyhow::{Context as _, Result, ensure};
@@ -519,7 +519,7 @@ fn delete(ui: &mut Ui, kind: Kind, key: &Key, typed: &mut String, shared: &Share
         ui.label(text);
     }
     text_field(ui, "Type the name of the key to confirm", typed, "");
-    match buttons(ui, "Delete permanently", *typed == key.name) {
+    match delete_buttons(ui, "Delete permanently", *typed == key.name) {
         (true, _) => Action::Close,
         (_, true) => {
             let (paths, name) = (shared.paths.clone(), key.name.clone());

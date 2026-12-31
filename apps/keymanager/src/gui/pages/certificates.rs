@@ -14,9 +14,9 @@ use crate::gui::browser::{Browser, Place, card_actions, line, view_switch};
 use crate::gui::commands::{Intent, Request};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, callout, card, description, description_text, dialog as dialog_window, follow_focus,
-    item_title, loaded, page_header, primary_button, search_field, section_gap, strength_badge,
-    symbol_button,
+    Action, callout, card, description, description_text, follow_focus,
+    form_dialog as dialog_window, item_title, loaded, page_header, primary_button, search_field,
+    section_gap, strength_badge, symbol_button,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable, printable_lines};

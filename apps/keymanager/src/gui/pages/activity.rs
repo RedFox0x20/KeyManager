@@ -5,7 +5,7 @@ use crate::cli::log::matches;
 use crate::dates;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    buttons, callout, card, description, dialog, loaded, page_header, search_field,
+    callout, card, delete_buttons, description, dialog, loaded, page_header, search_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
@@ -77,7 +77,7 @@ impl Activity {
         let (dismissed, (cancel, clear)) = dialog(ui.ctx(), "clear-activity", 380.0, |ui| {
             ui.heading("Delete all entries?");
             ui.label("Your keys are not affected.");
-            buttons(ui, "Delete entries", true)
+            delete_buttons(ui, "Delete entries", true)
         });
         if clear {
             self.work = Some(Task::spawn(ui.ctx(), move || {

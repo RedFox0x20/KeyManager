@@ -9,8 +9,8 @@ use crate::gui::pages::ssh_keys::SshKeys;
 use crate::gui::pages::ssh_keys::new_key::{NewKey, Request};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    buttons, callout, columns, description, dialog, diff_lines, item_title, labelled, section_gap,
-    sentence, text_field,
+    buttons, callout, columns, description, diff_lines, form_dialog, item_title, labelled,
+    section_gap, sentence, text_field,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
@@ -310,7 +310,7 @@ impl Hosts {
         // In one column, the buttons would be below the end of most windows.
         let is_wide = ui.ctx().content_rect().width() >= WIDE + 80.0;
         let width = if is_wide { WIDE } else { NARROW };
-        let (dismissed, (cancel, go)) = dialog(ui.ctx(), "host-setup", width, |ui| {
+        let (dismissed, (cancel, go)) = form_dialog(ui.ctx(), "host-setup", width, |ui| {
             let form = |ui: &mut Ui| form(ui, setup, shared, keys);
             ui.add_enabled_ui(!is_working, form).inner
         });

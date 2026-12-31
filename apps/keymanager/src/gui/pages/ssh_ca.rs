@@ -12,9 +12,9 @@ use crate::gui::commands::{Intent, Request as Started};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     Action, NewPassphrase, SecretInput, algorithm_label, algorithm_warning, buttons, callout, card,
-    columns, description, dialog as dialog_window, field_width, item_title, labelled, loaded,
-    page_header, primary_button, search_field, section_gap, strength_badge, symbol_button,
-    text_field,
+    columns, delete_buttons, description, field_width, form_dialog as dialog_window, item_title,
+    labelled, loaded, page_header, primary_button, search_field, section_gap, strength_badge,
+    symbol_button, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::health::ends_soon;
@@ -1073,7 +1073,7 @@ fn revoke(
     callout(ui, Tone::Warning, &text);
     let text = "Also revoke all others for the same key, now and in future";
     ui.checkbox(whole_key, text);
-    match buttons(ui, "Revoke permanently", true) {
+    match delete_buttons(ui, "Revoke permanently", true) {
         (true, _) => Action::Close,
         (_, true) => {
             let (paths, authority) = (paths.clone(), authority.to_owned());

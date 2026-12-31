@@ -12,9 +12,9 @@ use crate::agent_process;
 use crate::dates;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    SecretInput, badge, buttons, callout, card_frame, columns, description, dialog, field_width,
-    icon_button, item_title, labelled, page_header, primary_button, section_gap, section_title,
-    sentence,
+    SecretInput, badge, buttons, callout, card_frame, columns, description, field_width,
+    form_dialog, icon_button, item_title, labelled, page_header, primary_button, section_gap,
+    section_title, sentence,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
@@ -417,11 +417,11 @@ impl Agent {
     fn dialog(&mut self, ui: &Ui, shared: &Shared) {
         let Some(open) = self.dialog else { return };
         let (dismissed, (cancel, submit)) = match open {
-            Dialog::AddKey => dialog(ui.ctx(), "add-to-agent", 440.0, |ui| {
+            Dialog::AddKey => form_dialog(ui.ctx(), "add-to-agent", 440.0, |ui| {
                 let ready = self.new_key.show(ui, shared);
                 buttons(ui, "Add key", ready && self.work.is_none())
             }),
-            Dialog::Lock => dialog(ui.ctx(), "lock-agent", 380.0, |ui| {
+            Dialog::Lock => form_dialog(ui.ctx(), "lock-agent", 380.0, |ui| {
                 ui.heading("Lock the agent");
                 ui.label("No key can be used until you enter this password again.");
                 self.password.show(ui, "New password for the lock");
