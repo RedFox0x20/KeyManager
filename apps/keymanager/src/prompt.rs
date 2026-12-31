@@ -1168,6 +1168,32 @@ mod tests {
     use super::*;
     use std::process::Command;
 
+    /// `scripts/test-prompts.sh` is for people, so nobody else would notice.
+    #[test]
+    fn samples_for_the_windows_are_complete_questions() {
+        let script = include_str!("../../../scripts/test-prompts.sh");
+        let samples = script.split("question='").skip(1);
+        let mut kinds = std::collections::BTreeSet::new();
+        for sample in samples {
+            let sample = sample.split('\'').next().unwrap();
+            let prompt: Prompt = serde_json::from_str(sample).expect(sample);
+            // Fields with a default may be missing in a question, but not here.
+            let complete = serde_json::to_value(&prompt).unwrap();
+            let sample: serde_json::Value = serde_json::from_str(sample).unwrap();
+            assert_eq!(sample, complete);
+            kinds.insert(match prompt {
+                Prompt::Approve(_) => 0,
+                Prompt::Passphrase(_) => 1,
+                Prompt::CardPin { .. } => 2,
+                Prompt::Unlock { .. } => 3,
+                Prompt::Pin(_) => 4,
+                Prompt::Touch(_) => 5,
+                Prompt::TouchCard(_) => 6,
+            });
+        }
+        assert_eq!(kinds.len(), 7);
+    }
+
     #[test]
     fn window_closes_when_its_question_is_taken_back() {
         let open = Arc::new(Open::default());
