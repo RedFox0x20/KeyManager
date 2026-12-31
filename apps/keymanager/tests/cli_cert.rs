@@ -447,3 +447,52 @@ fn the_passphrase_of_a_key_can_be_changed() {
     let text = String::from_utf8(output.stderr).unwrap();
     assert!(text.contains("no private key"), "{text}");
 }
+
+#[test]
+fn an_order_that_cannot_be_read_is_a_failure() {
+    let home = Home::new();
+    for name in ["web", "other", "plain"] {
+        home.ok(&format!(
+            "self-signed {name} --for a.example --no-passphrase"
+        ));
+    }
+    let store = home.0.path().join("data/certificates");
+    let order = r#"{"server": {"url": "https://127.0.0.1:1/dir"}, "names": ["a.example"],
+        "algorithm": "ecdsa-p256", "method": {"type": "dns-manual"}}"#;
+    let write = |name: &str, file: &str, text: &str| {
+        std::fs::write(store.join(name).join(file), text).unwrap();
+    };
+    write("web", "acme.json", order);
+    let renew = |arguments: &str| {
+        let output = home.run(&format!("acme renew --batch --json {arguments}"));
+        let rows: Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.code().unwrap(), rows["data"].clone())
+    };
+    let (code, rows) = renew("");
+    assert_eq!((code, &rows[0]["result"]), (0, &"not-due".into()), "{rows}");
+
+    write("other", "acme.json", "{\"server\": ");
+    for names in ["", "other"] {
+        let (code, rows) = renew(names);
+        assert_eq!((code, &rows[0]["result"]), (1, &"failed".into()), "{rows}");
+        assert_eq!(rows[0]["name"], "other");
+        let error = rows[0]["error"].as_str().unwrap();
+        assert!(error.contains("acme.json"), "{error}");
+    }
+    assert_eq!(home.json("acme list").as_array().unwrap().len(), 2);
+    assert!(home.ok("show other").contains("cannot be renewed"));
+    // It has no number, so this is version 1. The next one is not known here.
+    let newer = order.replacen('{', "{\"version\": 2, ", 1);
+    write("other", "acme.json", &newer);
+    let (code, rows) = renew("other --early");
+    let error = rows[0]["error"].as_str().unwrap();
+    assert!(code == 1 && error.contains("newer version"), "{error}");
+    let kept = std::fs::read_to_string(store.join("other/acme.json")).unwrap();
+    assert_eq!(kept, newer);
+
+    // A damaged certificate is not good for another month either.
+    write("web", "certificate.pem", "nothing");
+    let (code, rows) = renew("web");
+    assert_eq!((code, &rows[0]["result"]), (1, &"failed".into()), "{rows}");
+    assert_eq!(home.code("acme renew plain"), Some(1));
+}

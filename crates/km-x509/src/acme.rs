@@ -18,10 +18,12 @@ use instant_acme::{
     NewOrder, Order, OrderStatus, RetryPolicy,
 };
 use km_core::algorithm::{CertAlgorithm, Strength};
+use km_core::stored::{self, StoredError};
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
 use km_platform::http::{self, HttpError, Transport};
 use rcgen::KeyPair;
 use secrecy::{ExposeSecret, SecretString};
+use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -31,6 +33,8 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 const ORDER: &str = "acme.json";
+/// Highest version of that file that this program knows.
+const ORDER_VERSION: u32 = 1;
 const PATIENCE: Duration = Duration::from_secs(180);
 const DIRECTORY_LIMIT: u64 = 1 << 20;
 
@@ -298,17 +302,23 @@ impl Settings {
     /// Reads the settings beside a certificate, if it was ordered.
     ///
     /// # Errors
-    /// Fails when they are damaged.
+    /// Fails when they are damaged or come from a newer program.
     pub fn load(store: &Store, name: &str) -> Result<Option<Self>, CertError> {
         let Some(text) = store.read(name, ORDER)? else {
             return Ok(None);
         };
-        let settings = serde_json::from_str(&text).map_err(|e| CertError::Record(ORDER, e))?;
-        Ok(Some(settings))
+        let settings = stored::read(text.as_bytes(), stored::VERSION, ORDER_VERSION);
+        settings.map(Some).map_err(|error| {
+            let error = match error {
+                StoredError::Damaged(error) => error,
+                StoredError::TooNew => serde_json::Error::custom(error),
+            };
+            CertError::Record(ORDER, error)
+        })
     }
 
     fn save(&self, store: &Store, name: &str) -> Result<(), CertError> {
-        let text = serde_json::to_string_pretty(self).map_err(|e| CertError::Record(ORDER, e))?;
+        let text = stored::write(self, ORDER_VERSION).map_err(|e| CertError::Record(ORDER, e))?;
         Ok(store.write(name, ORDER, &text)?)
     }
 
@@ -889,8 +899,22 @@ mod tests {
         };
         let settings = settings(&["example.org", "::1"], method);
         settings.save(&store, "web").unwrap();
-        assert_eq!(Settings::load(&store, "web").unwrap(), Some(settings));
+        let load = || Settings::load(&store, "web");
+        assert_eq!(load().unwrap(), Some(settings.clone()));
         assert_eq!(Settings::load(&store, "other").unwrap(), None);
+
+        let text = store.read("web", ORDER).unwrap().unwrap();
+        let version = "\"version\": 1,";
+        assert!(text.contains(version), "{text}");
+        // The first release wrote none.
+        store
+            .write("web", ORDER, &text.replace(version, ""))
+            .unwrap();
+        assert_eq!(load().unwrap(), Some(settings));
+        let newer = text.replace(version, "\"version\": 2,");
+        store.write("web", ORDER, &newer).unwrap();
+        let error = load().unwrap_err().to_string();
+        assert!(error.contains("newer version"), "{error}");
     }
 
     struct Silent;

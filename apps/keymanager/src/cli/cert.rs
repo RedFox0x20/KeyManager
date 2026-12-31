@@ -503,6 +503,8 @@ struct Row<'a> {
     request: Option<&'a RequestInfo>,
     revoked: Option<&'a Revoked>,
     acme: Option<&'a acme::Settings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acme_problem: Option<&'a str>,
     renewal_due: bool,
 }
 
@@ -533,6 +535,7 @@ impl<'a> From<&'a Stored> for Row<'a> {
             request: stored.request.as_ref(),
             revoked: stored.revoked.as_ref(),
             acme: stored.order.as_ref(),
+            acme_problem: stored.order_problem.as_deref(),
             renewal_due: is_due(stored),
         }
     }
@@ -582,6 +585,9 @@ fn details(stored: &Stored, all: &[Stored]) -> String {
     );
     if let Some(order) = &stored.order {
         describe(&mut text, &[("Ordered from", order.server.description())]);
+    }
+    if let Some(problem) = &stored.order_problem {
+        describe(&mut text, &[("Renewal", problem.clone())]);
     }
     text
 }
@@ -1377,6 +1383,11 @@ struct RenewalRow<'a> {
     error: Option<String>,
 }
 
+/// Whether a certificate came from an ACME server, even if nobody can read how.
+const fn was_ordered(stored: &Stored) -> bool {
+    stored.order.is_some() || stored.order_problem.is_some()
+}
+
 impl Session<'_> {
     fn client(&self) -> Client {
         crate::certificates::client(&self.cx.paths)
@@ -1384,7 +1395,7 @@ impl Session<'_> {
 
     fn list_orders(&self) -> Result<()> {
         let mut all = manage::list(&self.store)?;
-        all.retain(|stored| stored.order.is_some());
+        all.retain(was_ordered);
         let rows: Vec<_> = all.iter().map(Row::from).collect();
         let text = lines(&all, |text, stored| {
             let end = stored
@@ -1392,6 +1403,7 @@ impl Session<'_> {
                 .as_ref()
                 .map(|info| dates::format(info.not_after));
             let host = stored.order.as_ref().map(|order| order.server.host());
+            let host = host.or(stored.order_problem.as_deref());
             writeln!(
                 text,
                 "{:<24} {:<11} {:<8} {}",
@@ -1475,18 +1487,21 @@ impl Session<'_> {
     /// Renews what is due. One failure does not stop the others.
     fn renew(&self, names: &[String], early: bool, source: &Source) -> Result<Exit> {
         for name in names {
-            if manage::find(&self.store, name)?.order.is_none() {
+            if !was_ordered(&manage::find(&self.store, name)?) {
                 return Err(AcmeError::NotOrdered(name.clone()).into());
             }
         }
         let mut all = manage::list(&self.store)?;
         all.retain(|stored| {
-            stored.order.is_some() && (names.is_empty() || names.contains(&stored.entry.name))
+            was_ordered(stored) && (names.is_empty() || names.contains(&stored.entry.name))
         });
         let client = self.client();
         let mut rows = Vec::new();
         for stored in &all {
-            let (result, error) = if !early && !is_due(stored) {
+            let (result, error) = if let Some(problem) = &stored.order_problem {
+                // Whether it is due or not, or else it would end one day without notice.
+                ("failed", Some(problem.clone()))
+            } else if !early && !is_due(stored) {
                 ("not-due", None)
             } else {
                 match self.renew_one(&client, stored, source) {

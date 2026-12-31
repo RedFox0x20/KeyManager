@@ -46,6 +46,8 @@ pub struct Stored {
     pub revoked: Option<Revoked>,
     /// How it was ordered from a public authority.
     pub order: Option<acme::Settings>,
+    /// Why it cannot be renewed, if it was ordered but nobody can read how.
+    pub order_problem: Option<String>,
 }
 
 impl Stored {
@@ -63,8 +65,13 @@ impl Stored {
             (_, Some(_)) => Kind::Request,
             _ => Kind::Unreadable,
         };
+        let (order, order_problem) = match acme::Settings::load(store, &entry.name) {
+            Ok(order) => (order, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
         Self {
-            order: acme::Settings::load(store, &entry.name).ok().flatten(),
+            order,
+            order_problem,
             entry,
             kind,
             certificate: certificate.ok(),

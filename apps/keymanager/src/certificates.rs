@@ -88,10 +88,11 @@ pub fn client(paths: &Paths) -> Client {
     Client::new(paths.data().join("acme"), store)
 }
 
-/// Whether an ordered certificate should be renewed now.
+/// Whether an ordered certificate should be renewed now. A new one also replaces one
+/// that is damaged.
 pub fn is_due(stored: &Stored) -> bool {
     let info = stored.certificate.as_ref();
-    stored.order.is_some() && info.is_some_and(|info| km_x509::acme::is_due(info, now()))
+    stored.order.is_some() && info.is_none_or(|info| km_x509::acme::is_due(info, now()))
 }
 
 /// How much something needs the attention of the user.
@@ -162,6 +163,8 @@ pub fn state(stored: &Stored, all: &[Stored]) -> State {
         new("expired", Severity::Bad)
     } else if info.not_before > now {
         new("not valid yet", Severity::Attention)
+    } else if stored.order_problem.is_some() {
+        new("cannot be renewed", Severity::Attention)
     } else if is_due(stored) {
         new("renewal is due", Severity::Attention)
     } else {
