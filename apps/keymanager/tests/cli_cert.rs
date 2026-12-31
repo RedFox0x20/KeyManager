@@ -110,7 +110,9 @@ fn revoke_needs_confirmation_and_prints_a_list() {
     let info = home.0.write("list.pem", home.ok("crl ca"));
     let info = home.json(&format!("inspect {}", info.display()));
     assert_eq!(info[0]["type"], "revocation-list");
-    assert_eq!(info[0]["number"], "2");
+    // Higher than that of any list that an old backup does not know.
+    let number: u64 = info[0]["number"].as_str().unwrap().parse().unwrap();
+    assert!(number > 1_700_000_000, "{number}");
     assert_eq!(info[0]["revoked"].as_array().unwrap().len(), 1);
 }
 
