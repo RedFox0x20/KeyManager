@@ -189,15 +189,31 @@ impl ConfigFile {
     /// is rejected by OpenSSH, or cannot be backed up or written. The file is
     /// unchanged in all these cases.
     pub fn save(&mut self, text: &str) -> Result<Saved, ConfigError> {
+        self.save_after(text, check)
+    }
+
+    /// Reads the file again, and fails if it is not what was opened.
+    fn check_unchanged(&self) -> Result<(), ConfigError> {
+        if read(&self.path)? == self.original {
+            Ok(())
+        } else {
+            Err(ConfigError::ChangedOutside(self.path.clone()))
+        }
+    }
+
+    fn save_after(
+        &mut self,
+        text: &str,
+        check: impl FnOnce(&str) -> Result<bool, ConfigError>,
+    ) -> Result<Saved, ConfigError> {
         if self.managed || is_managed(&self.path) {
             return Err(ConfigError::Managed(self.path.clone()));
         }
-        let current = read(&self.path)?;
-        if current != self.original {
-            return Err(ConfigError::ChangedOutside(self.path.clone()));
-        }
+        self.check_unchanged()?;
         let checked = check(text)?;
-        let backup = current
+        let backup = self
+            .original
+            .as_ref()
             .map(|contents| back_up(&self.backup_dir(), &self.file_name(), contents.as_bytes()))
             .transpose()
             .map_err(ConfigError::Backup)?;
@@ -214,6 +230,8 @@ impl ConfigFile {
                 source,
             })?;
         }
+        // OpenSSH took a while to check the new contents, and this moment is short.
+        self.check_unchanged()?;
         write_private(&target, text.as_bytes(), Existing::Replace)?;
         self.original = Some(text.to_owned());
         Ok(Saved { backup, checked })
@@ -324,6 +342,18 @@ mod tests {
             Err(ConfigError::ChangedOutside(_))
         ));
         assert_eq!(std::fs::read_to_string(file.path()).unwrap(), "Host b\n");
+    }
+
+    #[test]
+    fn save_notices_changes_made_during_the_check() {
+        let (_dir, mut file) = file(OLD);
+        let path = file.path().to_owned();
+        let result = file.save_after(NEW, |_| {
+            std::fs::write(&path, "Host b\n").unwrap();
+            Ok(true)
+        });
+        assert!(matches!(result, Err(ConfigError::ChangedOutside(_))));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "Host b\n");
     }
 
     #[test]
