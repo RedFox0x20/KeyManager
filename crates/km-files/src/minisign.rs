@@ -5,6 +5,8 @@
 
 use crate::error::Error;
 use crate::shelf::{Listing, PrivatePart, Shelf};
+use blake2::digest::consts::U32;
+use blake2::{Blake2b, Digest as _};
 use jiff::Timestamp;
 use km_core::algorithm::Strength;
 use minisign::{ErrorKind, KeyAlgorithm, KeyPair, PError, SecretKeyBox, SignatureBox};
@@ -309,6 +311,56 @@ fn unlock(text: &str, passphrase: Option<&SecretString>) -> Result<PrivateKey, E
         })
 }
 
+/// Where the parts of a private key are in its binary form: the kind of key, the
+/// protection with its salt and costs, and then what the passphrase protects, which
+/// are the number of the key, the key itself and a checksum over all but the
+/// protection.
+const KIND_END: usize = 2;
+const SECRET_START: usize = 54;
+const CHECKSUM_START: usize = 126;
+
+/// Gives a key another passphrase, or none.
+///
+/// The library protects only the keys that it generates. The protection is a
+/// stream of bytes that depends on nothing but the passphrase, salt and costs, and
+/// is combined with the secret by XOR. So a new key that nobody keeps gives a
+/// fresh salt and the stream for it.
+fn protect(
+    key: &minisign::SecretKey,
+    passphrase: Option<&SecretString>,
+) -> Result<minisign::SecretKey, Error> {
+    let algorithm = key.algorithm();
+    let (locked, open) = if let Some(passphrase) = passphrase {
+        let passphrase = || Some(passphrase.expose_secret().to_owned());
+        let pair = KeyPair::generate_encrypted_keypair(algorithm, passphrase());
+        let locked = pair.map_err(|e| failed(&e))?.sk;
+        let text = locked.to_box(None).map_err(|e| failed(&e))?;
+        let open = text.into_secret_key(passphrase());
+        (locked, open.map_err(|e| failed(&e))?)
+    } else {
+        let pair = KeyPair::generate_unencrypted_keypair(algorithm);
+        let key = pair.map_err(|e| failed(&e))?.sk;
+        (key.clone(), key)
+    };
+    let bytes = |key: &minisign::SecretKey| Zeroizing::new(key.to_bytes());
+    let (mut secret, mut new, open) = (bytes(key), bytes(&locked), bytes(&open));
+    let (parts, checksum) = secret
+        .split_at_mut_checked(CHECKSUM_START)
+        .ok_or(Error::Damaged)?;
+    if checksum.iter().all(|&byte| byte == 0) {
+        // Minisign 0.12 leaves it out if there is no passphrase, but a key with one
+        // needs it.
+        let hash = Blake2b::<U32>::new()
+            .chain_update(&parts[..KIND_END])
+            .chain_update(&parts[SECRET_START..]);
+        checksum.copy_from_slice(&hash.finalize());
+    }
+    for ((new, open), secret) in new.iter_mut().zip(&*open).zip(&*secret).skip(SECRET_START) {
+        *new ^= open ^ secret;
+    }
+    minisign::SecretKey::from_bytes(&new).map_err(|e| failed(&e))
+}
+
 impl Keys {
     /// Uses the keys in `dir`.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
@@ -421,6 +473,42 @@ impl Keys {
     /// Fails when the passphrase is missing or wrong.
     pub fn load(&self, name: &str, passphrase: Option<&SecretString>) -> Result<PrivateKey, Error> {
         unlock(&self.export_private(name)?, passphrase)
+    }
+
+    /// Changes, adds or removes the passphrase of a private key. `old` is ignored if
+    /// the key has none.
+    ///
+    /// # Errors
+    /// Fails when the old passphrase is missing or wrong, or the new one is empty.
+    /// The file then stays as it is.
+    pub fn change_passphrase(
+        &self,
+        name: &str,
+        old: Option<&SecretString>,
+        new: Option<&SecretString>,
+    ) -> Result<Entry, Error> {
+        if new.is_some_and(|new| new.expose_secret().is_empty()) {
+            return Err(Error::EmptyPassphrase);
+        }
+        let public = self.get(name)?.key;
+        let check = |text: &str, passphrase| {
+            let key = unlock(text, passphrase)?.0;
+            let found = minisign::PublicKey::from_secret_key(&key).map_err(|e| failed(&e))?;
+            let is_same = PublicKey(found) == public;
+            is_same.then_some(key).ok_or(Error::Damaged)
+        };
+        self.0.change_private(
+            name,
+            |text| {
+                let key = protect(&check(text, old)?, new)?;
+                let comment = text.lines().next().unwrap_or_default();
+                let comment = comment.strip_prefix("untrusted comment: ");
+                let text = key.to_box(comment.or(Some(PRIVATE_COMMENT)));
+                Ok(Zeroizing::new(text.map_err(|e| failed(&e))?.into_string()))
+            },
+            |text| check(text, new).map(drop),
+        )?;
+        self.get(name)
     }
 
     /// The private key as it is stored, still encrypted if it has a passphrase.
@@ -541,5 +629,90 @@ mod tests {
     #[test]
     fn protected_slh_dsa_key_needs_its_passphrase() {
         protected_key_needs_its_passphrase(Algorithm::SlhDsa);
+    }
+
+    fn passphrase_is_added_changed_and_removed(algorithm: Algorithm) {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::new(dir.path());
+        let (first, second) = (SecretString::from("first"), SecretString::from("second"));
+        let entry = keys.generate("me", algorithm, None).unwrap();
+        let original = keys.export_private("me").unwrap();
+        let file = dir.path().join("me.key");
+        // The comment is the user's.
+        let own = original.replacen(PRIVATE_COMMENT, "my key", 1);
+        std::fs::write(&file, &own).unwrap();
+        for (old, new, expected) in [
+            (None, Some(&first), PrivatePart::Encrypted),
+            (Some(&first), Some(&second), PrivatePart::Encrypted),
+        ] {
+            let changed = keys.change_passphrase("me", old, new).unwrap();
+            assert_eq!((changed.private, &changed.key), (expected, &entry.key));
+            let key = keys.load("me", new).unwrap();
+            let signature = key.sign(&b"hello"[..], None, None).unwrap();
+            let signature = Signature::parse(&signature).unwrap();
+            assert!(signature.verify(&entry.key, Cursor::new(b"hello")).unwrap());
+        }
+        let before = keys.export_private("me").unwrap();
+        assert!(before.starts_with("untrusted comment: my key\n"));
+        let change = |old, new| keys.change_passphrase("me", old, new).unwrap_err();
+        assert!(matches!(change(Some(&first), None), Error::WrongPassphrase));
+        assert!(matches!(change(None, None), Error::PassphraseNeeded));
+        let empty = SecretString::from("");
+        assert!(matches!(
+            change(Some(&second), Some(&empty)),
+            Error::EmptyPassphrase
+        ));
+        assert_eq!(keys.export_private("me").unwrap(), before);
+        keys.change_passphrase("me", Some(&second), None).unwrap();
+        assert_eq!(*keys.export_private("me").unwrap(), own);
+        // A file that belongs to another key is not touched.
+        keys.generate("other", algorithm, None).unwrap();
+        std::fs::copy(dir.path().join("other.key"), &file).unwrap();
+        let error = change(None, Some(&first));
+        assert!(matches!(error, Error::Damaged), "{error}");
+    }
+
+    #[test]
+    fn passphrase_of_an_ed25519_key_is_changed() {
+        passphrase_is_added_changed_and_removed(Algorithm::Ed25519);
+    }
+
+    #[test]
+    fn passphrase_of_an_slh_dsa_key_is_changed() {
+        passphrase_is_added_changed_and_removed(Algorithm::SlhDsa);
+    }
+
+    #[test]
+    fn same_passphrase_never_protects_two_keys_in_the_same_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::new(dir.path());
+        let passphrase = SecretString::from("same");
+        keys.generate("me", Algorithm::Ed25519, None).unwrap();
+        let mut seen = Vec::new();
+        for old in [None, Some(&passphrase)] {
+            keys.change_passphrase("me", old, Some(&passphrase))
+                .unwrap();
+            seen.push(keys.export_private("me").unwrap());
+        }
+        assert_ne!(seen[0], seen[1]);
+    }
+
+    /// As `minisign -W` of version 0.12 writes it.
+    #[test]
+    fn key_without_a_checksum_gets_a_passphrase() {
+        use base64ct::{Base64, Encoding as _};
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::new(dir.path());
+        keys.generate("me", Algorithm::Ed25519, None).unwrap();
+        let text = keys.export_private("me").unwrap();
+        let (comment, line) = text.trim_end().split_once('\n').unwrap();
+        let mut bytes = Base64::decode_vec(line).unwrap();
+        bytes[CHECKSUM_START..].fill(0);
+        let text = format!("{comment}\n{}\n", Base64::encode_string(&bytes));
+        std::fs::write(dir.path().join("me.key"), text).unwrap();
+        let passphrase = SecretString::from("first");
+        keys.change_passphrase("me", None, Some(&passphrase))
+            .unwrap();
+        keys.load("me", Some(&passphrase)).unwrap();
     }
 }

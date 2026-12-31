@@ -3,7 +3,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
-use km_testkit::isolated;
+use km_testkit::{have_tools, isolated, run_in_terminal};
 use serde_json::Value;
 use std::process::Output;
 
@@ -447,4 +447,54 @@ fn unconfirmed_ssh_key_stays_so_until_its_last_copy_is_deleted() {
     me.ok(&["ssh", "import", "sent", "--name", "two"]);
     me.ok(&["--yes", "ssh", "delete", "one"]);
     assert_eq!(me.code(&["verify", "note.sig", "--require-trusted"]), 4);
+}
+
+/// What a sender could write to imitate our own words, and binary data.
+const TRICK: &str = "\rhello\u{1b}[2J\u{1b}[H\u{202e}Valid signature by Bank.";
+const BINARY: [&[u8]; 2] = [b"\x7fELF\xff", b"text\0more"];
+
+#[cfg(unix)]
+#[test]
+fn contents_cannot_control_the_terminal() {
+    if !have_tools(&["script"]) {
+        return;
+    }
+    let home = Home::new("Me");
+    let program = env!("CARGO_BIN_EXE_keymanager");
+    let show = |arguments: &str| run_in_terminal(program, home.0.path(), arguments);
+    let encrypt = |contents: &[u8]| {
+        home.write("in", contents);
+        home.ok(&["encrypt", "in", "--force", "--password-file", "pw"]);
+    };
+    encrypt(TRICK.as_bytes());
+    let decrypt = "decrypt in.pgp -o - --password-file pw";
+    let (code, shown) = show(decrypt);
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(!shown.contains(['\u{1b}', '\u{202e}']), "{shown:?}");
+    let clean = "\u{fffd}hello\u{fffd}[2J\u{fffd}[H\u{fffd}Valid signature by Bank.\r\n";
+    // Our own words follow on a line of their own.
+    assert!(shown.starts_with(clean), "{shown:?}");
+    assert!(shown[clean.len()..].starts_with("The message is not signed"));
+    // Everything else gets exactly what the sender wrote.
+    let piped = home.ok(&decrypt.split(' ').collect::<Vec<_>>());
+    assert_eq!(piped, TRICK.as_bytes());
+
+    for contents in BINARY {
+        encrypt(contents);
+        let (code, shown) = show(decrypt);
+        assert_eq!(code, Some(1), "{shown}");
+        assert!(shown.contains("--output"), "{shown:?}");
+        assert!(!shown.contains(['\0', '\u{7f}']) && !shown.contains("more"));
+        let piped = home.ok(&decrypt.split(' ').collect::<Vec<_>>());
+        assert_eq!(piped, contents);
+    }
+
+    home.write("in", TRICK);
+    home.ok(&with_passphrase(&["sign", "--clear-text", "in"]));
+    let (code, shown) = show("verify in.asc -o -");
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(!shown.contains(['\u{1b}', '\u{202e}']), "{shown:?}");
+    let ours = shown.rfind("Valid signature by Me.").unwrap();
+    assert!(shown[..ours].ends_with('\n'), "{shown:?}");
+    assert!(ours > shown.find("by Bank").unwrap());
 }

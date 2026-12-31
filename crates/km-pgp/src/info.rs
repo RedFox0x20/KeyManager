@@ -8,12 +8,19 @@ use km_core::outdated::Outdated;
 use pgp::composed::{SignedPublicKey, SignedPublicSubKey};
 use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::crypto::public_key::PublicKeyAlgorithm;
-use pgp::packet::{PublicKey, RevocationCode, Signature, SignatureType};
+use pgp::packet::{
+    KeyFlags, PublicKey, RevocationCode, Signature, SignatureConfig, SignatureType, Subpacket,
+    SubpacketData, SubpacketType,
+};
 use pgp::ser::Serialize;
 use pgp::types::{KeyDetails, KeyVersion, PublicParams, SignedUser, Tag, Timestamp};
 
 /// Curves that few OpenPGP programs know.
 const RARE_CURVES: [&str; 2] = ["secp256k1", "brainpoolP512r1"];
+
+/// Remarks on signatures that this program understands, or may ignore although
+/// the signer marked them as critical. `GnuPG` accepts the same.
+const KNOWN_REMARKS: [&[u8]; 1] = [b"preferred-email-encoding@pgp.com"];
 
 /// Seconds since 1970.
 pub type Seconds = u64;
@@ -42,6 +49,9 @@ pub struct KeyInfo {
     pub expires: Option<Seconds>,
     /// Why the key was revoked, if it was.
     pub revoked: Option<String>,
+    /// Who else claims to have revoked the key, if the owner allowed that person
+    /// to do so. Only a hint, because nobody checked that signature.
+    pub revoked_by: Option<String>,
     /// Names, with the primary one first.
     pub user_ids: Vec<UserIdInfo>,
     /// Subkeys, in the order of the file.
@@ -307,8 +317,32 @@ pub(crate) fn newest<'a>(
         .max_by_key(|signature| signature.created().map(Timestamp::as_secs))
 }
 
+/// What a signature says about itself, as far as it protects that from changes.
+pub(crate) fn protected_parts(signature: &Signature) -> impl Iterator<Item = &Subpacket> {
+    let config = signature.config().into_iter();
+    config.flat_map(SignatureConfig::hashed_subpackets)
+}
+
+/// Whether a signature has a condition that this program does not know. Its maker
+/// wants it to be refused then, whatever else it says.
+pub(crate) fn has_unknown_condition(signature: &Signature) -> bool {
+    protected_parts(signature).any(|part| {
+        part.is_critical
+            && match (&part.data, part.typ()) {
+                (SubpacketData::Notation(remark), _) => {
+                    !KNOWN_REMARKS.contains(&remark.name.as_ref())
+                }
+                (_, SubpacketType::Other(_) | SubpacketType::Experimental(_)) => true,
+                _ => false,
+            }
+    })
+}
+
 /// Whether the signature itself is still in force.
 fn in_force(signature: &Signature) -> bool {
+    if has_unknown_condition(signature) {
+        return false;
+    }
     let lifetime = signature.signature_expiration_time();
     match (
         signature.created(),
@@ -385,13 +419,9 @@ impl BoundKey for pgp::packet::PublicSubkey {
     }
 }
 
-/// The signature that states how long the primary key is valid.
-fn validity_signature(key: &SignedPublicKey) -> Option<&Signature> {
+/// The signature on the main name.
+fn main_signature(key: &SignedPublicKey) -> Option<&Signature> {
     let primary = &key.primary_key;
-    let direct = direct_signature(primary, &key.details.direct_signatures);
-    if primary.version() == KeyVersion::V6 {
-        return direct;
-    }
     let users: Vec<_> = key
         .details
         .users
@@ -401,7 +431,17 @@ fn validity_signature(key: &SignedPublicKey) -> Option<&Signature> {
         .map(|(signature, _)| signature)
         .collect();
     let main = newest(users.iter().copied().filter(|s| s.is_primary()));
-    let user = main.or_else(|| newest(users));
+    main.or_else(|| newest(users))
+}
+
+/// The signature that states how long the primary key is valid.
+fn validity_signature(key: &SignedPublicKey) -> Option<&Signature> {
+    let primary = &key.primary_key;
+    let direct = direct_signature(primary, &key.details.direct_signatures);
+    if primary.version() == KeyVersion::V6 {
+        return direct;
+    }
+    let user = main_signature(key);
     user.filter(|s| s.key_expiration_time().is_some())
         .or(direct)
         .or(user)
@@ -425,6 +465,55 @@ fn revocation_reason(signature: &Signature) -> String {
         Some(text) => format!("{reason}: {text}"),
         None => reason.to_owned(),
     }
+}
+
+/// What the owner says the primary key is for, wherever it is said.
+fn primary_flags(key: &SignedPublicKey) -> Option<KeyFlags> {
+    let direct = direct_signature(&key.primary_key, &key.details.direct_signatures);
+    let places = [validity_signature(key), main_signature(key), direct];
+    places.into_iter().flatten().find_map(|signature| {
+        protected_parts(signature).find_map(|part| match &part.data {
+            SubpacketData::KeyFlags(flags) => Some(flags.clone()),
+            _ => None,
+        })
+    })
+}
+
+/// Fingerprint of somebody else who seems to have revoked the key and may do so.
+fn other_revoker(key: &SignedPublicKey) -> Option<String> {
+    let primary = &key.primary_key;
+    let details = &key.details;
+    let direct = details.direct_signatures.iter().filter(|s| {
+        s.typ() == Some(SignatureType::Key) && in_force(s) && s.verify_key(primary).is_ok()
+    });
+    let users = details.users.iter();
+    let named = users.filter_map(|user| Some(user_signature(primary, user)?.0));
+    let parts = direct.chain(named).flat_map(protected_parts);
+    let allowed: Vec<_> = parts
+        .filter_map(|part| match &part.data {
+            SubpacketData::RevocationKey(revoker) => Some(&revoker.fingerprint),
+            _ => None,
+        })
+        .map(|bytes| {
+            let digits: Vec<_> = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+            digits.concat()
+        })
+        .collect();
+    let mut revocations = details.revocation_signatures.iter().filter(|s| {
+        s.typ() == Some(SignatureType::KeyRevocation) && s.verify_key(primary).is_err()
+    });
+    revocations.find_map(|signature| {
+        let fingerprint = signature
+            .issuer_fingerprint()
+            .first()
+            .map(|id| format!("{id:X}"));
+        let id = signature.issuer_key_id().first().map(ToString::to_string);
+        let issuer = fingerprint.or(id)?;
+        let mut allowed = allowed.iter();
+        let found = allowed
+            .find(|revoker| **revoker == issuer || key_id(revoker).eq_ignore_ascii_case(&issuer));
+        found.cloned()
+    })
 }
 
 fn describe_subkey(primary: &PublicKey, subkey: &SignedPublicSubKey) -> Option<SubkeyInfo> {
@@ -496,6 +585,7 @@ pub fn inspect(key: &SignedPublicKey) -> Option<KeyInfo> {
         created: primary.created_at().as_secs().into(),
         expires: validity.and_then(|s| expiry(primary.created_at(), s)),
         revoked: revocation.map(revocation_reason),
+        revoked_by: other_revoker(key),
         user_ids: users.into_iter().map(|(_, user)| user).collect(),
         subkeys,
     })
@@ -519,10 +609,7 @@ pub(crate) fn primary_signs(key: &SignedPublicKey) -> bool {
         return false;
     }
     // Keys from the last century do not say what they are for.
-    validity_signature(key).is_some_and(|signature| {
-        let flags = signature.key_flags();
-        flags.sign() || flags == pgp::packet::KeyFlags::default()
-    })
+    validity_signature(key).is_some() && primary_flags(key).is_none_or(|flags| flags.sign())
 }
 
 /// Whether the owner's software reads the current message format, which

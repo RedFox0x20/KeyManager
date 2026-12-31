@@ -3386,6 +3386,8 @@ name = "km-files"
 version = "0.1.0"
 dependencies = [
  "age",
+ "base64ct",
+ "blake2",
  "jiff",
  "km-core",
  "km-platform",

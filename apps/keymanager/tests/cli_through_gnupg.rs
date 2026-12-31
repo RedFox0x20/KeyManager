@@ -326,3 +326,168 @@ fn gnupg_signs_and_encrypts_for_people_that_only_we_know() {
     assert!(messages(&both).contains("password"), "{both:?}");
     assert_eq!(both.status.code(), Some(1));
 }
+
+/// The first person that a message names may be somebody else.
+#[test]
+fn message_for_several_people_is_opened_with_the_key_in_gnupg() {
+    // Every GnuPG can encrypt with this one, and we cannot use it.
+    const CURVE: &str = "brainpoolP512r1";
+    if !have_tools(&["gpg", "gpgconf"]) {
+        return;
+    }
+    let (me, other) = (Home::new(), Home::new());
+    let (mine, theirs) = (me.generate(CURVE, CURVE), other.generate(CURVE, CURVE));
+    me.gpg(&["--import"], &other.gpg(&["--export"], b""));
+    for recipients in [[&mine, &theirs], [&theirs, &mine]] {
+        let [first, second] = recipients;
+        let sealed = me.gpg(&["-r", first, "-r", second, "-e"], b"secret text");
+        let output = me.run_with(&with_passphrase(&["decrypt", "-"]), &sealed);
+        assert_eq!(output.stdout, b"secret text", "{output:?}");
+    }
+}
+
+/// Whatever the defaults of the user allow, others must not exchange keys or
+/// signatures there.
+#[test]
+fn folders_for_gnupg_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    if !have_tools(&["gpg", "gpgconf"]) {
+        return;
+    }
+    let home = Home::new();
+    home.generate("secp256k1", "secp256k1");
+    home.ok(&[
+        "pgp",
+        "generate",
+        "Bob",
+        "--no-passphrase",
+        "--algorithm",
+        "gnupg-compatible",
+    ]);
+    let real = km_testkit::find_tool("gpg").unwrap();
+    std::fs::create_dir(home.0.path().join("bin")).unwrap();
+    let script = format!(
+        "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in */status|*/signature|*/0)\n\
+         echo \"${{a##*/}} $(ls -ld \"${{a%/*}}\")\" >> \"$HOME/seen\";; esac; done\n\
+         exec '{}' \"$@\"\n",
+        real.display()
+    );
+    let fake = home.0.write("bin/gpg", script);
+    std::fs::set_permissions(&fake, PermissionsExt::from_mode(0o700)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let folders = std::iter::once(home.0.path().join("bin")).chain(std::env::split_paths(&path));
+    let path = std::env::join_paths(folders).unwrap();
+    for arguments in [
+        &["sign", "-u", "Ann", "note"][..],
+        &["encrypt", "note", "--sign", "Ann", "-r", "Bob"],
+        &["verify", "note.asc"],
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_keymanager"));
+        command.env("PATH", &path);
+        let arguments = match arguments[0] {
+            "verify" => arguments.to_vec(),
+            _ => with_passphrase(arguments),
+        };
+        let output = home.start(command, &arguments, b"");
+        assert!(output.status.success(), "{output:?}");
+    }
+    let seen = home.read("seen");
+    for file in ["status", "signature", "0"] {
+        let mut lines = seen
+            .lines()
+            .filter(|line| line.split(' ').next() == Some(file));
+        let line = lines.next().unwrap();
+        assert!(line.contains(" drwx------"), "{line}");
+        assert!(lines.all(|line| line.contains(" drwx------")), "{seen}");
+    }
+}
+
+#[test]
+fn signature_with_an_unknown_condition_is_neither_right_nor_wrong() {
+    if !have_tools(&["gpg", "gpgconf"]) {
+        return;
+    }
+    let home = Home::new();
+    home.ok(&[
+        "pgp",
+        "generate",
+        "Bob",
+        "--no-passphrase",
+        "--algorithm",
+        "gnupg-compatible",
+    ]);
+    let secret = home
+        .ok(&["--yes", "pgp", "export", "Bob", "--secret"])
+        .stdout;
+    home.gpg(&["--import"], &secret);
+    let condition = ["--sig-notation", "!x@example.org=1", "-b", "note"];
+    home.gpg(&condition, b"");
+    let output = home.run(&["--json", "verify", "note.sig"]);
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let signature = &result["data"]["signatures"][0];
+    assert_eq!(signature["trust"], "unknown");
+    let summary = signature["summary"].as_str().unwrap();
+    assert!(summary.contains("a condition"), "{summary}");
+    let program = [
+        "gpg-program",
+        "--status-fd=1",
+        "--verify",
+        "note.sig",
+        "note",
+    ];
+    let output = home.run(&program);
+    let status = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !output.status.success() && status.contains("ERRSIG"),
+        "{output:?}"
+    );
+    assert!(!status.contains("GOODSIG") && !status.contains("VALIDSIG"));
+
+    let known = [
+        "--yes",
+        "--sig-notation",
+        "!preferred-email-encoding@pgp.com=utf-8",
+    ];
+    home.gpg(&[&known[..], &["-b", "note"]].concat(), b"");
+    assert_eq!(home.json(&["verify", "note.sig"])["outcome"], "valid");
+}
+
+#[test]
+fn key_revoked_by_somebody_else_gets_a_note() {
+    if !have_tools(&["gpg", "gpgconf"]) {
+        return;
+    }
+    let home = Home::new();
+    let create = |name| home.gpg(&["--quick-gen-key", name, "ed25519", "sign", "never"], b"");
+    create("Friend");
+    let listed = String::from_utf8(home.gpg(&["--with-colons", "-k"], b"")).unwrap();
+    let friend = listed.lines().find(|line| line.starts_with("fpr")).unwrap();
+    let friend = friend.split(':').nth(9).unwrap();
+    let wanted = format!(
+        "Key-Type: eddsa\nKey-Curve: ed25519\nKey-Usage: sign\nSubkey-Type: ecdh\n\
+         Subkey-Curve: cv25519\nName-Real: Owner\nRevoker: 22:{friend}\nExpire-Date: 0\n\
+         %commit\n"
+    );
+    home.gpg(&["--full-gen-key"], wanted.as_bytes());
+    home.gpg(&["-u", "Owner", "-b", "note"], b"");
+    let import = |key: &[u8]| {
+        home.0.write("owner.asc", key);
+        home.ok(&["pgp", "import", "owner.asc"]);
+        let verified = home.ok(&["verify", "note.sig"]).stdout;
+        let sealed = home.ok(&["encrypt", "note", "--force", "-r", "Owner"]);
+        (String::from_utf8(verified).unwrap(), messages(&sealed))
+    };
+    let (verified, sealed) = import(&home.gpg(&["--export", "Owner"], b""));
+    assert!(!verified.contains("revoked") && !sealed.contains("revoked"));
+    let arguments = "--yes --quiet --pinentry-mode loopback --passphrase-file pw --no-tty \
+                     --command-fd 0 --armor --desig-revoke Owner";
+    let arguments: Vec<_> = arguments.split_whitespace().collect();
+    let revocation = home.start(home.0.command("gpg"), &arguments, b"y\n0\n\ny\n");
+    assert!(revocation.status.success(), "{revocation:?}");
+    let (verified, sealed) = import(&revocation.stdout);
+    for text in [verified, sealed] {
+        assert!(text.contains("seems to be revoked"), "{text}");
+        assert!(text.contains(friend), "{text}");
+    }
+}

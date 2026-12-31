@@ -429,9 +429,10 @@ fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
             .context("--output needs a message that contains what was signed")?;
         to_stream = is_stream(output);
         let file = (!to_stream).then_some(output.as_path());
-        args.target.write(file, Access::Default, cx, |output| {
-            Ok(output.write_all(contents)?)
-        })?;
+        args.target
+            .write_contents(file, Access::Default, cx, |output| {
+                Ok(output.write_all(contents)?)
+            })?;
     }
     if to_stream {
         cx.message(text.trim_end());
@@ -507,6 +508,13 @@ fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
     if let Some(report) = opened.reports.as_deref().and_then(forged) {
         return Err(BadSignature(report.summary.clone()).into());
     }
+    // What we say about the contents comes after them, so that they cannot have the
+    // last word.
+    let file = target.as_deref();
+    args.target
+        .write_contents(file, Access::Private, cx, |output| {
+            Ok(output.write_all(&opened.contents)?)
+        })?;
     if !sealed.is_authenticated() {
         cx.message(&format!("warning: {NO_PROTECTION}"));
     }
@@ -515,10 +523,6 @@ fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
         None if args.raw => {}
         None => cx.message("The message is not signed, so anyone could have written it."),
     }
-    let file = target.as_deref();
-    args.target.write(file, Access::Private, cx, |output| {
-        Ok(output.write_all(&opened.contents)?)
-    })?;
     if let Some(output) = file {
         let written = Written {
             output,

@@ -49,14 +49,15 @@ pub fn find(paths: &Paths, query: &str) -> Result<Option<GnupgKey>> {
 /// Finds a key that opens a message, if the message says for whom it is.
 pub fn opener(paths: &Paths, sealed: &Sealed<'_>) -> Result<Option<GnupgKey>> {
     let ids = sealed.addressees();
-    let mut ids = ids.iter().map(|(id, _)| id).peekable();
-    if ids.peek().is_none() {
+    if ids.is_empty() {
         return Ok(None);
     }
-    let keys = own_keys(paths)?;
-    let mut keys = keys.into_iter();
+    let mut keys = own_keys(paths)?;
     // An ID of zeros fits no key.
-    Ok(ids.find_map(|id| keys.by_ref().find(|key| key.opens(id))))
+    let found = ids
+        .iter()
+        .find_map(|(id, _)| keys.iter().position(|key| key.opens(id)));
+    Ok(found.map(|index| keys.swap_remove(index)))
 }
 
 /// Whether GnuPG can encrypt what it signs. It has to do both at once, since the

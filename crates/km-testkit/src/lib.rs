@@ -244,6 +244,26 @@ pub fn isolated(program: impl AsRef<OsStr>, home: &Path) -> Command {
     command
 }
 
+/// Runs a program in a terminal of its own, which nobody sees, with arguments that
+/// contain no spaces. Returns the exit code and all that the terminal got, where
+/// lines end with `\r\n`.
+///
+/// # Panics
+/// Panics when the tool `script` is missing or fails.
+#[must_use]
+pub fn run_in_terminal(program: &str, home: &Path, arguments: &str) -> (Option<i32>, String) {
+    let script = find_tool("script").expect("script not found");
+    let output = isolated(script, home)
+        .args(["-qec", &format!("\"$PROGRAM\" {arguments}"), "/dev/null"])
+        .env("SHELL", "/bin/sh")
+        .env("PROGRAM", program)
+        .stdin(Stdio::null())
+        .output()
+        .expect("script starts");
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    (output.status.code(), shown)
+}
+
 /// A temporary home directory in which reference tools run.
 pub struct Sandbox {
     dir: tempfile::TempDir,

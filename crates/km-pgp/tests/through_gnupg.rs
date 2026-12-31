@@ -123,6 +123,36 @@ fn keys_that_only_gnupg_can_use_sign_and_decrypt() {
     }
 }
 
+/// Everybody can add names to their own key. If the user confirmed only one of
+/// them, the others prove nothing.
+#[test]
+fn gnupg_vouches_only_for_the_name_that_it_confirmed() {
+    if !have_tools(&["gpg", "gpgconf"]) {
+        return;
+    }
+    let (me, them) = (Home::new(CURVES[0], ""), Home::new(CURVES[0], ""));
+    let (my_id, id) = (me.key().fingerprint, them.key().fingerprint);
+    let (real, bank) = ("Ann <ann@example.org>", "Your:Bank");
+    them.gpg("", &["--quick-add-uid", &id, bank]);
+    them.gpg("", &["--quick-set-primary-uid", &id, bank]);
+    let signature = them.gnupg().sign(&id, Form::Separate, None, &b"hi"[..]);
+    let signature = signature.unwrap();
+    me.0.write("theirs", them.gpg("", &["--export"]));
+    me.gpg("", &["--import", "theirs"]);
+    let judge = || {
+        let checked = me.gnupg().verify(signature.as_bytes(), &b"hi"[..]).unwrap();
+        assert_eq!(checked[0].verdict, Verdict::Valid);
+        (checked[0].belief, checked[0].name.clone())
+    };
+    assert_eq!(judge(), (Belief::Unconfirmed, bank.to_owned()));
+    for name in [real, bank] {
+        me.gpg("", &["-u", &my_id, "--quick-sign-key", &id, name]);
+        assert_eq!(judge(), (Belief::Confirmed, name.to_owned()));
+    }
+    me.forget();
+    them.forget();
+}
+
 #[test]
 fn import_explains_that_gnupg_is_needed() {
     if !have_tools(&["gpg"]) {

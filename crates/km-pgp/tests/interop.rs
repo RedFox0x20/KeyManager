@@ -214,7 +214,22 @@ fn we_use_a_post_quantum_key_made_by_sequoia() {
     sandbox.run_ok("sq", &args, b"");
     let armored = std::fs::read_to_string(sandbox.path().join("key.pgp")).unwrap();
     let (key, _) = SignedSecretKey::from_string(&armored).unwrap();
-    key.verify_bindings().unwrap();
+    let public = key.to_public_key();
+    let public = public.to_armored_string(ArmorOptions::default()).unwrap();
+    sandbox.write("cert.pgp", public);
+
+    let signature = sign(&key, b"hello");
+    assert!(sq_verifies(&sandbox, &signature, b"hello"));
+    assert!(!sq_verifies(&sandbox, &signature, b"changed"));
+
+    for size in [0, 1, CHUNK + 1] {
+        let args = ["encrypt", "--without-signature", "--for-file", "cert.pgp"];
+        let encrypted = sandbox.run_ok("sq", &args, &data(size));
+        assert!(decrypt(&key, &encrypted).unwrap() == data(size), "{size}");
+        let args = ["decrypt", "--recipient-file", "key.pgp"];
+        let opened = sandbox.run_ok("sq", &args, &encrypt(&key, &data(size)));
+        assert!(opened == data(size), "{size}");
+    }
 }
 
 #[test]

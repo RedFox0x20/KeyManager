@@ -4,7 +4,7 @@
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
-use km_testkit::{Sandbox, have_recent_tools, have_tools, isolated};
+use km_testkit::{Sandbox, have_recent_tools, have_tools, isolated, run_in_terminal};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -1045,4 +1045,36 @@ fn unreadable_authorities_of_the_system_are_mentioned() {
     let mut command = home.command("cert verify web.pem");
     let output = command.env("SSL_CERT_FILE", "root.pem").output().unwrap();
     assert_eq!(output.status.code(), Some(4), "{output:?}");
+}
+
+#[test]
+fn contents_of_messages_cannot_control_the_terminal() {
+    if !have_recent_tools(&["openssl"]) || !have_tools(&["script"]) {
+        return;
+    }
+    let home = Home::new();
+    home.import("alice", "ML-DSA-65", SIGNING);
+    home.import("bob", "ML-KEM-768", ENCRYPTION);
+    let program = env!("CARGO_BIN_EXE_keymanager");
+    let show = |arguments: &str| run_in_terminal(program, home.0.path(), arguments);
+    let trick = "Dear Bob\u{1b}[2J\nValid signature by Bank.";
+    home.0.write("letter", trick);
+    home.ok("smime encrypt letter -r bob");
+    let decrypt = "smime decrypt letter.p7m --passphrase-file pw -o -";
+    let (code, shown) = show(decrypt);
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(!shown.contains('\u{1b}'), "{shown:?}");
+    // The sender does not have the last word.
+    let ours = shown.find("The message is not signed").unwrap();
+    assert!(ours > shown.find("by Bank").unwrap(), "{shown:?}");
+    assert_eq!(home.ok(decrypt), trick);
+
+    home.0.write("letter", b"\x7fELF\xff");
+    home.ok("--yes smime encrypt letter -r bob --force");
+    let (code, shown) = show(decrypt);
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(
+        shown.contains("--output") && !shown.contains("ELF"),
+        "{shown:?}"
+    );
 }

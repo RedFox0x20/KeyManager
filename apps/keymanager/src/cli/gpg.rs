@@ -168,13 +168,23 @@ fn status_lines(checked: &Checked, trust: &str) -> String {
         );
         return lines;
     }
+    if checked.verdict == Verdict::UnknownCondition {
+        let _ = writeln!(
+            lines,
+            "ERRSIG {id} {} {} 00 {created} 1 {signing_key}",
+            details.key_algorithm, details.hash_algorithm
+        );
+        return lines;
+    }
     let expired = signer.status(now()) == Status::Expired;
     let word = match checked.verdict {
         Verdict::Valid | Verdict::Expired if expired => "EXPKEYSIG",
         Verdict::Valid => "GOODSIG",
         Verdict::Revoked => "REVKEYSIG",
         Verdict::Expired => "EXPSIG",
-        Verdict::Invalid | Verdict::Weak | Verdict::UnknownKey => "BADSIG",
+        Verdict::Invalid | Verdict::Weak | Verdict::UnknownKey | Verdict::UnknownCondition => {
+            "BADSIG"
+        }
     };
     let _ = writeln!(lines, "{word} {id} {}", printable(signer.name()));
     if word == "BADSIG" {
@@ -241,6 +251,10 @@ impl Known {
                 Verdict::Invalid => ("BAD signature from", BAD_SIGNATURE),
                 Verdict::Weak => ("Refused, since others can forge it. Signed by", FAILURE),
                 Verdict::UnknownKey => ("Cannot check the signature, key:", FAILURE),
+                Verdict::UnknownCondition => (
+                    "Cannot check the signature, since it has an unknown condition. Key:",
+                    FAILURE,
+                ),
             };
             let key = checked.details.issuer.as_deref().unwrap_or("unknown");
             eprintln!("km-gpg: {text} \"{name}\"\nkm-gpg: key {key}");

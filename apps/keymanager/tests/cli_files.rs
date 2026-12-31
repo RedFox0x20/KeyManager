@@ -3,7 +3,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
-use km_testkit::isolated;
+use km_testkit::{have_tools, isolated, run_in_terminal};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::Output;
@@ -390,4 +390,30 @@ fn health_looks_at_keys_for_files() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("age key old"), "{text}");
     assert!(!text.contains("laptop"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn contents_of_an_age_file_cannot_control_the_terminal() {
+    if !have_tools(&["script"]) {
+        return;
+    }
+    let home = Home::new();
+    let public = home.ok("age generate me --no-passphrase");
+    let public = String::from_utf8(public).unwrap();
+    let decrypt = |contents: &[u8]| {
+        home.write("in", contents);
+        home.ok(&format!("age encrypt in --force -r {}", public.trim()));
+        assert_eq!(home.ok("age decrypt in.age -o -"), contents);
+        let program = env!("CARGO_BIN_EXE_keymanager");
+        run_in_terminal(program, &home.path("home"), "age decrypt ../in.age -o -")
+    };
+    let (code, shown) = decrypt(b"one\ntwo\x1b[2J");
+    assert_eq!((code, &shown[..]), (Some(0), "one\r\ntwo\u{fffd}[2J\r\n"));
+    let (code, shown) = decrypt(b"\x7fELF\xff");
+    assert_eq!(code, Some(1));
+    assert!(
+        shown.contains("--output") && !shown.contains("ELF"),
+        "{shown:?}"
+    );
 }
