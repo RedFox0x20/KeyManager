@@ -222,13 +222,28 @@ impl Signer {
 }
 
 /// Matches a name against a pattern with `*` and `?`.
-fn matches(pattern: &[u8], name: &[u8]) -> bool {
-    match (pattern.split_first(), name.split_first()) {
-        (None, None) => true,
-        (Some((b'*', tail)), Some((_, rest))) => matches(tail, name) || matches(pattern, rest),
-        (Some((b'*', pattern)), None) => matches(pattern, name),
-        (Some((p, pattern)), Some((n, name))) => (*p == b'?' || p == n) && matches(pattern, name),
-        _ => false,
+fn matches(mut pattern: &[u8], mut name: &[u8]) -> bool {
+    // What follows the last star, and the part of the name where it was tried.
+    let mut after_star = None;
+    loop {
+        match (pattern, name) {
+            ([], []) => return true,
+            ([b'*', rest @ ..], _) => {
+                pattern = rest;
+                after_star = Some((rest, name));
+            }
+            ([p, rest @ ..], [n, others @ ..]) if *p == b'?' || p == n => {
+                (pattern, name) = (rest, others);
+            }
+            _ => match after_star {
+                // The star takes one more letter. Earlier stars never need to.
+                Some((rest, [_, others @ ..])) => {
+                    (pattern, name) = (rest, others);
+                    after_star = Some((rest, others));
+                }
+                _ => return false,
+            },
+        }
     }
 }
 
@@ -329,6 +344,37 @@ mod tests {
         assert_eq!(allows("me future-option=\"1\" KEY"), "");
         let (_, other) = signed("file");
         assert_eq!(allows(&format!("me {other}")), "");
+    }
+
+    #[test]
+    fn patterns_match_like_in_openssh() {
+        for (pattern, name, expected) in [
+            ("", "", true),
+            ("", "a", false),
+            ("*", "", true),
+            ("**", "ab", true),
+            ("a", "ab", false),
+            ("?", "", false),
+            ("?*", "a", true),
+            ("a*c", "abcbc", true),
+            ("a*c", "abcb", false),
+            ("*ab*b", "aabab", true),
+            ("*a?c*e", "xabdabde", false),
+            ("*a?c*e", "xabdabcde", true),
+            ("file*", "fil", false),
+        ] {
+            let found = matches(pattern.as_bytes(), name.as_bytes());
+            assert_eq!(found, expected, "{pattern} {name}");
+        }
+        // One call per letter would exhaust the stack, and trying all ways to divide
+        // the name would take for ever.
+        let name = "a".repeat(200_000);
+        assert!(matches(b"*b", format!("{name}b").as_bytes()));
+        let name = "a".repeat(2000);
+        assert!(!matches(
+            "*a".repeat(20).as_bytes(),
+            format!("{name}b").as_bytes()
+        ));
     }
 
     #[test]
