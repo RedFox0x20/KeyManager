@@ -22,10 +22,10 @@ use km_pgp::PublicKey;
 use km_pgp::info::{Status, key_id, now};
 use km_pgp::message::{Checked, Details, Verdict, broken_hash};
 use km_pgp::store::{KeyEntry, KeyStore};
+use km_platform::descriptor;
 use km_platform::paths::Paths;
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
@@ -47,10 +47,7 @@ pub(super) fn report(status: Option<u32>, lines: &str) -> Result<()> {
         None => Ok(()),
         Some(1) => io::stdout().write_all(text.as_bytes()),
         Some(2) => io::stderr().write_all(text.as_bytes()),
-        Some(fd) => File::options()
-            .write(true)
-            .open(format!("/dev/fd/{fd}"))
-            .and_then(|mut file| file.write_all(text.as_bytes())),
+        Some(fd) => descriptor::writer(fd).and_then(|mut file| file.write_all(text.as_bytes())),
     }
     .context("cannot write to --status-fd")
 }

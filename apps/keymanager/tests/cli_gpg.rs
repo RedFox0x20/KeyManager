@@ -169,6 +169,37 @@ fn every_kind_of_signature_is_made_and_accepted() {
 }
 
 #[test]
+fn status_goes_to_a_socket_and_after_what_is_there() {
+    let home = Home::new();
+    home.0
+        .write("sealed", home.gpg_ok("-sea -u Me -r Me", "hello\n"));
+    let shell = |script: &str, input: Stdio| {
+        let mut command = Command::new("sh");
+        home.isolate(&mut command);
+        command.env("KM_GPG", env!("CARGO_BIN_EXE_km-gpg"));
+        let output = command.args(["-c", script]).stdin(input).output().unwrap();
+        assert!(output.status.success(), "{script}: {output:?}");
+    };
+    let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let theirs = Stdio::from(std::os::fd::OwnedFd::from(theirs));
+    shell(
+        "\"$KM_GPG\" --status-fd 3 -d sealed 3<&0 0</dev/null",
+        theirs,
+    );
+    let mut status = String::new();
+    std::io::Read::read_to_string(&mut ours, &mut status).unwrap();
+    assert!(
+        status.contains("GOODSIG") && status.contains("DECRYPTION_OKAY"),
+        "{status}"
+    );
+    // Several parts, and one that the caller wrote.
+    let script = "exec 3>status; echo first >&3; \"$KM_GPG\" --status-fd 3 -d sealed";
+    shell(script, Stdio::null());
+    let file = std::fs::read_to_string(home.path().join("status")).unwrap();
+    assert_eq!(file, format!("first\n{status}"));
+}
+
+#[test]
 fn changed_text_is_withheld() {
     let home = Home::new();
     let signed = home.gpg_ok("--clearsign -u Me", "pay 1\n");
