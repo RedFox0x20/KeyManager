@@ -32,6 +32,11 @@ All changes that users can notice. The format is that of
 - Window: Enter confirms a dialog, except for deletions, and the first field has the focus.
 - Window: closing it asks first if work is running or the secrets of a new backup are shown.
 - Window: screen readers announce results, and no longer read icons.
+- Window: git signing can be set up for one repository, and ended.
+- Window: the page Hosts tells a new, a changed and a revoked server key apart, shows the
+  fingerprint, and can forget the old key.
+- Window: contacts can be refreshed, and verifying a key asks for an address if git needs one.
+- Window: Browse when you import an SSH key.
 
 ### Changed
 
@@ -73,6 +78,9 @@ All changes that users can notice. The format is that of
 - Messages with more than 32 signatures are refused.
 - Window: dialogs stay open until their work has succeeded, and keep your input if it fails.
 - Window: long lists are faster.
+- Window: it asks before it stops the agent or deletes a theme.
+- Window: trusting the key of a contact, or stating that a key is yours, needs a click. Enter is
+  not enough.
 
 ### Fixed
 
@@ -108,6 +116,11 @@ All changes that users can notice. The format is that of
   `cert acme renew` reports damaged orders instead of skipping them.
 - Window: the lists of keys show changes made elsewhere when you open their page.
 - Window: added lines in comparisons are easier to read, and the field with the cursor stands out.
+- Window: the page SSH config notices changes by other programs, and the page Agent shows the
+  current state when you come back to the window.
+- Window: dialogs no longer disappear while a list is read again.
+- Window: the dashboard counts OpenPGP keys that only GnuPG has.
+- Window: a new SSH key no longer gets a suggested name that is taken.
 
 ### Security
 
@@ -115,7 +128,7 @@ All changes that users can notice. The format is that of
 - A locked agent no longer lets `gpg` use keys, neither its own nor those of GnuPG. The socket
   for other computers no longer lists keys.
 - Limits of `ssh-add` also apply to certificates.
-- After you change the PIN of a card with a command, the agent asks for the new one and never
+- After you change the PIN of a card, the agent asks for the new one and never
   tries the old one. The PIN of a token goes to one other agent only.
 - Very long names can no longer push a question of the agent out of sight.
 - While the settings cannot be read, a running agent keeps the last ones.
