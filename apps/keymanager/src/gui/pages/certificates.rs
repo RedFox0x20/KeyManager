@@ -7,18 +7,18 @@ mod order;
 
 use super::parts::{danger_button, danger_zone};
 use super::smime::{TrustQuestion, WeakChoice, stop_trusting, warning};
-use super::{Page, Shared, finish_work, parts};
+use super::{Page, Shared, parts};
 use crate::activity;
 use crate::certificates::{certificate_parts, is_due, report_lines, request_parts, sentence};
 use crate::gui::browser::{Browser, Place, card_actions, line, view_switch};
 use crate::gui::commands::{Intent, Request};
+use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, callout, card, description, description_text, follow_focus,
-    form_dialog as dialog_window, item_title, loaded, page_header, primary_button, search_field,
-    section_gap, strength_badge, symbol_button,
+    callout, card, description, description_text, follow_focus, item_title, loaded, page_header,
+    primary_button, search_field, section_gap, strength_badge, symbol_button,
 };
-use crate::gui::worker::{Task, Work};
+use crate::gui::worker::Task;
 use crate::messages::{printable, printable_lines};
 use crate::smime::{authorities, certificate_check, needs_trust, system_authorities};
 use anyhow::{Context as _, Result};
@@ -120,8 +120,7 @@ pub struct Certificates {
     /// A certificate whose details should open, because a check started on its
     /// card.
     to_open: Option<String>,
-    dialog: Option<Dialog>,
-    work: Option<Work>,
+    dialogs: Dialogs<Dialog>,
     order: Option<Order>,
     examine: Examine,
     /// An action that waits for the list of certificates.
@@ -136,15 +135,19 @@ impl Certificates {
         self.examine.forget();
     }
 
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        if self.dialogs.collect(&mut shared.notices) {
+            self.refresh();
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
         page_header(
             ui,
             "Certificates",
             "For servers, people and devices, from your own or public authorities.",
         );
-        if finish_work(&mut self.work, shared) {
-            self.refresh();
-        }
         let places = Places {
             store: Store::new(shared.paths.certificates()),
             paths: shared.paths.clone(),
@@ -200,7 +203,7 @@ impl Certificates {
             self.question.ask(root);
         }
         if let Some(work) = self.question.show(ui, &places.paths) {
-            self.work = Some(work);
+            self.dialogs.run(work);
         }
         self.dialog(ui, &all, shared, &places);
     }
@@ -210,14 +213,17 @@ impl Certificates {
         let algorithm = shared.settings.defaults.certificate;
         match request.intent {
             Intent::NewCertificate => {
-                self.dialog = Some(Dialog::create(Purpose::Certificate, algorithm, all));
+                self.dialogs
+                    .open(Dialog::create(Purpose::Certificate, algorithm, all));
             }
             Intent::NewAuthority => {
-                self.dialog = Some(Dialog::create(Purpose::Authority, algorithm, all));
+                self.dialogs
+                    .open(Dialog::create(Purpose::Authority, algorithm, all));
             }
             Intent::OrderCertificate => self.order = Some(Order::new()),
             Intent::ImportCertificate => {
-                self.dialog = Some(Dialog::import(None, request.file.as_deref()));
+                self.dialogs
+                    .open(Dialog::import(None, request.file.as_deref()));
             }
             _ => {
                 if let Some(path) = &request.file {
@@ -261,17 +267,20 @@ impl Certificates {
         let algorithm = shared.settings.defaults.certificate;
         ui.horizontal_wrapped(|ui| {
             if primary_button(ui, format!("{}  New certificate", icon::PLUS), true) {
-                self.dialog = Some(Dialog::create(Purpose::Certificate, algorithm, all));
+                self.dialogs
+                    .open(Dialog::create(Purpose::Certificate, algorithm, all));
             }
             let mut button = |symbol, label| ui.button(format!("{symbol}  {label}")).clicked();
             if button(icon::TREE_STRUCTURE, "New authority") {
-                self.dialog = Some(Dialog::create(Purpose::Authority, algorithm, all));
+                self.dialogs
+                    .open(Dialog::create(Purpose::Authority, algorithm, all));
             }
             if button(icon::PAPER_PLANE_TILT, "New request") {
-                self.dialog = Some(Dialog::create(Purpose::Request, algorithm, all));
+                self.dialogs
+                    .open(Dialog::create(Purpose::Request, algorithm, all));
             }
             if button(icon::DOWNLOAD_SIMPLE, "Import") {
-                self.dialog = Some(Dialog::import(None, None));
+                self.dialogs.open(Dialog::import(None, None));
             }
             if button(icon::MAGNIFYING_GLASS, "Inspect") {
                 self.examine.is_open = true;
@@ -288,7 +297,7 @@ impl Certificates {
             }
             search_field(ui, &mut self.search);
             view_switch(ui, &mut shared.settings.lists.view);
-            if self.work.is_some() {
+            if self.dialogs.is_working() {
                 ui.spinner();
             }
         });
@@ -421,7 +430,7 @@ impl Certificates {
         if stored.entry.private != PrivatePart::Missing {
             return;
         }
-        let is_idle = self.work.is_none();
+        let is_idle = !self.dialogs.is_working();
         let title = |ui: &mut Ui| {
             section_gap(ui);
             item_title(ui, "Trust");
@@ -440,13 +449,15 @@ impl Certificates {
             title(ui);
             ui.label("This system trusts it.");
             if button(ui, "Stop trusting it").clicked() {
-                self.work = Some(stop_trusting(ui, &places.paths, certificate));
+                self.dialogs
+                    .run(stop_trusting(ui, &places.paths, certificate));
             }
         } else if let Some(certificate) = listed(stored, &self.trusted) {
             title(ui);
             ui.label("You chose to trust it.");
             if button(ui, "Stop trusting it").clicked() {
-                self.work = Some(stop_trusting(ui, &places.paths, certificate));
+                self.dialogs
+                    .run(stop_trusting(ui, &places.paths, certificate));
             }
         }
     }
@@ -486,8 +497,8 @@ impl Certificates {
         {
             next = Some(Dialog::export(stored));
         }
-        if next.is_some() {
-            self.dialog = next;
+        if let Some(dialog) = next {
+            self.dialogs.open(dialog);
         }
     }
 
@@ -504,31 +515,21 @@ impl Certificates {
             && danger_button(ui, format!("{}  Revoke", icon::PROHIBIT)).clicked()
         {
             match revoke(stored, all, &places.store) {
-                Ok(dialog) => self.dialog = Some(dialog),
+                Ok(dialog) => self.dialogs.open(dialog),
                 Err(error) => shared.notices.error(format!("{error:#}")),
             }
         }
         if danger_button(ui, format!("{}  Delete", icon::TRASH)).clicked() {
-            self.dialog = Some(Dialog::delete(stored));
+            self.dialogs.open(Dialog::delete(stored));
         }
     }
 
     fn dialog(&mut self, ui: &Ui, all: &[Stored], shared: &mut Shared, places: &Places) {
-        let Some(dialog) = &mut self.dialog else {
-            return;
-        };
-        let (dismissed, action) = dialog_window(ui.ctx(), "certificate-dialog", 480.0, |ui| {
-            dialog.show(ui, all, shared, places)
-        });
-        match action {
-            Action::Run(work) => {
-                self.work = Some(work);
-                self.dialog = None;
-            }
-            Action::Close => self.dialog = None,
-            Action::None if dismissed => self.dialog = None,
-            Action::None => {}
-        }
+        let ctx = ui.ctx();
+        self.dialogs
+            .show(ctx, "certificate-dialog", 480.0, |ui, dialog| {
+                dialog.show(ui, all, shared, places)
+            });
     }
 }
 

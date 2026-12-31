@@ -278,8 +278,7 @@ fn gnupg_is_set_only_after_it_has_the_keys() {
     let run = |result| {
         let mut settings = Settings::default();
         let mut page = Agent {
-            work: Some(Task::Done(result)),
-            sets_up_gnupg: true,
+            gnupg: Some(Task::Done(result)),
             ..Agent::default()
         };
         page.finish_gnupg(&mut settings);

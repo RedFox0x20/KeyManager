@@ -6,6 +6,7 @@ mod card_pin;
 mod clipboard;
 mod commands;
 mod detect;
+mod dialogs;
 mod dropped;
 mod logo;
 mod notice;

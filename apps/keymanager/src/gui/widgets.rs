@@ -2,7 +2,7 @@
 
 use super::clipboard::copy_secret;
 use super::theme::{self, Tone};
-use super::worker::{Task, Work};
+use super::worker::Task;
 use egui::{
     CornerRadius, Frame, Margin, OutputCommand, Response, RichText, Role, Stroke, Ui, WidgetInfo,
 };
@@ -487,7 +487,8 @@ pub fn primary_button(ui: &mut Ui, text: impl Into<String>, enabled: bool) -> bo
 
 /// Shows a dialog above the window, with something to read or a question. Returns whether
 /// the user dismissed it by pressing Escape or clicking beside it, and the result of
-/// `contents`. Dialogs with fields use [`form_dialog`].
+/// `contents`. Dialogs with fields use [`form_dialog`], or `Dialogs`, which also takes care
+/// of their work.
 pub fn dialog<R>(
     ctx: &egui::Context,
     id: &str,
@@ -506,6 +507,11 @@ pub fn form_dialog<R>(
     contents: impl FnOnce(&mut Ui) -> R,
 ) -> (bool, R) {
     show_dialog(ctx, id, width, true, contents)
+}
+
+/// Treats a dialog as if it had just opened, because something else is in it now.
+pub fn start_again(ctx: &egui::Context, id: &str) {
+    ctx.data_mut(|data| data.remove::<OpenDialog>(egui::Id::unique(id)));
 }
 
 /// What to remember about a dialog while it is open.
@@ -668,13 +674,6 @@ pub fn diff_lines(ui: &mut Ui, old: &str, new: &str) {
             _ => text.weak(),
         });
     }
-}
-
-/// What the user did in a dialog.
-pub enum Action {
-    None,
-    Close,
-    Run(Work),
 }
 
 /// Cancel button and main button at the end of a dialog. Returns whether each was used.

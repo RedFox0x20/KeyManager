@@ -3,16 +3,16 @@
 //! Devices are looked for only after a click.
 
 use super::parts::{KeyList, Keys};
-use super::{Page, Shared, finish_work};
+use super::{Page, Shared};
 use crate::cards::{self, Movable, NOT_QUANTUM_SAFE, PRIMARY_MOVES, describe_security_key};
 use crate::gui::card_pin::{PinField, TouchLight};
+use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, buttons, callout, card, columns, delete_buttons,
-    description, field_width, form_dialog, item_title, labelled, page_header, primary_button,
-    text_field,
+    NewPassphrase, SecretInput, buttons, callout, card, columns, delete_buttons, description,
+    field_width, item_title, labelled, page_header, primary_button, text_field,
 };
-use crate::gui::worker::{Task, Work};
+use crate::gui::worker::Task;
 use crate::messages::printable;
 use crate::pgp_import::leftover_note;
 use crate::{activity, dates};
@@ -22,7 +22,6 @@ use egui_phosphor::regular as icon;
 use km_hardware::card::{
     CardAlgorithm, CardInfo, NewCardKey, OpenCard, Pin, PinKind, Slot, Touch, tries,
 };
-use km_hardware::card_key::TouchNow;
 use km_hardware::fido::{FidoAlgorithm, NewFidoKey};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::paths::Paths;
@@ -133,10 +132,11 @@ enum Dialog {
 pub struct Hardware {
     keys: KeyList,
     cards: Option<Task<Result<cards::Found, String>>>,
-    dialog: Option<Dialog>,
-    work: Option<Work>,
+    dialogs: Dialogs<Dialog>,
     /// Whether the running work changes a card.
     on_card: bool,
+    /// Whether that work has ended, so that the card has to be read again.
+    reads_cards: bool,
     light: TouchLight,
     /// Whether to ask for a new key, once the names in use are known.
     is_requested: bool,
@@ -163,20 +163,25 @@ impl Hardware {
         }));
     }
 
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        if self.dialogs.collect(&mut shared.notices) {
+            self.keys.refresh();
+            self.reads_cards |= std::mem::take(&mut self.on_card);
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
         page_header(
             ui,
             "Hardware keys",
             "Keep secret keys on a security key or smart card, where nobody can copy them.",
         );
-        if finish_work(&mut self.work, shared) {
-            self.keys.refresh();
-            if self.on_card {
-                self.look_for_cards(ui);
-            }
+        if std::mem::take(&mut self.reads_cards) {
+            self.look_for_cards(ui);
         }
         callout(ui, Tone::Warning, NOT_QUANTUM_SAFE);
-        if self.work.is_some() {
+        if self.dialogs.is_working() {
             ui.horizontal(|ui| {
                 ui.spinner();
                 self.light.show(ui);
@@ -186,9 +191,10 @@ impl Hardware {
         let loaded = self.keys.show(ui, &shared.paths);
         if let Some(keys) = &loaded
             && std::mem::take(&mut self.is_requested)
-            && self.work.is_none()
+            && !self.dialogs.is_working()
         {
-            self.dialog = Some(Dialog::CreateFido(Box::new(FidoForm::new(keys))));
+            self.dialogs
+                .open(Dialog::CreateFido(Box::new(FidoForm::new(keys))));
         }
         let keys = loaded.unwrap_or_default();
         // The details of a card need the whole width.
@@ -229,19 +235,21 @@ impl Hardware {
             );
         }
         ui.horizontal_wrapped(|ui| {
-            let ready = self.work.is_none();
+            let ready = !self.dialogs.is_working();
             if primary_button(ui, format!("{}  New SSH key", icon::PLUS), ready) {
-                self.dialog = Some(Dialog::CreateFido(Box::new(FidoForm::new(keys))));
+                self.dialogs
+                    .open(Dialog::CreateFido(Box::new(FidoForm::new(keys))));
             }
             let load = egui::Button::new(format!("{}  Load from device", icon::DOWNLOAD_SIMPLE));
             if ui.add_enabled(ready, load).clicked() {
-                self.dialog = Some(Dialog::LoadFido(NewPassphrase::default()));
+                self.dialogs
+                    .open(Dialog::LoadFido(NewPassphrase::default()));
             }
         });
     }
 
     fn cards_card(&mut self, ui: &mut Ui, keys: &Keys, shared: &mut Shared) {
-        let ready = self.work.is_none();
+        let ready = !self.dialogs.is_working();
         if self.cards.is_none() {
             description(ui, "Plug in the card or security key first.");
         }
@@ -289,7 +297,7 @@ impl Hardware {
                 .clicked()
                 && let Action::Run(work) = link_card(ui, info.clone(), &shared.paths)
             {
-                self.work = Some(work);
+                self.dialogs.run(work);
                 self.on_card = true;
             }
             if ui
@@ -352,7 +360,7 @@ impl Hardware {
             }
         });
         if let Some(form) = form {
-            self.dialog = Some(Dialog::Card {
+            self.dialogs.open(Dialog::Card {
                 info: info.clone(),
                 form,
                 pin: PinField::default(),
@@ -361,28 +369,34 @@ impl Hardware {
     }
 
     fn dialog(&mut self, ui: &Ui, shared: &Shared) {
-        let Some(open) = &mut self.dialog else { return };
-        let light = &self.light;
-        let on_card = matches!(open, Dialog::Card { .. });
-        let (dismissed, action) =
-            form_dialog(ui.ctx(), "hardware-dialog", 460.0, |ui| match open {
-                Dialog::CreateFido(form) => create_fido(ui, form, &shared.paths),
-                Dialog::LoadFido(passphrase) => load_fido(ui, passphrase, &shared.paths),
-                Dialog::Card { info, form, pin } => {
-                    let touch_now = light.signal(ui.ctx());
-                    card_dialog(ui, info, form, pin, &shared.paths, touch_now)
-                }
-            });
-        match action {
-            Action::Run(work) => {
-                self.work = Some(work);
-                self.on_card = on_card;
-                self.dialog = None;
-            }
-            Action::Close => self.dialog = None,
-            Action::None if dismissed => self.dialog = None,
-            Action::None => {}
+        let Self {
+            dialogs,
+            cards,
+            light,
+            ..
+        } = self;
+        let is_reading = matches!(cards, Some(Task::Running(_)));
+        if let Some(Dialog::Card { info, .. }) = dialogs.current()
+            && let Some(Task::Done(Ok(found))) = cards
+            && let Some(now) = found.cards.iter().find(|card| card.id == info.id)
+        {
+            // A wrong PIN has used up a try.
+            info.clone_from(now);
         }
+        let mut on_card = false;
+        let contents = |ui: &mut Ui, open: &mut Dialog| match open {
+            Dialog::CreateFido(form) => create_fido(ui, form, &shared.paths),
+            Dialog::LoadFido(passphrase) => load_fido(ui, passphrase, &shared.paths),
+            Dialog::Card { info, form, pin } => {
+                let fields = |ui: &mut Ui| card_dialog(ui, info, form, pin, &shared.paths, light);
+                let action = ui.add_enabled_ui(!is_reading, fields).inner;
+                on_card = matches!(action, Action::Run(_));
+                action
+            }
+        };
+        let progress = |ui: &mut Ui| light.show(ui);
+        dialogs.show_with(ui.ctx(), "hardware-dialog", 460.0, contents, progress);
+        self.on_card |= on_card;
     }
 }
 
@@ -510,7 +524,9 @@ fn create_fido(ui: &mut Ui, form: &mut FidoForm, paths: &Paths) -> Action {
         .and_then(|()| new.check().map_err(|error| error.to_string()))
         .err()
         .or_else(|| form.passphrase.problem().map(ToOwned::to_owned));
-    if let Some(problem) = &problem {
+    if let Some(problem) = &problem
+        && ui.is_enabled()
+    {
         description(ui, problem);
     }
     match buttons(ui, "Create key", problem.is_none()) {
@@ -538,7 +554,9 @@ fn load_fido(ui: &mut Ui, passphrase: &mut NewPassphrase, paths: &Paths) -> Acti
     );
     passphrase.show(ui);
     let problem = passphrase.problem();
-    if let Some(problem) = problem {
+    if let Some(problem) = problem
+        && ui.is_enabled()
+    {
         description(ui, problem);
     }
     match buttons(ui, "Load keys", problem.is_none()) {
@@ -594,7 +612,7 @@ fn card_dialog(
     form: &mut CardForm,
     pin: &mut PinField,
     paths: &Paths,
-    touch_now: TouchNow,
+    light: &TouchLight,
 ) -> Action {
     match form {
         CardForm::Move(form) => move_key(ui, info, form, pin, paths),
@@ -605,7 +623,7 @@ fn card_dialog(
             user,
         } => {
             let fields = (name, algorithm, replace, user, pin);
-            generate(ui, info, fields, paths, touch_now)
+            generate(ui, info, fields, paths, light)
         }
         CardForm::Pins {
             change,
@@ -788,7 +806,7 @@ fn generate(
         &mut PinField,
     ),
     paths: &Paths,
-    touch_now: TouchNow,
+    light: &TouchLight,
 ) -> Action {
     ui.heading("New OpenPGP key on the card");
     let text = "The key never leaves the card. Nobody can copy it, and it is lost with the card.";
@@ -810,6 +828,7 @@ fn generate(
                 replace: *replace,
             };
             let (user, admin): (Pin, Pin) = (user.take(), admin.take());
+            let touch_now = light.signal(ui.ctx());
             let paths = paths.clone();
             with_card(ui, info, move |mut card| {
                 let key = cards::generate(&paths, &mut card, &admin, &user, &new, &touch_now)?;

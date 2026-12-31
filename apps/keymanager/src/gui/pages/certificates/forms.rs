@@ -6,10 +6,11 @@ use crate::certificates::{
     request_parts,
 };
 use crate::dates;
+use crate::gui::dialogs::Action;
 use crate::gui::pages::{Shared, parts};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, buttons, callout, columns, delete_buttons, description,
+    NewPassphrase, SecretInput, buttons, callout, columns, delete_buttons, description,
     field_width, item_title, labelled, section_gap, strength_badge, text_field,
 };
 use crate::gui::worker::Task;
@@ -338,7 +339,7 @@ impl Dialog {
                 Ok((der, info)) => {
                     let next = Self::sign(issuer, der, info, all);
                     *self = next;
-                    Action::None
+                    Action::Next
                 }
                 Err(action) => action,
             },
@@ -957,7 +958,9 @@ fn revoke(
     days_field(ui, days);
     unlock.show(ui);
     let problem = read_days(days).err().or_else(|| unlock.problem());
-    if let Some(problem) = &problem {
+    if let Some(problem) = &problem
+        && ui.is_enabled()
+    {
         description(ui, problem);
     }
     match (
@@ -995,7 +998,9 @@ fn new_list(
     days_field(ui, days);
     unlock.show(ui);
     let problem = read_days(days).err().or_else(|| unlock.problem());
-    if let Some(problem) = &problem {
+    if let Some(problem) = &problem
+        && ui.is_enabled()
+    {
         description(ui, problem);
     }
     match (buttons(ui, "Sign list", problem.is_none()), read_days(days)) {

@@ -410,6 +410,24 @@ impl Pages {
         }
     }
 
+    /// Takes the results of work that has ended, for all pages. Called in every frame, so
+    /// that the user hears of them while another page is open.
+    pub fn collect(&mut self) {
+        let shared = &mut self.shared;
+        self.ssh_keys.collect(shared);
+        self.agent.collect(shared);
+        self.git.collect(shared);
+        self.openpgp.collect(shared);
+        self.certificates.collect(shared);
+        self.files.collect(shared);
+        self.ssh_ca.collect(shared);
+        self.health.collect(shared);
+        self.contacts.collect(shared);
+        self.hardware.collect(shared);
+        self.activity.collect(shared);
+        self.settings.collect(shared);
+    }
+
     /// Whether a page has changes that are not saved yet.
     pub fn has_unsaved_changes(&self, page: Page) -> bool {
         page == Page::SshConfig && self.ssh_config.has_changes()

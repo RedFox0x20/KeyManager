@@ -96,7 +96,7 @@ impl Agent {
     /// Whether ours stands in for the agent of GnuPG.
     #[cfg(unix)]
     fn gnupg(&mut self, ui: &mut Ui, shared: &mut Shared, status: &Status) {
-        let idle = self.work.is_none();
+        let idle = self.is_idle();
         let is_set = shared.settings.agent.gnupg;
         let works = status.gnupg.as_ref().is_some_and(|g| g.problem.is_none());
         let (button, hint) = if is_set {
@@ -154,9 +154,8 @@ impl Agent {
 
     #[cfg(unix)]
     fn set_up_gnupg(&mut self, ui: &Ui, shared: &Shared) {
-        self.sets_up_gnupg = true;
         let paths = shared.paths.clone();
-        self.work = Some(Task::spawn(ui.ctx(), move || {
+        self.gnupg = Some(Task::spawn(ui.ctx(), move || {
             let copy = || {
                 let plan = gnupg_setup::plan(&paths)?;
                 gnupg_setup::apply(&paths, &plan)?;
@@ -172,7 +171,7 @@ impl Agent {
 
     /// Other agents whose keys ours offers as well.
     fn others(&mut self, ui: &mut Ui, shared: &mut Shared, status: &Status, in_use: &InUse) {
-        let idle = self.work.is_none();
+        let idle = self.is_idle();
         let is_joined = |socket: &Path| status.others.iter().any(|other| other.socket == socket);
         let current = match in_use {
             InUse::Other(socket) if !is_joined(socket) => Some(socket),
@@ -230,6 +229,7 @@ impl Agent {
             if was_clicked(button, "Reads the keys again") {
                 self.list = None;
             }
+            let is_idle = self.is_idle();
             let list = self.list.get_or_insert_with(|| {
                 Task::spawn(ui.ctx(), || {
                     agent_client::list().map_err(|error| format!("Cannot use the agent: {error}"))
@@ -250,7 +250,7 @@ impl Agent {
                     &key.comment
                 };
                 let remove = format!("{}  Remove from agent", icon::X);
-                let button = Some((remove.as_str(), self.removal.is_none()));
+                let button = Some((remove.as_str(), is_idle));
                 let button = row(ui, button, |ui| {
                     ui.add(
                         egui::Label::new(crate::gui::widgets::item_text(printable(title))).wrap(),
@@ -264,7 +264,7 @@ impl Agent {
             }
             if let Some((public_key, id)) = removed {
                 let paths = shared.paths.clone();
-                self.removal = Some(Task::spawn(ui.ctx(), move || {
+                self.dialogs.run(Task::spawn(ui.ctx(), move || {
                     agent_client::remove(&public_key)
                         .inspect(|()| record(&paths, "Removed a key from the SSH agent", &id))
                         .map(|()| "Removed the key from the agent.".to_owned())

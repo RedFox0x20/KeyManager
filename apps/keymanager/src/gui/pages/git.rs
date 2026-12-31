@@ -64,16 +64,20 @@ impl GitSigning {
         self.preview = None;
     }
 
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        if finish_work(&mut self.work, shared) {
+            self.current = None;
+            self.preview = None;
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
         page_header(
             ui,
             "Git signing",
             "Changes your global git configuration, for all repositories.",
         );
-        if finish_work(&mut self.work, shared) {
-            self.current = None;
-            self.preview = None;
-        }
         columns(ui, 2, 380.0, |ui, part| {
             if part == 0 {
                 card(ui, "How git signs now", |ui| self.current(ui, shared));

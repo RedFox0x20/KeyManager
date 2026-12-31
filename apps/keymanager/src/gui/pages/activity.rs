@@ -30,15 +30,19 @@ impl Activity {
         self.entries = None;
     }
 
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        if finish_work(&mut self.work, shared) {
+            self.entries = None;
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
         page_header(
             ui,
             "Activity",
             "What this program did, without any contents. The list stays on this computer.",
         );
-        if finish_work(&mut self.work, shared) {
-            self.entries = None;
-        }
         if !shared.settings.activity.enabled {
             let text = "The log is turned off, so nothing is added.";
             callout(ui, Tone::Warning, text);

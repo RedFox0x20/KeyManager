@@ -386,6 +386,7 @@ impl App {
             .show(ui, |ui| self.sidebar(ui));
         self.problem_bar(ui);
         self.forget_secrets(ui);
+        self.content.collect();
 
         let mut margin = egui::Margin::same(20);
         if !self.page.scrolls_itself() {

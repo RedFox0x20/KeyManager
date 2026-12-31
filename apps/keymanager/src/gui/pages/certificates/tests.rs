@@ -33,6 +33,7 @@ impl Window {
             .with_context_setup(crate::gui::theme::install_fonts)
             .build_ui_state(
                 |ui, pages: &mut Pages| {
+                    pages.collect();
                     pages.show(ui, Page::Certificates);
                     pages.shared.notices.show(ui);
                 },
@@ -215,7 +216,7 @@ fn own_authority_issues_and_revokes_a_certificate() {
     window.fill("Passphrase of the authority", "wrong");
     window.press("Revoke");
     window.wait("the work ends", |w| {
-        w.harness.state().certificates.work.is_none()
+        !w.harness.state().certificates.dialogs.is_working()
     });
     assert!(window.stored("web").unwrap().revoked.is_none());
     // The list is read again after the work.
@@ -245,7 +246,7 @@ fn authorities_of_the_same_name_are_told_apart() {
     window.press("Revoke");
     window.press("Revoke");
     window.wait("the work ends", |w| {
-        w.harness.state().certificates.work.is_none()
+        !w.harness.state().certificates.dialogs.is_working()
     });
     assert!(window.stored("web").unwrap().revoked.is_some());
 }

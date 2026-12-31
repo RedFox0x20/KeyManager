@@ -1,7 +1,7 @@
 //! SSH certificates: authorities, issuing, revoking and inspecting.
 
 use super::parts::{Input, Source, Subject, danger_button, output_box};
-use super::{Page, Shared, finish_work};
+use super::{Page, Shared};
 use crate::activity::record;
 use crate::cli::ssh_ca::{
     Order, describe_damaged, details, end, find_key, look_up, setup_steps, state, usual_id,
@@ -9,14 +9,15 @@ use crate::cli::ssh_ca::{
 };
 use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, view_switch};
 use crate::gui::commands::{Intent, Request as Started};
+use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, algorithm_label, algorithm_warning, buttons, callout, card,
-    columns, delete_buttons, description, field_width, form_dialog as dialog_window, item_title,
-    labelled, loaded, page_header, primary_button, search_field, section_gap, strength_badge,
-    symbol_button, text_field,
+    NewPassphrase, SecretInput, algorithm_label, algorithm_warning, buttons, callout, card,
+    columns, delete_buttons, description, field_width, form_dialog, item_title, labelled, loaded,
+    page_header, primary_button, search_field, section_gap, strength_badge, symbol_button,
+    text_field,
 };
-use crate::gui::worker::{Task, Work};
+use crate::gui::worker::Task;
 use crate::health::ends_soon;
 use crate::messages::printable;
 use crate::new_keys::{self, Choice};
@@ -265,8 +266,7 @@ pub struct SshCa {
     lists: BTreeMap<String, Task<Result<PathBuf, String>>>,
     search: String,
     browser: Browser,
-    dialog: Option<Dialog>,
-    work: Option<Work>,
+    dialogs: Dialogs<Dialog>,
     /// The hosts to trust, for the lines that users need.
     hosts: String,
     /// Whether the dialog to inspect a certificate is there.
@@ -298,17 +298,21 @@ impl SshCa {
         self.lists.clear();
     }
 
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        if self.dialogs.collect(&mut shared.notices) {
+            self.refresh();
+            // What was inspected may be revoked now.
+            self.inspection = None;
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
         page_header(
             ui,
             "SSH certificates",
             "Servers trust one authority instead of a list of keys.",
         );
-        if finish_work(&mut self.work, shared) {
-            self.refresh();
-            // What was inspected may be revoked now.
-            self.inspection = None;
-        }
         if let Some(request) = shared.take_request(Page::SshCa) {
             self.start(request, shared);
         }
@@ -321,7 +325,7 @@ impl SshCa {
     fn toolbar(&mut self, ui: &mut Ui, shared: &mut Shared) {
         ui.horizontal_wrapped(|ui| {
             if primary_button(ui, format!("{}  New authority", icon::PLUS), true) {
-                self.dialog = Some(Dialog::create(shared));
+                self.dialogs.open(Dialog::create(shared));
             }
             let mut button = |symbol, label| ui.button(format!("{symbol}  {label}")).clicked();
             if button(icon::MAGNIFYING_GLASS, "Inspect") {
@@ -332,7 +336,7 @@ impl SshCa {
             }
             search_field(ui, &mut self.search);
             view_switch(ui, &mut shared.settings.lists.view);
-            if self.work.is_some() {
+            if self.dialogs.is_working() {
                 ui.spinner();
             }
         });
@@ -341,7 +345,7 @@ impl SshCa {
     /// Does what was started elsewhere, or by dropping a file on the window.
     fn start(&mut self, request: Started, shared: &Shared) {
         match request.intent {
-            Intent::NewSshAuthority => self.dialog = Some(Dialog::create(shared)),
+            Intent::NewSshAuthority => self.dialogs.open(Dialog::create(shared)),
             Intent::IssueSshCertificate => {
                 self.request = Some(request.file.unwrap_or_default());
             }
@@ -362,7 +366,7 @@ impl SshCa {
             .find(|a| self.browser.selected == Some(authority_id(&a.name)));
         let Some(authority) = chosen.or_else(|| all.next()) else {
             shared.notices.error("Create an authority first.");
-            self.dialog = Some(Dialog::create(shared));
+            self.dialogs.open(Dialog::create(shared));
             return;
         };
         let mut form = IssueForm::new(authority.clone(), Kind::User, &state.keys);
@@ -378,7 +382,7 @@ impl SshCa {
                 }
             }
         }
-        self.dialog = Some(Dialog::Issue(Box::new(form)));
+        self.dialogs.open(Dialog::Issue(Box::new(form)));
     }
 
     fn authorities(&mut self, ui: &mut Ui, shared: &mut Shared) {
@@ -488,12 +492,12 @@ impl SshCa {
             for (kind, symbol, text) in kinds {
                 if ui.button(format!("{symbol}  {text}")).clicked() {
                     let form = IssueForm::new(authority.clone(), kind, keys);
-                    self.dialog = Some(Dialog::Issue(Box::new(form)));
+                    self.dialogs.open(Dialog::Issue(Box::new(form)));
                 }
             }
             let button = symbol_button(ui, true, icon::PASSWORD, "Change passphrase");
             if button.clicked() {
-                self.dialog = Some(Dialog::Passphrase {
+                self.dialogs.open(Dialog::Passphrase {
                     authority: Box::new(authority.clone()),
                     old: SecretInput::default(),
                     new: NewPassphrase::default(),
@@ -506,7 +510,8 @@ impl SshCa {
         if is_useful(&issued.certificate, issued.revoked)
             && danger_button(ui, format!("{}  Revoke", icon::PROHIBIT)).clicked()
         {
-            self.dialog = Some(revocation(authority, &issued.certificate));
+            self.dialogs
+                .open(revocation(authority, &issued.certificate));
         }
     }
 
@@ -587,7 +592,7 @@ impl SshCa {
             return;
         }
         let width = (ui.ctx().content_rect().width() - 60.0).min(620.0);
-        let (dismissed, is_closed) = dialog_window(ui.ctx(), "inspect-ssh-dialog", width, |ui| {
+        let (dismissed, is_closed) = form_dialog(ui.ctx(), "inspect-ssh-dialog", width, |ui| {
             ui.heading("Inspect certificate");
             self.inspect(ui, shared);
             ui.add_space(8.0);
@@ -634,23 +639,23 @@ impl SshCa {
                     && is_useful(&found.certificate, found.revoked)
                     && ui.button(format!("{}  Revoke", icon::PROHIBIT)).clicked()
                 {
-                    self.dialog = Some(revocation(authority, &found.certificate));
+                    self.dialogs.open(revocation(authority, &found.certificate));
                 }
             }
         }
     }
 
     fn dialog(&mut self, ui: &Ui, shared: &Shared) {
-        let Some(dialog) = &mut self.dialog else {
-            return;
-        };
         let paths = &shared.paths;
         let keys = match &self.state {
             Some(Task::Done(Ok(state))) => &state.keys[..],
             _ => &[],
         };
-        let (dismissed, action) =
-            dialog_window(ui.ctx(), "ssh-ca-dialog", 460.0, |ui| match dialog {
+        self.dialogs.show(
+            ui.ctx(),
+            "ssh-ca-dialog",
+            460.0,
+            |ui, dialog| match dialog {
                 Dialog::Create {
                     name,
                     algorithm,
@@ -668,16 +673,8 @@ impl SshCa {
                     certificate,
                     whole_key,
                 } => revoke(ui, authority, certificate, whole_key, paths),
-            });
-        match action {
-            Action::Run(work) => {
-                self.work = Some(work);
-                self.dialog = None;
-            }
-            Action::Close => self.dialog = None,
-            Action::None if dismissed => self.dialog = None,
-            Action::None => {}
-        }
+            },
+        );
     }
 }
 
@@ -910,7 +907,9 @@ fn create(
         let wrong = check_name(name).err().map(|e| e.to_string());
         wrong.or_else(|| passphrase.problem().map(str::to_owned))
     };
-    if let Some(problem) = &problem {
+    if let Some(problem) = &problem
+        && ui.is_enabled()
+    {
         description(ui, problem);
     }
     match buttons(ui, "Create authority", problem.is_none()) {

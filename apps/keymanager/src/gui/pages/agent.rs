@@ -6,15 +6,16 @@ mod add_key;
 mod tests;
 mod used_by;
 
-use super::{Shared, finish_work};
+use super::Shared;
 use crate::activity::record;
 use crate::agent_process;
 use crate::dates;
+use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     SecretInput, badge, buttons, callout, card_frame, columns, description, field_width,
-    form_dialog, icon_button, item_title, labelled, page_header, primary_button, section_gap,
-    section_title, sentence,
+    icon_button, item_title, labelled, page_header, primary_button, section_gap, section_title,
+    sentence,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
@@ -69,11 +70,10 @@ type State = Result<Option<Status>, String>;
 #[derive(Default)]
 pub struct Agent {
     status: Option<Task<State>>,
-    work: Option<Work>,
-    /// Whether that work lets GnuPG use the agent.
+    /// Lets GnuPG use the agent.
     #[cfg(unix)]
-    sets_up_gnupg: bool,
-    dialog: Option<Dialog>,
+    gnupg: Option<Work>,
+    dialogs: Dialogs<Dialog>,
     new_key: NewKey,
     password: SecretInput,
     /// Keys whose details are visible.
@@ -83,7 +83,6 @@ pub struct Agent {
     in_use: Option<InUse>,
     /// The keys of the agent in use, if it is another one.
     list: Option<Task<Result<Vec<AgentKey>, String>>>,
-    removal: Option<Work>,
 }
 
 /// Asks our agent for its state. Returns `None` when it is not running.
@@ -149,6 +148,22 @@ fn fingerprint(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).monospace()).wrap());
 }
 
+/// Gives our agent an order in the background.
+fn ask(
+    ui: &Ui,
+    shared: &Shared,
+    done: &'static str,
+    order: impl FnOnce(&mut Client) -> Result<(), ClientError> + Send + 'static,
+) -> Work {
+    let socket = shared.paths.agent_socket();
+    Task::spawn(ui.ctx(), move || {
+        Client::connect(&socket)
+            .and_then(|mut client| order(&mut client))
+            .map(|()| done.to_owned())
+            .map_err(|e| e.to_string())
+    })
+}
+
 impl Agent {
     /// Reads everything again the next time the page is visible.
     pub fn refresh(&mut self) {
@@ -158,21 +173,40 @@ impl Agent {
         self.list = None;
     }
 
-    pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
-        page_header(ui, "Agent", "Keeps keys unlocked for other programs.");
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
         #[cfg(unix)]
         self.finish_gnupg(&mut shared.settings);
-        if finish_work(&mut self.work, shared) {
+        if self.dialogs.collect(&mut shared.notices) {
             self.status = None;
             self.list = None;
         }
-        if finish_work(&mut self.removal, shared) {
-            self.list = None;
+    }
+
+    fn is_idle(&self) -> bool {
+        #[cfg(unix)]
+        if self.gnupg.is_some() {
+            return false;
         }
-        let Some(state) = self.state(ui, shared) else {
-            ui.spinner();
-            return;
-        };
+        !self.dialogs.is_working()
+    }
+
+    /// Erases what was typed in a dialog.
+    fn forget(&mut self) {
+        self.password = SecretInput::default();
+        self.new_key.forget_passphrase();
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
+        page_header(ui, "Agent", "Keeps keys unlocked for other programs.");
+        match self.state(ui, shared) {
+            Some(state) => self.overview(ui, shared, &state),
+            None => _ = ui.spinner(),
+        }
+        self.dialog(ui, shared);
+    }
+
+    fn overview(&mut self, ui: &mut Ui, shared: &mut Shared, state: &State) {
         let running = state.as_ref().ok().and_then(Option::as_ref);
         if let Some(status) = running {
             warnings(ui, status);
@@ -184,10 +218,10 @@ impl Agent {
         let in_use = in_use.clone();
         columns(ui, 2, 380.0, |ui, part| match (part, open) {
             (0, Some(status)) => self.keys(ui, shared, status),
-            (0, None) => self.status(ui, shared, &state),
+            (0, None) => self.status(ui, shared, state),
             _ => {
                 if open.is_some() {
-                    self.status(ui, shared, &state);
+                    self.status(ui, shared, state);
                     section_gap(ui);
                 }
                 self.used_by(ui, shared, open, &in_use);
@@ -197,10 +231,10 @@ impl Agent {
                 }
             }
         });
-        if open.is_some() {
-            self.dialog(ui, shared);
-        } else {
-            self.dialog = None;
+        if open.is_none() && self.dialogs.current().is_some() {
+            // The dialogs are for an agent that can be used.
+            self.dialogs.close();
+            self.forget();
         }
     }
 
@@ -221,15 +255,17 @@ impl Agent {
     /// Takes the setting over that is saved once GnuPG has the keys.
     #[cfg(unix)]
     fn finish_gnupg(&mut self, settings: &mut Settings) {
-        let Some(work) = self.work.as_mut().filter(|_| self.sets_up_gnupg) else {
+        let Some(mut work) = self.gnupg.take() else {
             return;
         };
         work.poll();
         if matches!(work, Task::Running(_)) {
+            self.gnupg = Some(work);
             return;
         }
-        self.sets_up_gnupg = false;
         settings.agent.gnupg |= matches!(work, Task::Done(Ok(_)));
+        // Tells the user.
+        self.dialogs.run(work);
     }
 
     /// Runs an order to the agent in the background.
@@ -240,13 +276,7 @@ impl Agent {
         done: &'static str,
         order: impl FnOnce(&mut Client) -> Result<(), ClientError> + Send + 'static,
     ) {
-        let socket = shared.paths.agent_socket();
-        self.work = Some(Task::spawn(ui.ctx(), move || {
-            Client::connect(&socket)
-                .and_then(|mut client| order(&mut client))
-                .map(|()| done.to_owned())
-                .map_err(|e| e.to_string())
-        }));
+        self.dialogs.run(ask(ui, shared, done, order));
     }
 
     /// Whether our agent runs, and what can be done with it as a whole.
@@ -260,17 +290,17 @@ impl Agent {
                     Ok(Some(status)) if status.locked => _ = badge(ui, Tone::Warning, "Locked"),
                     Ok(Some(_)) => _ = badge(ui, Tone::Good, "Running"),
                 }
-                if self.work.is_some() {
+                if !self.is_idle() {
                     ui.spinner();
                 }
             });
-            let idle = self.work.is_none();
+            let idle = self.is_idle();
             match state {
                 Err(error) => callout(ui, Tone::Error, &sentence(error)),
                 Ok(None) => {
                     if primary_button(ui, "Start the agent", idle && shared.may_open_windows) {
                         let paths = shared.paths.clone();
-                        self.work = Some(Task::spawn(ui.ctx(), move || {
+                        self.dialogs.run(Task::spawn(ui.ctx(), move || {
                             agent_process::start(&paths)
                                 .map(|_| "The agent is running.".to_owned())
                                 .map_err(|error| sentence(&format!("{error:#}")))
@@ -290,7 +320,7 @@ impl Agent {
                             let button = ui.add_enabled(idle, button);
                             let hint = "Keeps programs from using the keys while you are away";
                             if button.on_hover_text(hint).clicked() {
-                                self.dialog = Some(Dialog::Lock);
+                                self.dialogs.open(Dialog::Lock);
                             }
                         }
                         let button = egui::Button::new(format!("{}  Stop the agent", icon::STOP));
@@ -305,7 +335,7 @@ impl Agent {
     }
 
     fn unlock_button(&mut self, ui: &mut Ui, shared: &Shared) {
-        let ready = self.work.is_none() && !self.password.is_empty();
+        let ready = self.is_idle() && !self.password.is_empty();
         if primary_button(ui, "Unlock", ready) {
             let password = self.password.take();
             self.order(ui, shared, "The agent is unlocked.", move |client| {
@@ -320,10 +350,10 @@ impl Agent {
                 section_title(ui, "Keys");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let text = format!("{}  Add key", icon::PLUS);
-                    if primary_button(ui, text, self.work.is_none()) {
+                    if primary_button(ui, text, self.is_idle()) {
                         // There may be new ones since the last time.
                         self.new_key.refresh();
-                        self.dialog = Some(Dialog::AddKey);
+                        self.dialogs.open(Dialog::AddKey);
                     }
                 });
             });
@@ -349,7 +379,7 @@ impl Agent {
         let name = printable(&key.name);
         let is_expanded = self.expanded.contains(&id);
         let forget = format!("{}  Forget", icon::X);
-        let button = Some((forget.as_str(), self.work.is_none()));
+        let button = Some((forget.as_str(), self.is_idle()));
         let button = row(ui, button, |ui| {
             let (symbol, verb) = if is_expanded {
                 (icon::CARET_DOWN, "Hide")
@@ -415,41 +445,52 @@ impl Agent {
     }
 
     fn dialog(&mut self, ui: &Ui, shared: &Shared) {
-        let Some(open) = self.dialog else { return };
-        let (dismissed, (cancel, submit)) = match open {
-            Dialog::AddKey => form_dialog(ui.ctx(), "add-to-agent", 440.0, |ui| {
-                let ready = self.new_key.show(ui, shared);
-                buttons(ui, "Add key", ready && self.work.is_none())
-            }),
-            Dialog::Lock => form_dialog(ui.ctx(), "lock-agent", 380.0, |ui| {
-                ui.heading("Lock the agent");
-                ui.label("No key can be used until you enter this password again.");
-                self.password.show(ui, "New password for the lock");
-                description(
-                    ui,
-                    "It is only for this lock. If you forget it, stop the agent and add the keys \
-                     again.",
-                );
-                let ready = self.work.is_none() && !self.password.is_empty();
-                buttons(ui, "Lock", ready)
-            }),
+        let Some(open) = self.dialogs.current() else {
+            return;
         };
-        if submit {
-            match open {
-                Dialog::AddKey => self.work = self.new_key.add(ui, shared),
-                Dialog::Lock => {
-                    let password = self.password.take();
-                    self.order(ui, shared, "The agent is locked.", move |client| {
-                        client.lock(&password)
-                    });
+        let (id, width) = match open {
+            Dialog::AddKey => ("add-to-agent", 440.0),
+            Dialog::Lock => ("lock-agent", 380.0),
+        };
+        let Self {
+            dialogs,
+            new_key,
+            password,
+            ..
+        } = self;
+        dialogs.show(ui.ctx(), id, width, |ui, dialog| match dialog {
+            Dialog::AddKey => {
+                let ready = new_key.show(ui, shared);
+                match buttons(ui, "Add key", ready) {
+                    (true, _) => Action::Close,
+                    (_, true) => new_key.add(ui, shared).map_or(Action::None, Action::Run),
+                    _ => Action::None,
                 }
             }
+            Dialog::Lock => lock(ui, password, shared),
+        });
+        if self.dialogs.current().is_none() {
+            self.forget();
         }
-        if submit || cancel || dismissed {
-            self.dialog = None;
-            self.password = SecretInput::default();
-            self.new_key.forget_passphrase();
+    }
+}
+
+fn lock(ui: &mut Ui, password: &mut SecretInput, shared: &Shared) -> Action {
+    ui.heading("Lock the agent");
+    ui.label("No key can be used until you enter this password again.");
+    password.show(ui, "New password for the lock");
+    description(
+        ui,
+        "It is only for this lock. If you forget it, stop the agent and add the keys again.",
+    );
+    match buttons(ui, "Lock", !password.is_empty()) {
+        (true, _) => Action::Close,
+        (_, true) => {
+            let password = password.take();
+            let order = move |client: &mut Client| client.lock(&password);
+            Action::Run(ask(ui, shared, "The agent is locked.", order))
         }
+        _ => Action::None,
     }
 }
 

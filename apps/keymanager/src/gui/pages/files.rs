@@ -205,6 +205,13 @@ impl Files {
         title
     }
 
+    /// Takes the results of work that has ended, also in folded sections.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        self.age.collect(shared);
+        self.minisign.collect(shared);
+        self.releases.collect(shared);
+    }
+
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
         page_header(
             ui,
@@ -215,10 +222,6 @@ impl Files {
             let title = self.start(request.intent, request.file.as_deref());
             title.inspect(|title| scroll_to_card(ui, title));
         }
-        // Also for sections that were folded meanwhile.
-        self.age.collect(shared);
-        self.minisign.collect(shared);
-        self.releases.collect(shared);
         let [age, minisign, releases] = &mut self.open;
         section(
             ui,
