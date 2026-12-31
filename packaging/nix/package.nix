@@ -50,6 +50,8 @@ rustPlatform.buildRustPackage {
       ../../packaging/linux
       ../../packaging/stage.sh
       ../../packaging/THIRD-PARTY-LICENSES.txt
+      # A test reads its samples.
+      ../../scripts/test-prompts.sh
     ];
   };
   cargoLock.lockFile = ../../Cargo.lock;
