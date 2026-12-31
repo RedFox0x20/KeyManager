@@ -53,6 +53,8 @@ pub struct Editor {
     /// Whether the file has changed while there were edits.
     differs: bool,
     backups: Latest<Vec<PathBuf>>,
+    /// The text that was converted last, and the options for home-manager.
+    nix: Option<(String, String)>,
 }
 
 impl Editor {
@@ -74,7 +76,19 @@ impl Editor {
             check: None,
             differs: false,
             backups: Latest::default(),
+            nix: None,
         })
+    }
+
+    /// The text as options for home-manager. Converting it again in every frame would make
+    /// the page slow with many hosts.
+    fn nix_options(&mut self) -> &str {
+        let known = self.nix.take().filter(|(text, _)| *text == self.text);
+        let known = known.unwrap_or_else(|| {
+            let options = to_home_manager(&Document::parse(&self.text));
+            (self.text.clone(), options)
+        });
+        &self.nix.insert(known).1
     }
 
     /// Takes the result of saving.
@@ -390,12 +404,12 @@ fn editor_ui(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) -> bool {
 
 /// Shows the current text as home-manager options, which can be selected but not
 /// edited.
-fn nix_options(ui: &mut Ui, editor: &Editor) {
+fn nix_options(ui: &mut Ui, editor: &mut Editor) {
     card(ui, "home-manager options", |ui| {
         let caption = description(ui, "The file contents above for your Nix configuration.");
-        let options = to_home_manager(&Document::parse(&editor.text));
+        let mut options = editor.nix_options();
         ui.add(
-            TextEdit::multiline(&mut options.as_str())
+            TextEdit::multiline(&mut options)
                 .id_salt("home-manager-options")
                 .code_editor()
                 .desired_width(f32::INFINITY)
@@ -414,8 +428,7 @@ fn copy_nix_button(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) {
             shared.notices.error(error);
             return;
         }
-        ui.ctx()
-            .copy_text(to_home_manager(&Document::parse(&editor.text)));
+        ui.ctx().copy_text(editor.nix_options().to_owned());
         shared.notices.success("Copied the home-manager options.");
     }
 }
@@ -788,6 +801,17 @@ mod tests {
         wait(&mut harness, |h| text(h) == (TEXT.to_owned(), false));
         harness.run_steps(3);
         assert!(harness.query_by_label_contains(warning).is_none());
+    }
+
+    #[test]
+    fn options_for_home_manager_follow_the_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = editor(&dir);
+        for text in ["", "Host a\n  Port 1\n", "Host a\n  Port 2\n"] {
+            editor.change(text.to_owned());
+            let expected = to_home_manager(&Document::parse(text));
+            assert_eq!(editor.nix_options(), expected);
+        }
     }
 
     #[test]
