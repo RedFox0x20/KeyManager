@@ -572,3 +572,23 @@ fn unusual_signatures() {
         ),
     ]);
 }
+
+#[test]
+fn of_two_weak_ways_the_accepted_one_counts() {
+    let long = Party::old("Long", 2048);
+    let short = Party::old("Short", 1024);
+    let [middle, alice] = ["Middle", "Alice"].map(Party::new);
+    let first = middle.issue(&alice, person);
+    let with_sha1 = long.issue_with(true, &middle, ca);
+    let by_short = short.issue(&middle, ca);
+    let question = Question::new(
+        &[&first, &with_sha1, &by_short],
+        &[&long.root(), &short.root()],
+    );
+    for accepted in [Weak::SHA1, Weak::SHORT_RSA] {
+        let judgement = question.judge(accepted);
+        assert_eq!(word(&judgement), "trusted", "{accepted:?}");
+        assert_eq!(judgement.accepted, accepted);
+        assert_eq!(outcome(&question.report(accepted)), "trusted");
+    }
+}

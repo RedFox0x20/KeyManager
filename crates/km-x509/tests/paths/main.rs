@@ -5,6 +5,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 mod hostile;
+mod judge;
 mod lists;
 mod make;
 mod names;
