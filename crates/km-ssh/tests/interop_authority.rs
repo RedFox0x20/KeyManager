@@ -6,6 +6,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use km_core::algorithm::SshAlgorithm;
+use km_platform::tools::ssh_accepts_post_quantum_authorities;
 use km_ssh::authority::{Authorities, Certificate, Kind, Request, Status};
 use km_ssh::login::{Commands, Login};
 use km_ssh::rotation::{
@@ -13,7 +14,7 @@ use km_ssh::rotation::{
 };
 use km_ssh::session::{Client, Outcome, TestReport};
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart};
-use km_testkit::{Sandbox, find_tool, have_recent_tools, have_tools};
+use km_testkit::{Sandbox, find_tool, have_recent_tools, have_tools, skip};
 use secrecy::SecretString;
 use std::io::Write as _;
 use std::net::{TcpListener, TcpStream};
@@ -27,6 +28,19 @@ const HOUR: u64 = 60 * 60;
 fn now() -> u64 {
     let time = SystemTime::now().duration_since(UNIX_EPOCH);
     time.unwrap().as_secs()
+}
+
+/// Kinds of authorities that OpenSSH accepts by itself, the best one first. Version
+/// 10.6p1 knows post-quantum keys, but does not accept them for authorities.
+fn accepted_algorithms() -> Vec<SshAlgorithm> {
+    if ssh_accepts_post_quantum_authorities() == Some(true) {
+        return vec![SshAlgorithm::default(), SshAlgorithm::Ed25519];
+    }
+    let reason = "OpenSSH does not accept post-quantum authorities";
+    let required = std::env::var("KM_REQUIRE_INTEROP").as_deref() == Ok("1");
+    assert!(!required, "{reason}");
+    skip(reason);
+    vec![SshAlgorithm::Ed25519]
 }
 
 /// The account that runs the tests, since a server without special rights lets
@@ -221,7 +235,7 @@ fn server_accepts_only_certificates_that_are_in_order() {
     if !have_recent_tools(&TOOLS) {
         return;
     }
-    for algorithm in [SshAlgorithm::default(), SshAlgorithm::Ed25519] {
+    for algorithm in accepted_algorithms() {
         let world = World::new(algorithm);
         let me = account();
         let authority = world.authority_file();
@@ -323,7 +337,7 @@ fn server_refuses_unknown_certificates_after_revoking_them() {
     if !have_recent_tools(&TOOLS) {
         return;
     }
-    for algorithm in [SshAlgorithm::default(), SshAlgorithm::Ed25519] {
+    for algorithm in accepted_algorithms() {
         for (serial, by_key) in [("7", false), ("0", false), ("8", true)] {
             let world = World::new(algorithm);
             let authority = world.authority_file();
@@ -356,7 +370,7 @@ fn client_trusts_a_server_by_its_certificate() {
     if !have_recent_tools(&TOOLS) {
         return;
     }
-    let world = World::new(SshAlgorithm::default());
+    let world = World::new(accepted_algorithms()[0]);
     let public_key = world.keys.get("id").unwrap().public_key;
     let authorized = world.sandbox.write("authorized", public_key);
     let authority = world.authorities.get("test").unwrap();

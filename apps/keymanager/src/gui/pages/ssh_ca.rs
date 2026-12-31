@@ -18,7 +18,7 @@ use crate::gui::widgets::{
 use crate::gui::worker::{Task, Work};
 use crate::health::ends_soon;
 use crate::messages::printable;
-use crate::new_keys;
+use crate::new_keys::{self, Choice};
 use crate::ssh_keys;
 use egui::{ComboBox, Grid, RichText, ScrollArea, Ui};
 use egui_phosphor::regular as icon;
@@ -220,6 +220,7 @@ enum Dialog {
     Create {
         name: String,
         algorithm: SshAlgorithm,
+        suggested: Choice<SshAlgorithm>,
         passphrase: NewPassphrase,
     },
     Issue(Box<IssueForm>),
@@ -238,9 +239,11 @@ enum Dialog {
 
 impl Dialog {
     fn create(shared: &Shared) -> Self {
+        let suggested = new_keys::ssh_authority(&shared.settings.defaults);
         Self::Create {
             name: String::new(),
-            algorithm: new_keys::ssh(&shared.settings.defaults).algorithm,
+            algorithm: suggested.algorithm,
+            suggested,
             passphrase: NewPassphrase::default(),
         }
     }
@@ -650,8 +653,9 @@ impl SshCa {
                 Dialog::Create {
                     name,
                     algorithm,
+                    suggested,
                     passphrase,
-                } => create(ui, name, algorithm, passphrase, paths),
+                } => create(ui, name, (algorithm, suggested), passphrase, paths),
                 Dialog::Issue(form) => issue(ui, form, keys, paths),
                 Dialog::Passphrase {
                     authority,
@@ -867,7 +871,7 @@ fn problem(certificate: &Certificate, revoked: bool) -> Option<Badge> {
 fn create(
     ui: &mut Ui,
     name: &mut String,
-    algorithm: &mut SshAlgorithm,
+    (algorithm, suggested): (&mut SshAlgorithm, &Choice<SshAlgorithm>),
     passphrase: &mut NewPassphrase,
     paths: &Paths,
 ) -> Action {
@@ -889,6 +893,11 @@ fn create(
     ui.horizontal_wrapped(|ui| {
         strength_badge(ui, algorithm.strength());
         description(ui, algorithm.note());
+        if algorithm.strength().is_quantum_safe() {
+            description(ui, new_keys::POST_QUANTUM_AUTHORITY);
+        } else if let Some(why) = suggested.why(algorithm) {
+            description(ui, why);
+        }
     });
     passphrase.show(ui);
     let problem = if name.is_empty() {

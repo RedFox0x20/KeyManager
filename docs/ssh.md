@@ -125,6 +125,13 @@ and people no longer confirm unknown host keys. Certificates end by themselves.
     keymanager ssh-ca revoke staff --certificate stolen-cert.pub
     keymanager ssh-ca revocation-list staff                 # copy this file to the servers
 
+A post-quantum authority needs OpenSSH 10.6p2 or newer on servers and clients. If your own
+OpenSSH does not accept one, as version 10.6p1 of macOS, new authorities get an Ed25519 key.
+To use a post-quantum authority with 10.6p1 nevertheless, add this line to `sshd_config` on the
+servers, and to `~/.ssh/config` on computers that check the certificates of servers:
+
+    CASignatureAlgorithms +ssh-mldsa44-ed25519
+
 The first certificate lets `id_work` log in to the account `alice` for a week. The section
 *SSH certificates* does the same.
 

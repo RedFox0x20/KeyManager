@@ -5,7 +5,10 @@
 
 use km_core::algorithm::{PgpProfile, SshAlgorithm};
 use km_core::settings::Defaults;
-use km_platform::tools::{gnupg_supports_post_quantum_keys, ssh_supports_post_quantum_keys};
+use km_platform::tools::{
+    gnupg_supports_post_quantum_keys, ssh_accepts_post_quantum_authorities,
+    ssh_supports_post_quantum_keys,
+};
 use std::sync::OnceLock;
 
 /// An algorithm, and why it was chosen.
@@ -33,6 +36,10 @@ impl<T: PartialEq> Choice<T> {
     }
 }
 
+/// What a post-quantum authority needs. That is more than its kind of key needs.
+pub const POST_QUANTUM_AUTHORITY: &str =
+    "Servers and clients need OpenSSH 10.6p2 or newer to accept a post-quantum authority.";
+
 const SSH_IS_NEW: Reason = Reason {
     why: "Your OpenSSH supports post-quantum keys. Servers need OpenSSH 10.6 or newer to accept \
           them.",
@@ -45,6 +52,15 @@ const SSH_IS_MISSING: Reason = Reason {
 const SSH_IS_OLD: Reason = Reason {
     why: "Your OpenSSH does not support post-quantum keys yet, so this key is a classical one.",
     instead: "With OpenSSH 10.6 or newer, use `--algorithm mldsa44-ed25519`.",
+};
+const AUTHORITY_IS_NEW: Reason = Reason {
+    why: POST_QUANTUM_AUTHORITY,
+    instead: "For older ones, create an authority with `--algorithm ed25519`.",
+};
+const AUTHORITY_IS_OLD: Reason = Reason {
+    why: "Your OpenSSH does not accept post-quantum authorities by itself, so this one is \
+          classical.",
+    instead: "With OpenSSH 10.6p2 or newer everywhere, use `--algorithm mldsa44-ed25519`.",
 };
 const PGP_IS_NEW: Reason = Reason {
     why: "This key is post-quantum. GnuPG 2.4 and other older programs cannot use it.",
@@ -107,6 +123,22 @@ pub fn ssh(defaults: &Defaults) -> Choice<SshAlgorithm> {
     )
 }
 
+/// For the keys of new SSH authorities.
+pub fn ssh_authority(defaults: &Defaults) -> Choice<SshAlgorithm> {
+    static SUPPORT: OnceLock<Option<bool>> = OnceLock::new();
+    choose(
+        defaults.ssh,
+        || *SUPPORT.get_or_init(ssh_accepts_post_quantum_authorities),
+        Candidates {
+            best: SshAlgorithm::default(),
+            supported: AUTHORITY_IS_NEW,
+            not_installed: AUTHORITY_IS_NEW,
+            classical: SshAlgorithm::Ed25519,
+            too_old: AUTHORITY_IS_OLD,
+        },
+    )
+}
+
 /// For new OpenPGP keys.
 pub fn pgp(defaults: &Defaults) -> Choice<PgpProfile> {
     static SUPPORT: OnceLock<Option<bool>> = OnceLock::new();
@@ -128,6 +160,7 @@ pub fn pgp(defaults: &Defaults) -> Choice<PgpProfile> {
 pub fn prepare() {
     std::thread::spawn(|| {
         ssh(&Defaults::default());
+        ssh_authority(&Defaults::default());
         pgp(&Defaults::default());
     });
 }
