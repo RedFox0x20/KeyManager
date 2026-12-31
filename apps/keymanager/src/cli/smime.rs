@@ -145,7 +145,8 @@ pub struct Verify {
     /// The signature, or a message that contains both data and signature
     signature: PathBuf,
     /// The signed file, or `-` for standard input. Default: the name of the
-    /// signature without its extension, if the data is not inside
+    /// signature without its extension. If the data is inside a file `.p7s`, it
+    /// must be the same as in that file
     file: Option<PathBuf>,
     /// Also trust the authorities in this file; can be repeated
     #[arg(long, value_name = "FILE")]
@@ -393,18 +394,13 @@ fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
     Ok(Exit::Success)
 }
 
-/// Checks a signature. A separate file is looked for only if it is needed.
+/// Checks a signature.
 fn check(args: &Verify, cx: &Context) -> Result<shared::Checked> {
     let trusted = whom_to_trust(&args.ca, &args.crl, cx)?;
     let signature = read(&args.signature)?;
     let Some(file) = &args.file else {
-        let read_signed = || {
-            let file = without_extension(&args.signature)
-                .filter(|file| file.is_file())
-                .context("name the signed file after the signature")?;
-            read(&file)
-        };
-        return shared::verify_or_read(&signature, read_signed, &trusted, args.old.choice());
+        let path = &args.signature;
+        return shared::verify_beside(path, &signature, &trusted, args.old.choice());
     };
     if is_stream(file) && is_stream(&args.signature) {
         bail!("only one of the two files can come from standard input");

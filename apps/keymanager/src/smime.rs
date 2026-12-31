@@ -178,6 +178,22 @@ impl Report {
             self.summary = format!("Signed by {name}, who is not the sender of the mail.");
         }
     }
+
+    /// Notes that the file which the signature seems to belong to is not what was
+    /// signed.
+    fn belongs_to_other_contents(&mut self, file: &Path) {
+        if self.outcome == Outcome::Invalid {
+            return;
+        }
+        self.outcome = Outcome::Invalid;
+        let file = file.file_name().unwrap_or_default().to_string_lossy();
+        self.summary = format!(
+            "NOT VALID: the message contains something else than the file {} next to it.",
+            printable(&file)
+        );
+        self.needs = Weak::NONE;
+        self.intact = false;
+    }
 }
 
 /// Why short RSA keys are refused, and what to do about it.
@@ -804,6 +820,49 @@ pub fn verify_or_read(
         }
         result => result,
     }
+}
+
+/// Like [`verify`], for a message in a file. What it does not contain is read from
+/// the file next to it, which has the same name without the extension.
+///
+/// If `x.p7s` does contain something, that has to be the same as in `x`. Otherwise
+/// the result would seem to be about `x`, although nobody signed that.
+pub fn verify_beside(
+    path: &Path,
+    data: &[u8],
+    trusted: &Trusted,
+    accepted: Weak,
+) -> Result<Checked> {
+    let beside = without_extension(path).filter(|file| file.is_file());
+    let read_file = |file: &Path| {
+        std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))
+    };
+    let read_signed = || {
+        let file = beside.as_deref();
+        read_file(file.context("name the signed file after the signature")?)
+    };
+    let mut checked = verify_or_read(data, read_signed, trusted, accepted)?;
+    let is_signature = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("p7s"));
+    if let (Some(contents), Some(file)) = (&checked.contents, beside.filter(|_| is_signature))
+        && !is_same_text(contents, &read_file(&file)?)
+    {
+        for report in &mut checked.reports {
+            report.belongs_to_other_contents(&file);
+        }
+    }
+    Ok(checked)
+}
+
+/// Whether two files are the same, except that lines of text may end differently.
+fn is_same_text(one: &[u8], other: &[u8]) -> bool {
+    fn lines(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+        data.split(|byte| *byte == b'\n')
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+    }
+    let is_text = |data: &[u8]| !data.contains(&0);
+    one == other || is_text(one) && is_text(other) && lines(one).eq(lines(other))
 }
 
 /// Like [`verify`]. `sender` is what the mail around an encrypted message says.

@@ -1178,3 +1178,44 @@ fn revocation_lists_of_the_system_authorities_count_for_servers() {
         assert_eq!(check("--crl good.crl").0, 0);
     }
 }
+
+#[test]
+fn a_signature_with_contents_is_compared_with_the_file_next_to_it() {
+    if !have_recent_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.issue("alice", "ML-DSA-65", SIGNING, "-days 30");
+    let sign = |output: &str| {
+        home.openssl(&format!(
+            "cms -sign -binary -nodetach -in letter -signer alice.pem -inkey alice.key \
+             -md sha512 -outform DER -out {output}"
+        ));
+    };
+    sign("letter.p7s");
+    sign("other.P7S");
+    sign("letter.p7m");
+    let verify = "smime verify --ca root.pem";
+    home.ok(&format!("{verify} letter.p7s"));
+    // Nothing is there to compare.
+    home.ok(&format!("{verify} other.P7S"));
+    // Another system may have changed the ends of the lines.
+    home.0.write("letter", "Dear Bob\r\n");
+    home.ok(&format!("{verify} letter.p7s"));
+
+    home.0.write("letter", "Dear Eve\n");
+    home.0.write("other", "Dear Bob");
+    for signature in ["letter.p7s", "other.P7S"] {
+        let output = home.run(&format!("--json {verify} {signature}"));
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let first = &report["data"]["signatures"][0];
+        let summary = first["summary"].as_str().unwrap();
+        assert!(summary.starts_with("NOT VALID: the message"), "{summary}");
+    }
+    let refused = home.fails(3, &format!("{verify} letter.p7s -o out"));
+    assert!(refused.contains("next to it"), "{refused}");
+    assert!(!home.0.path().join("out").exists());
+    // This extension says that the contents are inside.
+    home.ok(&format!("{verify} letter.p7m"));
+}
