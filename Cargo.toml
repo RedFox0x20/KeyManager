@@ -108,6 +108,7 @@ ml-kem = { version = "0.3", features = ["zeroize"] }
 # With its usual runtime: the feature `tokio` would also change the copy that the
 # window uses, which runs outside of tokio.
 zbus = "5.19"
+windows-permissions = "0.2.4"
 webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["aws-lc-rs", "std"] }
 
 [workspace.lints.rust]

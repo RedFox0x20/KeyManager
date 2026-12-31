@@ -13,3 +13,5 @@ pub mod terminal;
 pub mod tools;
 #[cfg(unix)]
 pub mod tty;
+#[cfg(windows)]
+pub mod windows;
