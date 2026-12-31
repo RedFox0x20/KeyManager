@@ -1,5 +1,9 @@
-//! An agent that holds unlocked keys and signs for other programs, and the
-//! setup of git to use it.
+//! An agent that holds unlocked keys and works with them for other programs.
+//!
+//! It speaks the protocols of `ssh-agent` and `gpg-agent`, asks for approval and
+//! passphrases, and forgets keys in time. It also uses OpenPGP cards, security keys
+//! and PKCS#11 tokens, and passes on the keys of other agents. The setup of git to
+//! sign with these keys is here too.
 #![deny(missing_docs)]
 
 mod access;

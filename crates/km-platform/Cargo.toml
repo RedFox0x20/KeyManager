@@ -1,6 +1,6 @@
 [package]
 name = "km-platform"
-description = "Operating system differences: private files, paths and external programs (part of Key Manager)"
+description = "Private files, paths, terminals, web requests and external programs on each operating system (part of Key Manager)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

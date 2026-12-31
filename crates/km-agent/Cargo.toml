@@ -1,6 +1,6 @@
 [package]
 name = "km-agent"
-description = "An agent that signs for other programs, and the setup of git (part of Key Manager)"
+description = "An agent that signs and decrypts for other programs with keys in files, on cards and security keys, and the setup of git (part of Key Manager)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

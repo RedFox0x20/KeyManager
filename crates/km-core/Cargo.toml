@@ -1,6 +1,6 @@
 [package]
 name = "km-core"
-description = "Algorithm catalogue and settings shared by every part of the application (part of Key Manager)"
+description = "Catalogue of algorithms, settings, activity log and stored files, shared by every part of the application (part of Key Manager)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

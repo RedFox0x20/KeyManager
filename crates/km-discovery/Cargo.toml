@@ -1,6 +1,6 @@
 [package]
 name = "km-discovery"
-description = "Finding the public keys of other people (part of Key Manager)"
+description = "Finding the public keys of other people, and remembering whom they belong to (part of Key Manager)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

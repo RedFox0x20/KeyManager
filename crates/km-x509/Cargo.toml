@@ -1,6 +1,6 @@
 [package]
 name = "km-x509"
-description = "X.509 certificates (part of Key Manager)"
+description = "X.509 certificates, S/MIME, timestamps, PKCS#12, ACME and the check of TLS servers (part of Key Manager)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

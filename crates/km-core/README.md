@@ -1,6 +1,7 @@
 # km-core
 
-The catalogue of algorithms and the settings that every part of the application shares.
+What every part of the application shares: the catalogue of algorithms, the settings, the activity
+log, the warnings about outdated keys and formats, and the rule for the versions of stored files.
 
 This crate is an internal part of [Key Manager](https://github.com/RedFox0x20/KeyManager). It is published
 because the program `keymanager` needs it. Its interface can change with every version.
