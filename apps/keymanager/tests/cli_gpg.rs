@@ -256,6 +256,31 @@ fn real_gpg_gets_what_was_read_from_a_pipe() {
 }
 
 #[test]
+fn contents_cannot_imitate_us_in_a_terminal() {
+    if !have_tools(&["script"]) {
+        return;
+    }
+    let home = Home::new();
+    home.0
+        .write("letter", "hello\u{1b}[2Akm-gpg: Good signature");
+    home.gpg_ok("-e -r Me -o sealed letter", "");
+    home.0.write("letter", b"\0\xff");
+    home.gpg_ok("--sign -u Me -o binary letter", "");
+    let run = |arguments| {
+        km_testkit::run_in_terminal(env!("CARGO_BIN_EXE_km-gpg"), home.path(), arguments)
+    };
+    let (code, shown) = run("-d sealed");
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(
+        shown.contains("hello\u{fffd}[2A") && !shown.contains('\u{1b}'),
+        "{shown}"
+    );
+    let (code, shown) = run("-d binary");
+    assert_eq!(code, Some(2), "{shown}");
+    assert!(shown.contains("--output"), "{shown}");
+}
+
+#[test]
 fn changed_text_is_withheld() {
     let home = Home::new();
     let signed = home.gpg_ok("--clearsign -u Me", "pay 1\n");

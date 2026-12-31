@@ -7,7 +7,9 @@ use super::{
 };
 use crate::cli::message::{Input, open};
 use crate::contacts::open_book;
-use crate::messages::{keys_for, printable, with_extension, write_file, write_stdout};
+use crate::messages::{
+    for_terminal, keys_for, printable, with_extension, write_file, write_stdout,
+};
 use anyhow::{Context as _, Result, anyhow, bail};
 use km_pgp::message::{self, Checked, Kind, MessageError, Recipient, Sealed, Verdict, detect};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart, StoreError};
@@ -16,7 +18,7 @@ use km_platform::paths::Paths;
 use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, IsTerminal as _, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use zeroize::Zeroizing;
@@ -135,6 +137,27 @@ impl Call<'_> {
         let mut output = Zeroizing::new(Vec::new());
         let result = write(&mut *output)?;
         write_stdout(&output)?;
+        Ok(result)
+    }
+
+    /// Like [`Self::write`], for contents that somebody else wrote. In a terminal,
+    /// they could imitate what this program says about them.
+    fn write_contents<T>(
+        &self,
+        access: Access,
+        write: impl FnOnce(&mut dyn Write) -> Result<T>,
+    ) -> Result<T> {
+        let has_file = matches!(&self.options.output, Some(output) if output != Path::new("-"));
+        if has_file || !io::stdout().is_terminal() {
+            return self.write(None, access, write);
+        }
+        let mut output = Zeroizing::new(Vec::new());
+        let result = write(&mut *output)?;
+        let text = for_terminal(&output).context(
+            "the contents are not text, so they are not shown here. Choose a file for them with \
+             --output",
+        )?;
+        write_stdout(text.as_bytes())?;
         Ok(result)
     }
 
@@ -354,7 +377,7 @@ impl Call<'_> {
         }
         let known = Known::load(self.paths)?;
         let result = opener(key, &sealed, self.options.batch, self.paths).and_then(|opener| {
-            self.write(None, Access::Private, |output| {
+            self.write_contents(Access::Private, |output| {
                 let mut output = output;
                 let checked = sealed.open(&[opener], &[], &known.keys, &mut output)?;
                 refuse_forged(&checked)?;
@@ -407,9 +430,7 @@ impl Call<'_> {
         }
         let code = known.report(self.options.status, &checked)?;
         if write && refuse_forged(&checked).is_ok() {
-            self.write(None, Access::Default, |output| {
-                Ok(output.write_all(&contents)?)
-            })?;
+            self.write_contents(Access::Default, |output| Ok(output.write_all(&contents)?))?;
         }
         Ok(ExitCode::from(code))
     }
