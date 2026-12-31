@@ -183,18 +183,27 @@ fn openssh_reads_the_values_that_we_write() {
     for (option, value) in [
         ("User", "#me"),
         ("User", "me #1"),
+        ("User", "="),
+        ("User", "=me"),
+        ("User", "'0"),
+        ("User", "it's #1"),
+        ("IdentityFile", "=/a"),
         ("IdentityFile", "/a b/it's #1"),
         ("ProxyCommand", "#a 'b c' #d"),
         ("ProxyCommand", "sh -c \"nc '%h' \\\"a  b\\\"\" #d"),
         ("RemoteCommand", "echo 'a  b' #c"),
     ] {
-        let mut document = Document::parse("Host a\n");
-        document.set("a", option, value).unwrap();
-        sandbox.write("config", document.to_string());
-        let shown = sandbox.run_ok("ssh", &["-G", "-F", "config", "a"], b"");
-        let shown = String::from_utf8(shown).unwrap();
-        let line = format!("{} {value}", option.to_lowercase());
-        assert!(shown.lines().any(|found| found == line), "{shown}");
+        // Also where only a comment is so far, which is a part of a command.
+        for before in ["", "OPTION #", "OPTION=#", "OPTION=x #c"] {
+            let before = before.replace("OPTION", option);
+            let mut document = Document::parse(&format!("Host a\n{before}\n"));
+            document.set("a", option, value).unwrap();
+            sandbox.write("config", document.to_string());
+            let shown = sandbox.run_ok("ssh", &["-G", "-F", "config", "a"], b"");
+            let shown = String::from_utf8(shown).unwrap();
+            let line = format!("{} {value}", option.to_lowercase());
+            assert!(shown.lines().any(|found| found == line), "{shown}");
+        }
     }
 }
 
