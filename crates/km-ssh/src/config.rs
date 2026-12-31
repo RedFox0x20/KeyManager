@@ -23,7 +23,8 @@ pub enum EditError {
     /// The option name is not a single word.
     #[error("`{0}` is not a valid option name")]
     InvalidOption(String),
-    /// The value is empty or contains a line break or quotation mark.
+    /// The value is empty, or contains a line break or a quotation mark. Commands may
+    /// contain quotes that are closed again, but cannot start with an equals sign.
     #[error("`{0}` is not a valid value")]
     InvalidValue(String),
     /// No section has this header.
@@ -234,17 +235,41 @@ fn check_option(option: &str) -> Result<(), EditError> {
     }
 }
 
+/// Whether a shell finds the end of all quotes in a command.
+fn has_closed_quotes(command: &str) -> bool {
+    let mut open = None;
+    let mut letters = command.chars();
+    while let Some(letter) = letters.next() {
+        match (open, letter) {
+            // The next letter has no meaning, except between single quotes.
+            (None | Some('"'), '\\') => {
+                letters.next();
+            }
+            (None, '"' | '\'') => open = Some(letter),
+            (Some(quote), _) if quote == letter => open = None,
+            _ => {}
+        }
+    }
+    open.is_none()
+}
+
 /// Rejects values that would change the meaning of other lines.
-fn check_value(value: &str) -> Result<(), EditError> {
-    if value.trim().is_empty() || value.contains(['\n', '\r', '\0', '"']) {
+fn check_value(option: &str, value: &str) -> Result<(), EditError> {
+    let has_bad_quotes =
+        value.contains('"') && !(is_command(option) && has_closed_quotes(value.trim()));
+    // OpenSSH skips it as a part of the separator, and quotes would not help.
+    let has_bad_start = is_command(option) && value.trim_start().starts_with('=');
+    let has_line_break = value.contains(['\n', '\r', '\0']);
+    if value.trim().is_empty() || has_line_break || has_bad_quotes || has_bad_start {
         Err(EditError::InvalidValue(value.to_owned()))
     } else {
         Ok(())
     }
 }
 
-/// Quotes a path with spaces or an apostrophe, and what would start a comment.
-/// Other options treat spaces as separators.
+/// Quotes a path with spaces or an apostrophe, and what would start a comment, belong
+/// to the separator or open quotes without an end. Other options treat spaces as
+/// separators.
 fn format_value(option: &str, value: &str) -> String {
     if is_command(option) {
         return value.to_owned();
@@ -258,7 +283,12 @@ fn format_value(option: &str, value: &str) -> String {
     .iter()
     .any(|name| name.eq_ignore_ascii_case(option));
     let needs_quotes = |c: char| c.is_whitespace() || c == '\'';
-    if (is_path && value.contains(needs_quotes)) || find_comment(value).is_some() {
+    let mut quotes = Quotes::default();
+    for letter in value.chars() {
+        quotes.toggle(letter);
+    }
+    let is_misread = value.starts_with('=') || quotes.is_open() || find_comment(value).is_some();
+    if (is_path && value.contains(needs_quotes)) || is_misread {
         format!("\"{value}\"")
     } else {
         value.to_owned()
@@ -381,7 +411,7 @@ impl Document {
         keep_others: bool,
     ) -> Result<(), EditError> {
         check_option(option)?;
-        check_value(value)?;
+        check_value(option, value)?;
         let section = self.require_host(host)?;
         let value = format_value(option, value.trim());
 
@@ -402,7 +432,13 @@ impl Document {
             if range.is_empty() {
                 // Before the line break and the space in front of a comment.
                 let end = line[..range.start].trim_end().len();
-                line.insert_str(end, &format!(" {value}"));
+                // A comment can follow the equals sign directly.
+                let space = if line[end..].starts_with('#') {
+                    " "
+                } else {
+                    ""
+                };
+                line.insert_str(end, &format!(" {value}{space}"));
             } else {
                 line.replace_range(range, &value);
             }
@@ -539,7 +575,7 @@ impl Document {
             return self.set(host, option, value);
         }
         check_option(option)?;
-        check_value(value)?;
+        check_value(option, value)?;
         let section = self.require_host(host)?;
         let line = format!(
             "{}{option} {}",
@@ -584,7 +620,7 @@ impl Document {
                     continue;
                 };
                 if let Some(value) = change(&section.scope, unquote(option, &line[range.clone()])) {
-                    check_value(&value)?;
+                    check_value(option, &value)?;
                     line.replace_range(range, &format_value(option, &value));
                     count += 1;
                 }
@@ -755,6 +791,80 @@ Match host x exec \"test -f /tmp/x\"
         let mut document = Document::parse(SAMPLE);
         edit(&mut document);
         document.to_string()
+    }
+
+    #[test]
+    fn every_value_is_read_back_as_it_was_set() {
+        let letters = ['a', '=', '\'', '#', ' ', '\\'];
+        let mut values = vec![String::new()];
+        for start in 0..1 + 6 + 36 {
+            let longer = letters.map(|letter| format!("{}{letter}", values[start]));
+            values.extend(longer);
+        }
+        // Quotes around the whole value mean the same as none.
+        values.retain(|value| {
+            let value = value.trim();
+            !(value.starts_with('\'') && value.ends_with('\'') && value.len() > 1)
+        });
+        for line in [
+            "",
+            "X",
+            "X=",
+            "X #",
+            "X=#",
+            "X = #c",
+            "X=b #c",
+            "X 'b'#",
+            "X \"b\" #c",
+        ] {
+            for option in ["User", "IdentityFile", "ProxyCommand"] {
+                let text = format!("Host a\n{}\nHost b\n  User c\n", line.replace('X', option));
+                for value in &values {
+                    let mut document = Document::parse(&text);
+                    if document.set("a", option, value).is_err() {
+                        let is_command = option == "ProxyCommand";
+                        let value = value.trim();
+                        assert!(value.is_empty() || is_command && value.starts_with('='));
+                        assert_eq!(document.to_string(), text);
+                        continue;
+                    }
+                    let read = Document::parse(&document.to_string());
+                    let found = read.host("a").unwrap();
+                    let context = format!("`{value}` in `{line}`: {document}");
+                    assert_eq!(found.get(option), Some(value.trim()), "{context}");
+                    assert_eq!(read.host("b").unwrap().get("User"), Some("c"), "{context}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn commands_may_have_quotes_that_are_closed() {
+        let set = |option: &str, value: &str| {
+            let mut document = Document::parse("Host a\n");
+            document.set("a", option, value)?;
+            Ok(document.host("a").unwrap().get(option).unwrap().to_owned())
+        };
+        for command in [
+            r#"ssh -W "[%h]:%p" gate"#,
+            r#"sh -c "echo \"a b\" 'c'""#,
+            r#"echo "it's" '"' \""#,
+        ] {
+            for option in ["ProxyCommand", "localcommand"] {
+                assert_eq!(set(option, command).as_deref(), Ok(command));
+            }
+            let expected = EditError::InvalidValue(command.to_owned());
+            assert_eq!(set("User", command), Err(expected));
+        }
+        for command in [
+            r#"echo "a"#,
+            r#"echo "a\""#,
+            r#"echo '"'""#,
+            "echo \"a\nb\"",
+        ] {
+            let expected = EditError::InvalidValue(command.to_owned());
+            assert_eq!(set("ProxyCommand", command), Err(expected));
+        }
     }
 
     #[test]

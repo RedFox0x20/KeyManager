@@ -6,6 +6,7 @@
 //! use the very same connection.
 
 use crate::session::{Accepted, Client, Outcome, SessionError, TestReport};
+use km_platform::fs::private_temp_dir;
 use km_platform::tools::background_command;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
@@ -192,8 +193,7 @@ impl Login {
         }
         // Windows cannot share a connection, so each script gets its own there.
         let directory = if cfg!(unix) {
-            let directory = tempfile::Builder::new().prefix("km-").tempdir()?;
-            Some(directory)
+            Some(private_temp_dir("km-")?)
         } else {
             None
         };

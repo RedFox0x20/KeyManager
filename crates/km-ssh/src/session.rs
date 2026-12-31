@@ -6,7 +6,7 @@ use km_platform::tools::background_command;
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Adds the key on standard input to the account's authorized keys once.
 ///
@@ -61,6 +61,28 @@ fn explanation(messages: &str) -> String {
 pub struct Client {
     config: Option<PathBuf>,
     port: Option<u16>,
+}
+
+/// Asks OpenSSH which settings it would use, with the arguments for a connection. The
+/// error is for the user.
+pub(crate) fn effective_settings(arguments: Vec<OsString>) -> Result<String, String> {
+    let output = background_command("ssh")
+        .arg("-G")
+        .args(arguments)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| SessionError::Start(error).to_string())?;
+    if !output.status.success() {
+        let messages = String::from_utf8_lossy(&output.stderr);
+        let lines = messages.lines().map(str::trim);
+        let lines: Vec<_> = lines.filter(|line| !line.is_empty()).collect();
+        return Err(if lines.is_empty() {
+            format!("ssh failed ({})", output.status)
+        } else {
+            lines.join("; ")
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 impl Client {
@@ -170,6 +192,39 @@ pub enum Outcome {
     Unreachable,
 }
 
+/// Why OpenSSH does not accept the key of a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostKeyIssue {
+    /// OpenSSH does not know the server yet.
+    New,
+    /// It knows the server with another key. Either somebody replaced the key, or
+    /// this is another server.
+    Changed,
+    /// The key was revoked, so nobody should use it any more.
+    Revoked,
+    /// The problem is not with this server, but with one on the way to it.
+    OnTheWay,
+}
+
+impl HostKeyIssue {
+    /// Finds the reason in the messages of a connection that failed because of it.
+    fn parse(log: &str) -> Self {
+        // This connection breaks after the one through which it goes. OpenSSH does
+        // not know an address then.
+        let after = log.rsplit("Host key verification failed").next();
+        if after.is_some_and(|text| text.contains("UNKNOWN port 65535")) {
+            Self::OnTheWay
+        } else if log.contains("REVOKED HOST KEY DETECTED") || log.contains(" revoked by file ") {
+            Self::Revoked
+        } else if log.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+            Self::Changed
+        } else {
+            // OpenSSH says nothing about it when it may not ask.
+            Self::New
+        }
+    }
+}
+
 /// What a connection test found out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestReport {
@@ -181,6 +236,12 @@ pub struct TestReport {
     pub messages: String,
     /// What the server accepts from keys.
     pub accepted: Accepted,
+    /// More about [`Outcome::HostKeyProblem`]. For a changed key, see
+    /// [`Client::known_host`].
+    pub host_key_issue: Option<HostKeyIssue>,
+    /// SHA-256 fingerprint of the key that the server has, or the last one on the
+    /// way to it.
+    pub host_key: Option<String>,
 }
 
 /// The kinds of signatures that a server accepts from keys. Many servers tell, and
@@ -265,6 +326,13 @@ impl TestReport {
                 .collect::<Vec<_>>()
                 .join("\n"),
             accepted: Accepted::parse(log),
+            host_key_issue: (outcome == Outcome::HostKeyProblem).then(|| HostKeyIssue::parse(log)),
+            host_key: log
+                .lines()
+                .filter_map(|line| line.strip_prefix("debug1: Server host "))
+                .next_back()
+                .and_then(|line| line.split_whitespace().find(|w| w.starts_with("SHA256:")))
+                .map(str::to_owned),
         }
     }
 }
@@ -273,7 +341,7 @@ impl TestReport {
 mod tests {
     use super::*;
     #[cfg(unix)]
-    use std::{io::Write as _, process::Stdio};
+    use std::io::Write as _;
 
     #[test]
     fn connect_rejects_a_host_that_looks_like_an_option() {

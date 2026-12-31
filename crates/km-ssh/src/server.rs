@@ -7,7 +7,7 @@
 use crate::config::nix_string;
 use crate::login::Login;
 use crate::session::{SessionError, is_complete};
-use crate::way_back::has_key;
+use crate::way_back::{has_key, options_for};
 use ssh_key::PublicKey;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -32,10 +32,27 @@ const EXAMINE: &str = "echo keymanager-user; id -un; echo keymanager-home; echo 
     echo keymanager-end";
 
 /// Prints the lines with a key from the files whose names follow the encoded
-/// key on standard input.
+/// key on standard input, each file after its name.
+///
+/// Files that exist but cannot be read are named too. If a folder on the way is
+/// closed to us, nobody can tell whether the file exists, so that counts as well.
 const SEARCH: &str = "LC_ALL=C; export LC_ALL; read -r key && [ -n \"$key\" ] || exit 4; \
-    while IFS= read -r f; do if [ -r \"$f\" ]; then grep -hF -- \"$key\" \"$f\"; fi; done; \
-    echo keymanager-end";
+    while IFS= read -r f; do if [ -r \"$f\" ]; then echo \"keymanager-list $f\"; \
+    grep -hF -- \"$key\" \"$f\"; [ $? -le 1 ] || echo \"keymanager-unreadable $f\"; else \
+    d=$f; while [ ! -e \"$d\" ] && [ ! -L \"$d\" ]; do d=$(dirname -- \"$d\"); done; \
+    if [ \"$d\" = \"$f\" ] || [ ! -x \"$d\" ]; then echo \"keymanager-unreadable $f\"; fi; \
+    fi; done; echo keymanager-end";
+
+/// Whether the lists of a server have a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Listed {
+    /// These files have it, also if it may only sign certificates there.
+    In(Vec<String>),
+    /// All lists could be read, and none has it.
+    Nowhere,
+    /// Some list could not be read, so nobody knows.
+    Unknown,
+}
 
 /// An account into which keys can log in, on this computer or another one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +67,10 @@ pub struct Account {
     reads_own_list: bool,
     /// The files that the server reads, with full paths.
     lists: Vec<String>,
+    /// Files that it reads for some accounts, and maybe for this one.
+    possible: Vec<String>,
+    /// Names of lists that have a part that we cannot fill in.
+    unknown_names: Vec<String>,
 }
 
 /// The words of a line in the settings, in which quotes may group letters.
@@ -99,6 +120,16 @@ fn expand(pattern: &str, home: &str, user: &str) -> String {
     }
 }
 
+/// Whether [`expand`] leaves a placeholder in this name.
+fn has_unknown_placeholder(pattern: &str) -> bool {
+    let known = ["%%", "%h", "%u"];
+    let rest = known.iter().fold(pattern.to_owned(), |rest, name| {
+        // Something stays between the parts, so that no new placeholder appears.
+        rest.replace(name, "/")
+    });
+    rest.contains('%')
+}
+
 impl Account {
     /// Works out which lists the server reads for an account. `own_list` is
     /// where the list in the home directory really is.
@@ -110,7 +141,8 @@ impl Account {
         };
         let mut general = None;
         let mut in_section = false;
-        let mut own_in_section = false;
+        let mut possible = Vec::new();
+        let mut unknown_names = Vec::new();
         for line in settings.lines() {
             let words = words(line);
             let Some((name, values)) = words.split_first() else {
@@ -121,21 +153,31 @@ impl Account {
             } else if name.eq_ignore_ascii_case("AuthorizedKeysFile") {
                 let lists = expand_all(values);
                 if in_section {
-                    // Whether it applies is not known, so assume the best.
-                    own_in_section |= lists.contains(&own);
-                } else {
+                    // Whether it applies is not known.
+                    possible.extend(lists);
+                } else if general.is_none() {
                     // The first value counts.
-                    general.get_or_insert(lists);
+                    general = Some(lists);
+                    unknown_names = values
+                        .iter()
+                        .filter(|name| has_unknown_placeholder(name))
+                        .cloned()
+                        .collect();
                 }
             }
         }
         let lists = general.unwrap_or_else(|| expand_all(&USUAL_LISTS.map(str::to_owned)));
+        // Assumes the best about the sections.
+        let reads_own_list = lists.contains(&own) || possible.contains(&own);
+        possible.retain(|list| !lists.contains(list));
         Self {
             user: user.to_owned(),
             is_nixos,
             is_in_nix_store: own_list.starts_with(NIX_STORE),
-            reads_own_list: own_in_section || lists.contains(&own),
+            reads_own_list,
             lists,
+            possible,
+            unknown_names,
         }
     }
 
@@ -259,7 +301,9 @@ impl Login {
         Ok(parse(&self.run(EXAMINE, "")?.output))
     }
 
-    /// Whether one of the lists that the server reads has the key already.
+    /// Whether one of the lists that the server reads has the key already. This is
+    /// also false when a list could not be read; see [`Self::listed`] for a key that
+    /// has to be gone.
     ///
     /// # Errors
     /// As for [`Self::account`].
@@ -267,16 +311,72 @@ impl Login {
         let Ok(key) = PublicKey::from_openssh(public_key.trim()) else {
             return Ok(false);
         };
-        let encoded = crate::authorized_keys::blob(public_key);
-        let input = format!("{encoded}\n{}\n", account.lists.join("\n"));
-        let output = self.run(SEARCH, &input)?.output;
+        let output = self.search(&account.lists, public_key)?;
         Ok(finds(&output, &key))
+    }
+
+    /// Finds out which lists of the server have a key, also those that it may read
+    /// only for other accounts.
+    ///
+    /// # Errors
+    /// As for [`Self::account`].
+    pub fn listed(&self, account: &Account, public_key: &str) -> Result<Listed, SessionError> {
+        let files = [account.lists.as_slice(), &account.possible].concat();
+        Ok(listed(
+            &self.search(&files, public_key)?,
+            account,
+            public_key,
+        ))
+    }
+
+    fn search(&self, files: &[String], public_key: &str) -> Result<String, SessionError> {
+        let encoded = crate::authorized_keys::blob(public_key);
+        let mut input = format!("{encoded}\n");
+        for file in files {
+            input.push_str(file);
+            input.push('\n');
+        }
+        Ok(self.run(SEARCH, &input)?.output)
     }
 }
 
 /// Whether [`SEARCH`] found a line that lets the key log in.
 fn finds(output: &str, key: &PublicKey) -> bool {
     is_complete(output) && output.lines().any(|line| has_key(line, key))
+}
+
+/// Understands what [`SEARCH`] printed about all files of an account. Whatever is
+/// not clear makes the result unknown, unless the key was found anyway.
+fn listed(output: &str, account: &Account, public_key: &str) -> Listed {
+    let Ok(key) = PublicKey::from_openssh(public_key.trim()) else {
+        return Listed::Unknown;
+    };
+    let mut is_clear = is_complete(output) && account.unknown_names.is_empty();
+    let mut found: Vec<String> = Vec::new();
+    let mut current = None;
+    for line in output.lines() {
+        if let Some(file) = line.strip_prefix("keymanager-list ") {
+            current = Some(file);
+        } else if let Some(file) = line.strip_prefix("keymanager-unreadable ") {
+            // Lists of other accounts are usually closed to this one.
+            is_clear &= account.possible.iter().any(|possible| possible == file);
+        } else if line == "keymanager-end" {
+            current = None;
+        } else if let Some(file) = current {
+            if options_for(line, &key).is_some() {
+                found.push(file.to_owned());
+            } else if !line.trim_start().starts_with('#') {
+                // Such as a note of `grep` that the file has unusual contents.
+                is_clear = false;
+            }
+        }
+    }
+    found.dedup();
+    match (found.is_empty(), is_clear) {
+        (false, _) => Listed::In(found),
+        (true, true) => Listed::Nowhere,
+        (true, false) => Listed::Unknown,
+    }
 }
 
 #[cfg(test)]
@@ -325,6 +425,82 @@ mod tests {
         assert!(search("no-pty "));
         assert!(!search("cert-authority "));
         assert!(!search("# "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_is_gone_only_if_every_list_could_be_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).display().to_string();
+        let make = || crate::key::generate(km_core::algorithm::SshAlgorithm::Ed25519, "", None);
+        let (key, other) = (make().unwrap(), make().unwrap());
+        let [line, other] = [key, other].map(|key| key.public_key().to_openssh().unwrap());
+        let settings = format!(
+            "AuthorizedKeysFile {} {}\nMatch User git\nAuthorizedKeysFile {}\n",
+            path("first"),
+            path("closed/second"),
+            path("git")
+        );
+        let search = |settings: &str| {
+            let account = account(settings);
+            let files = [account.lists.as_slice(), &account.possible].concat();
+            let mut child = std::process::Command::new("sh")
+                .args(["-c", SEARCH])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let encoded = crate::authorized_keys::blob(&line);
+            let input = format!("{encoded}\n{}\n", files.join("\n"));
+            let mut stdin = child.stdin.take().unwrap();
+            std::io::Write::write_all(&mut stdin, input.as_bytes()).unwrap();
+            drop(stdin);
+            let output = child.wait_with_output().unwrap().stdout;
+            let output = String::from_utf8_lossy(&output).into_owned();
+            // An answer that was cut off says nothing.
+            let cut = output.replace("keymanager-end", "");
+            assert_ne!(listed(&cut, &account, &line), Listed::Nowhere);
+            listed(&output, &account, &line)
+        };
+        assert_eq!(search(&settings), Listed::Nowhere);
+        std::fs::write(path("first"), format!("{other}\n# {line}\n")).unwrap();
+        assert_eq!(search(&settings), Listed::Nowhere);
+        // We do not know the number of the user.
+        let numbered = format!("AuthorizedKeysFile {} /keys/%U\n", path("first"));
+        assert_eq!(search(&numbered), Listed::Unknown);
+
+        for text in [
+            format!("no-pty\t{line}\n"),
+            format!("cert-authority {line}\n"),
+        ] {
+            for name in ["first", "git"] {
+                let before = std::fs::read(path(name)).unwrap_or_default();
+                std::fs::write(path(name), &text).unwrap();
+                assert_eq!(search(&settings), Listed::In(vec![path(name)]), "{text}");
+                std::fs::write(path(name), before).unwrap();
+            }
+        }
+
+        // An administrator can read everything.
+        let folder = dir.path().join("closed");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(path("closed/second"), &line).unwrap();
+        let allow = |path: String, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(path("closed/second"), 0o000);
+        if std::fs::read(path("closed/second")).is_ok() {
+            return;
+        }
+        assert_eq!(search(&settings), Listed::Unknown);
+        allow(path("closed"), 0o600);
+        assert_eq!(search(&settings), Listed::Unknown);
+        allow(path("closed"), 0o700);
+        std::fs::remove_file(path("closed/second")).unwrap();
+        // Lists of others are usually closed.
+        allow(path("git"), 0o000);
+        assert_eq!(search(&settings), Listed::Nowhere);
     }
 
     #[test]

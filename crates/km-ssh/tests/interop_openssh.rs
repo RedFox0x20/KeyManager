@@ -6,7 +6,7 @@
 use km_core::algorithm::SshAlgorithm;
 use km_ssh::config::Document;
 use km_ssh::key::{KeyError, generate};
-use km_ssh::signature::{FILE_NAMESPACE, sign, verify};
+use km_ssh::signature::{FILE_NAMESPACE, SignatureError, sign, verify};
 use km_ssh::store::{KeyStore, PrivatePart, StoreError};
 use km_testkit::{Sandbox, have_recent_tools, have_tools};
 use secrecy::SecretString;
@@ -145,6 +145,36 @@ fn we_read_openssh_keys_and_verify_their_signatures() {
 }
 
 #[test]
+fn signature_by_a_certificate_is_not_called_wrong() {
+    if !have_recent_tools(&["ssh-keygen"]) {
+        return;
+    }
+    for &algorithm in SshAlgorithm::ALL {
+        let sandbox = Sandbox::new();
+        let (name, bits) = keygen_type(algorithm);
+        let bits = bits.map_or_else(String::new, |bits| format!(" -b {bits}"));
+        sandbox.write("message", MESSAGE);
+        for args in [
+            "-q -t ed25519 -f ca",
+            &format!("-q -t {name}{bits} -f id"),
+            "-q -s ca -I me -n me id.pub",
+            "-Y sign -n file -f id-cert.pub message",
+        ] {
+            let args: Vec<_> = args.split(' ').collect();
+            let args = match args[..] {
+                ["-q", "-t", ..] => [&args[..], &["-N", ""]].concat(),
+                _ => args,
+            };
+            sandbox.run_ok("ssh-keygen", &args, b"");
+        }
+        let signature = std::fs::read(sandbox.path().join("message.sig")).unwrap();
+        let error = verify(&signature, FILE_NAMESPACE, MESSAGE).unwrap_err();
+        let is_certificate = matches!(error, SignatureError::Certificate);
+        assert!(is_certificate, "{algorithm}: {error}");
+    }
+}
+
+#[test]
 fn openssh_reads_the_values_that_we_write() {
     if !have_tools(&["ssh"]) {
         return;
@@ -153,17 +183,27 @@ fn openssh_reads_the_values_that_we_write() {
     for (option, value) in [
         ("User", "#me"),
         ("User", "me #1"),
+        ("User", "="),
+        ("User", "=me"),
+        ("User", "'0"),
+        ("User", "it's #1"),
+        ("IdentityFile", "=/a"),
         ("IdentityFile", "/a b/it's #1"),
         ("ProxyCommand", "#a 'b c' #d"),
+        ("ProxyCommand", "sh -c \"nc '%h' \\\"a  b\\\"\" #d"),
         ("RemoteCommand", "echo 'a  b' #c"),
     ] {
-        let mut document = Document::parse("Host a\n");
-        document.set("a", option, value).unwrap();
-        sandbox.write("config", document.to_string());
-        let shown = sandbox.run_ok("ssh", &["-G", "-F", "config", "a"], b"");
-        let shown = String::from_utf8(shown).unwrap();
-        let line = format!("{} {value}", option.to_lowercase());
-        assert!(shown.lines().any(|found| found == line), "{shown}");
+        // Also where only a comment is so far, which is a part of a command.
+        for before in ["", "OPTION #", "OPTION=#", "OPTION=x #c"] {
+            let before = before.replace("OPTION", option);
+            let mut document = Document::parse(&format!("Host a\n{before}\n"));
+            document.set("a", option, value).unwrap();
+            sandbox.write("config", document.to_string());
+            let shown = sandbox.run_ok("ssh", &["-G", "-F", "config", "a"], b"");
+            let shown = String::from_utf8(shown).unwrap();
+            let line = format!("{} {value}", option.to_lowercase());
+            assert!(shown.lines().any(|found| found == line), "{shown}");
+        }
     }
 }
 

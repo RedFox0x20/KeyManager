@@ -9,6 +9,7 @@ pub mod config_file;
 pub mod config_tree;
 pub mod health;
 pub mod key;
+pub mod known_hosts;
 pub mod login;
 pub mod rotation;
 pub mod server;

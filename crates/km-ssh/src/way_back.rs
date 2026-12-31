@@ -123,18 +123,31 @@ impl Login {
 /// Whether a line of a list of keys lets this key log in, with or without
 /// options. An authority signs certificates, but cannot log in itself.
 pub(crate) fn has_key(line: &str, key: &PublicKey) -> bool {
+    options_for(line, key).is_some_and(|options| !is_authority(options))
+}
+
+/// The options in front of this key, or `None` if the line is about something
+/// else. Without options, the text is empty.
+///
+/// Like OpenSSH, this allows any number of spaces and tabs between the parts.
+pub(crate) fn options_for<'a>(line: &'a str, key: &PublicKey) -> Option<&'a str> {
     let line = line.trim();
     if line.starts_with('#') {
-        return false;
+        return None;
     }
     let is_key = |text: &str| {
-        PublicKey::from_openssh(text.trim()).is_ok_and(|found| found.key_data() == key.key_data())
+        let mut words = text.split_whitespace();
+        let (Some(kind), Some(data)) = (words.next(), words.next()) else {
+            return false;
+        };
+        PublicKey::from_openssh(&format!("{kind} {data}"))
+            .is_ok_and(|found| found.key_data() == key.key_data())
     };
-    is_key(line)
-        || end_of_options(line).is_some_and(|end| {
-            let (options, rest) = line.split_at(end);
-            !is_authority(options) && is_key(rest)
-        })
+    if is_key(line) {
+        return Some("");
+    }
+    let (options, rest) = line.split_at(end_of_options(line)?);
+    is_key(rest).then_some(options)
 }
 
 /// Adds a public key to a list of authorized keys on this computer. Returns
@@ -245,6 +258,21 @@ mod tests {
         // A line that is switched off does not count.
         std::fs::write(&list, format!("# {key}\n")).unwrap();
         assert!(authorize(&list, &key).unwrap());
+    }
+
+    #[test]
+    fn key_is_found_whatever_the_space_between_its_parts() {
+        let text = public_key("a");
+        let key = PublicKey::from_openssh(&text).unwrap();
+        for space in [" ", "  ", "\t", " \t "] {
+            let line = text.replace(' ', space);
+            for options in ["", "no-pty", "command=\"echo a  b\",no-pty"] {
+                let line = format!("{space}{options}{space}{line}{space}");
+                assert!(has_key(&line, &key), "{line:?}");
+            }
+            assert!(!has_key(&format!("cert-authority{space}{line}"), &key));
+            assert!(!has_key(&format!("#{space}{line}"), &key));
+        }
     }
 
     #[test]
