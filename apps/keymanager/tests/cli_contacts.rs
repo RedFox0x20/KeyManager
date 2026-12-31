@@ -181,6 +181,47 @@ fn ssh_keys_of_an_account_can_be_trusted_for_signatures() {
 }
 
 #[test]
+fn removing_somebody_says_that_git_still_accepts_the_key() {
+    let home = Home::new();
+    let remove = || {
+        let output = home.run(&["contacts", "remove", "Anna", "--yes"]);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let other = Home::new();
+    other.ok(&["ssh", "generate", "id", "--no-passphrase"]);
+    let public = std::fs::read(other.0.path().join("ssh/id.pub")).unwrap();
+    home.write("key.pub", &public);
+    let add = || {
+        home.ok(&["contacts", "add", "Anna", "--address", "anna@example.org"]);
+        home.ok(&["contacts", "import", "Anna", "key.pub"]);
+    };
+    add();
+    let message = remove();
+    assert!(!message.contains("WARNING"), "{message}");
+    add();
+    home.ok(&["contacts", "trust", "Anna", "--allow-signing", "--yes"]);
+    let message = remove();
+    assert!(message.contains("git still accepts this key"), "{message}");
+    assert!(message.contains("allowed_signers"), "{message}");
+
+    // The list that git reads can be another one.
+    if !km_testkit::have_tools(&["git"]) {
+        return;
+    }
+    std::fs::remove_file(home.0.path().join("ssh/allowed_signers")).unwrap();
+    std::fs::create_dir_all(home.0.path().join("config")).unwrap();
+    home.write(
+        "config/gitconfig",
+        "[gpg \"ssh\"]\n\tallowedSignersFile = ~/mine\n",
+    );
+    home.write("mine", [&b"anna@example.org "[..], &public].concat());
+    add();
+    let message = remove();
+    assert!(message.contains("mine"), "{message}");
+}
+
+#[test]
 fn only_own_keys_are_published_and_only_after_confirmation() {
     let home = Home::new();
     let (server, requests) = serve(String::new());

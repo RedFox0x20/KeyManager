@@ -17,10 +17,12 @@ use km_files::{PrivatePart, identities};
 use km_pgp::certificate::{self, Certificate};
 use km_pgp::info::{Status, now};
 use km_pgp::store::{KeyEntry, KeyStore};
-use km_platform::fs::lock;
+use km_platform::fs::{is_same_file, lock};
 use km_platform::paths::Paths;
+use km_platform::tools::background_command;
 use km_ssh::key::{PublicInfo, describe_public};
 use std::path::PathBuf;
+use std::process::Stdio;
 
 /// The list of people.
 pub fn book_file(paths: &Paths) -> PathBuf {
@@ -361,6 +363,48 @@ pub fn is_allowed_signer(paths: &Paths, key: &ContactKey) -> bool {
             .filter(|line| !line.trim_start().starts_with('#'))
             .any(|line| line.split_whitespace().any(|word| word == data))
     })
+}
+
+/// The lists because of which git still accepts one of these keys, whatever the user
+/// thinks of it: the usual one, and the one that git is set up to read.
+pub fn accepting_lists(paths: &Paths, keys: &[ContactKey]) -> Vec<PathBuf> {
+    let is_wanted = |line: &str| {
+        let mut data = keys
+            .iter()
+            .filter_map(|key| key.public_key.as_deref()?.split_whitespace().nth(1));
+        !line.trim_start().starts_with('#')
+            && data.any(|data| line.split_whitespace().any(|word| word == data))
+    };
+    if !keys.iter().any(|key| key.kind == Kind::Ssh) {
+        return Vec::new();
+    }
+    let usual = allowed_signers_file(paths);
+    let other = list_of_git(paths).filter(|other| !is_same_file(other, &usual));
+    let lists = std::iter::once(usual).chain(other);
+    lists
+        .filter(|list| {
+            let text = std::fs::read(list).unwrap_or_default();
+            String::from_utf8_lossy(&text).lines().any(is_wanted)
+        })
+        .collect()
+}
+
+/// The list of allowed signers in the user's configuration of git.
+fn list_of_git(paths: &Paths) -> Option<PathBuf> {
+    let mut command = background_command("git");
+    if let Some(config) = paths.git_config() {
+        command.env("GIT_CONFIG_GLOBAL", config);
+    }
+    let option = "gpg.ssh.allowedSignersFile";
+    let output = command
+        .args(["config", "--global", "--includes", "--type=path", "--get"])
+        .arg(option)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let path = String::from_utf8(output.stdout).ok()?;
+    let path = path.trim_end_matches('\n');
+    (output.status.success() && !path.is_empty()).then(|| path.into())
 }
 
 /// Lets git and `ssh-keygen` accept signatures by a verified SSH key.
