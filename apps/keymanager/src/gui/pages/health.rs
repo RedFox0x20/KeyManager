@@ -1,12 +1,13 @@
 //! The state of all keys, and replacing old SSH keys.
 
 use super::hosts::in_terminal;
-use super::{Page, Shared, finish_work};
+use super::{Page, Shared};
 use crate::activity::record;
 use crate::gui::commands::Intent;
+use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::{Tone, tone_colors};
 use crate::gui::widgets::{
-    NewPassphrase, algorithm_label, algorithm_warning, buttons, callout, card, description, dialog,
+    NewPassphrase, algorithm_label, algorithm_warning, buttons, callout, card, description,
     field_width, item_title, labelled, loaded, page_header, primary_button, section_gap,
     strength_badge, text_field,
 };
@@ -47,14 +48,13 @@ struct Form {
 #[derive(Default)]
 pub struct Health {
     state: Option<Task<Result<State, String>>>,
-    form: Option<Form>,
+    dialogs: Dialogs<Form>,
     /// A host to add, for each old key.
     hosts: BTreeMap<String, String>,
     /// Old keys that no server accepts, as the user says.
     used_nowhere: BTreeSet<String>,
     /// Old keys whose unresolved parts the user has checked.
     checked: BTreeSet<String>,
-    work: Option<Work>,
     /// Whether to ask which key to replace, once the keys are loaded.
     replaces: bool,
 }
@@ -105,6 +105,13 @@ impl Health {
         self.state = None;
     }
 
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        if self.dialogs.collect(&mut shared.notices) {
+            self.state = None;
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
         page_header(
             ui,
@@ -118,7 +125,7 @@ impl Health {
             let focus = |event: &egui::Event| matches!(event, egui::Event::WindowFocused(true));
             input.events.iter().any(focus)
         });
-        if finish_work(&mut self.work, shared) || returned {
+        if returned {
             self.state = None;
         }
         // Taken out, so that the parts below can change the rest.
@@ -192,9 +199,9 @@ impl Health {
     fn actions(&mut self, ui: &mut Ui, finding: &Finding, state: &State, shared: &mut Shared) {
         if let Some(fix) = &finding.fix {
             let button = egui::Button::new(format!("{}  {}", icon::WRENCH, fix.label()));
-            if ui.add_enabled(self.work.is_none(), button).clicked() {
+            if ui.add_enabled(!self.dialogs.is_working(), button).clicked() {
                 let (fix, paths) = (fix.clone(), shared.paths.clone());
-                self.work = Some(Task::spawn(ui.ctx(), move || {
+                self.dialogs.run(Task::action(ui.ctx(), move || {
                     fix.apply(&paths)
                         .map(|()| "Done.".to_owned())
                         .map_err(|error| format!("{error:#}"))
@@ -207,7 +214,8 @@ impl Health {
         if is_replaceable {
             let button = format!("{}  Replace key", icon::ARROWS_LEFT_RIGHT);
             if ui.button(button).clicked() {
-                self.form = Some(Form::new(&finding.subject, state, shared));
+                self.dialogs
+                    .open(Form::new(&finding.subject, state, shared));
             }
         }
         let page = page_of(finding.area);
@@ -242,12 +250,12 @@ impl Health {
             description(ui, "You have no SSH key that could be replaced.");
         } else if let Some(first) = first {
             let button = format!("{}  Replace a key", icon::ARROWS_LEFT_RIGHT);
-            let ready = self.work.is_none();
+            let ready = !self.dialogs.is_working();
             if primary_button(ui, button, ready) || (requested && ready) {
-                self.form = Some(Form::new(&first.name, state, shared));
+                self.dialogs.open(Form::new(&first.name, state, shared));
             }
         }
-        if self.work.is_some() {
+        if self.dialogs.is_working() {
             ui.spinner();
         }
     }
@@ -295,7 +303,7 @@ impl Health {
             let button = format!("{}  Continue in a terminal", icon::TERMINAL_WINDOW);
             let hint = "Asks before each step, and connects to a server only after that";
             let has_work = unused || !rotation.hosts.is_empty();
-            let ready = self.work.is_none() && has_work && shared.may_open_windows;
+            let ready = !self.dialogs.is_working() && has_work && shared.may_open_windows;
             let button = egui::Button::new(button);
             if ui.add_enabled(ready, button).on_hover_text(hint).clicked() {
                 let mut arguments = vec!["keys", "rotate", "--wait"];
@@ -318,7 +326,7 @@ impl Health {
         let entry = self.hosts.entry(rotation.old.clone()).or_default();
         text_field(ui, caption, entry, "me@server.example.org");
         let host = entry.trim().to_owned();
-        let ready = check_host_name(&host).is_ok() && self.work.is_none();
+        let ready = check_host_name(&host).is_ok() && !self.dialogs.is_working();
         if ui
             .add_enabled(ready, egui::Button::new("Add host"))
             .clicked()
@@ -332,7 +340,7 @@ impl Health {
     fn change(&mut self, ui: &Ui, shared: &Shared, rotation: &Rotation, host: Option<String>) {
         let paths = shared.paths.clone();
         let old = rotation.old.clone();
-        self.work = Some(Task::spawn(ui.ctx(), move || {
+        self.dialogs.run(Task::action(ui.ctx(), move || {
             let rotations = Rotations::new(paths.ssh_rotations());
             let result = if let Some(host) = host {
                 rotations
@@ -349,32 +357,21 @@ impl Health {
     }
 
     fn dialog(&mut self, ui: &Ui, state: &State, shared: &Shared) {
-        let Some(form) = &mut self.form else { return };
-        let (dismissed, (cancel, submit)) = dialog(ui.ctx(), "rotate-key", 440.0, |ui| {
-            form.show(ui, state);
-            let problem = form.problem();
-            if let Some(problem) = &problem {
-                description(ui, problem);
-            }
-            buttons(ui, "Start", problem.is_none())
-        });
-        if submit {
-            let paths = shared.paths.clone();
-            let old = form.old.clone();
-            let successor = form.successor();
-            self.work = Some(Task::spawn(ui.ctx(), move || {
-                start(&paths, &old, &successor)
-                    .map(|rotation| match rotation.hosts.len() {
-                        0 => format!("{} is ready.", rotation.new),
-                        1 => format!("{} is ready. One host uses {old}.", rotation.new),
-                        count => format!("{} is ready. {count} hosts use {old}.", rotation.new),
-                    })
-                    .map_err(|error| format!("{error:#}"))
-            }));
-        }
-        if submit || cancel || dismissed {
-            self.form = None;
-        }
+        self.dialogs
+            .show(ui.ctx(), "rotate-key", 440.0, |ui, form| {
+                form.show(ui, state);
+                let problem = form.problem();
+                if let Some(problem) = &problem
+                    && ui.is_enabled()
+                {
+                    description(ui, problem);
+                }
+                match buttons(ui, "Start", problem.is_none()) {
+                    (true, _) => Action::Close,
+                    (_, true) => Action::Run(form.start(ui, &shared.paths)),
+                    _ => Action::None,
+                }
+            });
     }
 }
 
@@ -459,6 +456,21 @@ impl Form {
                 passphrase: self.passphrase.take(),
             },
         }
+    }
+
+    /// Creates or takes the new key, and notes which hosts need it.
+    fn start(&mut self, ui: &Ui, paths: &Paths) -> Work {
+        let (paths, old) = (paths.clone(), self.old.clone());
+        let successor = self.successor();
+        Task::action(ui.ctx(), move || {
+            start(&paths, &old, &successor)
+                .map(|rotation| match rotation.hosts.len() {
+                    0 => format!("{} is ready.", rotation.new),
+                    1 => format!("{} is ready. One host uses {old}.", rotation.new),
+                    count => format!("{} is ready. {count} hosts use {old}.", rotation.new),
+                })
+                .map_err(|error| format!("{error:#}"))
+        })
     }
 
     fn show(&mut self, ui: &mut Ui, state: &State) {

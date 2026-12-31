@@ -5,9 +5,11 @@ use crate::agent_keys::InAgent;
 use crate::cards::{self, OnCard};
 use crate::contacts::{Advice, open_book};
 use crate::gui::card_pin::{CardPin, Unlock};
+use crate::gui::clipboard::copy_secret;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    SecretInput, callout, description, field_width, labelled, loaded, secret_text, section_gap,
+    SecretInput, announced_callout, callout, description, field_width, labelled, loaded,
+    secret_text, section_gap,
 };
 use crate::gui::worker::Task;
 use crate::messages::{Outcome, Report, can_sign, can_sign_somehow, printable};
@@ -467,6 +469,7 @@ impl SignerField {
             callout(ui, Tone::Info, text);
             return false;
         }
+        let before = self.chosen.clone();
         let current = choices
             .iter()
             .find(|c| Some(&c.key) == self.chosen.as_ref());
@@ -484,6 +487,10 @@ impl SignerField {
             });
             field.response
         });
+        if self.chosen != before {
+            // It was meant for the other key.
+            self.passphrase = SecretInput::default();
+        }
         let chosen = choices
             .into_iter()
             .find(|c| Some(&c.key) == self.chosen.as_ref());
@@ -504,9 +511,13 @@ impl SignerField {
         }
     }
 
-    /// Hands over the passphrase and clears the field.
+    /// Hands over the passphrase and clears the field. There is none if the chosen
+    /// key does not need it, even if one was typed for another key.
     pub fn take_passphrase(&mut self) -> Option<secrecy::SecretString> {
-        (!self.passphrase.is_empty()).then(|| self.passphrase.take())
+        let is_needed = self.locked || self.in_gnupg.is_some();
+        let is_there = is_needed && !self.passphrase.is_empty();
+        let passphrase = self.passphrase.take();
+        is_there.then_some(passphrase)
     }
 }
 
@@ -517,7 +528,7 @@ pub fn reports(ui: &mut Ui, reports: &[Report]) {
         callout(ui, Tone::Warning, text);
     }
     for report in reports {
-        callout(ui, tone_of(report.outcome), &report.summary);
+        announced_callout(ui, tone_of(report.outcome), &report.summary);
         for warning in &report.warnings {
             callout(ui, Tone::Warning, &printable(&warning.to_string()));
         }
@@ -534,8 +545,44 @@ const fn tone_of(outcome: Outcome) -> Tone {
     }
 }
 
-/// Shows text that can be selected and copied, but not changed.
+/// Shows text that others may see. It can be selected and copied, but not changed. For
+/// everything else there is [`secret_box`].
+///
+/// ```ignore
+/// output_box(ui, "Signed", &signed, shared);
+/// ```
 pub fn output_box(ui: &mut Ui, label: &str, text: &str, shared: &mut Shared) {
+    result_text(ui, label, text, |ui, field| ui.add(field));
+    if copy_button(ui) {
+        ui.ctx().copy_text(text.to_owned());
+        shared.notices.success("Copied.");
+    }
+}
+
+/// Like [`output_box`], for a text that is secret, such as a decrypted message or a
+/// passphrase. What the user copies from it stays out of the history of the clipboard, and
+/// is removed after a minute.
+///
+/// ```ignore
+/// secret_box(ui, "Decrypted", &text);
+/// ```
+pub fn secret_box(ui: &mut Ui, label: &str, text: &str) {
+    result_text(ui, label, text, secret_text);
+    if copy_button(ui) {
+        copy_secret(ui.ctx(), text);
+    }
+}
+
+fn copy_button(ui: &mut Ui) -> bool {
+    ui.button(format!("{}  Copy", icon::COPY)).clicked()
+}
+
+fn result_text(
+    ui: &mut Ui,
+    label: &str,
+    text: &str,
+    show: impl FnOnce(&mut Ui, TextEdit<'_>) -> Response,
+) {
     section_gap(ui);
     labelled(ui, label, |ui| {
         let area = egui::ScrollArea::vertical().id_salt(label);
@@ -546,15 +593,10 @@ pub fn output_box(ui: &mut Ui, label: &str, text: &str, shared: &mut Shared) {
                 .code_editor()
                 .desired_width(f32::INFINITY)
                 .desired_rows(4);
-            // Often a decrypted text.
-            secret_text(ui, field)
+            show(ui, field)
         });
         area.inner
     });
-    if ui.button(format!("{}  Copy", icon::COPY)).clicked() {
-        ui.ctx().copy_text(text.to_owned());
-        shared.notices.success("Copied.");
-    }
 }
 
 /// Lines with a name and a value each, below one another.
@@ -617,6 +659,19 @@ pub fn collect<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passphrase_of_another_key_is_not_handed_over() {
+        for locked in [false, true] {
+            let mut field = SignerField {
+                passphrase: SecretInput::typed("secret"),
+                locked,
+                ..SignerField::default()
+            };
+            assert_eq!(field.take_passphrase().is_some(), locked);
+            assert!(field.passphrase.is_empty());
+        }
+    }
 
     #[test]
     fn only_a_trusted_signature_looks_good() {

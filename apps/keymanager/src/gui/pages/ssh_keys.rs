@@ -3,19 +3,20 @@
 pub mod new_key;
 
 use super::parts::{danger_button, warnings};
-use super::{Page, Shared, finish_work};
+use super::{Page, Shared};
 use crate::activity::record;
 use crate::agent_keys::add_ssh_in_use;
 use crate::cards::describe_security_key;
 use crate::cli::ssh::delete_key;
 use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, line, view_switch};
 use crate::gui::commands::Intent;
+use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, SecretInput, buttons, callout, card, description, dialog as dialog_window, loaded,
-    page_header, primary_button, search_field, strength_badge, symbol_button, text_field,
+    SecretInput, buttons, callout, card, delete_buttons, description, loaded, page_header,
+    primary_button, search_field, strength_badge, symbol_button, text_field,
 };
-use crate::gui::worker::{Task, Work};
+use crate::gui::worker::Task;
 use crate::own;
 use crate::ssh_keys;
 use egui::{RichText, Ui};
@@ -95,8 +96,7 @@ pub struct SshKeys {
     list: Option<Task<Result<Listing, String>>>,
     search: String,
     browser: Browser,
-    dialog: Option<Dialog>,
-    work: Option<Work>,
+    dialogs: Dialogs<Dialog>,
 }
 
 impl SshKeys {
@@ -128,11 +128,15 @@ impl SshKeys {
         self.list = None;
     }
 
-    pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
-        page_header(ui, "SSH keys", "The keys in ~/.ssh.");
-        if finish_work(&mut self.work, shared) {
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        if self.dialogs.collect(&mut shared.notices) {
             self.list = None;
         }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
+        page_header(ui, "SSH keys", "The keys in ~/.ssh.");
         self.take_request(ui, shared);
         self.toolbar(ui, shared);
         self.keys(ui, shared);
@@ -148,7 +152,7 @@ impl SshKeys {
                 .button(format!("{}  Import", icon::DOWNLOAD_SIMPLE))
                 .clicked()
             {
-                self.dialog = Some(import_dialog(Path::new("")));
+                self.dialogs.open(import_dialog(Path::new("")));
             }
             if ui
                 .button(format!("{}  Refresh", icon::ARROWS_CLOCKWISE))
@@ -158,7 +162,7 @@ impl SshKeys {
             }
             search_field(ui, &mut self.search);
             view_switch(ui, &mut shared.settings.lists.view);
-            if self.work.is_some() {
+            if self.dialogs.is_working() {
                 ui.spinner();
             }
         });
@@ -166,7 +170,7 @@ impl SshKeys {
 
     fn open_create(&mut self, ui: &Ui, shared: &Shared) {
         let form = NewKey::new(&shared.settings.defaults, self.loaded(ui, shared));
-        self.dialog = Some(Dialog::Create(form));
+        self.dialogs.open(Dialog::Create(form));
     }
 
     /// Does what was started elsewhere, or by dropping a file on the window.
@@ -177,7 +181,8 @@ impl SshKeys {
         if request.intent == Intent::NewSshKey {
             self.open_create(ui, shared);
         } else {
-            self.dialog = Some(import_dialog(&request.file.unwrap_or_default()));
+            self.dialogs
+                .open(import_dialog(&request.file.unwrap_or_default()));
         }
     }
 
@@ -232,7 +237,7 @@ impl SshKeys {
             warnings(ui, [&Outdated::key_file()]);
         }
         if convert_button(ui, &key.name) {
-            self.dialog = Some(convert_dialog(&key.name, true));
+            self.dialogs.open(convert_dialog(&key.name, true));
         }
     }
 
@@ -319,18 +324,18 @@ impl SshKeys {
                 });
             }
         });
-        if next.is_some() {
-            self.dialog = next;
+        if let Some(dialog) = next {
+            self.dialogs.open(dialog);
         }
     }
 
     fn dialog(&mut self, ui: &Ui, shared: &Shared) {
-        let Some(dialog) = &mut self.dialog else {
-            return;
-        };
         let paths = &shared.paths;
-        let (dismissed, action) =
-            dialog_window(ui.ctx(), "ssh-key-dialog", 420.0, |ui| match dialog {
+        self.dialogs.show(
+            ui.ctx(),
+            "ssh-key-dialog",
+            420.0,
+            |ui, dialog| match dialog {
                 Dialog::Create(form) => create(ui, form, paths),
                 Dialog::Import(form) => import(ui, form, paths),
                 Dialog::Convert {
@@ -353,16 +358,8 @@ impl SshKeys {
                 Dialog::Delete { key, target, typed } => {
                     delete(ui, key, target.as_deref(), typed, paths)
                 }
-            });
-        match action {
-            Action::Run(work) => {
-                self.work = Some(work);
-                self.dialog = None;
-            }
-            Action::Close => self.dialog = None,
-            Action::None if dismissed => self.dialog = None,
-            Action::None => {}
-        }
+            },
+        );
     }
 }
 
@@ -488,7 +485,7 @@ fn convert(
         (_, true) => {
             let (name, paths) = (name.to_owned(), paths.clone());
             let passphrase = encrypted.then(|| passphrase.take());
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            Action::Run(Task::action(ui.ctx(), move || {
                 let done = ssh_keys::convert(&paths, &name, passphrase.as_ref())
                     .map_err(|error| format!("{error:#}"))?;
                 Ok(done.unwrap_or_else(|| format!("{name} has the current format already.")))
@@ -510,7 +507,7 @@ fn claim(ui: &mut Ui, key: &KeyEntry, paths: &Paths) -> Action {
         (true, _) => Action::Close,
         (_, true) => {
             let (key, paths) = (key.clone(), paths.clone());
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            Action::Run(Task::action(ui.ctx(), move || {
                 own::claim_ssh(&paths, &key.fingerprint).map_err(|e| format!("{e:#}"))?;
                 record(&paths, "Confirmed an own SSH key", &key.name);
                 Ok(format!("{} is your own key now.", key.name))
@@ -531,14 +528,16 @@ fn create(ui: &mut Ui, form: &mut NewKey, paths: &Paths) -> Action {
     ui.heading("New SSH key");
     form.show(ui);
     let problem = form.problem();
-    if let Some(problem) = &problem {
+    if let Some(problem) = &problem
+        && ui.is_enabled()
+    {
         description(ui, problem);
     }
     match buttons(ui, "Create key", problem.is_none()) {
         (true, _) => Action::Close,
         (_, true) => {
             let (request, paths) = (form.take(), paths.clone());
-            Action::Run(Task::spawn(ui.ctx(), move || request.run(&paths)))
+            Action::Run(Task::action(ui.ctx(), move || request.run(&paths)))
         }
         _ => Action::None,
     }
@@ -571,7 +570,7 @@ fn import(ui: &mut Ui, form: &mut ImportForm, paths: &Paths) -> Action {
             let (name, mine) = (form.name.clone(), form.mine);
             let passphrase = is_locked.then(|| form.passphrase.take());
             let paths = paths.clone();
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            Action::Run(Task::action(ui.ctx(), move || {
                 let key = own::import_ssh(&paths, &path, &name, passphrase.as_ref())
                     .map_err(|e| format!("{e:#}"))?;
                 record(&paths, "Imported an SSH key", &name);
@@ -611,7 +610,8 @@ fn change_passphrase(
             let (store, paths) = (KeyStore::new(paths.ssh()), paths.clone());
             let old = encrypted.then(|| old.take());
             let new = new.take();
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            *repeat = SecretInput::default();
+            Action::Run(Task::action(ui.ctx(), move || {
                 store
                     .change_passphrase(&name, old.as_ref(), Some(&new))
                     .inspect(|_| record(&paths, "Changed a passphrase", &name))
@@ -653,7 +653,7 @@ fn add_to_agent(
             let paths = paths.clone();
             let passphrase = encrypted.then(|| passphrase.take());
             let lifetime = (*minutes > 0).then(|| Duration::from_secs(*minutes * 60));
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            Action::Run(Task::action(ui.ctx(), move || {
                 let warning = add_ssh_in_use(&paths, &name, passphrase.as_ref(), lifetime)
                     .map_err(|error| format!("{error:#}"))?;
                 record(&paths, "Added a key to the SSH agent", &name);
@@ -686,11 +686,11 @@ fn delete(
     }
     ui.label(RichText::new(&key.fingerprint).monospace());
     text_field(ui, "Type the name of the key to confirm", typed, "");
-    match buttons(ui, "Delete permanently", *typed == key.name) {
+    match delete_buttons(ui, "Delete permanently", *typed == key.name) {
         (true, _) => Action::Close,
         (_, true) => {
             let (key, paths) = (key.clone(), paths.clone());
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            Action::Run(Task::action(ui.ctx(), move || {
                 delete_key(&paths, &key).map_err(|error| format!("{error:#}"))
             }))
         }

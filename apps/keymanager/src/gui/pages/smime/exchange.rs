@@ -97,7 +97,7 @@ impl Exchange {
         };
         if let Some(work) = work {
             let work = move || work().map_err(|error| format!("{error:#}"));
-            self.work = Some(Task::spawn(ui.ctx(), work));
+            self.work = Some(Task::action(ui.ctx(), work));
         }
         if self.work.is_some() {
             ui.spinner();

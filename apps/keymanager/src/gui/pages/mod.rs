@@ -14,7 +14,7 @@ mod hardware;
 mod health;
 mod hosts;
 mod openpgp;
-mod parts;
+pub mod parts;
 pub mod settings;
 mod signing;
 mod smime;
@@ -391,9 +391,15 @@ impl Pages {
     pub fn opened(&mut self, page: Page) {
         match page {
             Page::Dashboard => self.progress = None,
-            Page::Hosts => self.hosts.refresh(),
+            Page::SshKeys => self.ssh_keys.refresh(),
+            Page::Hosts => {
+                self.hosts.refresh();
+                // They can be installed there.
+                self.ssh_keys.refresh();
+            }
             Page::Agent => self.agent.refresh(),
             Page::Git => self.git.refresh(),
+            Page::OpenPgp => self.openpgp.refresh(),
             Page::Signing => self.signing.refresh(),
             Page::Encryption => self.encryption.refresh(),
             Page::Certificates => self.certificates.refresh(),
@@ -408,6 +414,34 @@ impl Pages {
             Page::Activity => self.activity.refresh(),
             _ => {}
         }
+    }
+
+    /// Takes the results of work that has ended, for all pages. Called in every frame, so
+    /// that the user hears of them while another page is open.
+    pub fn collect(&mut self) {
+        let shared = &mut self.shared;
+        self.ssh_keys.collect(shared);
+        self.agent.collect(shared);
+        self.git.collect(shared);
+        self.openpgp.collect(shared);
+        self.certificates.collect(shared);
+        self.files.collect(shared);
+        self.ssh_ca.collect(shared);
+        self.health.collect(shared);
+        self.contacts.collect(shared);
+        self.hardware.collect(shared);
+        self.activity.collect(shared);
+        self.settings.collect(shared);
+    }
+
+    /// Whether the page for backups has secrets that are not stored anywhere.
+    pub fn has_new_secrets(&mut self) -> bool {
+        self.backup.has_new_secrets()
+    }
+
+    #[cfg(test)]
+    pub fn show_new_secrets(&mut self, secrets: &str) {
+        self.backup.show_made(secrets);
     }
 
     /// Whether a page has changes that are not saved yet.

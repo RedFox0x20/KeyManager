@@ -1,20 +1,21 @@
 //! OpenPGP keys: list, create, change, and exchange with others and GnuPG.
 
 use super::parts::{danger_button, danger_zone, facts, identifier, outdated_notes};
-use super::{Page, Shared, finish_work};
+use super::{Page, Shared};
 use crate::activity::record;
 use crate::contacts::in_groups;
 use crate::dates;
 use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, view_switch};
 use crate::gui::commands::Intent;
+use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, algorithm_label, algorithm_warning, badge, buttons,
-    callout, card, columns, description, dialog as dialog_window, field_width, item_title,
-    labelled, loaded, page_header, primary_button, search_field, secret_text, section_gap,
-    strength_badge, symbol_button, text_field,
+    NewPassphrase, SecretInput, algorithm_label, algorithm_warning, badge, buttons, callout, card,
+    columns, delete_buttons, description, field_width, item_title, labelled, loaded, page_header,
+    primary_button, search_field, secret_text, section_gap, strength_badge, symbol_button,
+    text_field,
 };
-use crate::gui::worker::{Task, Work};
+use crate::gui::worker::Task;
 use crate::messages::printable;
 use crate::new_keys::{self, Choice};
 use crate::outdated_pgp;
@@ -142,23 +143,31 @@ pub struct OpenPgp {
     list: Option<Task<Result<Listing, String>>>,
     search: String,
     browser: Browser,
-    dialog: Option<Dialog>,
-    work: Option<Work>,
+    dialogs: Dialogs<Dialog>,
 }
 
 impl OpenPgp {
+    /// Reads the keys again the next time the page is visible.
+    pub fn refresh(&mut self) {
+        self.list = None;
+    }
+
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        if self.dialogs.collect(&mut shared.notices) {
+            self.refresh();
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
         page_header(ui, "OpenPGP keys", "");
-        if finish_work(&mut self.work, shared) {
-            self.list = None;
-        }
         let places = Places {
             paths: shared.paths.clone(),
             store: KeyStore::new(shared.paths.openpgp()),
             gnupg: Gnupg::new(shared.paths.gnupg()),
         };
         if let Some(request) = shared.take_request(Page::OpenPgp) {
-            self.dialog = Some(if request.intent == Intent::NewPgpKey {
+            self.dialogs.open(if request.intent == Intent::NewPgpKey {
                 create_dialog(shared)
             } else {
                 import_dialog(request.file)
@@ -172,20 +181,20 @@ impl OpenPgp {
     fn toolbar(&mut self, ui: &mut Ui, shared: &mut Shared, places: &Places) {
         ui.horizontal_wrapped(|ui| {
             if primary_button(ui, format!("{}  New key", icon::PLUS), true) {
-                self.dialog = Some(create_dialog(shared));
+                self.dialogs.open(create_dialog(shared));
             }
             if ui
                 .button(format!("{}  Import", icon::DOWNLOAD_SIMPLE))
                 .clicked()
             {
-                self.dialog = Some(import_dialog(None));
+                self.dialogs.open(import_dialog(None));
             }
             if ui
                 .button(format!("{}  From GnuPG", icon::ARROW_SQUARE_IN))
                 .clicked()
             {
                 let gnupg = places.gnupg.clone();
-                self.dialog = Some(Dialog::FromGnupg {
+                self.dialogs.open(Dialog::FromGnupg {
                     list: Task::spawn(ui.ctx(), move || gnupg.list().map_err(|e| e.to_string())),
                     selected: None,
                     secret: false,
@@ -201,7 +210,7 @@ impl OpenPgp {
             }
             search_field(ui, &mut self.search);
             view_switch(ui, &mut shared.settings.lists.view);
-            if self.work.is_some() {
+            if self.dialogs.is_working() {
                 ui.spinner();
             }
         });
@@ -256,7 +265,7 @@ impl OpenPgp {
             danger_zone(ui, |ui| danger_buttons(ui, key)),
         ];
         if let Some(dialog) = next.into_iter().flatten().next() {
-            self.dialog = Some(dialog);
+            self.dialogs.open(dialog);
         }
     }
 
@@ -273,17 +282,17 @@ impl OpenPgp {
                 danger_buttons(ui, key),
             ];
             if let Some(dialog) = next.into_iter().flatten().next() {
-                self.dialog = Some(dialog);
+                self.dialogs.open(dialog);
             }
         });
     }
 
     fn dialog(&mut self, ui: &Ui, places: &Places) {
-        let Some(dialog) = &mut self.dialog else {
-            return;
-        };
-        let (dismissed, action) =
-            dialog_window(ui.ctx(), "openpgp-dialog", 460.0, |ui| match dialog {
+        self.dialogs.show(
+            ui.ctx(),
+            "openpgp-dialog",
+            460.0,
+            |ui, dialog| match dialog {
                 Dialog::Create(form) => create(ui, form, places),
                 Dialog::Import { path, text, mine } => import(ui, path, text, mine, places),
                 Dialog::Claim(key) => claim(ui, key, places),
@@ -308,16 +317,8 @@ impl OpenPgp {
                     passphrase,
                 } => from_gnupg(ui, list, selected, [secret, mine], passphrase, places),
                 Dialog::Delete { key, typed } => delete(ui, key, typed, places),
-            });
-        match action {
-            Action::Run(work) => {
-                self.work = Some(work);
-                self.dialog = None;
-            }
-            Action::Close => self.dialog = None,
-            Action::None if dismissed => self.dialog = None,
-            Action::None => {}
-        }
+            },
+        );
     }
 }
 
@@ -719,7 +720,7 @@ fn run<T: 'static>(
     message: impl FnOnce(T) -> String + Send + 'static,
 ) -> Action {
     let paths = places.paths.clone();
-    Action::Run(Task::spawn(ui.ctx(), move || {
+    Action::Run(Task::action(ui.ctx(), move || {
         work()
             .inspect(|_| record(&paths, entry.0, &entry.1))
             .map(message)
@@ -760,7 +761,9 @@ fn create(ui: &mut Ui, form: &mut CreateForm, places: &Places) -> Action {
     text_field(ui, "Expires", &mut form.expires, "3y, 90d, never or a date");
     form.passphrase.show(ui);
     let problem = form.problem();
-    if let Some(problem) = &problem {
+    if let Some(problem) = &problem
+        && ui.is_enabled()
+    {
         description(ui, problem);
     }
     match buttons(ui, "Create key", problem.is_none()) {
@@ -792,7 +795,7 @@ fn run_import(
     work: impl FnOnce() -> Result<Import, StoreError> + Send + 'static,
 ) -> Action {
     let (paths, store) = (places.paths.clone(), places.store.clone());
-    Action::Run(Task::spawn(ui.ctx(), move || {
+    Action::Run(Task::action(ui.ctx(), move || {
         let mut import = work().map_err(|error| error.to_string())?;
         settle(&paths, &store, &mut import, |_| Ok(mine)).map_err(|e| format!("{e:#}"))?;
         Ok(describe_import(&import))
@@ -855,7 +858,8 @@ fn import(
         (_, true) => {
             let (store, mine) = (places.store.clone(), *mine);
             let path = PathBuf::from(path.trim());
-            let text = std::mem::take(text);
+            // It stays in the field, in case this fails.
+            let text = text.clone();
             run_import(ui, places, mine, move || {
                 if text.trim().is_empty() {
                     let data = std::fs::read(&path).map(Zeroizing::new);
@@ -954,6 +958,10 @@ fn change_key(
         }
     };
     let complete = passphrase_field(ui, key, passphrase);
+    let buttons = match change {
+        Change::Revoke { .. } => delete_buttons,
+        _ => buttons,
+    };
     match buttons(ui, label, ready && complete) {
         (true, _) => Action::Close,
         (_, true) => {
@@ -1049,6 +1057,7 @@ fn change_passphrase(
         (_, true) => {
             let (store, id) = (places.store.clone(), key.info.fingerprint.clone());
             let (old, new) = (encrypted.then(|| old.take()), new.take());
+            *repeat = SecretInput::default();
             let copies = store.clone();
             run(
                 ui,
@@ -1220,7 +1229,7 @@ fn delete(ui: &mut Ui, key: &KeyEntry, typed: &mut String, places: &Places) -> A
         text_field(ui, "Type these four characters to confirm", typed, "");
         typed.trim().eq_ignore_ascii_case(end)
     };
-    match buttons(ui, "Delete permanently", confirmed) {
+    match delete_buttons(ui, "Delete permanently", confirmed) {
         (true, _) => Action::Close,
         (_, true) => {
             let (store, id) = (places.store.clone(), id.clone());
@@ -1262,12 +1271,16 @@ mod tests {
         std::fs::write(replaced.join(copy), "older").unwrap();
 
         let mut harness = open(Page::OpenPgp, paths);
-        harness.state_mut().openpgp.dialog = Some(Dialog::Passphrase {
-            key,
-            old: SecretInput::default(),
-            new: SecretInput::default(),
-            repeat: SecretInput::default(),
-        });
+        harness
+            .state_mut()
+            .openpgp
+            .dialogs
+            .open(Dialog::Passphrase {
+                key,
+                old: SecretInput::default(),
+                new: SecretInput::default(),
+                repeat: SecretInput::default(),
+            });
         harness.run_steps(6);
         for label in ["New passphrase", "Repeat the new passphrase"] {
             let field = |h: &egui_kittest::Harness<'_, _>, text: Option<&str>| {

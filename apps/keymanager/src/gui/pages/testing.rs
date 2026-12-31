@@ -13,6 +13,7 @@ pub fn open(page: Page, paths: Paths) -> Harness<'static, Pages> {
         .with_context_setup(crate::gui::theme::install_fonts)
         .build_ui_state(
             move |ui, pages: &mut Pages| {
+                pages.collect();
                 pages.show(ui, page);
                 pages.shared.notices.show(ui);
             },

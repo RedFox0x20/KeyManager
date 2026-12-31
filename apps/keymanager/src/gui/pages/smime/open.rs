@@ -3,7 +3,7 @@
 use super::fields::{WeakChoice, reports, warning};
 use crate::activity;
 use crate::gui::pages::Shared;
-use crate::gui::pages::parts::{FileField, Input, Source, Subject, collect, output_box, warnings};
+use crate::gui::pages::parts::{FileField, Input, Source, Subject, collect, secret_box, warnings};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{SecretInput, callout, primary_button, section_gap};
 use crate::gui::worker::Task;
@@ -256,7 +256,7 @@ impl Open {
         if self.work.is_some() {
             ui.spinner();
         }
-        self.show_result(ui, shared);
+        self.show_result(ui);
     }
 
     fn inspect(&mut self, ui: &Ui, shared: &Shared) {
@@ -291,7 +291,7 @@ impl Open {
                 let passphrase =
                     (own.private == PrivatePart::Encrypted).then(|| self.passphrase.take());
                 let replace = self.replace;
-                Task::spawn(ui.ctx(), move || {
+                Task::action(ui.ctx(), move || {
                     decrypt(
                         &paths,
                         &own,
@@ -305,7 +305,7 @@ impl Open {
         });
     }
 
-    fn show_result(&self, ui: &mut Ui, shared: &mut Shared) {
+    fn show_result(&self, ui: &mut Ui) {
         let Some(opened) = &self.opened else { return };
         section_gap(ui);
         reports(ui, opened.reports.as_deref().unwrap_or_default());
@@ -320,7 +320,7 @@ impl Open {
             ui.label(format!("Saved as {}.", file.display()));
         }
         if let Some(text) = &opened.text {
-            output_box(ui, "Contents of the message", text, shared);
+            secret_box(ui, "Contents of the message", text);
         }
     }
 }

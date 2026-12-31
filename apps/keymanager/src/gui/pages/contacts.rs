@@ -1,7 +1,7 @@
 //! Other people, their keys, and whom to trust.
 
 use super::parts::{FileField, danger_button, danger_zone, identifier};
-use super::{Page, Shared, finish_work};
+use super::{Page, Shared};
 use crate::contacts::{
     Candidate, Notice, Search, add, allow_signing, compare, export, grouped, is_allowed_signer,
     open_book, publish, read_candidates, remove, set_trust, warnings,
@@ -9,11 +9,12 @@ use crate::contacts::{
 use crate::dates;
 use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, line, view_switch};
 use crate::gui::commands::Intent;
+use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    badge, buttons, callout, card, description, description_text, dialog as dialog_window,
-    field_width, item_text, item_title, labelled, loaded, page_header, primary_button,
-    search_field, section_gap, strength_badge, symbol_button, text_field,
+    badge, buttons, callout, card, delete_buttons, description, description_text, field_width,
+    item_text, item_title, labelled, loaded, page_header, primary_button, search_field,
+    section_gap, strength_badge, symbol_button, text_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
@@ -272,13 +273,12 @@ pub struct Contacts {
     listing: Option<Task<Result<Listing, String>>>,
     search: String,
     browser: Browser,
-    dialog: Option<Dialog>,
-    work: Option<Work>,
+    dialogs: Dialogs<Dialog>,
 }
 
 /// Starts work that ends with a message.
 fn run(ui: &Ui, work: impl FnOnce() -> Result<String> + Send + 'static) -> Step {
-    Step::Run(Task::spawn(ui.ctx(), move || {
+    Step::Run(Task::action(ui.ctx(), move || {
         work().map_err(|error| format!("{error:#}"))
     }))
 }
@@ -346,15 +346,23 @@ impl Contacts {
         self.listing = None;
     }
 
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        if self.dialogs.collect(&mut shared.notices) {
+            self.listing = None;
+            if let Some(Dialog::Preview(preview)) = self.dialogs.current() {
+                // The contacts may have changed.
+                preview.notices = None;
+            }
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
         page_header(
             ui,
             "Contacts",
             "Trust a key only after you compared its fingerprint with the owner.",
         );
-        if finish_work(&mut self.work, shared) {
-            self.listing = None;
-        }
         self.take_request(shared);
         self.toolbar(ui, shared);
         let paths = shared.paths.clone();
@@ -376,7 +384,7 @@ impl Contacts {
         let Some(request) = shared.take_request(Page::Contacts) else {
             return;
         };
-        self.dialog = Some(match request.intent {
+        self.dialogs.open(match request.intent {
             Intent::AddContact => Dialog::add(),
             Intent::ImportContactKey => Dialog::import(None, request.file.as_deref()),
             _ => Dialog::Find(FindForm::new()),
@@ -386,25 +394,25 @@ impl Contacts {
     fn toolbar(&mut self, ui: &mut Ui, shared: &mut Shared) {
         ui.horizontal_wrapped(|ui| {
             if primary_button(ui, format!("{}  Find keys", icon::MAGNIFYING_GLASS), true) {
-                self.dialog = Some(Dialog::Find(FindForm::new()));
+                self.dialogs.open(Dialog::Find(FindForm::new()));
             }
             if ui
                 .button(format!("{}  Import keys", icon::DOWNLOAD_SIMPLE))
                 .clicked()
             {
-                self.dialog = Some(Dialog::import(None, None));
+                self.dialogs.open(Dialog::import(None, None));
             }
             if ui
                 .button(format!("{}  Add person", icon::USER_PLUS))
                 .clicked()
             {
-                self.dialog = Some(Dialog::add());
+                self.dialogs.open(Dialog::add());
             }
             if ui
                 .button(format!("{}  Publish my key", icon::UPLOAD_SIMPLE))
                 .clicked()
             {
-                self.dialog = Some(Dialog::Publish {
+                self.dialogs.open(Dialog::Publish {
                     chosen: 0,
                     server: String::new(),
                     confirmed: false,
@@ -412,7 +420,7 @@ impl Contacts {
             }
             search_field(ui, &mut self.search);
             view_switch(ui, &mut shared.settings.lists.view);
-            if self.work.is_some() {
+            if self.dialogs.is_working() {
                 ui.spinner();
             }
         });
@@ -495,7 +503,8 @@ impl Contacts {
 
     fn buttons(&mut self, ui: &mut Ui, contact: &Contact, shared: &mut Shared) {
         if ui.button(format!("{}  Add key", icon::PLUS)).clicked() {
-            self.dialog = Some(Dialog::import(Some(contact.name.clone()), None));
+            self.dialogs
+                .open(Dialog::import(Some(contact.name.clone()), None));
         }
         let copy = egui::Button::new(format!("{}  Copy public keys", icon::COPY));
         if ui.add(copy).clicked() {
@@ -511,7 +520,7 @@ impl Contacts {
 
     fn removal(&mut self, ui: &mut Ui, contact: &Contact) {
         if danger_button(ui, format!("{}  Remove person", icon::USER_MINUS)).clicked() {
-            self.dialog = Some(Dialog::Remove {
+            self.dialogs.open(Dialog::Remove {
                 name: contact.name.clone(),
                 key: None,
             });
@@ -556,7 +565,7 @@ impl Contacts {
 
     fn key_buttons(&mut self, ui: &mut Ui, contact: &Contact, row: &KeyRow, shared: &Shared) {
         let key = &row.key;
-        let idle = self.work.is_none();
+        let idle = !self.dialogs.is_working();
         let can_allow = key.kind == Kind::Ssh && !row.allowed;
         if key.trust != Trust::Verified || can_allow {
             let label = if key.trust == Trust::Verified {
@@ -565,7 +574,7 @@ impl Contacts {
                 format!("{}  Verify", icon::SEAL_CHECK)
             };
             if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
-                self.dialog = Some(Dialog::Trust {
+                self.dialogs.open(Dialog::Trust {
                     name: contact.name.clone(),
                     has_address: !contact.addresses.is_empty(),
                     key: key.clone(),
@@ -593,11 +602,11 @@ impl Contacts {
                 }
                 .to_owned())
             }) {
-                self.work = Some(work);
+                self.dialogs.run(work);
             }
         }
         if danger_button(ui, format!("{}  Remove key", icon::TRASH)).clicked() {
-            self.dialog = Some(Dialog::Remove {
+            self.dialogs.open(Dialog::Remove {
                 name: contact.name.clone(),
                 key: Some(key.clone()),
             });
@@ -605,52 +614,51 @@ impl Contacts {
     }
 
     fn dialog(&mut self, ui: &Ui, listing: &Listing, shared: &Shared) {
-        let Some(dialog) = &mut self.dialog else {
-            return;
-        };
         let paths = &shared.paths;
-        let (dismissed, step) =
-            dialog_window(ui.ctx(), "contacts-dialog", 520.0, |ui| match dialog {
-                Dialog::Add {
-                    name,
-                    address,
-                    recipient,
-                    problem,
-                } => add_person(ui, [name, address, recipient], problem, paths),
-                Dialog::Import {
-                    name,
-                    file,
-                    text,
-                    problem,
-                } => import(ui, name.as_deref(), file, text, problem, shared),
-                Dialog::Find(form) => find(ui, form, paths),
-                Dialog::Preview(preview) => show_preview(ui, preview, paths),
-                Dialog::Trust {
-                    name,
-                    has_address,
-                    key,
-                    confirmed,
-                    sign,
-                } => {
-                    let marks = [confirmed, sign];
-                    verify(ui, name, *has_address, key, marks, paths)
+        self.dialogs
+            .show(ui.ctx(), "contacts-dialog", 520.0, |ui, dialog| {
+                let step = match dialog {
+                    Dialog::Add {
+                        name,
+                        address,
+                        recipient,
+                        problem,
+                    } => add_person(ui, [name, address, recipient], problem, paths),
+                    Dialog::Import {
+                        name,
+                        file,
+                        text,
+                        problem,
+                    } => import(ui, name.as_deref(), file, text, problem, shared),
+                    Dialog::Find(form) => find(ui, form, paths),
+                    Dialog::Preview(preview) => show_preview(ui, preview, paths),
+                    Dialog::Trust {
+                        name,
+                        has_address,
+                        key,
+                        confirmed,
+                        sign,
+                    } => {
+                        let marks = [confirmed, sign];
+                        verify(ui, name, *has_address, key, marks, paths)
+                    }
+                    Dialog::Remove { name, key } => confirm_removal(ui, name, key.as_ref(), paths),
+                    Dialog::Publish {
+                        chosen,
+                        server,
+                        confirmed,
+                    } => publish_key(ui, &listing.own, chosen, server, confirmed, paths),
+                };
+                match step {
+                    Step::Stay => Action::None,
+                    Step::Close => Action::Close,
+                    Step::Run(work) => Action::Run(work),
+                    Step::Next(next) => {
+                        *dialog = *next;
+                        Action::Next
+                    }
                 }
-                Dialog::Remove { name, key } => confirm_removal(ui, name, key.as_ref(), paths),
-                Dialog::Publish {
-                    chosen,
-                    server,
-                    confirmed,
-                } => publish_key(ui, &listing.own, chosen, server, confirmed, paths),
             });
-        match step {
-            Step::Stay if !dismissed => {}
-            Step::Stay | Step::Close => self.dialog = None,
-            Step::Run(work) => {
-                self.work = Some(work);
-                self.dialog = None;
-            }
-            Step::Next(next) => self.dialog = Some(*next),
-        }
     }
 }
 
@@ -975,7 +983,7 @@ fn confirm_removal(ui: &mut Ui, name: &str, key: Option<&ContactKey>, paths: &Pa
     ui.label(
         "This also forgets whether you trust the key. OpenPGP keys stay on the page OpenPGP keys.",
     );
-    match buttons(ui, "Remove", true) {
+    match delete_buttons(ui, "Remove", true) {
         (true, _) => Step::Close,
         (_, true) => {
             let (paths, name) = (paths.clone(), name.to_owned());

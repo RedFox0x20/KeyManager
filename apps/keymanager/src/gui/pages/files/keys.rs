@@ -3,14 +3,15 @@
 use crate::activity;
 use crate::contacts::{Advice, open_book};
 use crate::files::{age_keys, minisign_keys};
+use crate::gui::dialogs::{Action, Dialogs};
+use crate::gui::pages::Shared;
 use crate::gui::pages::parts::{FileField, danger_button};
-use crate::gui::pages::{Shared, finish_work};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, badge, buttons, callout, card, description,
-    dialog as dialog_window, item_title, labelled, loaded, strength_badge, text_field,
+    NewPassphrase, SecretInput, badge, buttons, callout, card, delete_buttons, description,
+    item_title, labelled, loaded, strength_badge, text_field,
 };
-use crate::gui::worker::{Task, Work};
+use crate::gui::worker::Task;
 use anyhow::{Context as _, Result, ensure};
 use egui::{Align, ComboBox, Layout, Ui};
 use egui_phosphor::regular as icon;
@@ -235,8 +236,7 @@ enum Dialog {
 pub struct Keys {
     kind: Kind,
     list: Option<Task<Result<Vec<Key>, String>>>,
-    dialog: Option<Dialog>,
-    work: Option<Work>,
+    dialogs: Dialogs<Dialog>,
 }
 
 impl Keys {
@@ -244,8 +244,7 @@ impl Keys {
         Self {
             kind,
             list: None,
-            dialog: None,
-            work: None,
+            dialogs: Dialogs::new(),
         }
     }
 
@@ -259,7 +258,7 @@ impl Keys {
         file.path = path
             .map(|path| path.display().to_string())
             .unwrap_or_default();
-        self.dialog = Some(Dialog::Import {
+        self.dialogs.open(Dialog::Import {
             name: String::new(),
             file,
             passphrase: SecretInput::default(),
@@ -267,7 +266,7 @@ impl Keys {
     }
 
     pub fn collect(&mut self, shared: &mut Shared) {
-        if finish_work(&mut self.work, shared) {
+        if self.dialogs.collect(&mut shared.notices) {
             self.list = None;
         }
     }
@@ -304,7 +303,7 @@ impl Keys {
                     .button(format!("{}  {}", icon::PLUS, label("New")))
                     .clicked()
                 {
-                    self.dialog = Some(Dialog::Create {
+                    self.dialogs.open(Dialog::Create {
                         name: String::new(),
                         algorithm: Algorithm::default_of(self.kind),
                         passphrase: NewPassphrase::default(),
@@ -316,7 +315,7 @@ impl Keys {
                 {
                     self.import(None);
                 }
-                if self.work.is_some() {
+                if self.dialogs.is_working() {
                     ui.spinner();
                 }
             });
@@ -350,7 +349,7 @@ impl Keys {
         for deletes in deletes {
             if deletes {
                 if danger_button(ui, format!("{}  Delete", icon::TRASH)).clicked() {
-                    self.dialog = Some(Dialog::Delete {
+                    self.dialogs.open(Dialog::Delete {
                         key: key.clone(),
                         typed: String::new(),
                     });
@@ -366,12 +365,10 @@ impl Keys {
     }
 
     fn dialog(&mut self, ui: &Ui, shared: &Shared) {
-        let Some(dialog) = &mut self.dialog else {
-            return;
-        };
         let kind = self.kind;
         let id = format!("{}-key-dialog", kind.label());
-        let (dismissed, action) = dialog_window(ui.ctx(), &id, 420.0, |ui| match dialog {
+        let dialogs = &mut self.dialogs;
+        dialogs.show(ui.ctx(), &id, 420.0, |ui, dialog| match dialog {
             Dialog::Create {
                 name,
                 algorithm,
@@ -384,15 +381,6 @@ impl Keys {
             } => import(ui, kind, name, file, passphrase, shared),
             Dialog::Delete { key, typed } => delete(ui, kind, key, typed, shared),
         });
-        match action {
-            Action::Run(work) => {
-                self.work = Some(work);
-                self.dialog = None;
-            }
-            Action::Close => self.dialog = None,
-            Action::None if dismissed => self.dialog = None,
-            Action::None => {}
-        }
     }
 }
 
@@ -416,7 +404,7 @@ fn about(ui: &mut Ui, key: &Key) {
 
 /// Runs a change in the background and reports it with `message`.
 fn run(ui: &Ui, message: String, change: impl FnOnce() -> Result<()> + Send + 'static) -> Action {
-    Action::Run(Task::spawn(ui.ctx(), move || {
+    Action::Run(Task::action(ui.ctx(), move || {
         change()
             .map(|()| message)
             .map_err(|error| format!("{error:#}"))
@@ -454,7 +442,9 @@ fn create(
         Err(error) => Some(error.to_string()),
         Ok(()) => passphrase.problem().map(str::to_owned),
     };
-    if let Some(problem) = &problem {
+    if let Some(problem) = &problem
+        && ui.is_enabled()
+    {
         description(ui, problem);
     }
     match buttons(ui, "Create key", problem.is_none()) {
@@ -519,7 +509,7 @@ fn delete(ui: &mut Ui, kind: Kind, key: &Key, typed: &mut String, shared: &Share
         ui.label(text);
     }
     text_field(ui, "Type the name of the key to confirm", typed, "");
-    match buttons(ui, "Delete permanently", *typed == key.name) {
+    match delete_buttons(ui, "Delete permanently", *typed == key.name) {
         (true, _) => Action::Close,
         (_, true) => {
             let (paths, name) = (shared.paths.clone(), key.name.clone());

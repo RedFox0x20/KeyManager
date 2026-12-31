@@ -164,7 +164,7 @@ impl Timestamps {
         if primary_button(ui, "Get a timestamp", ready) {
             let (paths, file) = (shared.paths.clone(), self.file.path());
             let server = self.server.trim().to_owned();
-            self.start(Task::spawn(ui.ctx(), move || {
+            self.start(Task::action(ui.ctx(), move || {
                 obtain(&paths, &file, &server)
             }));
         }

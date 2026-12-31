@@ -11,12 +11,23 @@ pub enum Task<T> {
 }
 
 impl<T: Send + 'static> Task<T> {
+    /// Does something for the user, such as creating a key or saving a file. The window
+    /// asks before it closes while this runs, because closing would stop it. For
+    /// anything that only reads or checks, there is [`Self::spawn`].
+    pub fn action(ctx: &egui::Context, work: impl FnOnce() -> T + Send + 'static) -> Self {
+        let running = Running::new(ctx, ACTIONS);
+        Self::spawn(ctx, move || {
+            let _running = running;
+            work()
+        })
+    }
+
     /// Starts the work and repaints the window once it is finished.
     pub fn spawn(ctx: &egui::Context, work: impl FnOnce() -> T + Send + 'static) -> Self {
         let (sender, receiver) = channel();
         let ctx = ctx.clone();
         #[cfg(any(test, feature = "offscreen"))]
-        let running = Running::new(&ctx);
+        let running = Running::new(&ctx, ALL);
         std::thread::spawn(move || {
             // Dropped after the repaint is requested, so that nobody sees
             // that the work has ended without seeing the request.
@@ -54,28 +65,30 @@ impl Drop for RepaintOnDrop {
     }
 }
 
-/// Counts the work in the background of one window while it exists.
+/// Everything in the background.
 #[cfg(any(test, feature = "offscreen"))]
+const ALL: &str = "work in the background";
+/// What the user started.
+const ACTIONS: &str = "actions in the background";
+
+/// Counts work of one kind in the background of one window while it exists.
 struct Running(Counter);
 
-#[cfg(any(test, feature = "offscreen"))]
 type Counter = std::sync::Arc<std::sync::atomic::AtomicUsize>;
 
-#[cfg(any(test, feature = "offscreen"))]
 impl Running {
-    fn counter(ctx: &egui::Context) -> Counter {
-        let id = egui::Id::unique("work in the background");
+    fn counter(ctx: &egui::Context, kind: &str) -> Counter {
+        let id = egui::Id::unique(kind);
         ctx.data_mut(|data| data.get_temp_mut_or_default::<Counter>(id).clone())
     }
 
-    fn new(ctx: &egui::Context) -> Self {
-        let counter = Self::counter(ctx);
+    fn new(ctx: &egui::Context, kind: &str) -> Self {
+        let counter = Self::counter(ctx, kind);
         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Self(counter)
     }
 }
 
-#[cfg(any(test, feature = "offscreen"))]
 impl Drop for Running {
     fn drop(&mut self) {
         self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -85,7 +98,12 @@ impl Drop for Running {
 /// Tells whether work that this window started is still running.
 #[cfg(any(test, feature = "offscreen"))]
 pub fn is_working(ctx: &egui::Context) -> bool {
-    Running::counter(ctx).load(std::sync::atomic::Ordering::SeqCst) > 0
+    Running::counter(ctx, ALL).load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+/// Tells whether something that the user started with [`Task::action`] is still running.
+pub fn is_acting(ctx: &egui::Context) -> bool {
+    Running::counter(ctx, ACTIONS).load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Backups, shares of their passphrases, and keys on paper.
 
-use super::parts::{FileField, collect, output_box};
+use super::parts::{FileField, collect, secret_box};
 use super::{Page, Shared};
 use crate::backups::{
     self, PAPER_HINT, PaperKey, Target, combine_text, passphrase_page, print_key, share_pages,
@@ -285,6 +285,29 @@ impl Backup {
         }
     }
 
+    /// Whether the secrets of a new backup would be lost with the window.
+    pub fn has_new_secrets(&mut self) -> bool {
+        if let Some(making) = &mut self.making {
+            making.poll();
+        }
+        let made = match &self.making {
+            Some(Task::Done(Ok(made))) => Some(made),
+            _ => self.made.as_ref(),
+        };
+        made.is_some_and(|made| !made.secrets.is_empty())
+    }
+
+    /// Shows a new backup with this secret.
+    #[cfg(test)]
+    pub fn show_made(&mut self, secrets: &str) {
+        self.made = Some(Made {
+            file: PathBuf::from("backup.age"),
+            files: 1,
+            notes: Vec::new(),
+            secrets: Zeroizing::new(secrets.to_owned()),
+        });
+    }
+
     /// Reads everything again the next time the page is visible.
     pub fn refresh(&mut self) {
         self.keys = None;
@@ -359,7 +382,7 @@ impl Backup {
             }
             if !made.secrets.is_empty() {
                 let label = "Write this down now. It is not stored anywhere";
-                output_box(ui, label, &made.secrets, shared);
+                secret_box(ui, label, &made.secrets);
             }
             let text = "Copy the backup to another device, and keep the passphrase elsewhere.";
             callout(ui, Tone::Warning, text);
@@ -382,7 +405,7 @@ impl Backup {
                 let secrets = self.protection.take();
                 let (paths, replace) = (shared.paths.clone(), self.replace);
                 let file = PathBuf::from(self.file.trim());
-                self.making = Some(Task::spawn(ui.ctx(), move || {
+                self.making = Some(Task::action(ui.ctx(), move || {
                     make(&paths, file, &secrets, replace)
                 }));
             }
@@ -553,7 +576,7 @@ impl Backup {
                     Target::InPlace
                 };
                 let replace = form.replace;
-                self.restored = Some(Task::spawn(ui.ctx(), move || {
+                self.restored = Some(Task::action(ui.ctx(), move || {
                     let done = backups::restore(&paths, &archive, &target, &items, replace)?;
                     let (done, notes) = (done.files, done.notes);
                     let count = |n: usize| match n {
@@ -660,7 +683,7 @@ impl Backup {
         {
             let (paths, replace) = (shared.paths.clone(), self.replace_paper);
             let file = PathBuf::from(self.paper_file.trim());
-            self.printing = Some(Task::spawn(ui.ctx(), move || {
+            self.printing = Some(Task::action(ui.ctx(), move || {
                 print_key(&paths, &key, &file, replace)
                     .with_context(|| format!("cannot make {}", file.display()))?;
                 Ok(format!("Wrote {}. {PAPER_HINT}", file.display()))

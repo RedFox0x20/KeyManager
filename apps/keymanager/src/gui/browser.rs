@@ -14,6 +14,7 @@ use egui::{
 use egui_phosphor::regular as icon;
 use km_core::algorithm::Strength;
 use km_core::settings::ListView;
+use std::collections::HashMap;
 
 /// From this width on, the details are beside the list and not below it.
 const WIDE: f32 = 700.0;
@@ -21,6 +22,9 @@ const WIDE: f32 = 700.0;
 const CARD_GAP: f32 = 14.0;
 /// Width of the dialog with the details of a card, if the window has the space.
 const DIALOG: f32 = 640.0;
+
+/// From this number of entries on, only those near the visible part are drawn completely.
+const LONG: usize = 50;
 
 /// A few words about an entry.
 #[derive(Debug, Clone)]
@@ -90,6 +94,14 @@ pub struct Group {
 /// Draws an entry with this identifier.
 type Draw<'a> = &'a mut dyn FnMut(&mut Ui, &str, Place);
 
+/// The heights of entries, for a long list.
+#[derive(Debug, Default)]
+struct Heights {
+    /// What they depend on besides the entry: the view, its width and the size of the text.
+    layout: Option<(ListView, f32, f32)>,
+    known: HashMap<String, f32>,
+}
+
 /// Remembers which entry is selected.
 #[derive(Debug, Default)]
 pub struct Browser {
@@ -103,6 +115,13 @@ pub struct Browser {
     find_details: bool,
     /// Whether the dialog with the details of a card is open.
     is_open: bool,
+    heights: Heights,
+    /// The entry with the control that has the keyboard focus. It is always drawn, or the
+    /// control would lose the focus.
+    focused: Option<String>,
+    /// Another number than [`LONG`], to compare.
+    #[cfg(test)]
+    long_from: Option<usize>,
 }
 
 /// Lets the user choose between lines and cards.
@@ -234,6 +253,17 @@ impl Browser {
     ) -> Option<String> {
         let mut clicked = None;
         let mut is_first = true;
+        let long_from = LONG;
+        #[cfg(test)]
+        let long_from = self.long_from.unwrap_or(long_from);
+        let count: usize = groups.iter().map(|group| group.entries.len()).sum();
+        let is_long = count >= long_from;
+        let text = TextStyle::Body.resolve(ui.style()).size;
+        let layout = is_long.then(|| (view, ui.available_width(), text));
+        if self.heights.layout != layout {
+            self.heights.layout = layout;
+            self.heights.known.clear();
+        }
         for group in groups.iter().filter(|group| !group.entries.is_empty()) {
             if !group.title.is_empty() {
                 if !std::mem::take(&mut is_first) {
@@ -252,12 +282,13 @@ impl Browser {
                     ui.spacing_mut().item_spacing.y = CARD_GAP;
                 }
                 for row in group.entries.chunks(columns) {
+                    let space = self.space_of(ui, row, view);
                     if view == ListView::Grid {
-                        self.cards(ui, row, draw);
+                        self.cards(ui, row, space, draw);
                         continue;
                     }
                     for entry in row {
-                        self.entry(ui, entry, view, |ui| {
+                        self.entry(ui, entry, view, space, |ui| {
                             if contents(ui, entry) {
                                 clicked = Some(entry.id.clone());
                             }
@@ -270,8 +301,36 @@ impl Browser {
         clicked
     }
 
+    /// The space for entries beside each other that are far from the visible part, if their
+    /// heights are known. It is enough to leave this space: they still have a name, can get
+    /// the focus and can be selected.
+    fn space_of(&self, ui: &Ui, row: &[Entry], view: ListView) -> Option<egui::Vec2> {
+        if self.heights.layout.is_none() || ui.is_sizing_pass() {
+            return None;
+        }
+        let is_focused = |entry: &Entry| Some(&entry.id) == self.focused.as_ref();
+        if row.iter().any(is_focused) {
+            return None;
+        }
+        let height = |entry: &Entry| self.heights.known.get(&entry.id).copied();
+        let heights = row.iter().map(height).collect::<Option<Vec<_>>>()?;
+        let height = heights.into_iter().fold(0.0, f32::max);
+        let visible = ui.clip_rect();
+        // Enough for the next step with a key or the wheel.
+        let near = visible.y_range().expand(visible.height());
+        let top = ui.cursor().top();
+        if near.intersects(egui::Rangef::new(top, top + height)) {
+            return None;
+        }
+        let width = match view {
+            ListView::List => ui.available_width(),
+            ListView::Grid => card_width(ui),
+        };
+        Some(egui::vec2(width, height))
+    }
+
     /// Draws cards beside each other, which have the same height.
-    fn cards(&mut self, ui: &mut Ui, row: &[Entry], draw: Draw<'_>) {
+    fn cards(&mut self, ui: &mut Ui, row: &[Entry], space: Option<egui::Vec2>, draw: Draw<'_>) {
         let width = card_width(ui);
         let first = row.first().map(|entry| &entry.id);
         // What the highest one needed the last time.
@@ -285,7 +344,7 @@ impl Browser {
                 let layout = Layout::top_down(Align::Min);
                 ui.allocate_ui_with_layout(egui::vec2(width, 0.0), layout, |ui| {
                     ui.spacing_mut().item_spacing = spacing;
-                    self.entry(ui, entry, ListView::Grid, |ui| {
+                    self.entry(ui, entry, ListView::Grid, space, |ui| {
                         card_contents(ui, entry, draw);
                         let used = ui.min_rect();
                         needed = needed.max(used.height());
@@ -296,19 +355,20 @@ impl Browser {
                 });
             }
         });
-        if (needed - height).abs() > 0.5 {
+        if space.is_none() && (needed - height).abs() > 0.5 {
             ui.data_mut(|data| data.insert_temp(id, needed));
             ui.ctx()
                 .request_discard("cards beside each other differ in height");
         }
     }
 
-    /// Draws one entry with its contents.
+    /// Draws one entry with its contents, or only leaves `space` for it.
     fn entry(
         &mut self,
         ui: &mut Ui,
         entry: &Entry,
         view: ListView,
+        space: Option<egui::Vec2>,
         contents: impl FnOnce(&mut Ui),
     ) {
         let is_current = self.selected.as_ref() == Some(&entry.id);
@@ -318,6 +378,10 @@ impl Browser {
             .id_salt(("entry", &entry.id))
             .sense(Sense::click());
         let shown = ui.scope_builder(builder, |ui| {
+            if let Some(space) = space {
+                ui.allocate_space(space);
+                return;
+            }
             let response = ui.response();
             let visuals = ui.visuals();
             let fill = if is_selected {
@@ -347,6 +411,9 @@ impl Browser {
                 });
         });
         let response = shown.response;
+        if space.is_none() && self.heights.layout.is_some() {
+            self.remember(ui, entry, &response);
+        }
         response.widget_info(|| {
             WidgetInfo::selected(Role::Button, ui.is_enabled(), is_selected, &entry.title)
         });
@@ -358,6 +425,24 @@ impl Browser {
         ui.ctx()
             .accesskit_node_builder(response.id, |node| node.set_description(about));
         self.react(ui, &response, entry, is_current);
+    }
+
+    /// Notes what is needed to skip the entry later.
+    fn remember(&mut self, ui: &Ui, entry: &Entry, shown: &Response) {
+        let height = shown.rect.height();
+        if self.heights.known.get(&entry.id) != Some(&height) {
+            self.heights.known.insert(entry.id.clone(), height);
+        }
+        let focused = ui.memory(egui::Memory::focused);
+        let control = focused.and_then(|id| ui.ctx().read_response(id));
+        let is_inside = control.is_some_and(|control| {
+            control.layer_id == ui.layer_id() && shown.rect.contains(control.rect.center())
+        });
+        if is_inside {
+            self.focused = Some(entry.id.clone());
+        } else if self.focused.as_ref() == Some(&entry.id) {
+            self.focused = None;
+        }
     }
 
     fn react(&mut self, ui: &Ui, response: &Response, entry: &Entry, is_current: bool) {
@@ -539,7 +624,7 @@ fn badges(ui: &mut Ui, entry: &Entry) {
 mod tests {
     use super::*;
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     #[derive(Default)]
     struct State {
@@ -743,5 +828,165 @@ mod tests {
         assert_eq!(harness.state().clicked, ["b First"]);
         let selected = harness.state().browser.selected.as_deref();
         assert_eq!(selected, Some("a First"));
+    }
+
+    /// A window with this many entries, each with badges and buttons.
+    fn long(view: ListView, count: usize, draws_everything: bool) -> Harness<'static, State> {
+        let entry = |number: usize| Entry {
+            id: format!("id {number}"),
+            title: format!("Key {number}"),
+            subtitle: format!("Ed25519 · person{number}@example.org"),
+            badges: vec![
+                Badge::new(Tone::Good, "Post-quantum", "why"),
+                Badge::new(Tone::Warning, "No passphrase", "why"),
+            ],
+            action: None,
+        };
+        let groups = [Group {
+            title: String::new(),
+            entries: (0..count).map(entry).collect(),
+        }];
+        let state = State {
+            view,
+            browser: Browser {
+                long_from: draws_everything.then_some(usize::MAX),
+                ..Browser::default()
+            },
+            ..State::default()
+        };
+        let mut harness = Harness::builder()
+            .with_size([1300.0, 800.0])
+            .with_context_setup(theme::install_fonts)
+            .build_ui_state(
+                move |ui, state: &mut State| {
+                    let draw = |ui: &mut Ui, id: &str, _| {
+                        card_actions(ui, |ui| {
+                            for text in ["Copy public key", "Add to agent", "Delete"] {
+                                if ui.button(text).clicked() {
+                                    state.acted.push(id.to_owned());
+                                }
+                            }
+                        });
+                    };
+                    state.browser.show(ui, state.view, &groups, draw);
+                },
+                state,
+            );
+        harness.run_steps(5);
+        harness
+    }
+
+    fn titles_of(harness: &Harness<'_, State>) -> usize {
+        let entries = harness.query_all_by_role(Role::Button);
+        let titles = entries.filter_map(|node| node.accesskit_node().label());
+        titles.filter(|title| title.starts_with("Key ")).count()
+    }
+
+    #[test]
+    #[ignore = "measures the time, for people who want to know it"]
+    fn time_of_a_frame_with_many_entries() {
+        for view in [ListView::List, ListView::Grid] {
+            for draws_everything in [true, false] {
+                let mut harness = long(view, 2000, draws_everything);
+                let mut times: Vec<_> = (0..15)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        harness.step();
+                        start.elapsed()
+                    })
+                    .collect();
+                times.sort();
+                let time = times[times.len() / 2];
+                println!("{view:?}, everything: {draws_everything}: {time:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_lists_name_every_entry_but_draw_only_some() {
+        for view in [ListView::List, ListView::Grid] {
+            let all = long(view, 300, true);
+            let some = long(view, 300, false);
+            assert_eq!(titles_of(&some), 300);
+            // Nothing moves because of that.
+            for title in ["Key 0", "Key 299"] {
+                let place = |harness: &Harness<'_, State>| {
+                    harness.get_by_role_and_label(Role::Button, title).rect()
+                };
+                let (all, some) = (place(&all), place(&some));
+                assert!((all.min - some.min).length() < 1.0, "{all:?}, {some:?}");
+                assert!((all.max - some.max).length() < 1.0, "{all:?}, {some:?}");
+            }
+        }
+        let some = long(ListView::Grid, 300, false);
+        let buttons = some.query_all_by_label("Add to agent").count();
+        assert!(buttons > 3 && buttons < 100, "{buttons}");
+    }
+
+    #[test]
+    fn far_entry_of_a_long_list_can_be_reached() {
+        let mut harness = long(ListView::Grid, 300, false);
+        let last = |harness: &Harness<'_, State>| {
+            harness
+                .get_by_role_and_label(Role::Button, "Key 299")
+                .rect()
+        };
+        assert!(last(&harness).top() > 5000.0);
+        let entry = harness.get_by_role_and_label(Role::Button, "Key 299");
+        entry.focus();
+        harness.run_steps(3);
+        let entry = harness.get_by_role_and_label(Role::Button, "Key 299");
+        assert!(entry.is_focused());
+        entry.scroll_to_me();
+        harness.run_steps(60);
+        assert!(last(&harness).bottom() <= 800.0);
+        assert!(
+            harness
+                .get_by_role_and_label(Role::Button, "Key 299")
+                .is_focused()
+        );
+        // Its buttons are the next ones for the Tab key.
+        harness.key_press(Key::Tab);
+        harness.run_steps(3);
+        harness.key_press(Key::Enter);
+        harness.run_steps(3);
+        assert_eq!(harness.state().acted, ["id 299"]);
+    }
+
+    #[test]
+    fn control_keeps_the_focus_when_its_entry_scrolls_away() {
+        let mut harness = long(ListView::Grid, 300, false);
+        harness.key_press(Key::Tab);
+        harness.run_steps(3);
+        harness.key_press(Key::Tab);
+        harness.run_steps(3);
+        harness.hover_at(egui::pos2(400.0, 400.0));
+        harness.event(egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Wheel,
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -4000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(60);
+        let first = harness.get_by_role_and_label(Role::Button, "Key 0").rect();
+        assert!(first.bottom() < -1000.0, "{first:?}");
+        harness.key_press(Key::Enter);
+        harness.run_steps(3);
+        assert_eq!(harness.state().acted, ["id 0"]);
+    }
+
+    #[test]
+    fn tab_reaches_every_entry_of_a_long_list() {
+        let mut harness = long(ListView::List, 120, false);
+        for number in 0..120 {
+            harness.key_press(Key::Tab);
+            harness.run_steps(15);
+            let title = format!("Key {number}");
+            let entry = harness.get_by_role_and_label(Role::Button, &title);
+            assert!(entry.is_focused(), "{title}");
+            let place = entry.rect();
+            assert!(place.top() >= 0.0 && place.bottom() <= 800.0, "{place:?}");
+        }
     }
 }

@@ -1,5 +1,6 @@
 //! Short messages in the corner of the window.
 
+use super::accessible::announce;
 use super::widgets::icon_button;
 use crate::messages::printable_lines;
 use egui::{Align2, Id, RichText, Ui};
@@ -73,7 +74,8 @@ impl Notices {
                             if icon_button(ui, icon::X, "Close message", true).clicked() {
                                 closed = Some(index);
                             }
-                            ui.add(egui::Label::new(&notice.text).wrap());
+                            let text = ui.add(egui::Label::new(&notice.text).wrap());
+                            announce(&text, notice.expires.is_none());
                         });
                     });
                 }

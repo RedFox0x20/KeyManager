@@ -17,12 +17,13 @@ default-run = "keymanager"
 [features]
 default = ["gui"]
 # Without this feature the binary offers only the command line.
-gui = ["dep:eframe", "dep:egui", "dep:egui-phosphor", "dep:pollster", "dep:rfd"]
+gui = ["dep:arboard", "dep:eframe", "dep:egui", "dep:egui-phosphor", "dep:pollster", "dep:rfd"]
 # Developer tool: `gui --render FILE` draws the window into an image file.
 offscreen = ["gui", "dep:png", "km-hardware/simulation"]
 
 [dependencies]
 anyhow.workspace = true
+arboard = { workspace = true, optional = true }
 clap.workspace = true
 clap_complete.workspace = true
 clap_mangen.workspace = true

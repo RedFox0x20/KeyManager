@@ -155,10 +155,7 @@ fn drop_and_choose(kind: &str, name: &str, contents: &str, intent: Intent, field
     drop_file(&mut harness, &file);
     let question = format!("This is {kind}.");
     wait_for(&mut harness, |h| h.query_by_label(&question).is_some());
-    press(
-        &mut harness,
-        &format!("{}  {}", intent.page().icon(), intent.title()),
-    );
+    press(&mut harness, intent.title());
     let path = file.display().to_string();
     wait_for(&mut harness, |h| {
         h.query_all_by_label(field)

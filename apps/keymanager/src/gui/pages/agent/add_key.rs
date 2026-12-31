@@ -146,7 +146,7 @@ impl NewKey {
         };
         let passphrase = self.key.take_passphrase();
         let paths = shared.paths.clone();
-        Some(Task::spawn(ui.ctx(), move || {
+        Some(Task::action(ui.ctx(), move || {
             add(&paths, &key, passphrase.as_ref(), policy).map_err(|error| format!("{error:#}"))
         }))
     }

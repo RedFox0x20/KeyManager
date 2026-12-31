@@ -41,7 +41,7 @@ impl<T: Send + 'static> Slow<T> {
     fn start(&mut self, ui: &Ui, work: impl FnOnce(&Progress) -> Result<T> + Send + 'static) {
         self.progress = Progress::default();
         let progress = self.progress.clone();
-        self.task = Some(Task::spawn(ui.ctx(), move || match work(&progress) {
+        self.task = Some(Task::action(ui.ctx(), move || match work(&progress) {
             Err(_) if progress.is_cancelled() => Ok(None),
             result => result.map(Some),
         }));
@@ -205,6 +205,13 @@ impl Files {
         title
     }
 
+    /// Takes the results of work that has ended, also in folded sections.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        self.age.collect(shared);
+        self.minisign.collect(shared);
+        self.releases.collect(shared);
+    }
+
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
         page_header(
             ui,
@@ -215,10 +222,6 @@ impl Files {
             let title = self.start(request.intent, request.file.as_deref());
             title.inspect(|title| scroll_to_card(ui, title));
         }
-        // Also for sections that were folded meanwhile.
-        self.age.collect(shared);
-        self.minisign.collect(shared);
-        self.releases.collect(shared);
         let [age, minisign, releases] = &mut self.open;
         section(
             ui,

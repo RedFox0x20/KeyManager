@@ -283,7 +283,7 @@ impl Signing {
                 let unlock = self.signer.take_unlock(ui.ctx());
                 let (source, replace) = (self.input.source(), self.replace);
                 let in_gnupg = self.signer.in_gnupg.clone();
-                self.work = Some(Task::spawn(ui.ctx(), move || {
+                self.work = Some(Task::action(ui.ctx(), move || {
                     let signed = match in_gnupg {
                         Some(key) => sign_with_gnupg(&paths, &key, &unlock, &source, replace)?,
                         None => sign(&paths, &key, unlock, &source, replace)?,

@@ -5,7 +5,7 @@ use crate::cli::log::matches;
 use crate::dates;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    buttons, callout, card, description, dialog, loaded, page_header, search_field,
+    callout, card, delete_buttons, description, dialog, loaded, page_header, search_field,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
@@ -30,15 +30,19 @@ impl Activity {
         self.entries = None;
     }
 
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        if finish_work(&mut self.work, shared) {
+            self.entries = None;
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
         page_header(
             ui,
             "Activity",
             "What this program did, without any contents. The list stays on this computer.",
         );
-        if finish_work(&mut self.work, shared) {
-            self.entries = None;
-        }
         if !shared.settings.activity.enabled {
             let text = "The log is turned off, so nothing is added.";
             callout(ui, Tone::Warning, text);
@@ -77,10 +81,10 @@ impl Activity {
         let (dismissed, (cancel, clear)) = dialog(ui.ctx(), "clear-activity", 380.0, |ui| {
             ui.heading("Delete all entries?");
             ui.label("Your keys are not affected.");
-            buttons(ui, "Delete entries", true)
+            delete_buttons(ui, "Delete entries", true)
         });
         if clear {
-            self.work = Some(Task::spawn(ui.ctx(), move || {
+            self.work = Some(Task::action(ui.ctx(), move || {
                 log.clear()
                     .map(|()| "The activity log is empty.".to_owned())
                     .map_err(|e| e.to_string())

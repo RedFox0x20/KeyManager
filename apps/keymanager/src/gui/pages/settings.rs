@@ -39,6 +39,11 @@ impl SettingsPage {
         self.is_typing
     }
 
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        super::finish_work(&mut self.exporting, shared);
+    }
+
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
         page_header(ui, "Settings", "Changes are saved immediately.");
         let scale = shared.settings.appearance.font_size / Appearance::default().font_size;
@@ -142,7 +147,7 @@ impl SettingsPage {
                     name: exported_name(&shared.settings, &path),
                     appearance: shared.settings.appearance.clone(),
                 };
-                self.exporting = Some(Task::spawn(ui.ctx(), move || {
+                self.exporting = Some(Task::action(ui.ctx(), move || {
                     theme
                         .save(&path)
                         .map(|()| format!("Saved the theme as {}.", path.display()))
@@ -153,7 +158,6 @@ impl SettingsPage {
     }
 
     fn finish_theme_files(&mut self, shared: &mut Shared) {
-        super::finish_work(&mut self.exporting, shared);
         if let Some(task) = &mut self.importing {
             task.poll();
         }

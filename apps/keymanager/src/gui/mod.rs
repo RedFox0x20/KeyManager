@@ -1,10 +1,13 @@
 //! The graphical interface.
 
+mod accessible;
 mod app;
 mod browser;
 mod card_pin;
+mod clipboard;
 mod commands;
 mod detect;
+mod dialogs;
 mod dropped;
 mod logo;
 mod notice;
@@ -18,6 +21,7 @@ mod widgets;
 mod worker;
 
 use anyhow::{Result, anyhow, bail};
+use clipboard::Clipboard;
 use km_core::settings::Settings;
 use km_platform::paths::Paths;
 
@@ -51,7 +55,10 @@ pub fn run(paths: Paths) -> Result<()> {
         Box::new(move |cc| {
             let page = cc.storage.and_then(app::restore_page);
             theme::install_fonts(&cc.egui_ctx);
-            Ok(Box::new(app::App::new(paths, settings, problem, page)))
+            let mut app = app::App::new(paths, settings, problem, page);
+            // Only here, so that tests and pictures never reach what the user copied.
+            app.use_clipboard(Clipboard::of_desktop(&cc.egui_ctx));
+            Ok(Box::new(app))
         }),
     )
     // The error is not `Send`, which `anyhow` needs.
