@@ -194,14 +194,12 @@ mod other {
                 if self.screen.is_known() {
                     tokio::time::sleep(PAUSE).await;
                 }
-                let locked = match is_locked(self.user).await {
-                    Some(locked) => locked,
-                    None => {
-                        tokio::time::sleep(BREAK).await;
-                        is_locked(self.user).await?
-                    }
-                };
-                if self.screen.look(locked, SystemTime::now()) {
+                let mut locked = is_locked(self.user).await;
+                if locked.is_none() {
+                    tokio::time::sleep(BREAK).await;
+                    locked = is_locked(self.user).await;
+                }
+                if self.screen.look(locked?, SystemTime::now()) {
                     return Some(());
                 }
             }
@@ -252,7 +250,7 @@ mod other {
 
 /// Reads what the tools of the systems print.
 #[cfg_attr(
-    not(any(test, target_os = "macos", windows)),
+    all(target_os = "linux", not(test)),
     expect(dead_code, reason = "logind tells it on Linux")
 )]
 mod state {
@@ -288,6 +286,7 @@ mod state {
 
     /// Whether the session of a user is locked, from the list that `ioreg` prints
     /// on macOS. `None` if the user has no session there.
+    #[cfg(any(test, target_os = "macos"))]
     pub fn in_registry(text: &str, user: u32) -> Option<bool> {
         let (_, sessions) = text.split_once("<key>IOConsoleUsers</key>")?;
         let (sessions, _) = sessions.split_once("</array>")?;
@@ -307,12 +306,14 @@ mod state {
 
     /// The fields of a line of `tasklist`: name, process, session name, session
     /// number and memory.
+    #[cfg(any(test, windows))]
     fn fields(line: &str) -> Option<Vec<&str>> {
         let line = line.trim().strip_prefix('"')?.strip_suffix('"')?;
         Some(line.split("\",\"").collect())
     }
 
     /// The session number of the first program that `tasklist` prints.
+    #[cfg(any(test, windows))]
     pub fn session(text: &str) -> Option<u32> {
         fields(text.lines().find(|line| !line.trim().is_empty())?)?
             .get(3)?
@@ -322,6 +323,7 @@ mod state {
 
     /// Whether one of the programs that `tasklist` prints shows the lock screen of
     /// this session. Without any program it prints a sentence.
+    #[cfg(any(test, windows))]
     pub fn has_lock_screen(text: &str, session: u32) -> bool {
         text.lines().filter_map(fields).any(|fields| {
             fields.first() == Some(&"LogonUI.exe")

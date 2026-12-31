@@ -64,7 +64,7 @@ for file in docs/*.md; do
   destination=$out/$(page "$file").md
   [ ! -e "$destination" ] || error "$file: another page has the same heading"
   # The wiki shows the title itself, so the heading and the empty line go.
-  sed -e '1d' -e '2{/^$/d}' "${rewrite[@]}" "$file" >"$destination"
+  sed -e '1d' -e '2{/^$/d;}' "${rewrite[@]}" "$file" >"$destination"
 done
 
 {

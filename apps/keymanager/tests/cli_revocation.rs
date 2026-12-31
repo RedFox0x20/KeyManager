@@ -47,6 +47,7 @@ impl Home {
             .env("PATH", std::env::join_paths(path).unwrap())
             .env("HOME", self.0.path())
             .env("KEYMANAGER_HOME", self.0.path())
+            .env("KEYMANAGER_NO_WINDOW", "1")
             .env("GIT_CONFIG_GLOBAL", self.path("config/gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .stdin(Stdio::null());

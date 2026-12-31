@@ -38,4 +38,5 @@ One signed list, `SHA256SUMS`, covers all files of a folder:
 
 `verify` complains about files that are missing, changed or not in the list. People without
 Key Manager can use `sha256sum -c SHA256SUMS` and check the signature with `minisign`, `gpg`
-or `ssh-keygen`.
+or `ssh-keygen`. The `sha256sum` of macOS cannot check files with a backslash or a line break in
+their name.

@@ -4,6 +4,7 @@ use crate::Sandbox;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::process::{Child, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Different free ports of this computer. Another program could take one, which
@@ -33,6 +34,10 @@ impl Pebble {
     /// Panics when a server does not start.
     #[must_use]
     pub fn start(sandbox: &Sandbox, certificate: &str, key: &str) -> Self {
+        // One at a time. Another test that looks for free ports holds them for a moment,
+        // and could be mistaken for our server.
+        static STARTING: Mutex<()> = Mutex::new(());
+        let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
         sandbox.write("pebble.pem", certificate);
         sandbox.write("pebble.key", key);
         let [port, management, dns, dns_control, http_port, tls_port] = free_ports();

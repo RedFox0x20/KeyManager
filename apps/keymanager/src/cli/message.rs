@@ -217,6 +217,11 @@ pub(super) fn is_stream(path: &Path) -> bool {
 pub(super) trait Input: BufRead + Debug + Send {}
 impl<T: BufRead + Debug + Send> Input for T {}
 
+#[allow(
+    unknown_lints,
+    clippy::bufreader_stdin,
+    reason = "the lock that new versions of Clippy suggest cannot go to another thread"
+)]
 pub(super) fn open(path: &Path) -> Result<Box<dyn Input>> {
     if is_stream(path) {
         return Ok(Box::new(BufReader::new(io::stdin())));

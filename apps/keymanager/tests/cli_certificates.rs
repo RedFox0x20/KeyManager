@@ -74,6 +74,7 @@ impl Home {
             .current_dir(self.0.path())
             .env("KEYMANAGER_HOME", self.0.path())
             .env("HOME", self.0.path())
+            .env("KEYMANAGER_NO_WINDOW", "1")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .stdin(Stdio::null());
@@ -432,8 +433,17 @@ fn servers_are_checked_against_the_system_or_a_given_authority() {
         let result: Value = serde_json::from_slice(&output.stdout).expect("JSON");
         (output.status.code().unwrap(), result["data"].clone())
     };
+    // The authorities of macOS cannot be replaced for a test, and it cannot check
+    // such keys.
+    let system_checks = !cfg!(target_os = "macos");
     let (code, report) = check("", "root.pem");
-    assert_eq!((code, &report["trusted"]), (0, &true.into()), "{report}");
+    if system_checks {
+        assert_eq!((code, &report["trusted"]), (0, &true.into()), "{report}");
+    } else {
+        assert_eq!((code, &report["trusted"]), (3, &false.into()), "{report}");
+        let problem = report["problems"][0].as_str().unwrap();
+        assert!(problem.contains("cannot check certificates with ML-DSA-65"));
+    }
     assert_eq!(report["post_quantum"], true);
     assert_eq!(report["chain"][0]["hosts"][0], "localhost");
     home.issue("stranger", "ML-DSA-65", SERVER, "-days 30");
@@ -446,7 +456,9 @@ fn servers_are_checked_against_the_system_or_a_given_authority() {
     assert!(report["problems"][0].as_str().unwrap().contains("expires"));
     // The system still trusts the authority, but the user does not any more.
     home.trust_in_system();
-    assert_eq!(check("", "root.pem").0, 0);
+    if system_checks {
+        assert_eq!(check("", "root.pem").0, 0);
+    }
     home.ok("cert distrust Root");
     let (code, report) = check("", "root.pem");
     assert_eq!((code, &report["trusted"]), (3, &false.into()), "{report}");

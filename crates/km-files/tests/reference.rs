@@ -10,7 +10,7 @@ use km_files::minisign::{self, Keys, Signature};
 use km_files::progress::Progress;
 use km_files::release::{MANIFEST, Manifest, State};
 use km_platform::fs::Existing;
-use km_testkit::{Sandbox, have_recent_tools, have_tools};
+use km_testkit::{Sandbox, have_recent_tools, have_tools, sha256sum_escapes_names, skip};
 use secrecy::SecretString;
 use std::io::Cursor;
 
@@ -339,8 +339,13 @@ fn sha256sum_agrees_with_our_list() {
     std::fs::create_dir_all(base.join("sub")).unwrap();
     std::fs::write(base.join("app"), "app").unwrap();
     std::fs::write(base.join("sub/with space"), "x").unwrap();
-    #[cfg(unix)]
-    std::fs::write(base.join("odd\\name\n"), "y").unwrap();
+    let mut names = vec!["app", "sub/with space"];
+    if cfg!(unix) && sha256sum_escapes_names() {
+        names.push("odd\\name\n");
+        std::fs::write(base.join("odd\\name\n"), "y").unwrap();
+    } else {
+        skip("sha256sum cannot check names with special characters");
+    }
     let progress = Progress::default();
     let list = Manifest::create(&base, std::slice::from_ref(&base), MANIFEST, &progress).unwrap();
     std::fs::write(base.join(MANIFEST), list.to_string()).unwrap();
@@ -351,7 +356,7 @@ fn sha256sum_agrees_with_our_list() {
     };
     let output = run(&["--strict", "-c", MANIFEST]);
     assert!(output.status.success(), "{output:?}");
-    let theirs = run(&["app", "sub/with space", "odd\\name\n"]).stdout;
+    let theirs = run(&names).stdout;
     let theirs = Manifest::parse(std::str::from_utf8(&theirs).unwrap()).unwrap();
     assert_eq!(theirs, list);
     std::fs::write(base.join("app"), "changed").unwrap();

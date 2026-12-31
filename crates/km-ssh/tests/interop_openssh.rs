@@ -172,12 +172,26 @@ struct OldKey {
     what: String,
     text: String,
     encrypted: bool,
+    /// The public key, if `openssl` made the key.
+    public: Option<PublicKey>,
+}
+
+/// The public half of an Ed25519 key, as `openssl` reads it. The `ssh-keygen` of macOS
+/// uses `LibreSSL`, and cannot read what `openssl` writes for such a key.
+fn ed25519_public(sandbox: &Sandbox, file: &str, pass: &str) -> PublicKey {
+    let args = [
+        "pkey", "-in", file, "-passin", pass, "-pubout", "-outform", "DER",
+    ];
+    let der = sandbox.run_ok("openssl", &args, b"");
+    // The key itself is at the end.
+    let key = ssh_key::public::Ed25519PublicKey(*der.last_chunk().unwrap());
+    PublicKey::from(key)
 }
 
 /// Keys of all kinds in the formats that `ssh-keygen` and `openssl` can still write.
 fn old_keys(sandbox: &Sandbox, passphrase: &str) -> Vec<OldKey> {
     let mut found = Vec::new();
-    let mut add = |what: String, secret: &str| {
+    let mut add = |what: String, secret: &str, public| {
         let text = std::fs::read_to_string(sandbox.path().join("made")).unwrap();
         for name in ["made", "made.pub"] {
             let _ = std::fs::remove_file(sandbox.path().join(name));
@@ -186,6 +200,7 @@ fn old_keys(sandbox: &Sandbox, passphrase: &str) -> Vec<OldKey> {
             what,
             text,
             encrypted: !secret.is_empty(),
+            public,
         });
     };
     for secret in ["", passphrase] {
@@ -201,7 +216,7 @@ fn old_keys(sandbox: &Sandbox, passphrase: &str) -> Vec<OldKey> {
                 let args = ["-q", "-t", algorithm, "-b", bits, "-m", format];
                 let args = [&args[..], &["-N", secret, "-f", "made"]].concat();
                 sandbox.run_ok("ssh-keygen", &args, b"");
-                add(format!("{kind} {format} `{secret}`"), secret);
+                add(format!("{kind} {format} `{secret}`"), secret, None);
             }
         }
         let pass = format!("pass:{secret}");
@@ -210,7 +225,8 @@ fn old_keys(sandbox: &Sandbox, passphrase: &str) -> Vec<OldKey> {
             args.extend(["-aes-256-cbc", "-pass", &pass]);
         }
         sandbox.run_ok("openssl", &args, b"");
-        add(format!("ed25519 `{secret}`"), secret);
+        let public = ed25519_public(sandbox, "made", &pass);
+        add(format!("ed25519 `{secret}`"), secret, Some(public));
     }
     found
 }
@@ -235,7 +251,10 @@ fn old_formats_are_converted_without_changing_the_key() {
         let name = format!("old key {number}");
         sandbox.write(&name, &old.text);
         let plain = if old.encrypted { "correct horse" } else { "" };
-        let expected = derive(&sandbox, &name, plain);
+        let expected = match old.public {
+            Some(public) => public,
+            None => derive(&sandbox, &name, plain),
+        };
         let encrypted = old.encrypted;
         let format = PrivatePart::OldFormat { encrypted };
         assert_eq!(store.private_part(&name).unwrap(), format, "{what}");

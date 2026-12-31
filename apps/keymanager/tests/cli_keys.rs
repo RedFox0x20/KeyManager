@@ -46,6 +46,7 @@ impl Home {
             .unwrap()
             .env("KEYMANAGER_HOME", self.0.path())
             .env_remove("SSH_AUTH_SOCK")
+            .env("KEYMANAGER_NO_WINDOW", "1")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .args(arguments)
@@ -140,6 +141,7 @@ fn world(options: &str, keys: &[&str]) -> (Home, Server) {
     let host_key = Command::cargo_bin("keymanager")
         .unwrap()
         .env("KEYMANAGER_HOME", home.file("host"))
+        .env("KEYMANAGER_NO_WINDOW", "1")
         .args(["ssh", "generate", "host", "--no-passphrase"])
         .output()
         .unwrap();
@@ -394,6 +396,7 @@ fn hosts_that_openssh_cannot_check_keep_the_key() {
     let output = Command::cargo_bin("keymanager")
         .unwrap()
         .env("KEYMANAGER_HOME", home.0.path())
+        .env("KEYMANAGER_NO_WINDOW", "1")
         .env("PATH", home.0.path())
         .args(["keys", "rotate", "id", "--no-hosts", "--yes", "--finish"])
         .output()

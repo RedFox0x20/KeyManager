@@ -45,6 +45,7 @@ impl Home {
             .current_dir(self.path())
             .env("HOME", self.path())
             .env("KEYMANAGER_HOME", self.path())
+            .env("KEYMANAGER_NO_WINDOW", "1")
             .env("KEYMANAGER_PROMPT", "window")
             .env("GNUPGHOME", self.path().join("gnupg"))
             .stdin(Stdio::null())

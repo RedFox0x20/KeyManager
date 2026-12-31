@@ -58,10 +58,12 @@ pub fn run(paths: Paths) -> Result<()> {
     .map_err(|error| anyhow!("cannot open the window: {error}"))
 }
 
-/// Whether a window can appear. Other systems always have a desktop.
+/// Whether a window can appear. Systems other than Linux always have a desktop, so
+/// `KEYMANAGER_NO_WINDOW=1` is the only way to keep windows away there.
 pub fn can_open_window() -> bool {
+    let unwanted = std::env::var_os("KEYMANAGER_NO_WINDOW").is_some_and(|v| !v.is_empty());
     // Tests must not disturb whoever works at this computer.
-    !cfg!(test) && (!cfg!(target_os = "linux") || has_display())
+    !cfg!(test) && !unwanted && (!cfg!(target_os = "linux") || has_display())
 }
 
 fn has_display() -> bool {

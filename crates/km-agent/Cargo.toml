@@ -38,6 +38,9 @@ zeroize.workspace = true
 futures-util.workspace = true
 zbus.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+sysinfo.workspace = true
+
 [dev-dependencies]
 km-hardware = { workspace = true, features = ["simulation"] }
 km-core.workspace = true

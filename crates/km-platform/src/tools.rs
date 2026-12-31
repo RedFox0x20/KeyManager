@@ -69,6 +69,28 @@ pub fn ssh_supports_post_quantum_keys() -> Option<bool> {
     Some(lists(&output.stdout, POST_QUANTUM_SSH_KEY))
 }
 
+/// Whether OpenSSH accepts certificates of an authority with our default kind of key,
+/// as long as its configuration does not change that. Version 10.6p1 knows these keys,
+/// but only 10.6p2 accepts such authorities. `None` if it is not installed.
+#[must_use]
+pub fn ssh_accepts_post_quantum_authorities() -> Option<bool> {
+    // Only prints the settings for this host, and does not connect.
+    let output = background_command("ssh")
+        .args(["-G", "-F", "none", "localhost"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    Some(accepts_authority(&output.stdout, POST_QUANTUM_SSH_KEY))
+}
+
+/// Reads the line `casignaturealgorithms ssh-ed25519,rsa-sha2-512`.
+fn accepts_authority(settings: &[u8], name: &str) -> bool {
+    String::from_utf8_lossy(settings)
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("casignaturealgorithms "))
+        .any(|algorithms| algorithms.split(',').any(|algorithm| algorithm == name))
+}
+
 /// Whether GnuPG can use our default keys. `None` if it is not installed.
 #[must_use]
 pub fn gnupg_supports_post_quantum_keys() -> Option<bool> {
@@ -139,6 +161,20 @@ mod tests {
         assert!(!knows_algorithms(b"cfg:pubkey:1;16;17;18;19;22\n"));
         assert!(!knows_algorithms(b"cfg:pubkey:1;8;16;17;18;19;22\n"));
         assert!(!knows_algorithms(b""));
+    }
+
+    #[test]
+    fn only_the_list_for_authorities_counts() {
+        let accepts = |settings: &[u8]| accepts_authority(settings, POST_QUANTUM_SSH_KEY);
+        assert!(accepts(
+            b"user me\ncasignaturealgorithms ssh-ed25519,ssh-mldsa44-ed25519\n"
+        ));
+        // OpenSSH 10.6p1.
+        assert!(!accepts(
+            b"casignaturealgorithms ssh-ed25519,rsa-sha2-512\n\
+              hostkeyalgorithms ssh-mldsa44-ed25519\n"
+        ));
+        assert!(!accepts(b""));
     }
 
     #[test]

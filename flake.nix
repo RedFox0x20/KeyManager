@@ -87,9 +87,10 @@
               # For the packages and the workflows.
               actionlint
               cargo-cyclonedx
-              cargo-deb
               shellcheck
-            ];
+            ]
+            # Only for Linux, and broken elsewhere.
+            ++ lib.optionals stdenv.hostPlatform.isLinux [ cargo-deb ];
             buildInputs = guiLibs;
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath guiLibs;
             LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";

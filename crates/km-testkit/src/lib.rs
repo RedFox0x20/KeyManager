@@ -119,6 +119,13 @@ fn is_openssl_3(answer: &str) -> bool {
     major.is_some_and(|major| major.parse::<u32>().is_ok_and(|major| major >= 3))
 }
 
+/// Whether `sha256sum` can write and check names with a line break or a backslash. The
+/// one of macOS cannot.
+#[must_use]
+pub fn sha256sum_escapes_names() -> bool {
+    !output_of("sha256sum", &["--version"]).contains("(Darwin)")
+}
+
 fn is_recent(name: &str) -> bool {
     static OPENSSL: LazyLock<bool> = LazyLock::new(|| {
         output_of("openssl", &["list", "-signature-algorithms"]).contains("ML-DSA-65")
@@ -205,7 +212,15 @@ impl Sandbox {
     pub fn new() -> Self {
         // Kept short: gpg-agent puts sockets here, and their paths are limited
         // to about 100 bytes.
-        let dir = tempfile::Builder::new().prefix("km-").tempdir().unwrap();
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("km-");
+        // Otherwise the umask decides, and our agent refuses to put its socket into a
+        // directory that others can enter.
+        #[cfg(unix)]
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        #[cfg(unix)]
+        builder.permissions(private);
+        let dir = builder.tempdir().unwrap();
         Self { dir }
     }
 
