@@ -7,7 +7,7 @@
 use crate::age::{Audience, Opener, Sealed, encrypt_with};
 use crate::error::{Error, at};
 use crate::progress::{Progress, copy};
-use km_platform::fs::{Existing, WriteError};
+use km_platform::fs::{Existing, TEMPORARY, WriteError, private_temp_dir_in};
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
@@ -195,6 +195,15 @@ fn is_sparse(key: &[u8]) -> bool {
     key.starts_with(b"GNU.sparse.")
 }
 
+/// Creates a file that only the owner can read, whatever its final permissions are.
+fn create_file(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
 /// Files that were unpacked into a private folder.
 struct Staging {
     folder: tempfile::TempDir,
@@ -236,7 +245,7 @@ impl Staging {
             fs::create_dir_all(&target).map_err(at(&target))?;
             restrict(&target, mode | 0o700)
         } else if kind.is_file() || kind.is_contiguous() {
-            let mut file = File::create_new(&target).map_err(|error| {
+            let mut file = create_file(&target).map_err(|error| {
                 if error.kind() == io::ErrorKind::AlreadyExists {
                     refuse(&path, "this name occurs twice")
                 } else {
@@ -348,10 +357,7 @@ fn place(from: &Path, to: &Path, existing: Existing, act: bool) -> Result<(), Er
 /// not stay in `target` or is neither file, folder nor link, or when something
 /// exists already.
 pub fn unpack(input: impl Read, target: &Path, existing: Existing) -> Result<Vec<PathBuf>, Error> {
-    let folder = tempfile::Builder::new()
-        .prefix(".keymanager-")
-        .tempdir_in(target)
-        .map_err(at(target))?;
+    let folder = private_temp_dir_in(target, TEMPORARY).map_err(at(target))?;
     let mut staging = Staging {
         folder,
         links: Vec::new(),
@@ -603,6 +609,52 @@ mod tests {
             assert!(is_empty(target.path()));
             assert!(start.elapsed() < Duration::from_secs(5));
         }
+    }
+
+    /// Others may be able to open the folder that the user chose.
+    #[cfg(unix)]
+    #[test]
+    fn nobody_else_can_look_at_files_while_they_are_unpacked() {
+        use std::os::unix::fs::PermissionsExt;
+        /// Looks at what exists so far whenever more of the archive is read.
+        struct Watcher<'a> {
+            archive: &'a [u8],
+            target: &'a Path,
+            seen: usize,
+        }
+        impl Read for Watcher<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                for item in walk(self.target).unwrap() {
+                    let mode = item.metadata.permissions().mode();
+                    let is_growing = item.path.ends_with("open") && item.metadata.len() < 300_000;
+                    if item.path.components().count() == 1 || is_growing {
+                        assert_eq!(mode & 0o077, 0, "{}", item.path.display());
+                        self.seen += 1;
+                    }
+                }
+                let size = buffer.len().min(1000);
+                self.archive.read(&mut buffer[..size])
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("photos");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("open"), vec![1; 300_000]).unwrap();
+        fs::set_permissions(folder.join("open"), PermissionsExt::from_mode(0o755)).unwrap();
+        let archive = packed(&folder);
+        let target = tempfile::tempdir().unwrap();
+        fs::set_permissions(target.path(), PermissionsExt::from_mode(0o755)).unwrap();
+        let mut input = Watcher {
+            archive: &archive,
+            target: target.path(),
+            seen: 0,
+        };
+        unpack(&mut input, target.path(), Existing::Keep).unwrap();
+        assert!(input.seen > 100, "{}", input.seen);
+        assert_eq!(
+            mode(&fs::metadata(target.path().join("photos/open")).unwrap()),
+            0o755
+        );
     }
 
     #[cfg(unix)]
