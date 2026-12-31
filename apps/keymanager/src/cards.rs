@@ -186,8 +186,8 @@ pub fn forget_pin(paths: &Paths, card: &str) -> Option<&'static str> {
     match told {
         Ok(()) | Err(ClientError::NotRunning) => None,
         Err(_) => Some(
-            "The agent may still use the old PIN, which would count as a wrong one. Restart it \
-             with `keymanager agent stop` and `keymanager agent start`.",
+            "The agent may still use the old PIN, which would count as a wrong one. Stop \
+             the agent, and start it again.",
         ),
     }
 }
