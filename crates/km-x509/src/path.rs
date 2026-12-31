@@ -10,23 +10,24 @@
 
 pub(crate) mod names;
 
-use self::names::{Names, check_names, limits, rules};
+use self::names::{Names, check_names, rules};
 use crate::chain::Certificate;
 use crate::inspect::{SAFE_RSA, parse, rsa_bits, seconds};
 use crate::revocation::Record;
 use crate::trust::TrustedBy;
 use crate::verify::{
-    Problem, Revocation, SignatureError, check_authority, check_dates, check_issuer,
-    check_revocation, names_other_key,
+    Lists, Problem, Revocation, SignatureError, check_issuer, check_revocation, levels_below,
+    may_sign_lists,
 };
 use crate::weak::{Weak, algorithms, is_sha1};
 use rustls::pki_types::{CertificateDer, SignatureVerificationAlgorithm, UnixTime};
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map};
+use std::rc::Rc;
 use std::time::Duration;
 use webpki::{EndEntityCert, ExtendedKeyUsageValidator, KeyPurposeIdIter, VerifiedPath};
 use x509_parser::asn1_rs::{Any, FromDer, Oid, oid};
 use x509_parser::certificate::X509Certificate;
-use x509_parser::extensions::{ExtendedKeyUsage, GeneralName, ParsedExtension};
+use x509_parser::extensions::{ExtendedKeyUsage, GeneralName, NameConstraints, ParsedExtension};
 use x509_parser::x509::X509Version;
 
 /// More authorities than this between a certificate and a trusted one do not
@@ -151,6 +152,8 @@ fn check_contents(certificate: &X509Certificate<'_>, is_trusted: bool) -> Vec<Pr
     problems
 }
 
+/// A certificate, with everything that a step of the search needs. A hostile one
+/// can be long, and is looked at often, so it is read only once.
 struct Entry<'a> {
     parsed: X509Certificate<'a>,
     trusted_by: Option<TrustedBy>,
@@ -162,25 +165,108 @@ struct Entry<'a> {
     /// How often it is there.
     copies: usize,
     names: Names,
+    /// What [`check_contents`] finds if nobody trusts it, and if somebody does, and
+    /// whether it is meant for something else.
+    contents: [Vec<Problem>; 2],
+    /// How many authorities may be below it. Nothing if it may not issue others.
+    levels: Option<usize>,
+    /// Place of the extension that limits names.
+    limits: Option<usize>,
+    /// Numbers for the key identifiers of its own key and of that of its issuer.
+    own_key: Option<usize>,
+    issuer_key: Option<usize>,
+    /// First and last second of its validity.
+    validity: (u64, u64),
+    has_sha1: bool,
+    /// Length of its RSA key if that is too short.
+    short_bits: Option<usize>,
 }
 
-impl Entry<'_> {
+/// Gives the same number to the same key identifier.
+type Identifiers<'a> = HashMap<&'a [u8], usize>;
+
+impl<'a> Entry<'a> {
+    fn read(
+        parsed: X509Certificate<'a>,
+        purposes: Purposes,
+        identifiers: &mut Identifiers<'a>,
+    ) -> Self {
+        let [mut own_key, mut issuer_key, mut limits] = [None; 3];
+        for (place, extension) in parsed.extensions().iter().enumerate() {
+            let next = identifiers.len();
+            match extension.parsed_extension() {
+                ParsedExtension::SubjectKeyIdentifier(id) if own_key.is_none() => {
+                    own_key = Some(*identifiers.entry(id.0).or_insert(next));
+                }
+                ParsedExtension::AuthorityKeyIdentifier(id) if issuer_key.is_none() => {
+                    let id = id.key_identifier.as_ref();
+                    issuer_key = id.map(|id| *identifiers.entry(id.0).or_insert(next));
+                }
+                ParsedExtension::NameConstraints(_) if limits.is_none() => limits = Some(place),
+                _ => {}
+            }
+        }
+        // One that cannot be read is a problem already.
+        let usage = parsed.extended_key_usage().ok().flatten();
+        let is_wanted = usage.is_none_or(|usage| is_meant_for(usage.value, purposes));
+        let contents = [false, true].map(|is_trusted| {
+            let mut problems = check_contents(&parsed, is_trusted);
+            problems.extend((!is_wanted).then_some(Problem::Usage));
+            problems
+        });
+        let validity = parsed.validity();
+        Self {
+            names: Names::read(&parsed),
+            contents,
+            levels: levels_below(&parsed),
+            limits,
+            own_key,
+            issuer_key,
+            validity: (seconds(validity.not_before), seconds(validity.not_after)),
+            has_sha1: is_sha1(&parsed.signature_algorithm.algorithm.to_id_string()),
+            short_bits: rsa_bits(parsed.public_key()).filter(|bits| *bits < SAFE_RSA),
+            parsed,
+            trusted_by: None,
+            is_given: false,
+            is_distrusted: false,
+            owner: 0,
+            copies: 0,
+        }
+    }
+
     fn is_self_issued(&self) -> bool {
         self.parsed.subject().as_raw() == self.parsed.issuer().as_raw()
     }
 
-    /// First and last second of its validity.
-    fn validity(&self) -> (u64, u64) {
-        let validity = self.parsed.validity();
-        (seconds(validity.not_before), seconds(validity.not_after))
+    /// Why it may not issue others, with `below` authorities under it.
+    fn check_authority(&self, below: usize) -> Option<Problem> {
+        match self.levels {
+            None => Some(Problem::NotAuthority),
+            Some(levels) => (below > levels).then_some(Problem::PathTooLong),
+        }
     }
 
-    fn short_bits(&self) -> Option<usize> {
-        rsa_bits(self.parsed.public_key()).filter(|bits| *bits < SAFE_RSA)
+    fn limits(&self) -> Option<&NameConstraints<'a>> {
+        let extension = self.parsed.extensions().get(self.limits?)?;
+        match extension.parsed_extension() {
+            ParsedExtension::NameConstraints(limits) => Some(limits),
+            _ => None,
+        }
     }
 
-    fn has_sha1(&self) -> bool {
-        is_sha1(&self.parsed.signature_algorithm.algorithm.to_id_string())
+    fn check_dates(&self, time: u64) -> Option<Problem> {
+        let (start, end) = self.validity;
+        if end < time {
+            Some(Problem::Expired)
+        } else {
+            (start > time).then_some(Problem::NotYetValid)
+        }
+    }
+
+    /// Whether it names another key of its issuer than the one that this issuer has.
+    fn names_other_key(&self, issuer: &Self) -> bool {
+        let both = self.issuer_key.zip(issuer.own_key);
+        both.is_some_and(|(wanted, own)| wanted != own)
     }
 }
 
@@ -292,6 +378,10 @@ pub(crate) struct Search<'a> {
     /// Whether the signature on the first one fits the key of the second one, and
     /// what is weak about it.
     signatures: HashMap<(usize, usize), Result<Weak, SignatureError>>,
+    /// What is wrong with the names in the second one if the first one limits them.
+    names: HashMap<(usize, usize), Vec<Problem>>,
+    /// Possible issuers at a time, see [`Self::issuers`].
+    issuers: HashMap<(usize, u64), Rc<[usize]>>,
     /// What `webpki` said about a way at a time.
     opinions: HashMap<(Vec<usize>, u64), Result<(), String>>,
     left: Effort,
@@ -311,6 +401,8 @@ impl<'a> Search<'a> {
             by_subject: HashMap::new(),
             purposes,
             signatures: HashMap::new(),
+            names: HashMap::new(),
+            issuers: HashMap::new(),
             opinions: HashMap::new(),
             left: Effort {
                 signatures: MOST_SIGNATURES,
@@ -328,6 +420,7 @@ impl<'a> Search<'a> {
             .collect();
         let mut numbers = HashMap::from([(certificate, 0)]);
         let mut owners = HashMap::new();
+        let mut identifiers = Identifiers::new();
         let first = Known {
             der: certificate,
             trusted_by: None,
@@ -350,14 +443,11 @@ impl<'a> Search<'a> {
                 let count = owners.len();
                 let owner = *owners.entry(owner).or_insert(count);
                 search.by_subject.entry(subject).or_default().push(number);
+                let entry = Entry::read(parsed, purposes, &mut identifiers);
                 search.entries.push(Entry {
-                    names: Names::read(&parsed),
-                    parsed,
-                    trusted_by: None,
-                    is_given: false,
                     is_distrusted,
                     owner,
-                    copies: 0,
+                    ..entry
                 });
             }
             if position == 0 {
@@ -394,10 +484,8 @@ impl<'a> Search<'a> {
     /// signatures. Among these, the ones that the user accepts come first.
     pub fn answer(&mut self, time: u64, accepted: Weak) -> Result<Answer, TooMany> {
         let present = Weak::new(
-            self.entries.iter().any(Entry::has_sha1),
-            self.entries
-                .iter()
-                .any(|entry| entry.short_bits().is_some()),
+            self.entries.iter().any(|entry| entry.has_sha1),
+            self.entries.iter().any(|entry| entry.short_bits.is_some()),
         );
         // Trying it is the only way to tell whether a weak signature is the reason,
         // and nobody should be asked to accept one for nothing.
@@ -446,21 +534,26 @@ impl<'a> Search<'a> {
     /// Those who could have issued a certificate, going by the name. The most likely
     /// ones come first: those that are not distrusted, have the right key identifier,
     /// are trusted, and are valid. Someone who signed himself leads no further.
-    fn issuers(&self, index: usize, time: u64) -> Vec<usize> {
-        let below = &self.entries[index].parsed;
-        let issuers = self.by_subject.get(below.issuer().as_raw());
+    fn issuers(&mut self, index: usize, time: u64) -> Rc<[usize]> {
+        if let Some(issuers) = self.issuers.get(&(index, time)) {
+            return Rc::clone(issuers);
+        }
+        let below = &self.entries[index];
+        let issuers = self.by_subject.get(below.parsed.issuer().as_raw());
         let mut issuers = issuers.cloned().unwrap_or_default();
         issuers.sort_by_cached_key(|&issuer| {
             let entry = &self.entries[issuer];
-            let (start, end) = entry.validity();
+            let (start, end) = entry.validity;
             (
                 entry.is_distrusted,
-                names_other_key(below, &entry.parsed),
+                below.names_other_key(entry),
                 entry.trusted_by.is_none(),
                 !(start..=end).contains(&time),
                 entry.is_self_issued(),
             )
         });
+        let issuers: Rc<[usize]> = issuers.into();
+        self.issuers.insert((index, time), Rc::clone(&issuers));
         issuers
     }
 
@@ -475,7 +568,7 @@ impl<'a> Search<'a> {
     fn find(&mut self, goal: Goal) -> Result<Option<Vec<usize>>, TooMany> {
         let mut path = vec![0];
         let is_possible =
-            !self.entries[0].is_distrusted && self.faults(&path, self.is_end(0, goal))?.is_empty();
+            !self.entries[0].is_distrusted && self.is_fine(&path, self.is_end(0, goal));
         Ok((is_possible && self.extend(&mut path, goal)?).then_some(path))
     }
 
@@ -488,7 +581,7 @@ impl<'a> Search<'a> {
         if self.is_end(last, goal) {
             return self.is_accepted(path, goal);
         }
-        for issuer in self.issuers(last, goal.time) {
+        for &issuer in self.issuers(last, goal.time).iter() {
             spend(&mut self.left.steps, 1)?;
             let entry = &self.entries[issuer];
             let is_end = self.is_end(issuer, goal);
@@ -503,11 +596,12 @@ impl<'a> Search<'a> {
             path.push(issuer);
             // Anybody can add a certificate with this name. Its limits on names must
             // not use up the comparisons, so the signature comes first.
-            if self.window(path).is_some()
+            if self.is_fine(path, is_end)
+                && self.window(path).is_some()
                 && self
                     .signature(last, issuer)?
                     .is_ok_and(|weak| weak.is_covered_by(goal.weak))
-                && self.faults(path, is_end)?.is_empty()
+                && self.allows_names(path)?
                 && self.extend(path, goal)?
             {
                 return Ok(true);
@@ -519,7 +613,7 @@ impl<'a> Search<'a> {
 
     /// The time in which everything on the way is valid.
     fn window(&self, path: &[usize]) -> Option<(u64, u64)> {
-        let all = path.iter().map(|&index| self.entries[index].validity());
+        let all = path.iter().map(|&index| self.entries[index].validity);
         all.reduce(|(start, end), (other_start, other_end)| {
             (start.max(other_start), end.min(other_end))
         })
@@ -538,26 +632,63 @@ impl<'a> Search<'a> {
         Ok(self.ask_webpki(path, moment)?.is_ok())
     }
 
+    /// Whether the last certificate of a way has no fault of its own. Its time, the
+    /// signatures and limits on names are other questions.
+    fn is_fine(&self, path: &[usize], is_trusted: bool) -> bool {
+        let Some((&last, below)) = path.split_last() else {
+            return false;
+        };
+        let entry = &self.entries[last];
+        let levels = below.len().checked_sub(1);
+        entry.contents[usize::from(is_trusted)].is_empty()
+            && levels.is_none_or(|levels| entry.check_authority(levels).is_none())
+    }
+
+    /// Whether the last certificate of a way allows all names below it.
+    fn allows_names(&mut self, path: &[usize]) -> Result<bool, TooMany> {
+        let Some((&last, below)) = path.split_last() else {
+            return Ok(false);
+        };
+        for &index in below {
+            if !self.name_problems(last, index)?.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Compares the names in a certificate with the limits of an authority above it.
+    fn name_problems(&mut self, authority: usize, below: usize) -> Result<&[Problem], TooMany> {
+        let Some(limits) = self.entries[authority].limits() else {
+            return Ok(&[]);
+        };
+        let problems = match self.names.entry((authority, below)) {
+            hash_map::Entry::Occupied(known) => known.into_mut(),
+            hash_map::Entry::Vacant(place) => {
+                let names = &self.entries[below].names;
+                place.insert(check_names(limits, names, &mut self.left.comparisons)?)
+            }
+        };
+        Ok(problems)
+    }
+
     /// Everything wrong with the last certificate of a way, except its time and the
     /// signatures.
     fn faults(&mut self, path: &[usize], is_trusted: bool) -> Result<Vec<Problem>, TooMany> {
         let Some((&last, below)) = path.split_last() else {
             return Ok(Vec::new());
         };
-        let certificate = &self.entries[last].parsed;
-        let mut problems = check_contents(certificate, is_trusted);
+        let entry = &self.entries[last];
+        let mut problems = entry.contents[usize::from(is_trusted)].clone();
         if !below.is_empty() {
-            problems.extend(check_authority(certificate, below.len() - 1));
-            if let Some(limits) = limits(certificate) {
-                let names: Vec<_> = below.iter().map(|&i| &self.entries[i].names).collect();
-                check_names(limits, &names, &mut self.left.comparisons, &mut problems)?;
-            }
+            problems.extend(entry.check_authority(below.len() - 1));
         }
-        // One that cannot be read is a problem already.
-        if let Ok(Some(usage)) = certificate.extended_key_usage()
-            && !is_meant_for(usage.value, self.purposes)
-        {
-            problems.push(Problem::Usage);
+        for &index in below {
+            for problem in self.name_problems(last, index)? {
+                if !problems.contains(problem) {
+                    problems.push(problem.clone());
+                }
+            }
         }
         Ok(problems)
     }
@@ -572,7 +703,7 @@ impl<'a> Search<'a> {
             if !is_known_algorithm(&below.parsed, &issuer.parsed) {
                 return Err(SignatureError::Unsupported);
             }
-            Ok(Weak::new(below.has_sha1(), issuer.short_bits().is_some()))
+            Ok(Weak::new(below.has_sha1, issuer.short_bits.is_some()))
         })
     }
 
@@ -625,14 +756,12 @@ impl<'a> Search<'a> {
         let mut steps = Vec::new();
         for (position, &index) in path.iter().enumerate() {
             let is_trusted = self.entries[index].trusted_by.is_some();
-            let mut problems: Vec<_> = check_dates(&self.entries[index].parsed, time)
-                .into_iter()
-                .collect();
+            let mut problems: Vec<_> = self.entries[index].check_dates(time).into_iter().collect();
             problems.extend(self.faults(&path[..=position], is_trusted)?);
             if let Some(&issuer) = path.get(position + 1)
                 && let Ok(weak) = self.signature(index, issuer)?
             {
-                let bits = self.entries[issuer].short_bits().unwrap_or_default();
+                let bits = self.entries[issuer].short_bits.unwrap_or_default();
                 let refused = SignatureError::for_weak(weak.without(accepted), bits);
                 problems.extend(refused.map(Problem::Signature));
             }
@@ -643,18 +772,58 @@ impl<'a> Search<'a> {
 
     /// Finds the way that says the most about why nobody vouches.
     fn explain(&mut self, time: u64, accepted: Weak) -> Result<Way, TooMany> {
-        let mut best = None;
-        self.wander(&mut vec![0], time, accepted, &mut best)?;
-        best.map(|(_, way)| way).ok_or(TooMany)
+        let mut explorer = Explorer {
+            time,
+            accepted,
+            best: None,
+        };
+        let start = self.tally(&[0], &explorer)?;
+        self.wander(&mut vec![0], start, &mut explorer)?;
+        let Some(best) = explorer.best else {
+            return Err(TooMany);
+        };
+        let mut steps = self.describe(&best.path, time, accepted)?;
+        if let Some(last) = steps.last_mut() {
+            last.problems.extend(best.problem);
+        }
+        if let Some(reason) = best.second_check {
+            steps[0].problems.push(Problem::SecondCheck(reason));
+        }
+        Ok(Way {
+            steps,
+            end: best.end,
+        })
     }
 
-    /// Follows every signature that fits, whatever else is wrong.
+    /// Counts what is wrong with the last certificate of a way.
+    fn tally(&mut self, path: &[usize], explorer: &Explorer) -> Result<Tally, TooMany> {
+        let mut tally = Tally::default();
+        let Some((&last, below)) = path.split_last() else {
+            return Ok(tally);
+        };
+        let entry = &self.entries[last];
+        match entry.check_dates(explorer.time) {
+            Some(Problem::Expired) => tally.expired += 1,
+            Some(_) => tally.faults += 1,
+            None => {}
+        }
+        tally.faults += entry.contents[usize::from(entry.trusted_by.is_some())].len();
+        if let Some(levels) = below.len().checked_sub(1) {
+            tally.faults += usize::from(entry.check_authority(levels).is_some());
+        }
+        for &index in below {
+            tally.faults += self.name_problems(last, index)?.len();
+        }
+        Ok(tally)
+    }
+
+    /// Follows every signature that fits, whatever else is wrong. The tally is that of
+    /// the whole way.
     fn wander(
         &mut self,
         path: &mut Vec<usize>,
-        time: u64,
-        accepted: Weak,
-        best: &mut Option<(Rank, Way)>,
+        tally: Tally,
+        explorer: &mut Explorer,
     ) -> Result<(), TooMany> {
         let Some(&last) = path.last() else {
             return Ok(());
@@ -666,25 +835,27 @@ impl<'a> Search<'a> {
             entry.trusted_by.map(End::Trusted)
         };
         if let Some(end) = end {
-            return self.compare(path, end, None, time, accepted, best);
+            return self.compare(path, end, None, tally, explorer);
         }
         let mut errors = Vec::new();
         let mut is_followed = false;
-        for issuer in self.issuers(last, time) {
+        for &issuer in self.issuers(last, explorer.time).iter() {
             spend(&mut self.left.steps, 1)?;
             if self.is_loop(path, issuer) {
                 continue;
             }
             match self.signature(last, issuer)? {
-                Ok(_) => {
+                Ok(weak) => {
                     is_followed = true;
                     if path.len() > MOST_BETWEEN && self.entries[issuer].trusted_by.is_none() {
                         let problem = Some(Problem::TooManyLevels);
-                        self.compare(path, End::Broken, problem, time, accepted, best)?;
+                        self.compare(path, End::Broken, problem, tally, explorer)?;
                         continue;
                     }
                     path.push(issuer);
-                    self.wander(path, time, accepted, best)?;
+                    let mut whole = tally.and(self.tally(path, explorer)?);
+                    whole.weak += usize::from(!weak.is_covered_by(explorer.accepted));
+                    self.wander(path, whole, explorer)?;
                     path.pop();
                 }
                 // Somebody else with the same name. The issuer itself is missing.
@@ -701,7 +872,7 @@ impl<'a> Search<'a> {
             match self.signature(last, last)? {
                 Err(SignatureError::Wrong) if self.names_other_key(last, last) => {}
                 Err(SignatureError::Wrong) => errors.push(SignatureError::Wrong),
-                _ => return self.compare(path, End::Root, None, time, accepted, best),
+                _ => return self.compare(path, End::Root, None, tally, explorer),
             }
         }
         // An issuer whose signature cannot be checked says more than a wrong one.
@@ -712,11 +883,11 @@ impl<'a> Search<'a> {
         } else {
             End::Missing
         };
-        self.compare(path, end, problem, time, accepted, best)
+        self.compare(path, end, problem, tally, explorer)
     }
 
     fn names_other_key(&self, index: usize, issuer: usize) -> bool {
-        names_other_key(&self.entries[index].parsed, &self.entries[issuer].parsed)
+        self.entries[index].names_other_key(&self.entries[issuer])
     }
 
     /// Keeps a way if it is better than the best one so far.
@@ -725,27 +896,34 @@ impl<'a> Search<'a> {
         path: &[usize],
         end: End,
         problem: Option<Problem>,
-        time: u64,
-        accepted: Weak,
-        best: &mut Option<(Rank, Way)>,
+        mut tally: Tally,
+        explorer: &mut Explorer,
     ) -> Result<(), TooMany> {
-        let mut steps = self.describe(path, time, accepted)?;
-        if let Some(last) = steps.last_mut() {
-            last.problems.extend(problem);
+        match &problem {
+            Some(problem) if is_weak(problem) => tally.weak += 1,
+            Some(_) => tally.faults += 1,
+            None => {}
         }
-        let mut rank = Rank::of(&steps, end);
+        let mut second_check = None;
         // Without a fault of its own, only `webpki` can be the reason.
-        if rank.group == 0
-            && rank.faults == 0
-            && let Some((start, end)) = self.window(path)
-            && start <= time
-            && let Err(reason) = self.ask_webpki(path, end.min(time))?
+        if matches!(end, End::Trusted(_))
+            && tally.faults == 0
+            && let Some((start, last)) = self.window(path)
+            && start <= explorer.time
+            && let Err(reason) = self.ask_webpki(path, last.min(explorer.time))?
         {
-            steps[0].problems.push(Problem::SecondCheck(reason));
-            rank.faults = 1;
+            second_check = Some(reason);
+            tally.faults = 1;
         }
-        if best.as_ref().is_none_or(|(other, _)| rank < *other) {
-            *best = Some((rank, Way { steps, end }));
+        let rank = (rank(end, tally.faults), tally);
+        if explorer.best.as_ref().is_none_or(|best| rank < best.rank) {
+            explorer.best = Some(Best {
+                rank,
+                path: path.to_vec(),
+                end,
+                problem,
+                second_check,
+            });
         }
         Ok(())
     }
@@ -787,6 +965,7 @@ impl<'a> Search<'a> {
         lists: &[Vec<u8>],
         time: u64,
     ) -> (Vec<Revoked>, bool) {
+        let mut lists = Lists::read(lists);
         let mut found = Vec::new();
         let mut open = vec![0];
         let mut seen = vec![0];
@@ -797,6 +976,7 @@ impl<'a> Search<'a> {
                 known: Vec::new(),
                 reason: None,
             };
+            let mut answers = HashMap::new();
             let name = self.entries[index].parsed.issuer().as_raw();
             for issuer in self.by_subject.get(name).cloned().unwrap_or_default() {
                 if issuer == index || self.entries[issuer].copies == 0 {
@@ -812,8 +992,15 @@ impl<'a> Search<'a> {
                     continue;
                 }
                 let (below, above) = (&self.entries[index], &self.entries[issuer]);
-                let (state, problem) =
-                    check_revocation(&below.parsed, &above.parsed, records, lists, time);
+                // All certificates of an issuer give the same answer.
+                let kind = (above.owner, may_sign_lists(&above.parsed));
+                let (state, problem) = answers
+                    .entry(kind)
+                    .or_insert_with(|| {
+                        let above = (&above.parsed, above.owner);
+                        check_revocation(&below.parsed, above, records, &mut lists, time)
+                    })
+                    .clone();
                 if let Some(Problem::Revoked(reason)) = problem {
                     current.reason.get_or_insert(reason);
                 }
@@ -829,36 +1016,51 @@ impl<'a> Search<'a> {
     }
 }
 
-/// How much a way explains. The smallest one is the best.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Rank {
-    /// First those that lead to somebody trusted, then those without faults, then
-    /// those to somebody whom the user does not trust.
-    group: u8,
+/// How much is wrong with a way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Tally {
     faults: usize,
     expired: usize,
     weak: usize,
 }
 
-impl Rank {
-    fn of(steps: &[Step], end: End) -> Self {
-        let count = |is_counted: fn(&Problem) -> bool| {
-            let all = steps.iter().flat_map(|step| &step.problems);
-            all.filter(|problem| is_counted(problem)).count()
-        };
-        let faults = count(is_fault);
+impl Tally {
+    const fn and(self, other: Self) -> Self {
         Self {
-            group: match end {
-                End::Trusted(_) => 0,
-                _ if faults > 0 => 3,
-                End::Distrusted => 2,
-                _ => 1,
-            },
-            faults,
-            expired: count(|problem| *problem == Problem::Expired),
-            weak: count(is_weak),
+            faults: self.faults + other.faults,
+            expired: self.expired + other.expired,
+            weak: self.weak + other.weak,
         }
     }
+}
+
+/// First come ways that lead to somebody trusted, then those without faults, then
+/// those to somebody whom the user does not trust.
+const fn rank(end: End, faults: usize) -> u8 {
+    match end {
+        End::Trusted(_) => 0,
+        _ if faults > 0 => 3,
+        End::Distrusted => 2,
+        _ => 1,
+    }
+}
+
+/// Looks for the way that explains the most.
+struct Explorer {
+    time: u64,
+    accepted: Weak,
+    best: Option<Best>,
+}
+
+/// The best way so far. The smallest rank is the best.
+struct Best {
+    rank: (u8, Tally),
+    path: Vec<usize>,
+    end: End,
+    /// What is wrong at the end.
+    problem: Option<Problem>,
+    /// Why `webpki` refused it.
+    second_check: Option<String>,
 }
 
 /// Whether a problem is a signature that the user could accept.
@@ -875,7 +1077,7 @@ pub(crate) fn is_fault(problem: &Problem) -> bool {
 /// mail address that `webpki` sees.
 fn has_limited_mail(path: &[&Entry<'_>]) -> bool {
     path.iter().enumerate().any(|(position, entry)| {
-        let is_limited = limits(&entry.parsed).is_some_and(|limits| {
+        let is_limited = entry.limits().is_some_and(|limits| {
             let [permitted, excluded] = rules(limits);
             permitted
                 .chain(excluded)

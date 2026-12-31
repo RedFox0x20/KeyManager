@@ -18,6 +18,7 @@ use aws_lc_rs::signature::{
     VerificationAlgorithm,
 };
 use km_core::outdated::Outdated;
+use std::collections::HashMap;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::{IssuingDistributionPoint, ParsedExtension};
 use x509_parser::parse_x509_crl;
@@ -321,24 +322,6 @@ pub struct Check {
     pub accepted: Weak,
 }
 
-/// Whether the certificate names the key of another issuer of the same name.
-pub(crate) fn names_other_key(certificate: &X509Certificate, issuer: &X509Certificate) -> bool {
-    let wanted =
-        certificate
-            .iter_extensions()
-            .find_map(|extension| match extension.parsed_extension() {
-                ParsedExtension::AuthorityKeyIdentifier(id) => id.key_identifier.as_ref(),
-                _ => None,
-            });
-    let own = issuer
-        .iter_extensions()
-        .find_map(|extension| match extension.parsed_extension() {
-            ParsedExtension::SubjectKeyIdentifier(id) => Some(id),
-            _ => None,
-        });
-    wanted.zip(own).is_some_and(|(wanted, own)| wanted != own)
-}
-
 pub(crate) fn check_issuer(
     certificate: &X509Certificate,
     issuer: &X509Certificate,
@@ -364,31 +347,18 @@ pub(crate) fn issued_by(certificate: &X509Certificate, authority: &X509Certifica
         && check_issuer(certificate, authority, Weak::NONE).is_ok()
 }
 
-pub(crate) fn check_dates(certificate: &X509Certificate, time: u64) -> Option<Problem> {
-    if seconds(certificate.validity().not_after) < time {
-        Some(Problem::Expired)
-    } else if seconds(certificate.validity().not_before) > time {
-        Some(Problem::NotYetValid)
-    } else {
-        None
-    }
-}
-
-/// Checks that a certificate may issue others, with `below` authorities under
-/// it.
-pub(crate) fn check_authority(certificate: &X509Certificate, below: usize) -> Option<Problem> {
-    let constraints = certificate.basic_constraints().ok().flatten();
-    let Some(constraints) = constraints.filter(|found| found.value.ca) else {
-        return Some(Problem::NotAuthority);
-    };
+/// How many authorities may be below a certificate. Nothing if it may not issue
+/// others at all.
+pub(crate) fn levels_below(certificate: &X509Certificate) -> Option<usize> {
+    let constraints = certificate.basic_constraints().ok().flatten()?;
     let usage = certificate.key_usage().ok().flatten();
-    if usage.is_some_and(|usage| !usage.value.key_cert_sign()) {
-        return Some(Problem::NotAuthority);
-    }
+    let may_issue = constraints.value.ca && usage.is_none_or(|usage| usage.value.key_cert_sign());
     let limit = constraints.value.path_len_constraint;
-    limit
-        .is_some_and(|limit| usize::try_from(limit).is_ok_and(|limit| below > limit))
-        .then_some(Problem::PathTooLong)
+    may_issue.then(|| {
+        limit
+            .and_then(|limit| usize::try_from(limit).ok())
+            .unwrap_or(usize::MAX)
+    })
 }
 
 /// The purposes of which a certificate has to name one, if it names any. Servers
@@ -498,12 +468,38 @@ pub(crate) fn is_same_authority(der: &[u8], issuer: &X509Certificate) -> bool {
         })
 }
 
-/// Looks a certificate up in the lists of its issuer.
+/// Revocation lists, which can be long. Each is read only once, and each signature is
+/// checked only once for all certificates of an issuer.
+pub(crate) struct Lists<'a> {
+    all: Vec<CertificateRevocationList<'a>>,
+    /// Whether the signature on a list fits the key of an issuer.
+    signed: HashMap<(usize, usize), bool>,
+}
+
+impl<'a> Lists<'a> {
+    /// Those that cannot be read are ignored.
+    pub fn read(lists: &'a [Vec<u8>]) -> Self {
+        let read = lists.iter().filter_map(|der| parse_x509_crl(der).ok());
+        Self {
+            all: read.map(|(_, list)| list).collect(),
+            signed: HashMap::new(),
+        }
+    }
+}
+
+/// Whether an authority may sign revocation lists.
+pub(crate) fn may_sign_lists(issuer: &X509Certificate) -> bool {
+    let usage = issuer.key_usage().ok().flatten();
+    usage.is_none_or(|usage| usage.value.crl_sign())
+}
+
+/// Looks a certificate up in the lists of its issuer. `owner` is a number for the name
+/// and the key of the issuer.
 pub(crate) fn check_revocation(
     certificate: &X509Certificate,
-    issuer: &X509Certificate,
+    (issuer, owner): (&X509Certificate, usize),
     records: &[(Vec<u8>, Record)],
-    lists: &[Vec<u8>],
+    lists: &mut Lists<'_>,
     time: u64,
 ) -> (Revocation, Option<Problem>) {
     let mut state = Revocation::Unknown;
@@ -516,26 +512,29 @@ pub(crate) fn check_revocation(
         }
         state = Revocation::NotListed;
     }
-    let usage = issuer.key_usage().ok().flatten();
-    let may_sign = usage.is_none_or(|usage| usage.value.crl_sign());
+    if !may_sign_lists(issuer) {
+        return (state, None);
+    }
     let mut outdated = false;
-    for der in lists {
-        let Ok((_, list)) = parse_x509_crl(der) else {
+    for (place, list) in lists.all.iter().enumerate() {
+        if list.issuer().as_raw() != issuer.subject().as_raw() {
             continue;
-        };
-        let signature = check_signature(
-            issuer.public_key(),
-            &list.signature_algorithm,
-            &list.signature_value.data,
-            list.tbs_cert_list.as_ref(),
-            Weak::NONE,
-        );
-        let scope = scope(&list, certificate);
-        if !may_sign
-            || list.issuer().as_raw() != issuer.subject().as_raw()
-            || signature.is_err()
-            || scope == Scope::Unknown
-        {
+        }
+        let is_signed = *lists.signed.entry((place, owner)).or_insert_with(|| {
+            check_signature(
+                issuer.public_key(),
+                &list.signature_algorithm,
+                &list.signature_value.data,
+                list.tbs_cert_list.as_ref(),
+                Weak::NONE,
+            )
+            .is_ok()
+        });
+        if !is_signed {
+            continue;
+        }
+        let scope = scope(list, certificate);
+        if scope == Scope::Unknown {
             continue;
         }
         let mut entries = list.iter_revoked_certificates();

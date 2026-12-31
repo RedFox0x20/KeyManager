@@ -1,6 +1,6 @@
 //! Sets of certificates that are made to keep the search busy.
 
-use crate::make::{Der, Party, Question, ca, dns, outcome, permit, person, word};
+use crate::make::{Der, Party, Question, ca, dns, extension, outcome, permit, person, word};
 use km_x509::weak::Weak;
 use rcgen::GeneralSubtree;
 use std::time::{Duration, Instant};
@@ -60,6 +60,47 @@ fn many_ways_to_nowhere_are_given_up() {
         assert_eq!(ask(&chain, &[&namesake]), "refused invalid", "{place}");
         assert_eq!(ask(&chain, &[&strict]), "refused invalid", "{place}");
     }
+}
+
+/// Reading a long certificate again for every way would take minutes.
+#[test]
+fn long_certificates_at_the_end_of_many_ways_are_read_once() {
+    let top = Party::new("Top");
+    let mut chain = ladder(5, 4, &top);
+    let unknown = |number| extension(&[1, 3, 6, 1, 4, 1, 55555, number], &[5, 0], true);
+    for _ in 0..10 {
+        chain.push(top.issue(&top, |params| {
+            person(params);
+            params.custom_extensions = (0..3000).map(unknown).collect();
+        }));
+    }
+    let start = Instant::now();
+    assert_eq!(ask(&chain, &[]), "refused invalid");
+    let time = start.elapsed();
+    assert!(time < Duration::from_secs(10), "{time:?}");
+}
+
+/// Many issuers must not mean that a long list is read many times.
+#[test]
+fn a_long_revocation_list_is_read_once() {
+    let [root, middle] = ["Root", "Middle"].map(Party::new);
+    let first = middle.issue(&Party::new("Alice"), person);
+    let copies: Vec<_> = (0..45).map(|_| root.issue(&middle, ca)).collect();
+    let list = middle.list(&vec![&copies[0]; 20_000], 2040);
+    let top = root.root();
+    let time = |count: usize| {
+        let mut chain = vec![&first];
+        chain.extend(&copies[..count]);
+        let mut question = Question::new(&chain, &[&top]);
+        question.lists = vec![list.clone()];
+        let start = Instant::now();
+        assert_eq!(word(&question.judge(Weak::NONE)), "trusted");
+        start.elapsed()
+    };
+    // The best of several, because the computer may be busy.
+    let best = |count| (0..5).map(|_| time(count)).min().unwrap();
+    let (few, many) = (best(1), best(45));
+    assert!(many < few * 8, "{few:?} {many:?}");
 }
 
 #[test]

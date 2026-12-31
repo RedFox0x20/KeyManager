@@ -109,15 +109,6 @@ impl Names {
     }
 }
 
-pub(crate) fn limits<'c>(certificate: &'c X509Certificate<'_>) -> Option<&'c NameConstraints<'c>> {
-    certificate
-        .iter_extensions()
-        .find_map(|extension| match extension.parsed_extension() {
-            ParsedExtension::NameConstraints(limits) => Some(limits),
-            _ => None,
-        })
-}
-
 /// All limits, the permitting ones first.
 pub(crate) fn rules<'c>(
     limits: &'c NameConstraints<'_>,
@@ -126,39 +117,34 @@ pub(crate) fn rules<'c>(
         .map(|list| list.iter().flatten().map(|subtree| &subtree.base))
 }
 
-/// Checks the names of everyone below an authority against its limits.
+/// Checks the names in a certificate against the limits of an authority above it.
 pub(crate) fn check_names(
     limits: &NameConstraints<'_>,
-    below: &[&Names],
+    below: &Names,
     left: &mut usize,
-    problems: &mut Vec<Problem>,
-) -> Result<(), TooMany> {
+) -> Result<Vec<Problem>, TooMany> {
+    let mut problems = Vec::new();
     let [permitted, excluded] = rules(limits).map(Iterator::collect::<Vec<_>>);
     let count = permitted.len() + excluded.len();
-    for names in below {
-        let names = names.list.len() + names.others.len() + names.unreadable.len();
-        spend(left, count.saturating_mul(names))?;
-    }
+    let names = below.list.len() + below.others.len() + below.unreadable.len();
+    spend(left, count.saturating_mul(names))?;
     let is_checked = |rule: &GeneralName<'_>| match rule {
         GeneralName::DNSName(_) | GeneralName::RFC822Name(_) => true,
         // An address and its mask.
         GeneralName::IPAddress(network) => matches!(network.len(), 8 | 32),
         GeneralName::Invalid(..) => false,
         // A limit on something that does not occur changes nothing.
-        rule => !below.iter().any(|names| names.others.contains(&kind(rule))),
+        rule => !below.others.contains(&kind(rule)),
     };
     let all = || permitted.iter().chain(&excluded);
     if !all().all(|rule| is_checked(rule)) {
         problems.push(Problem::UnknownExtension(NAME_LIMITS.to_owned()));
     }
     let is_limited = |unreadable: &u8| all().any(|rule| kind(rule) == *unreadable);
-    if below
-        .iter()
-        .any(|names| names.unreadable.iter().any(is_limited))
-    {
+    if below.unreadable.iter().any(is_limited) {
         problems.push(Problem::UnreadableName);
     }
-    for name in below.iter().flat_map(|names| &names.list) {
+    for name in &below.list {
         let is_excluded = excluded.iter().any(|rule| is_excluded(name, rule));
         let mut permits = permitted
             .iter()
@@ -168,7 +154,7 @@ pub(crate) fn check_names(
             problems.push(Problem::ForbiddenName(name.to_string()));
         }
     }
-    Ok(())
+    Ok(problems)
 }
 
 fn in_network(address: IpAddr, network: &[u8]) -> bool {
@@ -185,13 +171,14 @@ fn in_network(address: IpAddr, network: &[u8]) -> bool {
 /// for names of another kind.
 pub(crate) fn is_within(name: &Name, rule: &GeneralName) -> Option<bool> {
     let below = |host: &str, rule: &str| {
-        let (host, rule) = (host.to_ascii_lowercase(), rule.to_ascii_lowercase());
-        let suffix = rule.strip_prefix('.').unwrap_or(&rule);
-        let parent = host.strip_suffix(suffix);
+        let (host, rule) = (host.as_bytes(), rule.as_bytes());
+        let suffix = rule.strip_prefix(b".").unwrap_or(rule);
+        let Some((rest, end)) = host.split_at_checked(host.len().wrapping_sub(suffix.len())) else {
+            return false;
+        };
         rule.is_empty()
-            || parent.is_some_and(|rest| {
-                rest.ends_with('.') || rest.is_empty() && !rule.starts_with('.')
-            })
+            || end.eq_ignore_ascii_case(suffix)
+                && (rest.ends_with(b".") || rest.is_empty() && !rule.starts_with(b"."))
     };
     match (name, rule) {
         (Name::Dns(name), GeneralName::DNSName(rule)) => Some(below(name, rule)),
@@ -280,9 +267,7 @@ mod tests {
         for name in names {
             below.add(name);
         }
-        let mut problems = Vec::new();
-        check_names(&limits, &[&below], &mut 100, &mut problems).unwrap();
-        problems
+        check_names(&limits, &below, &mut 100).unwrap()
     }
 
     #[test]
@@ -362,9 +347,9 @@ mod tests {
             below.add(&GeneralName::DNSName("www.example.org"));
         }
         let mut left = 200;
-        check_names(&limits, &[&below], &mut left, &mut Vec::new()).unwrap();
+        check_names(&limits, &below, &mut left).unwrap();
         assert_eq!(left, 90);
-        let again = check_names(&limits, &[&below], &mut left, &mut Vec::new());
+        let again = check_names(&limits, &below, &mut left);
         assert!(again.is_err());
     }
 }
