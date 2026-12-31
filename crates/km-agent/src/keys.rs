@@ -113,6 +113,7 @@ pub struct PgpKey {
     pub signer: Option<Signer>,
     pub opener: Option<Opener>,
     /// For the programs of `GnuPG`, which use the parts one by one.
+    #[cfg(unix)]
     pub raw: RawKey,
     /// Subkeys that log in, in the form of SSH.
     logins: Vec<(LoginKey, Arc<PrivateKey>)>,
@@ -134,6 +135,7 @@ impl PgpKey {
             (signer, opener) => Ok(Self {
                 signer: signer.ok(),
                 opener: opener.ok(),
+                #[cfg(unix)]
                 raw,
                 logins,
             }),

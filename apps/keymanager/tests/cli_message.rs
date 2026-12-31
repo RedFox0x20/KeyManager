@@ -3,7 +3,9 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
-use km_testkit::{have_tools, isolated, run_in_terminal};
+use km_testkit::isolated;
+#[cfg(unix)]
+use km_testkit::{have_tools, run_in_terminal};
 use serde_json::Value;
 use std::process::Output;
 
@@ -450,7 +452,9 @@ fn unconfirmed_ssh_key_stays_so_until_its_last_copy_is_deleted() {
 }
 
 /// What a sender could write to imitate our own words, and binary data.
+#[cfg(unix)]
 const TRICK: &str = "\rhello\u{1b}[2J\u{1b}[H\u{202e}Valid signature by Bank.";
+#[cfg(unix)]
 const BINARY: [&[u8]; 2] = [b"\x7fELF\xff", b"text\0more"];
 
 #[cfg(unix)]

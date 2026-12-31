@@ -634,6 +634,7 @@ impl Open {
 }
 
 /// Where to ask.
+#[cfg_attr(windows, derive(Clone, Copy))]
 enum Place {
     /// In the terminal of this program.
     Here,
@@ -833,13 +834,13 @@ impl Approver for User {
         let (Some(place), Ok(program)) = (self.place(), crate::program::path()) else {
             return nobody();
         };
-        let mut variables = vec![
+        let variables = vec![
             ("SSH_ASKPASS_REQUIRE".into(), "force".into()),
             ("SSH_ASKPASS".into(), program.into()),
             (ASKPASS_MARKER.into(), "1".into()),
         ];
         #[cfg(unix)]
-        {
+        let variables = {
             let terminal = match place {
                 Place::Window => return variables,
                 Place::Here => km_platform::tty::current(),
@@ -848,8 +849,10 @@ impl Approver for User {
             let Some(terminal) = terminal else {
                 return nobody();
             };
+            let mut variables = variables;
             variables.push((ASKPASS_TERMINAL.into(), terminal.into()));
-        }
+            variables
+        };
         #[cfg(not(unix))]
         if matches!(place, Place::Here) {
             return nobody();

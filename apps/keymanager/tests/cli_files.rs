@@ -3,7 +3,9 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
-use km_testkit::{have_tools, isolated, run_in_terminal};
+use km_testkit::isolated;
+#[cfg(unix)]
+use km_testkit::{have_tools, run_in_terminal};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::Output;

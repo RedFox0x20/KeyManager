@@ -241,7 +241,7 @@ async fn hung_up(stream: &tokio::net::UnixStream) {
 /// Cannot be noticed here. The question ends when its time is over.
 #[cfg(windows)]
 async fn hung_up(_: &tokio::net::windows::named_pipe::NamedPipeServer) {
-    std::future::pending().await
+    std::future::pending::<()>().await;
 }
 
 /// Serves programs until the socket fails.
@@ -1284,7 +1284,9 @@ fn owner(socket: &Path) -> io::Result<u32> {
 }
 
 /// Users have no numbers here, and nothing needs one.
+// The caller is the same on all systems, and on the others this can fail.
 #[cfg(windows)]
+#[expect(clippy::unnecessary_wraps)]
 fn owner(_: &Path) -> io::Result<u32> {
     Ok(0)
 }

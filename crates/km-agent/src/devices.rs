@@ -107,14 +107,15 @@ impl Worker {
         })
     }
 
+    /// The caller is the same on all systems, and has to wait on the others.
     #[cfg(windows)]
-    // The caller is the same on all systems and has to wait on the others.
-    #[expect(clippy::unused_async, reason = "other systems wait here")]
-    async fn start(_: &Setup, _: Prompts) -> io::Result<Self> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn start(_: &Setup, _: Prompts) -> impl Future<Output = io::Result<Self>> {
+        std::future::ready(Err(io::ErrorKind::Unsupported.into()))
     }
 
     /// Whether it was killed or crashed.
+    // On Windows none is ever started, so there is nothing to look at.
+    #[cfg_attr(windows, expect(clippy::unused_self))]
     fn has_ended(&self) -> bool {
         #[cfg(unix)]
         // It says nothing without being asked, so there is only an end to read.

@@ -6,8 +6,10 @@ use crate::activity::record;
 use crate::gnupg_setup;
 use crate::gui::pages::Shared;
 use crate::gui::theme::Tone;
+#[cfg(unix)]
+use crate::gui::widgets::callout;
 use crate::gui::widgets::{
-    badge, callout, card, description, item_title, loaded, name_for_screen_readers, section_gap,
+    badge, card, description, item_title, loaded, name_for_screen_readers, section_gap,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
