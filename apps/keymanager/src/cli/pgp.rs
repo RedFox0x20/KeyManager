@@ -114,6 +114,13 @@ pub enum Command {
         /// Explanation that everyone can read
         #[arg(long, default_value = "")]
         message: String,
+        /// Use the revocation that was made together with the key. It needs no
+        /// passphrase and gives no reason
+        #[arg(
+            long,
+            conflicts_with_all = ["reason", "message", "passphrase_file", "passphrase_fd"]
+        )]
+        prepared: bool,
         #[command(flatten)]
         source: Source,
     },
@@ -489,6 +496,14 @@ fn change_passphrase(
     Ok(())
 }
 
+fn revoke_prepared(key: &str, keys: &KeyStore, cx: &Context) -> Result<KeyEntry> {
+    let key = keys.find(key)?;
+    cx.confirm(&question("Revoke", &key))?;
+    let key = keys.revoke_prepared(&key.info.fingerprint)?;
+    record(&cx.paths, "Revoked an OpenPGP key", key.info.name());
+    Ok(key)
+}
+
 fn revoke(
     key: &str,
     reason: edit::Reason,
@@ -499,9 +514,18 @@ fn revoke(
 ) -> Result<KeyEntry> {
     let key = keys.find(key)?;
     cx.confirm(&question("Revoke", &key))?;
-    let passphrase = current_passphrase(&key, source, cx)?;
     let id = &key.info.fingerprint;
-    let key = keys.revoke(id, passphrase.as_ref(), reason, message)?;
+    let revoked = current_passphrase(&key, source, cx)
+        .and_then(|passphrase| Ok(keys.revoke(id, passphrase.as_ref(), reason, message)?));
+    let is_prepared = key.info.revoked.is_none() && keys.revocation_path(id).is_file();
+    let key = revoked.inspect_err(|_| {
+        if is_prepared {
+            cx.message(&format!(
+                "If you no longer have the passphrase or the secret key, use `keymanager pgp \
+                 revoke {id} --prepared`."
+            ));
+        }
+    })?;
     record(&cx.paths, "Revoked an OpenPGP key", key.info.name());
     Ok(key)
 }
@@ -593,9 +617,11 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             reason,
             message,
             source,
+            prepared: false,
         } => {
             show(&revoke(key, (*reason).into(), message, source, &keys, cx)?)?;
         }
+        Command::Revoke { key, .. } => show(&revoke_prepared(key, &keys, cx)?)?,
         Command::Delete { key } => delete(key, &keys, cx)?,
         Command::Gnupg(command) => exchange(command, &keys, cx)?,
     }

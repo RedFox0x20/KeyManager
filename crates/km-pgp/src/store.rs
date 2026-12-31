@@ -13,6 +13,7 @@ use km_platform::fs::{Existing, WriteError, create_private_dir, lock, write_priv
 use km_platform::tools::find_program;
 use pgp::composed::{ArmorOptions, PublicOrSecret, SignedPublicKey, SignedSecretKey};
 use pgp::crypto::ecc_curve::ECCCurve;
+use pgp::packet::SignatureType;
 use pgp::types::{KeyDetails as _, Password, PublicParams};
 use secrecy::SecretString;
 use std::path::{Path, PathBuf};
@@ -54,6 +55,9 @@ pub enum StoreError {
     /// Without such a signature, nobody can tell what belongs to the key.
     #[error("the key has no valid signature of its own")]
     Unproven,
+    /// Only keys that were created here have one.
+    #[error("no revocation was prepared for this key")]
+    NoPreparedRevocation,
     /// A revocation belongs to a key that is not here, or is not genuine.
     #[error("the revocation does not belong to any stored key")]
     UnknownRevocation,
@@ -689,6 +693,34 @@ impl KeyStore {
         Err(StoreError::UnknownRevocation)
     }
 
+    /// Withdraws a key with the revocation that was prepared when it was created.
+    /// This needs neither the passphrase nor the secret key, and gives no reason.
+    ///
+    /// # Errors
+    /// Fails when there is no such revocation, or it does not fit the key.
+    pub fn revoke_prepared(&self, fingerprint: &str) -> Result<KeyEntry, StoreError> {
+        let _lock = self.lock()?;
+        let primary = self.public_key(fingerprint)?.primary_key;
+        let path = self.revocation_path(fingerprint);
+        let data = match std::fs::read(&path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(StoreError::NoPreparedRevocation);
+            }
+            Err(error) => return Err(StoreError::io(&path)(error)),
+        };
+        let contents = transfer::read(&data);
+        // Keys in the current format come with it, as the standard demands.
+        let with_key = contents.keys.iter().map(to_public);
+        let with_key = with_key.flat_map(|key| key.details.revocation_signatures);
+        let mut found = contents.revocations.into_iter().chain(with_key);
+        let revocation = found.find(|signature| {
+            signature.typ() == Some(SignatureType::KeyRevocation)
+                && signature.verify_key(&primary).is_ok()
+        });
+        self.revoke_with(&revocation.ok_or(StoreError::UnknownRevocation)?)
+    }
+
     /// The public key, for others.
     ///
     /// # Errors
@@ -1201,6 +1233,42 @@ mod tests {
         let revocation = std::fs::read(other.revocation_path(id(&key))).unwrap();
         let error = store.import(&revocation).unwrap_err();
         assert!(matches!(error, StoreError::UnknownRevocation), "{error}");
+    }
+
+    #[test]
+    fn prepared_revocation_needs_no_passphrase() {
+        for profile in [FAST, PgpProfile::default()] {
+            let (_dir, store) = store();
+            let passphrase = SecretString::from("forgotten");
+            let new = || {
+                store
+                    .generate(profile, ME, None, Some(&passphrase))
+                    .unwrap()
+            };
+            let (key, other) = (new(), new());
+            // Neither does the one of another key fit, nor a damaged one.
+            let path = store.revocation_path(id(&key));
+            let right = std::fs::read(&path).unwrap();
+            std::fs::copy(store.revocation_path(id(&other)), &path).unwrap();
+            let error = store.revoke_prepared(id(&key)).unwrap_err();
+            assert!(matches!(error, StoreError::UnknownRevocation), "{error}");
+            std::fs::write(&path, &right[..right.len() / 2]).unwrap();
+            assert!(store.revoke_prepared(id(&key)).is_err());
+            let states = store.list().unwrap().keys;
+            assert!(states.iter().all(|key| key.info.revoked.is_none()));
+
+            std::fs::write(&path, right).unwrap();
+            let revoked = store.revoke_prepared(id(&key)).unwrap();
+            assert_eq!(revoked.info.status(now()), Status::Revoked);
+            // Old messages can still be read.
+            assert_eq!(revoked.secret, SecretPart::Encrypted);
+            let entry = store.find(id(&other)).unwrap();
+            assert_eq!(entry.info.status(now()), Status::Valid);
+
+            std::fs::remove_file(store.revocation_path(id(&other))).unwrap();
+            let error = store.revoke_prepared(id(&other)).unwrap_err();
+            assert!(matches!(error, StoreError::NoPreparedRevocation), "{error}");
+        }
     }
 
     #[test]

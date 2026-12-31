@@ -131,6 +131,30 @@ fn revoke_and_delete_need_confirmation() {
     assert_eq!(home.json(&["list"]).as_array().unwrap().len(), 0);
 }
 
+#[test]
+fn forgotten_passphrase_does_not_keep_a_key_in_use() {
+    let home = Home::new();
+    let generate = |name| {
+        let args = ["generate", name, "--passphrase-file", "pw"];
+        home.ok(&[&args[..], &FAST[..]].concat());
+    };
+    generate(ME);
+    // The refusal names the way out.
+    let output = home.run(&["revoke", "me", "--yes", "--passphrase-file", "bad"]);
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(messages.contains("--prepared"), "{messages}");
+    // It gives no reason, so none is accepted.
+    let both = ["revoke", "me", "--prepared", "--reason", "retired", "--yes"];
+    assert_eq!(home.run(&both).status.code(), Some(2));
+    // Also this way, somebody has to agree.
+    let output = home.run(&["revoke", "me", "--prepared"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(home.json(&["show", "me"])["status"], "valid");
+    home.ok(&["revoke", "me", "--prepared", "--yes"]);
+    assert_eq!(home.json(&["show", "me"])["status"], "revoked");
+}
+
 /// The way back that the documentation describes.
 #[test]
 fn secret_key_that_an_import_replaced_can_be_restored() {
