@@ -9,8 +9,8 @@ use pgp::composed::{SignedPublicKey, SignedPublicSubKey};
 use pgp::crypto::ecc_curve::ECCCurve;
 use pgp::crypto::public_key::PublicKeyAlgorithm;
 use pgp::packet::{
-    PublicKey, RevocationCode, Signature, SignatureConfig, SignatureType, Subpacket, SubpacketData,
-    SubpacketType,
+    KeyFlags, PublicKey, RevocationCode, Signature, SignatureConfig, SignatureType, Subpacket,
+    SubpacketData, SubpacketType,
 };
 use pgp::ser::Serialize;
 use pgp::types::{KeyDetails, KeyVersion, PublicParams, SignedUser, Tag, Timestamp};
@@ -416,13 +416,9 @@ impl BoundKey for pgp::packet::PublicSubkey {
     }
 }
 
-/// The signature that states how long the primary key is valid.
-fn validity_signature(key: &SignedPublicKey) -> Option<&Signature> {
+/// The signature on the main name.
+fn main_signature(key: &SignedPublicKey) -> Option<&Signature> {
     let primary = &key.primary_key;
-    let direct = direct_signature(primary, &key.details.direct_signatures);
-    if primary.version() == KeyVersion::V6 {
-        return direct;
-    }
     let users: Vec<_> = key
         .details
         .users
@@ -432,7 +428,17 @@ fn validity_signature(key: &SignedPublicKey) -> Option<&Signature> {
         .map(|(signature, _)| signature)
         .collect();
     let main = newest(users.iter().copied().filter(|s| s.is_primary()));
-    let user = main.or_else(|| newest(users));
+    main.or_else(|| newest(users))
+}
+
+/// The signature that states how long the primary key is valid.
+fn validity_signature(key: &SignedPublicKey) -> Option<&Signature> {
+    let primary = &key.primary_key;
+    let direct = direct_signature(primary, &key.details.direct_signatures);
+    if primary.version() == KeyVersion::V6 {
+        return direct;
+    }
+    let user = main_signature(key);
     user.filter(|s| s.key_expiration_time().is_some())
         .or(direct)
         .or(user)
@@ -456,6 +462,18 @@ fn revocation_reason(signature: &Signature) -> String {
         Some(text) => format!("{reason}: {text}"),
         None => reason.to_owned(),
     }
+}
+
+/// What the owner says the primary key is for, wherever it is said.
+fn primary_flags(key: &SignedPublicKey) -> Option<KeyFlags> {
+    let direct = direct_signature(&key.primary_key, &key.details.direct_signatures);
+    let places = [validity_signature(key), main_signature(key), direct];
+    places.into_iter().flatten().find_map(|signature| {
+        protected_parts(signature).find_map(|part| match &part.data {
+            SubpacketData::KeyFlags(flags) => Some(flags.clone()),
+            _ => None,
+        })
+    })
 }
 
 fn describe_subkey(primary: &PublicKey, subkey: &SignedPublicSubKey) -> Option<SubkeyInfo> {
@@ -550,10 +568,7 @@ pub(crate) fn primary_signs(key: &SignedPublicKey) -> bool {
         return false;
     }
     // Keys from the last century do not say what they are for.
-    validity_signature(key).is_some_and(|signature| {
-        let flags = signature.key_flags();
-        flags.sign() || flags == pgp::packet::KeyFlags::default()
-    })
+    validity_signature(key).is_some() && primary_flags(key).is_none_or(|flags| flags.sign())
 }
 
 /// Whether the owner's software reads the current message format, which

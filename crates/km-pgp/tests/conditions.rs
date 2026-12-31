@@ -11,7 +11,7 @@ use km_pgp::{Password, SecretKey};
 use km_testkit::{Sandbox, have_tools};
 use pgp::composed::{ArmorOptions, SignedPublicKey};
 use pgp::packet::{
-    Notation, PacketTrait as _, RevocationCode, Signature, SignatureConfig,
+    KeyFlags, Notation, PacketTrait as _, RevocationCode, Signature, SignatureConfig,
     SignatureType, Subpacket, SubpacketData,
 };
 use pgp::types::{KeyDetails as _, Tag, Timestamp};
@@ -188,6 +188,42 @@ fn revocation_with_an_unknown_condition_counts() {
         if let Some(info) = inspect(&withdrawn.to_public_key()) {
             assert!(info.user_ids[0].revoked);
         }
+    }
+}
+
+#[test]
+fn use_of_the_primary_key_is_taken_from_wherever_it_is_said() {
+    let new = || generate(PROFILES[0], "Me", None).unwrap();
+    let flags = |sign: bool| {
+        let mut flags = KeyFlags::default();
+        flags.set_certify(true);
+        flags.set_sign(sign);
+        regular(SubpacketData::KeyFlags(flags))
+    };
+    let nothing = regular(SubpacketData::KeyFlags(KeyFlags::default()));
+    // What the name says, what the key says directly, and the result.
+    let cases = [
+        (vec![flags(false)], Some(vec![]), false),
+        (vec![flags(true)], Some(vec![]), true),
+        (vec![], Some(vec![flags(false)]), false),
+        (vec![flags(false)], None, false),
+        (vec![nothing], None, false),
+        (vec![], Some(vec![]), true),
+        (vec![], None, true),
+    ];
+    for (named, direct, expected) in cases {
+        let mut key = new();
+        let text = format!("{named:?}, {direct:?}");
+        let name = config(&key, SignatureType::CertPositive, 0, named);
+        key.details.users[0].signatures = vec![about_name(&key, name)];
+        let direct = direct.map(|direct| config(&key, SignatureType::Key, 0, direct));
+        let direct = direct.map(|direct| about_key(&key, direct));
+        key.details.direct_signatures = direct.into_iter().collect();
+        let public = key.to_public_key();
+        assert_eq!(inspect(&public).unwrap().signs, expected, "{text}");
+        let signature = bytes(&sign(&key, []));
+        let verdict = check(&signature, b"hello", &[public]);
+        assert_eq!(verdict == Verdict::Valid, expected, "{text}: {verdict:?}");
     }
 }
 
