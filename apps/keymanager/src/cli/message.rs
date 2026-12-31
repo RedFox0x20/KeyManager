@@ -9,8 +9,8 @@ use crate::agent_keys::{self, Asking};
 use crate::cards;
 use crate::contacts::{Advice, open_book};
 use crate::messages::{
-    DEFAULT_NAMESPACE, KnownKeys, Outcome, Report, can_sign_somehow, forged, keys_for, overall,
-    printable, quantum_warning, read_secret, with_extension, without_extension, write_file,
+    DEFAULT_NAMESPACE, KnownKeys, Outcome, Report, can_sign_somehow, forged, keys_for,
+    other_revocation, overall, printable, quantum_warning, read_secret, with_extension, without_extension, write_file,
 };
 use crate::{outdated_pgp, through_gnupg};
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -588,6 +588,9 @@ pub fn encrypt(args: &Encrypt, cx: &Context) -> Result<Exit> {
         let key = keys.find(query)?;
         if let Some(note) = Advice::for_pgp(&contacts, &key).note()? {
             cx.message(&format!("note: {note}"));
+        }
+        if let Some(note) = other_revocation(&key.info) {
+            cx.message(&format!("warning: {}: {note}", printable(key.info.name())));
         }
         let public = keys.public_key(&key.info.fingerprint)?;
         recipients.push(Recipient::new(&public)?);

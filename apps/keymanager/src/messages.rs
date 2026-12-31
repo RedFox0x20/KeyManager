@@ -10,7 +10,7 @@ use km_core::outdated::Outdated;
 use km_discovery::contacts::{Book, Kind, Trust};
 use km_pgp::PublicKey;
 use km_pgp::gnupg::{Belief, Gnupg, Judged};
-use km_pgp::info::{Status, key_id, now};
+use km_pgp::info::{KeyInfo, Status, key_id, now};
 use km_pgp::message::{self, Opener, Recipient, SHA1, Verdict, broken_hash};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::fs::{Access, Existing, Staged};
@@ -212,6 +212,19 @@ pub fn forged(reports: &[Report]) -> Option<&Report> {
     reports
         .iter()
         .find(|report| report.outcome == Outcome::Invalid && !report.intact)
+}
+
+/// A note about a key that somebody else seems to have revoked for the owner.
+pub fn other_revocation(info: &KeyInfo) -> Option<String> {
+    // Nothing is left to doubt if the owner did it too.
+    let revoker = info
+        .revoked_by
+        .as_ref()
+        .filter(|_| info.revoked.is_none())?;
+    Some(format!(
+        "The key seems to be revoked by somebody whom its owner allowed to do so (key {revoker}). \
+         This cannot be checked here, so ask the owner."
+    ))
 }
 
 /// What to say about a signature with a condition that nobody here understands.
@@ -496,7 +509,9 @@ impl KnownKeys {
                 } else {
                     String::new()
                 };
-                (outcome, text + note + &hint)
+                let revocation = info.and_then(other_revocation);
+                let revocation = revocation.map_or_else(String::new, |note| format!(" {note}"));
+                (outcome, text + note + &hint + &revocation)
             }
             Verdict::UnknownKey => {
                 let text =

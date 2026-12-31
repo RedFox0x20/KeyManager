@@ -434,3 +434,44 @@ fn signature_with_an_unknown_condition_is_neither_right_nor_wrong() {
     home.gpg(&[&known[..], &["-b", "note"]].concat(), b"");
     assert_eq!(home.json(&["verify", "note.sig"])["outcome"], "valid");
 }
+
+#[test]
+fn key_revoked_by_somebody_else_gets_a_note() {
+    if !have_tools(&["gpg", "gpgconf"]) {
+        return;
+    }
+    let home = Home::new();
+    let create = |name| home.gpg(&["--quick-gen-key", name, "ed25519", "sign", "never"], b"");
+    create("Friend");
+    let listed = String::from_utf8(home.gpg(&["--with-colons", "-k"], b"")).unwrap();
+    let friend = listed.lines().find(|line| line.starts_with("fpr")).unwrap();
+    let friend = friend.split(':').nth(9).unwrap();
+    let wanted = format!(
+        "Key-Type: eddsa\nKey-Curve: ed25519\nKey-Usage: sign\nSubkey-Type: ecdh\n\
+         Subkey-Curve: cv25519\nName-Real: Owner\nRevoker: 22:{friend}\nExpire-Date: 0\n\
+         %commit\n"
+    );
+    home.gpg(&["--full-gen-key"], wanted.as_bytes());
+    home.gpg(&["-u", "Owner", "-b", "note"], b"");
+    let import = || {
+        home.0
+            .write("owner.asc", home.gpg(&["--export", "Owner"], b""));
+        home.ok(&["pgp", "import", "owner.asc"]);
+        let verified = home.ok(&["verify", "note.sig"]).stdout;
+        let sealed = home.ok(&["encrypt", "note", "--force", "-r", "Owner"]);
+        (String::from_utf8(verified).unwrap(), messages(&sealed))
+    };
+    let (verified, sealed) = import();
+    assert!(!verified.contains("revoked") && !sealed.contains("revoked"));
+    let arguments = "--yes --quiet --pinentry-mode loopback --passphrase-file pw --no-tty \
+                     --command-fd 0 --armor --desig-revoke Owner";
+    let arguments: Vec<_> = arguments.split_whitespace().collect();
+    let revocation = home.start(home.0.command("gpg"), &arguments, b"y\n0\n\ny\n");
+    assert!(revocation.status.success(), "{revocation:?}");
+    home.gpg(&["--import"], &revocation.stdout);
+    let (verified, sealed) = import();
+    for text in [verified, sealed] {
+        assert!(text.contains("seems to be revoked"), "{text}");
+        assert!(text.contains(friend), "{text}");
+    }
+}

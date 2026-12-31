@@ -9,7 +9,7 @@ use km_pgp::key::generate;
 use km_pgp::message::{Opener, Sealed, Verdict, verify, verify_text};
 use km_pgp::{Password, SecretKey};
 use km_testkit::{Sandbox, have_tools};
-use pgp::composed::{ArmorOptions, SignedPublicKey};
+use pgp::composed::{ArmorOptions, Deserializable, SignedPublicKey, SignedSecretKey};
 use pgp::packet::{
     KeyFlags, Notation, PacketTrait as _, RevocationCode, Signature, SignatureConfig,
     SignatureType, Subpacket, SubpacketData,
@@ -180,6 +180,7 @@ fn revocation_with_an_unknown_condition_counts() {
         revoked.details.revocation_signatures.push(revocation);
         let info = inspect(&revoked.to_public_key()).unwrap();
         assert!(info.revoked.is_some());
+        assert_eq!(info.revoked_by, None);
 
         let mut withdrawn = key.clone();
         let revocation = config(&key, SignatureType::CertRevocation, 5, extra());
@@ -235,6 +236,11 @@ fn gpg(sandbox: &Sandbox, arguments: &str, input: &[u8]) -> Vec<u8> {
     sandbox.run_ok("gpg", &all, input)
 }
 
+fn public_key(sandbox: &Sandbox, name: &str) -> SignedPublicKey {
+    let exported = gpg(sandbox, &format!("--export {name}"), b"");
+    SignedPublicKey::from_bytes(&exported[..]).unwrap()
+}
+
 #[test]
 fn conditions_from_gnupg_are_noticed_in_every_kind_of_message() {
     if !have_tools(&["gpg"]) {
@@ -272,4 +278,50 @@ fn conditions_from_gnupg_are_noticed_in_every_kind_of_message() {
             assert_eq!(output, b"hello\n");
         }
     }
+}
+
+/// `GnuPG` writes the allowed revoker into a signature that says nothing else.
+#[test]
+fn revocation_by_somebody_else_gets_a_note() {
+    if !have_tools(&["gpg"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    gpg(&sandbox, "--quick-gen-key Friend ed25519 sign never", b"");
+    gpg(&sandbox, "--quick-gen-key Stranger ed25519 sign never", b"");
+    let friend = inspect(&public_key(&sandbox, "Friend"))
+        .unwrap()
+        .fingerprint;
+    let wanted = format!(
+        "%no-protection\nKey-Type: eddsa\nKey-Curve: ed25519\nKey-Usage: cert\n\
+         Name-Real: Owner\nRevoker: 22:{friend}\nExpire-Date: 0\n%commit\n"
+    );
+    gpg(&sandbox, "--full-gen-key", wanted.as_bytes());
+    let owner = inspect(&public_key(&sandbox, "Owner")).unwrap();
+    assert!(!owner.signs, "the name says that it only certifies");
+    assert_eq!((&owner.revoked, &owner.revoked_by), (&None, &None));
+
+    // GnuPG asks whether to do it, for the reason, for a text, and again.
+    let arguments = "--command-fd 0 --armor --desig-revoke Owner".split(' ');
+    let common = GPG.split(' ').filter(|argument| *argument != "--batch");
+    let all: Vec<_> = common.chain(["--no-tty"]).chain(arguments).collect();
+    let revocation = sandbox.run_ok("gpg", &all, b"y\n0\n\ny\n");
+    gpg(&sandbox, "--import", &revocation);
+    let revoked = public_key(&sandbox, "Owner");
+    let info = inspect(&revoked).unwrap();
+    assert_eq!(info.revoked, None);
+    assert_eq!(info.revoked_by, Some(friend));
+
+    // Somebody whom the owner did not name is not worth a word.
+    let stranger = gpg(&sandbox, "--armor --export-secret-keys Stranger", b"");
+    let (stranger, _) = SignedSecretKey::from_armor_single(&stranger[..]).unwrap();
+    let mut accused = revoked;
+    let revocation = config(&stranger, SignatureType::KeyRevocation, 0, []);
+    let revocation = revocation.sign_key(
+        &stranger.primary_key,
+        &Password::empty(),
+        &accused.primary_key,
+    );
+    accused.details.revocation_signatures = vec![revocation.unwrap()];
+    assert_eq!(inspect(&accused).unwrap().revoked_by, None);
 }

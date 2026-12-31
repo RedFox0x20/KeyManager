@@ -49,6 +49,9 @@ pub struct KeyInfo {
     pub expires: Option<Seconds>,
     /// Why the key was revoked, if it was.
     pub revoked: Option<String>,
+    /// Who else claims to have revoked the key, if the owner allowed that person
+    /// to do so. Only a hint, because nobody checked that signature.
+    pub revoked_by: Option<String>,
     /// Names, with the primary one first.
     pub user_ids: Vec<UserIdInfo>,
     /// Subkeys, in the order of the file.
@@ -476,6 +479,43 @@ fn primary_flags(key: &SignedPublicKey) -> Option<KeyFlags> {
     })
 }
 
+/// Fingerprint of somebody else who seems to have revoked the key and may do so.
+fn other_revoker(key: &SignedPublicKey) -> Option<String> {
+    let primary = &key.primary_key;
+    let details = &key.details;
+    let direct = details.direct_signatures.iter().filter(|s| {
+        s.typ() == Some(SignatureType::Key) && in_force(s) && s.verify_key(primary).is_ok()
+    });
+    let users = details.users.iter();
+    let named = users.filter_map(|user| Some(user_signature(primary, user)?.0));
+    let parts = direct.chain(named).flat_map(protected_parts);
+    let allowed: Vec<_> = parts
+        .filter_map(|part| match &part.data {
+            SubpacketData::RevocationKey(revoker) => Some(&revoker.fingerprint),
+            _ => None,
+        })
+        .map(|bytes| {
+            let digits: Vec<_> = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+            digits.concat()
+        })
+        .collect();
+    let mut revocations = details.revocation_signatures.iter().filter(|s| {
+        s.typ() == Some(SignatureType::KeyRevocation) && s.verify_key(primary).is_err()
+    });
+    revocations.find_map(|signature| {
+        let fingerprint = signature
+            .issuer_fingerprint()
+            .first()
+            .map(|id| format!("{id:X}"));
+        let id = signature.issuer_key_id().first().map(ToString::to_string);
+        let issuer = fingerprint.or(id)?;
+        let mut allowed = allowed.iter();
+        let found = allowed
+            .find(|revoker| **revoker == issuer || key_id(revoker).eq_ignore_ascii_case(&issuer));
+        found.cloned()
+    })
+}
+
 fn describe_subkey(primary: &PublicKey, subkey: &SignedPublicSubKey) -> Option<SubkeyInfo> {
     let (binding, revoked) = subkey_signature(primary, &subkey.key, &subkey.signatures)?;
     let flags = binding.key_flags();
@@ -545,6 +585,7 @@ pub fn inspect(key: &SignedPublicKey) -> Option<KeyInfo> {
         created: primary.created_at().as_secs().into(),
         expires: validity.and_then(|s| expiry(primary.created_at(), s)),
         revoked: revocation.map(revocation_reason),
+        revoked_by: other_revoker(key),
         user_ids: users.into_iter().map(|(_, user)| user).collect(),
         subkeys,
     })
