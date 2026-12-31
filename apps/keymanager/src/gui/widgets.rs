@@ -307,6 +307,14 @@ impl SecretInput {
         })
     }
 
+    /// A field in which somebody typed this.
+    #[cfg(test)]
+    pub fn typed(text: &str) -> Self {
+        let mut input = Self::default();
+        input.0.push_str(text);
+        input
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -500,8 +508,32 @@ impl NewPassphrase {
         }
     }
 
-    /// Hands over the passphrase, or `None` for an unprotected key.
+    /// Hands over the passphrase, or `None` for an unprotected key. Both fields are
+    /// empty afterwards.
     pub fn take(&mut self) -> Option<SecretString> {
-        (!self.unprotected).then(|| self.passphrase.take())
+        self.repeat = SecretInput::default();
+        let passphrase = self.passphrase.take();
+        (!self.unprotected).then_some(passphrase)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use secrecy::ExposeSecret;
+
+    #[test]
+    fn new_passphrase_leaves_nothing_in_its_fields() {
+        for unprotected in [false, true] {
+            let mut fields = NewPassphrase {
+                passphrase: SecretInput::typed("secret"),
+                repeat: SecretInput::typed("secret"),
+                unprotected,
+            };
+            let taken = fields.take();
+            let taken = taken.as_ref().map(ExposeSecret::expose_secret);
+            assert_eq!(taken, (!unprotected).then_some("secret"));
+            assert!(fields.passphrase.is_empty() && fields.repeat.is_empty());
+        }
     }
 }

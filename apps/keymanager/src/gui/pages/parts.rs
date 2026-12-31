@@ -467,6 +467,7 @@ impl SignerField {
             callout(ui, Tone::Info, text);
             return false;
         }
+        let before = self.chosen.clone();
         let current = choices
             .iter()
             .find(|c| Some(&c.key) == self.chosen.as_ref());
@@ -484,6 +485,10 @@ impl SignerField {
             });
             field.response
         });
+        if self.chosen != before {
+            // It was meant for the other key.
+            self.passphrase = SecretInput::default();
+        }
         let chosen = choices
             .into_iter()
             .find(|c| Some(&c.key) == self.chosen.as_ref());
@@ -504,9 +509,13 @@ impl SignerField {
         }
     }
 
-    /// Hands over the passphrase and clears the field.
+    /// Hands over the passphrase and clears the field. There is none if the chosen
+    /// key does not need it, even if one was typed for another key.
     pub fn take_passphrase(&mut self) -> Option<secrecy::SecretString> {
-        (!self.passphrase.is_empty()).then(|| self.passphrase.take())
+        let is_needed = self.locked || self.in_gnupg.is_some();
+        let is_there = is_needed && !self.passphrase.is_empty();
+        let passphrase = self.passphrase.take();
+        is_there.then_some(passphrase)
     }
 }
 
@@ -617,6 +626,19 @@ pub fn collect<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passphrase_of_another_key_is_not_handed_over() {
+        for locked in [false, true] {
+            let mut field = SignerField {
+                passphrase: SecretInput::typed("secret"),
+                locked,
+                ..SignerField::default()
+            };
+            assert_eq!(field.take_passphrase().is_some(), locked);
+            assert!(field.passphrase.is_empty());
+        }
+    }
 
     #[test]
     fn only_a_trusted_signature_looks_good() {
