@@ -217,28 +217,30 @@ impl GitSigning {
         let idle = !self.dialogs.is_working();
         let can_undo = idle && (current.signs_commits || current.key.is_some());
         let ready = idle && current.key.is_some() && shared.may_open_windows;
-        let button = egui::Button::new(format!("{}  Make a test signature", icon::SEAL_CHECK));
-        let hint = "Signs a commit that is not kept, and lets git check it";
-        if ui.add_enabled(ready, button).on_hover_text(hint).clicked() {
-            let (git, scope) = (git(paths), scope.clone());
-            self.dialogs.run(Task::action(ui.ctx(), move || {
-                git.test(&scope, false)
-                    .map(|_| "Git signed a test commit and accepts the signature.".to_owned())
-                    .map_err(|e| e.to_string())
-            }));
-        }
-        let button = egui::Button::new(format!("{}  Stop signing", icon::X));
-        let hint = "Shows first which settings are removed";
-        if ui
-            .add_enabled(can_undo, button)
-            .on_hover_text(hint)
-            .clicked()
-        {
-            self.dialogs.open(Undo::new(ui, scope, paths));
-        }
-        if !idle {
-            ui.spinner();
-        }
+        ui.horizontal_wrapped(|ui| {
+            let button = egui::Button::new(format!("{}  Make a test signature", icon::SEAL_CHECK));
+            let hint = "Signs a commit that is not kept, and lets git check it";
+            if ui.add_enabled(ready, button).on_hover_text(hint).clicked() {
+                let (git, scope) = (git(paths), scope.clone());
+                self.dialogs.run(Task::action(ui.ctx(), move || {
+                    git.test(&scope, false)
+                        .map(|_| "Git signed a test commit and accepts the signature.".to_owned())
+                        .map_err(|e| e.to_string())
+                }));
+            }
+            let button = egui::Button::new(format!("{}  Stop signing", icon::X));
+            let hint = "Shows first which settings are removed";
+            if ui
+                .add_enabled(can_undo, button)
+                .on_hover_text(hint)
+                .clicked()
+            {
+                self.dialogs.open(Undo::new(ui, scope, paths));
+            }
+            if !idle {
+                ui.spinner();
+            }
+        });
     }
 
     /// Lets the user choose a key or a certificate.
