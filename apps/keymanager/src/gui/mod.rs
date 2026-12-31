@@ -83,6 +83,15 @@ pub fn takes_dropped_files() -> bool {
     !cfg!(target_os = "linux") || !is_any_set(&["WAYLAND_DISPLAY", "WAYLAND_SOCKET"])
 }
 
+/// What an empty field for a file says.
+pub fn file_hint() -> &'static str {
+    if takes_dropped_files() {
+        "Type a path, or drop a file here"
+    } else {
+        "Type a path, or choose a file"
+    }
+}
+
 fn is_any_set(names: &[&str]) -> bool {
     let mut values = names.iter().filter_map(std::env::var_os);
     values.any(|value| !value.is_empty())

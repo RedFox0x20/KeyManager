@@ -332,7 +332,7 @@ impl GitSigning {
         item_title(ui, title);
         let text = RichText::new(plan.to_string()).monospace();
         ui.add(egui::Label::new(text).wrap());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if primary_button(ui, button, !self.dialogs.is_working()) {
                 let (plan, scope) = (plan.clone(), scope.clone());
                 let paths = shared.paths.clone();

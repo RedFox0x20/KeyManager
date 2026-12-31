@@ -921,7 +921,11 @@ fn import(
     places: &Places,
 ) -> Action {
     ui.heading("Import OpenPGP keys");
-    let hint = "Also reads revocations. You can drop a file on the window as well.";
+    let hint = if crate::gui::takes_dropped_files() {
+        "Also reads revocations. You can drop a file on the window as well."
+    } else {
+        "Also reads revocations."
+    };
     description(ui, hint);
     file.show(ui, "File", "/path/to/key.asc", shared);
     labelled(ui, "Or paste the key here", |ui| {

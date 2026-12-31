@@ -113,7 +113,7 @@ impl Exchange {
         ui: &mut Ui,
         shared: &Shared,
     ) -> Option<Box<dyn FnOnce() -> Result<String> + Send>> {
-        let hint = "Type a path, or drop a file here";
+        let hint = crate::gui::file_hint();
         self.source.show(ui, "PKCS#12 file", hint, shared);
         self.password.show(ui, "Password of the file");
         text_field(ui, "Name for the certificate", &mut self.name, "work");

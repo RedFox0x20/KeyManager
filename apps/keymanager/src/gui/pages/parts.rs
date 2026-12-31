@@ -118,7 +118,7 @@ impl Input {
             ui.selectable_value(&mut self.is_file, true, "File");
         });
         if self.is_file {
-            let hint = "Type a path, or drop a file here";
+            let hint = crate::gui::file_hint();
             self.file.show(ui, label, hint, shared);
         } else {
             labelled(ui, label, |ui| {
