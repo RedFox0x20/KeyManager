@@ -12,8 +12,10 @@ use crate::login::{Login, path_option, try_login};
 use crate::server::Listed;
 use crate::session::{Client, Outcome, SessionError, TestReport, is_complete};
 use crate::store::{KeyEntry, StoreError, check_existing_name};
+use km_core::stored::{self, StoredError};
 use km_platform::fs::{Existing, WriteError, create_private_dir, private_temp_dir, write_private};
 use km_platform::tools::background_command;
+use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use ssh_key::{HashAlg, PrivateKey, PublicKey};
 use std::collections::BTreeMap;
@@ -69,8 +71,13 @@ pub enum RotationError {
     #[error("`{0}` is no longer the key that this replacement was started with")]
     KeyChanged(String),
     /// The file with the progress cannot be used.
-    #[error("cannot read {0}; it is damaged or from a newer version")]
-    Unreadable(PathBuf),
+    #[error("cannot use {path}: {source}")]
+    Unreadable {
+        /// The file.
+        path: PathBuf,
+        /// What is wrong with it.
+        source: StoredError,
+    },
     /// The server does not list the new key, so the old one stays.
     #[error("the new key is not in the authorized keys on the server, so the old one stays there")]
     NewKeyMissing,
@@ -178,6 +185,8 @@ pub struct Host {
 /// The replacement of one key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rotation {
+    /// Files without a number count as the first version, see [`stored`].
+    #[serde(default)]
     version: u32,
     /// Name of the key to replace.
     pub old: String,
@@ -330,10 +339,17 @@ impl Rotations {
             }
             Err(error) => return Err(io_error(&path)(error)),
         };
-        serde_json::from_slice::<Rotation>(&text)
-            .ok()
-            .filter(|rotation| rotation.version == VERSION && rotation.old == old)
-            .ok_or(RotationError::Unreadable(path))
+        let read = stored::read(&text, stored::VERSION, VERSION);
+        read.and_then(|mut rotation: Rotation| {
+            if rotation.old != old {
+                let text = format!("it is about the key `{}`", rotation.old);
+                return Err(serde_json::Error::custom(text).into());
+            }
+            // Written back in the form of this version.
+            rotation.version = VERSION;
+            Ok(rotation)
+        })
+        .map_err(|source| RotationError::Unreadable { path, source })
     }
 
     /// Lists all replacements, sorted by the name of the old key.
@@ -896,6 +912,46 @@ mod tests {
             rotations.get("old"),
             Err(RotationError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn progress_of_other_versions_is_read_or_named() {
+        // Written by version 0.1.0.
+        let old = r#"{
+          "version": 1,
+          "old": "id",
+          "old_public_key": "ssh-ed25519 AAAA",
+          "new": "next",
+          "new_public_key": "ssh-ed25519 BBBB",
+          "hosts": [{"name": "web", "step": "verified"}],
+          "skipped": ["git"]
+        }"#;
+        let dir = tempfile::tempdir().unwrap();
+        let rotations = Rotations::new(dir.path());
+        let file = dir.path().join("id.json");
+        for text in [old, &old.replace("\"version\": 1,", "")] {
+            std::fs::write(&file, text).unwrap();
+            let rotation = rotations.update("id", |rotation| rotation.add_found("git"));
+            let rotation = rotation.unwrap();
+            assert_eq!(rotation.hosts.len(), 1);
+            assert_eq!(rotation.hosts[0].step, Step::Verified);
+            let written = std::fs::read_to_string(&file).unwrap();
+            assert!(written.contains("\"version\": 1"), "{written}");
+        }
+
+        let newer = old.replace("\"version\": 1", "\"version\": 2");
+        std::fs::write(&file, &newer).unwrap();
+        for error in [
+            rotations.get("id").unwrap_err(),
+            rotations.update("id", |_| {}).unwrap_err(),
+            rotations.list().unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("newer version"), "{error}");
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
+        std::fs::write(&file, old.replace("\"id\"", "\"other\"")).unwrap();
+        let error = rotations.get("id").unwrap_err();
+        assert!(error.to_string().contains("damaged"), "{error}");
     }
 
     #[test]
