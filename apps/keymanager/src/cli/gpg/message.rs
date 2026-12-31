@@ -3,14 +3,16 @@
 use super::unlock::{is_held, opener, sign_detached, signer};
 use super::{
     Action, Known, Options, all_unknown, created_line, has_real, input_file, leave_to, read_file,
-    read_input, real, report, trust_of,
+    read_input, real, report, trust_for,
 };
 use crate::cli::message::{Input, open};
 use crate::contacts::open_book;
 use crate::messages::{
-    for_terminal, keys_for, printable, with_extension, write_file, write_stdout,
+    contact_of, for_terminal, keys_for, other_revocation, printable, with_extension, write_file,
+    write_stdout,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
+use km_discovery::contacts::{Kind as ContactKind, Trust};
 use km_pgp::message::{self, Checked, Kind, MessageError, Recipient, Sealed, Verdict, detect};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart, StoreError};
 use km_platform::fs::{Access, Existing, private_temp_dir, write_private};
@@ -279,16 +281,25 @@ impl Call<'_> {
             };
             let name = printable(key.info.name());
             let id = &key.info.fingerprint;
-            match trust_of(&contacts, &key) {
+            match trust_for(&contacts, &key, query) {
                 "NEVER" => {
                     self.status(&format!("INV_RECP 10 {id}"))?;
                     bail!("you rejected the key {id} of {name}, so nothing is encrypted for it");
                 }
                 "UNDEFINED" if !options.trust_all => {
-                    let reason = anyhow!(
-                        "nobody has confirmed that the key {id} belongs to {name}; compare it with \
-                         its owner and use `keymanager contacts trust`, or add --always-trust"
-                    );
+                    let reason = match contact_of(&contacts, ContactKind::OpenPgp, id) {
+                        Some((contact, Trust::Verified)) => anyhow!(
+                            "you verified the key {id} of {contact}, but `{}` is not among their \
+                             addresses. The owner of a key chooses the names on it. If it is \
+                             right, add it with `keymanager contacts add NAME --address ADDRESS`",
+                            printable(query)
+                        ),
+                        _ => anyhow!(
+                            "nobody has confirmed that the key {id} belongs to {name}; compare it \
+                             with its owner and use `keymanager contacts trust`, or add \
+                             --always-trust"
+                        ),
+                    };
                     if key.info.version == 4 && has_real("gpg") {
                         // The user may have confirmed it there.
                         return self.leave(reason);
@@ -297,6 +308,9 @@ impl Call<'_> {
                     return Err(reason);
                 }
                 _ => {}
+            }
+            if let Some(note) = other_revocation(&key.info) {
+                eprintln!("km-gpg: WARNING: {note}");
             }
             recipients.push(Recipient::new(&store.public_key(id)?)?);
         }

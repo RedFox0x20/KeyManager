@@ -347,6 +347,40 @@ fn repository_uses_the_list_of_its_team() {
 }
 
 #[test]
+fn commit_of_a_contact_shows_the_name_that_the_user_knows() {
+    if !have_tools(&["git"]) {
+        return;
+    }
+    let (home, other) = (Home::new(), Home::new());
+    let made = other
+        .command("pgp generate --no-passphrase")
+        .arg("Linus Torvalds <mallory@example.org>")
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    other.ok("git setup --save");
+    assert!(other.commit().status.success());
+    home.sandbox.write("key.asc", other.ok("pgp export Linus"));
+    home.git(&format!(
+        "clone --quiet {} repository",
+        other.path().join("repository").display()
+    ));
+    home.git("config --global gpg.program km-gpg");
+    let shown = || home.git("-C repository log -1 --format=%G?|%GS");
+    // Nobody has the key, then nobody confirmed it.
+    assert_eq!(shown().trim(), "E|");
+    home.ok("contacts import Mallory key.asc");
+    assert_eq!(shown().trim(), "U|Mallory <mallory@example.org>");
+    let checked = home.try_git("-C repository verify-commit HEAD");
+    assert!(checked.status.success(), "{checked:?}");
+    assert!(error(&checked).contains("not verified"), "{checked:?}");
+    home.ok("--yes contacts trust Mallory");
+    assert_eq!(shown().trim(), "G|Mallory <mallory@example.org>");
+    let checked = home.try_git("-C repository verify-commit HEAD");
+    assert!(!error(&checked).contains("Linus"), "{checked:?}");
+}
+
+#[test]
 fn setup_for_one_repository_leaves_the_others_alone() {
     if !have_tools(&["git", "ssh-keygen"]) {
         return;

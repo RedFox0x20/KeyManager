@@ -1,7 +1,9 @@
 //! Lists keys in the format that `gpg` has for programs, which the file
 //! `doc/DETAILS` of GnuPG describes.
 
-use super::{FAILURE, Options, has_real, leave_to, real_command, trust_of};
+use super::{
+    FAILURE, Options, has_real, leave_to, real_command, trust_for, trust_in_name, trust_of,
+};
 use crate::contacts::open_book;
 use anyhow::{Result, anyhow};
 use km_discovery::contacts::Book;
@@ -78,10 +80,10 @@ impl Part<'_> {
     }
 }
 
-fn describe(key: &KeyEntry, trust: &str, secret: bool) -> String {
+fn describe(key: &KeyEntry, contacts: &Book, secret: bool) -> String {
     let info = &key.info;
     let is_valid = info.status(now()) == Status::Valid;
-    let whole = validity(info, trust);
+    let whole = validity(info, trust_of(contacts, key));
     let place = |part: &str| {
         let on_card = key.on_card.iter().any(|held| held.fingerprint == part);
         let is_primary = part == info.fingerprint;
@@ -125,7 +127,11 @@ fn describe(key: &KeyEntry, trust: &str, secret: bool) -> String {
     }
     .write(&mut text);
     for user in &info.user_ids {
-        let validity = if user.revoked { 'r' } else { whole };
+        let validity = if user.revoked {
+            'r'
+        } else {
+            validity(info, trust_in_name(contacts, key, &user.name))
+        };
         let name = field(&user.name);
         let _ = writeln!(
             text,
@@ -186,7 +192,7 @@ fn without(listing: &str, listed: &[KeyEntry]) -> String {
 
 fn describe_all(keys: &[KeyEntry], contacts: &Book, secret: bool) -> String {
     keys.iter()
-        .map(|key| describe(key, trust_of(contacts, key), secret))
+        .map(|key| describe(key, contacts, secret))
         .collect()
 }
 
@@ -201,6 +207,7 @@ pub(super) fn list(
         return leave_to("gpg", arguments, paths, reason);
     }
     let store = KeyStore::new(paths.openpgp());
+    let contacts = open_book(paths)?;
     let mut keys: Vec<KeyEntry> = Vec::new();
     // What only the real one may know, because we have nothing or only something
     // similar. Like `gpg`, a list also has the keys with a similar name.
@@ -216,7 +223,13 @@ pub(super) fn list(
         matches.retain(|key| !secret || key.has_secret());
         has_all &= !matches.is_empty();
         let exact = store.find_all_exact(&query_text)?;
-        if exact.iter().any(|key| matches.contains(key)) {
+        // Not one that only claims the name of somebody whose key GnuPG may have.
+        let is_theirs =
+            |key: &KeyEntry| trust_for(&contacts, key, &query_text) == trust_of(&contacts, key);
+        if exact
+            .iter()
+            .any(|key| matches.contains(key) && is_theirs(key))
+        {
             found.push(query);
         }
         for key in matches {
@@ -225,7 +238,7 @@ pub(super) fn list(
             }
         }
     }
-    let mut text = describe_all(&keys, &open_book(paths)?, secret);
+    let mut text = describe_all(&keys, &contacts, secret);
     let is_complete = !options.files.is_empty() && found.len() == options.files.len();
     let mut code = ExitCode::SUCCESS;
     if !is_complete && has_real("gpg") {

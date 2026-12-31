@@ -486,7 +486,17 @@ fn key_revoked_by_somebody_else_gets_a_note() {
     let revocation = home.start(home.0.command("gpg"), &arguments, b"y\n0\n\ny\n");
     assert!(revocation.status.success(), "{revocation:?}");
     let (verified, sealed) = import(&revocation.stdout);
-    for text in [verified, sealed] {
+    let for_git = messages(&home.ok(&["gpg-program", "--verify", "note.sig", "note"]));
+    let encrypt = [
+        "gpg-program",
+        "--always-trust",
+        "-ea",
+        "-r",
+        "Owner",
+        "note",
+    ];
+    let for_mail = messages(&home.ok(&encrypt));
+    for text in [verified, sealed, for_git, for_mail] {
         assert!(text.contains("seems to be revoked"), "{text}");
         assert!(text.contains(friend), "{text}");
     }

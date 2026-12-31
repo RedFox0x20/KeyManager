@@ -255,6 +255,53 @@ fn real_gpg_gets_what_was_read_from_a_pipe() {
     home.gpg_ok("--batch --verify /dev/stdin letter", &text(&armored.stdout));
 }
 
+/// Makes a key of somebody whose second name is that of another person, and adds it to
+/// the contacts of `home`. Returns its fingerprint.
+fn add_mallory(home: &Home) -> String {
+    let other = Home::empty();
+    other.generate("mallory@example.org");
+    let names = "pgp add-name mallory@example.org victim@example.org";
+    other.ok(names);
+    home.0.write("key.asc", other.ok("pgp export mallory"));
+    home.ok("contacts import Mallory key.asc");
+    home.ok("--yes contacts trust Mallory");
+    other.fingerprint("mallory")
+}
+
+#[test]
+fn contact_cannot_take_the_name_of_somebody_else() {
+    let home = Home::new();
+    let id = add_mallory(&home);
+    let list = home.gpg_ok("--list-keys --with-colons mallory@example.org", "");
+    let validity = |name: &str| {
+        let line = list
+            .lines()
+            .find(|line| line.contains(&format!(":{name}:")));
+        line.unwrap().split(':').nth(1).unwrap().to_owned()
+    };
+    assert_eq!(validity("mallory@example.org"), "f", "{list}");
+    assert_eq!(validity("victim@example.org"), "-", "{list}");
+    let refused = home.gpg("--status-fd 2 -e -r victim@example.org", "x");
+    assert!(
+        !refused.status.success() && refused.stdout.is_empty(),
+        "{refused:?}"
+    );
+    let message = text(&refused.stderr);
+    assert!(message.contains(&format!("INV_RECP 10 {id}")), "{message}");
+    assert!(message.contains("contacts add"), "{message}");
+    home.gpg_ok("-ea -r mallory@example.org", "x");
+    home.gpg_ok(&format!("-ea -r {id}"), "x");
+    if have_tools(&["gpg"]) {
+        // The key of the right person may be there.
+        let make = "--batch --passphrase= --quick-generate-key victim@example.org ed25519 default";
+        assert!(home.start("gpg", make, None).status.success());
+        let list = home.gpg_ok("--list-keys --with-colons victim@example.org", "");
+        assert!(list.contains("\nuid:u::::"), "{list}");
+    }
+    home.ok("contacts add Mallory --address victim@example.org");
+    home.gpg_ok("-ea -r victim@example.org", "x");
+}
+
 #[test]
 fn contents_cannot_imitate_us_in_a_terminal() {
     if !have_tools(&["script"]) {
