@@ -98,6 +98,11 @@ impl Party {
 
     /// A current list that withdraws these certificates.
     pub fn revoke(&self, certificates: &[&Der]) -> Der {
+        self.list(certificates, 2040)
+    }
+
+    /// A list of what was revoked, which is good until the start of a year.
+    pub fn list(&self, certificates: &[&Der], end: i32) -> Der {
         let mut own = CertificateParams::default();
         ca(&mut own);
         own.distinguished_name = self.name.clone();
@@ -109,7 +114,7 @@ impl Party {
         });
         let list = CertificateRevocationListParams {
             this_update: date_time_ymd(2021, 1, 1),
-            next_update: date_time_ymd(2040, 1, 1),
+            next_update: date_time_ymd(end, 1, 1),
             crl_number: SerialNumber::from(1),
             issuing_distribution_point: None,
             revoked_certs: revoked.collect(),

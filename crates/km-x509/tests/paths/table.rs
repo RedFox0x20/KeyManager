@@ -468,7 +468,7 @@ fn unusual_signatures() {
         run(&format!("genpkey -algorithm {kind} -out {name}.key"));
         run(&format!(
             "req -x509 -new -key {name}.key -subj /CN={name} -days 30 -out {name}.pem \
-             -addext keyUsage=critical,keyCertSign {options}"
+             -addext keyUsage=critical,keyCertSign,cRLSign {options}"
         ));
         read(&format!("{name}.pem"))
     };
@@ -492,6 +492,12 @@ fn unusual_signatures() {
     let weak = sign_with(&sandbox, "modern", "-sha1");
     let weak_by_nobody = sign_with(&sandbox, "nobody", "-sha1");
     let by_old = sign_with(&sandbox, "old", "-sha256");
+    let key = std::fs::read_to_string(sandbox.path().join("modern.key")).unwrap();
+    let issuer = Party::with(named("modern"), KeyPair::from_pem(&key).unwrap());
+    let outdated = Question {
+        lists: vec![issuer.list(&[], 2022)],
+        ..Question::new(&[&weak], &[&modern])
+    };
     compare(&[
         Row(
             "usual parameters for RSA-PSS",
@@ -507,6 +513,11 @@ fn unusual_signatures() {
             "SHA-1",
             Question::new(&[&weak], &[&modern]),
             "refused? invalid? no yes",
+        ),
+        Row(
+            "SHA-1, and the revocation list is too old",
+            outdated,
+            "refused invalid no yes",
         ),
         Row(
             "SHA-1 by somebody who is no authority",

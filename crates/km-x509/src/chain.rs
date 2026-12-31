@@ -555,10 +555,12 @@ fn conclude(certificate: &Certificate, revocation: Revocation, result: PathResul
             format!("an authority above {name}")
         }));
     }
+    let from_path = trust.clone();
     let trust = apply(&revocation, trust);
     Judgement {
         needs: match found {
-            Found::Refused(weak) if !matches!(trust, Trust::Revoked(_)) => weak,
+            // Accepting it is no use if something about revocation is wrong as well.
+            Found::Refused(weak) if trust == from_path => weak,
             _ => Weak::NONE,
         },
         accepted: relied_on,
