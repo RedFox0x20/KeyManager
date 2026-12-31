@@ -1,38 +1,23 @@
 //! Certificates of others, and whether a trusted authority vouches for them.
 
+pub use crate::authorities::{Authorities, find_certificate};
 use crate::inspect::{SAFE_RSA, address, hex, key_algorithm, parse, rsa_bits, seconds};
-use crate::name::Name;
+use crate::path::names::NAME_LIMITS;
+use crate::path::{self, Answer, End, Search, TooMany, is_meant_for};
 use crate::text::one_line;
-use crate::trust::{Revocation, Trusted, TrustedBy, Voucher};
-use crate::verify::{Problem, check_authority, check_constraints, is_same_authority, own_names};
-use crate::weak::{Found, Weak, algorithms, is_sha1};
+use crate::trust::{Revocation, Trusted, Voucher};
+use crate::verify::{Problem, SignatureError, is_same_authority};
+use crate::weak::{Found, Weak, is_sha1};
 use aws_lc_rs::digest::{SHA256, digest};
 use km_core::algorithm::Strength;
 use km_core::outdated::Outdated;
-use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
-use rustls::pki_types::{CertificateDer, TrustAnchor, UnixTime};
-use std::fs::File;
+use km_platform::fs::WriteError;
+use rustls::pki_types::CertificateDer;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
-use webpki::{EndEntityCert, ExtendedKeyUsageValidator, KeyPurposeIdIter, VerifiedPath};
-use x509_parser::asn1_rs::{Oid, oid};
-use x509_parser::certificate::X509Certificate;
-use x509_parser::extensions::{ExtendedKeyUsage, GeneralName};
+use std::path::PathBuf;
+use x509_parser::extensions::GeneralName;
 
-/// Backups leave out files with such names.
-const LOCK: &str = ".keymanager-authorities";
-/// More issuers than this are not searched for an explanation.
-const MOST_ISSUERS: usize = 100;
 const LABEL: &str = "CERTIFICATE";
-const EMAIL: &[usize] = &[1, 3, 6, 1, 5, 5, 7, 3, 4];
-const CODE: &[usize] = &[1, 3, 6, 1, 5, 5, 7, 3, 3];
-const DOCUMENT: &[usize] = &[1, 3, 6, 1, 5, 5, 7, 3, 36];
-const DOCUMENT_SIGNING: Oid<'static> = oid!(1.3.6.1.5.5.7.3.36);
-const ANY: &[usize] = &[2, 5, 29, 37, 0];
-const SERVER: &[usize] = &[1, 3, 6, 1, 5, 5, 7, 3, 1];
-const TIMESTAMP: &[usize] = &[1, 3, 6, 1, 5, 5, 7, 3, 8];
-
 /// A certificate cannot be used.
 #[derive(Debug, thiserror::Error)]
 pub enum ChainError {
@@ -56,6 +41,13 @@ pub enum ChainError {
         /// The underlying error.
         source: io::Error,
     },
+    /// The list of authorities that the user does not trust has lost its contents.
+    #[error(
+        "{0} is empty. It lists the authorities that you do not trust, so it may be damaged. \
+         Earlier versions also left it empty after the last entry was removed. In that case, \
+         delete the file"
+    )]
+    EmptyList(PathBuf),
     /// The list could not be written.
     #[error(transparent)]
     Write(#[from] WriteError),
@@ -89,6 +81,12 @@ pub struct Certificate {
     pub is_authority: bool,
     /// Whether it was signed with its own key, going by the names.
     pub is_self_issued: bool,
+}
+
+impl AsRef<[u8]> for Certificate {
+    fn as_ref(&self) -> &[u8] {
+        self.der()
+    }
 }
 
 /// What a certificate is used for.
@@ -287,49 +285,16 @@ impl Certificate {
     }
 }
 
-/// Requires one of several purposes.
-struct AnyOf(&'static [&'static [usize]], bool);
-
-impl ExtendedKeyUsageValidator for AnyOf {
-    fn validate(&self, present: KeyPurposeIdIter<'_, '_>) -> Result<(), webpki::Error> {
-        let mut empty = true;
-        for id in present {
-            empty = false;
-            let id = id?.to_decoded_oid();
-            if self.0.contains(&&id[..]) {
-                return Ok(());
-            }
-        }
-        if empty && self.1 {
-            Ok(())
-        } else {
-            Err(webpki::Error::EmptyEkuExtension)
-        }
-    }
-}
-
-const fn usage(purpose: Purpose) -> AnyOf {
-    match purpose {
-        // Without this extension, a certificate is for every purpose.
-        Purpose::Message | Purpose::Encryption => AnyOf(&[EMAIL, CODE, DOCUMENT, ANY], true),
-        Purpose::Server => AnyOf(&[SERVER], true),
-        // The certificate itself must have it, see `own_limits`. An authority
-        // above it need not.
-        Purpose::Timestamp => AnyOf(&[TIMESTAMP], true),
-    }
-}
-
-/// Whether the purposes in a certificate include this one.
-fn is_meant_for(usage: &ExtendedKeyUsage<'_>, purpose: Purpose) -> bool {
+/// The purposes of which a certificate has to name one, if it names any.
+const fn purposes(purpose: Purpose) -> &'static [&'static [usize]] {
     match purpose {
         Purpose::Message | Purpose::Encryption => {
-            usage.any
-                || usage.email_protection
-                || usage.code_signing
-                || usage.other.contains(&DOCUMENT_SIGNING)
+            &[path::EMAIL, path::CODE, path::DOCUMENT, path::ANY]
         }
-        Purpose::Server => usage.server_auth,
-        Purpose::Timestamp => usage.time_stamping,
+        Purpose::Server => &[path::SERVER],
+        // The certificate itself must have it, see `own_limits`. An authority
+        // above it need not.
+        Purpose::Timestamp => &[path::TIMESTAMP],
     }
 }
 
@@ -351,7 +316,7 @@ fn own_limits(certificate: &Certificate, purpose: Purpose) -> Result<(), String>
         .map_err(|_| "its purposes cannot be read".to_owned())?;
     if extended
         .as_ref()
-        .is_some_and(|usage| !is_meant_for(usage.value, purpose))
+        .is_some_and(|usage| !is_meant_for(usage.value, Some(purposes(purpose))))
     {
         return Err("it is meant for another purpose".to_owned());
     }
@@ -376,167 +341,38 @@ fn own_limits(certificate: &Certificate, purpose: Purpose) -> Result<(), String>
     Ok(())
 }
 
-const fn at(time: u64) -> UnixTime {
-    UnixTime::since_unix_epoch(Duration::from_secs(time))
-}
-
-fn build_path(
-    certificate: &Certificate,
-    others: &[Certificate],
-    authorities: &[Certificate],
-    purpose: Purpose,
-    time: u64,
-    accepted: Weak,
-) -> Result<(String, Vec<ShortKey>), webpki::Error> {
-    let end = EndEntityCert::try_from(&certificate.der)?;
-    let anchors: Vec<TrustAnchor<'_>> = authorities
-        .iter()
-        // The key of anyone else must not vouch for other certificates.
-        .filter(|authority| authority.is_authority && authority.is_valid_at(time))
-        .filter_map(|authority| webpki::anchor_from_trusted_cert(&authority.der).ok())
-        .collect();
-    let between: Vec<_> = others.iter().map(|other| other.der.clone()).collect();
-    let path = end.verify_for_usage(
-        &algorithms(accepted),
-        &anchors,
-        &between,
-        at(time),
-        usage(purpose),
-        None,
-        Some(&|path| check_issuers(path, certificate, authorities, purpose)),
-    )?;
-    let is_top = |authority: &&Certificate| {
-        webpki::anchor_from_trusted_cert(&authority.der).is_ok_and(|own| own == *path.anchor())
-    };
-    let top = authorities.iter().find(is_top);
-    let between = path.intermediate_certificates();
-    let between = between.filter_map(|issuer| Certificate::from_der(&issuer.der()).ok());
-    let short = between
-        .chain(top.cloned())
-        .filter_map(|issuer| {
-            let bits = issuer.short_rsa_bits()?;
-            let name = one_line(&issuer.name);
-            Some(ShortKey { name, bits })
-        })
-        .collect();
-    let name = top.map(|top| top.name.clone()).unwrap_or_default();
-    Ok((name, short))
-}
-
-fn subject_emails(certificate: &X509Certificate<'_>) -> Vec<Name> {
-    certificate
-        .subject()
-        .iter_email()
-        .filter_map(|email| email.as_str().ok())
-        .map(|email| Name::Email(email.to_owned()))
-        .collect()
-}
-
-/// Explains a refusal because of the names that an issuer may vouch for. The
-/// library refuses also limits that it cannot check, such as those for mail
-/// addresses.
-fn explain_names(certificate: &Certificate, known: &[&Certificate]) -> String {
-    let names = parse(&certificate.der).map_or_else(
-        |_| Vec::new(),
-        |parsed| [own_names(&parsed), subject_emails(&parsed)].concat(),
-    );
-    // Everyone who could be above it. A message can bring any number of them.
-    let mut above = vec![certificate];
-    let mut index = 0;
-    while let Some(current) = above.get(index).copied() {
-        for issuer in known.iter().take(MOST_ISSUERS) {
-            if issuer.subject == current.issuer && !above.contains(issuer) {
-                above.push(issuer);
-            }
-        }
-        index += 1;
-    }
-    let forbids = |issuer: &&Certificate| {
-        let mut problems = Vec::new();
-        if let Ok(issuer) = parse(&issuer.der) {
-            check_constraints(&issuer, &names, &mut problems);
-        }
-        problems
-            .iter()
-            .any(|problem| matches!(problem, Problem::ForbiddenName(_)))
-    };
-    if above.iter().skip(1).any(forbids) {
-        "its issuer may not vouch for this name".to_owned()
-    } else {
-        "its issuer may vouch only for some names, and this kind of limit cannot be checked here"
-            .to_owned()
-    }
-}
-
-/// Checks what every issuer in a path may do, including the trusted one at the
-/// top. The library ignores the use of their keys, mail addresses in the subject
-/// of the certificate, and most limits of the top.
-fn check_issuers(
-    path: &VerifiedPath<'_>,
-    certificate: &Certificate,
-    authorities: &[Certificate],
-    purpose: Purpose,
-) -> Result<(), webpki::Error> {
-    let end = parse(&certificate.der).map_err(|_| webpki::Error::BadDer)?;
-    let emails = subject_emails(&end);
-    let may_issue = |der: &[u8], below| {
-        let parsed = parse(der).map_err(|_| webpki::Error::BadDer)?;
-        match check_authority(&parsed, below) {
-            None => {}
-            Some(Problem::PathTooLong) => return Err(webpki::Error::PathLenConstraintViolated),
-            Some(_) => return Err(webpki::Error::EndEntityUsedAsCa),
-        }
-        let extended = parsed
-            .extended_key_usage()
-            .map_err(|_| webpki::Error::BadDer)?;
-        if extended.is_some_and(|usage| !is_meant_for(usage.value, purpose)) {
-            return Err(webpki::Error::EmptyEkuExtension);
-        }
-        if !emails.is_empty() {
-            let mut problems = Vec::new();
-            check_constraints(&parsed, &emails, &mut problems);
-            if !problems.is_empty() {
-                return Err(webpki::Error::NameConstraintViolation);
-            }
-        }
-        Ok(())
-    };
-    let mut below = 0;
-    for certificate in path.intermediate_certificates() {
-        may_issue(&certificate.der(), below)?;
-        below += 1;
-    }
-    let anchor = path.anchor();
-    // An authority can have several certificates with the same key.
-    let mut result = Err(webpki::Error::UnknownIssuer);
-    for authority in authorities {
-        if webpki::anchor_from_trusted_cert(&authority.der).is_ok_and(|own| own == *anchor) {
-            result = may_issue(&authority.der, below);
-            if result.is_ok() {
-                break;
-            }
-        }
-    }
-    result
-}
-
-fn explain(error: &webpki::Error) -> String {
-    use webpki::Error;
-    match error {
-        Error::CertNotValidYet { .. } => "it is not valid yet".to_owned(),
-        Error::CaUsedAsEndEntity => {
-            "it belongs to an authority, which should only sign certificates".to_owned()
-        }
-        Error::EmptyEkuExtension => "it is meant for another purpose".to_owned(),
-        Error::UnsupportedCriticalExtension => {
-            "it has a restriction that this program does not know".to_owned()
-        }
-        Error::EndEntityUsedAsCa | Error::PathLenConstraintViolated => {
+/// Says why a certificate must not be used.
+fn explain(problem: &Problem) -> String {
+    match problem {
+        Problem::NotYetValid => "it is not valid yet".to_owned(),
+        Problem::NotAuthority | Problem::PathTooLong => {
             "its issuer may not issue certificates".to_owned()
         }
-        error => format!("its chain is wrong ({error})"),
+        Problem::Usage => "it is meant for another purpose".to_owned(),
+        Problem::ForbiddenName(_) => "its issuer may not vouch for this name".to_owned(),
+        Problem::UnknownExtension(kind) if kind == NAME_LIMITS => {
+            "its issuer may vouch only for some names, and this kind of limit cannot be checked here"
+                .to_owned()
+        }
+        Problem::UnreadableName => {
+            "its issuer may vouch only for some names, and one of them cannot be read".to_owned()
+        }
+        Problem::UnknownExtension(kind) => {
+            format!("it has a restriction that this program does not know ({kind})")
+        }
+        Problem::Signature(SignatureError::ShortKey(bits)) => format!(
+            "its issuer signed it with an RSA key of only {bits} bits, which can be broken"
+        ),
+        Problem::Signature(SignatureError::Wrong) => {
+            "its chain is wrong, because a signature in it does not fit".to_owned()
+        }
+        Problem::Signature(error) => format!("its chain cannot be checked: {error}"),
+        Problem::SecondCheck(error) => format!("its chain is wrong ({error})"),
+        problem => problem.to_string(),
     }
 }
+
+pub(crate) const TOO_MANY: &str = "it comes with too many other certificates";
 
 /// Applies what is known about revocation, which counts more than anything
 /// else.
@@ -546,9 +382,7 @@ pub(crate) fn apply(revocation: &Revocation, trust: Trust) -> Trust {
         Revocation::Outdated => {
             Trust::Refused("the revocation list of its issuer is out of date".to_owned())
         }
-        Revocation::TooManyIssuers => {
-            Trust::Refused("it comes with too many other certificates".to_owned())
-        }
+        Revocation::TooManyIssuers => Trust::Refused(TOO_MANY.to_owned()),
         Revocation::NotRevoked
         | Revocation::Unknown
         | Revocation::UnknownAuthority(_)
@@ -572,13 +406,157 @@ pub fn check(
     time: u64,
     accepted: Weak,
 ) -> Judgement {
-    let revocation = trusted.revocation(certificate, others, time);
+    let mut case = Case::new(certificate, others, trusted, purpose, accepted);
+    case.judge(time)
+}
+
+/// One certificate, about which there may be several questions. Each signature is
+/// checked only once for all of them.
+pub(crate) struct Case<'a> {
+    certificate: &'a Certificate,
+    trusted: &'a Trusted,
+    /// Nothing if the certificate cannot be read.
+    search: Option<Search<'a>>,
+    purpose: Purpose,
+    accepted: Weak,
+}
+
+impl<'a> Case<'a> {
+    /// Takes the same as [`check`].
+    pub fn new(
+        certificate: &'a Certificate,
+        others: &'a [Certificate],
+        trusted: &'a Trusted,
+        purpose: Purpose,
+        accepted: Weak,
+    ) -> Self {
+        Self {
+            certificate,
+            trusted,
+            search: trusted.search(certificate, others, Some(purposes(purpose))),
+            purpose,
+            accepted,
+        }
+    }
+
+    /// Answers [`check`] for a time.
+    pub fn judge(&mut self, time: u64) -> Judgement {
+        let search = self.search.as_mut();
+        let revocation = search.map_or(Revocation::Unknown, |search| {
+            self.trusted.sum_up(search, time)
+        });
+        let result = self.follow(time);
+        conclude(self.certificate, revocation, result)
+    }
+
+    /// Finds out who vouches for the certificate at a time, whatever was revoked.
+    pub fn follow(&mut self, time: u64) -> PathResult {
+        self.try_to_follow(time)
+            .unwrap_or_else(|TooMany| PathResult::end(Trust::Refused(TOO_MANY.to_owned())))
+    }
+
+    /// Whether nobody vouches for the certificate except, perhaps, somebody whom the
+    /// user does not trust. For that, the authorities that the user does not trust
+    /// have to be among the other certificates.
+    pub fn relies_on_distrusted(&mut self, time: u64) -> Result<bool, TooMany> {
+        if self.try_to_follow(time)?.trust == Trust::Trusted {
+            return Ok(false);
+        }
+        self.search
+            .as_mut()
+            .map_or(Ok(true), Search::leads_to_distrusted)
+    }
+
+    /// Fails if there is so much to check that the search gave up.
+    fn try_to_follow(&mut self, time: u64) -> Result<PathResult, TooMany> {
+        let (certificate, purpose, accepted) = (self.certificate, self.purpose, self.accepted);
+        let Some(search) = &mut self.search else {
+            return Ok(PathResult::end(Trust::Refused(
+                "it cannot be read".to_owned(),
+            )));
+        };
+        if search.is_distrusted() {
+            return Ok(PathResult::end(Trust::Unknown));
+        }
+        if let Err(reason) = own_limits(certificate, purpose) {
+            return Ok(PathResult::end(Trust::Refused(reason)));
+        }
+        if certificate.is_authority && !search.is_trusted_itself() {
+            // Nobody vouches for an authority that signed itself, and an expired
+            // certificate of a stranger must not look better than a new one.
+            return Ok(PathResult::end(if time < certificate.not_before {
+                Trust::Refused(explain(&Problem::NotYetValid))
+            } else if certificate.is_self_issued || time > certificate.not_after {
+                Trust::Unknown
+            } else {
+                let reason = "it belongs to an authority, which should only sign certificates";
+                Trust::Refused(reason.to_owned())
+            }));
+        }
+        let (way, weak, is_expired) = match search.answer(time, accepted)? {
+            Answer::Found {
+                way,
+                weak,
+                is_expired,
+            } => (way, weak, is_expired),
+            Answer::Nothing(way) => {
+                let mut problems = way.steps.iter().flat_map(|step| &step.problems);
+                let fault = problems.find(|problem| path::is_fault(problem));
+                return Ok(PathResult::end(
+                    fault.map_or(Trust::Unknown, |fault| Trust::Refused(explain(fault))),
+                ));
+            }
+        };
+        let issuers = way.steps.iter().skip(1);
+        let issuers = issuers.map(|step| search.certificate(step.index));
+        let issuers: Vec<_> = issuers
+            .filter_map(|issuer| Certificate::from_der(issuer.as_raw()).ok())
+            .collect();
+        let short = issuers.iter().filter_map(|issuer| {
+            let bits = issuer.short_rsa_bits()?;
+            let name = one_line(&issuer.name);
+            Some(ShortKey { name, bits })
+        });
+        let short: Vec<_> = short.collect();
+        if !weak.is_covered_by(accepted) {
+            let reason = explain_weak(weak.without(accepted), &short);
+            return Ok(PathResult {
+                found: Found::Refused(weak),
+                ..PathResult::end(Trust::Refused(reason))
+            });
+        }
+        let voucher = match way.end {
+            End::Trusted(by) if !is_expired => Some(Voucher {
+                name: issuers.last().unwrap_or(certificate).name.clone(),
+                by,
+            }),
+            _ => None,
+        };
+        Ok(PathResult {
+            trust: if is_expired {
+                Trust::Expired
+            } else {
+                Trust::Trusted
+            },
+            found: if weak.is_none() {
+                Found::Nothing
+            } else {
+                Found::Accepted(weak)
+            },
+            voucher,
+            short,
+        })
+    }
+}
+
+/// Puts everything that was found out into one judgement.
+fn conclude(certificate: &Certificate, revocation: Revocation, result: PathResult) -> Judgement {
     let PathResult {
         trust,
         found,
         voucher,
         short,
-    } = check_path(certificate, others, trusted, purpose, time, accepted);
+    } = result;
     let name = one_line(&certificate.name);
     let mut outdated = Vec::new();
     outdated.extend(
@@ -601,10 +579,12 @@ pub fn check(
             format!("an authority above {name}")
         }));
     }
+    let from_path = trust.clone();
     let trust = apply(&revocation, trust);
     Judgement {
         needs: match found {
-            Found::Refused(weak) if !matches!(trust, Trust::Revoked(_)) => weak,
+            // Accepting it is no use if something about revocation is wrong as well.
+            Found::Refused(weak) if trust == from_path => weak,
             _ => Weak::NONE,
         },
         accepted: relied_on,
@@ -634,28 +614,13 @@ pub(crate) struct ShortKey {
     pub bits: usize,
 }
 
-/// Where one search for a way ended.
-struct Way {
-    trust: Trust,
-    voucher: Option<Voucher>,
-    short: Vec<ShortKey>,
-}
-
-impl Way {
+impl PathResult {
     const fn end(trust: Trust) -> Self {
         Self {
             trust,
+            found: Found::Nothing,
             voucher: None,
             short: Vec::new(),
-        }
-    }
-
-    fn result(self, found: Found) -> PathResult {
-        PathResult {
-            trust: self.trust,
-            found,
-            voucher: self.voucher,
-            short: self.short,
         }
     }
 }
@@ -691,313 +656,5 @@ pub(crate) fn check_path(
     time: u64,
     accepted: Weak,
 ) -> PathResult {
-    if trusted.is_distrusted(certificate) {
-        return Way::end(Trust::Unknown).result(Found::Nothing);
-    }
-    let keep = |list: &[Certificate]| -> Vec<Certificate> {
-        let kept = list.iter().filter(|c| !trusted.is_distrusted(c));
-        kept.cloned().collect()
-    };
-    let others = &keep(&[others, &trusted.issuers].concat())[..];
-    let own = keep(&trusted.authorities);
-    let all = [&own[..], &keep(&trusted.system)].concat();
-    let follow = |accepted| {
-        // Those of the user come first, because the result names who vouches.
-        let first = follow_path(certificate, others, &own, purpose, time, accepted);
-        if all.len() == own.len() || first.trust == Trust::Trusted {
-            return first;
-        }
-        let mut way = follow_path(certificate, others, &all, purpose, time, accepted);
-        if let Some(voucher) = &mut way.voucher {
-            voucher.by = TrustedBy::System;
-        }
-        way
-    };
-    let first = follow(Weak::NONE);
-    if !matches!(first.trust, Trust::Unknown | Trust::Refused(_)) {
-        return first.result(Found::Nothing);
-    }
-    let present = Weak::new(
-        std::iter::once(certificate)
-            .chain(others)
-            .any(Certificate::has_sha1),
-        others
-            .iter()
-            .chain(&all)
-            .any(|issuer| issuer.short_rsa_bits().is_some()),
-    );
-    // Trying it is the only way to tell whether a weak signature is the reason,
-    // and nobody should be asked to accept one for nothing. What the user accepts
-    // already comes first.
-    let mut choices = Weak::CHOICES;
-    choices.sort_by_key(|weak| !weak.is_covered_by(accepted));
-    for weak in choices {
-        if !weak.is_covered_by(present) {
-            continue;
-        }
-        let relaxed = follow(weak);
-        if !matches!(relaxed.trust, Trust::Trusted | Trust::Expired) {
-            continue;
-        }
-        if weak.is_covered_by(accepted) {
-            return relaxed.result(Found::Accepted(weak));
-        }
-        let reason = explain_weak(weak.without(accepted), &relaxed.short);
-        return Way::end(Trust::Refused(reason)).result(Found::Refused(weak));
-    }
-    first.result(Found::Nothing)
-}
-
-/// Looks for a way from a certificate to an authority, whose name is returned
-/// if it vouches for the certificate.
-fn follow_path(
-    certificate: &Certificate,
-    others: &[Certificate],
-    authorities: &[Certificate],
-    purpose: Purpose,
-    time: u64,
-    accepted: Weak,
-) -> Way {
-    let voucher = |name| {
-        let by = TrustedBy::You;
-        Some(Voucher { name, by })
-    };
-    if let Err(reason) = own_limits(certificate, purpose) {
-        return Way::end(Trust::Refused(reason));
-    }
-    if authorities.contains(certificate) {
-        let trust = if time > certificate.not_after {
-            Trust::Expired
-        } else if time < certificate.not_before {
-            Trust::Refused("it is not valid yet".to_owned())
-        } else {
-            Trust::Trusted
-        };
-        return Way {
-            voucher: voucher(certificate.name.clone()),
-            ..Way::end(trust)
-        };
-    }
-    let build = |time| build_path(certificate, others, authorities, purpose, time, accepted);
-    let trust = match build(time) {
-        Ok((name, short)) => {
-            return Way {
-                trust: Trust::Trusted,
-                voucher: voucher(name),
-                short,
-            };
-        }
-        // Nobody vouches for an authority that signed itself.
-        Err(webpki::Error::CaUsedAsEndEntity) if certificate.is_self_issued => Trust::Unknown,
-        Err(webpki::Error::UnknownIssuer | webpki::Error::CertExpired { .. }) => {
-            // Was it trusted before something expired? An expired certificate
-            // of a stranger must not look better than a new one.
-            let mut ends: Vec<_> = std::iter::once(certificate)
-                .chain(others)
-                .chain(authorities)
-                .map(|c| c.not_after)
-                .filter(|end| *end < time && certificate.is_valid_at(*end))
-                .collect();
-            ends.sort_unstable();
-            ends.dedup();
-            let mut ends = ends.into_iter().rev().take(16);
-            if let Some((_, short)) = ends.find_map(|end| build(end).ok()) {
-                return Way {
-                    short,
-                    ..Way::end(Trust::Expired)
-                };
-            }
-            Trust::Unknown
-        }
-        Err(webpki::Error::NameConstraintViolation) => {
-            // The trusted ones first, since a message cannot add to them.
-            let known: Vec<_> = authorities.iter().chain(others).collect();
-            Trust::Refused(explain_names(certificate, &known))
-        }
-        Err(error) => {
-            let short = authorities.iter().chain(others).find_map(|issuer| {
-                let bits = issuer.short_rsa_bits()?;
-                (issuer.subject == certificate.issuer).then_some(bits)
-            });
-            Trust::Refused(match short {
-                Some(bits) => format!(
-                    "its issuer signed it with an RSA key of only {bits} bits, which can be broken"
-                ),
-                None => explain(&error),
-            })
-        }
-    };
-    Way::end(trust)
-}
-
-/// The authorities that the user trusts, kept in one file in PEM format. Another
-/// one beside it has those that the user does not trust.
-#[derive(Debug, Clone)]
-pub struct Authorities {
-    file: PathBuf,
-    /// Those that the user does not trust, although the system may.
-    distrusted: PathBuf,
-}
-
-/// Finds the only certificate with a fingerprint or name. The first 8 digits of
-/// the fingerprint are enough.
-#[must_use]
-pub fn find_certificate<'a>(
-    list: impl IntoIterator<Item = &'a Certificate>,
-    query: &str,
-) -> Option<&'a Certificate> {
-    let digits: String = query
-        .chars()
-        .filter(|c| !matches!(c, ':' | ' '))
-        .collect::<String>()
-        .to_ascii_uppercase();
-    let is_fingerprint = digits.len() >= 8 && digits.chars().all(|c| c.is_ascii_hexdigit());
-    let mut found = list.into_iter().filter(|certificate| {
-        certificate.name == query
-            || is_fingerprint && certificate.fingerprint().starts_with(&digits)
-    });
-    let first = found.next()?;
-    // The same one can be in several lists.
-    found.all(|other| other == first).then_some(first)
-}
-
-fn read_list(file: &Path) -> Result<Vec<Certificate>, ChainError> {
-    match std::fs::read(file) {
-        Ok(text) if text.trim_ascii().is_empty() => Ok(Vec::new()),
-        Ok(text) => Certificate::read_all(&text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(source) => Err(ChainError::Read {
-            path: file.to_owned(),
-            source,
-        }),
-    }
-}
-
-fn save_list(file: &Path, list: &[Certificate]) -> Result<(), ChainError> {
-    let text: String = list.iter().map(Certificate::to_pem).collect();
-    Ok(write_private(file, text.as_bytes(), Existing::Replace)?)
-}
-
-impl Authorities {
-    /// Uses this file, which need not exist.
-    pub fn new(file: impl Into<PathBuf>) -> Self {
-        let file = file.into();
-        Self {
-            distrusted: file.with_file_name("distrusted-authorities.pem"),
-            file,
-        }
-    }
-
-    /// The usual place below the data directory of the application.
-    #[must_use]
-    pub fn below(data: &Path) -> Self {
-        Self::new(data.join("trusted-authorities.pem"))
-    }
-
-    /// Reads the list.
-    ///
-    /// # Errors
-    /// Fails when the file is damaged or cannot be read.
-    pub fn list(&self) -> Result<Vec<Certificate>, ChainError> {
-        read_list(&self.file)
-    }
-
-    /// Reads the list of those that the user does not trust.
-    ///
-    /// # Errors
-    /// Fails when the file is damaged or cannot be read.
-    pub fn distrusted(&self) -> Result<Vec<Certificate>, ChainError> {
-        read_list(&self.distrusted)
-    }
-
-    /// Remembers that the user does not trust an authority, even if the system
-    /// does.
-    ///
-    /// # Errors
-    /// Fails when a list cannot be changed.
-    pub fn distrust(&self, certificate: &Certificate) -> Result<(), ChainError> {
-        let _lock = self.lock()?;
-        let mut distrusted = self.distrusted()?;
-        if !distrusted.contains(certificate) {
-            distrusted.push(certificate.clone());
-            save_list(&self.distrusted, &distrusted)?;
-        }
-        // Only now, so that it is never trusted in between.
-        let mut list = self.list()?;
-        let before = list.len();
-        list.retain(|own| !own.is_same_owner(certificate));
-        if list.len() < before {
-            save_list(&self.file, &list)?;
-        }
-        Ok(())
-    }
-
-    /// Forgets that the user does not trust an authority.
-    ///
-    /// # Errors
-    /// Fails when the list cannot be changed.
-    pub fn forgive(&self, certificate: &Certificate) -> Result<(), ChainError> {
-        let _lock = self.lock()?;
-        self.forget_distrust(certificate)
-    }
-
-    /// Needs the lock.
-    fn forget_distrust(&self, certificate: &Certificate) -> Result<(), ChainError> {
-        let mut list = self.distrusted()?;
-        let before = list.len();
-        list.retain(|other| !other.is_same_owner(certificate));
-        if list.len() < before {
-            save_list(&self.distrusted, &list)?;
-        }
-        Ok(())
-    }
-
-    /// Keeps other processes from changing the list at the same time.
-    fn lock(&self) -> Result<File, ChainError> {
-        let error = |path: &Path, source| ChainError::Read {
-            path: path.to_owned(),
-            source,
-        };
-        if let Some(parent) = self.file.parent() {
-            create_private_dir(parent).map_err(|source| error(parent, source))?;
-        }
-        let path = self.file.with_file_name(LOCK);
-        km_platform::fs::lock(&path).map_err(|source| error(&path, source))
-    }
-
-    /// Trusts a certificate: an authority, or a person or server that signed
-    /// its own one. It is no longer distrusted then.
-    ///
-    /// # Errors
-    /// Fails when somebody else signed it and it is no authority, or when the
-    /// list cannot be changed.
-    pub fn add(&self, certificate: &Certificate) -> Result<(), ChainError> {
-        if !certificate.is_authority && !certificate.is_self_issued {
-            return Err(ChainError::NoAuthority(one_line(&certificate.name)));
-        }
-        let _lock = self.lock()?;
-        let mut list = self.list()?;
-        if !list.contains(certificate) {
-            list.push(certificate.clone());
-            save_list(&self.file, &list)?;
-        }
-        self.forget_distrust(certificate)
-    }
-
-    /// Takes an authority from the list, by its name or fingerprint. The system
-    /// may still trust it. The start of the fingerprint is enough if only one
-    /// matches.
-    ///
-    /// # Errors
-    /// Fails when not exactly one matches, or the list cannot be changed.
-    pub fn remove(&self, query: &str) -> Result<Certificate, ChainError> {
-        let _lock = self.lock()?;
-        let mut list = self.list()?;
-        let removed = find_certificate(&list, query)
-            .cloned()
-            .ok_or_else(|| ChainError::NotFound(one_line(query)))?;
-        list.retain(|own| *own != removed);
-        save_list(&self.file, &list)?;
-        Ok(removed)
-    }
+    Case::new(certificate, others, trusted, purpose, accepted).follow(time)
 }

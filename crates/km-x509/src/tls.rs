@@ -3,7 +3,8 @@
 //! The connection is made even if the certificate is not trusted, so that the
 //! user can see what is wrong with it. Nothing else is ever sent over it.
 
-use crate::chain::{Certificate, Purpose, Trust, apply, check as check_trust};
+use crate::chain::{Case, Certificate, Purpose, TOO_MANY, Trust, apply, check as check_trust};
+use crate::path::TooMany;
 use crate::text::one_line;
 use crate::trust::{Revocation, Trusted};
 use crate::weak::Weak;
@@ -584,21 +585,27 @@ fn shake_hands(
     Ok((connection, chain))
 }
 
-/// Whether a server is only trusted if those count whom the user does not trust.
-/// Asks twice, because this system may trust others that are not known here.
-fn relies_on_distrusted(
+/// Changes the answer of this system, which does not know whom the user does not
+/// trust. If that cannot be found out, nobody counts as trusted.
+fn without_distrusted(
+    answer: Trust,
     end: &Certificate,
     chain: &[Certificate],
     trusted: &Trusted,
     now: u64,
-) -> bool {
-    let is_trusted = |trusted: &Trusted| {
-        let judgement = check_trust(end, chain, trusted, Purpose::Server, now, Weak::NONE);
-        judgement.trust == Trust::Trusted
-    };
-    let mut forgiving = trusted.clone();
-    forgiving.system.append(&mut forgiving.distrusted);
-    !is_trusted(trusted) && is_trusted(&forgiving)
+) -> Trust {
+    if answer != Trust::Trusted || trusted.distrusted.is_empty() {
+        return answer;
+    }
+    // The chain of a server ends below the root.
+    let others = [chain, &trusted.distrusted].concat();
+    let mut case = Case::new(end, &others, trusted, Purpose::Server, Weak::NONE);
+    match case.relies_on_distrusted(now) {
+        // This system may trust others that are not known here.
+        Ok(false) => answer,
+        Ok(true) => Trust::Unknown,
+        Err(TooMany) => Trust::Refused(TOO_MANY.to_owned()),
+    }
 }
 
 /// Asks whoever the user wants to rely on about the certificates.
@@ -622,17 +629,16 @@ fn ask_trust(
         return (Ok(judgement.trust), judgement.revocation);
     }
     let revocation = trusted.revocation(end, chain, options.now);
-    // The system does not know whom the user does not trust.
-    let is_distrusted =
-        !trusted.distrusted.is_empty() && relies_on_distrusted(end, chain, trusted, options.now);
     // Being revoked counts even if the system could not be asked.
     let trust = match (
         &revocation,
         system_trust(chain, name, provider, options.now),
     ) {
         (Revocation::Revoked(reason), Err(_)) => Ok(Trust::Revoked(reason.clone())),
-        (revocation, Ok(Trust::Trusted)) if is_distrusted => Ok(apply(revocation, Trust::Unknown)),
-        (revocation, trust) => trust.map(|trust| apply(revocation, trust)),
+        (revocation, trust) => trust.map(|trust| {
+            let trust = without_distrusted(trust, end, chain, trusted, options.now);
+            apply(revocation, trust)
+        }),
     };
     (trust, revocation)
 }
@@ -704,6 +710,10 @@ pub fn check(target: &Target, options: &Options<'_>) -> Result<Report, CheckErro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, GeneralSubtree, IsCa,
+        Issuer, KeyPair, KeyUsagePurpose, NameConstraints, SanType,
+    };
 
     #[test]
     fn addresses_are_understood_as_people_write_them() {
@@ -723,5 +733,89 @@ mod tests {
         for text in ["", "a b", "example.org:0", "example.org:x", "[::1", "-x y"] {
             assert!(text.parse::<Target>().is_err(), "{text}");
         }
+    }
+
+    fn params(name: &str, is_ca: bool) -> CertificateParams {
+        let mut params = CertificateParams::default();
+        params.distinguished_name = DistinguishedName::new();
+        params.distinguished_name.push(DnType::CommonName, name);
+        if is_ca {
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        }
+        params
+    }
+
+    fn issue(params: &CertificateParams, issuer: (&str, &KeyPair)) -> Certificate {
+        let key = KeyPair::generate().unwrap();
+        issue_for(params, &key, issuer)
+    }
+
+    fn issue_for(
+        params: &CertificateParams,
+        key: &KeyPair,
+        (name, by): (&str, &KeyPair),
+    ) -> Certificate {
+        let own = self::params(name, true);
+        let signed = params.signed_by(key, &Issuer::from_params(&own, by));
+        Certificate::from_der(signed.unwrap().der()).unwrap()
+    }
+
+    #[test]
+    fn nothing_hides_that_a_server_relies_on_somebody_distrusted() {
+        let [root, middle, stranger] = [(); 3].map(|()| KeyPair::generate().unwrap());
+        let top = issue_for(&params("Root", true), &root, ("Root", &root));
+        let between = issue_for(&params("Middle", true), &middle, ("Root", &root));
+        let mut lists_only = params("Middle", true);
+        lists_only.key_usages = vec![KeyUsagePurpose::CrlSign];
+        let lists_only = issue_for(&lists_only, &middle, ("Root", &root));
+        let mut server = params("Server", false);
+        let host = |number| SanType::DnsName(format!("w{number}.example.org").try_into().unwrap());
+        server.subject_alt_names = (0..30).map(host).collect();
+        let server = issue(&server, ("Middle", &middle));
+        // Nobody signed these for the authority whose name they have.
+        let namesake = || issue(&params("Middle", true), ("Stranger", &stranger));
+        let mut limited = params("Middle", true);
+        limited.name_constraints = Some(NameConstraints {
+            permitted_subtrees: vec![GeneralSubtree::DnsName("a".to_owned()); 10_000],
+            excluded_subtrees: Vec::new(),
+        });
+        let limited = issue(&limited, ("Stranger", &stranger));
+        let answer = |others: &[Certificate], trusted: &Trusted| {
+            let chain = [std::slice::from_ref(&server), others].concat();
+            let now = crate::issue::now();
+            without_distrusted(Trust::Trusted, &server, &chain, trusted, now)
+        };
+
+        let mut trusted = Trusted {
+            system: vec![top.clone()],
+            ..Trusted::default()
+        };
+        assert_eq!(
+            answer(std::slice::from_ref(&between), &trusted),
+            Trust::Trusted
+        );
+        trusted.distrusted = vec![top.clone()];
+        // `webpki` accepts the last one, but we do not.
+        for others in [
+            vec![between.clone()],
+            vec![between.clone(), top],
+            vec![limited, between.clone()],
+            vec![lists_only],
+        ] {
+            assert_eq!(answer(&others, &trusted), Trust::Unknown);
+        }
+        for count in [90, 97, 98, 99, 100, 150] {
+            let mut others: Vec<_> = (0..count).map(|_| namesake()).collect();
+            others.push(between.clone());
+            assert_ne!(answer(&others, &trusted), Trust::Trusted, "{count}");
+        }
+        // Distrusting somebody else changes nothing, whether we know the root or not.
+        trusted.distrusted = vec![namesake()];
+        assert_eq!(
+            answer(std::slice::from_ref(&between), &trusted),
+            Trust::Trusted
+        );
+        trusted.system = Vec::new();
+        assert_eq!(answer(&[between], &trusted), Trust::Trusted);
     }
 }

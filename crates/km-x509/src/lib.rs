@@ -2,6 +2,7 @@
 #![deny(missing_docs)]
 
 pub mod acme;
+mod authorities;
 pub mod ca;
 pub mod chain;
 pub mod cms;
@@ -10,6 +11,7 @@ pub mod issue;
 pub mod kem;
 pub mod manage;
 pub mod name;
+mod path;
 pub mod pkcs12;
 pub mod revocation;
 pub mod store;
