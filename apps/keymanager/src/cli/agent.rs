@@ -666,7 +666,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Remove { key } => remove(key, &mut Client::connect(&socket)?, cx)?,
         Command::Lock { source } => {
             let mut client = Client::connect(&socket)?;
-            client.lock(&source.new_one(cx.batch)?)?;
+            client.lock(&source.required(cx.batch)?)?;
             cx.message("The agent is locked.");
         }
         Command::Unlock { source } => {

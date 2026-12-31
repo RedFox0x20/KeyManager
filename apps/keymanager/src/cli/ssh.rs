@@ -72,12 +72,8 @@ pub enum Command {
         /// Current passphrase
         #[command(flatten)]
         source: Source,
-        /// Read the new passphrase from the first line of a file
-        #[arg(long, value_name = "FILE", conflicts_with = "no_passphrase")]
-        new_passphrase_file: Option<PathBuf>,
-        /// Store the key without protection
-        #[arg(long)]
-        no_passphrase: bool,
+        #[command(flatten)]
+        new: passphrase::New,
     },
     /// Delete a key with its certificate
     Delete { name: String },
@@ -437,12 +433,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             record(&cx.paths, "Confirmed an own SSH key", name);
             cx.message(&format!("{name} counts as your own key now."));
         }
-        Command::Passwd {
-            name,
-            source,
-            new_passphrase_file,
-            no_passphrase,
-        } => {
+        Command::Passwd { name, source, new } => {
             let old = if keys.private_part(name)?.is_encrypted() {
                 let name = printable(name);
                 let question = format!("Current passphrase of the SSH key {name}: ");
@@ -450,11 +441,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             } else {
                 None
             };
-            let new = match new_passphrase_file {
-                _ if *no_passphrase => None,
-                Some(file) => Some(passphrase::read_file(file)?),
-                None => Some(passphrase::ask_new(cx.batch)?),
-            };
+            let new = new.read(cx.batch)?;
             let original = keys.change_passphrase(name, old.as_ref(), new.as_ref())?;
             record(&cx.paths, "Changed a passphrase", name);
             cx.message(&ssh_keys::changed_passphrase(name, original.as_deref()));

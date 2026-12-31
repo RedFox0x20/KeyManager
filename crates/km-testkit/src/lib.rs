@@ -230,6 +230,8 @@ pub fn isolate(command: &mut Command, home: &Path) {
         .env("HOME", home)
         .env("KEYMANAGER_HOME", home)
         .env("KEYMANAGER_NO_WINDOW", "1")
+        // Otherwise a test could wait for a passphrase in the developer's terminal.
+        .env("KEYMANAGER_NO_TERMINAL", "1")
         .env("SSH_ASKPASS_REQUIRE", "never")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         // Otherwise an agent would learn when the developer locks the screen.
@@ -257,6 +259,7 @@ pub fn run_in_terminal(program: &str, home: &Path, arguments: &str) -> (Option<i
         .args(["-qec", &format!("\"$PROGRAM\" {arguments}"), "/dev/null"])
         .env("SHELL", "/bin/sh")
         .env("PROGRAM", program)
+        .env_remove("KEYMANAGER_NO_TERMINAL")
         .stdin(Stdio::null())
         .output()
         .expect("script starts");

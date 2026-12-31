@@ -382,7 +382,7 @@ fn unlock_gnupg<T>(
     work: impl FnMut(Option<&SecretString>) -> Result<T>,
 ) -> Result<T> {
     let text = format!("Passphrase of {} in GnuPG: ", printable(key.name()));
-    let ask = || passphrase::ask(&text, cx.batch);
+    let ask = || source.existing(&text, cx.batch);
     through_gnupg::unlock(source.given()?.as_ref(), ask, work)
 }
 
@@ -424,14 +424,28 @@ fn signing_key(
     }
 }
 
-fn signer(keys: &KeyStore, key: &KeyEntry, source: &Source, cx: &Context) -> Result<Signer> {
+/// Prepares an OpenPGP key for signing. Unless `source` is only for this key, it is
+/// never tried as the PIN of a card, since each mistake costs one of the few tries.
+pub(super) fn signer(
+    keys: &KeyStore,
+    key: &KeyEntry,
+    source: &Source,
+    is_only_key: bool,
+    cx: &Context,
+) -> Result<Signer> {
     if !source.is_named()
         && let Some(signer) = agent_keys::signer(&cx.paths, keys, key, Asking::Here)?
     {
         return Ok(signer);
     }
     if let Some(place) = cards::signing_card(keys, key)? {
-        let pin = pin_for(&place, cx, |text| source.existing(text, cx.batch))?;
+        let pin = pin_for(&place, cx, |text| {
+            if is_only_key {
+                source.pin(text, cx.batch)
+            } else {
+                passphrase::ask_pin(text, "sign with this key alone", cx.batch)
+            }
+        })?;
         let signer = cards::signer(keys, key, &place, &pin, touch_now())?;
         agent_keys::give_back_pin(&cx.paths, key, &place, &pin, Purpose::OpenPgp);
         return Ok(signer);
@@ -465,7 +479,7 @@ fn sign_pgp(args: &Sign, cx: &Context) -> Result<(String, Used)> {
             return Ok((signature, Used::in_gnupg(&key, through_gnupg::SIGNED)));
         }
     };
-    let signer = signer(&keys, &key, &args.source, cx)?;
+    let signer = signer(&keys, &key, &args.source, true, cx)?;
     let used = Used {
         warnings: outdated_pgp::of_parts(&key, &[signer.part()]),
         by_gnupg: None,
@@ -682,11 +696,11 @@ pub fn encrypt(args: &Encrypt, cx: &Context) -> Result<Exit> {
     if let Some(file) = &args.password_file {
         passwords.push(passphrase::read_file(file)?);
     } else if args.password {
-        passwords.push(passphrase::ask_new(cx.batch)?);
+        passwords.push(passphrase::ask_new("--password-file", cx.batch)?);
     }
     let signer = match signing_key {
         Some(Ok(key)) => {
-            let signer = signer(&keys, &key, &args.source, cx)?;
+            let signer = signer(&keys, &key, &args.source, true, cx)?;
             used.warnings
                 .extend(outdated_pgp::of_parts(&key, &[signer.part()]));
             Some(signer)
@@ -803,7 +817,7 @@ fn find_opener(
         }
         let opener = match (place, key) {
             (Some(place), _) => {
-                let pin = pin_for(&place, cx, |text| args.source.existing(text, cx.batch))?;
+                let pin = pin_for(&place, cx, |text| args.source.pin(text, cx.batch))?;
                 let opener = cards::opener(keys, entry, &place, &pin, touch_now())?;
                 agent_keys::give_back_pin(&cx.paths, entry, &place, &pin, Purpose::OpenPgpDecrypt);
                 opener

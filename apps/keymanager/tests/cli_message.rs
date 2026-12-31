@@ -537,3 +537,32 @@ fn signal_leaves_no_part_of_a_file_behind() {
     assert_eq!(status.signal(), Some(15));
     assert_eq!(parts(), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_password_is_typed_while_the_data_comes_from_a_pipe() {
+    if !have_tools(&["script"]) {
+        return;
+    }
+    let home = Home::new("Me");
+    let encrypt = |options: &str| {
+        let line = format!("printf data | $PROGRAM {options} encrypt - --password > out.asc");
+        Command::from_std(isolated("script", home.0.path()))
+            .args(["-qec", &line, "/dev/null"])
+            .env("SHELL", "/bin/sh")
+            .env("PROGRAM", env!("CARGO_BIN_EXE_keymanager"))
+            .env_remove("KEYMANAGER_NO_TERMINAL")
+            .write_stdin("typed\ntyped\n")
+            .output()
+            .unwrap()
+    };
+    let output = encrypt("");
+    assert!(output.status.success(), "{output:?}");
+    home.write("typed", "typed");
+    let decrypt = ["decrypt", "out.asc", "-o", "-", "--password-file", "typed"];
+    assert_eq!(home.ok(&decrypt), b"data");
+    let output = encrypt("--batch");
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(5));
+    assert!(shown.contains("use --password-file"), "{shown}");
+}

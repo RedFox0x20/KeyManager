@@ -891,7 +891,7 @@ impl Approver for User {
 
 /// Whether there is a terminal, even if all of our streams lead elsewhere, as
 /// they do when git starts us.
-fn has_terminal() -> bool {
+pub fn has_terminal() -> bool {
     if cfg!(unix) {
         std::fs::File::open("/dev/tty").is_ok()
     } else {

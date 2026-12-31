@@ -320,7 +320,7 @@ fn create(args: &Create, cx: &Context) -> Result<()> {
     let passphrase = if generated {
         passphrase::generate()
     } else {
-        args.source.new_one(cx.batch)?
+        args.source.required(cx.batch)?
     };
     let shares = match args.split {
         Some(parts) => split(&passphrase, parts.threshold, parts.count)?,

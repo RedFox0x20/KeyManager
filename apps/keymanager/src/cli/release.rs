@@ -1,13 +1,10 @@
 //! `keymanager release`: signs and checks the files of a release.
 
-use super::hardware::{pin_for, touch_now};
-use super::message::describe;
+use super::message::{describe, signer};
 use super::minisign::signing_key;
 use super::output::lines;
-use super::passphrase::{Source, ask_pin};
+use super::passphrase::Source;
 use super::{Context, Demand, Exit, Proof};
-use crate::agent_keys::{self, Asking};
-use crate::cards;
 use crate::files::{
     MinisignKeys, ReleaseOutcome, ReleaseReport, ReleaseSigner, Tolerance, minisign_keys,
     sign_release, verify_release,
@@ -15,15 +12,12 @@ use crate::files::{
 use crate::messages::{KnownKeys, printable};
 use anyhow::Result;
 use clap::{Args, Subcommand};
-use km_agent::policy::Purpose;
 use km_files::PrivatePart;
 use km_files::minisign::PublicKey;
 use km_files::progress::Progress;
 use km_files::release::State;
 use km_hardware::fido::Prompts;
-use km_pgp::message::Signer;
-use km_pgp::store::{KeyStore, SecretPart};
-use secrecy::SecretString;
+use km_pgp::store::KeyStore;
 use serde::Serialize;
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -118,44 +112,16 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
 }
 
 fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
-    // A pipe can be read only once.
-    let given = args.source.given()?;
-    let passphrase = |name: &str| -> Result<Option<SecretString>> {
-        if let Some(given) = &given {
-            Ok(Some(given.clone()))
-        } else {
-            let text = format!("Passphrase of {}: ", printable(name));
-            args.source.existing(&text, cx.batch).map(Some)
-        }
+    let passphrase = |name: &str| {
+        let text = format!("Passphrase of {}: ", printable(name));
+        args.source.existing(&text, cx.batch).map(Some)
     };
     let mut signers = Vec::new();
     if let Some(query) = &args.key {
         let keys = KeyStore::new(cx.paths.openpgp());
         let key = keys.find(query)?;
-        let signer = if !args.source.is_named()
-            && let Some(signer) = agent_keys::signer(&cx.paths, &keys, &key, Asking::Here)?
-        {
-            signer
-        } else if let Some(place) = cards::signing_card(&keys, &key)? {
-            // A passphrase of another key would cost one of the few tries.
-            let only = args.ssh_key.is_none() && args.minisign_key.is_none();
-            let pin = pin_for(&place, cx, |text| match &given {
-                Some(given) if only => Ok(given.clone()),
-                _ => ask_pin(text, cx.batch),
-            })?;
-            let signer = cards::signer(&keys, &key, &place, &pin, touch_now())?;
-            agent_keys::give_back_pin(&cx.paths, &key, &place, &pin, Purpose::OpenPgp);
-            signer
-        } else {
-            let secret = match key.secret {
-                SecretPart::Encrypted => passphrase(key.info.name())?,
-                _ => None,
-            };
-            let secret_key = keys.secret_key(&key.info.fingerprint)?;
-            let signer = Signer::new(secret_key, secret.as_ref())?;
-            agent_keys::give_back(&cx.paths, &key, secret.as_ref(), Purpose::OpenPgp);
-            signer
-        };
+        let is_only_key = args.ssh_key.is_none() && args.minisign_key.is_none();
+        let signer = signer(&keys, &key, &args.source, is_only_key, cx)?;
         signers.push(ReleaseSigner::pgp(signer));
     }
     if let Some(name) = &args.ssh_key {

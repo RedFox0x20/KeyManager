@@ -766,3 +766,18 @@ fn files_of_the_first_version_are_understood() {
     let info = home.json(&["cert", "inspect", "list.pem"]);
     assert_eq!(info[0]["revoked"].as_array().unwrap().len(), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_backup_reads_its_passphrase_from_a_pipe_only_once() {
+    let home = Home::new();
+    let source = ["--passphrase-file", "/dev/stdin"];
+    let create = ["backup", "create", "-o", "all.pgp"];
+    let output = home.run_with(&[&create[..], &source].concat(), b"secret\n");
+    assert!(output.status.success(), "{output:?}");
+    let output = home.run_with(
+        &[&["backup", "test", "all.pgp"][..], &source].concat(),
+        b"secret\n",
+    );
+    assert!(output.status.success(), "{output:?}");
+}

@@ -377,10 +377,26 @@ fn read_pin(
     Ok(pin)
 }
 
-fn pin(info: &CardInfo, kind: PinKind, file: Option<&Path>, cx: &Context) -> Result<Pin> {
+const PIN_FILE: &str = "use --pin-file";
+
+impl AdminPin {
+    fn read(&self, info: &CardInfo, cx: &Context) -> Result<Pin> {
+        let file = self.admin_pin_file.as_deref();
+        pin(info, PinKind::Admin, file, "use --admin-pin-file", cx)
+    }
+}
+
+/// `instead` tells which option holds the PIN for a script.
+fn pin(
+    info: &CardInfo,
+    kind: PinKind,
+    file: Option<&Path>,
+    instead: &'static str,
+    cx: &Context,
+) -> Result<Pin> {
     read_pin(info, kind, cx, |title| match file {
         Some(file) => passphrase::read_file(file),
-        None => passphrase::ask_pin(title, cx.batch),
+        None => passphrase::ask_pin(title, instead, cx.batch),
     })
 }
 
@@ -504,9 +520,7 @@ fn fido(command: &Fido, cx: &Context) -> Result<()> {
 }
 
 fn pgp(command: &Pgp, cx: &Context) -> Result<()> {
-    let admin = |info: &CardInfo, admin: &AdminPin| {
-        pin(info, PinKind::Admin, admin.admin_pin_file.as_deref(), cx)
-    };
+    let admin = |info: &CardInfo, admin: &AdminPin| admin.read(info, cx);
     match command {
         Pgp::Link { card } => link_card(card, cx),
         Pgp::Move { .. } => move_key(command, cx),
@@ -591,7 +605,7 @@ fn change_pin(command: &Pgp, cx: &Context) -> Result<()> {
         PinKind::User
     };
     let current = if *unblock { PinKind::Admin } else { kind };
-    let old = pin(&info, current, pin_file.as_deref(), cx)?;
+    let old = pin(&info, current, pin_file.as_deref(), PIN_FILE, cx)?;
     let new = match new_pin_file {
         Some(file) => passphrase::read_file(file)?,
         None => passphrase::ask_new_pin(cx.batch)?,
@@ -624,8 +638,8 @@ fn generate(command: &Pgp, cx: &Context) -> Result<()> {
     cx.message(NOT_QUANTUM_SAFE);
     let (mut card, info) = open(card)?;
     confirm_replacing(&info, &Slot::ALL, *replace, cx)?;
-    let user = pin(&info, PinKind::User, pin_file.as_deref(), cx)?;
-    let admin = pin(&info, PinKind::Admin, admin.admin_pin_file.as_deref(), cx)?;
+    let user = pin(&info, PinKind::User, pin_file.as_deref(), PIN_FILE, cx)?;
+    let admin = admin.read(&info, cx)?;
     let new = NewCardKey {
         user_id: name.clone(),
         algorithm: *algorithm,
@@ -709,7 +723,7 @@ fn move_key(command: &Pgp, cx: &Context) -> Result<()> {
         ))?;
     }
     let passphrase = current_passphrase(&key, source, cx)?;
-    let admin = pin(&info, PinKind::Admin, admin.admin_pin_file.as_deref(), cx)?;
+    let admin = admin.read(&info, cx)?;
     let request = cards::Move {
         key: &key,
         parts: &parts,

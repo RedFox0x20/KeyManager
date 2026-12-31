@@ -37,12 +37,8 @@ pub enum Command {
         /// Current passphrase
         #[command(flatten)]
         source: Source,
-        /// Read the new passphrase from the first line of a file
-        #[arg(long, value_name = "FILE", conflicts_with = "no_passphrase")]
-        new_passphrase_file: Option<PathBuf>,
-        /// Store the key without protection
-        #[arg(long)]
-        no_passphrase: bool,
+        #[command(flatten)]
+        new: passphrase::New,
     },
     /// Issue a certificate with which a person can log in
     User(User),
@@ -806,15 +802,10 @@ fn execute(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Passwd {
             authority,
             source,
-            new_passphrase_file,
-            no_passphrase,
+            new,
         } => {
             let old = authority_passphrase(&authorities.get(authority)?, source, cx)?;
-            let new = match new_passphrase_file {
-                _ if *no_passphrase => None,
-                Some(file) => Some(passphrase::read_file(file)?),
-                None => Some(passphrase::ask_new(cx.batch)?),
-            };
+            let new = new.read(cx.batch)?;
             let original = authorities.change_passphrase(authority, old.as_ref(), new.as_ref())?;
             record(&cx.paths, "Changed a passphrase", authority);
             cx.message(&crate::ssh_keys::changed_passphrase(

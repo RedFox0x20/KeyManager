@@ -607,7 +607,7 @@ fn import(args: &Import, cx: &Context) -> Result<()> {
     let data = zeroize::Zeroizing::new(read(&args.file)?);
     let password = match &args.password_file {
         Some(file) => passphrase::read_file(file)?,
-        None => passphrase::ask("Password of the file: ", cx.batch)?,
+        None => passphrase::ask("Password of the file: ", "--password-file", cx.batch)?,
     };
     let contents = pkcs12::read(&data, &password)?;
     let passphrase = if args.no_passphrase {
@@ -642,7 +642,7 @@ fn export(args: &Export, cx: &Context) -> Result<()> {
         passphrase::read_file(file)?
     } else {
         cx.message("Choose a password for the file.");
-        passphrase::ask_new(cx.batch)?
+        passphrase::ask_new("--password-file", cx.batch)?
     };
     let store = shared::store(&cx.paths);
     let data = pkcs12::export(&store, &own.name, passphrase.as_ref(), &password)?;

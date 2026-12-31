@@ -281,3 +281,46 @@ fn a_closed_standard_error_does_not_stop_a_command() {
     let output = run(&["ssh", "delete", "id", "--yes"]);
     assert_eq!(output.status.code(), Some(1));
 }
+
+#[test]
+fn a_missing_passphrase_names_the_option_that_helps() {
+    let home = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| std::fs::write(home.path().join(name), text).unwrap();
+    write("pw", "secret\n");
+    write("empty", "\n");
+    let run = |arguments: &str| {
+        let output = keymanager(&home).args(arguments.split(' ')).output();
+        let output = output.unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let made = run("cert authority create ca --passphrase-file pw");
+    assert_eq!(made.0, Some(0), "{}", made.1);
+    let made = run("ssh generate id --no-passphrase");
+    assert_eq!(made.0, Some(0), "{}", made.1);
+    for (arguments, option) in [
+        ("ssh generate two", "use --passphrase-file or"),
+        ("ssh passwd id", "use --new-passphrase-file"),
+        (
+            "cert issue web --issuer ca --for a.example.org --no-passphrase",
+            "use --issuer-passphrase-file",
+        ),
+        ("encrypt pw --password", "use --password-file"),
+        (
+            "ssh generate two --passphrase-file empty",
+            "is empty; use --no-passphrase",
+        ),
+        (
+            "ssh passwd id --new-passphrase-file empty",
+            "is empty; use --no-passphrase",
+        ),
+        // There is no such option.
+        ("backup create --passphrase-file empty", "is empty\n"),
+    ] {
+        let (code, text) = run(arguments);
+        assert_eq!(code, Some(5), "{arguments}: {text}");
+        assert!(text.contains(option), "{arguments}: {text}");
+    }
+}

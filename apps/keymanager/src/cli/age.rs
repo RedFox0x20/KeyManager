@@ -238,7 +238,10 @@ fn audience(args: &Encrypt, keys: &Identities, cx: &Context) -> Result<Audience>
         return Ok(Audience::Password(passphrase::read_file(file)?));
     }
     if args.password {
-        return Ok(Audience::Password(passphrase::ask_new(cx.batch)?));
+        return Ok(Audience::Password(passphrase::ask_new(
+            "--password-file",
+            cx.batch,
+        )?));
     }
     let mut recipients = Vec::new();
     for key in &args.recipients {

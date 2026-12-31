@@ -60,12 +60,8 @@ pub enum Command {
         /// Current passphrase
         #[command(flatten)]
         source: Source,
-        /// Read the new passphrase from the first line of a file
-        #[arg(long, value_name = "FILE", conflicts_with = "no_passphrase")]
-        new_passphrase_file: Option<PathBuf>,
-        /// Store the key without protection
-        #[arg(long)]
-        no_passphrase: bool,
+        #[command(flatten)]
+        new: passphrase::New,
     },
     /// Change when a key expires
     Expire {
@@ -580,18 +576,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             show(&key)?;
         }
         Command::Export { key, secret, ssh } => export(key, *secret, *ssh, &keys, cx)?,
-        Command::Passwd {
-            key,
-            source,
-            new_passphrase_file,
-            no_passphrase,
-        } => {
-            let new = || match new_passphrase_file {
-                _ if *no_passphrase => Ok(None),
-                Some(file) => passphrase::read_file(file).map(Some),
-                None => passphrase::ask_new(cx.batch).map(Some),
-            };
-            change_passphrase(key, source, new, &keys, cx)?;
+        Command::Passwd { key, source, new } => {
+            change_passphrase(key, source, || new.read(cx.batch), &keys, cx)?;
         }
         Command::Expire { key, date, source } => {
             let date = date.0;

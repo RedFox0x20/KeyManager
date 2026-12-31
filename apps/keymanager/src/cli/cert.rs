@@ -206,12 +206,8 @@ pub enum Command {
         /// Current passphrase
         #[command(flatten)]
         source: Source,
-        /// Read the new passphrase from the first line of a file
-        #[arg(long, value_name = "FILE", conflicts_with = "no_passphrase")]
-        new_passphrase_file: Option<PathBuf>,
-        /// Store the key without protection
-        #[arg(long)]
-        no_passphrase: bool,
+        #[command(flatten)]
+        new: passphrase::New,
     },
     /// Delete a certificate and its private key
     Delete { name: String },
@@ -773,7 +769,11 @@ impl Session<'_> {
             (PrivatePart::Encrypted, Some(file)) => Some(passphrase::read_file(file)?),
             (PrivatePart::Encrypted, None) => {
                 let text = format!("Passphrase of the authority {name}: ");
-                Some(passphrase::ask(&text, self.cx.batch)?)
+                Some(passphrase::ask(
+                    &text,
+                    "--issuer-passphrase-file",
+                    self.cx.batch,
+                )?)
             }
             _ => None,
         };
@@ -971,18 +971,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             single,
             der,
         } => session.export(name, *key, *single, *der)?,
-        Command::Passwd {
-            name,
-            source,
-            new_passphrase_file,
-            no_passphrase,
-        } => {
-            session.change_passphrase(
-                name,
-                source,
-                new_passphrase_file.as_deref(),
-                *no_passphrase,
-            )?;
+        Command::Passwd { name, source, new } => {
+            session.change_passphrase(name, source, new)?;
         }
         Command::Delete { name } => session.delete(name)?,
         Command::Acme(AcmeCommand::Issue(order)) => session.order(order)?,
@@ -1370,13 +1360,7 @@ impl Session<'_> {
         self.cx.out.print(&text, &text)
     }
 
-    fn change_passphrase(
-        &self,
-        name: &str,
-        source: &Source,
-        new_file: Option<&Path>,
-        no_passphrase: bool,
-    ) -> Result<()> {
+    fn change_passphrase(&self, name: &str, source: &Source, new: &passphrase::New) -> Result<()> {
         let old = match self.store.get(name)?.private {
             PrivatePart::Missing => return Err(StoreError::NoPrivateKey(name.to_owned()).into()),
             PrivatePart::Encrypted => {
@@ -1385,11 +1369,7 @@ impl Session<'_> {
             }
             PrivatePart::Unencrypted => None,
         };
-        let new = match new_file {
-            _ if no_passphrase => None,
-            Some(file) => Some(passphrase::read_file(file)?),
-            None => Some(passphrase::ask_new(self.cx.batch)?),
-        };
+        let new = new.read(self.cx.batch)?;
         self.store
             .change_passphrase(name, old.as_ref(), new.as_ref())?;
         self.record("Changed a passphrase", name);
