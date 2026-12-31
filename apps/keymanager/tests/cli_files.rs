@@ -292,8 +292,12 @@ fn release_problems_are_told_apart() {
     let home = Home::with_release();
     let verify = |arguments: &str| {
         let arguments = format!("release verify r{arguments}");
-        let outcome = home.json(&arguments)["outcome"].take();
-        (home.code(&arguments), outcome.as_str().unwrap().to_owned())
+        let (code, mut report) = (home.code(&arguments), home.json(&arguments));
+        // Whoever looks only at these must not use changed files.
+        assert_eq!(report["verified"], code == 0, "{report}");
+        assert_eq!(report["trusted"], code == 0, "{report}");
+        let outcome = report["outcome"].take();
+        (code, outcome.as_str().unwrap().to_owned())
     };
     let is = |code, outcome: &str| (code, outcome.to_owned());
     assert_eq!(verify(""), is(0, "valid"));

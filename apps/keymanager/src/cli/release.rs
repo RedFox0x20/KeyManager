@@ -12,7 +12,7 @@ use crate::files::{
     MinisignKeys, ReleaseOutcome, ReleaseReport, ReleaseSigner, Tolerance, minisign_keys,
     sign_release, verify_release,
 };
-use crate::messages::{KnownKeys, overall, printable};
+use crate::messages::{KnownKeys, printable};
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use km_agent::policy::Purpose;
@@ -97,6 +97,17 @@ struct Verified<'a> {
     #[serde(flatten)]
     proof: Proof,
     files: Vec<FileRow<'a>>,
+}
+
+/// A genuine signature proves nothing about files that do not fit the list.
+impl From<ReleaseOutcome> for Proof {
+    fn from(outcome: ReleaseOutcome) -> Self {
+        let trusted = outcome == ReleaseOutcome::Valid;
+        Self {
+            verified: trusted || outcome == ReleaseOutcome::Unconfirmed,
+            trusted,
+        }
+    }
 }
 
 pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
@@ -196,7 +207,7 @@ fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
     });
     let data = Verified {
         report: &report,
-        proof: overall(&report.signatures).into(),
+        proof: report.outcome.into(),
         files: files.collect(),
     };
     let mut text = describe(&report.signatures);
