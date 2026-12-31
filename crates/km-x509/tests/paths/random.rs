@@ -372,6 +372,8 @@ fn judge(first: u64, has_openssl: bool) -> (BTreeMap<&'static str, u32>, Vec<Str
         let is_sample = has_openssl && seed % SAMPLE == 0;
         let who = if !agree(word, &report) {
             "each other"
+        } else if !is_only(&report, |one| !matches!(one, Problem::SecondCheck(_))) {
+            "webpki about something that we did not notice"
         } else if is_comparable && !case.webpki_agrees(is_trusted) {
             "webpki"
         } else if is_comparable && is_sample && !case.openssl_agrees(&report, &sandbox) {

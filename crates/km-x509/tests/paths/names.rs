@@ -162,3 +162,25 @@ fn limits_with_more_than_names_in_them_are_refused() {
         assert!(!is_accepted(me(), limits), "{what}");
     }
 }
+
+#[test]
+fn an_authority_with_a_new_key_can_be_below_a_limit_on_mail() {
+    let [root, old, new, alice] = ["Root", "Middle", "Middle", "Alice"].map(Party::new);
+    let limit = GeneralSubtree::Rfc822Name("example.org".to_owned());
+    let top = root.issue(&root, |params| {
+        ca(params);
+        params.name_constraints = Some(NameConstraints {
+            permitted_subtrees: vec![limit],
+            excluded_subtrees: Vec::new(),
+        });
+    });
+    let first = root.issue(&old, ca);
+    let second = old.issue(&new, ca);
+    for (address, is_allowed) in [("me@example.org", true), ("me@example.com", false)] {
+        let person = new.issue(&alice, |params| {
+            params.subject_alt_names = vec![mail(address)];
+        });
+        let question = Question::new(&[&person, &second, &first], &[&top]).server();
+        assert_eq!(ask(&question), is_allowed, "{address}");
+    }
+}

@@ -21,7 +21,7 @@ use crate::verify::{
 };
 use crate::weak::{Weak, algorithms, is_sha1};
 use rustls::pki_types::{CertificateDer, SignatureVerificationAlgorithm, UnixTime};
-use std::collections::{HashMap, hash_map};
+use std::collections::{HashMap, HashSet, hash_map};
 use std::rc::Rc;
 use std::time::Duration;
 use webpki::{EndEntityCert, ExtendedKeyUsageValidator, KeyPurposeIdIter, VerifiedPath};
@@ -741,6 +741,14 @@ impl<'a> Search<'a> {
             // It finds this after everything else, except more about names, and we
             // compared all of them before, at least as strictly.
             Err(webpki::Error::NameConstraintViolation) if has_limited_mail(&all) => Ok(()),
+            // If two authorities have the same name, it also tries them in another order.
+            // It then prefers to complain about a signature that does not fit there. We
+            // checked all signatures on this way.
+            Err(webpki::Error::InvalidSignatureForPublicKey)
+                if has_limited_mail(&all) && has_namesakes(&all) =>
+            {
+                Ok(())
+            }
             result => result.map_err(|error| error.to_string()),
         };
         self.opinions.insert(question, opinion.clone());
@@ -1090,6 +1098,13 @@ fn has_limited_mail(path: &[&Entry<'_>]) -> bool {
         });
         is_limited && path[..position].iter().any(|below| below.names.has_mail)
     })
+}
+
+/// Whether two authorities on a way have the same name, such as after a change of the key.
+fn has_namesakes(path: &[&Entry<'_>]) -> bool {
+    let mut names = HashSet::new();
+    let mut authorities = path.iter().skip(1);
+    !authorities.all(|entry| names.insert(entry.parsed.subject().as_raw()))
 }
 
 /// The numbers and parameters of the algorithms of a signature and of a key, as
