@@ -132,7 +132,7 @@ fn limits_on_mail_addresses() {
         Row(
             "mail in the subject, outside",
             ask(named_mail("boss@bank.example")),
-            "refused trusted yes no",
+            "refused invalid yes no",
         ),
     ]);
 }
@@ -178,12 +178,12 @@ fn limits_on_other_names() {
         Row(
             "name of the authority in the middle",
             below_stray.server(),
-            "refused trusted no no",
+            "refused invalid no no",
         ),
         Row(
             "limit on addresses of pages, and none occurs",
             limits.ask(&person, &for_uris),
-            "trusted invalid yes yes",
+            "trusted trusted yes yes",
         ),
         Row(
             "limit on addresses of pages, and one occurs",
@@ -241,7 +241,7 @@ fn several_certificates_of_one_authority() {
         Row(
             "the first one leads nowhere",
             Question::new(&[&first, &elsewhere, &good], &[&top]),
-            "trusted unknown yes no",
+            "trusted trusted yes no",
         ),
         Row(
             "one signed itself",
@@ -285,7 +285,7 @@ fn several_certificates_of_one_authority() {
                 &[&first, &good, &elsewhere],
                 &[&top, &other_top],
             )),
-            "trusted unknown yes yes",
+            "trusted trusted yes yes",
         ),
         Row(
             "a trusted authority shares only the name",
@@ -344,14 +344,14 @@ fn unusual_contents() {
         Row(
             "critical policies",
             ask(&with(POLICIES, ANY_POLICY, true)),
-            "refused trusted no yes",
+            "refused invalid no yes",
         ),
         Row(
             "policies",
             ask(&with(POLICIES, ANY_POLICY, false)),
             "trusted trusted yes yes",
         ),
-        Row("version 1", ask(&old), "refused trusted no yes"),
+        Row("version 1", ask(&old), "refused invalid no yes"),
         Row(
             "version 1 above",
             Question::new(&[&ordinary, &old_middle], &[&top]),
@@ -360,7 +360,7 @@ fn unusual_contents() {
         Row(
             "unreadable, but not critical",
             ask(&with(AUTHORITY_INFORMATION, &[1, 2, 3], false)),
-            "trusted invalid yes yes",
+            "trusted trusted yes yes",
         ),
         Row(
             "unknown and critical",
@@ -375,12 +375,12 @@ fn unusual_contents() {
         Row(
             "unknown and critical in the trusted root",
             Question::new(&[&ordinary, &good], &[&strange_top]),
-            "trusted invalid yes no",
+            "trusted trusted yes no",
         ),
         Row(
             "any purpose, for a server",
             ask(&for_any).server(),
-            "refused trusted no no",
+            "refused invalid no no",
         ),
         Row(
             "any purpose, for signatures",
@@ -479,7 +479,7 @@ fn unusual_signatures() {
         Row(
             "SHA-1 by somebody who is no authority",
             Question::new(&[&weak_by_nobody, &nobody], &[&modern]),
-            "refused invalid? no no",
+            "refused invalid no no",
         ),
         Row(
             "SHA-1 only on the trusted root",
@@ -489,7 +489,7 @@ fn unusual_signatures() {
         Row(
             "SHA-1 only on a root that nobody trusts",
             Question::new(&[&by_old, &old], &[&modern]),
-            "unknown invalid? no no",
+            "unknown unknown no no",
         ),
     ]);
 }

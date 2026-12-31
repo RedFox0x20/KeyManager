@@ -7,7 +7,7 @@ use crate::inspect::{
 };
 use crate::issue::Usage;
 use crate::name::Name;
-use crate::path::names::{is_excluded, is_within};
+use crate::path::{self, Answer, End, Known, Search, Step, TooMany, Way, is_weak};
 use crate::revocation::{Reason, Record};
 use crate::text::one_line;
 use crate::trust::TrustedBy;
@@ -19,13 +19,10 @@ use aws_lc_rs::signature::{
 };
 use km_core::outdated::Outdated;
 use x509_parser::certificate::X509Certificate;
-use x509_parser::extensions::{GeneralName, IssuingDistributionPoint, ParsedExtension};
+use x509_parser::extensions::{IssuingDistributionPoint, ParsedExtension};
 use x509_parser::parse_x509_crl;
 use x509_parser::revocation_list::CertificateRevocationList;
 use x509_parser::x509::{AlgorithmIdentifier, SubjectPublicKeyInfo};
-
-/// More levels than this do not occur in practice.
-const LONGEST: usize = 10;
 
 /// Why a signature was not accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -324,15 +321,6 @@ pub struct Check {
     pub accepted: Weak,
 }
 
-struct Path<'a> {
-    certificates: Vec<&'a X509Certificate<'a>>,
-    trusted_by: Option<TrustedBy>,
-    distrusted: Option<Certificate>,
-    /// What is wrong with the signature of the last one.
-    signature: Option<SignatureError>,
-    missing_issuer: Option<String>,
-}
-
 /// Whether the certificate names the key of another issuer of the same name.
 pub(crate) fn names_other_key(certificate: &X509Certificate, issuer: &X509Certificate) -> bool {
     let wanted =
@@ -376,109 +364,6 @@ pub(crate) fn issued_by(certificate: &X509Certificate, authority: &X509Certifica
         && check_issuer(certificate, authority, Weak::NONE).is_ok()
 }
 
-fn is_valid_at(certificate: &X509Certificate, time: u64) -> bool {
-    let validity = certificate.validity();
-    (seconds(validity.not_before)..=seconds(validity.not_after)).contains(&time)
-}
-
-/// Whom to trust and whom not.
-struct Known<'a> {
-    trusted: Vec<X509Certificate<'a>>,
-    system: Vec<X509Certificate<'a>>,
-    distrusted: &'a [Certificate],
-}
-
-impl Known<'_> {
-    fn trusted_by(&self, certificate: &X509Certificate) -> Option<TrustedBy> {
-        let has = |list: &[X509Certificate]| {
-            list.iter()
-                .any(|root| root.as_raw() == certificate.as_raw())
-        };
-        if has(&self.trusted) {
-            Some(TrustedBy::You)
-        } else {
-            has(&self.system).then_some(TrustedBy::System)
-        }
-    }
-
-    fn distrusted(&self, certificate: &X509Certificate) -> Option<&Certificate> {
-        self.distrusted
-            .iter()
-            .find(|other| is_same_authority(other.der(), certificate))
-    }
-}
-
-/// Follows the issuers until a trusted certificate or the end.
-fn find_path<'a>(
-    chain: &'a [X509Certificate<'a>],
-    known: &'a Known<'a>,
-    time: u64,
-    accepted: Weak,
-) -> Path<'a> {
-    let mut path = Path {
-        certificates: vec![&chain[0]],
-        trusted_by: None,
-        distrusted: None,
-        signature: None,
-        missing_issuer: None,
-    };
-    while let Some(&last) = path.certificates.last() {
-        path.distrusted = known.distrusted(last).cloned();
-        if path.distrusted.is_some() {
-            break;
-        }
-        path.trusted_by = known.trusted_by(last);
-        if path.trusted_by.is_some() {
-            break;
-        }
-        if last.subject().as_raw() == last.issuer().as_raw() {
-            path.signature = check_issuer(last, last, accepted).err();
-            break;
-        }
-        let used = |found: &X509Certificate| {
-            path.certificates
-                .iter()
-                .any(|c| c.as_raw() == found.as_raw())
-        };
-        let mut candidates: Vec<_> = known
-            .trusted
-            .iter()
-            .chain(&known.system)
-            .chain(&chain[1..])
-            .filter(|found| found.subject().as_raw() == last.issuer().as_raw())
-            .filter(|found| !used(found) && !names_other_key(last, found))
-            .collect();
-        // Authorities renew their certificates, so prefer one that is valid.
-        // One that signed itself leads no further, unless it is trusted. One that
-        // the user does not trust is the last resort, to name it.
-        candidates.sort_by_key(|found| {
-            let is_end = found.subject().as_raw() == found.issuer().as_raw()
-                && known.trusted_by(found).is_none();
-            let is_distrusted = known.distrusted(found).is_some();
-            (is_distrusted, !is_valid_at(found, time), is_end)
-        });
-        if candidates.is_empty() || path.certificates.len() >= LONGEST {
-            path.missing_issuer = Some(last.issuer().to_string());
-            break;
-        }
-        let good = candidates
-            .iter()
-            .find(|found| check_issuer(last, found, accepted).is_ok());
-        let Some(issuer) = good else {
-            // An issuer whose signature is only weak says more than a wrong one.
-            let mut errors: Vec<_> = candidates
-                .iter()
-                .filter_map(|found| check_issuer(last, found, accepted).err())
-                .collect();
-            errors.sort_by_key(|error| *error == SignatureError::Wrong);
-            path.signature = errors.first().copied();
-            break;
-        };
-        path.certificates.push(issuer);
-    }
-    path
-}
-
 pub(crate) fn check_dates(certificate: &X509Certificate, time: u64) -> Option<Problem> {
     if seconds(certificate.validity().not_after) < time {
         Some(Problem::Expired)
@@ -486,29 +371,6 @@ pub(crate) fn check_dates(certificate: &X509Certificate, time: u64) -> Option<Pr
         Some(Problem::NotYetValid)
     } else {
         None
-    }
-}
-
-/// Finds rules that we do not know but must not ignore.
-fn check_extensions(certificate: &X509Certificate, problems: &mut Vec<Problem>) {
-    let repeated = certificate.extensions_map().is_err();
-    if repeated {
-        problems.push(Problem::UnknownExtension("repeated".to_owned()));
-    }
-    for extension in certificate.extensions() {
-        let known = match extension.parsed_extension() {
-            ParsedExtension::KeyUsage(_)
-            | ParsedExtension::SubjectAlternativeName(_)
-            | ParsedExtension::BasicConstraints(_)
-            | ParsedExtension::ExtendedKeyUsage(_)
-            | ParsedExtension::CertificatePolicies(_)
-            | ParsedExtension::NameConstraints(_) => true,
-            ParsedExtension::ParseError { .. } => false,
-            _ => !extension.critical,
-        };
-        if !known {
-            problems.push(Problem::UnknownExtension(extension.oid.to_id_string()));
-        }
     }
 }
 
@@ -529,79 +391,36 @@ pub(crate) fn check_authority(certificate: &X509Certificate, below: usize) -> Op
         .then_some(Problem::PathTooLong)
 }
 
-/// Whether the certificate, or an authority above it, allows a use.
-fn allows(certificate: &X509Certificate, usage: Usage, is_owner: bool) -> bool {
-    let purposes = certificate.extended_key_usage().ok().flatten();
-    let purpose = purposes.is_none_or(|found| {
-        let found = found.value;
-        found.any
-            || match usage {
-                Usage::Server => found.server_auth,
-                Usage::Client => found.client_auth,
-                Usage::Email => found.email_protection,
-                Usage::CodeSigning => found.code_signing,
-            }
-    });
+/// The purposes of which a certificate has to name one, if it names any. Servers
+/// need exactly theirs, as browsers demand.
+const fn purposes(usage: Usage) -> &'static [&'static [usize]] {
+    match usage {
+        Usage::Server => &[path::SERVER],
+        Usage::Client => &[path::CLIENT, path::ANY],
+        Usage::Email => &[path::EMAIL, path::ANY],
+        Usage::CodeSigning => &[path::CODE, path::ANY],
+    }
+}
+
+/// Whether the key of a certificate may do what a use needs.
+fn has_right_key(certificate: &X509Certificate, usage: Usage) -> bool {
     let keys = certificate.key_usage().ok().flatten();
-    let key = !is_owner
-        || keys.is_none_or(|found| {
-            let found = found.value;
-            let signs = found.digital_signature();
-            let encrypts = found.key_encipherment() || found.key_agreement();
-            match usage {
-                Usage::Client => signs || found.key_agreement(),
-                Usage::CodeSigning => signs,
-                Usage::Email => signs || found.non_repudiation() || encrypts,
-                Usage::Server => signs || encrypts,
-            }
-        });
-    purpose && key
+    keys.is_none_or(|found| {
+        let found = found.value;
+        let signs = found.digital_signature();
+        let encrypts = found.key_encipherment() || found.key_agreement();
+        match usage {
+            Usage::Client => signs || found.key_agreement(),
+            Usage::CodeSigning => signs,
+            Usage::Email => signs || found.non_repudiation() || encrypts,
+            Usage::Server => signs || encrypts,
+        }
+    })
 }
 
 pub(crate) fn own_names(certificate: &X509Certificate) -> Vec<Name> {
     let extensions = certificate.extensions().iter();
     comparable_names(extensions.map(x509_parser::extensions::X509Extension::parsed_extension))
-}
-
-/// Checks the names against the rules of an authority above.
-pub(crate) fn check_constraints(
-    authority: &X509Certificate,
-    names: &[Name],
-    problems: &mut Vec<Problem>,
-) {
-    let rules =
-        authority
-            .iter_extensions()
-            .find_map(|extension| match extension.parsed_extension() {
-                ParsedExtension::NameConstraints(rules) => Some(rules),
-                _ => None,
-            });
-    let Some(rules) = rules else { return };
-    let permitted = rules.permitted_subtrees.as_deref().unwrap_or_default();
-    let excluded = rules.excluded_subtrees.as_deref().unwrap_or_default();
-    let checkable = |rule: &GeneralName| match rule {
-        GeneralName::DNSName(_) | GeneralName::RFC822Name(_) => true,
-        // An address and its mask.
-        GeneralName::IPAddress(network) => matches!(network.len(), 8 | 32),
-        _ => false,
-    };
-    if permitted
-        .iter()
-        .chain(excluded)
-        .any(|rule| !checkable(&rule.base))
-    {
-        problems.push(Problem::UnknownExtension("name constraints".to_owned()));
-    }
-    for name in names {
-        let forbidden = excluded.iter().any(|rule| is_excluded(name, &rule.base));
-        let mut allowed = permitted
-            .iter()
-            .filter_map(|rule| is_within(name, &rule.base))
-            .peekable();
-        if forbidden || allowed.peek().is_some() && !allowed.any(|within| within) {
-            problems.push(Problem::ForbiddenName(name.to_string()));
-        }
-    }
 }
 
 /// What a list covers.
@@ -737,10 +556,10 @@ pub(crate) fn check_revocation(
 }
 
 /// Finds what the result relies on although it should be replaced.
-fn find_outdated(path: &Path<'_>) -> Vec<Outdated> {
+fn find_outdated(certificates: &[&X509Certificate<'_>]) -> Vec<Outdated> {
     let mut outdated = Vec::new();
-    let last = path.certificates.len() - 1;
-    for (index, certificate) in path.certificates.iter().enumerate() {
+    let last = certificates.len().saturating_sub(1);
+    for (index, certificate) in certificates.iter().enumerate() {
         let name = one_line(&certificate.subject().to_string());
         let bits = rsa_bits(certificate.public_key());
         outdated.extend(bits.and_then(|bits| Outdated::rsa_certificate(&name, bits)));
@@ -753,11 +572,6 @@ fn find_outdated(path: &Path<'_>) -> Vec<Outdated> {
     outdated
 }
 
-/// Reads the certificates that can be read.
-fn read_all(list: &[Vec<u8>]) -> Vec<X509Certificate<'_>> {
-    list.iter().filter_map(|der| parse(der).ok()).collect()
-}
-
 impl Check {
     /// Follows the certificate to its root and checks everything on the way.
     ///
@@ -765,69 +579,56 @@ impl Check {
     /// Fails when a certificate cannot be read. Everything else is part of the
     /// report.
     pub fn run(&self) -> Result<Report, CertError> {
-        let parse_all = |list: &'_ [Vec<u8>]| -> Result<(), CertError> {
-            list.iter().try_for_each(|der| parse(der).map(|_| ()))
-        };
-        parse_all(&self.chain)?;
-        parse_all(&self.trusted)?;
-        let chain: Vec<_> = self
-            .chain
-            .iter()
-            .filter_map(|der| parse(der).ok())
-            .collect();
-        let known = Known {
-            trusted: read_all(&self.trusted),
-            system: read_all(&self.system),
-            distrusted: &self.distrusted,
-        };
-        if chain.is_empty() {
-            return Err(CertError::Missing("certificate"));
+        for der in self.chain.iter().chain(&self.trusted) {
+            parse(der)?;
         }
-        let path = find_path(&chain, &known, self.time, self.accepted);
-        let is_weak = path
-            .signature
-            .is_some_and(|error| !error.reasons().is_none());
-        // Further up, something else may be wrong or weak too.
-        let needs = Weak::CHOICES
-            .into_iter()
-            .filter(|_| is_weak)
-            .find(|weak| {
-                let path = find_path(&chain, &known, self.time, *weak);
-                path.signature.is_none()
-            })
-            .unwrap_or_default();
-        let names = own_names(&chain[0]);
-        let last = path.certificates.len() - 1;
+        let Some((first, others)) = self.chain.split_first() else {
+            return Err(CertError::Missing("certificate"));
+        };
+        let all = Known::all(&self.trusted, Some(TrustedBy::You))
+            .chain(Known::all(&self.system, Some(TrustedBy::System)))
+            .chain(Known::all(others, None));
+        let purposes = self.usage.map(purposes);
+        let mut search = Search::new(first, all, &self.distrusted, purposes)
+            .ok_or_else(|| CertError::Unreadable("certificate".to_owned()))?;
+        let mut needs = Weak::NONE;
+        let mut way = match search.answer(self.time, self.accepted) {
+            Ok(Answer::Found {
+                way,
+                weak,
+                is_expired,
+            }) => {
+                if !is_expired && !weak.is_covered_by(self.accepted) {
+                    needs = weak;
+                }
+                way
+            }
+            Ok(Answer::Nothing(way)) => way,
+            Err(TooMany) => Way {
+                steps: vec![Step {
+                    index: 0,
+                    problems: vec![Problem::TooManyIssuers],
+                }],
+                end: End::Broken,
+            },
+        };
+        self.check_owner(search.certificate(0), &mut way.steps[0].problems);
+        let certificates: Vec<_> = way
+            .steps
+            .iter()
+            .map(|step| search.certificate(step.index))
+            .collect();
         let mut links = Vec::new();
-        for (index, certificate) in path.certificates.iter().enumerate() {
-            let mut problems = Vec::new();
-            problems.extend(check_dates(certificate, self.time));
-            check_extensions(certificate, &mut problems);
-            if index > 0 {
-                problems.extend(check_authority(certificate, index - 1));
-                check_constraints(certificate, &names, &mut problems);
-            }
-            if let Some(usage) = self.usage
-                && !allows(certificate, usage, index == 0)
-            {
-                problems.push(Problem::Usage);
-            }
-            if let Some(wanted) = self.name.as_ref().filter(|_| index == 0)
-                && !names.iter().any(|name| name.covers(wanted))
-            {
-                problems.push(Problem::Name(wanted.clone()));
-            }
+        for (index, (step, certificate)) in way.steps.into_iter().zip(&certificates).enumerate() {
+            let mut problems = step.problems;
             let mut revocation = Revocation::Unknown;
-            if let Some(issuer) = path.certificates.get(index + 1) {
+            if let Some(issuer) = certificates.get(index + 1) {
                 let (state, problem) =
                     check_revocation(certificate, issuer, &self.records, &self.lists, self.time);
                 revocation = state;
                 problems.extend(problem);
             } else if certificate.subject().as_raw() == certificate.issuer().as_raw() {
                 revocation = Revocation::NotApplicable;
-            }
-            if index == last {
-                problems.extend(path.signature.map(Problem::Signature));
             }
             links.push(Link {
                 subject: certificate.subject().to_string(),
@@ -836,52 +637,50 @@ impl Check {
                 revocation,
             });
         }
-        let outdated = find_outdated(&path);
-        let is_open = path.trusted_by.is_none() && path.distrusted.is_none();
-        let has_untrusted_root = is_open && path.missing_issuer.is_none();
-        let root = path.certificates.last().filter(|_| has_untrusted_root);
+        // Accepting something weak is no use if something else is wrong as well.
+        if !links.iter().flat_map(|link| &link.problems).all(is_weak) {
+            needs = Weak::NONE;
+        }
+        let last = certificates.last();
+        let is_distrusted =
+            |other: &&Certificate| last.is_some_and(|last| is_same_authority(other.der(), last));
         Ok(Report {
-            untrusted_root: root.map(|root| root.as_raw().to_vec()),
             links,
-            trusted_by: path.trusted_by,
-            distrusted: path.distrusted,
-            missing_issuer: path.missing_issuer,
-            outdated,
+            trusted_by: match way.end {
+                End::Trusted(by) => Some(by),
+                _ => None,
+            },
+            distrusted: self
+                .distrusted
+                .iter()
+                .find(is_distrusted)
+                .filter(|_| way.end == End::Distrusted)
+                .cloned(),
+            missing_issuer: last
+                .filter(|_| way.end == End::Missing)
+                .map(|last| last.issuer().to_string()),
+            untrusted_root: last
+                .filter(|_| way.end == End::Root)
+                .map(|last| last.as_raw().to_vec()),
+            outdated: find_outdated(&certificates),
             needs,
         })
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn name(text: &str) -> Name {
-        text.parse().unwrap()
-    }
-
-    #[test]
-    fn exceptions_apply_to_everything_that_a_name_covers() {
-        let rules = |excluded: &str| {
-            let mut params = rcgen::CertificateParams::default();
-            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-            params.name_constraints = Some(rcgen::NameConstraints {
-                permitted_subtrees: Vec::new(),
-                excluded_subtrees: vec![rcgen::GeneralSubtree::DnsName(excluded.to_owned())],
-            });
-            let key = rcgen::KeyPair::generate().unwrap();
-            params.self_signed(&key).unwrap().der().to_vec()
-        };
-        let problems = |own: &str, excluded: &str| {
-            let der = rules(excluded);
-            let mut problems = Vec::new();
-            check_constraints(&parse(&der).unwrap(), &[name(own)], &mut problems);
-            problems.len()
-        };
-        assert_eq!(problems("*.example.org", "www.example.org"), 1);
-        assert_eq!(problems("*.example.org", "WWW.example.org"), 1);
-        assert_eq!(problems("a.example.org", "www.example.org"), 0);
-        assert_eq!(problems("*.example.org", "a.www.example.org"), 0);
-        assert_eq!(problems("*.example.org", "example.com"), 0);
+    /// Checks what matters only for the certificate itself.
+    fn check_owner(&self, certificate: &X509Certificate, problems: &mut Vec<Problem>) {
+        if self
+            .usage
+            .is_some_and(|usage| !has_right_key(certificate, usage))
+            && !problems.contains(&Problem::Usage)
+        {
+            problems.push(Problem::Usage);
+        }
+        let names = own_names(certificate);
+        if let Some(wanted) = &self.name
+            && !names.iter().any(|name| name.covers(wanted))
+        {
+            problems.push(Problem::Name(wanted.clone()));
+        }
     }
 }
