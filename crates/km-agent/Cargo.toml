@@ -45,3 +45,4 @@ sysinfo.workspace = true
 km-hardware = { workspace = true, features = ["simulation"] }
 km-core.workspace = true
 km-testkit.workspace = true
+proptest.workspace = true

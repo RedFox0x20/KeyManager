@@ -37,4 +37,4 @@ zeroize.workspace = true
 
 [dev-dependencies]
 km-testkit.workspace = true
-ssh-agent-lib.workspace = true
+proptest.workspace = true

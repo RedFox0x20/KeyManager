@@ -57,6 +57,8 @@ p384 = { version = "0.14", default-features = false, features = ["arithmetic", "
 p521 = { version = "0.14", default-features = false, features = ["arithmetic", "pkcs8"] }
 pkcs8 = { version = "0.11", features = ["encryption", "pem", "std"] }
 pollster = "1"
+# Without a second process for each test, which it could start.
+proptest = { version = "1", default-features = false, features = ["std"] }
 pgp = { version = "0.23.1", features = ["pqc"] }
 rand = "0.10"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto", "pem", "x509-parser"] }

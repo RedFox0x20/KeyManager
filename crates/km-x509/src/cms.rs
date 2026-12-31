@@ -7,6 +7,8 @@ mod ber;
 mod envelope;
 mod key;
 pub mod mail;
+#[cfg(test)]
+mod properties;
 pub(crate) mod short_rsa;
 mod signed;
 mod triple_des;

@@ -1,0 +1,13 @@
+# For `cargo audit`, which `scripts/audit.sh` runs. Each exception needs a reason, and
+# goes when the reason does.
+[advisories]
+ignore = [
+  # basic-toml is unmaintained. It reads a small file of `age` while the program is
+  # built, and is no part of the program.
+  "RUSTSEC-2026-0374",
+  # zvariant, zvariant_derive and zbus_names are now a part of zbus 6. AccessKit, which
+  # makes the window readable for screen readers, still needs zbus 5.
+  "RUSTSEC-2026-0370",
+  "RUSTSEC-2026-0371",
+  "RUSTSEC-2026-0372",
+]

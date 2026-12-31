@@ -31,3 +31,4 @@ thiserror.workspace = true
 [dev-dependencies]
 km-testkit.workspace = true
 base64ct.workspace = true
+proptest.workspace = true
