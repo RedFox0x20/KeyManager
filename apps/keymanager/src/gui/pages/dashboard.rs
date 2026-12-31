@@ -123,7 +123,11 @@ fn run(command: Command, shared: &mut Shared) {
 
 impl Pages {
     pub(super) fn dashboard(&mut self, ui: &mut Ui) {
-        let text = "Drop a file on the window to see what can be done with it.";
+        let text = if crate::gui::takes_dropped_files() {
+            "Drop a file on the window to see what can be done with it."
+        } else {
+            "Your keys, and what to do next."
+        };
         page_header(ui, "Dashboard", text);
         let hidden = self.shared.settings.dashboard.hidden.clone();
         let (hidden, visible): (Vec<_>, Vec<_>) =

@@ -66,7 +66,7 @@ and has the options for NixOS and home-manager.
     keymanager --json ssh list
 
 `keymanager help` lists all commands. In the graphical interface, Ctrl+K finds every page and
-action, F1 shows the shortcuts, and files can be dropped onto the window.
+action, F1 shows the shortcuts, and files can be dropped onto the window (on Linux only with X11).
 
 In scripts, add `--batch` so that a missing value is an error instead of a
 question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.

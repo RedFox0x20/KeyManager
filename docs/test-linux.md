@@ -103,8 +103,8 @@ through X11.
    terminal was found, enter yours in *Settings* as *Terminal command*, and try again.
 5. *Browse* opens the file dialog of your desktop. In a window manager without one, it opens none, and
    the window still works.
-6. Drop a file on the window. On X11, the window asks what to do. On Wayland, write down whether
-   anything happens.
+6. On X11, drop a file on the window. It asks what to do. On Wayland, the window cannot take dropped
+   files, and the *Dashboard* does not offer it.
 7. Select a part of a passphrase that is shown after a backup, and press the middle mouse button in an
    editor. The passphrase is not pasted.
 8. Change the colour of the *Icon* in *Settings*. On X11, the task bar shows the new colour.
