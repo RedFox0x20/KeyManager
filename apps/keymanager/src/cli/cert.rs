@@ -1,7 +1,7 @@
 //! `keymanager cert`: certificate authorities, certificates and requests.
 
 use super::cert_rows::{CertificateRow, CheckRow, ItemRow, OrderRow, RequestRow, RevokedRow};
-use super::message::open;
+use super::message::{Target, open};
 use super::output::lines;
 use super::passphrase::{self, Source};
 use super::{Context, Exit};
@@ -16,6 +16,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use km_core::algorithm::CertAlgorithm;
 use km_core::outdated::Outdated;
 use km_core::settings::Settings;
+use km_platform::fs::Access;
 use km_x509::acme::{self, AcmeError, Client, DnsRecord, Method, Observer, Server};
 use km_x509::ca::CertError;
 use km_x509::chain::Certificate;
@@ -136,6 +137,8 @@ pub enum Command {
         list: ListOptions,
         #[command(flatten)]
         unlock: Unlock,
+        #[command(flatten)]
+        target: Target,
     },
     /// Show what is in a certificate, request or revocation list
     Inspect {
@@ -198,6 +201,8 @@ pub enum Command {
         /// Print only the certificate, in binary form
         #[arg(long)]
         der: bool,
+        #[command(flatten)]
+        target: Target,
     },
     /// Change, add or remove the passphrase of a private key
     Passwd {
@@ -936,7 +941,11 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             latest,
             list,
             unlock,
-        } => session.print_list(authority, *latest, list, unlock)?,
+            target,
+        } => {
+            let text = session.revocation_list(authority, *latest, list, unlock)?;
+            target.export(text.as_bytes(), Access::Default, cx, || cx.out.text(&text))?;
+        }
         Command::Inspect { file } => session.inspect(file)?,
         Command::Verify(arguments) => return session.verify(arguments),
         Command::Trusted(which) => super::smime::list_trusted(*which, cx)?,
@@ -954,7 +963,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             secret,
             single,
             der,
-        } => session.export(name, *secret, *single, *der)?,
+            target,
+        } => session.export(name, *secret, [*single, *der], target)?,
         Command::Passwd { name, source, new } => {
             session.change_passphrase(name, source, new)?;
         }
@@ -1106,25 +1116,23 @@ impl Session<'_> {
         self.cx.out.text(&text)
     }
 
-    /// Prints the revocation list of an authority, a new one unless the `latest`
+    /// The revocation list of an authority, a new one unless the `latest`
     /// is wanted.
-    fn print_list(
+    fn revocation_list(
         &self,
         authority: &str,
         latest: bool,
         list: &ListOptions,
         unlock: &Unlock,
-    ) -> Result<()> {
-        let text = if latest {
-            revocation::latest(&self.store, authority)?
-                .with_context(|| format!("{authority} has no revocation list yet"))?
-        } else {
-            let issuer = self.open_to_revoke(authority, unlock)?;
-            let text = manage::renew_list(&self.store, &issuer, list.list_days)?;
-            self.record("Signed a revocation list", authority);
-            text
-        };
-        self.cx.out.text(&text)
+    ) -> Result<String> {
+        if latest {
+            return revocation::latest(&self.store, authority)?
+                .with_context(|| format!("{authority} has no revocation list yet"));
+        }
+        let issuer = self.open_to_revoke(authority, unlock)?;
+        let text = manage::renew_list(&self.store, &issuer, list.list_days)?;
+        self.record("Signed a revocation list", authority);
+        Ok(text)
     }
 
     /// A stored certificate with those below its root, as text.
@@ -1265,7 +1273,18 @@ impl Session<'_> {
         self.show(name)
     }
 
-    fn export(&self, name: &str, secret: bool, single: bool, der: bool) -> Result<()> {
+    fn export(
+        &self,
+        name: &str,
+        secret: bool,
+        [single, der]: [bool; 2],
+        target: &Target,
+    ) -> Result<()> {
+        let out = &self.cx.out;
+        let export =
+            |text: &str, access| target.export(text.as_bytes(), access, self.cx, || out.text(text));
+        let export_der =
+            |data: &[u8]| target.export(data, Access::Default, self.cx, || out.raw(data));
         if der && self.cx.out.is_json() {
             bail!("--der prints binary data, so it does not go together with --json");
         }
@@ -1279,7 +1298,7 @@ impl Session<'_> {
                     .message("Anyone who reads this key can use it. It has no passphrase.");
             }
             self.record("Exported a private key", name);
-            return self.cx.out.text(&text);
+            return export(&text, Access::Private);
         }
         if entry.chain.is_empty() {
             let request = manage::request_of(&self.store, name)?
@@ -1287,20 +1306,20 @@ impl Session<'_> {
             self.cx
                 .message("There is no certificate yet, so this is the request.");
             if der {
-                return self.cx.out.raw(&inspect::read_request(request.as_bytes())?);
+                return export_der(&inspect::read_request(request.as_bytes())?);
             }
-            return self.cx.out.text(&request);
+            return export(&request, Access::Default);
         }
         let first = inspect::read_certificates(entry.chain.as_bytes())?.swap_remove(0);
         if der {
-            return self.cx.out.raw(&first);
+            return export_der(&first);
         }
         let text = if single {
             issue::certificate_pem(&first)
         } else {
             entry.chain
         };
-        self.cx.out.text(&text)
+        export(&text, Access::Default)
     }
 
     fn change_passphrase(&self, name: &str, source: &Source, new: &passphrase::New) -> Result<()> {

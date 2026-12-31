@@ -4,7 +4,7 @@ Key Manager keeps its OpenPGP keys in its own folder, apart from GnuPG.
 
     keymanager pgp generate "Me <me@example.org>"
     keymanager pgp list
-    keymanager pgp export me@example.org > me.asc       # give this to others
+    keymanager pgp export me@example.org --output me.asc    # give this to others
     keymanager pgp import alice.asc
 
 A new key expires after three years; you can extend it at any time. With every new key, the program

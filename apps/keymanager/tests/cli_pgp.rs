@@ -132,6 +132,32 @@ fn public_key_reaches_another_person_through_a_pipe() {
 }
 
 #[test]
+fn exported_key_goes_into_a_file() {
+    let home = Home::new();
+    home.ok(&["generate", "Me", "--no-passphrase"]);
+    let file = home.0.path().join("me.asc");
+    let name = file.to_str().unwrap();
+    home.ok(&["export", "Me", "--output", name]);
+    let printed = home.ok(&["export", "Me"]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), printed);
+    // A file that is there stays, unless the user says otherwise.
+    let refused = home.run(&["export", "Me", "--secret", "--output", name]);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), printed);
+    let secret = ["export", "Me", "--secret", "--force", "--output", name];
+    let shown = home.ok(&secret);
+    assert!(!shown.contains("PRIVATE KEY"), "{shown}");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("PRIVATE KEY"), "{text}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = file.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[test]
 fn revoke_and_delete_need_confirmation() {
     let home = Home::new();
     home.ok(&[&["generate", ME, "--no-passphrase"], &FAST[..]].concat());

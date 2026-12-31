@@ -7,10 +7,10 @@ authority once.
 
     keymanager cert authority generate home
     keymanager cert issue web --issuer home --for www.example.org
-    keymanager cert export web > web.pem               # with the authorities above it
+    keymanager cert export web --output web.pem        # with the authorities above it
     keymanager cert list
     keymanager cert revoke web --reason superseded
-    keymanager cert crl home > home.crl                # list of revoked certificates
+    keymanager cert crl home --output home.crl         # list of revoked certificates
 
 Keys use ML-DSA-65, which is post-quantum. Browsers and older programs do not accept such
 certificates yet; choose `--algorithm ecdsa-p256` for them, also for the authority.
