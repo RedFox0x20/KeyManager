@@ -121,10 +121,7 @@ pub fn start(paths: &Paths, old: &str, successor: &Successor) -> Result<Rotation
 /// Only the settings for all repositories count. Nobody knows where all the
 /// repositories are.
 pub fn git_note(paths: &Paths, key: &KeyEntry, successor: Option<&str>) -> Option<String> {
-    let current = crate::signing_setup::git(paths).current(&Scope::Global);
-    // Without git, nothing signs with it either.
-    let current = current.ok().filter(|current| current.format == "ssh")?;
-    if !is_signing_key(&current.key?, key) {
+    if !signs_in_git(paths, key) {
         return None;
     }
     let name = printable(&key.name);
@@ -134,6 +131,16 @@ pub fn git_note(paths: &Paths, key: &KeyEntry, successor: Option<&str>) -> Optio
          setup --ssh-key {new} --save`.",
         successor.map_or_else(|| "another key".to_owned(), printable)
     ))
+}
+
+/// Whether git signs with the key in all repositories.
+pub fn signs_in_git(paths: &Paths, key: &KeyEntry) -> bool {
+    let current = crate::signing_setup::git(paths).current(&Scope::Global);
+    // Without git, nothing signs with it either.
+    current.is_ok_and(|current| {
+        let value = current.key.filter(|_| current.format == "ssh");
+        value.is_some_and(|value| is_signing_key(&value, key))
+    })
 }
 
 /// Whether the value of `user.signingKey` stands for an SSH key. It is a public key,

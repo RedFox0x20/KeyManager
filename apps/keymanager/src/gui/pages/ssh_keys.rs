@@ -18,7 +18,7 @@ use crate::gui::widgets::{
 };
 use crate::gui::worker::Task;
 use crate::own;
-use crate::rotation::git_note;
+use crate::rotation::signs_in_git;
 use crate::ssh_keys;
 use egui::{RichText, Ui};
 use egui_phosphor::regular as icon;
@@ -102,8 +102,8 @@ enum Dialog {
         key: KeyEntry,
         /// The file with the key, if there is only a link to it.
         target: Option<PathBuf>,
-        /// What to do if git signs with the key. Asking git takes a moment.
-        git: Task<Option<String>>,
+        /// Whether git signs with the key. Asking git takes a moment.
+        git: Task<bool>,
         typed: String,
     },
 }
@@ -370,7 +370,7 @@ impl SshKeys {
                 let (paths, signer) = (shared.paths.clone(), key.clone());
                 next = Some(Dialog::Delete {
                     key: key.clone(),
-                    git: Task::spawn(ui.ctx(), move || git_note(&paths, &signer, None)),
+                    git: Task::spawn(ui.ctx(), move || signs_in_git(&paths, &signer)),
                     target: key.link_target(),
                     typed: String::new(),
                 });
@@ -733,7 +733,7 @@ fn delete(
     ui: &mut Ui,
     key: &KeyEntry,
     target: Option<&Path>,
-    git: &mut Task<Option<String>>,
+    git: &mut Task<bool>,
     typed: &mut String,
     paths: &Paths,
 ) -> Action {
@@ -753,8 +753,10 @@ fn delete(
     text_field(ui, "Type the name of the key to confirm", typed, "");
     // Below the field, which would lose the focus if something appeared above it.
     git.poll();
-    if let Task::Done(Some(note)) = git {
-        callout(ui, Tone::Warning, note);
+    if matches!(git, Task::Done(true)) {
+        let text = "Git signs with this key, which fails once it is gone. Choose another one on the \
+                    page Git signing first.";
+        callout(ui, Tone::Warning, text);
     }
     match delete_buttons(ui, "Delete permanently", *typed == key.name) {
         (true, _) => Action::Close,
@@ -848,11 +850,15 @@ mod tests {
         harness.state_mut().ssh_keys.dialogs.open(Dialog::Delete {
             key,
             target: None,
-            git: Task::Done(Some("Git signs with id_git".to_owned())),
+            git: Task::Done(true),
             typed: String::new(),
         });
         harness.run_steps(3);
-        assert!(harness.query_by_label("Git signs with id_git").is_some());
+        assert!(
+            harness
+                .query_by_label_contains("Git signs with this key")
+                .is_some()
+        );
     }
 
     #[test]
@@ -872,11 +878,13 @@ mod tests {
         harness.run_steps(3);
         let field = "Type the name of the key to confirm";
         assert!(harness.get_by_label(field).is_focused());
-        answer
-            .send(Some("Git signs with id_git".to_owned()))
-            .unwrap();
+        answer.send(true).unwrap();
         harness.run_steps(3);
-        assert!(harness.query_by_label("Git signs with id_git").is_some());
+        assert!(
+            harness
+                .query_by_label_contains("Git signs with this key")
+                .is_some()
+        );
         assert!(harness.get_by_label(field).is_focused());
     }
 

@@ -36,8 +36,8 @@ pub enum GitError {
     UnusableAddress(String),
     /// The list of signers is another one in each repository.
     #[error(
-        "git looks for the list of allowed signers at {0} in each repository, so set up each one \
-         with --repository, or change gpg.ssh.allowedSignersFile to a complete path"
+        "git looks for the list of allowed signers at {0} in each repository, so set up each \
+         repository by itself, or change gpg.ssh.allowedSignersFile to a complete path"
     )]
     RelativeList(PathBuf),
     /// Another file or the environment has the last word.
