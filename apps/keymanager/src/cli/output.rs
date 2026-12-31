@@ -1,16 +1,17 @@
 //! Results for people and for scripts.
 
 use super::exit::Exit;
-use crate::messages::{clean_lines, printable_lines, tell, write_stdout};
+use super::rows;
+use crate::messages::{clean_lines, printable, printable_lines, tell, write_stdout};
 use crate::new_keys;
 use anyhow::Result;
 use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm, Strength};
-use km_core::settings::{Defaults, Settings};
+use km_core::settings::Defaults;
 use km_platform::tools::Tool;
 use serde::Serialize;
 use std::fmt::{self, Write as _};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 /// Version of the JSON format. Adding fields does not change it; removing or
@@ -188,12 +189,22 @@ impl Output {
         }
     }
 
-    pub fn path(&self, path: &Path) -> Result<()> {
-        self.print(path, &format!("{}\n", path.display()))
+    /// Prints a text that stays as it is, for example an exported key.
+    pub fn text(&self, text: &str) -> Result<()> {
+        self.print(rows::Text { text }, text)
     }
 
-    pub fn settings(&self, settings: &Settings) -> Result<()> {
-        self.print(settings, &settings.to_toml()?)
+    /// Says where the result is.
+    pub fn file(&self, file: &Path) -> Result<()> {
+        self.print(rows::File { file }, &format!("{}\n", file.display()))
+    }
+
+    /// Says where the results are.
+    pub fn files(&self, files: &[PathBuf]) -> Result<()> {
+        let text = lines(files, |text, file| {
+            writeln!(text, "{}", printable(&file.display().to_string()))
+        });
+        self.print(rows::Files { files }, &text)
     }
 
     pub fn algorithms(&self, defaults: &Defaults) -> Result<()> {

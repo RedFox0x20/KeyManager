@@ -1,7 +1,6 @@
 //! `keymanager age`: keys, files and folders in the format of age.
 
-use super::message::{Target, is_stream, open, say_where};
-use super::output::lines;
+use super::message::{Target, is_stream, open};
 use super::passphrase::{self, Source};
 use super::{Context, Exit};
 use crate::activity;
@@ -19,7 +18,6 @@ use km_files::progress::Progress;
 use km_platform::fs::Access;
 use secrecy::SecretString;
 use serde::Serialize;
-use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
@@ -77,7 +75,7 @@ pub struct Import {
     /// Passphrase that opens a private key, or will protect it
     #[command(flatten)]
     source: Source,
-    /// Store a private key without protection
+    /// Store a private key without protection. One that has a passphrase keeps it
     #[arg(long, conflicts_with_all = ["passphrase_file", "passphrase_fd"])]
     no_passphrase: bool,
 }
@@ -187,11 +185,11 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Export { name, secret } => {
             if *secret {
                 let text = keys.export_private(name)?;
-                cx.out.print(&*text, &text)?;
+                cx.out.text(&text)?;
                 activity::record(&cx.paths, "Exported a private age key", name);
             } else {
                 let text = keys.get(name)?.recipient.to_string();
-                cx.out.print(&text, &format!("{text}\n"))?;
+                cx.out.text(&format!("{text}\n"))?;
             }
         }
         Command::Delete { name } => {
@@ -284,7 +282,7 @@ fn encrypt_file(args: &Encrypt, keys: &Identities, cx: &Context) -> Result<()> {
         encrypt_path(&args.file, &audience, armor, output, &Progress::default())
     })?;
     record(&cx.paths, "Encrypted with age", &args.file);
-    say_where(file, None, cx)
+    file.map_or(Ok(()), |file| cx.out.file(file))
 }
 
 fn record(paths: &km_platform::paths::Paths, action: &str, file: &Path) {
@@ -367,7 +365,7 @@ fn decrypt_file(args: &Decrypt, keys: &Identities, cx: &Context) -> Result<()> {
     if is_folder_name(&args.file) {
         cx.message("This is a folder in one file. Use --unpack to get its contents.");
     }
-    say_where(file, None, cx)
+    file.map_or(Ok(()), |file| cx.out.file(file))
 }
 
 fn unpack_file(args: &Decrypt, keys: &Identities, cx: &Context) -> Result<()> {
@@ -384,9 +382,5 @@ fn unpack_file(args: &Decrypt, keys: &Identities, cx: &Context) -> Result<()> {
     let opener = find_opener(args, &sealed, keys, cx)?;
     let created = unpack(sealed, &opener, &folder, args.target.force)?;
     record(&cx.paths, "Decrypted with age", &args.file);
-    let text = lines(&created, |text, path| {
-        let path = path.display().to_string();
-        writeln!(text, "{}", crate::messages::printable(&path))
-    });
-    cx.out.print(&created, &text)
+    cx.out.files(&created)
 }

@@ -7,7 +7,7 @@
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use km_testkit::{Sandbox, have_tools, isolated};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::fs::MetadataExt as _;
@@ -408,7 +408,7 @@ fn home_with_forgotten_key() -> Home {
     home.ok("ssh generate id --passphrase-file pw");
     home.add_key();
     home.lock_and_wait();
-    let public = home.ok("ssh public id");
+    let public = home.ok("ssh export id");
     home.sandbox.write("id.pub", public);
     home
 }
@@ -667,10 +667,21 @@ fn key_that_needs_an_answer_is_refused_without_anybody_to_ask() {
         (output.status.success(), error)
     };
     let hint = "--approval always";
+    home.sandbox.write("bad", "wrong");
+    let bad = home
+        .command("agent add --pgp Me --passphrase-file bad")
+        .output();
+    assert_eq!(bad.unwrap().status.code(), Some(5));
     let (added, error) = run("agent add --pgp Me --passphrase-file pw");
     assert!(added && error.contains(hint), "{error}");
     let status = home.status();
     assert_eq!(status["cannot_ask"], true);
+    // The JSON of a status, whose fields scripts rely on.
+    let key = "{algorithm approval certificate device fingerprint logs_in_with name only \
+               outdated remember_seconds seconds_left waiting}";
+    let fields =
+        format!("{{can_be_swapped cannot_ask gnupg keys[{key}] locked misses_lock others socket}}");
+    assert_eq!(km_testkit::json_fields(&status), fields);
     assert_eq!(status["keys"][0]["approval"], "first");
     assert_eq!(status["keys"][0]["remember_seconds"], Value::Null);
     let text = String::from_utf8(home.ok("agent status")).unwrap();
@@ -910,7 +921,7 @@ fn login_with_sha1_leaves_a_warning() {
     let home = Home::start("");
     home.ok("ssh generate id --algorithm rsa4096 --no-passphrase");
     home.ok("agent add id --approval always");
-    assert_eq!(home.status()["keys"][0]["outdated"], Value::Null);
+    assert_eq!(home.status()["keys"][0]["outdated"], json!([]));
     // The list has the kind of message and the number of keys in front.
     let listed = ask_agent(&home, &[11]);
     let length = u32::from_be_bytes(listed[5..9].try_into().unwrap());
@@ -930,7 +941,7 @@ fn login_with_sha1_leaves_a_warning() {
     let request = [&[13][..], &string(key), &string(&login), &[0; 4]].concat();
     assert_eq!(ask_agent(&home, &request)[0], 14);
     assert_eq!(
-        home.status()["keys"][0]["outdated"]["urgency"],
+        home.status()["keys"][0]["outdated"][0]["urgency"],
         Value::from("insecure")
     );
     let status = String::from_utf8(home.ok("agent status")).unwrap();

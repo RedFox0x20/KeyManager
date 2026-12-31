@@ -1,6 +1,7 @@
 //! `keymanager ssh tailscale`: devices in a Tailscale network.
 
 use super::Context;
+use super::rows::known;
 use super::ssh::{Save, finish};
 use crate::messages::printable;
 use crate::rotation::user_files;
@@ -61,7 +62,7 @@ fn list(all: bool, cx: &Context) -> Result<()> {
     struct Row<'a> {
         name: &'a str,
         address: &'a str,
-        os: &'a str,
+        os: Option<&'a str>,
         online: bool,
         tailscale_ssh: bool,
         /// Name in the SSH configuration.
@@ -76,7 +77,7 @@ fn list(all: bool, cx: &Context) -> Result<()> {
         .map(|device| Row {
             name: &device.name,
             address: &device.address,
-            os: &device.os,
+            os: known(&device.os),
             online: device.is_online,
             tailscale_ssh: device.has_tailscale_ssh,
             host: tailnet::configured_as(&files, device),
@@ -97,7 +98,7 @@ fn list(all: bool, cx: &Context) -> Result<()> {
             "{:<20} {:<40} {:<8} {}",
             row.name,
             row.address,
-            printable(row.os),
+            printable(row.os.unwrap_or_default()),
             notes.join(", ")
         );
         format!("{}\n", line.trim_end())

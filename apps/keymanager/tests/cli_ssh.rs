@@ -300,7 +300,7 @@ fn old_key_without_public_file_is_shown_and_converted() {
         "{messages}"
     );
     // What needs the public key says how to get it.
-    let output = home.run("ssh public old");
+    let output = home.run("ssh export old");
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(home.run("--batch ssh convert old").status.code(), Some(5));
 
@@ -317,7 +317,7 @@ fn old_key_without_public_file_is_shown_and_converted() {
     assert_eq!(key["private_key"], "encrypted");
     assert_eq!(key["old_format"], false);
     assert_eq!(key["outdated"][0]["urgency"], "aging");
-    assert_eq!(blob(&home.ok("ssh public old")), blob(&public));
+    assert_eq!(blob(&home.ok("ssh export old")), blob(&public));
     let kept: Vec<_> = std::fs::read_dir(home.file("ssh/backups"))
         .unwrap()
         .collect();
@@ -370,10 +370,10 @@ fn old_key_is_imported_in_the_current_format() {
         return;
     }
     let (home, public) = home_with_old_key();
-    let output = home.run("--batch ssh import ssh/old --name copy");
+    let output = home.run("--batch ssh import copy ssh/old");
     assert_eq!(output.status.code(), Some(5), "{output:?}");
-    home.ok("ssh import ssh/old --name copy --passphrase-file pw");
-    assert_eq!(blob(&home.ok("ssh public copy")), blob(&public));
+    home.ok("ssh import copy ssh/old --passphrase-file pw");
+    assert_eq!(blob(&home.ok("ssh export copy")), blob(&public));
     let copy = std::fs::read_to_string(home.file("ssh/copy")).unwrap();
     assert!(copy.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
 }
@@ -402,7 +402,7 @@ fn key_names_may_have_spaces() {
         "--algorithm",
         "ed25519",
     ]);
-    let public = ok(&["ssh", "public", "my key"]);
+    let public = ok(&["ssh", "export", "my key"]);
     assert!(public.starts_with("ssh-ed25519 "));
     ok(&["ssh", "passwd", "my key", "--new-passphrase-file", "pw"]);
     ok(&["ssh", "agent", "add", "my key", "--passphrase-file", "pw"]);
@@ -436,5 +436,5 @@ fn key_names_may_have_spaces() {
         "pw",
     ];
     ok(&[&restore[..], &["--item", "ssh/my key"]].concat());
-    assert_eq!(blob(&ok(&["ssh", "public", "my key"])), blob(&public));
+    assert_eq!(blob(&ok(&["ssh", "export", "my key"])), blob(&public));
 }

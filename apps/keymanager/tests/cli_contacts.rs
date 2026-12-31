@@ -99,6 +99,8 @@ fn found_key_is_stored_only_on_request() {
     let find = ["contacts", "find", "anna@example.org", "--server", &server];
     let found = home.json(&find);
     assert_eq!(found[0]["name"], ANNA);
+    let fields = "[{algorithm fingerprint kind name problem public_key source strength warning}]";
+    assert_eq!(km_testkit::json_fields(&found), fields);
     assert_eq!(found[0]["strength"], "hybrid");
     assert_eq!(home.ok(&["contacts", "list"]), "");
     assert_eq!(home.ok(&["pgp", "list"]), "");
@@ -131,7 +133,7 @@ fn changed_key_needs_confirmation() {
     home.ok(&["contacts", "import", "Anna", "old"]);
     home.ok(&["contacts", "import", "Anna", "new", "--yes"]);
     let keys = keys(&home);
-    let id = keys[1]["id"].as_str().unwrap();
+    let id = keys[1]["fingerprint"].as_str().unwrap();
     let message = home.fails(&["contacts", "trust", "Anna", "--yes"]);
     assert!(message.contains("several keys"), "{message}");
     home.fails(&[
@@ -143,7 +145,7 @@ fn changed_key_needs_confirmation() {
     ]);
     // Comparing is the confirmation.
     home.ok(&["contacts", "trust", "Anna", "--fingerprint", id]);
-    home.ok(&["contacts", "remove", "Anna", "--key", id, "--yes"]);
+    home.ok(&["contacts", "remove", "Anna", id, "--yes"]);
     home.ok(&["contacts", "remove", "Anna", "--yes"]);
     assert_eq!(home.json(&["contacts", "list"]), Value::Array(Vec::new()));
 }

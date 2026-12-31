@@ -6,12 +6,14 @@ mod age;
 mod agent;
 mod backup;
 mod cert;
+mod cert_rows;
 mod contacts;
 mod exit;
 mod git;
 mod gpg;
 mod gpgsm;
 mod hardware;
+mod host_keys;
 mod keys;
 pub mod log;
 mod message;
@@ -20,6 +22,8 @@ mod output;
 mod passphrase;
 mod pgp;
 mod release;
+mod rows;
+mod settings;
 mod smime;
 pub mod ssh;
 pub mod ssh_ca;
@@ -100,7 +104,8 @@ impl Demand {
 /// What a check proved, for scripts.
 #[derive(Debug, Clone, Copy, Serialize)]
 struct Proof {
-    /// Whether the signature is genuine.
+    /// Whether it is genuine, so far as this can be known here: without the key, or
+    /// an authority that vouches for it, it is not.
     verified: bool,
     /// Whether it is also certain whose key it is.
     trusted: bool,
@@ -273,12 +278,9 @@ enum Command {
     Decrypt(message::Decrypt),
     /// Check which external programs are available
     Health,
-    /// Show the settings in use
-    Settings {
-        /// Print only the location of the settings file
-        #[arg(long)]
-        path: bool,
-    },
+    /// Show and change the settings
+    #[command(subcommand)]
+    Settings(settings::Command),
     /// Print a completion script for a shell
     Completions {
         /// The shell that will load the script
@@ -404,14 +406,7 @@ fn execute(cli: &Cli) -> Result<Exit> {
         Some(Command::Encrypt(args)) => return message::encrypt(args, &context(out)?),
         Some(Command::Decrypt(args)) => return message::decrypt(args, &context(out)?),
         Some(Command::Health) => out.tools(&km_platform::tools::detect())?,
-        Some(Command::Settings { path }) => {
-            let paths = Paths::for_user()?;
-            if *path {
-                out.path(&paths.settings_file())?;
-            } else {
-                out.settings(&Settings::load(&paths)?)?;
-            }
-        }
+        Some(Command::Settings(command)) => return settings::run(command, &context(out)?),
         Some(Command::Completions { shell }) => {
             let mut script = Vec::new();
             clap_complete::generate(*shell, &mut Cli::command(), "keymanager", &mut script);

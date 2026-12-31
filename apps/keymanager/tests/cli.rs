@@ -296,7 +296,7 @@ fn a_missing_passphrase_names_the_option_that_helps() {
             String::from_utf8(output.stderr).unwrap(),
         )
     };
-    let made = run("cert authority create ca --passphrase-file pw");
+    let made = run("cert authority generate ca --passphrase-file pw");
     assert_eq!(made.0, Some(0), "{}", made.1);
     let made = run("ssh generate id --no-passphrase");
     assert_eq!(made.0, Some(0), "{}", made.1);
@@ -382,4 +382,73 @@ fn errors_and_messages_are_json_too() {
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stderr.starts_with(b"error: "), "{output:?}");
     assert_eq!(run(&["--help"]).status.code(), Some(0));
+}
+
+#[test]
+fn settings_are_read_and_changed_one_by_one() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("config/settings.toml");
+    std::fs::create_dir(home.path().join("config")).unwrap();
+    let old = "# mine\nlater = 1 # stays\n\n[appearance]\n# large\nfont_size = 18\n";
+    std::fs::write(&file, old).unwrap();
+    let run = |arguments: &str| {
+        let mut command = keymanager(&home);
+        let output = command
+            .args(["--json", "settings"])
+            .args(arguments.split(' '))
+            .output();
+        let output = output.unwrap();
+        let text = String::from_utf8(output.stderr).unwrap();
+        let data = serde_json::from_slice::<Value>(&output.stdout);
+        (
+            output.status.code(),
+            data.unwrap_or_default()["data"].take(),
+            text,
+        )
+    };
+    let (_, list, _) = run("list");
+    let rows = list.as_array().unwrap();
+    assert!(
+        rows.iter()
+            .all(|row| !row["description"].as_str().unwrap().is_empty())
+    );
+    let own: Vec<_> = rows.iter().filter(|row| row["own"] == true).collect();
+    assert_eq!(own.len(), 1);
+    assert_eq!(
+        (&own[0]["name"], &own[0]["value"]),
+        (&"appearance.font_size".into(), &18.0.into())
+    );
+
+    let (_, row, _) = run("set appearance.theme dark");
+    assert_eq!((&row["value"], &row["own"]), (&"dark".into(), &true.into()));
+    let new = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        new.contains("# mine\nlater = 1 # stays") && new.contains("# large"),
+        "{new}"
+    );
+    assert_eq!(run("get appearance.theme").1["value"], "dark");
+    let (_, row, _) = run("unset appearance.theme");
+    assert_eq!(
+        (&row["value"], &row["own"]),
+        (&row["default"], &false.into())
+    );
+
+    // Nothing is written for a mistake, and the right words are named.
+    let kept = std::fs::read(&file).unwrap();
+    for (arguments, hint) in [
+        ("set appearance.font 3", "appearance.font_size"),
+        ("get nothing", "appearance.font_size"),
+        ("set appearance.theme purple", "dark"),
+        ("set appearance.font_size large", "font_size"),
+    ] {
+        let (code, _, text) = run(arguments);
+        assert_eq!(code, Some(1), "{arguments}: {text}");
+        assert!(text.contains(hint), "{arguments}: {text}");
+    }
+    assert_eq!(std::fs::read(&file).unwrap(), kept);
+    for broken in ["defaults = 3", "[appearance"] {
+        std::fs::write(&file, broken).unwrap();
+        assert_eq!(run("set appearance.theme dark").0, Some(1), "{broken}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+    }
 }

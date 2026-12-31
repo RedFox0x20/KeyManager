@@ -405,7 +405,7 @@ fn imported_private_ssh_key_is_trusted_only_after_a_confirmation() {
     stranger.ok(&["sign", "note", "--ssh-key", "id"]);
     me.write("note.sig", stranger.read("note.sig"));
     me.write("sent", stranger.read("ssh/id"));
-    let output = me.run(&["ssh", "import", "sent", "--name", "sent"]);
+    let output = me.run(&["ssh", "import", "sent", "sent"]);
     assert!(output.status.success(), "{output:?}");
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(message.contains("is not verified"), "{message}");
@@ -413,15 +413,15 @@ fn imported_private_ssh_key_is_trusted_only_after_a_confirmation() {
     me.ok(&["--yes", "ssh", "claim", "sent"]);
     me.ok(&["verify", "note.sig"]);
     // A second copy of an own key is no news.
-    me.ok(&["ssh", "import", "sent", "--name", "copy"]);
+    me.ok(&["ssh", "import", "copy", "sent"]);
     me.ok(&["verify", "note.sig"]);
     me.ok(&["--yes", "ssh", "delete", "copy"]);
     // The confirmation goes with the key.
     me.ok(&["--yes", "ssh", "delete", "sent"]);
-    me.ok(&["ssh", "import", "sent", "--name", "again"]);
+    me.ok(&["ssh", "import", "again", "sent"]);
     assert_eq!(me.code(&["verify", "note.sig", "--require-trusted"]), 4);
     me.ok(&["--yes", "ssh", "delete", "again"]);
-    me.ok(&["ssh", "import", "sent", "--name", "mine", "--mine"]);
+    me.ok(&["ssh", "import", "mine", "sent", "--mine"]);
     me.ok(&["verify", "note.sig"]);
 }
 
@@ -445,8 +445,8 @@ fn unconfirmed_ssh_key_stays_so_until_its_last_copy_is_deleted() {
     stranger.ok(&["sign", "note", "--ssh-key", "id"]);
     me.write("note.sig", stranger.read("note.sig"));
     me.write("sent", stranger.read("ssh/id"));
-    me.ok(&["ssh", "import", "sent", "--name", "one"]);
-    me.ok(&["ssh", "import", "sent", "--name", "two"]);
+    me.ok(&["ssh", "import", "one", "sent"]);
+    me.ok(&["ssh", "import", "two", "sent"]);
     me.ok(&["--yes", "ssh", "delete", "one"]);
     assert_eq!(me.code(&["verify", "note.sig", "--require-trusted"]), 4);
 }

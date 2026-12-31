@@ -2,6 +2,7 @@
 
 use super::passphrase::{self, Source};
 use super::pgp::current_passphrase;
+use super::rows::known;
 use super::{Context, Exit};
 use crate::cards::{self, Movable, NOT_QUANTUM_SAFE, OnCard};
 use crate::messages::{printable, tell};
@@ -69,7 +70,7 @@ pub enum FidoKind {
 #[derive(Debug, Subcommand)]
 pub enum Fido {
     /// Create an SSH key that works only with your security key
-    Create {
+    Generate {
         /// Name of the key file
         name: String,
         /// Older security keys know only ecdsa-sk
@@ -97,7 +98,7 @@ pub enum Fido {
         protection: Protection,
     },
     /// Copy the keys that are stored on a security key into ~/.ssh
-    Load {
+    Import {
         #[command(flatten)]
         protection: Protection,
     },
@@ -235,9 +236,10 @@ pub enum Pgp {
 struct SlotRow {
     slot: String,
     fingerprint: Option<String>,
-    algorithm: String,
+    algorithm: Option<String>,
     created: Option<u64>,
     touch: Option<&'static str>,
+    /// Fingerprint of the OpenPGP key that it belongs to, if that is stored here.
     stored_key: Option<String>,
 }
 
@@ -246,8 +248,8 @@ struct CardRow {
     name: String,
     manufacturer: String,
     version: String,
-    holder: String,
-    url: String,
+    holder: Option<String>,
+    url: Option<String>,
     pin_tries: u8,
     admin_pin_tries: u8,
     signatures: Option<u32>,
@@ -259,7 +261,7 @@ impl CardRow {
         let keys = card.slots.iter().map(|slot| SlotRow {
             slot: slot.slot.to_string(),
             fingerprint: slot.fingerprint.clone(),
-            algorithm: slot.algorithm.clone(),
+            algorithm: known(&slot.algorithm).map(str::to_owned),
             created: slot.created,
             touch: slot.touch.map(Touch::id),
             stored_key: slot
@@ -272,8 +274,8 @@ impl CardRow {
             name: card.name(),
             manufacturer: card.manufacturer.clone(),
             version: card.version.clone(),
-            holder: card.holder.clone(),
-            url: card.url.clone(),
+            holder: known(&card.holder).map(str::to_owned),
+            url: known(&card.url).map(str::to_owned),
             pin_tries: card.user_tries,
             admin_pin_tries: card.admin_tries,
             signatures: card.signatures,
@@ -466,7 +468,7 @@ impl Protection {
 fn fido(command: &Fido, cx: &Context) -> Result<()> {
     let program = cards::security_keys(Prompts::Terminal)?;
     match command {
-        Fido::Create {
+        Fido::Generate {
             name,
             algorithm,
             comment,
@@ -506,7 +508,7 @@ fn fido(command: &Fido, cx: &Context) -> Result<()> {
                 .map_err(|error| cards::explain_pin(error, &new, "leave out --verify-required"))?;
             super::ssh::print_key(&key, &cx.out)
         }
-        Fido::Load { protection } => {
+        Fido::Import { protection } => {
             let passphrase = protection.passphrase(cx)?;
             cx.message("Enter the PIN of the security key, and touch it when it blinks.");
             let loaded = cards::load_fido(&cx.paths, &program, passphrase.as_ref())?;

@@ -1,5 +1,6 @@
 //! `keymanager cert`: certificate authorities, certificates and requests.
 
+use super::cert_rows::{CertificateRow, CheckRow, ItemRow, OrderRow, RequestRow, RevokedRow};
 use super::message::open;
 use super::output::lines;
 use super::passphrase::{self, Source};
@@ -18,15 +19,14 @@ use km_core::settings::Settings;
 use km_x509::acme::{self, AcmeError, Client, DnsRecord, Method, Observer, Server};
 use km_x509::ca::CertError;
 use km_x509::chain::Certificate;
-use km_x509::inspect::{self, CertificateInfo, Item, RequestInfo, RevocationListInfo};
+use km_x509::inspect::{self, Item, RevocationListInfo};
 use km_x509::issue::{self, Issued, Issuer, Subject, Template};
 use km_x509::kem;
 use km_x509::manage::{self, Kind, NewKey, Stored};
 use km_x509::name::Name;
-use km_x509::revocation::{self, DEFAULT_LIST_DAYS, MAX_LIST_DAYS, Revoked};
+use km_x509::revocation::{self, DEFAULT_LIST_DAYS, MAX_LIST_DAYS};
 use km_x509::store::{KEY, PrivatePart, Store, StoreError, describe_key};
-use km_x509::trust::TrustedBy;
-use km_x509::verify::{Outcome, Report, Revocation};
+use km_x509::verify::Outcome;
 use secrecy::SecretString;
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -77,7 +77,7 @@ pub enum Command {
         #[command(flatten)]
         contents: Contents,
         /// A lifetime such as 90d, 6m or 3y, or the last day of use
-        #[arg(long, default_value = LIFETIME, value_parser = last_second)]
+        #[arg(long, value_name = "WHEN", default_value = LIFETIME, value_parser = last_second)]
         expires: u64,
         #[command(flatten)]
         key: KeyOptions,
@@ -96,11 +96,10 @@ pub enum Command {
     /// Only the key and the names come from the request. You decide about the
     /// use and the lifetime.
     SignRequest {
+        /// What to call the copy of the certificate that is kept here
+        name: String,
         /// The request, or `-` for standard input
         file: PathBuf,
-        /// What to call the copy of the certificate that is kept here
-        #[arg(long)]
-        name: String,
         /// Name of the authority that signs
         #[arg(long, value_name = "NAME")]
         issuer: String,
@@ -192,7 +191,7 @@ pub enum Command {
         name: String,
         /// Print the private key, still protected by its passphrase
         #[arg(long, conflicts_with_all = ["single", "der"])]
-        key: bool,
+        secret: bool,
         /// Leave out the certificates of the issuers
         #[arg(long)]
         single: bool,
@@ -219,7 +218,7 @@ pub enum Command {
 #[derive(Debug, Subcommand)]
 pub enum AuthorityCommand {
     /// Create a root authority, or one below another authority
-    Create {
+    Generate {
         /// New name for the authority here
         name: String,
         /// Name in the certificate; the same as NAME if left out
@@ -240,7 +239,7 @@ pub enum AuthorityCommand {
         path_length: Option<u8>,
         /// A lifetime such as 6m or 10y, or the last day of use [default: 10y
         /// for a root, 5y for others]
-        #[arg(long, value_parser = last_second)]
+        #[arg(long, value_name = "WHEN", value_parser = last_second)]
         expires: Option<u64>,
         #[command(flatten)]
         key: KeyOptions,
@@ -366,7 +365,7 @@ pub struct Contents {
 #[derive(Debug, Args)]
 pub struct Lifetime {
     /// A lifetime such as 90d, 6m or 3y, or the last day of use
-    #[arg(long, default_value = LIFETIME, value_parser = last_second)]
+    #[arg(long, value_name = "WHEN", default_value = LIFETIME, value_parser = last_second)]
     expires: u64,
     /// Address where you publish the revocation list of the authority
     #[arg(long, value_name = "URL")]
@@ -476,17 +475,17 @@ impl From<Reason> for revocation::Reason {
     }
 }
 
-/// Dates are in seconds since 1970.
 #[derive(Serialize)]
 struct Row<'a> {
     name: &'a str,
     kind: &'static str,
     private_key: &'static str,
-    certificate: Option<&'a CertificateInfo>,
-    request: Option<&'a RequestInfo>,
-    revoked: Option<&'a Revoked>,
-    acme: Option<&'a acme::Settings>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    certificate: Option<CertificateRow<'a>>,
+    request: Option<RequestRow<'a>>,
+    revoked: Option<RevokedRow<'a>>,
+    /// How it was ordered, if it was.
+    acme: Option<OrderRow<'a>>,
+    /// Why nobody can read how it was ordered.
     acme_problem: Option<&'a str>,
     renewal_due: bool,
 }
@@ -514,10 +513,10 @@ impl<'a> From<&'a Stored> for Row<'a> {
             name: &stored.entry.name,
             kind: kind(stored.kind),
             private_key: private_state(stored.entry.private),
-            certificate: stored.certificate.as_ref(),
-            request: stored.request.as_ref(),
-            revoked: stored.revoked.as_ref(),
-            acme: stored.order.as_ref(),
+            certificate: stored.certificate.as_ref().map(Into::into),
+            request: stored.request.as_ref().map(Into::into),
+            revoked: stored.revoked.as_ref().map(Into::into),
+            acme: stored.order.as_ref().map(Into::into),
             acme_problem: stored.order_problem.as_deref(),
             renewal_due: is_due(stored),
         }
@@ -858,7 +857,8 @@ impl Session<'_> {
                 self.warn(&info.outdated);
             }
         }
-        self.cx.out.print(&items, &text.join("\n"))
+        let rows: Vec<_> = items.iter().map(ItemRow::from).collect();
+        self.cx.out.print(rows, &text.join("\n"))
     }
 
     fn mention(&self, issued: &Issued) {
@@ -869,6 +869,12 @@ impl Session<'_> {
             ));
         }
     }
+}
+
+/// Shows a stored certificate.
+pub(super) fn show(name: &str, cx: &Context) -> Result<()> {
+    let store = Store::new(cx.paths.certificates());
+    Session { store, cx }.show(name)
 }
 
 pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
@@ -945,10 +951,10 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         } => session.import(name, file, key.as_deref(), source, *no_passphrase)?,
         Command::Export {
             name,
-            key,
+            secret,
             single,
             der,
-        } => session.export(name, *key, *single, *der)?,
+        } => session.export(name, *secret, *single, *der)?,
         Command::Passwd { name, source, new } => {
             session.change_passphrase(name, source, new)?;
         }
@@ -964,62 +970,9 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
     Ok(Exit::Success)
 }
 
-#[derive(Serialize)]
-struct LinkRow<'a> {
-    subject: &'a str,
-    fingerprint: &'a str,
-    problems: Vec<String>,
-    revocation: &'static str,
-}
-
-#[derive(Serialize)]
-struct ReportRow<'a> {
-    result: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    trusted_by: Option<TrustedBy>,
-    missing_issuer: Option<&'a str>,
-    #[serde(skip_serializing_if = "<[Outdated]>::is_empty")]
-    outdated: &'a [Outdated],
-    certificates: Vec<LinkRow<'a>>,
-}
-
-const fn revocation_id(state: Revocation) -> &'static str {
-    match state {
-        Revocation::NotApplicable => "not-applicable",
-        Revocation::Unknown => "unknown",
-        Revocation::NotListed => "not-revoked",
-        Revocation::Problem => "problem",
-    }
-}
-
-fn report_row(report: &Report) -> ReportRow<'_> {
-    ReportRow {
-        result: match report.outcome() {
-            Outcome::Trusted => "trusted",
-            Outcome::UnknownAuthority => "unknown-authority",
-            Outcome::Invalid => "invalid",
-        },
-        trusted_by: report
-            .trusted_by
-            .filter(|_| report.outcome() == Outcome::Trusted),
-        missing_issuer: report.missing_issuer.as_deref(),
-        outdated: &report.outdated,
-        certificates: report
-            .links
-            .iter()
-            .map(|link| LinkRow {
-                subject: &link.subject,
-                fingerprint: &link.fingerprint,
-                problems: link.problems.iter().map(ToString::to_string).collect(),
-                revocation: revocation_id(link.revocation),
-            })
-            .collect(),
-    }
-}
-
 impl Session<'_> {
     fn create_authority(&self, command: &AuthorityCommand) -> Result<()> {
-        let AuthorityCommand::Create {
+        let AuthorityCommand::Generate {
             name,
             subject,
             organization,
@@ -1093,7 +1046,7 @@ impl Session<'_> {
             "Send this request to an authority. Store its answer with `keymanager cert import \
              {name} FILE`."
         ));
-        self.cx.out.print(&request, &request)
+        self.cx.out.text(&request)
     }
 
     fn sign_request(
@@ -1120,7 +1073,7 @@ impl Session<'_> {
             printable(&names.join(", ")),
             printable(&manage::subject_of(&signed)?)
         ));
-        self.cx.out.print(&signed.chain, &signed.chain)
+        self.cx.out.text(&signed.chain)
     }
 
     fn revoke(
@@ -1150,7 +1103,7 @@ impl Session<'_> {
         self.cx.message(&format!(
             "Revoked. Publish this new list of {authority}, so that others notice."
         ));
-        self.cx.out.print(&text, &text)
+        self.cx.out.text(&text)
     }
 
     /// Prints the revocation list of an authority, a new one unless the `latest`
@@ -1171,7 +1124,7 @@ impl Session<'_> {
             self.record("Signed a revocation list", authority);
             text
         };
-        self.cx.out.print(&text, &text)
+        self.cx.out.text(&text)
     }
 
     /// A stored certificate with those below its root, as text.
@@ -1210,7 +1163,7 @@ impl Session<'_> {
         self.warn(&report.outdated);
         super::smime::explain_weak(report.needs.without(check.accepted), self.cx);
         let text = crate::certificates::report_lines(&report).join("\n") + "\n";
-        self.cx.out.print(report_row(&report), &text)?;
+        self.cx.out.print(CheckRow::from(&report), &text)?;
         if let Some(authority) = report.distrusted.as_ref() {
             self.cx.message(&format!(
                 "To trust it again, use `keymanager cert trust {}`.",
@@ -1312,12 +1265,12 @@ impl Session<'_> {
         self.show(name)
     }
 
-    fn export(&self, name: &str, key: bool, single: bool, der: bool) -> Result<()> {
+    fn export(&self, name: &str, secret: bool, single: bool, der: bool) -> Result<()> {
         if der && self.cx.out.is_json() {
             bail!("--der prints binary data, so it does not go together with --json");
         }
         let entry = self.store.get(name)?;
-        if key {
+        if secret {
             let text = self.store.read(name, KEY)?;
             let text = text.ok_or_else(|| StoreError::NoPrivateKey(name.to_owned()))?;
             let text = zeroize::Zeroizing::new(text);
@@ -1326,7 +1279,7 @@ impl Session<'_> {
                     .message("Anyone who reads this key can use it. It has no passphrase.");
             }
             self.record("Exported a private key", name);
-            return self.cx.out.print(&*text, &text);
+            return self.cx.out.text(&text);
         }
         if entry.chain.is_empty() {
             let request = manage::request_of(&self.store, name)?
@@ -1336,7 +1289,7 @@ impl Session<'_> {
             if der {
                 return self.cx.out.raw(&inspect::read_request(request.as_bytes())?);
             }
-            return self.cx.out.print(&request, &request);
+            return self.cx.out.text(&request);
         }
         let first = inspect::read_certificates(entry.chain.as_bytes())?.swap_remove(0);
         if der {
@@ -1347,7 +1300,7 @@ impl Session<'_> {
         } else {
             entry.chain
         };
-        self.cx.out.print(&text, &text)
+        self.cx.out.text(&text)
     }
 
     fn change_passphrase(&self, name: &str, source: &Source, new: &passphrase::New) -> Result<()> {
@@ -1456,7 +1409,8 @@ impl Proof {
 #[derive(Serialize)]
 struct RenewalRow<'a> {
     name: &'a str,
-    result: &'static str,
+    /// `renewed`, `not-due` or `failed`.
+    outcome: &'static str,
     error: Option<String>,
 }
 
@@ -1572,7 +1526,7 @@ impl Session<'_> {
         let (mut rows, mut codes) = (Vec::new(), Vec::new());
         for stored in &all {
             let mut code = Exit::Success;
-            let (result, error) = if let Some(problem) = &stored.order_problem {
+            let (outcome, error) = if let Some(problem) = &stored.order_problem {
                 // Whether it is due or not, or else it would end one day without notice.
                 code = Exit::Failure;
                 ("failed", Some(problem.clone()))
@@ -1592,13 +1546,13 @@ impl Session<'_> {
             }
             rows.push(RenewalRow {
                 name: &stored.entry.name,
-                result,
+                outcome,
                 error,
             });
         }
         let text = lines(&rows, |text, row| {
             let error = row.error.as_deref().map(printable).unwrap_or_default();
-            writeln!(text, "{:<24} {:<8} {error}", row.name, row.result)
+            writeln!(text, "{:<24} {:<8} {error}", row.name, row.outcome)
         });
         self.cx.out.print(&rows, &text)?;
         codes.dedup();

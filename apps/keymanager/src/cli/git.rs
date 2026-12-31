@@ -74,7 +74,7 @@ struct StatusRow<'a> {
 struct ChangeRow<'a> {
     option: &'a str,
     old: Option<&'a str>,
-    /// Missing if the option is removed.
+    /// `null` if the option is removed.
     new: Option<&'a str>,
 }
 
@@ -133,7 +133,7 @@ fn setup(plan: &Plan, scope: &Scope, save: bool, nix: bool, cx: &Context) -> Res
                 file.display()
             ));
         }
-        return cx.out.raw(to_home_manager(plan).as_bytes());
+        return cx.out.text(&to_home_manager(plan));
     }
     carry_out(plan, scope, "Set up signing in git", save, cx)?;
     cx.message(match (plan.is_empty(), save) {
@@ -203,7 +203,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         }
         Command::Test(place) => {
             let answer = git(&cx.paths).test(&place.scope(), !cx.batch)?;
-            cx.out.print(&answer, &format!("{answer}\n"))?;
+            cx.out.text(&format!("{answer}\n"))?;
             cx.message("Git signed a test commit and accepts the signature.");
         }
     }

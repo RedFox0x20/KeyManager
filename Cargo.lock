@@ -3534,6 +3534,7 @@ name = "km-testkit"
 version = "0.1.0"
 dependencies = [
  "km-platform",
+ "serde_json",
  "tempfile",
 ]
 

@@ -1,13 +1,13 @@
 //! `keymanager release`: signs and checks the files of a release.
 
-use super::message::{describe, signer};
+use super::message::{describe, signer, warn};
 use super::minisign::signing_key;
-use super::output::lines;
 use super::passphrase::Source;
+use super::rows::{SignatureRow, signatures};
 use super::{Context, Demand, Exit, Proof};
 use crate::files::{
-    MinisignKeys, ReleaseOutcome, ReleaseReport, ReleaseSigner, Tolerance, minisign_keys,
-    sign_release, verify_release,
+    MinisignKeys, ReleaseOutcome, ReleaseSigner, Tolerance, minisign_keys, sign_release,
+    verify_release,
 };
 use crate::messages::{KnownKeys, printable};
 use anyhow::Result;
@@ -80,16 +80,16 @@ pub struct Verify {
 
 #[derive(Serialize)]
 struct FileRow<'a> {
-    path: &'a str,
+    file: &'a str,
     state: &'static str,
 }
 
 #[derive(Serialize)]
 struct Verified<'a> {
-    #[serde(flatten)]
-    report: &'a ReleaseReport,
+    outcome: ReleaseOutcome,
     #[serde(flatten)]
     proof: Proof,
+    signatures: Vec<SignatureRow<'a>>,
     files: Vec<FileRow<'a>>,
 }
 
@@ -147,8 +147,7 @@ fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
     }
     let progress = Progress::default();
     let written = sign_release(&cx.paths, &args.files, &signers, args.force, &progress)?;
-    let text = lines(&written, |text, path| writeln!(text, "{}", path.display()));
-    cx.out.print(&written, &text)?;
+    cx.out.files(&written)?;
     Ok(Exit::Success)
 }
 
@@ -168,12 +167,13 @@ fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
     let progress = Progress::default();
     let report = verify_release(&args.path, &known, &minisign, tolerance, &progress)?;
     let files = report.files.iter().map(|file| FileRow {
-        path: &file.path,
+        file: &file.path,
         state: file.state.id(),
     });
     let data = Verified {
-        report: &report,
+        outcome: report.outcome,
         proof: report.outcome.into(),
+        signatures: signatures(&report.signatures),
         files: files.collect(),
     };
     let mut text = describe(&report.signatures);
@@ -190,6 +190,9 @@ fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
         report.files.len()
     );
     cx.out.print(data, &text)?;
+    for signature in &report.signatures {
+        warn(&signature.warnings, cx);
+    }
     Ok(match report.outcome {
         ReleaseOutcome::Valid => Exit::Success,
         ReleaseOutcome::Unconfirmed => args.demand.unconfirmed(cx),

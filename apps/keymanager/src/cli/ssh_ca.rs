@@ -2,10 +2,11 @@
 
 use super::output::lines;
 use super::passphrase::{self, Source};
-use super::{Context, Exit};
+use super::rows::time;
+use super::{Context, Exit, Proof};
 use crate::activity::record;
 use crate::dates;
-use crate::messages::{printable, write_file};
+use crate::messages::{Outcome, printable, write_file};
 use crate::new_keys;
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
@@ -16,7 +17,7 @@ use km_ssh::authority::{
     Authorities, Authority, AuthorityError, CLOCK_TOLERANCE, Certificate, HOST_LIFETIME, Kind,
     Request, Status, USER_LIFETIME, certificate_path, parse_lifetime,
 };
-use km_ssh::store::{KeyStore, check_name};
+use km_ssh::store::{KeyEntry, KeyStore, check_name};
 use secrecy::SecretString;
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -30,7 +31,7 @@ pub enum Command {
     /// List the authorities
     List,
     /// Create an authority. It is post-quantum if your OpenSSH accepts such authorities
-    Create(Create),
+    Generate(Generate),
     /// Change, add or remove the passphrase of an authority
     Passwd {
         authority: String,
@@ -83,7 +84,7 @@ pub enum Command {
 }
 
 #[derive(Debug, Args)]
-pub struct Create {
+pub struct Generate {
     /// Name of the authority
     name: String,
     /// Algorithm; see `keymanager algorithms`. Older servers need `ed25519`
@@ -125,9 +126,9 @@ pub struct User {
     /// Account that may be used; can be repeated
     #[arg(long = "principal", value_name = "ACCOUNT", required = true)]
     principals: Vec<String>,
-    /// How long it is valid, such as 12h, 7d or 4w
-    #[arg(long, value_name = "TIME", default_value = USER_LIFETIME, value_parser = lifetime)]
-    valid: Duration,
+    /// A lifetime such as 12h, 7d or 6m, or the last day of use
+    #[arg(long, value_name = "WHEN", default_value = USER_LIFETIME, value_parser = parse_end)]
+    expires: End,
     /// The only command that may run
     #[arg(long, value_name = "COMMAND")]
     command: Option<String>,
@@ -146,9 +147,9 @@ pub struct Host {
     /// Name under which people connect to the host; can be repeated
     #[arg(long = "name", value_name = "HOST", required = true)]
     names: Vec<String>,
-    /// How long it is valid, such as 12h, 7d or 4w
-    #[arg(long, value_name = "TIME", default_value = HOST_LIFETIME, value_parser = lifetime)]
-    valid: Duration,
+    /// A lifetime such as 12h, 7d or 6m, or the last day of use
+    #[arg(long, value_name = "WHEN", default_value = HOST_LIFETIME, value_parser = parse_end)]
+    expires: End,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -177,8 +178,35 @@ impl Permission {
     }
 }
 
-fn lifetime(text: &str) -> Result<Duration, String> {
-    parse_lifetime(text).map_err(|error| error.to_string())
+/// When a certificate ends.
+#[derive(Debug, Clone, Copy)]
+enum End {
+    After(Duration),
+    At(u64),
+}
+
+impl End {
+    fn validity(self) -> (u64, u64) {
+        match self {
+            Self::After(lifetime) => validity(lifetime),
+            Self::At(end) => (validity(Duration::ZERO).0, end),
+        }
+    }
+}
+
+/// Reads a length of time, or the last day.
+fn parse_end(text: &str) -> Result<End, String> {
+    if let Ok(lifetime) = parse_lifetime(text) {
+        return Ok(End::After(lifetime));
+    }
+    let help = "use a lifetime such as 12h, 7d or 6m, or a date such as 2030-12-31, at most ten \
+                years from now";
+    // The last day is not over at once, and some years are longer.
+    let longest = km_pgp::info::now() + 24 * 60 * 60 * (10 * 366);
+    let end = dates::parse_expiry(text).ok().flatten();
+    end.filter(|end| *end <= longest)
+        .map(End::At)
+        .ok_or_else(|| help.to_owned())
 }
 
 /// The first and the last moment of a certificate that starts now.
@@ -194,7 +222,7 @@ struct AuthorityRow<'a> {
     algorithm: &'a str,
     strength: Option<&'static str>,
     fingerprint: &'a str,
-    encrypted: bool,
+    private_key: &'static str,
     public_key: &'a str,
 }
 
@@ -206,36 +234,45 @@ impl<'a> From<&'a Authority> for AuthorityRow<'a> {
             algorithm: &key.algorithm,
             strength: key.strength.map(Strength::id),
             fingerprint: &key.fingerprint,
-            encrypted: key.private.is_encrypted(),
+            private_key: private_state(key),
             public_key: &key.public_key,
         }
+    }
+}
+
+/// Words for the private key of an authority.
+const fn private_state(key: &KeyEntry) -> &'static str {
+    if key.private.is_encrypted() {
+        "encrypted"
+    } else {
+        "unencrypted"
     }
 }
 
 fn describe_authority(authority: &Authority) -> String {
     let key = &authority.key;
     let strength = key.strength.map_or("Unknown", Strength::label);
-    let state = if key.private.is_encrypted() {
-        "encrypted"
-    } else {
-        "unencrypted"
-    };
+    let state = private_state(key);
     format!(
         "{:<20} {:<21} {strength:<10} {state:<12} {}\n",
         authority.name, key.algorithm, key.fingerprint
     )
 }
 
-/// Times are in seconds since 1970.
 #[derive(Serialize)]
 struct CertificateRow<'a> {
+    outcome: Outcome,
+    #[serde(flatten)]
+    proof: Proof,
+    /// Whether it can be used now: `valid`, `not-valid-yet`, `expired`, `revoked`
+    /// or `forged`.
+    status: String,
     serial: u64,
     kind: &'static str,
     id: &'a str,
     principals: &'a [String],
-    valid_after: u64,
-    /// Missing if it is valid forever.
-    valid_before: Option<u64>,
+    starts: Option<u64>,
+    expires: Option<u64>,
     critical_options: std::collections::BTreeMap<&'a str, &'a str>,
     extensions: &'a [String],
     algorithm: &'a str,
@@ -244,7 +281,7 @@ struct CertificateRow<'a> {
     authority_fingerprint: &'a str,
     /// Name of the authority, if it is one of ours.
     authority: Option<&'a str>,
-    status: &'static str,
+    /// Where it was written.
     file: Option<&'a Path>,
 }
 
@@ -276,15 +313,23 @@ fn row<'a>(
     revoked: bool,
     file: Option<&'a Path>,
 ) -> CertificateRow<'a> {
-    let end = certificate.valid_before;
     let options = certificate.critical_options.iter();
+    let status = state(certificate, revoked);
+    let outcome = match (status, authority) {
+        ("valid", Some(_)) => Outcome::Valid,
+        ("valid", None) => Outcome::Unconfirmed,
+        _ => Outcome::Invalid,
+    };
     CertificateRow {
+        outcome,
+        proof: outcome.into(),
+        status: status.replace(' ', "-"),
         serial: certificate.serial,
         kind: kind_name(certificate.kind),
         id: &certificate.key_id,
         principals: &certificate.principals,
-        valid_after: certificate.valid_after,
-        valid_before: (end != u64::MAX).then_some(end),
+        starts: time(certificate.valid_after),
+        expires: time(certificate.valid_before),
         critical_options: options.map(|(k, v)| (k.as_str(), v.as_str())).collect(),
         extensions: &certificate.extensions,
         algorithm: &certificate.algorithm,
@@ -292,7 +337,6 @@ fn row<'a>(
         fingerprint: &certificate.fingerprint,
         authority_fingerprint: &certificate.authority,
         authority,
-        status: state(certificate, revoked),
         file,
     }
 }
@@ -488,8 +532,7 @@ fn issue(common: &Common, request: Request, cx: &Context) -> Result<()> {
     let name = &authority.name;
     let certificate = order.issue(&cx.paths, name, passphrase.as_ref())?;
     if to_stream {
-        let line = format!("{}\n", certificate.text);
-        return cx.out.print(&certificate.text, &line);
+        return cx.out.text(&format!("{}\n", certificate.text));
     }
     let row = row(&certificate, Some(name), false, Some(&output));
     let text = describe(&certificate, Some(name), false);
@@ -603,7 +646,7 @@ pub fn setup_steps(authority: &Authority, hosts: &str) -> [(String, String); 4] 
     ]
 }
 
-fn create(args: &Create, authorities: &Authorities, cx: &Context) -> Result<()> {
+fn create(args: &Generate, authorities: &Authorities, cx: &Context) -> Result<()> {
     // Checked before asking for a passphrase twice.
     check_name(&args.name)?;
     let algorithm = super::algorithm(
@@ -631,7 +674,7 @@ fn create(args: &Create, authorities: &Authorities, cx: &Context) -> Result<()> 
 }
 
 fn certify_user(args: &User, cx: &Context) -> Result<()> {
-    let (valid_after, valid_before) = validity(args.valid);
+    let (valid_after, valid_before) = args.expires.validity();
     let extensions = args.allow.iter().filter_map(|p| p.extension());
     let request = Request {
         kind: Kind::User,
@@ -647,7 +690,7 @@ fn certify_user(args: &User, cx: &Context) -> Result<()> {
 }
 
 fn certify_host(args: &Host, cx: &Context) -> Result<()> {
-    let (valid_after, valid_before) = validity(args.valid);
+    let (valid_after, valid_before) = args.expires.validity();
     let request = Request {
         kind: Kind::Host,
         key_id: String::new(),
@@ -723,7 +766,7 @@ fn revoke(authority: &str, wish: &Withdrawal, cx: &Context) -> Result<()> {
         }
         Withdrawal::Key(key) => authorities.revoke_key(authority, key),
     })?;
-    cx.out.path(&list)?;
+    cx.out.file(&list)?;
     cx.message(
         "Copy this list to your servers, or for the certificate of a server to the people \
          who use it. Until then, the certificate is still accepted.",
@@ -798,7 +841,7 @@ fn execute(command: &Command, cx: &Context) -> Result<Exit> {
                 &list.iter().map(describe_authority).collect::<String>(),
             )?;
         }
-        Command::Create(args) => create(args, &authorities, cx)?,
+        Command::Generate(args) => create(args, &authorities, cx)?,
         Command::Passwd {
             authority,
             source,
@@ -830,7 +873,7 @@ fn execute(command: &Command, cx: &Context) -> Result<Exit> {
             revoke(authority, &wish, cx)?;
         }
         Command::RevocationList { authority } => {
-            out.path(&authorities.revocation_list(authority)?)?;
+            out.file(&authorities.revocation_list(authority)?)?;
         }
         Command::Setup { authority, hosts } => print_setup(authority, hosts, &authorities, cx)?,
     }

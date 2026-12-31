@@ -79,9 +79,9 @@ pkgs.testers.runNixOSTest {
         machine.succeed("test -s /run/current-system/sw/share/zsh/site-functions/_keymanager")
 
     with subtest("Users start with the default settings and can change them"):
-        assert "forget_after_minutes = 60" in alice("keymanager settings")
+        assert "forget_after_minutes = 60" in alice("keymanager settings list")
         alice("keymanager agent leave /run/other.sock")
-        settings = alice("keymanager settings")
+        settings = alice("keymanager settings list")
         assert "/run/other.sock" not in settings, settings
         assert "forget_after_minutes = 60" in settings, settings
 
@@ -104,7 +104,7 @@ pkgs.testers.runNixOSTest {
         alice("keymanager git test")
 
     with subtest("Git signs with a certificate"):
-        alice("keymanager cert authority create home --no-passphrase")
+        alice("keymanager cert authority generate home --no-passphrase")
         alice("keymanager cert issue me --issuer home --for alice@example.org --usage email --no-passphrase")
         alice("keymanager git setup --certificate me --save")
         assert alice("git config --global gpg.format").strip() == "x509"

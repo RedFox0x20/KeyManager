@@ -3,10 +3,11 @@
 use super::message::{open, warn};
 use super::output::{Output, lines};
 use super::passphrase::{self, Source};
+use super::rows::{OldRow, outdated};
 use super::{Context, Exit};
 use crate::activity::record;
 use crate::dates;
-use crate::messages::{printable, read_secret};
+use crate::messages::{other_revocation, printable, read_secret};
 use crate::new_keys;
 use crate::outdated_pgp;
 use crate::pgp_import::{copies_note, old_passphrase_note, replaced_note, settle, unclaimed_note};
@@ -67,8 +68,8 @@ pub enum Command {
     Expire {
         key: String,
         /// `never`, a lifetime such as 90d, 6m or 3y, or the last day of use
-        #[arg(value_parser = expiry)]
-        date: Expiry,
+        #[arg(long, value_name = "WHEN", value_parser = expiry)]
+        expires: Expiry,
         #[command(flatten)]
         source: Source,
     },
@@ -135,7 +136,7 @@ pub struct Generate {
     #[arg(long)]
     algorithm: Option<PgpProfile>,
     /// `never`, a lifetime such as 90d, 6m or 3y, or the last day of use
-    #[arg(long, default_value = dates::DEFAULT_LIFETIME, value_parser = expiry)]
+    #[arg(long, value_name = "WHEN", default_value = dates::DEFAULT_LIFETIME, value_parser = expiry)]
     expires: Expiry,
     #[command(flatten)]
     source: Source,
@@ -224,11 +225,9 @@ struct SubkeyRow<'a> {
     signs: bool,
     logs_in: bool,
     /// The card that holds the secret.
-    #[serde(skip_serializing_if = "Option::is_none")]
     card: Option<String>,
 }
 
-/// Times are in seconds since 1970.
 #[derive(Serialize)]
 struct KeyRow<'a> {
     fingerprint: &'a str,
@@ -238,18 +237,20 @@ struct KeyRow<'a> {
     status: &'static str,
     created: u64,
     expires: Option<u64>,
+    /// Why the owner revoked it.
     revocation: Option<&'a str>,
-    secret_key: &'static str,
+    /// Key of somebody else who seems to have revoked it for the owner. Nobody checked
+    /// this.
+    revoked_by: Option<&'a str>,
+    private_key: &'static str,
     /// Whether it is recorded as the user's own.
     own: bool,
     /// The card that holds the secret primary key.
-    #[serde(skip_serializing_if = "Option::is_none")]
     card: Option<String>,
     names: Vec<NameRow<'a>>,
     subkeys: Vec<SubkeyRow<'a>>,
     /// What is no longer secure about it, or will not be for long.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    outdated: Vec<Outdated>,
+    outdated: Vec<OldRow<'a>>,
 }
 
 /// The card that holds the secret of a primary key or subkey.
@@ -259,7 +260,20 @@ fn card_of(key: &KeyEntry, part: &str) -> Option<String> {
 }
 
 pub fn print_key(key: &KeyEntry, out: &Output) -> Result<()> {
-    out.print(KeyRow::from(key), &details(key))
+    out.print(KeyRow::new(key, &outdated_pgp::of_key(key)), &details(key))
+}
+
+fn print_list<'a>(keys: impl IntoIterator<Item = &'a KeyEntry>, out: &Output) -> Result<()> {
+    let keys = keys.into_iter().map(|key| (key, outdated_pgp::of_key(key)));
+    let keys: Vec<_> = keys.collect();
+    let rows: Vec<_> = keys
+        .iter()
+        .map(|(key, old)| KeyRow::new(key, old))
+        .collect();
+    out.print(
+        rows,
+        &keys.iter().map(|(key, _)| line(key)).collect::<String>(),
+    )
 }
 
 const fn secret_state(key: &KeyEntry) -> &'static str {
@@ -279,8 +293,8 @@ const fn status(status: Status) -> &'static str {
     }
 }
 
-impl<'a> From<&'a KeyEntry> for KeyRow<'a> {
-    fn from(key: &'a KeyEntry) -> Self {
+impl<'a> KeyRow<'a> {
+    fn new(key: &'a KeyEntry, old: &'a [Outdated]) -> Self {
         let info = &key.info;
         let id = km_core::algorithm::Strength::id;
         Self {
@@ -292,10 +306,11 @@ impl<'a> From<&'a KeyEntry> for KeyRow<'a> {
             created: info.created,
             expires: info.expires,
             revocation: info.revoked.as_deref(),
-            secret_key: secret_state(key),
+            revoked_by: info.revoked_by.as_deref(),
+            private_key: secret_state(key),
             own: key.own,
             card: card_of(key, &info.fingerprint),
-            outdated: outdated_pgp::of_key(key),
+            outdated: outdated(old),
             names: info
                 .user_ids
                 .iter()
@@ -359,6 +374,8 @@ fn details(key: &KeyEntry) -> String {
     let _ = writeln!(text, "Status       {}", status(info.status(now())));
     if let Some(reason) = &info.revoked {
         let _ = writeln!(text, "Revocation   {}", printable(reason));
+    } else if let Some(revoker) = &info.revoked_by {
+        let _ = writeln!(text, "Revoked by   {revoker}, which was not checked");
     }
     let note = if key.offline_primary {
         ", without the primary key"
@@ -432,9 +449,7 @@ fn list(keys: &KeyStore, cx: &Context) -> Result<()> {
             cx.message(&format!("{name}: {}", printable(&outdated.to_string())));
         }
     }
-    let rows: Vec<_> = listing.keys.iter().map(KeyRow::from).collect();
-    let text: String = listing.keys.iter().map(line).collect();
-    cx.out.print(&rows, &text)
+    print_list(&listing.keys, &cx.out)
 }
 
 fn generate(args: &Generate, keys: &KeyStore, cx: &Context) -> Result<()> {
@@ -472,14 +487,14 @@ fn export(key: &str, secret: bool, ssh: bool, keys: &KeyStore, cx: &Context) -> 
     let id = keys.find(key)?.info.fingerprint;
     if ssh {
         let text = keys.export_login(&id)?;
-        cx.out.print(&text, &text)?;
+        cx.out.text(&text)?;
     } else if secret {
         let text = keys.export_secret(&id)?;
         record(&cx.paths, "Exported a secret OpenPGP key", &id);
-        cx.out.print(text.expose_secret(), text.expose_secret())?;
+        cx.out.text(text.expose_secret())?;
     } else {
         let text = keys.export_public(&id)?;
-        cx.out.print(&text, &text)?;
+        cx.out.text(&text)?;
     }
     Ok(())
 }
@@ -543,6 +558,9 @@ fn revoke(
 pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
     let keys = KeyStore::new(cx.paths.openpgp());
     let show = |key: &KeyEntry| {
+        if let Some(note) = other_revocation(&key.info) {
+            cx.message(&note);
+        }
         warn(&outdated_pgp::of_key(key), cx);
         print_key(key, &cx.out)
     };
@@ -579,8 +597,12 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Passwd { key, source, new } => {
             change_passphrase(key, source, || new.read(cx.batch), &keys, cx)?;
         }
-        Command::Expire { key, date, source } => {
-            let date = date.0;
+        Command::Expire {
+            key,
+            expires,
+            source,
+        } => {
+            let date = expires.0;
             let set = move |key: &mut _, password: &_| edit::set_expiry(key, password, date);
             change(
                 key,
@@ -671,9 +693,7 @@ fn report_import(
 }
 
 fn print_imported(imported: &[Imported], cx: &Context) -> Result<()> {
-    let rows: Vec<_> = imported.iter().map(|i| KeyRow::from(&i.key)).collect();
-    let text: String = imported.iter().map(|i| line(&i.key)).collect();
-    cx.out.print(&rows, &text)
+    print_list(imported.iter().map(|imported| &imported.key), &cx.out)
 }
 
 type Change =
@@ -695,7 +715,8 @@ fn exchange(command: &Exchange, keys: &KeyStore, cx: &Context) -> Result<()> {
             struct Row<'a> {
                 fingerprint: &'a str,
                 names: &'a [String],
-                secret_key: bool,
+                /// `present` or `missing`. GnuPG does not say more.
+                private_key: &'static str,
                 usable: bool,
             }
             let list = gnupg.list()?;
@@ -704,7 +725,7 @@ fn exchange(command: &Exchange, keys: &KeyStore, cx: &Context) -> Result<()> {
                 .map(|key| Row {
                     fingerprint: &key.fingerprint,
                     names: &key.user_ids,
-                    secret_key: key.secret,
+                    private_key: if key.secret { "present" } else { "missing" },
                     usable: !key.unusable,
                 })
                 .collect();

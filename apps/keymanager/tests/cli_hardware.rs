@@ -100,6 +100,11 @@ impl Home {
 #[test]
 fn a_new_key_on_the_card_signs_and_decrypts() {
     let home = Home::with_card_key();
+    let fields = "{admin_pin_tries holder keys[{algorithm created fingerprint slot stored_key \
+                  touch}] manufacturer name pin_tries signatures url version}";
+    assert_eq!(km_testkit::json_fields(&home.card()), fields);
+    let list = home.json(&["hardware", "list"]);
+    assert_eq!(km_testkit::json_fields(&list), format!("[{fields}]"));
     home.ok(&["sign", "note", "--passphrase-file", "pin"]);
     home.ok(&["verify", "note.asc"]);
     home.ok(&["encrypt", "note", "-r", "Alice"]);
@@ -351,7 +356,7 @@ fn an_ssh_key_on_a_security_key_is_created_listed_and_signs() {
         "--json",
         "hardware",
         "fido",
-        "create",
+        "generate",
         "id_sk",
         "--passphrase-file",
         "pw",
@@ -368,7 +373,7 @@ fn an_ssh_key_on_a_security_key_is_created_listed_and_signs() {
         "--passphrase-file",
         "pw",
     ]);
-    let public = run(&["ssh", "public", "id_sk"]).stdout;
+    let public = run(&["ssh", "export", "id_sk"]).stdout;
     let public = String::from_utf8(public).unwrap();
     home.write("signers", format!("alice@example.org {public}"));
     home.ok(&["verify", "note.sig", "note", "--allowed-signers", "signers"]);
@@ -385,7 +390,7 @@ fn a_security_key_asks_for_its_pin_only_if_the_user_wants_that() {
     let home = Home::new();
     // The library of the device is missing, so all of them fail.
     let error = |options: &[&str]| {
-        let create = ["hardware", "fido", "create", "id_sk", "--no-passphrase"];
+        let create = ["hardware", "fido", "generate", "id_sk", "--no-passphrase"];
         let output = home.run(&[&create[..], options].concat());
         assert!(!output.status.success(), "{options:?}");
         String::from_utf8(output.stderr).unwrap()

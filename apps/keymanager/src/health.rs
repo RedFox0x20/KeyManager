@@ -489,7 +489,10 @@ fn openpgp_key(key: &PgpKey, now: u64, findings: &mut Findings<'_>) {
     let info = &key.info;
     let id = &info.fingerprint;
     let replace = "Create a new key, then revoke this one.";
-    let extend = Solution::command("Extend it.", format!("keymanager pgp expire {id} 3y"));
+    let extend = Solution::command(
+        "Extend it.",
+        format!("keymanager pgp expire {id} --expires 3y"),
+    );
     findings.end("The key", info.created, info.expires, now, extend);
 
     let in_use = |expires: Option<u64>| expires.is_none_or(|end| end > now);

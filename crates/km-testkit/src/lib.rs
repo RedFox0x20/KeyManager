@@ -12,6 +12,7 @@
 pub mod pebble;
 
 use km_platform::tools::{POST_QUANTUM_SSH_KEY, SshSupport, Support};
+use serde_json::Value;
 use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -236,6 +237,32 @@ pub fn isolate(command: &mut Command, home: &Path) {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         // Otherwise an agent would learn when the developer locks the screen.
         .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent");
+}
+
+/// The names of all fields in JSON output, such as `{name keys[{id}]}`, so that a
+/// test can fix them. The parts of a list may have different fields.
+#[must_use]
+pub fn json_fields(value: &Value) -> String {
+    match value {
+        Value::Object(fields) => {
+            let fields = fields
+                .iter()
+                .map(|(name, value)| format!("{name}{}", json_fields(value)));
+            format!("{{{}}}", fields.collect::<Vec<_>>().join(" "))
+        }
+        Value::Array(list) => {
+            let mut parts: Vec<_> = list.iter().map(json_fields).collect();
+            parts.sort_unstable();
+            parts.dedup();
+            parts.retain(|part| !part.is_empty());
+            if parts.is_empty() {
+                String::new()
+            } else {
+                format!("[{}]", parts.join(" | "))
+            }
+        }
+        _ => String::new(),
+    }
 }
 
 /// Prepares a program that sees only this home directory, see [`isolate`].

@@ -8,7 +8,8 @@ use jiff::{Span, Timestamp, ZonedDateTime};
 /// extended at any time, and ends the use of a key whose owner lost it.
 pub const DEFAULT_LIFETIME: &str = "3y";
 
-/// Reads a date in the future: `never`, `90d`, `6m`, `3y` or `2030-12-31`.
+/// Reads a date in the future: `never`, `90d`, `4w`, `6m`, `3y` or
+/// `2030-12-31`.
 ///
 /// The result is in seconds since 1970. A key with a date is still valid on
 /// that day.
@@ -26,6 +27,7 @@ pub fn parse_expiry(text: &str) -> Result<Option<u64>, String> {
         let number: i64 = number.parse().map_err(|_| help())?;
         let span = match unit {
             'd' => Span::new().try_days(number),
+            'w' => Span::new().try_weeks(number),
             'm' => Span::new().try_months(number),
             'y' => Span::new().try_years(number),
             _ => return Err(help().to_owned()),
@@ -108,7 +110,12 @@ mod tests {
     fn lifetimes_count_from_today() {
         let day = 24 * 60 * 60;
         let now = u64::try_from(Timestamp::now().as_second()).unwrap();
-        for (text, days) in [("1d", 1..=2), ("1m", 28..=32), ("1Y", 365..=367)] {
+        for (text, days) in [
+            ("1d", 1..=2),
+            ("2w", 14..=15),
+            ("1m", 28..=32),
+            ("1Y", 365..=367),
+        ] {
             let expiry = parse_expiry(text).unwrap().unwrap();
             assert!(days.contains(&((expiry - now) / day)), "{text}");
         }
@@ -124,7 +131,7 @@ mod tests {
             "-1y",
             "2001-01-01",
             "2030-13-01",
-            "3w",
+            "3h",
             "é",
         ] {
             assert!(parse_expiry(text).is_err(), "{text}");

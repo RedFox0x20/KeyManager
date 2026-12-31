@@ -3,6 +3,7 @@
 use super::hardware::{pin_for, touch_now};
 use super::passphrase::{self, PassphraseError, Source};
 use super::pgp::current_passphrase;
+use super::rows::{OldRow, SignatureRow, outdated, signatures};
 use super::{Context, Demand, Exit, Proof};
 use crate::activity::record;
 use crate::agent_keys::{self, Asking};
@@ -168,14 +169,12 @@ pub struct Decrypt {
 
 #[derive(Serialize)]
 struct Written<'a> {
-    output: &'a Path,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    signatures: Option<&'a [Report]>,
+    file: &'a Path,
+    /// Those of a decrypted message.
+    signatures: Option<Vec<SignatureRow<'a>>>,
     /// What is outdated about the key that was used.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    warnings: Vec<Outdated>,
+    outdated: Vec<OldRow<'a>>,
     /// Whether GnuPG did the work, and not this program.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     by_gnupg: bool,
 }
 
@@ -207,7 +206,25 @@ struct Verified<'a> {
     outcome: Outcome,
     #[serde(flatten)]
     proof: Proof,
-    signatures: &'a [Report],
+    signatures: Vec<SignatureRow<'a>>,
+    /// Where the signed contents were written.
+    file: Option<&'a Path>,
+}
+
+/// Prints what the signatures prove.
+pub(super) fn print_verified(
+    outcome: Outcome,
+    reports: &[Report],
+    file: Option<&Path>,
+    cx: &Context,
+) -> Result<()> {
+    let data = Verified {
+        outcome,
+        proof: outcome.into(),
+        signatures: signatures(reports),
+        file,
+    };
+    cx.out.print(data, &describe(reports))
 }
 
 pub(super) fn is_stream(path: &Path) -> bool {
@@ -320,39 +337,23 @@ impl Target {
     }
 }
 
-pub(super) fn say_where(
-    file: Option<&Path>,
-    signatures: Option<&[Report]>,
-    cx: &Context,
-) -> Result<()> {
-    let Some(output) = file else { return Ok(()) };
-    let text = format!("{}\n", output.display());
-    let written = Written {
-        output,
-        signatures,
-        warnings: Vec::new(),
-        by_gnupg: false,
-    };
-    cx.out.print(written, &text)
-}
-
-/// Like [`say_where`], and tells about the key and who did the work.
+/// Says where the result is, tells about the key and who did the work.
 fn finish(
     file: Option<&Path>,
-    signatures: Option<&[Report]>,
-    used: Used,
+    reports: Option<&[Report]>,
+    used: &Used,
     cx: &Context,
 ) -> Result<()> {
     if let Some(note) = used.by_gnupg {
         cx.message(note);
     }
     warn(&used.warnings, cx);
-    let Some(output) = file else { return Ok(()) };
-    let text = format!("{}\n", output.display());
+    let Some(file) = file else { return Ok(()) };
+    let text = format!("{}\n", file.display());
     let written = Written {
-        output,
-        signatures,
-        warnings: used.warnings,
+        file,
+        signatures: reports.map(signatures),
+        outdated: outdated(&used.warnings),
         by_gnupg: used.by_gnupg.is_some(),
     };
     cx.out.print(written, &text)
@@ -519,7 +520,7 @@ pub fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
         Ok(output.write_all(signature.as_bytes())?)
     })?;
     record(&cx.paths, "Signed", &args.file.display().to_string());
-    finish(file, None, used, cx)?;
+    finish(file, None, &used, cx)?;
     Ok(Exit::Success)
 }
 
@@ -528,6 +529,9 @@ pub(super) fn describe(reports: &[Report]) -> String {
     for report in reports {
         // Writing to a string cannot fail.
         let _ = writeln!(text, "{}\n  {}", report.summary, report.details());
+    }
+    if reports.is_empty() {
+        text.push_str("There is no signature.\n");
     }
     text
 }
@@ -578,20 +582,11 @@ pub fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
         Some(Kind::Key) | None => bail!("{} is not a signature", args.signature.display()),
     };
     let outcome = overall(&reports);
-    let data = Verified {
-        outcome,
-        proof: outcome.into(),
-        signatures: &reports,
-    };
-    let mut text = describe(&reports);
-    if reports.is_empty() {
-        "There is no signature.\n".clone_into(&mut text);
-    }
-    let to_stream = args.target.output.as_deref().is_some_and(is_stream);
-    if to_stream {
-        cx.message(text.trim_end());
+    let output = args.target.output.as_deref();
+    if output.is_some_and(is_stream) {
+        cx.message(describe(&reports).trim_end());
     } else {
-        cx.out.print(data, &text)?;
+        print_verified(outcome, &reports, output, cx)?;
     }
     explain(&reports, cx);
     Ok(args.demand.exit(outcome, cx))
@@ -698,7 +693,7 @@ pub fn encrypt(args: &Encrypt, cx: &Context) -> Result<Exit> {
             })
         })?;
         record(&cx.paths, "Encrypted", &args.file.display().to_string());
-        finish(file, None, used, cx)?;
+        finish(file, None, &used, cx)?;
         return Ok(Exit::Success);
     }
     let mut passwords = Vec::new();
@@ -728,7 +723,7 @@ pub fn encrypt(args: &Encrypt, cx: &Context) -> Result<Exit> {
         Ok(message::encrypt(&options, input, output)?)
     })?;
     record(&cx.paths, "Encrypted", &args.file.display().to_string());
-    finish(file, None, used, cx)?;
+    finish(file, None, &used, cx)?;
     Ok(Exit::Success)
 }
 
@@ -938,7 +933,7 @@ pub fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
         cx.message(describe(&reports).trim_end());
         explain(&reports, cx);
     }
-    finish(file, Some(&reports), used, cx)?;
+    finish(file, Some(&reports), &used, cx)?;
     let is_invalid = |report: &Report| report.outcome == Outcome::Invalid;
     Ok(if reports.iter().any(is_invalid) {
         Exit::Wrong

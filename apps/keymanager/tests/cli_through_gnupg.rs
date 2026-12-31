@@ -159,7 +159,7 @@ fn gnupg_works_for_us_with_keys_that_only_it_has() {
         assert_eq!(opened["by_gnupg"], true);
         assert_eq!(opened["signatures"][0]["outcome"], "valid");
         assert!(
-            opened["warnings"][0]["what"]
+            opened["outdated"][0]["problem"]
                 .as_str()
                 .unwrap()
                 .contains(curve)
@@ -209,7 +209,7 @@ fn old_keys_still_work_here_with_a_warning() {
     assert_eq!(shown["outdated"].as_array().unwrap().len(), 2);
 
     let signed = home.json(&with_passphrase(&["sign", "note"]));
-    assert_eq!(signed["warnings"][0]["urgency"], "insecure");
+    assert_eq!(signed["outdated"][0]["urgency"], "insecure");
     assert_eq!(home.json(&["verify", "note.asc"])["outcome"], "valid");
     let opened = home.ok(&with_passphrase(&["decrypt", "secret.pgp"]));
     assert!(messages(&opened).contains("ElGamal"), "{opened:?}");
@@ -500,4 +500,10 @@ fn key_revoked_by_somebody_else_gets_a_note() {
         assert!(text.contains("seems to be revoked"), "{text}");
         assert!(text.contains(friend), "{text}");
     }
+    let owner = home.json(&["pgp", "show", "Owner"]);
+    assert!(
+        owner["revoked_by"].as_str().unwrap().contains(friend),
+        "{owner}"
+    );
+    assert_eq!(owner["revocation"], Value::Null);
 }

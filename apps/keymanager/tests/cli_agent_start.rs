@@ -559,7 +559,7 @@ fn gnupg_learns_about_changes_of_a_key() {
     ok("agent gnupg setup --save");
     assert_eq!(validity(), ("u".to_owned(), false, 1));
     for (change, expected) in [
-        ("pgp expire Me 2099-01-01", ("u", true, 1)),
+        ("pgp expire Me --expires 2099-01-01", ("u", true, 1)),
         ("pgp rotate-encryption Me", ("u", true, 2)),
         ("--yes pgp revoke Me", ("r", true, 2)),
     ] {

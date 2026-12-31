@@ -3,7 +3,7 @@
 use super::output::lines;
 use super::passphrase::Source;
 use super::ssh::{client, explain};
-use super::{Context, Exit};
+use super::{Context, Exit, host_keys};
 use crate::activity::{INSTALLED_SSH_KEY, record};
 use crate::health::{self, Finding, Severity};
 use crate::messages::printable;
@@ -103,6 +103,7 @@ pub struct Rotate {
 #[derive(Serialize)]
 struct HostRow<'a> {
     host: &'a str,
+    /// `waiting`, `installed`, `verified` or `finished`.
     step: Step,
 }
 
@@ -331,8 +332,20 @@ impl Work<'_> {
             Outcome::Success | Outcome::AuthenticationFailed => {
                 "The server does not accept the new key."
             }
-            other => explain(other),
+            other => {
+                let known = host_keys::known(&self.client, host, &test.report);
+                let reason = host_keys::explain(host, &test.report, &known);
+                return self.show_reason(
+                    host,
+                    &reason.unwrap_or_else(|| explain(other).to_owned()),
+                    test,
+                );
+            }
         };
+        self.show_reason(host, reason, test);
+    }
+
+    fn show_reason(&mut self, host: &str, reason: &str, test: &KeyTest) {
         self.fail(host, reason);
         for line in test.report.messages.lines() {
             // The server can put text of its own in here.
