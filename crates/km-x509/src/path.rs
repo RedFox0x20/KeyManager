@@ -346,7 +346,7 @@ struct Goal {
 /// certificate.
 pub(crate) struct Revoked {
     pub index: usize,
-    /// What each of its issuers knows.
+    /// What each of its issuers knows whose signature fits.
     pub known: Vec<Revocation>,
     /// Why it was revoked.
     pub reason: Option<String>,
@@ -987,8 +987,8 @@ impl<'a> Search<'a> {
                     found.push(current);
                     return (found, true);
                 }
-                // A signature that cannot be checked is refused elsewhere.
-                if self.compare_signature(index, issuer) == Err(SignatureError::Wrong) {
+                let signature = self.compare_signature(index, issuer);
+                if signature == Err(SignatureError::Wrong) {
                     continue;
                 }
                 let (below, above) = (&self.entries[index], &self.entries[issuer]);
@@ -1004,7 +1004,11 @@ impl<'a> Search<'a> {
                 if let Some(Problem::Revoked(reason)) = problem {
                     current.reason.get_or_insert(reason);
                 }
-                current.known.push(state);
+                // If the signature cannot be checked, this may be somebody else with the
+                // same name, who must not say that nothing was revoked.
+                if signature.is_ok() {
+                    current.known.push(state);
+                }
                 if !seen.contains(&issuer) {
                     seen.push(issuer);
                     open.push(issuer);

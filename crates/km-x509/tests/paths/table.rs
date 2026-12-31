@@ -5,10 +5,11 @@ use crate::make::{
     person, version_1, word,
 };
 use km_testkit::{Sandbox, have_recent_tools};
+use km_x509::trust::Revocation;
 use km_x509::weak::Weak;
 use rcgen::{
     CertificateParams, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, KeyIdMethod, KeyPair,
-    SanType, date_time_ymd,
+    PKCS_ED25519, SanType, date_time_ymd,
 };
 
 /// What is asked, and the answers: for signatures and servers, of `cert verify`,
@@ -309,6 +310,19 @@ fn more_certificates_of_one_authority() {
         chain: vec![first, good],
         ..revoked.clone()
     };
+    // Its key is of another type, so nobody can tell whether it signed something.
+    let key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+    let namesake = Party::with(named("Root"), key);
+    let below_root = root.issue(&alice, person);
+    let direct = Question::new(&[&below_root], &[&top]);
+    let old_list = root.list(&[], 2022);
+    let only_namesake = Question {
+        lists: vec![namesake.list(&[], 2040)],
+        chain: vec![below_root.clone(), namesake.root()],
+        ..direct.clone()
+    };
+    let judgement = only_namesake.judge(Weak::NONE);
+    assert_eq!(judgement.revocation, Revocation::Unknown);
     let renamed = root.issue(&middle, |params| {
         ca(params);
         params.key_identifier_method = KeyIdMethod::PreSpecified(vec![1, 2, 3]);
@@ -323,6 +337,28 @@ fn more_certificates_of_one_authority() {
             "only the revoked one",
             on_the_way,
             "revoked invalid yes yes",
+        ),
+        Row(
+            "the revocation list is too old",
+            Question {
+                lists: vec![old_list.clone()],
+                ..direct.clone()
+            },
+            "refused invalid yes yes",
+        ),
+        Row(
+            "the revocation list is too old, and a namesake has a new one",
+            Question {
+                lists: vec![old_list, namesake.list(&[], 2040)],
+                chain: vec![below_root, namesake.root()],
+                ..direct
+            },
+            "refused invalid yes yes",
+        ),
+        Row(
+            "only a namesake has a list",
+            only_namesake,
+            "trusted trusted yes yes",
         ),
         Row(
             "the issuer has another key identifier",
