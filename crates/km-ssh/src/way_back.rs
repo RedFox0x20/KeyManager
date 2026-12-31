@@ -21,6 +21,9 @@ use std::path::Path;
 /// host does not count, so that each direction has a key of its own. Only names that OpenSSH tries by
 /// itself count, so that the host needs no configuration.
 ///
+/// OpenSSH 10.4 and 10.5 create post-quantum keys in an experimental format, which
+/// nobody else reads. Such a key is neither created nor offered.
+///
 /// Contains no single quotes, because the remote shell gets it as `sh -c '…'`.
 const OFFER_KEY: &str = "umask 077; read -r name && read -r options && read -r ours || exit 4; \
     d=~/.ssh; mkdir -p \"$d\" || exit 5; \
@@ -28,9 +31,12 @@ const OFFER_KEY: &str = "umask 077; read -r name && read -r options && read -r o
     if grep -qF -- \"$o\" \"$1\"; then return 1; fi; done; return 0; }; \
     search() { for k in \"$name\" id_mldsa44_ed25519 id_ed25519 id_ecdsa id_rsa; do \
     if [ -f \"$d/$k\" ] && [ -f \"$d/$k.pub\" ] && \
+    ! grep -q \"^ssh-mldsa44-ed25519@\" \"$d/$k.pub\" && \
     is_own \"$d/$k.pub\"; then f=\"$d/$k.pub\"; return 0; fi; \
     done; return 1; }; \
-    make() { ssh-keygen -q -N \"\" -f \"$d/$1\" $2 < /dev/null >&2; }; \
+    knows() { case \"$1\" in \
+    *mldsa44*) ssh -Q key 2> /dev/null | grep -qx ssh-mldsa44-ed25519;; esac; }; \
+    make() { knows \"$2\" && ssh-keygen -q -N \"\" -f \"$d/$1\" $2 < /dev/null >&2; }; \
     state=found; if ! search; then state=created; \
     make \"$name\" \"$options\" || make id_ed25519 \"-t ed25519\" || \
     make id_ecdsa \"-t ecdsa\" || exit 5; \
@@ -274,11 +280,17 @@ mod tests {
 
     #[cfg(unix)]
     fn run(home: &Path, input: &str) -> Option<HostKey> {
+        run_with(&std::env::var_os("PATH").unwrap(), home, input)
+    }
+
+    #[cfg(unix)]
+    fn run_with(path: &std::ffi::OsStr, home: &Path, input: &str) -> Option<HostKey> {
         use std::{io::Write as _, process::Stdio};
         assert!(!OFFER_KEY.contains('\''));
         let mut child = std::process::Command::new("sh")
             .args(["-c", OFFER_KEY])
             .env("HOME", home)
+            .env("PATH", path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -309,6 +321,42 @@ mod tests {
             assert!(!again.is_new);
             assert_eq!(again.public_key, first.public_key);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn experimental_post_quantum_key_is_neither_created_nor_offered() {
+        if !km_testkit::have_tools(&["ssh-keygen"]) {
+            return;
+        }
+        // OpenSSH 10.5, whose ssh-keygen would succeed.
+        let programs = tempfile::tempdir().unwrap();
+        let list = "ssh-ed25519\nssh-mldsa44-ed25519@openssh.com";
+        km_testkit::write_fake_tool(&programs.path().join("ssh"), list);
+        let usual = std::env::var_os("PATH").unwrap();
+        let path = std::iter::once(programs.path().to_owned()).chain(std::env::split_paths(&usual));
+        let path = std::env::join_paths(path).unwrap();
+        let (name, options) = recipe(SshAlgorithm::MlDsa44Ed25519);
+        let input = request(name, options, &[]);
+
+        let home = tempfile::tempdir().unwrap();
+        let key = run_with(&path, home.path(), &input).unwrap();
+        assert!(key.public_key.starts_with("ssh-ed25519 "));
+        assert!(!home.path().join(".ssh").join(name).exists());
+
+        // One that is there already stays as it is.
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join(".ssh");
+        std::fs::create_dir(&folder).unwrap();
+        let experiment = "ssh-mldsa44-ed25519@openssh.com AAAA me\n";
+        std::fs::write(folder.join(name), "secret").unwrap();
+        std::fs::write(folder.join(format!("{name}.pub")), experiment).unwrap();
+        let key = run_with(&path, home.path(), &input).unwrap();
+        assert!(key.is_new && key.public_key.starts_with("ssh-ed25519 "));
+        assert_eq!(
+            std::fs::read_to_string(folder.join(name)).unwrap(),
+            "secret"
+        );
     }
 
     #[cfg(unix)]
