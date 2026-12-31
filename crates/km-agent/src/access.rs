@@ -91,6 +91,20 @@ impl Caller {
     pub fn leave(&self) {
         self.gone.send_replace(true);
     }
+
+    /// Returns when the program is gone.
+    async fn left(&self) {
+        // Fails only without a sender, which is here.
+        let _ = self.gone.subscribe().wait_for(|gone| *gone).await;
+    }
+
+    /// Does `work` for as long as the program waits for the answer.
+    pub async fn unless_gone<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            result = work => Some(result),
+            () = self.left() => None,
+        }
+    }
 }
 
 /// The right to ask the user, until it goes out of use.
@@ -294,8 +308,21 @@ impl Shared {
     /// The same, but leaves a token that is busy for the next time.
     pub fn close_idle_devices(&self) {
         if let Some(devices) = &self.devices {
-            devices.close_idle(|| self.uses_tokens());
+            devices.close_idle(|| self.uses_tokens(), || self.drop_tokens());
         }
+    }
+
+    /// Lets go of the keys on tokens if the agent of OpenSSH that used them has ended
+    /// or was ended. It took their PINs along.
+    pub async fn drop_lost_devices(&self) {
+        if let Some(devices) = &self.devices {
+            devices.if_lost(|| self.drop_tokens()).await;
+        }
+    }
+
+    fn drop_tokens(&self) {
+        let mut state = self.state();
+        state.keys.retain(|key| key.token_provider().is_none());
     }
 
     /// Forgets the PINs of tokens even while one is working. A token that hangs

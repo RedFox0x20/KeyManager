@@ -114,6 +114,18 @@ impl Worker {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    /// Whether it was killed or crashed.
+    fn has_ended(&self) -> bool {
+        #[cfg(unix)]
+        // It says nothing without being asked, so there is only an end to read.
+        return !matches!(
+            self.stream.try_read(&mut [0]),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+        );
+        #[cfg(windows)]
+        false
+    }
+
     async fn ask(&mut self, message: &[u8]) -> io::Result<Message> {
         wire::write(&mut self.stream, message).await?;
         let answer = wire::read(&mut self.stream, wire::LONGEST).await?;
@@ -339,13 +351,27 @@ impl Devices {
         }
     }
 
-    /// The same, but does nothing while a token is working.
-    pub(crate) fn close_idle(&self, in_use: impl FnOnce() -> bool) {
-        if let Ok(mut tokens) = self.tokens.try_lock()
-            && tokens.is_some()
-            && !in_use()
-        {
-            *tokens = None;
+    /// The same, but does nothing while a token is working. Calls `lost` if the agent
+    /// of the tokens has ended by itself, while their keys cannot change.
+    pub(crate) fn close_idle(&self, in_use: impl FnOnce() -> bool, lost: impl FnOnce()) {
+        let Ok(mut tokens) = self.tokens.try_lock() else {
+            return;
+        };
+        match &*tokens {
+            Some(worker) if worker.has_ended() => {
+                *tokens = None;
+                lost();
+            }
+            Some(_) if !in_use() => *tokens = None,
+            _ => {}
+        }
+    }
+
+    /// Calls `lost` if there is no agent for tokens. None can start meanwhile.
+    pub(crate) async fn if_lost(&self, lost: impl FnOnce()) {
+        let tokens = self.tokens.lock().await;
+        if tokens.is_none() {
+            lost();
         }
     }
 
@@ -424,7 +450,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         // Does not wait for it.
-        devices.close_idle(|| false);
+        devices.close_idle(|| false, || {});
         assert!(!work.is_finished());
         devices.interrupt();
         let close = devices.close(|| false);

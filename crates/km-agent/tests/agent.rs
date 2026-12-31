@@ -1481,6 +1481,33 @@ fn token_signs_until_it_is_removed() {
 }
 
 #[test]
+fn keys_of_a_token_disappear_with_the_agent_that_uses_it() {
+    let Some((agent, library)) = with_token() else {
+        return;
+    };
+    let add = || assert!(ssh_add_token(&agent, &["-s", &library], "123456"));
+    let count = || agent.client().status().unwrap().keys.len();
+    let kill = || {
+        // Only that of this test has this directory.
+        let devices = agent.sandbox.path().join("run/devices");
+        agent
+            .sandbox
+            .run_ok("pkill", &["-KILL", "-f", devices.to_str().unwrap()], b"");
+    };
+    add();
+    let public = agent.run("ssh-add", "-L", b"").stdout;
+    agent.sandbox.write("token.pub", public);
+    assert_eq!(count(), 1);
+    kill();
+    assert!(!sign_with(&agent, "token.pub", "git").status.success());
+    assert_eq!(count(), 0);
+    add();
+    kill();
+    // Also if nobody uses it.
+    wait_until("the end of the key", || count() == 0);
+}
+
+#[test]
 fn gnupg_key_logs_in_through_our_agent() {
     if !have_tools(&["ssh", "sshd", "gpg", "gpgconf", "gpg-connect-agent"]) {
         return;
@@ -2182,4 +2209,144 @@ fn request_that_waits_for_a_card_learns_of_a_new_pin() {
         let _ = first.join().unwrap();
         assert!(second.join().unwrap().is_err());
     });
+}
+
+/// An agent that is not ours. Remembers the messages, and treats each one as
+/// `answer` says: without an answer, it hangs up.
+struct Stranger {
+    socket: PathBuf,
+    heard: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// Counts the connections that have ended.
+    ended: Arc<AtomicUsize>,
+}
+
+impl Stranger {
+    fn start(
+        socket: PathBuf,
+        answer: impl Fn(&[u8]) -> Option<Vec<u8>> + Clone + Send + 'static,
+    ) -> Self {
+        use std::io::{Read as _, Write as _};
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let stranger = Self {
+            socket,
+            heard: Arc::default(),
+            ended: Arc::default(),
+        };
+        let (heard, ended) = (Arc::clone(&stranger.heard), Arc::clone(&stranger.ended));
+        // Ends with the test.
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().map_while(Result::ok) {
+                let (heard, ended) = (Arc::clone(&heard), Arc::clone(&ended));
+                let answer = answer.clone();
+                std::thread::spawn(move || {
+                    let mut length = [0; 4];
+                    while stream.read_exact(&mut length).is_ok() {
+                        let mut message = vec![0; u32::from_be_bytes(length) as usize];
+                        stream.read_exact(&mut message).unwrap();
+                        heard.lock().unwrap().push(message.clone());
+                        let Some(answer) = answer(&message) else {
+                            break;
+                        };
+                        if !answer.is_empty() {
+                            let _ = stream.write_all(&packet(&answer));
+                        }
+                    }
+                    ended.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+        stranger
+    }
+
+    fn heard(&self, kind: u8) -> usize {
+        let heard = self.heard.lock().unwrap();
+        heard.iter().filter(|message| message[0] == kind).count()
+    }
+}
+
+/// Puts the length in front, as in all messages and strings of the protocol.
+fn packet(bytes: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(bytes.len()).unwrap().to_be_bytes();
+    [&length[..], bytes].concat()
+}
+
+const REQUEST_IDENTITIES: u8 = 11;
+const SIGN_REQUEST: u8 = 13;
+const ADD_SMARTCARD_KEY: u8 = 20;
+
+/// The answer with one key, whose blob is `key`.
+fn one_key() -> Vec<u8> {
+    [&[12, 0, 0, 0, 1][..], &packet(b"key"), &packet(b"name")].concat()
+}
+
+#[test]
+fn pin_of_a_token_goes_to_one_other_agent_only_once() {
+    use std::io::{Read as _, Write as _};
+    let mut strangers = Vec::new();
+    let agent = Agent::start_with(|sandbox| {
+        // It hangs up when it gets a PIN, and otherwise knows only its keys.
+        let answer = |message: &[u8]| match message[0] {
+            REQUEST_IDENTITIES => Some(one_key()),
+            ADD_SMARTCARD_KEY => None,
+            _ => Some(vec![5]),
+        };
+        for name in ["one.sock", "two.sock"] {
+            strangers.push(Stranger::start(sandbox.path().join(name), answer));
+        }
+        let sockets = strangers.iter().map(|stranger| stranger.socket.clone());
+        std::iter::once(sandbox.path().join("missing.sock"))
+            .chain(sockets)
+            .collect()
+    });
+    let mut stream = std::os::unix::net::UnixStream::connect(agent.socket()).unwrap();
+    let add = [
+        &[ADD_SMARTCARD_KEY][..],
+        &packet(b"library"),
+        &packet(b"1234"),
+    ]
+    .concat();
+    // The first message opens the connections, which are used for the second.
+    for message in [&[REQUEST_IDENTITIES][..], &add] {
+        stream.write_all(&packet(message)).unwrap();
+        let mut length = [0; 4];
+        stream.read_exact(&mut length).unwrap();
+        let mut answer = vec![0; u32::from_be_bytes(length) as usize];
+        stream.read_exact(&mut answer).unwrap();
+        assert_eq!(answer == [5], message == add);
+    }
+    let heard = strangers.iter().map(|other| other.heard(ADD_SMARTCARD_KEY));
+    assert_eq!(heard.collect::<Vec<_>>(), [1, 0]);
+}
+
+#[test]
+fn another_agent_learns_that_a_program_has_ended() {
+    use std::io::Write as _;
+    let mut stranger = None;
+    let agent = Agent::start_with(|sandbox| {
+        // It goes on asking the user, so there is no answer yet.
+        let answer = |message: &[u8]| {
+            Some(match message[0] {
+                REQUEST_IDENTITIES => one_key(),
+                SIGN_REQUEST => Vec::new(),
+                _ => vec![5],
+            })
+        };
+        let socket = sandbox.path().join("other.sock");
+        let started = stranger.insert(Stranger::start(socket, answer));
+        vec![started.socket.clone()]
+    });
+    let stranger = stranger.unwrap();
+    let mut stream = std::os::unix::net::UnixStream::connect(agent.socket()).unwrap();
+    let sign = [
+        &[SIGN_REQUEST][..],
+        &packet(b"key"),
+        &packet(b"data"),
+        &[0; 4],
+    ]
+    .concat();
+    stream.write_all(&packet(&sign)).unwrap();
+    wait_until("the request", || stranger.heard(SIGN_REQUEST) == 1);
+    assert_eq!(stranger.ended.load(Ordering::SeqCst), 0);
+    drop(stream);
+    wait_until("the end", || stranger.ended.load(Ordering::SeqCst) == 1);
 }

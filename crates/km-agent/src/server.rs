@@ -726,6 +726,7 @@ impl Connection {
         if loaded.is_err() {
             // The attempt has closed the token.
             self.shared.state().keys.retain(|key| !is_there(key));
+            self.shared.drop_lost_devices().await;
         }
         self.shared.close_devices().await;
         (loaded.is_ok() && added)
@@ -818,6 +819,8 @@ impl Connection {
         let failed = answer.first() == Some(&wire::FAILURE);
         let mut rest = message.get(1..).unwrap_or_default();
         let subject = wire::string(&mut rest).unwrap_or_default();
+        let caller = Arc::clone(&self.caller);
+        // If the program ends, we hang up, and the other agent takes its question back.
         let help = match kind {
             // Told even while we are locked, or else they would take later
             // requests from another computer for ones from here.
@@ -835,7 +838,10 @@ impl Connection {
                     return answer;
                 }
                 match self.others() {
-                    Some(others) => others.ask_holder(subject, &message).await,
+                    Some(others) => {
+                        let work = others.ask_holder(subject, &message);
+                        caller.unless_gone(work).await.flatten()
+                    }
                     None => None,
                 }
             }
@@ -845,16 +851,26 @@ impl Connection {
             {
                 None
             }
-            // What we cannot hold, such as security keys and PKCS#11 tokens.
-            wire::ADD_IDENTITY
-            | wire::ADD_ID_CONSTRAINED
-            | wire::ADD_SMARTCARD_KEY
-            | wire::ADD_SMARTCARD_KEY_CONSTRAINED
-            | wire::REMOVE_SMARTCARD_KEY
+            wire::ADD_SMARTCARD_KEY | wire::ADD_SMARTCARD_KEY_CONSTRAINED
                 if failed && self.check_control().is_ok() =>
             {
                 match self.others() {
-                    Some(others) => others.ask_any(&message).await,
+                    Some(others) => {
+                        let work = others.hand_over(&message);
+                        caller.unless_gone(work).await.flatten()
+                    }
+                    None => None,
+                }
+            }
+            // What we cannot hold, such as security keys.
+            wire::ADD_IDENTITY | wire::ADD_ID_CONSTRAINED | wire::REMOVE_SMARTCARD_KEY
+                if failed && self.check_control().is_ok() =>
+            {
+                match self.others() {
+                    Some(others) => {
+                        let work = others.ask_any(&message);
+                        caller.unless_gone(work).await.flatten()
+                    }
                     None => None,
                 }
             }
@@ -893,7 +909,10 @@ impl Connection {
             Secret::SecurityKey(key) => {
                 let devices = self.shared.devices.as_ref().ok_or(AgentError::Failure)?;
                 let prompts = self.shared.approver.device_prompts();
-                let signature = devices.sign_with_key(&key, &request, prompts).await;
+                let work = devices.sign_with_key(&key, &request, prompts);
+                // The security key stops blinking when nobody waits any more.
+                let signature = self.caller.unless_gone(work).await;
+                let signature = signature.ok_or(AgentError::Failure)?;
                 return signature.map_err(AgentError::other);
             }
             Secret::Card(key) => {
@@ -905,6 +924,9 @@ impl Connection {
             Secret::Token(key) => {
                 let devices = self.shared.devices.as_ref().ok_or(AgentError::Failure)?;
                 let signature = devices.sign_with_token(&key, &request).await;
+                if signature.is_err() {
+                    self.shared.drop_lost_devices().await;
+                }
                 return signature.map_err(AgentError::other);
             }
         };
@@ -1151,8 +1173,10 @@ impl Session for Connection {
             return Err(AgentError::Failure);
         }
         if let Some(devices) = &self.shared.devices {
-            // If this fails, the token is closed the hard way.
-            let _ = devices.unload(&key).await;
+            // If this fails, all tokens are closed the hard way.
+            if devices.unload(&key).await.is_err() {
+                self.shared.drop_lost_devices().await;
+            }
         }
         self.shared.close_devices().await;
         Ok(())

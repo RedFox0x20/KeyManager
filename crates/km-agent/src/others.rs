@@ -215,6 +215,22 @@ impl Others {
         None
     }
 
+    /// Hands over a message with a PIN. It goes to the first agent that answers at
+    /// all, and only once, since each attempt with a wrong PIN counts.
+    pub async fn hand_over(&mut self, message: &[u8]) -> Option<Message> {
+        for agent in &mut self.agents {
+            // The agent of GnuPG uses no such tokens for SSH.
+            if agent.behind.is_none() && agent.identities(&self.bindings).await.is_some() {
+                // Open, since there was an answer just now.
+                let mut stream = agent.stream.take()?;
+                let answer = exchange(&mut stream, message).await.ok()?;
+                agent.stream = Some(stream);
+                return Some(answer);
+            }
+        }
+        None
+    }
+
     /// Asks one after the other until one of them agrees.
     pub async fn ask_any(&mut self, message: &[u8]) -> Option<Message> {
         for agent in &mut self.agents {
