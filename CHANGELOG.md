@@ -12,6 +12,9 @@ All changes that users can notice. The format is that of
   with the revocation that was made together with the key.
 - A note if somebody whom the owner allowed seems to have revoked an OpenPGP key.
 - Packages contain the licences of all libraries and fonts.
+- `keymanager git setup --undo` ends signing in git.
+- If you sign with SSH, git also checks commits that others signed with OpenPGP.
+- `keymanager agent gnupg setup` brings changed keys to GnuPG, for example with a new end date.
 
 ### Changed
 
@@ -23,6 +26,8 @@ All changes that users can notice. The format is that of
 - After an update, an agent that still runs can ask its questions as before.
 - The Nix flake no longer supports Intel Macs. The `.dmg` still does.
 - The rpm recommends `libglvnd-egl`.
+- `km-gpg -r ADDRESS` accepts only the addresses of a contact. If a second one is refused, add it
+  with `keymanager contacts add NAME --address ADDRESS`.
 
 ### Fixed
 
@@ -32,6 +37,12 @@ All changes that users can notice. The format is that of
 - `keymanager agent run &` no longer stops at a question.
 - `--passphrase-fd` works with sockets.
 - Encrypted swap below LVM is recognised.
+- `git setup` works in an AppImage, or says what is missing.
+- "Allow for git" uses the list of signers that git reads.
+- `km-gpg` and `km-gpgsm` accept pipes as files, and sockets for `--status-fd`.
+- `km-gpgsm` leaves certificates that are not here to `gpgsm`.
+- `keymanager agent gnupg undo` also names the commands for the sockets of systemd.
+- A new passphrase for an OpenPGP key is tried before the old file is replaced.
 
 ### Security
 
@@ -48,8 +59,10 @@ All changes that users can notice. The format is that of
 - For signatures that GnuPG checked, only a name that GnuPG holds for valid is shown.
 - Archives with sparse files are refused, and files are private while they are unpacked.
 - Key files that demand too much work for the check of the passphrase are refused.
-- Temporary folders are private, whatever your defaults are, and Ctrl+C removes them on Linux
-  and macOS.
+- Temporary folders are private, whatever your defaults are, and Ctrl+C removes them.
+- `git setup --repository` no longer changes files that only the configuration of the repository
+  names, and replaces signing programs that it names.
+- `km-gpg` no longer trusts a name on a verified key that is not one of the contact.
 - Windows: private folders are restricted reliably, and programs talk only to an agent that
   belongs to you, the administrators or the system.
 - The library that tells the agent about the locked screen has no known vulnerabilities any more.
