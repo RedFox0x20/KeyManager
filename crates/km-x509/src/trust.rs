@@ -3,6 +3,7 @@
 use crate::ca::CertError;
 use crate::chain::{Authorities, Certificate};
 use crate::manage;
+use crate::path::{Known, Purposes, Search};
 use crate::revocation::Record;
 use crate::store::{PrivatePart, Store};
 use crate::text::one_line;
@@ -155,6 +156,20 @@ impl Trusted {
             records,
             ..Self::default()
         })
+    }
+
+    /// Prepares a search from a certificate to whom the user or the system trusts.
+    pub(crate) fn search<'a>(
+        &'a self,
+        certificate: &'a Certificate,
+        others: &'a [Certificate],
+        purposes: Purposes,
+    ) -> Option<Search<'a>> {
+        let all = Known::all(&self.authorities, Some(TrustedBy::You))
+            .chain(Known::all(&self.system, Some(TrustedBy::System)))
+            .chain(Known::all(&self.issuers, None))
+            .chain(Known::all(others, None));
+        Search::new(certificate.der(), all, &self.distrusted, purposes)
     }
 
     /// Finds out whether a certificate, or one of its issuers, was revoked.

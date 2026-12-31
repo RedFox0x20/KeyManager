@@ -117,7 +117,7 @@ fn limits_on_mail_addresses() {
         Row(
             "mail inside",
             ask(limits.alice(mail("alice@example.org"))),
-            "refused trusted no yes",
+            "trusted trusted no yes",
         ),
         Row(
             "mail outside",
@@ -290,7 +290,7 @@ fn several_certificates_of_one_authority() {
         Row(
             "a trusted authority shares only the name",
             Question::new(&[&first, &good, &top], &[&namesake.root()]),
-            "refused unknown no no",
+            "unknown unknown no no",
         ),
         Row(
             "only one with the same name is known",
