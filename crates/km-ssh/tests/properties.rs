@@ -4,13 +4,12 @@ use km_ssh::config::{Document, Section};
 use proptest::collection::vec;
 use proptest::prelude::*;
 
-/// Lines of all kinds, among them some that OpenSSH would refuse. Only a comment right
-/// behind the equals sign is missing, because `set` joins it with the new value.
+/// Lines of all kinds, among them some that OpenSSH would refuse.
 fn text() -> impl Strategy<Value = String> {
     let line = prop_oneof![
         3 => "Host( web| \"web\"| db| web db| \\*|)( # x)?",
         1 => "Match (all|user me)",
-        4 => "[ \t]{0,3}(User|user|Port|IdentityFile|ProxyCommand)([ \t]([!-<>-~][ -~]{0,11})?|=([!-\"$-~][ -~]{0,11})?| = [ -~]{0,12})",
+        4 => "[ \t]{0,3}(User|user|Port|IdentityFile|ProxyCommand)([ \t]([!-<>-~][ -~]{0,11})?|=([!-~][ -~]{0,11})?| = [ -~]{0,12})",
         1 => " *#[ -~]{0,8}",
         1 => "[ -~\t\u{e4}]{0,12}",
         1 => "",
@@ -25,12 +24,11 @@ fn option() -> impl Strategy<Value = String> {
     "User|PORT|IdentityFile|ProxyCommand|HostName"
 }
 
-/// Leaves out what `set` does not keep as it is: quotes around the whole value, which
-/// mean the same as none, a single quote, and an equals sign at the start.
+/// Leaves out quotes around the whole value, which mean the same as none.
 fn value() -> impl Strategy<Value = String> {
     let is_usable = |value: &str| {
         let is_quoted = value.starts_with('\'') && value.ends_with('\'');
-        !is_quoted && value.matches('\'').count().is_multiple_of(2) && !value.starts_with('=')
+        !is_quoted || value.len() == 1
     };
     "[ -~\u{e4}]{1,12}".prop_filter("not usable", move |value| is_usable(value.trim()))
 }
