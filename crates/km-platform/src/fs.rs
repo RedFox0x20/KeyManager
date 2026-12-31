@@ -4,7 +4,7 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use tempfile::{PathPersistError, TempPath};
+use tempfile::{PathPersistError, TempDir, TempPath};
 
 /// What to do when the target file already exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +55,32 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
         keep_names(folder_of(folder));
     }
     restrict_to_owner(path)
+}
+
+/// Creates an empty folder for temporary files that only the owner can open. It
+/// disappears with the result.
+///
+/// Without this, the user's defaults decide who may look into it.
+///
+/// # Errors
+/// Fails when the folder cannot be created.
+pub fn private_temp_dir(prefix: &str) -> io::Result<TempDir> {
+    private_temp_dir_in(&std::env::temp_dir(), prefix)
+}
+
+/// The same in a folder of the caller's choice, for example to move the files to
+/// their final place on the same disk.
+///
+/// # Errors
+/// Fails when the folder cannot be created.
+pub fn private_temp_dir_in(folder: &Path, prefix: &str) -> io::Result<TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    let dir = builder.tempdir_in(folder)?;
+    restrict_to_owner(dir.path())?;
+    Ok(dir)
 }
 
 /// The folder that contains a file.
@@ -395,6 +421,18 @@ mod tests {
         allow(0o700).unwrap();
         written.unwrap();
         assert_eq!(std::fs::read(folder.join("key")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn temporary_folder_is_private_and_disappears() {
+        let place = tempfile::tempdir().unwrap();
+        let folder = private_temp_dir_in(place.path(), "work-").unwrap();
+        let path = folder.path().to_owned();
+        assert!(path.starts_with(place.path()));
+        assert!(!is_exposed(&path).unwrap());
+        std::fs::write(path.join("key"), "secret").unwrap();
+        drop(folder);
+        assert!(!path.exists());
     }
 
     #[cfg(unix)]
