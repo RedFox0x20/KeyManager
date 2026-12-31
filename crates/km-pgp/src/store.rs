@@ -186,6 +186,13 @@ impl KeyEntry {
         !matches!(self.secret, SecretPart::Missing) || !self.on_card.is_empty()
     }
 
+    /// Whether the secret primary key is on this computer. Without it, names, dates
+    /// and subkeys cannot change here.
+    #[must_use]
+    pub const fn has_primary(&self) -> bool {
+        !matches!(self.secret, SecretPart::Missing) && !self.offline_primary
+    }
+
     /// Whether every secret part that is here needs a passphrase, so that a
     /// copy of the file is useless without it.
     #[must_use]

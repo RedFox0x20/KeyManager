@@ -2,7 +2,7 @@
 
 use crate::messages::{printable, shell_quote};
 use km_core::outdated::Outdated;
-use km_pgp::info::{KeyInfo, now};
+use km_pgp::info::now;
 use km_pgp::store::KeyEntry;
 
 /// The command that creates a key with the same name.
@@ -12,8 +12,10 @@ pub fn new_key(name: &str) -> String {
 }
 
 /// Adds the command that replaces the old part.
-fn with_command(info: &KeyInfo, list: Vec<Outdated>) -> Vec<Outdated> {
-    let command = if info.has_outdated_primary() {
+fn with_command(key: &KeyEntry, list: Vec<Outdated>) -> Vec<Outdated> {
+    let info = &key.info;
+    // Without the primary key, such as with one on a card, nothing can be added.
+    let command = if info.has_outdated_primary() || !key.has_primary() {
         new_key(info.name())
     } else {
         format!("keymanager pgp rotate-encryption {}", info.fingerprint)
@@ -27,7 +29,7 @@ fn with_command(info: &KeyInfo, list: Vec<Outdated>) -> Vec<Outdated> {
 pub fn of_key(key: &KeyEntry) -> Vec<Outdated> {
     let list = key.info.outdated(now());
     if key.has_secret() {
-        with_command(&key.info, list)
+        with_command(key, list)
     } else {
         list
     }
@@ -35,5 +37,5 @@ pub fn of_key(key: &KeyEntry) -> Vec<Outdated> {
 
 /// What is outdated about the parts that the user is using now.
 pub fn of_parts(key: &KeyEntry, parts: &[String]) -> Vec<Outdated> {
-    with_command(&key.info, key.info.outdated_parts(parts))
+    with_command(key, key.info.outdated_parts(parts))
 }

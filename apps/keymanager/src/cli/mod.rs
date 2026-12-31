@@ -418,6 +418,13 @@ fn execute(cli: &Cli) -> Result<Exit> {
     Ok(Exit::Success)
 }
 
+/// Whether there is such a command with these options.
+#[cfg(test)]
+pub fn check_arguments(arguments: &[&str]) -> Result<()> {
+    Cli::try_parse_from(["keymanager"].iter().chain(arguments))?;
+    Ok(())
+}
+
 /// Runs a command line with files in another place, to prepare tests.
 #[cfg(all(test, feature = "gui"))]
 pub fn run_for_test(paths: &Paths, arguments: &[&str]) -> Result<()> {
