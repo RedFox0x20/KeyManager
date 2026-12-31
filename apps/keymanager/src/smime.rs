@@ -600,8 +600,17 @@ pub fn find_signing(paths: &Paths, query: &str) -> Result<Stored> {
     find_suitable(paths, query, |found| keep_signing(paths, found))
 }
 
-/// Drops the certificates that cannot sign now, and also revoked ones if there
-/// is a choice.
+/// Whether a certificate is a renewal of another one.
+fn is_renewal(new: &Certificate, old: &Certificate) -> bool {
+    let time = |one: &Certificate| (one.not_before, one.not_after);
+    new.subject == old.subject
+        && new.issuer == old.issuer
+        && new.emails == old.emails
+        && time(new) > time(old)
+}
+
+/// Drops the certificates that cannot sign now. If there is a choice, also revoked
+/// ones, and those that were renewed and are only here for old messages.
 fn keep_signing(paths: &Paths, mut own: Vec<Stored>) -> Result<Vec<Stored>> {
     own.retain(Stored::can_sign);
     if own.len() > 1 {
@@ -610,6 +619,8 @@ fn keep_signing(paths: &Paths, mut own: Vec<Stored>) -> Result<Vec<Stored>> {
             let state = known.revocation(&own.certificate, &[], now());
             !matches!(state, Revocation::Revoked(_))
         });
+        let all: Vec<_> = own.iter().map(|own| own.certificate.clone()).collect();
+        own.retain(|own| !all.iter().any(|new| is_renewal(new, &own.certificate)));
     }
     Ok(own)
 }

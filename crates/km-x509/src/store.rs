@@ -245,15 +245,27 @@ impl Store {
         existing: Existing,
         chain: &str,
     ) -> Result<(), StoreError> {
-        let directory = self.directory(name)?;
         let mut batch = Batch::default();
+        self.prepare(&mut batch, name, key, existing, chain)?;
+        Ok(batch.commit()?)
+    }
+
+    fn prepare(
+        &self,
+        batch: &mut Batch,
+        name: &str,
+        key: Option<&Zeroizing<String>>,
+        existing: Existing,
+        chain: &str,
+    ) -> Result<(), StoreError> {
+        let directory = self.directory(name)?;
         batch.create_dir(&directory, None)?;
         if let Some(key) = key {
             batch.write(&directory.join(KEY), key.as_bytes(), existing, None)?;
         }
         let certificate = directory.join(CERTIFICATE);
         batch.write(&certificate, chain.as_bytes(), Existing::Replace, None)?;
-        Ok(batch.commit()?)
+        Ok(())
     }
 
     /// Removes a new file after the rest could not be stored. Otherwise a key
@@ -298,6 +310,43 @@ impl Store {
         self.get(name)?;
         let key = encrypt_key(key, passphrase)?;
         self.write_together(name, Some(&key), Existing::Replace, chain)
+    }
+
+    /// Like [`Self::replace`], but keeps the old key and its certificate under a similar
+    /// name, which is returned. The old key keeps its passphrase.
+    ///
+    /// # Errors
+    /// Fails as [`Self::replace`] does. Nothing is changed then.
+    pub fn replace_and_keep(
+        &self,
+        name: &str,
+        key: &[u8],
+        passphrase: Option<&SecretString>,
+        chain: &str,
+    ) -> Result<String, StoreError> {
+        let _lock = self.lock()?;
+        let old = self.get(name)?;
+        let old_key = self.read(name, KEY)?.map(Zeroizing::new);
+        let old_key = old_key.ok_or_else(|| StoreError::NoPrivateKey(name.to_owned()))?;
+        // Leaves room for the rest, as names have a limit.
+        let start: String = name.chars().take(90).collect();
+        let kept = std::iter::once(format!("{start}-old"))
+            .chain((2..100).map(|number| format!("{start}-old-{number}")))
+            .find(|kept| self.check_free(kept).is_ok())
+            .ok_or_else(|| StoreError::NameTaken(format!("{start}-old")))?;
+        let key = encrypt_key(key, passphrase)?;
+        let mut batch = Batch::default();
+        // First, so that the old key is never missing.
+        self.prepare(
+            &mut batch,
+            &kept,
+            Some(&old_key),
+            Existing::Keep,
+            &old.chain,
+        )?;
+        self.prepare(&mut batch, name, Some(&key), Existing::Replace, chain)?;
+        batch.commit()?;
+        Ok(kept)
     }
 
     /// Reads one of the files kept with a certificate, if it exists.

@@ -496,3 +496,92 @@ fn an_order_that_cannot_be_read_is_a_failure() {
     assert_eq!((code, &rows[0]["result"]), (1, &"failed".into()), "{rows}");
     assert_eq!(home.code("acme renew plain"), Some(1));
 }
+
+#[test]
+fn a_certificate_is_renewed_by_our_own_authority() {
+    let home = Home::with_authorities();
+    home.ok(
+        "issue web --issuer ca --for www.example.org --for 192.0.2.7 --organization Firm \
+         --country DE --usage server --usage client --algorithm ecdsa-p384 --expires 30d \
+         --crl-url http://a.example/crl --passphrase-file pw",
+    );
+    let old = home.json("show web")["certificate"].take();
+    let keep = |renewed: &Value, changed: &[&str]| {
+        for part in ["subject", "names", "usages", "revocation_lists", "issuer"] {
+            let same = renewed[part] == old[part];
+            assert_eq!(same, !changed.contains(&part), "{part}: {renewed}");
+        }
+        assert_eq!(renewed["key"]["name"], "ECDSA P-384");
+    };
+    assert_eq!(
+        home.code("issue web --issuer ca --for a.example --no-passphrase"),
+        Some(1)
+    );
+    // Nobody is there to choose a passphrase.
+    assert_eq!(home.code("issue web --replace"), Some(5));
+    assert_eq!(home.json("show web")["certificate"], old);
+    let shown = home.json("issue web --replace --no-passphrase");
+    assert_eq!(shown["private_key"], "unencrypted");
+    let new = &shown["certificate"];
+    keep(new, &[]);
+    assert_ne!(new["serial"], old["serial"]);
+    assert!(new["not_after"].as_u64() > old["not_after"].as_u64());
+    assert_eq!(
+        home.code("verify --stored web --for www.example.org"),
+        Some(0)
+    );
+
+    let replace = "issue web --replace --no-passphrase --for shop.example.org";
+    let shown = home.json(replace);
+    keep(&shown["certificate"], &["subject", "names"]);
+    let subject = shown["certificate"]["subject"].as_str().unwrap();
+    assert!(subject.contains("Firm") && subject.contains("shop.example.org"));
+    assert_eq!(home.json("list").as_array().unwrap().len(), 3);
+
+    // Without its old key, nobody could open old messages.
+    home.ok("issue me --issuer ca --for me@example.org --usage email --no-passphrase --expires 9d");
+    let old_key = home.ok("export me --key");
+    let output = home.run("issue me --replace --passphrase-file pw");
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(messages.contains("stored as me-old"), "{messages}");
+    assert_eq!(home.ok("export me-old --key"), old_key);
+    assert_eq!(home.json("show me")["private_key"], "encrypted");
+    home.0.write("letter", "Dear Bob\n");
+    let sign = "smime sign letter --certificate me@example.org --passphrase-file pw";
+    let mut command = isolated(env!("CARGO_BIN_EXE_keymanager"), home.0.path());
+    let output = command.args(sign.split(' ')).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn only_our_own_certificates_can_be_replaced() {
+    let home = Home::with_authorities();
+    home.ok("request waiting --for a.example --no-passphrase");
+    home.ok("self-signed alone --for a.example --no-passphrase");
+    home.ok(WEB);
+    home.0.write("web.pem", home.ok("export web"));
+    home.ok("import copy web.pem");
+    let refuses = |name: &str, words: &str| {
+        let output = home.run(&format!("issue {name} --replace --no-passphrase"));
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let text = String::from_utf8(output.stderr).unwrap();
+        assert!(text.contains(words), "{name}: {text}");
+    };
+    refuses("ca", "it is an authority");
+    refuses("waiting", "waits for its certificate");
+    refuses("copy", "private key is not here");
+    refuses("alone", "--issuer");
+    refuses("missing", "no certificate named");
+    home.ok("issue alone --replace --issuer ca --no-passphrase");
+    assert_eq!(home.code("verify --stored alone"), Some(0));
+    assert_eq!(
+        home.code("issue web --for a.example --no-passphrase"),
+        Some(2)
+    );
+    std::fs::write(
+        home.0.path().join("data/certificates/web/acme.json"),
+        "damaged",
+    )
+    .unwrap();
+    refuses("web", "acme renew");
+}

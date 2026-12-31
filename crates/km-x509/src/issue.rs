@@ -131,6 +131,54 @@ impl Template {
         Ok(())
     }
 
+    /// Takes over what a certificate (DER) says, for another one that replaces it.
+    ///
+    /// # Errors
+    /// Fails when it cannot be read, or has names or purposes that a new one would
+    /// lose.
+    pub fn from_certificate(certificate: &[u8], not_after: u64) -> Result<Self, CertError> {
+        let info = inspect::certificate(certificate)?;
+        let parsed = parse(certificate)?;
+        let first = |mut parts: Vec<&str>| {
+            parts.truncate(1);
+            parts.pop().unwrap_or_default().to_owned()
+        };
+        let subject = parsed.subject();
+        let organization = subject.iter_organization().filter_map(|a| a.as_str().ok());
+        let country = subject.iter_country().filter_map(|a| a.as_str().ok());
+        let mut usages = Vec::new();
+        let unreadable = |_| CertError::Unreadable("certificate".to_owned());
+        if let Some(found) = parsed.extended_key_usage().map_err(unreadable)? {
+            let found = found.value;
+            let is_other = found.any || found.time_stamping || found.ocsp_signing;
+            if is_other || !found.other.is_empty() {
+                return Err(CertError::OtherPurpose);
+            }
+            let all = [
+                (found.server_auth, Usage::Server),
+                (found.client_auth, Usage::Client),
+                (found.email_protection, Usage::Email),
+                (found.code_signing, Usage::CodeSigning),
+            ];
+            usages.extend(
+                all.into_iter()
+                    .filter_map(|(set, usage)| set.then_some(usage)),
+            );
+        }
+        let names = info.names.iter().map(|name| Ok(name.parse()?));
+        Ok(Self {
+            subject: Subject {
+                common_name: info.common_name.unwrap_or_default(),
+                organization: first(organization.collect()),
+                country: first(country.collect()),
+            },
+            names: names.collect::<Result<_, CertError>>()?,
+            usages,
+            not_after,
+            revocation_list: info.revocation_lists.into_iter().next(),
+        })
+    }
+
     fn params(&self, key: &SignatureAlgorithm) -> Result<CertificateParams, CertError> {
         self.check()?;
         let mut subject = self.subject.clone();

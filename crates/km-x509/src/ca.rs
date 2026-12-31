@@ -92,6 +92,17 @@ pub enum CertError {
     /// The sender of a request does not hold the key.
     #[error("the signature of the request is wrong, so it may have been changed")]
     RequestSignature,
+    /// The old certificate is for something that we do not issue.
+    #[error("the old certificate has purposes that a new one from here cannot have")]
+    OtherPurpose,
+    /// The stored entry cannot be given a new key.
+    #[error("`{name}` cannot be replaced: {reason}")]
+    NotReplaceable {
+        /// Where it is stored.
+        name: String,
+        /// Why not, and what to do instead.
+        reason: &'static str,
+    },
     /// None of our authorities issued it.
     #[error("no authority here issued this certificate")]
     NotIssuedHere,
