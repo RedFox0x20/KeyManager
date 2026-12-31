@@ -19,11 +19,14 @@ use aws_lc_rs::signature::{
 };
 use km_core::outdated::Outdated;
 use std::collections::HashMap;
+use x509_parser::asn1_rs::{Any, Class, FromDer, Oid, Tag, oid};
 use x509_parser::certificate::X509Certificate;
-use x509_parser::extensions::{IssuingDistributionPoint, ParsedExtension};
+use x509_parser::extensions::{DistributionPointName, ParsedExtension};
 use x509_parser::parse_x509_crl;
 use x509_parser::revocation_list::CertificateRevocationList;
 use x509_parser::x509::{AlgorithmIdentifier, SubjectPublicKeyInfo};
+
+const DISTRIBUTION_POINT: Oid<'static> = oid!(2.5.29.28);
 
 /// Why a signature was not accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -408,8 +411,17 @@ fn scope(list: &CertificateRevocationList, certificate: &X509Certificate) -> Sco
     let mut scope = Scope::All;
     for extension in list.extensions() {
         match extension.parsed_extension() {
-            ParsedExtension::IssuingDistributionPoint(point) => {
-                scope = point_scope(point, certificate);
+            point if extension.oid == DISTRIBUTION_POINT => {
+                let Some(limits) = list_limits(extension.value) else {
+                    return Scope::Unknown;
+                };
+                let name = match point {
+                    ParsedExtension::IssuingDistributionPoint(point) => {
+                        point.distribution_point.as_ref()
+                    }
+                    _ => None,
+                };
+                scope = point_scope(limits, name, certificate);
             }
             _ if extension.critical => return Scope::Unknown,
             _ => {}
@@ -418,21 +430,56 @@ fn scope(list: &CertificateRevocationList, certificate: &X509Certificate) -> Sco
     scope
 }
 
-fn point_scope(point: &IssuingDistributionPoint, certificate: &X509Certificate) -> Scope {
-    if point.indirect_crl || point.only_contains_attribute_certs {
+/// Which fields of an issuing distribution point limit the list, in the order of the
+/// standard. Nothing if there is one that is not known.
+///
+/// The usual library stops without an error at the first one that it cannot read, and
+/// the others would seem to be missing.
+fn list_limits(extension: &[u8]) -> Option<[bool; 6]> {
+    let Ok(([], point)) = Any::from_der(extension) else {
+        return None;
+    };
+    let mut fields = [None; 6];
+    let mut rest = point.data;
+    while !rest.is_empty() {
+        let (more, field) = Any::from_der(rest).ok()?;
+        let place = usize::try_from(field.tag().0).ok()?;
+        if field.class() != Class::ContextSpecific
+            || fields.get_mut(place)?.replace(field.data).is_some()
+        {
+            return None;
+        }
+        rest = more;
+    }
+    // Some write down that a limit does not apply, instead of leaving it out.
+    let is_set = |field: Option<&[u8]>| field.is_some_and(|value| value != [0]);
+    (point.tag() == Tag::Sequence).then(|| fields.map(is_set))
+}
+
+/// `published` is where the list can be found, if that can be read.
+fn point_scope(
+    limits: [bool; 6],
+    published: Option<&DistributionPointName>,
+    certificate: &X509Certificate,
+) -> Scope {
+    let [
+        has_name,
+        only_users,
+        only_authorities,
+        some_reasons,
+        is_indirect,
+        only_attributes,
+    ] = limits;
+    if is_indirect || only_attributes {
         return Scope::Unknown;
     }
     let other_kind = if certificate.is_ca() {
-        point.only_contains_user_certs
+        only_users
     } else {
-        point.only_contains_ca_certs
+        only_authorities
     };
-    let published: Vec<_> = point
-        .distribution_point
-        .iter()
-        .flat_map(addresses)
-        .collect();
-    let elsewhere = point.distribution_point.is_some() && {
+    let published: Vec<_> = published.into_iter().flat_map(addresses).collect();
+    let elsewhere = has_name && {
         let own = certificate.iter_extensions().filter_map(|extension| {
             match extension.parsed_extension() {
                 ParsedExtension::CRLDistributionPoints(points) => Some(points.iter()),
@@ -444,7 +491,7 @@ fn point_scope(point: &IssuingDistributionPoint, certificate: &X509Certificate) 
             .filter_map(|point| point.distribution_point.as_ref());
         !own.flat_map(addresses).any(|own| published.contains(&own))
     };
-    if other_kind || elsewhere || point.only_some_reasons.is_some() {
+    if other_kind || elsewhere || some_reasons {
         Scope::Part
     } else {
         Scope::All

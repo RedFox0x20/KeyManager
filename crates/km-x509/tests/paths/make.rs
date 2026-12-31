@@ -161,7 +161,7 @@ fn serial(der: &[u8]) -> &[u8] {
     split(split(tbs).1).0
 }
 
-/// Changes the signed fields of a certificate, and signs it again.
+/// Changes the signed fields of a certificate or a list, and signs it again.
 pub fn forge(der: &[u8], signer: &KeyPair, change: impl FnOnce(&mut Vec<Der>)) -> Der {
     let (certificate, _) = split(der);
     let mut contents = fields(split(certificate).0);
@@ -179,6 +179,20 @@ pub fn forge(der: &[u8], signer: &KeyPair, change: impl FnOnce(&mut Vec<Der>)) -
 pub fn version_1(der: &[u8], signer: &KeyPair) -> Der {
     forge(der, signer, |fields| {
         fields.retain(|field| !matches!(field[0], 0xa0 | 0xa3));
+    })
+}
+
+/// Limits a revocation list with the fields of an issuing distribution point, and
+/// signs it again.
+pub fn scoped(list: &[u8], signer: &KeyPair, limits: &[u8]) -> Der {
+    let point = tlv(4, &tlv(0x30, limits));
+    let point = tlv(
+        0x30,
+        &[b"\x06\x03\x55\x1d\x1c\x01\x01\xff", &point[..]].concat(),
+    );
+    forge(list, signer, |fields| {
+        fields.retain(|field| field[0] != 0xa0);
+        fields.push(tlv(0xa0, &tlv(0x30, &point)));
     })
 }
 
