@@ -12,7 +12,7 @@ use crate::gui::commands::{Intent, Request};
 use crate::gui::widgets::{card, columns, page_header, scroll_to_card};
 pub use authorities::{TrustQuestion, stop_trusting};
 use egui::Ui;
-pub use fields::{CertificateField, CertificateList, WeakChoice, warning};
+pub use fields::{CertificateField, CertificateList, MoreFiles, WeakChoice, warning};
 
 const OPEN: &str = "Open or check";
 const TIMESTAMPS: &str = "Prove when a file existed";

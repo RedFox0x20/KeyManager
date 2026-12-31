@@ -158,6 +158,17 @@ impl Content {
     }
 }
 
+/// A certificate that one of the user's authorities issued.
+#[derive(Clone)]
+pub struct OwnIssue {
+    /// What to call it.
+    pub name: String,
+    /// The certificate as text.
+    pub chain: String,
+    /// The name of the authority.
+    pub authority: String,
+}
+
 /// Renews a certificate with the authority that issued it.
 pub struct RenewForm {
     name: String,
@@ -325,11 +336,11 @@ impl Dialog {
         }
     }
 
-    pub fn revoke(stored: &Stored, authority: &Stored) -> Self {
+    pub fn revoke(certificate: OwnIssue, authority: &Stored) -> Self {
         Self::Revoke {
-            name: stored.entry.name.clone(),
-            chain: stored.entry.chain.clone(),
-            authority: authority.entry.name.clone(),
+            name: certificate.name,
+            chain: certificate.chain,
+            authority: certificate.authority,
             reason: Reason::default(),
             days: DEFAULT_LIST_DAYS.to_string(),
             unlock: Unlock::new(authority),

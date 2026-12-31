@@ -24,8 +24,8 @@ use crate::smime::{authorities, certificate_check, needs_trust, system_authoriti
 use anyhow::{Context as _, Result};
 use egui::{Grid, RichText, Ui};
 use egui_phosphor::regular as icon;
-use examine::Examine;
-use forms::{Dialog, Purpose};
+use examine::{Examine, Wish};
+use forms::{Dialog, OwnIssue, Purpose};
 use km_core::algorithm::CertAlgorithm;
 use km_platform::paths::Paths;
 use km_x509::chain::Certificate;
@@ -227,8 +227,16 @@ impl Certificates {
         } else {
             self.list.show_state(ui);
         }
-        if let Some(root) = self.examine.show(ui, shared, &places) {
-            self.question.ask(root);
+        match self.examine.show(ui, shared, &places) {
+            Some(Wish::Trust(root)) => self.question.ask(root),
+            Some(Wish::Revoke(certificate)) => {
+                let is_issuer = |other: &&Stored| other.entry.name == certificate.authority;
+                match all.iter().find(is_issuer) {
+                    Some(authority) => self.dialogs.open(Dialog::revoke(certificate, authority)),
+                    None => shared.notices.error(NEW_AUTHORITY),
+                }
+            }
+            None => {}
         }
         if let Some(work) = self.question.show(ui, &places.paths) {
             self.dialogs.run(work);
@@ -604,17 +612,25 @@ fn is_replaceable(stored: &Stored, all: &[Stored]) -> bool {
         && is_issued_here(stored, all)
 }
 
+const NEW_AUTHORITY: &str = "The authority is new. Press Refresh";
+
 /// Finds the authority that signed a certificate (DER). Others can have the same name.
 fn issuer_of<'a>(der: &[u8], all: &'a [Stored], store: &Store) -> Result<&'a Stored> {
     let name = manage::issuer_of(store, der)?;
     let authority = all.iter().find(|other| other.entry.name == name);
-    authority.context("The authority is new. Press Refresh")
+    authority.context(NEW_AUTHORITY)
 }
 
 /// Starts to revoke a certificate with the authority that signed it.
 fn revoke(stored: &Stored, all: &[Stored], store: &Store) -> Result<Dialog> {
     let der = inspect::read_certificates(stored.entry.chain.as_bytes())?.swap_remove(0);
-    Ok(Dialog::revoke(stored, issuer_of(&der, all, store)?))
+    let authority = issuer_of(&der, all, store)?;
+    let certificate = OwnIssue {
+        name: stored.entry.name.clone(),
+        chain: stored.entry.chain.clone(),
+        authority: authority.entry.name.clone(),
+    };
+    Ok(Dialog::revoke(certificate, authority))
 }
 
 /// Starts to renew a certificate with the authority that signed it. `usual` is the kind

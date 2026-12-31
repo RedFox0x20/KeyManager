@@ -13,6 +13,7 @@ use km_testkit::{Sandbox, have_tools};
 use km_x509::chain::Certificate;
 use km_x509::issue::{Issuer, Subject, Template, Usage, now, root};
 use km_x509::manage::{self, NewKey, Stored};
+use km_x509::revocation::Reason;
 use km_x509::store::{KEY, PrivatePart, Store};
 
 struct Window {
@@ -324,6 +325,59 @@ fn pasted_certificate_is_shown_and_checked() {
     assert!(window.shows("ECDSA P-256"));
     // The result is not about the new name.
     window.fill("Has to be valid for", "c.org");
+    assert!(!window.shows("Trusted by you."));
+    window.press("Inspect");
+    window.wait_for_label("NOT valid.");
+}
+
+#[test]
+fn inspected_certificate_can_be_revoked() {
+    let sandbox = Sandbox::new();
+    let store = Store::new(Paths::below(sandbox.path()).certificates());
+    let issuer = authority(&store);
+    let made = manage::create_certificate(&store, &key("web"), Some(&issuer), &template("b.org"));
+    let chain = made.unwrap().chain;
+    // Only the person who got it still has it.
+    store.delete("web").unwrap();
+    let mut window = Window::new(&sandbox);
+    window.wait_for_entry("root");
+    window.inspect();
+    window.fill("Certificate to inspect", &chain);
+    window.press("Inspect");
+    window.wait_for_label("Your authority root issued this certificate.");
+    window.press("Revoke");
+    window.wait_for_label("This cannot be undone.");
+    window.press("Revoke");
+    window.wait_for_label("Export the new revocation list of root.");
+    window.press("Inspect");
+    window.wait_for_label("NOT valid.");
+    assert!(!window.shows("Your authority root issued this certificate."));
+}
+
+#[test]
+fn inspected_certificate_is_checked_with_given_files() {
+    let theirs = Sandbox::new();
+    let store = Store::new(theirs.path().join("store"));
+    let issuer = authority(&store);
+    let made = manage::create_certificate(&store, &key("web"), Some(&issuer), &template("b.org"));
+    let chain = made.unwrap().chain;
+    theirs.write("root.pem", store.get("root").unwrap().chain);
+    let der = km_x509::inspect::read_certificates(chain.as_bytes()).unwrap();
+    let list = manage::revoke(&store, &issuer, &der[0], Reason::KeyCompromise, 30).unwrap();
+    theirs.write("list.crl", list);
+    let file = |name: &str| theirs.path().join(name).display().to_string();
+
+    let sandbox = Sandbox::new();
+    let mut window = Window::new(&sandbox);
+    window.inspect();
+    window.fill("Certificate to inspect", &chain);
+    window.choose("More to check with");
+    window.fill("Certificate of an authority to trust", &file("root.pem"));
+    window.press("Inspect");
+    window.wait_for_label("Trusted by you.");
+    // Somebody else's authority cannot revoke it here.
+    assert!(!window.shows("Your authority"));
+    window.fill("Revocation list", &file("list.crl"));
     assert!(!window.shows("Trusted by you."));
     window.press("Inspect");
     window.wait_for_label("NOT valid.");
