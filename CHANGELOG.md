@@ -106,6 +106,7 @@ All changes that users can notice. The format is that of
 - Encrypted swap below LVM is recognised, and so are swap files on most encrypted file systems.
 - Windows: `agent start` and `agent env` print a command for PowerShell, and a copy of the program
   with its own `KEYMANAGER_HOME` has an agent of its own.
+- A folder with a very long path is named as the reason why the agent does not start there.
 - Window: it no longer offers to take dropped files on Wayland, where that does not work.
 - `git setup` works in an AppImage, or says what is missing.
 - "Allow for git" uses the list of signers that git reads.

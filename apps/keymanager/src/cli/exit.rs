@@ -86,7 +86,9 @@ fn agent(error: &(dyn Error + 'static)) -> Option<Exit> {
         return Some(Exit::Unreachable);
     }
     match error.downcast_ref()? {
-        ClientError::NotRunning | ClientError::Connection(_) => Some(Exit::Unreachable),
+        ClientError::NotRunning | ClientError::Connection(_) | ClientError::TooLong(_) => {
+            Some(Exit::Unreachable)
+        }
         ClientError::WrongSecret(_) => Some(Exit::Passphrase),
         _ => None,
     }

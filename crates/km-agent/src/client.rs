@@ -10,7 +10,7 @@ use ssh_key::{LineEnding, PrivateKey};
 use std::io;
 #[cfg(unix)]
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -41,6 +41,12 @@ pub enum ClientError {
     /// The connection failed.
     #[error("cannot talk to the agent: {0}")]
     Connection(String),
+    /// The system allows only about 100 characters for the path of a socket.
+    #[error(
+        "the agent cannot use {0}, because this path is too long; choose a shorter folder for \
+         KEYMANAGER_HOME"
+    )]
+    TooLong(PathBuf),
     /// The key cannot be sent.
     #[error("SSH key error: {0}")]
     Key(#[from] ssh_key::Error),
@@ -151,6 +157,9 @@ impl Client {
                 ) =>
             {
                 Err(ClientError::NotRunning)
+            }
+            Err(error) if cfg!(unix) && error.kind() == io::ErrorKind::InvalidInput => {
+                Err(ClientError::TooLong(socket.to_owned()))
             }
             Err(error) => Err(error.into()),
         }
@@ -447,5 +456,20 @@ impl Client {
             Ok(answer) if answer.first() == Some(&wire::SUCCESS) => Ok(()),
             _ => Err(ClientError::Lock),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn too_long_path_is_explained() {
+        let socket = Path::new("/tmp").join("a".repeat(120));
+        let refused = Client::connect(&socket).err();
+        assert!(
+            matches!(refused, Some(ClientError::TooLong(_))),
+            "{refused:?}"
+        );
     }
 }
