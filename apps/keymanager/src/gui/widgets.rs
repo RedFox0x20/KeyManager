@@ -668,12 +668,17 @@ pub fn diff_lines(ui: &mut Ui, old: &str, new: &str) {
         .to_string();
     for line in diff.lines() {
         let text = RichText::new(line).monospace();
-        ui.label(match line.as_bytes().first() {
-            Some(b'+') => text.color(ui.visuals().hyperlink_color),
-            Some(b'-') => text.color(ui.visuals().error_fg_color),
-            _ => text.weak(),
-        });
+        ui.label(text.color(diff_color(line, ui.visuals())));
     }
+}
+
+fn diff_color(line: &str, visuals: &egui::Visuals) -> egui::Color32 {
+    let tone = match line.as_bytes().first() {
+        Some(b'+') => Tone::Good,
+        Some(b'-') => Tone::Error,
+        _ => Tone::Neutral,
+    };
+    theme::tone_colors(tone, visuals).0
 }
 
 /// Cancel button and main button at the end of a dialog. Returns whether each was used.
@@ -928,5 +933,19 @@ mod tests {
         harness.key_press(egui::Key::Escape);
         harness.run();
         assert_eq!(harness.state().dismissed, 1);
+    }
+
+    #[test]
+    fn changes_of_a_text_are_readable_in_both_themes() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, &km_core::settings::Appearance::default());
+        for dark in [true, false] {
+            let style = ctx.style_of(egui::Theme::from_dark_mode(dark));
+            for line in ["+ new", "- old", " same", "@@ -1 +1 @@"] {
+                let color = diff_color(line, &style.visuals);
+                let contrast = theme::contrast_in_theme(color, dark);
+                assert!(contrast >= 4.5, "{line}, dark: {dark}: {contrast}");
+            }
+        }
     }
 }
