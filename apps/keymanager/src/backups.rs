@@ -272,7 +272,7 @@ pub fn passphrase_page(passphrase: &SecretString) -> Page {
 }
 
 /// A secret key to put on paper.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaperKey {
     Ssh(String),
     /// Fingerprint, or a part of the name.
