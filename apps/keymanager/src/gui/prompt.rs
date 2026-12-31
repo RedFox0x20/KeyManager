@@ -111,16 +111,13 @@ fn facts(ui: &mut Ui, facts: &[(&'static str, String)]) {
 
 /// What the question is about, up to where the user answers.
 fn introduction(ui: &mut Ui, words: &Wording) {
-    let (headline, action) = words.headline();
     ui.horizontal(|ui| {
         badge(ui, words.subject);
-        ui.add(egui::Label::new(RichText::new(headline).heading()).wrap());
+        ui.add(egui::Label::new(RichText::new(&words.title).heading()).wrap());
     });
-    if let Some(action) = action {
-        let size = ui.style().text_styles[&TextStyle::Body].size * 1.15;
-        let action = RichText::new(action).family(theme::heading_family());
-        ui.label(action.size(size));
-    }
+    let size = ui.style().text_styles[&TextStyle::Body].size * 1.15;
+    let action = RichText::new(&words.action).family(theme::heading_family());
+    ui.label(action.size(size));
     if !words.facts.is_empty() {
         ui.add_space(4.0);
         // Keeps the narrow lines from affecting what follows.
@@ -256,7 +253,7 @@ impl Dialog {
         match &self.prompt {
             Prompt::Approve(_) => ask_approval(ui, &words),
             Prompt::Touch(_) | Prompt::TouchCard(_) => ask_touch(ui, &words),
-            Prompt::Passphrase { .. }
+            Prompt::Passphrase(_)
             | Prompt::CardPin { .. }
             | Prompt::Unlock { .. }
             | Prompt::Pin(_) => ask_secret(ui, &mut self.passphrase, &mut self.focused, &words),
@@ -349,6 +346,7 @@ pub fn run(paths: &Paths, prompt: Prompt) -> Result<Option<Answer>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prompt::KeyUse;
     use km_agent::policy::{CardPin, KeyKind, Purpose, Request};
     use km_core::settings::Density;
 
@@ -379,6 +377,12 @@ mod tests {
             name: "0006:12345678".to_owned(),
             tries: 2,
         };
+        let key_use = |subject| KeyUse {
+            subject,
+            name: key.clone(),
+            fingerprint: "A".repeat(40),
+            purpose: Purpose::OpenPgp,
+        };
         let on_card = Request {
             card: Some(card.clone()),
             ..request(&key)
@@ -389,12 +393,12 @@ mod tests {
                 wrong: true,
             },
             Prompt::TouchCard(key.clone()),
-            Prompt::CardPin { key, card },
-            approval("somebody@example.org"),
-            Prompt::Passphrase {
-                subject: Subject::OpenPgp,
-                key: "somebody@example.org".to_owned(),
+            Prompt::CardPin {
+                key: key_use(Subject::Card),
+                card,
             },
+            approval("somebody@example.org"),
+            Prompt::Passphrase(key_use(Subject::OpenPgp)),
             Prompt::Unlock {
                 request: request("somebody@example.org"),
                 wrong: true,

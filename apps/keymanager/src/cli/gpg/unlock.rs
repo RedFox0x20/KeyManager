@@ -4,7 +4,7 @@
 use crate::agent_keys::{self, Asking};
 use crate::agent_process;
 use crate::cards::{self, OnCard};
-use crate::prompt::{self, Subject};
+use crate::prompt::{self, KeyUse, Subject};
 use anyhow::{Result, bail};
 use km_agent::client::{Client, ClientError, HeldKey};
 use km_agent::policy::{CardPin, Policy, Purpose};
@@ -118,6 +118,16 @@ fn start_agent(paths: &Paths) -> Result<Client> {
     Ok(Client::connect(&paths.agent_socket())?)
 }
 
+/// What to tell the user about a key and its use.
+fn key_use(subject: Subject, key: &KeyEntry, purpose: &Purpose) -> KeyUse {
+    KeyUse {
+        subject,
+        name: key.info.name().to_owned(),
+        fingerprint: key.info.fingerprint.clone(),
+        purpose: purpose.clone(),
+    }
+}
+
 /// Unlocks a key in this process.
 fn unlock<T>(
     key: &KeyEntry,
@@ -133,7 +143,11 @@ fn unlock<T>(
             "the key needs a passphrase, and --batch forbids to ask for it; add the key to the \
              agent first with `keymanager agent add`"
         ),
-        SecretPart::Encrypted => Some(prompt::passphrase(Subject::OpenPgp, key.info.name())?),
+        SecretPart::Encrypted => Some(prompt::passphrase(key_use(
+            Subject::OpenPgp,
+            key,
+            &purpose,
+        ))?),
         SecretPart::Missing | SecretPart::Unencrypted => None,
     };
     let opened = open(secret, passphrase.as_ref())?;
@@ -171,7 +185,7 @@ fn use_card<T>(
         name: place.card.clone(),
         tries: tries_left(&*cards::source()?, &place.card)?,
     };
-    let pin = Pin::new(prompt::pin(key.info.name(), &card)?);
+    let pin = Pin::new(prompt::pin(key_use(Subject::Card, key, &purpose), &card)?);
     let touch_now: TouchNow = Arc::new(|| prompt::notice("Touch the card now if it blinks."));
     let done = work(&KeyStore::new(paths.openpgp()), &pin, touch_now)?;
     holder.keep(key, &pin.text, Some(&place.card), purpose, paths);

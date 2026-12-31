@@ -117,7 +117,9 @@ fn prompt_is_drawn_in_its_own_size() {
     let file = home.path().join("prompt.png");
     let mut command = isolated(home.path());
     command.args(["agent", "ask", "--render"]).arg(&file);
-    command.write_stdin(r#"{"Passphrase":{"subject":"Ssh","key":"somebody"}}"#);
+    command.write_stdin(
+        r#"{"Passphrase":{"subject":"OpenPgp","name":"somebody","fingerprint":"AB","purpose":"open-pgp"}}"#,
+    );
     command.assert().success();
     let picture = std::fs::read(file).unwrap();
     // The width comes first in the header, after 16 bytes.
