@@ -68,7 +68,8 @@ struct StatusRow<'a> {
 struct ChangeRow<'a> {
     option: &'a str,
     old: Option<&'a str>,
-    new: &'a str,
+    /// Missing if the option is removed.
+    new: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -115,7 +116,7 @@ fn setup(plan: &Plan, scope: &Scope, save: bool, nix: bool, cx: &Context) -> Res
             .map(|change| ChangeRow {
                 option: change.name,
                 old: change.old.as_deref(),
-                new: &change.new,
+                new: change.new.as_deref(),
             })
             .collect(),
         allowed_signer: plan.signer.as_ref().map(|(_, line)| line.as_str()),

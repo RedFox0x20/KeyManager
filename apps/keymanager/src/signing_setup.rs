@@ -40,7 +40,10 @@ pub fn program_warning(plan: &Plan) -> Option<String> {
     ]
     .into_iter()
     .find(|(option, _)| {
-        let is_copy = |c: &git::Change| c.name == *option && c.new.starts_with("/nix/store/");
+        let is_copy = |c: &git::Change| {
+            let new = c.new.as_deref();
+            c.name == *option && new.is_some_and(|new| new.starts_with("/nix/store/"))
+        };
         plan.changes.iter().any(is_copy)
     })?;
     Some(format!(
@@ -87,7 +90,7 @@ pub fn plan_ssh(paths: &Paths, scope: &Scope, name: &str) -> Result<Plan> {
         public_key: key.public_key,
     };
     let signers = allowed_signers_file(paths);
-    Ok(git(paths).plan(scope, &key, GPG_PROGRAM, &signers)?)
+    Ok(git(paths).plan(scope, &key, None, &signers)?)
 }
 
 /// Plans to sign with one of the application's OpenPGP keys.
@@ -99,7 +102,7 @@ pub fn plan_pgp(paths: &Paths, scope: &Scope, query: &str) -> Result<Plan> {
     }
     let key = git::Key::OpenPgp(key.info.fingerprint);
     let signers = allowed_signers_file(paths);
-    Ok(git(paths).plan(scope, &key, &signing_program(GPG_PROGRAM)?, &signers)?)
+    Ok(git(paths).plan(scope, &key, Some(&signing_program(GPG_PROGRAM)?), &signers)?)
 }
 
 /// Plans to sign with one of the stored certificates.
@@ -112,7 +115,12 @@ pub fn plan_certificate(paths: &Paths, scope: &Scope, query: &str) -> Result<Pla
     crate::smime::check_revoked(paths, &crate::smime::find(paths, &own.name)?)?;
     let key = git::Key::Certificate(own.name);
     let signers = allowed_signers_file(paths);
-    Ok(git(paths).plan(scope, &key, &signing_program(GPGSM_PROGRAM)?, &signers)?)
+    Ok(git(paths).plan(
+        scope,
+        &key,
+        Some(&signing_program(GPGSM_PROGRAM)?),
+        &signers,
+    )?)
 }
 
 /// Names another agent whose keys ours offers as well.

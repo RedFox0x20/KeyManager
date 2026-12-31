@@ -278,12 +278,30 @@ fn setup_with_an_ssh_key_changes_nothing_before_it_is_saved() {
     home.ok("git setup --ssh-key id --save");
     home.ok("git test");
     let list = std::fs::read_to_string(&signers).unwrap();
-    assert!(list.starts_with("me@example.org namespaces=\"git\" ssh-ed25519 "));
+    assert!(list.starts_with("\"me@example.org\" namespaces=\"git\" ssh-ed25519 "));
     // Doing it again finds nothing to do.
     let plan = home.json("git setup --ssh-key id --save");
     assert_eq!(plan["changes"], Value::Array(Vec::new()));
     assert!(plan["allowed_signer"].is_null());
     assert_eq!(std::fs::read_to_string(&signers).unwrap(), list);
+}
+
+#[test]
+fn repository_uses_the_list_of_its_team() {
+    if !have_tools(&["git", "ssh-keygen"]) {
+        return;
+    }
+    let home = Home::new();
+    home.ok("ssh generate id --no-passphrase --algorithm ed25519");
+    home.git("init --quiet repository");
+    home.git("-C repository config gpg.ssh.allowedSignersFile .signers");
+    std::fs::create_dir(home.path().join("repository/inner")).unwrap();
+    home.ok("git setup --ssh-key id --repository repository/inner --save");
+    assert!(home.path().join("repository/.signers").is_file());
+    home.git("-C repository/inner commit --quiet --allow-empty -m one");
+    home.git("-C repository/inner verify-commit HEAD");
+    home.ok("git test --repository repository/inner");
+    assert!(!home.path().join("ssh/allowed_signers").exists());
 }
 
 #[test]
