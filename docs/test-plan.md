@@ -36,8 +36,7 @@ You can do the other steps in your own account, if you keep the files apart:
 | the servers that OpenSSH knows, `~/.ssh/known_hosts` | a line in the SSH configuration of the test, and `ssh -F` |
 
 They count only in the terminal where you set them. **A window that you open from the application menu
-uses your own keys**, so start it with `keymanager` in that terminal. On Windows, stop your own agent
-first: its name is the same for every `KEYMANAGER_HOME`.
+uses your own keys**, so start it with `keymanager` in that terminal.
 
 ## Prepare
 
@@ -124,10 +123,8 @@ there `me`.
    below *Your keys*.
 2. Export the public key into a file in `km-test`:
 
-       keymanager pgp export test@example.org > test.asc
+       keymanager pgp export test@example.org --output test.asc
 
-   In PowerShell, end such a command with `| Set-Content -Encoding ascii test.asc` instead. Older
-   versions of PowerShell write files with `>` that other programs cannot read.
 3. Import `test.asc` in another program that knows OpenPGP, such as a mail program. It shows the same
    name and fingerprint.
 4. Encrypt a text for the key in that program, and open it on the page *Encrypt & decrypt*. The text
@@ -170,12 +167,11 @@ there `me`.
 4. Write both certificates into files, and open them with the program of your system for certificates.
    It shows the names `testca` and `localhost`:
 
-       keymanager cert export testca > testca.pem
-       keymanager cert export testweb > testweb.pem
+       keymanager cert export testca --output testca.pem
+       keymanager cert export testweb --output testweb.pem
 
-   In PowerShell, use `Set-Content` as [above](#openpgp-keys).
 5. **Test account:** let a browser trust `testca.pem`. Then start a small web server with
-   `keymanager cert export testweb --secret > testweb.key` and
+   `keymanager cert export testweb --secret --output testweb.key` and
    `openssl s_server -accept 8443 -www -cert testweb.pem -key testweb.key`. The browser opens
    `https://localhost:8443` without a warning. Remove the authority from the browser again.
 
@@ -188,7 +184,7 @@ windows, and be usable without the mouse where it asks for a passphrase.
    `eval "$(keymanager agent start)"`. On Windows:
 
        keymanager agent start
-       $env:SSH_AUTH_SOCK = "\\.\pipe\keymanager-agent-$env:USERNAME"
+       keymanager agent env | Invoke-Expression
 
 2. `keymanager agent add id_test` asks for the passphrase. `keymanager agent status` says that the key
    *asks at the first use by each program*.
@@ -292,7 +288,7 @@ Copied secrets must disappear. Public keys may stay.
 
 1. Give a file a name with spaces and other letters, such as `two words ä é.txt`. Encrypt it with
    *Browse*, and open the result. The names are right.
-2. Drop a file from your file manager onto the window. The window asks *What do you want to do?* and
+2. Not on Linux with Wayland: drop a file from your file manager onto the window. The window asks *What do you want to do?* and
    names the kind of file. Try a public key, a signature, a certificate and a text.
 3. Drop several files at once. The window says that only the first one is used.
 4. Open a dialog and drop a file. A message says to close the dialog first.

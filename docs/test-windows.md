@@ -42,6 +42,7 @@ Now do the [test plan](test-plan.md). On this system, also look at these points:
    `keymanager.exe` from the terminal. SmartScreen may warn once. The window opens both times. The variable
    counts only for the terminal.
 3. Move the folder to a USB drive, and do step 2 again.
+4. `keymanager agent start` with `KEYMANAGER_HOME` starts an agent of its own, next to the usual one.
 
 ## The agent when you log in
 
@@ -64,8 +65,10 @@ agent. `Get-Command ssh -All` lists both.
 1. Start the agent, and let programs in this terminal use it:
 
        keymanager agent start
-       $env:SSH_AUTH_SOCK = "\\.\pipe\keymanager-agent-$env:USERNAME"
+       keymanager agent env | Invoke-Expression
 
+   `$env:SSH_AUTH_SOCK` now names a pipe that ends with a number, since `KEYMANAGER_HOME` is set. An
+   agent for your own files, without that variable, has another name.
 2. `C:\Windows\System32\OpenSSH\ssh-add.exe -L` lists the keys of the agent.
 3. Do [Questions of the agent](test-plan.md#questions-of-the-agent) with `ssh-keygen.exe` and `ssh.exe` from
    the same folder.
