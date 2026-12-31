@@ -207,7 +207,7 @@ impl Hosts {
         ui.horizontal_wrapped(|ui| {
             self.device_buttons(ui, row, shared);
         });
-        self.test_result(ui, row.target(), Place::Details);
+        self.test_result(ui, row.target(), Place::Details, shared);
         if row.takes_keys() {
             self.key_section(ui, row.target(), shared);
         }
@@ -226,7 +226,7 @@ impl Hosts {
                 self.key_menus(ui, row.target(), shared);
             }
         });
-        self.test_result(ui, row.target(), Place::Card);
+        self.test_result(ui, row.target(), Place::Card, shared);
     }
 
     fn device_buttons(&mut self, ui: &mut Ui, row: &Row, shared: &mut Shared) {

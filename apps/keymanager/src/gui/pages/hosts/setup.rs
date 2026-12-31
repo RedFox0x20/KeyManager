@@ -363,7 +363,7 @@ impl Hosts {
                     if setup.device.is_none()
                         && let Ok(entry) = setup.entry()
                     {
-                        self.browser.selected = Some(host_id(entry.name, 0));
+                        self.wanted = Some(host_id(entry.name, 0));
                     }
                     self.refresh();
                 }

@@ -422,6 +422,7 @@ impl Pages {
     pub fn collect(&mut self) {
         let shared = &mut self.shared;
         self.ssh_keys.collect(shared);
+        self.hosts.collect(shared);
         self.ssh_config.collect(shared);
         self.agent.collect(shared);
         self.git.collect(shared);
