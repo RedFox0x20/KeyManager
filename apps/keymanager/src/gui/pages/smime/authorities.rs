@@ -5,7 +5,7 @@ use crate::gui::pages::parts::FileField;
 use crate::gui::pages::{Shared, finish_work};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    buttons, callout, description, dialog, item_title, loaded, primary_button, section_gap,
+    callout, delete_buttons, description, dialog, item_title, loaded, primary_button, section_gap,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable, printable_lines};
@@ -76,7 +76,8 @@ impl TrustQuestion {
                 validity(certificate)
             ));
             ui.add(egui::Label::new(RichText::new(certificate.fingerprint()).monospace()).wrap());
-            buttons(ui, "Trust", true)
+            // Enter is not enough to trust somebody.
+            delete_buttons(ui, "Trust", true)
         });
         if !(agreed || cancel || dismissed) {
             return None;
