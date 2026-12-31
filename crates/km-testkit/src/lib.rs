@@ -119,6 +119,13 @@ fn is_openssl_3(answer: &str) -> bool {
     major.is_some_and(|major| major.parse::<u32>().is_ok_and(|major| major >= 3))
 }
 
+/// Whether `sha256sum` can write and check names with a line break or a backslash. The
+/// one of macOS cannot.
+#[must_use]
+pub fn sha256sum_escapes_names() -> bool {
+    !output_of("sha256sum", &["--version"]).contains("(Darwin)")
+}
+
 fn is_recent(name: &str) -> bool {
     static OPENSSL: LazyLock<bool> = LazyLock::new(|| {
         output_of("openssl", &["list", "-signature-algorithms"]).contains("ML-DSA-65")

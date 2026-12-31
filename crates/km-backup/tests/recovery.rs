@@ -247,7 +247,7 @@ fn sequoia_and_tar_open_a_backup() {
         .collect();
     assert_eq!(sums.lines().count(), 8);
     if have_tools(&["sha256sum"]) {
-        sandbox.run_ok("sha256sum", &["--check"], sums.as_bytes());
+        sandbox.run_ok("sha256sum", &["--check", "-"], sums.as_bytes());
     }
 }
 
