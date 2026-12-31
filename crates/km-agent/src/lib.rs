@@ -16,6 +16,9 @@ pub mod gnupg;
 mod keys;
 mod others;
 pub mod policy;
+#[cfg(unix)]
+#[cfg(test)]
+mod properties;
 mod protocol;
 pub mod server;
 #[cfg(unix)]

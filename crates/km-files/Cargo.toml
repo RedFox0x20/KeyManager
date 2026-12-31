@@ -29,3 +29,4 @@ thiserror.workspace = true
 
 [dev-dependencies]
 km-testkit.workspace = true
+proptest.workspace = true

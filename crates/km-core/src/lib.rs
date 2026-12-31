@@ -5,5 +5,7 @@ pub mod activity;
 pub mod algorithm;
 pub mod outdated;
 mod patch;
+#[cfg(test)]
+mod properties;
 pub mod settings;
 pub mod stored;
