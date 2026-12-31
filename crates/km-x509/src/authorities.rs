@@ -2,7 +2,7 @@
 
 use crate::chain::{Certificate, ChainError};
 use crate::text::one_line;
-use km_platform::fs::{Existing, create_private_dir, write_private};
+use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -41,11 +41,12 @@ pub fn find_certificate<'a>(
     found.all(|other| other == first).then_some(first)
 }
 
-fn read_list(file: &Path) -> Result<Vec<Certificate>, ChainError> {
+/// Returns nothing if there is no such file.
+fn read_list(file: &Path) -> Result<Option<Vec<Certificate>>, ChainError> {
     match std::fs::read(file) {
-        Ok(text) if text.trim_ascii().is_empty() => Ok(Vec::new()),
-        Ok(text) => Certificate::read_all(&text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Ok(text) if text.trim_ascii().is_empty() => Ok(Some(Vec::new())),
+        Ok(text) => Certificate::read_all(&text).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(ChainError::Read {
             path: file.to_owned(),
             source,
@@ -79,7 +80,7 @@ impl Authorities {
     /// # Errors
     /// Fails when the file is damaged or cannot be read.
     pub fn list(&self) -> Result<Vec<Certificate>, ChainError> {
-        read_list(&self.file)
+        Ok(read_list(&self.file)?.unwrap_or_default())
     }
 
     /// Reads the list of those that the user does not trust.
@@ -87,7 +88,12 @@ impl Authorities {
     /// # Errors
     /// Fails when the file is damaged or cannot be read.
     pub fn distrusted(&self) -> Result<Vec<Certificate>, ChainError> {
-        read_list(&self.distrusted)
+        match read_list(&self.distrusted)? {
+            // This program never leaves an empty one, and nobody may be trusted
+            // again because a file was cut off.
+            Some(list) if list.is_empty() => Err(ChainError::EmptyList(self.distrusted.clone())),
+            list => Ok(list.unwrap_or_default()),
+        }
     }
 
     /// Remembers that the user does not trust an authority, even if the system
@@ -126,7 +132,12 @@ impl Authorities {
         let mut list = self.distrusted()?;
         let before = list.len();
         list.retain(|other| !other.is_same_owner(certificate));
-        if list.len() < before {
+        if list.is_empty() && before > 0 {
+            std::fs::remove_file(&self.distrusted).map_err(|source| WriteError::Io {
+                path: self.distrusted.clone(),
+                source,
+            })?;
+        } else if list.len() < before {
             save_list(&self.distrusted, &list)?;
         }
         Ok(())
@@ -179,5 +190,51 @@ impl Authorities {
         list.retain(|own| *own != removed);
         save_list(&self.file, &list)?;
         Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn authority() -> Certificate {
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        Certificate::from_der(params.self_signed(&key).unwrap().der()).unwrap()
+    }
+
+    #[test]
+    fn an_empty_list_of_distrusted_authorities_is_damaged() {
+        let folder = tempfile::tempdir().unwrap();
+        let lists = Authorities::below(folder.path());
+        assert_eq!(lists.distrusted().unwrap(), []);
+        let one = authority();
+        lists.distrust(&one).unwrap();
+        for lost in ["", "\n"] {
+            std::fs::write(&lists.distrusted, lost).unwrap();
+            let result = lists.distrusted();
+            assert!(
+                matches!(result, Err(ChainError::EmptyList(_))),
+                "{result:?}"
+            );
+            assert!(lists.add(&one).is_err());
+            assert!(lists.distrust(&one).is_err());
+        }
+    }
+
+    #[test]
+    fn the_last_forgiven_authority_takes_the_list_with_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let lists = Authorities::below(folder.path());
+        let [one, other] = [authority(), authority()];
+        lists.distrust(&one).unwrap();
+        lists.distrust(&other).unwrap();
+        lists.forgive(&one).unwrap();
+        assert_eq!(lists.distrusted().unwrap(), std::slice::from_ref(&other));
+        lists.add(&other).unwrap();
+        assert_eq!(lists.distrusted().unwrap(), []);
+        assert!(!lists.distrusted.exists());
+        lists.forgive(&other).unwrap();
     }
 }

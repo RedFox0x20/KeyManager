@@ -41,6 +41,12 @@ pub enum ChainError {
         /// The underlying error.
         source: io::Error,
     },
+    /// The list of authorities that the user does not trust has lost its contents.
+    #[error(
+        "{0} is empty, so it may be damaged. It lists the authorities that you do not trust. \
+         Delete it if there are none"
+    )]
+    EmptyList(PathBuf),
     /// The list could not be written.
     #[error(transparent)]
     Write(#[from] WriteError),
