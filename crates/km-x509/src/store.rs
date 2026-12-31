@@ -1,6 +1,7 @@
 //! Certificates with their private keys, one directory for each.
 
 use km_legacy::{Description, LegacyError};
+use km_platform::batch::{Batch, BatchError};
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
 use pkcs8::der::pem::LineEnding;
 use pkcs8::{PrivateKeyInfoRef, SecretDocument};
@@ -48,6 +49,9 @@ pub enum StoreError {
     /// A file could not be written.
     #[error(transparent)]
     Write(#[from] WriteError),
+    /// Files that belong together could not be written.
+    #[error(transparent)]
+    Together(#[from] BatchError),
     /// A file could not be read or removed.
     #[error("cannot access {path}: {source}")]
     Io {
@@ -229,11 +233,27 @@ impl Store {
         passphrase: Option<&SecretString>,
     ) -> Result<(), StoreError> {
         self.check_free(name)?;
+        let key = key.map(|key| encrypt_key(key, passphrase)).transpose()?;
+        self.write_together(name, key.as_ref(), Existing::Keep, chain)
+    }
+
+    /// Writes a key that is already protected and its certificate, both or neither.
+    fn write_together(
+        &self,
+        name: &str,
+        key: Option<&Zeroizing<String>>,
+        existing: Existing,
+        chain: &str,
+    ) -> Result<(), StoreError> {
+        let directory = self.directory(name)?;
+        let mut batch = Batch::default();
+        batch.create_dir(&directory, None)?;
         if let Some(key) = key {
-            self.save_key(name, key, passphrase)?;
+            batch.write(&directory.join(KEY), key.as_bytes(), existing, None)?;
         }
-        self.save_chain(name, chain)
-            .inspect_err(|_| self.discard(name, KEY))
+        let certificate = directory.join(CERTIFICATE);
+        batch.write(&certificate, chain.as_bytes(), Existing::Replace, None)?;
+        Ok(batch.commit()?)
     }
 
     /// Removes a new file after the rest could not be stored. Otherwise a key
@@ -255,31 +275,18 @@ impl Store {
         key: &[u8],
         passphrase: Option<&SecretString>,
     ) -> Result<(), StoreError> {
-        self.write_key(name, key, passphrase, Existing::Keep)
-    }
-
-    fn write_key(
-        &self,
-        name: &str,
-        key: &[u8],
-        passphrase: Option<&SecretString>,
-        existing: Existing,
-    ) -> Result<(), StoreError> {
         let directory = self.directory(name)?;
         let pem = encrypt_key(key, passphrase)?;
         create_private_dir(&directory).map_err(io_error(&directory))?;
-        Ok(write_private(
-            &directory.join(KEY),
-            pem.as_bytes(),
-            existing,
-        )?)
+        let file = directory.join(KEY);
+        Ok(write_private(&file, pem.as_bytes(), Existing::Keep)?)
     }
 
     /// Replaces a private key and its certificate, as for a renewal.
     ///
     /// # Errors
     /// Fails when there is no such certificate any more, or a file cannot be
-    /// written. The old key is back in place then.
+    /// written. Both are as before then.
     pub fn replace(
         &self,
         name: &str,
@@ -289,14 +296,8 @@ impl Store {
     ) -> Result<(), StoreError> {
         let _lock = self.lock()?;
         self.get(name)?;
-        let old = self.read(name, KEY)?.map(Zeroizing::new);
-        self.write_key(name, key, passphrase, Existing::Replace)?;
-        self.save_chain(name, chain).inspect_err(|_| {
-            if let Some(old) = old {
-                // The first error is the one to report.
-                let _ = self.write(name, KEY, &old);
-            }
-        })
+        let key = encrypt_key(key, passphrase)?;
+        self.write_together(name, Some(&key), Existing::Replace, chain)
     }
 
     /// Reads one of the files kept with a certificate, if it exists.
@@ -447,8 +448,9 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn replacing_a_key_that_cannot_be_completed_keeps_the_old_one() {
+    fn a_failed_renewal_does_not_touch_the_key() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path());
         let new_key = || {
@@ -456,13 +458,21 @@ mod tests {
                 .unwrap()
                 .serialize_der()
         };
-        let (old, new) = (new_key(), new_key());
+        let old = new_key();
         store.save_key("web", &old, None).unwrap();
-        // A directory in the way of the certificate.
-        std::fs::create_dir_all(dir.path().join("web/certificate.pem/x")).unwrap();
-        assert!(store.replace("web", &new, None, "chain").is_err());
-        let text = store.read("web", KEY).unwrap().unwrap();
-        assert_eq!(*decrypt_key(&text, None).unwrap(), old);
+        // Leads nowhere, so that the certificate cannot be written.
+        let link = dir.path().join("web/certificate.pem");
+        std::os::unix::fs::symlink("missing/file", link).unwrap();
+        let file = dir.path().join("web").join(KEY);
+        let long_ago = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_hours(9);
+        let key = File::options().write(true).open(&file).unwrap();
+        key.set_modified(long_ago).unwrap();
+        assert!(store.replace("web", &new_key(), None, "chain").is_err());
+        assert_eq!(*store.load_key("web", None).unwrap(), old);
+        // Not even for a moment, since a program that starts then would get a key
+        // that does not fit its certificate.
+        let modified = file.metadata().unwrap().modified().unwrap();
+        assert_eq!(modified, long_ago);
     }
 
     #[cfg(unix)]
