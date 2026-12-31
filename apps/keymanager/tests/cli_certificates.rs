@@ -454,6 +454,26 @@ fn servers_are_checked_against_the_system_or_a_given_authority() {
     let (code, report) = check("", "other.pem");
     assert_eq!((code, &report["trusted"]), (3, &false.into()), "{report}");
     assert_eq!(check("--trust-only root.pem", "other.pem").0, 0);
+    // The certificate of an authority, as many devices have it.
+    std::fs::copy(
+        home.0.path().join("other.pem"),
+        home.0.path().join("server.pem"),
+    )
+    .unwrap();
+    std::fs::copy(
+        home.0.path().join("root.key"),
+        home.0.path().join("server.key"),
+    )
+    .unwrap();
+    let device = start_server(&home);
+    let mut command = home.command(&format!("--json tls check localhost:{}", device.1));
+    command.env("SSL_CERT_FILE", home.0.path().join("root.pem"));
+    let output = command.env_remove("SSL_CERT_DIR").output().unwrap();
+    let problems = String::from_utf8(output.stdout).unwrap();
+    if system_checks {
+        assert!(problems.contains("belongs to an authority"), "{problems}");
+    }
+    assert!(!problems.contains("CaUsedAsEndEntity"), "{problems}");
     let (code, report) = check("--trust-only root.pem --warn-days 60", "other.pem");
     assert_eq!(code, 3);
     assert!(report["problems"][0].as_str().unwrap().contains("expires"));

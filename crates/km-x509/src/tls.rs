@@ -402,6 +402,39 @@ fn new_provider() -> Arc<CryptoProvider> {
     Arc::new(provider)
 }
 
+/// Says why this system refuses a certificate. The library has only names for the
+/// reasons, which are made for programmers.
+fn explain_refused(error: &CertificateError) -> String {
+    let known = match error {
+        CertificateError::BadSignature => "a signature in its chain does not fit",
+        CertificateError::BadEncoding => "it is damaged",
+        CertificateError::InvalidPurpose | CertificateError::InvalidPurposeContext { .. } => {
+            "it is meant for another purpose"
+        }
+        CertificateError::UnhandledCriticalExtension => {
+            "it has a restriction that this system does not know"
+        }
+        CertificateError::Other(other) => match other.0.downcast_ref() {
+            Some(webpki::Error::CaUsedAsEndEntity) => "it belongs to an authority, not to a server",
+            Some(webpki::Error::EndEntityUsedAsCa | webpki::Error::PathLenConstraintViolated) => {
+                "its issuer may not issue certificates"
+            }
+            Some(webpki::Error::NameConstraintViolation) => {
+                "its issuer may not vouch for this name"
+            }
+            Some(reason) => return format!("this system refuses it ({reason})"),
+            None => {
+                return format!(
+                    "this system refuses it ({})",
+                    one_line(&other.0.to_string())
+                );
+            }
+        },
+        other => return format!("this system refuses it ({})", one_line(&other.to_string())),
+    };
+    known.to_owned()
+}
+
 /// Asks the system whether it trusts the certificates.
 fn system_trust(
     chain: &[Certificate],
@@ -446,7 +479,7 @@ fn system_trust(
                         new.algorithm
                     ));
                 }
-                other => Trust::Refused(other.to_string()),
+                other => Trust::Refused(explain_refused(&other)),
             },
             Err(error) => Trust::Refused(error.to_string()),
         },
