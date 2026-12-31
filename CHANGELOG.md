@@ -48,6 +48,10 @@ All changes that users can notice. The format is that of
 - A new passphrase for an OpenPGP key is tried before the old file is replaced.
 - SSH configuration: commands may contain quotes. Values with `=`, an apostrophe or a comment
   beside them are written correctly. Changes that another program makes during the check stay.
+- Certificates of an authority with several certificates are checked against all of them.
+- Certificates with a mail address are accepted if their authority may vouch for that address,
+  also after it has changed its key.
+- An outdated revocation list is reported even if another authority has the same name.
 
 ### Security
 
@@ -73,4 +77,10 @@ All changes that users can notice. The format is that of
 - `keymanager keys rotate` is done with a server only once it no longer accepts the old key. The
   key is looked for in all lists of the server, and offered once more.
 - An SSH authority reports unknown files among the revoked certificates instead of skipping them.
+- `cert verify`, `smime verify` and `tls check` follow the same rules. Rare certificates, such as
+  those of version 1, are refused, and so are unusual names below an authority with limits.
+- A revoked authority is noticed even if it has another certificate that was not revoked.
+- `tls check` never shows a server as trusted if it relies on an authority that you do not trust.
+- An empty list of the authorities that you do not trust is reported as damaged.
+- Messages with very many or very long certificates no longer keep the program busy.
 - The library that tells the agent about the locked screen has no known vulnerabilities any more.
