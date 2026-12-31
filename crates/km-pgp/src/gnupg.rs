@@ -5,13 +5,15 @@ mod work;
 pub use work::{Belief, Form, Judged};
 
 use crate::info::outdated;
+use crate::key::KeyError;
 use crate::store::{is_key_id, key_digits};
 use km_core::outdated::Outdated;
 use km_platform::tools::{background_command, find_program};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use zeroize::Zeroizing;
 
 /// GnuPG could not do what was asked.
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +27,9 @@ pub enum GnupgError {
     /// The program reported an error.
     #[error("GnuPG reported: {0}")]
     Failed(String),
+    /// The passphrase in GnuPG is missing or wrong.
+    #[error(transparent)]
+    Key(#[from] KeyError),
     /// The settings of GnuPG ask for it.
     #[error(
         "GnuPG signed with a hash algorithm that is no longer secure, so the signature was \
@@ -340,20 +345,15 @@ impl Gnupg {
         fingerprint: &str,
         passphrase: Option<&SecretString>,
     ) -> Result<SecretString, GnupgError> {
-        let command = || {
-            // Otherwise GnuPG would open a window of its own.
-            let mut command =
-                self.command(&["--pinentry-mode", "loopback", "--passphrase-fd", "0"]);
-            command.args(["--armor", "--export-secret-keys", "--", fingerprint]);
-            command
-        };
-        let passphrase = passphrase.map_or("", ExposeSecret::expose_secret);
-        let mut input = zeroize::Zeroizing::new(String::with_capacity(passphrase.len() + 1));
-        input.push_str(passphrase);
-        input.push('\n');
-        let key = found(self.gpg(command, input.as_bytes())?)?;
-        String::from_utf8(key)
-            .map(SecretString::from)
+        // Without one, GnuPG would open a window of its own.
+        let empty = SecretString::default();
+        let mut key = Zeroizing::new(Vec::new());
+        self.write_secret(fingerprint, passphrase.unwrap_or(&empty), &mut *key)?;
+        if key.is_empty() {
+            return Err(no_such_key());
+        }
+        let text = std::str::from_utf8(&key);
+        text.map(SecretString::from)
             .map_err(|_| GnupgError::Failed("the exported key is not text".to_owned()))
     }
 
@@ -390,10 +390,14 @@ fn for_people(messages: &[u8]) -> String {
 /// GnuPG succeeds with no output when it does not have the key.
 fn found(key: Vec<u8>) -> Result<Vec<u8>, GnupgError> {
     if key.is_empty() {
-        Err(GnupgError::Failed("there is no such key".to_owned()))
+        Err(no_such_key())
     } else {
         Ok(key)
     }
+}
+
+fn no_such_key() -> GnupgError {
+    GnupgError::Failed("there is no such key".to_owned())
 }
 
 /// Reads the format described in the file `DETAILS` of GnuPG.
