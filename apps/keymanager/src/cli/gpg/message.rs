@@ -2,8 +2,8 @@
 
 use super::unlock::{is_held, opener, sign_detached, signer};
 use super::{
-    Action, Known, Options, all_unknown, created_line, has_real, input_file, leave_to, read_input,
-    real, report, trust_of,
+    Action, Known, Options, all_unknown, created_line, has_real, input_file, leave_to, read_file,
+    read_input, real, report, trust_of,
 };
 use crate::cli::message::{Input, open};
 use crate::contacts::open_book;
@@ -11,8 +11,9 @@ use crate::messages::{keys_for, printable, with_extension, write_file, write_std
 use anyhow::{Context as _, Result, anyhow, bail};
 use km_pgp::message::{self, Checked, Kind, MessageError, Recipient, Sealed, Verdict, detect};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart, StoreError};
-use km_platform::fs::Access;
+use km_platform::fs::{Access, Existing, private_temp_dir, write_private};
 use km_platform::paths::Paths;
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
@@ -27,33 +28,45 @@ pub(super) struct Call<'a> {
     pub paths: &'a Paths,
 }
 
-/// Input that the real `gpg` can still get.
+/// Input that is read more than once, also by the real `gpg`.
 enum Source<'a> {
     File(&'a Path),
-    /// Standard input, which can be read only once.
-    Read(Vec<u8>),
+    /// Standard input, or a pipe with a name, as shells make it for `<(command)`.
+    /// They can be read only once.
+    Read {
+        data: Vec<u8>,
+        name: Option<&'a Path>,
+    },
 }
 
 impl<'a> Source<'a> {
+    /// `None` is standard input.
     fn new(file: Option<&'a Path>) -> Result<Self> {
-        Ok(match file {
-            Some(file) => Self::File(file),
-            None => Self::Read(read_input()?),
-        })
+        let Some(file) = file else {
+            let (data, name) = (read_input()?, None);
+            return Ok(Self::Read { data, name });
+        };
+        let is_pipe = |file: std::fs::Metadata| !file.is_file() && !file.is_dir();
+        if file.metadata().is_ok_and(is_pipe) {
+            let data = read_file(file)?;
+            let name = Some(file);
+            return Ok(Self::Read { data, name });
+        }
+        Ok(Self::File(file))
     }
 
     fn open(&self) -> Result<Box<dyn Input + '_>> {
         match self {
             Self::File(file) => open(file),
-            Self::Read(data) => Ok(Box::new(&data[..])),
+            Self::Read { data, .. } => Ok(Box::new(&data[..])),
         }
     }
 
-    fn already_read(&self) -> Option<&[u8]> {
-        match self {
-            Self::File(_) => None,
-            Self::Read(data) => Some(data),
-        }
+    fn read(&self) -> Result<Cow<'_, [u8]>> {
+        Ok(match self {
+            Self::File(file) => read_file(file)?.into(),
+            Self::Read { data, .. } => data.into(),
+        })
     }
 }
 
@@ -67,12 +80,40 @@ impl Call<'_> {
         leave_to("gpg", self.arguments, self.paths, reason)
     }
 
-    fn leave_with(&self, source: &Source<'_>, reason: anyhow::Error) -> Result<ExitCode> {
+    /// Leaves everything to the real `gpg`, also what was read already.
+    fn leave_with(&self, sources: &[&Source<'_>], reason: anyhow::Error) -> Result<ExitCode> {
         if has_real("gpg") {
-            real("gpg", self.arguments, source.already_read(), self.paths)
+            self.real(sources)
         } else {
             Err(reason)
         }
+    }
+
+    fn real(&self, sources: &[&Source<'_>]) -> Result<ExitCode> {
+        let mut arguments = self.arguments.to_vec();
+        let mut input = None;
+        // Exists until the other program has ended.
+        let mut folder = None;
+        for (number, source) in sources.iter().enumerate() {
+            let Source::Read { data, name } = source else {
+                continue;
+            };
+            let Some(name) = name else {
+                input = Some(&data[..]);
+                continue;
+            };
+            let folder = match &mut folder {
+                Some(folder) => folder,
+                None => folder.insert(private_temp_dir("keymanager-")?),
+            };
+            let copy = folder.path().join(number.to_string());
+            write_private(&copy, data, Existing::Keep)?;
+            // The files are at the end.
+            if let Some(argument) = arguments.iter_mut().rev().find(|a| *a == name.as_os_str()) {
+                *argument = copy.into();
+            }
+        }
+        real("gpg", &arguments, input, self.paths)
     }
 
     /// Writes the result once it is complete. `usual` is its name if the caller
@@ -275,7 +316,7 @@ impl Call<'_> {
                 drop(input);
                 return self.signed(&source, true);
             }
-            _ => return self.leave_with(&source, anyhow!("this is not an encrypted message")),
+            _ => return self.leave_with(&[&source], anyhow!("this is not an encrypted message")),
         }
         let sealed = Sealed::read(input)?;
         if self.options.list_only {
@@ -306,7 +347,7 @@ impl Call<'_> {
             } else {
                 anyhow!("the message does not say which key opens it; use `keymanager decrypt`")
             };
-            return self.leave_with(&source, reason);
+            return self.leave_with(&[&source], reason);
         };
         for (id, algorithm) in sealed.addressees() {
             self.status(&format!("ENC_TO {id} {algorithm} 0"))?;
@@ -358,9 +399,7 @@ impl Call<'_> {
         let checked = match checked {
             Ok(checked) if !all_unknown(&checked) => checked,
             // Perhaps in a form that only gpg reads.
-            _ if has_real("gpg") => {
-                return real("gpg", self.arguments, source.already_read(), self.paths);
-            }
+            _ if has_real("gpg") => return self.real(&[source]),
             checked => checked?,
         };
         if checked.is_empty() {
@@ -379,26 +418,24 @@ impl Call<'_> {
         let [signature_file, data_file] = &self.options.files[..] else {
             return self.verify_one();
         };
-        let signature = std::fs::read(signature_file)
-            .with_context(|| format!("cannot read {}", signature_file.display()))?;
-        let input = if data_file == Path::new("-") {
-            Some(read_input()?)
-        } else {
-            None
-        };
+        let name = |file: &'_ PathBuf| (file != Path::new("-")).then(|| file.clone());
+        let (signature, data) = (name(signature_file), name(data_file));
+        if signature.is_none() && data.is_none() {
+            bail!("only one of the two files can be standard input");
+        }
+        let signature = Source::new(signature.as_deref())?;
+        let data = Source::new(data.as_deref())?;
         let known = Known::load(self.paths)?;
         let open = || -> io::Result<Box<dyn Read + '_>> {
-            Ok(match &input {
-                Some(data) => Box::new(&data[..]),
-                None => Box::new(BufReader::new(File::open(data_file)?)),
+            Ok(match &data {
+                Source::File(file) => Box::new(BufReader::new(File::open(file)?)),
+                Source::Read { data, .. } => Box::new(&data[..]),
             })
         };
-        let checked = match message::verify(&signature, open, &known.keys) {
+        let checked = match message::verify(&signature.read()?, open, &known.keys) {
             Ok(checked) if !all_unknown(&checked) => checked,
             // Perhaps in a form that only gpg reads.
-            _ if has_real("gpg") => {
-                return real("gpg", self.arguments, input.as_deref(), self.paths);
-            }
+            _ if has_real("gpg") => return self.real(&[&signature, &data]),
             checked => checked?,
         };
         let code = known.report(self.options.status, &checked)?;
@@ -417,7 +454,7 @@ impl Call<'_> {
         } else {
             // Next to a file of the same name.
             let reason = anyhow!("--verify needs the signature and the signed file");
-            self.leave_with(&source, reason)
+            self.leave_with(&[&source], reason)
         }
     }
 }

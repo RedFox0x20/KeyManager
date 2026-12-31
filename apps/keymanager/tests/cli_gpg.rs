@@ -200,6 +200,62 @@ fn status_goes_to_a_socket_and_after_what_is_there() {
 }
 
 #[test]
+fn signature_and_data_can_come_from_pipes() {
+    let home = Home::new();
+    home.generate("Two");
+    home.0.write("letter", "Dear reader\n");
+    let signature = home.gpg_ok("-ba -u Me letter -o -", "");
+    let two = home.gpg_ok("-ba -u Two letter -o -", "");
+    let binary = |name: &str| {
+        home.gpg_ok(&format!("--yes -b -u {name} -o {name}.sig letter"), "");
+        std::fs::read(home.path().join(format!("{name}.sig"))).unwrap()
+    };
+    // The data is read once for each signature.
+    home.0
+        .write("both.sig", [binary("Me"), binary("Two")].concat());
+    home.0.write("letter.asc", &signature);
+    for (arguments, input) in [
+        ("--verify - letter", signature.as_str()),
+        ("--verify - letter", two.as_str()),
+        ("--verify letter.asc /dev/stdin", "Dear reader\n"),
+        ("--verify both.sig /dev/stdin", "Dear reader\n"),
+        (
+            "--status-fd 2 --output - --verify letter.asc -",
+            "Dear reader\n",
+        ),
+    ] {
+        home.gpg_ok(arguments, input);
+    }
+    let sealed = home.gpg_ok("-ea -r Me letter -o -", "");
+    assert_eq!(home.gpg_ok("-d /dev/stdin", &sealed), "Dear reader\n");
+    let changed = home.gpg("--verify letter.asc /dev/stdin", "Dear writer\n");
+    assert_eq!(changed.status.code(), Some(1), "{changed:?}");
+    assert!(!home.gpg("--verify - -", &signature).status.success());
+}
+
+#[test]
+fn real_gpg_gets_what_was_read_from_a_pipe() {
+    if !have_tools(&["gpg"]) {
+        return;
+    }
+    let home = Home::new();
+    let make = "--batch --passphrase= --quick-generate-key Theirs default default";
+    assert!(home.start("gpg", make, None).status.success());
+    home.0.write("letter", "Dear reader\n");
+    let signed = home.start("gpg", "--batch -b letter", None);
+    assert!(signed.status.success(), "{signed:?}");
+    let sealed = home.start("gpg", "--batch -ea -r Theirs -o - letter", None);
+    let sealed = text(&sealed.stdout);
+    home.gpg_ok("--batch --verify letter.sig /dev/stdin", "Dear reader\n");
+    assert_eq!(
+        home.gpg_ok("--batch -d /dev/stdin", &sealed),
+        "Dear reader\n"
+    );
+    let armored = home.start("gpg", "--batch -ba -o - letter", None);
+    home.gpg_ok("--batch --verify /dev/stdin letter", &text(&armored.stdout));
+}
+
+#[test]
 fn changed_text_is_withheld() {
     let home = Home::new();
     let signed = home.gpg_ok("--clearsign -u Me", "pay 1\n");

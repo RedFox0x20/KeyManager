@@ -128,6 +128,10 @@ pub(super) fn read_input() -> Result<Vec<u8>> {
     Ok(data)
 }
 
+pub(super) fn read_file(file: &Path) -> Result<Vec<u8>> {
+    std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))
+}
+
 /// Whose key it is according to the user, in the words of `gpg`.
 fn trust_of(contacts: &Book, key: &KeyEntry) -> &'static str {
     let contact = contacts.owner(Kind::OpenPgp, &key.info.fingerprint);
