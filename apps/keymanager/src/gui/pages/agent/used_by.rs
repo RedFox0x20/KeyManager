@@ -1,9 +1,13 @@
 //! The programs that use our agent, and the agents that it works with.
 
-use super::{Agent, InUse, fingerprint, row, was_clicked};
+#[cfg(unix)]
+use super::Dialog;
+use super::{Agent, Change, InUse, ask, fingerprint, row, was_clicked};
 use crate::activity::record;
 #[cfg(unix)]
 use crate::gnupg_setup;
+#[cfg(unix)]
+use crate::gui::dialogs::Action;
 use crate::gui::pages::Shared;
 use crate::gui::theme::Tone;
 #[cfg(unix)]
@@ -16,7 +20,7 @@ use crate::messages::printable;
 use crate::signing_setup::describe_other;
 use egui::{TextEdit, Ui};
 use egui_phosphor::regular as icon;
-use km_agent::client::{Client, Status};
+use km_agent::client::Status;
 use km_ssh::agent_client;
 use std::path::Path;
 
@@ -42,6 +46,26 @@ fn commands(ui: &mut Ui, name: &str, text: &str, shared: &mut Shared) {
     if ui.button(format!("{}  Copy", icon::COPY)).clicked() {
         ui.ctx().copy_text(text.to_owned());
         shared.notices.success("Copied.");
+    }
+}
+
+/// Says what the user still has to do after GnuPG was left to its own agent.
+#[cfg(unix)]
+pub(super) fn left_gnupg(ui: &mut Ui) -> Action {
+    ui.heading("GnuPG gets its own agent back");
+    let steps = gnupg_setup::undo_steps();
+    ui.add(egui::Label::new(&steps).wrap().selectable(true));
+    ui.add_space(8.0);
+    let close = ui.horizontal(|ui| {
+        if ui.button(format!("{}  Copy", icon::COPY)).clicked() {
+            ui.ctx().copy_text(steps);
+        }
+        ui.button("Close").clicked()
+    });
+    if close.inner {
+        Action::Close
+    } else {
+        Action::None
     }
 }
 
@@ -146,16 +170,15 @@ impl Agent {
         let button = egui::Button::new("Leave GnuPG to its own agent");
         if ui.add_enabled(idle, button).clicked() {
             shared.settings.agent.gnupg = false;
-            shared
-                .notices
-                .success("This takes effect when the agent starts the next time.");
+            record(&shared.paths, "Left GnuPG to its own agent", "");
+            self.dialogs.open(Dialog::LeftGnupg);
         }
     }
 
     #[cfg(unix)]
     fn set_up_gnupg(&mut self, ui: &Ui, shared: &Shared) {
         let paths = shared.paths.clone();
-        self.gnupg = Some(Task::action(ui.ctx(), move || {
+        let work = Task::action(ui.ctx(), move || {
             let copy = || {
                 let plan = gnupg_setup::plan(&paths)?;
                 gnupg_setup::apply(&paths, &plan)?;
@@ -166,7 +189,8 @@ impl Agent {
                 })
             };
             copy().map_err(|error: anyhow::Error| format!("{error:#}"))
-        }));
+        });
+        self.change = Some((work, Change::Gnupg));
     }
 
     /// Other agents whose keys ours offers as well.
@@ -192,10 +216,15 @@ impl Agent {
         if let Some(socket) = current
             && was_clicked(button, &socket.display().to_string())
         {
-            shared.settings.agent.add(socket);
             let done = "The agent offers the keys of the other agent too.";
-            let socket = socket.clone();
-            self.order(ui, shared, done, move |client| client.join(&socket));
+            let (joined, paths) = (socket.clone(), shared.paths.clone());
+            let work = ask(ui, shared, done, move |client| {
+                client.join(&joined)?;
+                let joined = joined.display().to_string();
+                record(&paths, "Joined another SSH agent", &joined);
+                Ok(())
+            });
+            self.change = Some((work, Change::Join(socket.clone())));
         }
         for other in &status.others {
             // The others were named when the agent was started.
@@ -206,13 +235,18 @@ impl Agent {
                 ui.add(egui::Label::new(text).wrap());
             });
             if was_clicked(button, "This agent no longer offers its keys") {
-                let socket = other.socket.clone();
-                let known = &mut shared.settings.agent.join;
-                known.retain(|known| *known != socket);
                 let done = "The agent no longer offers these keys.";
-                self.order(ui, shared, done, move |client: &mut Client| {
-                    client.leave(&socket)
+                let (left, paths) = (other.socket.clone(), shared.paths.clone());
+                let work = ask(ui, shared, done, move |client| {
+                    client.leave(&left)?;
+                    record(
+                        &paths,
+                        "Left another SSH agent",
+                        &left.display().to_string(),
+                    );
+                    Ok(())
                 });
+                self.change = Some((work, Change::Leave(other.socket.clone())));
             }
         }
     }
