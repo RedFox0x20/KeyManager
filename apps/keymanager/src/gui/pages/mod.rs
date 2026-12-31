@@ -397,6 +397,7 @@ impl Pages {
                 // They can be installed there.
                 self.ssh_keys.refresh();
             }
+            Page::SshConfig => self.ssh_config.refresh(),
             Page::Agent => self.agent.refresh(),
             Page::Git => self.git.refresh(),
             Page::OpenPgp => self.openpgp.refresh(),
@@ -421,6 +422,7 @@ impl Pages {
     pub fn collect(&mut self) {
         let shared = &mut self.shared;
         self.ssh_keys.collect(shared);
+        self.ssh_config.collect(shared);
         self.agent.collect(shared);
         self.git.collect(shared);
         self.openpgp.collect(shared);
