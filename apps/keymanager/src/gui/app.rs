@@ -8,7 +8,7 @@ use super::logo;
 use super::pages::{Page, Pages};
 use super::palette::{Choice, Palette};
 use super::theme;
-use super::widgets::{dialog, follow_focus, item_title};
+use super::widgets::{dialog, follow_focus, forget_secrets, item_title};
 use egui::{Event, Key, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_core::settings::{Settings, SettingsError};
@@ -26,6 +26,8 @@ pub fn restore_page(storage: &dyn eframe::Storage) -> Option<Page> {
 
 pub struct App {
     page: Page,
+    /// The page whose fields may hold passphrases.
+    secrets_of: Page,
     /// The page whose name the sidebar has already scrolled to.
     shown_in_sidebar: Option<Page>,
     menu_focus: MenuFocus,
@@ -99,8 +101,10 @@ impl App {
         problem: Option<String>,
         page: Option<Page>,
     ) -> Self {
+        let page = page.unwrap_or(Page::Dashboard);
         Self {
-            page: page.unwrap_or(Page::Dashboard),
+            page,
+            secrets_of: page,
             shown_in_sidebar: None,
             menu_focus: MenuFocus::default(),
             content: Pages::new(paths, settings.clone()),
@@ -129,6 +133,13 @@ impl App {
     fn show_page(&mut self, page: Page) {
         self.content.opened(page);
         self.page = page;
+    }
+
+    /// Erases what was typed as a passphrase once another page is open.
+    fn forget_secrets(&mut self, ui: &Ui) {
+        if std::mem::replace(&mut self.secrets_of, self.page) != self.page {
+            forget_secrets(ui.ctx());
+        }
     }
 
     /// Whether the user is still changing a setting, with the mouse or by typing.
@@ -335,6 +346,7 @@ impl App {
             .min_size(width)
             .show(ui, |ui| self.sidebar(ui));
         self.problem_bar(ui);
+        self.forget_secrets(ui);
 
         let mut margin = egui::Margin::same(20);
         if !self.page.scrolls_itself() {
@@ -368,6 +380,7 @@ impl App {
         if let Some(page) = self.content.shared.requested.take() {
             self.show_page(page);
         }
+        self.forget_secrets(ui);
         self.content.shared.notices.show(ui);
         self.confirm_close(ui);
         self.sync_settings(ui);
@@ -404,7 +417,7 @@ mod tests {
     use super::sidebar::section_label;
     use super::*;
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
     use km_core::algorithm::{PgpProfile, SshAlgorithm};
     use km_core::settings::{IconColors, Sidebar};
 
@@ -636,6 +649,38 @@ mod tests {
         harness.run_steps(2);
         harness.get_by_label(label).type_text(text);
         harness.run_steps(2);
+    }
+
+    #[test]
+    fn leaving_a_page_erases_only_passphrases() {
+        const TEXT: &str = "Text or file to encrypt";
+        const CHOICE: &str = "Can be opened with a password";
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        open(&mut harness, Page::Encryption);
+        wait_for(&mut harness, |harness| {
+            harness.query_by_label(CHOICE).is_some()
+        });
+        harness.get_by_label(CHOICE).click();
+        harness.run_steps(3);
+        type_into(&mut harness, "Password", "correct horse");
+        type_into(&mut harness, TEXT, "some text");
+        let value = |harness: &Harness<'static, App>, label: &str| {
+            let node = harness.get_by_label(label).accesskit_node();
+            node.value().unwrap_or_default()
+        };
+        // The page that is open already.
+        harness.get_by_label_contains("  Encrypt & decrypt").click();
+        harness.run_steps(5);
+        assert_ne!(value(&harness, "Password"), "");
+        harness.get_by_label_contains("  Settings").click();
+        harness.run_steps(2);
+        open(&mut harness, Page::Encryption);
+        wait_for(&mut harness, |harness| {
+            harness.query_by_label(CHOICE).is_some()
+        });
+        assert_eq!(value(&harness, "Password"), "");
+        assert_eq!(value(&harness, TEXT), "some text");
     }
 
     #[test]

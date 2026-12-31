@@ -6,6 +6,7 @@ use egui::{CornerRadius, Frame, Margin, Response, RichText, Role, Stroke, Ui, Wi
 use egui_phosphor::regular as icon;
 use km_core::algorithm::Strength;
 use secrecy::SecretString;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use zeroize::Zeroizing;
 
 /// Title and introduction at the top of a page.
@@ -277,17 +278,65 @@ pub fn strength_badge(ui: &mut Ui, strength: Strength) -> Response {
     badge(ui, strength.into(), strength.label()).on_hover_text(explain_strength(strength))
 }
 
-/// Text field for a passphrase.
+/// What is typed in the field for a secret.
+type Secret = Mutex<Zeroizing<String>>;
+
+/// The fields for secrets that this window has shown.
+#[derive(Clone, Default)]
+struct SecretFields(Arc<Mutex<Vec<Weak<Secret>>>>);
+
+impl SecretFields {
+    fn of(ctx: &egui::Context) -> Self {
+        let id = egui::Id::unique("fields for secrets");
+        ctx.data_mut(|data| data.get_temp_mut_or_default::<Self>(id).clone())
+    }
+
+    fn add(&self, secret: &Arc<Secret>) {
+        let secret = Arc::downgrade(secret);
+        let mut fields = lock(&self.0);
+        if !fields.iter().any(|field| field.ptr_eq(&secret)) {
+            fields.retain(|field| field.strong_count() > 0);
+            fields.push(secret);
+        }
+    }
+}
+
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Texts and lists are in order at any time, so a panic elsewhere does not matter.
+    value.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Erases what the user typed in every [`SecretInput`] of this window. Everything else
+/// stays: other texts, choices, results and running work.
 ///
-/// The text is erased when it is taken or dropped. The toolkit handles
-/// keystrokes in ordinary memory, so this limits copies but cannot rule them
-/// out.
-pub struct SecretInput(Zeroizing<String>);
+/// The window does this when the user goes to another page. Pages have nothing to do for
+/// it, as long as passphrases, passwords and PINs are typed in a [`SecretInput`].
+///
+/// ```ignore
+/// forget_secrets(ui.ctx());
+/// ```
+pub fn forget_secrets(ctx: &egui::Context) {
+    let fields = std::mem::take(&mut *lock(&SecretFields::of(ctx).0));
+    for secret in fields.iter().filter_map(Weak::upgrade) {
+        *lock(&secret) = no_secret();
+    }
+}
+
+fn no_secret() -> Zeroizing<String> {
+    // Growing the text would leave copies of it behind.
+    Zeroizing::new(String::with_capacity(4096))
+}
+
+/// Text field for a passphrase, password or PIN.
+///
+/// The text is erased when it is taken or dropped, and when the user goes to another page,
+/// see [`forget_secrets`]. The toolkit handles keystrokes in ordinary memory, so this
+/// limits copies but cannot rule them out.
+pub struct SecretInput(Arc<Secret>);
 
 impl Default for SecretInput {
     fn default() -> Self {
-        // Growing the text would leave copies of it behind.
-        Self(Zeroizing::new(String::with_capacity(4096)))
+        Self(Arc::new(Mutex::new(no_secret())))
     }
 }
 
@@ -299,8 +348,10 @@ impl SecretInput {
 
     /// The same with a field of this width, or as wide as there is space.
     pub fn show_sized(&mut self, ui: &mut Ui, label: &str, width: f32) -> Response {
+        SecretFields::of(ui.ctx()).add(&self.0);
+        let mut secret = lock(&self.0);
         labelled(ui, label, |ui| {
-            let field = egui::TextEdit::singleline(&mut *self.0)
+            let field = egui::TextEdit::singleline(&mut **secret)
                 .password(true)
                 .desired_width(width);
             secret_text(ui, field)
@@ -310,22 +361,23 @@ impl SecretInput {
     /// A field in which somebody typed this.
     #[cfg(test)]
     pub fn typed(text: &str) -> Self {
-        let mut input = Self::default();
-        input.0.push_str(text);
+        let input = Self::default();
+        lock(&input.0).push_str(text);
         input
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        lock(&self.0).is_empty()
     }
 
     pub fn matches(&self, other: &Self) -> bool {
-        self.0 == other.0
+        // The same field cannot be locked twice.
+        Arc::ptr_eq(&self.0, &other.0) || *lock(&self.0) == *lock(&other.0)
     }
 
     /// Hands over the text and clears the field.
     pub fn take(&mut self) -> SecretString {
-        SecretString::from(std::mem::take(self).0.as_str())
+        SecretString::from(lock(&std::mem::take(self).0).as_str())
     }
 }
 
@@ -521,6 +573,49 @@ impl NewPassphrase {
 mod tests {
     use super::*;
     use secrecy::ExposeSecret;
+
+    #[test]
+    fn forgotten_secrets_are_erased_and_new_ones_can_be_typed() {
+        let field = (SecretInput::typed("secret"), String::from("text"));
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui, (secret, text): &mut (SecretInput, String)| {
+                secret.show(ui, "Passphrase");
+                text_field(ui, "Text", text, "");
+            },
+            field,
+        );
+        forget_secrets(&harness.ctx);
+        assert!(harness.state().0.is_empty());
+        assert_eq!(harness.state().1, "text");
+        // The field is known again, although it is the same one.
+        harness.run();
+        harness.state().0.0.lock().unwrap().push_str("another");
+        forget_secrets(&harness.ctx);
+        assert!(harness.state().0.is_empty());
+    }
+
+    #[test]
+    fn toolkit_keeps_no_earlier_version_of_a_secret() {
+        use egui_kittest::kittest::Queryable;
+        let show = |ui: &mut Ui, secret: &mut SecretInput| {
+            let id = secret.show(ui, "Passphrase").id;
+            ui.data_mut(|data| data.insert_temp(egui::Id::unique("field"), id));
+        };
+        let mut harness = egui_kittest::Harness::new_ui_state(show, SecretInput::default());
+        harness.get_by_label("Passphrase").focus();
+        harness.run();
+        for text in ["one", " two", " three"] {
+            harness.get_by_label("Passphrase").type_text(text);
+            harness.run();
+        }
+        let id = harness
+            .ctx
+            .data(|data| data.get_temp(egui::Id::unique("field")));
+        let state = egui::text_edit::TextEditState::load(&harness.ctx, id.unwrap()).unwrap();
+        let now = (egui::text::CCursorRange::default(), String::new());
+        assert!(!state.undoer().has_undo(&now));
+        assert!(!harness.state().is_empty());
+    }
 
     #[test]
     fn new_passphrase_leaves_nothing_in_its_fields() {
