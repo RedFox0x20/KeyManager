@@ -47,7 +47,12 @@ async fn open(socket: &Path) -> io::Result<Stream> {
     #[cfg(unix)]
     return Stream::connect(socket).await;
     #[cfg(windows)]
-    return tokio::net::windows::named_pipe::ClientOptions::new().open(socket);
+    {
+        // By default, this tells the other end only who we are.
+        let pipe = tokio::net::windows::named_pipe::ClientOptions::new().open(socket)?;
+        km_platform::windows::check_owner(&pipe)?;
+        Ok(pipe)
+    }
 }
 
 async fn exchange(stream: &mut Stream, message: &[u8]) -> io::Result<Message> {
