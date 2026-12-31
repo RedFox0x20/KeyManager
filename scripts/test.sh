@@ -25,6 +25,22 @@ export KEYMANAGER_NO_WINDOW=1
 KM_SKIPPED=$(mktemp)
 export KM_SKIPPED
 
+# Most surprises in CI come from another version of one of these.
+show_tools() {
+  echo "==> reference tools"
+  local tool
+  for tool in ssh gpg openssl git; do
+    echo "$tool: $(command -v "$tool" || echo missing)"
+  done
+  {
+    ssh -V
+    echo "keys of OpenSSH: $(ssh -Q key | tr -d '\r' | tr '\n' ' ')"
+    gpg --version | sed -n 1p
+    openssl version
+    git --version
+  } 2>&1 || true
+}
+
 failed=()
 child=
 # The tests are in a session of their own, which Ctrl+C does not reach.
@@ -71,6 +87,7 @@ gnupg_2_4() {
 }
 
 [ $# -gt 0 ] || set -- all-features gnupg-2.4 default command-line
+show_tools
 for suite in "$@"; do
   case $suite in
     all-features) run --workspace --all-features ;;
