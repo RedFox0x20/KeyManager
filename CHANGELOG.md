@@ -15,6 +15,7 @@ All changes that users can notice. The format is that of
 - `keymanager git setup --undo` ends signing in git.
 - If you sign with SSH, git also checks commits that others signed with OpenPGP.
 - `keymanager agent gnupg setup` brings changed keys to GnuPG, for example with a new end date.
+- `keymanager keys rotate` warns if git signs with the old key, and names the command to change it.
 
 ### Changed
 
@@ -28,6 +29,8 @@ All changes that users can notice. The format is that of
 - The rpm recommends `libglvnd-egl`.
 - `km-gpg -r ADDRESS` accepts only the addresses of a contact. If a second one is refused, add it
   with `keymanager contacts add NAME --address ADDRESS`.
+- Signatures made with an SSH certificate are called not supported instead of wrong.
+- The SLH-DSA profile for OpenPGP keys is shown as hybrid, because its encryption is.
 
 ### Fixed
 
@@ -43,6 +46,8 @@ All changes that users can notice. The format is that of
 - `km-gpgsm` leaves certificates that are not here to `gpgsm`.
 - `keymanager agent gnupg undo` also names the commands for the sockets of systemd.
 - A new passphrase for an OpenPGP key is tried before the old file is replaced.
+- SSH configuration: commands may contain quotes. Values with `=`, an apostrophe or a comment
+  beside them are written correctly. Changes that another program makes during the check stay.
 
 ### Security
 
@@ -65,4 +70,7 @@ All changes that users can notice. The format is that of
 - `km-gpg` no longer trusts a name on a verified key that is not one of the contact.
 - Windows: private folders are restricted reliably, and programs talk only to an agent that
   belongs to you, the administrators or the system.
+- `keymanager keys rotate` is done with a server only once it no longer accepts the old key. The
+  key is looked for in all lists of the server, and offered once more.
+- An SSH authority reports unknown files among the revoked certificates instead of skipping them.
 - The library that tells the agent about the locked screen has no known vulnerabilities any more.
