@@ -20,6 +20,9 @@ All changes that users can notice. The format is that of
 - When you remove a contact, the program says if git still accepts their keys.
 - `keymanager cert passwd` changes the passphrase of a certificate key.
 - `keymanager cert issue --replace` renews a certificate with your own authority.
+- Window: Enter confirms a dialog, except for deletions, and the first field has the focus.
+- Window: closing it asks first if work is running or the secrets of a new backup are shown.
+- Window: screen readers announce results, and no longer read icons.
 
 ### Changed
 
@@ -37,6 +40,8 @@ All changes that users can notice. The format is that of
 - The SLH-DSA profile for OpenPGP keys is shown as hybrid, because its encryption is.
 - `tls check` also trusts the authorities that you trust, not only those of the system.
 - Messages with more than 32 signatures are refused.
+- Window: dialogs stay open until their work has succeeded, and keep your input if it fails.
+- Window: long lists are faster.
 
 ### Fixed
 
@@ -67,6 +72,8 @@ All changes that users can notice. The format is that of
 - Certificates from public authorities: orders survive a lost connection, servers and hooks that
   hang no longer block the program, an account that the server has lost is replaced, and
   `cert acme renew` reports damaged orders instead of skipping them.
+- Window: the lists of keys show changes made elsewhere when you open their page.
+- Window: added lines in comparisons are easier to read, and the field with the cursor stands out.
 
 ### Security
 
@@ -103,4 +110,6 @@ All changes that users can notice. The format is that of
 - After a restore, a new revocation list gets a higher number than all earlier ones.
 - `smime verify x.p7s` notices if the file `x` is something else than what was signed.
 - Imported authorities no longer issue certificates that their limits forbid.
+- Window: passphrases that you typed are erased when you open another page.
+- Window: copied secrets stay out of the clipboard history, and are removed after 60 seconds.
 - The library that tells the agent about the locked screen has no known vulnerabilities any more.
