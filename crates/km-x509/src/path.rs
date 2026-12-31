@@ -501,12 +501,13 @@ impl<'a> Search<'a> {
                 continue;
             }
             path.push(issuer);
-            // Signatures take the most time, so they come last.
+            // Anybody can add a certificate with this name. Its limits on names must
+            // not use up the comparisons, so the signature comes first.
             if self.window(path).is_some()
-                && self.faults(path, is_end)?.is_empty()
                 && self
                     .signature(last, issuer)?
                     .is_ok_and(|weak| weak.is_covered_by(goal.weak))
+                && self.faults(path, is_end)?.is_empty()
                 && self.extend(path, goal)?
             {
                 return Ok(true);
@@ -747,6 +748,32 @@ impl<'a> Search<'a> {
             *best = Some((rank, Way { steps, end }));
         }
         Ok(())
+    }
+
+    /// Whether somebody whom the user does not trust signed the certificate or one of
+    /// its issuers, whatever else is wrong with them. Signatures that cannot be
+    /// checked count too.
+    pub fn leads_to_distrusted(&mut self) -> Result<bool, TooMany> {
+        let mut left = MOST_ISSUERS;
+        let mut seen = vec![0];
+        let mut position = 0;
+        while let Some(&index) = seen.get(position) {
+            position += 1;
+            if self.entries[index].is_distrusted {
+                return Ok(true);
+            }
+            let name = self.entries[index].parsed.issuer().as_raw();
+            for issuer in self.by_subject.get(name).cloned().unwrap_or_default() {
+                if seen.contains(&issuer) {
+                    continue;
+                }
+                spend(&mut left, 1)?;
+                if self.compare_signature(index, issuer) != Err(SignatureError::Wrong) {
+                    seen.push(issuer);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Finds out what is known about the revocation of the certificate and of every

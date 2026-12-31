@@ -371,7 +371,7 @@ fn explain(problem: &Problem) -> String {
     }
 }
 
-const TOO_MANY: &str = "it comes with too many other certificates";
+pub(crate) const TOO_MANY: &str = "it comes with too many other certificates";
 
 /// Applies what is known about revocation, which counts more than anything
 /// else.
@@ -450,42 +450,61 @@ impl<'a> Case<'a> {
 
     /// Finds out who vouches for the certificate at a time, whatever was revoked.
     pub fn follow(&mut self, time: u64) -> PathResult {
+        self.try_to_follow(time)
+            .unwrap_or_else(|TooMany| PathResult::end(Trust::Refused(TOO_MANY.to_owned())))
+    }
+
+    /// Whether nobody vouches for the certificate except, perhaps, somebody whom the
+    /// user does not trust. For that, the authorities that the user does not trust
+    /// have to be among the other certificates.
+    pub fn relies_on_distrusted(&mut self, time: u64) -> Result<bool, TooMany> {
+        if self.try_to_follow(time)?.trust == Trust::Trusted {
+            return Ok(false);
+        }
+        self.search
+            .as_mut()
+            .map_or(Ok(true), Search::leads_to_distrusted)
+    }
+
+    /// Fails if there is so much to check that the search gave up.
+    fn try_to_follow(&mut self, time: u64) -> Result<PathResult, TooMany> {
         let (certificate, purpose, accepted) = (self.certificate, self.purpose, self.accepted);
         let Some(search) = &mut self.search else {
-            return PathResult::end(Trust::Refused("it cannot be read".to_owned()));
+            return Ok(PathResult::end(Trust::Refused(
+                "it cannot be read".to_owned(),
+            )));
         };
         if search.is_distrusted() {
-            return PathResult::end(Trust::Unknown);
+            return Ok(PathResult::end(Trust::Unknown));
         }
         if let Err(reason) = own_limits(certificate, purpose) {
-            return PathResult::end(Trust::Refused(reason));
+            return Ok(PathResult::end(Trust::Refused(reason)));
         }
         if certificate.is_authority && !search.is_trusted_itself() {
             // Nobody vouches for an authority that signed itself, and an expired
             // certificate of a stranger must not look better than a new one.
-            return PathResult::end(if time < certificate.not_before {
+            return Ok(PathResult::end(if time < certificate.not_before {
                 Trust::Refused(explain(&Problem::NotYetValid))
             } else if certificate.is_self_issued || time > certificate.not_after {
                 Trust::Unknown
             } else {
                 let reason = "it belongs to an authority, which should only sign certificates";
                 Trust::Refused(reason.to_owned())
-            });
+            }));
         }
-        let (way, weak, is_expired) = match search.answer(time, accepted) {
-            Ok(Answer::Found {
+        let (way, weak, is_expired) = match search.answer(time, accepted)? {
+            Answer::Found {
                 way,
                 weak,
                 is_expired,
-            }) => (way, weak, is_expired),
-            Ok(Answer::Nothing(way)) => {
+            } => (way, weak, is_expired),
+            Answer::Nothing(way) => {
                 let mut problems = way.steps.iter().flat_map(|step| &step.problems);
                 let fault = problems.find(|problem| path::is_fault(problem));
-                return PathResult::end(
+                return Ok(PathResult::end(
                     fault.map_or(Trust::Unknown, |fault| Trust::Refused(explain(fault))),
-                );
+                ));
             }
-            Err(TooMany) => return PathResult::end(Trust::Refused(TOO_MANY.to_owned())),
         };
         let issuers = way.steps.iter().skip(1);
         let issuers = issuers.map(|step| search.certificate(step.index));
@@ -500,10 +519,10 @@ impl<'a> Case<'a> {
         let short: Vec<_> = short.collect();
         if !weak.is_covered_by(accepted) {
             let reason = explain_weak(weak.without(accepted), &short);
-            return PathResult {
+            return Ok(PathResult {
                 found: Found::Refused(weak),
                 ..PathResult::end(Trust::Refused(reason))
-            };
+            });
         }
         let voucher = match way.end {
             End::Trusted(by) if !is_expired => Some(Voucher {
@@ -512,7 +531,7 @@ impl<'a> Case<'a> {
             }),
             _ => None,
         };
-        PathResult {
+        Ok(PathResult {
             trust: if is_expired {
                 Trust::Expired
             } else {
@@ -525,7 +544,7 @@ impl<'a> Case<'a> {
             },
             voucher,
             short,
-        }
+        })
     }
 }
 
