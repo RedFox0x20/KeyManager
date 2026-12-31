@@ -134,7 +134,7 @@ catalogue! {
             "RFC 9980 key. GnuPG 2.4 cannot use it.";
         MlDsa87MlKem1024 => "mldsa87-mlkem1024", "ML-DSA-87 + Ed448, ML-KEM-1024 + X448", Hybrid,
             "RFC 9980 key at a higher security level, with larger signatures. GnuPG 2.4 cannot use it.";
-        SlhDsa128MlKem768 => "slhdsa128-mlkem768", "SLH-DSA-128s, ML-KEM-768 + X25519", PostQuantum,
+        SlhDsa128MlKem768 => "slhdsa128-mlkem768", "SLH-DSA-128s, ML-KEM-768 + X25519", Hybrid,
             "Signatures rely only on hash functions. Signing is slow and signatures are large. GnuPG 2.4 cannot use it.";
         GnupgCompatible => "gnupg-compatible", "Ed25519 + X25519 (GnuPG compatible)", Classical,
             "Works with GnuPG and other existing OpenPGP software.";
@@ -190,6 +190,19 @@ mod tests {
     #[test]
     fn default_pgp_profile_is_quantum_safe() {
         assert!(PgpProfile::default().strength().is_quantum_safe());
+    }
+
+    #[test]
+    fn profile_with_a_classical_part_is_hybrid() {
+        for profile in PgpProfile::ALL {
+            // Named after its parts, with a plus sign between two that belong together.
+            let expected = match profile {
+                PgpProfile::GnupgCompatible => Strength::Classical,
+                _ if profile.label().contains(" + ") => Strength::Hybrid,
+                _ => Strength::PostQuantum,
+            };
+            assert_eq!(profile.strength(), expected, "{profile}");
+        }
     }
 
     #[test]
