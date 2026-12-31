@@ -69,6 +69,20 @@ pub fn for_terminal(contents: &[u8]) -> Option<Zeroizing<String>> {
     Some(clean)
 }
 
+/// Shows a line on standard error. If nobody reads that any more, there is nothing to
+/// tell, and what the command does goes on.
+pub fn tell(text: &str) {
+    ask(&format!("{text}\n"));
+}
+
+/// Like [`tell`], without a line break, for a question.
+pub fn ask(text: &str) {
+    let mut stderr = io::stderr().lock();
+    let _ = stderr
+        .write_all(text.as_bytes())
+        .and_then(|()| stderr.flush());
+}
+
 /// Writes to standard output. The buffer of the standard library would keep
 /// copies of secrets, so this goes around it where that is possible.
 pub fn write_stdout(bytes: &[u8]) -> io::Result<()> {

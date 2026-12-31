@@ -690,8 +690,7 @@ impl User {
         let is_yes = |answer: &str| matches!(answer.trim(), "y" | "Y" | "yes");
         match place {
             Place::Here => {
-                eprint!("{text}");
-                std::io::stderr().flush()?;
+                crate::messages::ask(&text);
                 let mut answer = String::new();
                 std::io::stdin().read_line(&mut answer)?;
                 Ok(is_yes(&answer))
@@ -812,7 +811,7 @@ impl Approver for User {
         let text = format!("Touch the card with the key of {key} now if it blinks.");
         match self.place() {
             None => {}
-            Some(Place::Here) => eprintln!("{text}"),
+            Some(Place::Here) => crate::messages::tell(&text),
             #[cfg(unix)]
             Some(Place::Terminal(mut terminal, _)) => {
                 let _ = terminal.show(&format!("\n{text}\n"));
@@ -958,7 +957,7 @@ pub fn notice(text: &str) {
         Some(mut terminal) => {
             let _ = writeln!(terminal, "{text}");
         }
-        None => eprintln!("{text}"),
+        None => crate::messages::tell(text),
     }
 }
 

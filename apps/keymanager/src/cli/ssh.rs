@@ -5,7 +5,7 @@ use super::passphrase::{self, Source};
 use super::{Context, Exit, tailscale};
 use crate::activity::{INSTALLED_SSH_KEY, LET_HOST_IN, record};
 use crate::agent_keys;
-use crate::messages::printable;
+use crate::messages::{ask, printable};
 use crate::new_keys;
 use crate::own;
 use crate::prompt::Subject;
@@ -586,7 +586,7 @@ fn agent(command: &Agent, keys: &KeyStore, cx: &Context) -> Result<()> {
 /// Keeps a terminal window open so that messages can be read.
 pub fn wait_for_enter() {
     if std::io::stdin().is_terminal() {
-        eprint!("\nPress Enter to close this window. ");
+        ask("\nPress Enter to close this window. ");
         let _ = std::io::stdin().read_line(&mut String::new());
     }
 }

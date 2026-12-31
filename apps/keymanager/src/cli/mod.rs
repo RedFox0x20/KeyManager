@@ -26,7 +26,7 @@ mod tailscale;
 mod timestamp;
 mod tls;
 
-use crate::messages::{Outcome, printable, printable_lines};
+use crate::messages::{self, Outcome, printable, printable_lines, tell};
 use crate::new_keys::Choice;
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand};
@@ -35,7 +35,7 @@ use km_core::settings::{Defaults, Settings};
 use km_platform::paths::Paths;
 use output::Output;
 use serde::Serialize;
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -150,7 +150,7 @@ impl Context {
     // An unused `self` does no harm, and shows that messages need a command.
     #[expect(clippy::unused_self, reason = "all messages go through this type")]
     pub fn message(&self, text: &str) {
-        eprintln!("{}", printable_lines(text));
+        tell(&printable_lines(text));
     }
 
     /// Asks whether an imported secret key belongs to the user. Scripts get no
@@ -184,11 +184,16 @@ impl Context {
 
 /// Asks a question in the terminal. Anything but yes counts as no.
 fn ask(question: &str) -> Result<bool> {
-    eprint!("{} [y/N] ", printable_lines(question));
-    std::io::stderr().flush()?;
+    let answer = answer(&format!("{} [y/N] ", printable_lines(question)))?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+}
+
+/// Shows a question, and reads the line that the user types.
+fn answer(question: &str) -> std::io::Result<String> {
+    messages::ask(question);
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
-    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+    Ok(answer)
 }
 
 /// Manage SSH and OpenPGP keys, certificates, signing and encryption.
@@ -336,7 +341,7 @@ pub fn run() -> ExitCode {
 
 /// Shows an error, which can contain text from a server or another program.
 fn print_error(prefix: &str, error: &anyhow::Error) {
-    eprintln!("{prefix}: {}", printable_lines(&format!("{error:#}")));
+    tell(&printable_lines(&format!("{prefix}: {error:#}")));
 }
 
 /// Shows the question that OpenSSH passes as the only argument.
@@ -456,7 +461,7 @@ fn execute(cli: &Cli) -> Result<Exit> {
         None | Some(Command::Gui { .. }) => crate::gui::run(Paths::for_user()?)?,
         #[cfg(not(feature = "gui"))]
         None => {
-            eprint!("{}", Cli::command().render_help());
+            messages::ask(&Cli::command().render_help().to_string());
             return Ok(Exit::Usage);
         }
         Some(Command::Algorithms) => {

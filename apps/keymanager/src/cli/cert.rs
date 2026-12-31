@@ -30,7 +30,7 @@ use km_x509::verify::{Outcome, Report, Revocation};
 use secrecy::SecretString;
 use serde::Serialize;
 use std::fmt::Write as _;
-use std::io::{IsTerminal, Read, Write as _};
+use std::io::{IsTerminal, Read};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
@@ -1431,12 +1431,9 @@ impl Observer for Terminal<'_> {
                 .message("Nobody can confirm them here. Use --dns-hook for that.");
             return false;
         }
-        eprint!("Press Enter when they are in place, or type `q` to stop. ");
-        let mut answer = String::new();
-        let asked = std::io::stderr()
-            .flush()
-            .and_then(|()| std::io::stdin().read_line(&mut answer));
-        asked.is_ok_and(|length| length > 0) && answer.trim().is_empty()
+        let answer = super::answer("Press Enter when they are in place, or type `q` to stop. ");
+        // Without even a line break, the input has ended.
+        answer.is_ok_and(|answer| !answer.is_empty() && answer.trim().is_empty())
     }
 }
 
@@ -1541,11 +1538,7 @@ impl Session<'_> {
                 bail!("read the terms of service, and add --agree-terms to accept them");
             }
             // Not the usual confirmation, which --yes would answer.
-            eprint!("Do you accept them? [y/N] ");
-            std::io::stderr().flush()?;
-            let mut answer = String::new();
-            std::io::stdin().read_line(&mut answer)?;
-            if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            if !super::ask("Do you accept them?")? {
                 bail!("cancelled");
             }
         }

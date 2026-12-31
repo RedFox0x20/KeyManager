@@ -4,7 +4,7 @@ use super::passphrase::{self, Source};
 use super::pgp::current_passphrase;
 use super::{Context, Exit};
 use crate::cards::{self, Movable, NOT_QUANTUM_SAFE, OnCard};
-use crate::messages::printable;
+use crate::messages::{printable, tell};
 use crate::pgp_import::leftover_note;
 use crate::{activity, dates};
 use anyhow::{Result, bail};
@@ -19,7 +19,7 @@ use km_ssh::store::KeyStore as SshKeyStore;
 use secrecy::SecretString;
 use serde::Serialize;
 use std::fmt::Write as _;
-use std::io::{IsTerminal, Write as _};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -335,7 +335,7 @@ fn open(choice: &CardChoice) -> Result<(OpenCard, CardInfo)> {
 
 /// Tells that a touch is needed.
 pub fn touch_now() -> TouchNow {
-    Arc::new(|| eprintln!("Touch the card now if it blinks."))
+    Arc::new(|| tell("Touch the card now if it blinks."))
 }
 
 /// Nobody can agree to this in advance, so `--yes` does not count.
@@ -343,12 +343,9 @@ fn agree_to_last_try(kind: PinKind, cx: &Context) -> Result<()> {
     if cx.batch || !std::io::stdin().is_terminal() {
         return Err(CardError::LastTry(kind).into());
     }
-    eprint!(
+    let answer = super::answer(&format!(
         "This is the last try. If the {kind} is wrong, it is blocked. Type `last try` to go on: "
-    );
-    std::io::stderr().flush()?;
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
+    ))?;
     if answer.trim() == "last try" {
         Ok(())
     } else {

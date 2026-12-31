@@ -261,3 +261,23 @@ fn manual_pages_need_an_existing_directory() {
         .assert()
         .code(1);
 }
+
+#[test]
+fn a_closed_standard_error_does_not_stop_a_command() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |arguments: &[&str]| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let mut command = isolated(env!("CARGO_BIN_EXE_keymanager"), home.path());
+        command.args(arguments).stderr(writer).output().unwrap()
+    };
+    let arguments = ["ssh", "generate", "id", "--algorithm", "ed25519"];
+    let output = run(&[&arguments[..], &["--no-passphrase"]].concat());
+    assert_eq!(output.status.code(), Some(0));
+    assert!(home.path().join("ssh/id.pub").exists());
+    // It says where the backup is, and fails if there is no key.
+    let output = run(&["ssh", "delete", "id", "--yes"]);
+    assert_eq!(output.status.code(), Some(0));
+    let output = run(&["ssh", "delete", "id", "--yes"]);
+    assert_eq!(output.status.code(), Some(1));
+}

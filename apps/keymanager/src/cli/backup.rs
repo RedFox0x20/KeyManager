@@ -19,7 +19,7 @@ use km_backup::{RECOVERY_TEXT, paper, passphrase};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Serialize, Serializer};
 use std::fmt::Write as _;
-use std::io::{BufRead, Write as _};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -259,8 +259,7 @@ fn type_shares(cx: &Context) -> Result<SecretString> {
     let mut shares: Vec<Share> = Vec::new();
     let mut lines = std::io::stdin().lock().lines();
     loop {
-        eprint!("Share {}: ", shares.len() + 1);
-        std::io::stderr().flush()?;
+        crate::messages::ask(&format!("Share {}: ", shares.len() + 1));
         let line = lines.next().context("there are not enough shares")??;
         let line = Zeroizing::new(line);
         if line.trim().is_empty() {
