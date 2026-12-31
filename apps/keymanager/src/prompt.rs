@@ -4,12 +4,12 @@
 #[cfg(feature = "gui")]
 use crate::gui::can_open_window;
 use crate::messages::{printable, write_stdout};
-#[cfg(not(feature = "gui"))]
-use anyhow::bail;
 #[cfg(unix)]
 use anyhow::ensure;
-use anyhow::{Context as _, Result};
-use km_agent::policy::{Approver, CardPin, KeyKind, Purpose, Request, is_until_forgotten};
+use anyhow::{Context as _, Result, bail};
+use km_agent::policy::{
+    Approver, CannotAsk, CardPin, KeyKind, Purpose, Request, is_until_forgotten,
+};
 use km_core::outdated::Outdated;
 use km_hardware::fido::ASKPASS_MARKER;
 use km_platform::paths::Paths;
@@ -62,12 +62,29 @@ pub struct KeyUse {
     pub purpose: Purpose,
 }
 
+/// How much of a long name is shown, from its start and from its end.
+const SHOWN: (usize, usize) = (90, 40);
+
+/// A name for a question. Others can choose it, and a long one could push the rest
+/// of the question out of sight, so its middle is left out.
+fn short(name: &str) -> String {
+    let name = printable(name);
+    let (start, end) = SHOWN;
+    let length = name.chars().count();
+    let Some(missing @ 1..) = length.checked_sub(start + end) else {
+        return name;
+    };
+    let first: String = name.chars().take(start).collect();
+    let last: String = name.chars().skip(length - end).collect();
+    format!("{first} [{missing} more characters] {last}")
+}
+
 #[cfg(feature = "gui")]
 impl KeyUse {
     fn facts(&self) -> Vec<(&'static str, String)> {
         vec![
-            ("Key", printable(&self.name)),
-            (FINGERPRINT, printable(&self.fingerprint)),
+            ("Key", short(&self.name)),
+            (FINGERPRINT, short(&self.fingerprint)),
         ]
     }
 }
@@ -85,12 +102,12 @@ impl Prompt {
             Self::Touch(question) => Wording::touch(
                 Subject::SecurityKey,
                 "Your security key waits for a touch, to use an SSH key",
-                ("OpenSSH says", printable(question)),
+                ("OpenSSH says", short(question)),
             ),
             Self::TouchCard(key) => Wording::touch(
                 Subject::Card,
                 "Your card waits for a touch",
-                ("Key", printable(key)),
+                ("Key", short(key)),
             ),
         }
     }
@@ -103,7 +120,7 @@ const ASKPASS_TERMINAL: &str = "KEYMANAGER_ASKPASS_TERMINAL";
 /// Answers `ssh-keygen` or the `ssh-agent` behind our agent, which start this
 /// program again to ask for the PIN of a security key, or for a touch.
 pub fn answer_openssh(question: &str) -> Result<bool> {
-    let question = printable(question.trim());
+    let question = short(question.trim());
     let only_informs = std::env::var_os("SSH_ASKPASS_PROMPT").is_some_and(|kind| kind == "none");
     let Some(answer) = ask_for_openssh(question, only_informs)? else {
         return Ok(false);
@@ -207,8 +224,14 @@ fn close(window: &Mutex<Child>) {
 /// How often to look for the answer of a window.
 const LOOK: Duration = Duration::from_millis(50);
 
+/// The exit code of a window that the user closed without an answer.
+const REFUSAL: i32 = 1;
+
 /// Waits for the answer of a window, and closes it if the question is `withdrawn`.
-fn wait_for_answer(mut window: Child, withdrawn: &AtomicBool) -> Result<Option<Vec<u8>>> {
+fn wait_for_answer(
+    mut window: Child,
+    withdrawn: &AtomicBool,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
     while window.try_wait()?.is_none() {
         if withdrawn.load(Ordering::SeqCst) {
             close(&Mutex::new(window));
@@ -218,13 +241,19 @@ fn wait_for_answer(mut window: Child, withdrawn: &AtomicBool) -> Result<Option<V
     }
     // An answer is so short that the window did not have to wait for us.
     let output = window.wait_with_output()?;
-    Ok(output.status.success().then_some(output.stdout))
+    let answer = Zeroizing::new(output.stdout);
+    match output.status.code() {
+        Some(0) => Ok(Some(answer)),
+        Some(REFUSAL) => Ok(None),
+        // For example, no window appeared, or it was ended by force.
+        _ => bail!("the window with the question failed"),
+    }
 }
 
 /// Asks in a new window. Returns the answer, or `None` when the user refuses.
-fn ask_in_window(prompt: &Prompt, withdrawn: &AtomicBool) -> Result<Option<Vec<u8>>> {
+fn ask_in_window(prompt: &Prompt, withdrawn: &AtomicBool) -> Result<Option<Zeroizing<Vec<u8>>>> {
     if let Some(answer) = simulated_answer() {
-        return Ok((!answer.is_empty()).then_some(answer));
+        return Ok((!answer.is_empty()).then(|| Zeroizing::new(answer)));
     }
     wait_for_answer(open_window(prompt)?, withdrawn)
 }
@@ -275,7 +304,7 @@ impl Subject {
 
     /// The label of the field for the passphrase of this key.
     pub fn passphrase_label(self, key: &str) -> String {
-        format!("Passphrase of the {} {}", self.key(), printable(key))
+        format!("Passphrase of the {} {}", self.key(), short(key))
     }
 
     /// The same before the cursor in a terminal.
@@ -311,20 +340,25 @@ pub struct Wording {
 /// What a signature is for, as a line of its own.
 fn describe_action(subject: Subject, purpose: &Purpose, host: Option<&str>) -> String {
     let is_openpgp = subject == Subject::OpenPgp;
-    let text = match (purpose, host) {
-        (Purpose::Login(user), Some(host)) => format!("Log in to {host} as {user}"),
+    match (purpose, host) {
+        (Purpose::Login(user), Some(host)) => {
+            format!("Log in to {} as {}", short(host), short(user))
+        }
         // The name of the host is not known here, so nothing is claimed about it.
-        (Purpose::Login(user), None) => format!("Log in to an SSH server as {user}"),
+        (Purpose::Login(user), None) => {
+            format!("Log in to an SSH server as {}", short(user))
+        }
         (Purpose::Signature(name), _) if name == "git" => "Sign for git".to_owned(),
-        (Purpose::Signature(name), _) => format!("Make an SSH signature for `{name}`"),
+        (Purpose::Signature(name), _) => {
+            format!("Make an SSH signature for `{}`", short(name))
+        }
         // The badge says the rest.
         (Purpose::OpenPgp, _) if is_openpgp => "Make a signature".to_owned(),
         (Purpose::OpenPgpDecrypt, _) if is_openpgp => "Open a message".to_owned(),
         (Purpose::OpenPgp, _) => "Make an OpenPGP signature".to_owned(),
         (Purpose::OpenPgpDecrypt, _) => "Open an OpenPGP message".to_owned(),
         (Purpose::Unknown, _) => "Sign data of an unknown kind".to_owned(),
-    };
-    printable(&text)
+    }
 }
 
 /// Writes a path below the home directory in the short way.
@@ -334,7 +368,7 @@ fn short_path(path: &str) -> String {
         let rest = Path::new(path).strip_prefix(paths.home()).ok()?;
         Some(Path::new("~").join(rest).display().to_string())
     });
-    printable(&rest.unwrap_or_else(|| path.to_owned()))
+    short(&rest.unwrap_or_else(|| path.to_owned()))
 }
 
 /// Which password is not meant, where the user could easily mistake it.
@@ -352,7 +386,7 @@ impl Wording {
             ("Key", Self::key_name(request)),
             (FINGERPRINT, request.fingerprint.clone()),
         ];
-        let program = request.program.as_deref().map(printable);
+        let program = request.program.as_deref().map(short);
         let program = program.unwrap_or_else(|| "a program without a known name".to_owned());
         facts.push(("Asked by", program));
         if request.forwarded {
@@ -365,10 +399,10 @@ impl Wording {
     /// The file comes first, since the user chose its name. The comment can say
     /// anything.
     fn key_name(request: &Request) -> String {
-        let comment = printable(&request.key);
+        let comment = short(&request.key);
         match &request.file {
             None => comment,
-            Some(file) if comment.is_empty() || comment == printable(file) => short_path(file),
+            Some(file) if comment.is_empty() || request.key == *file => short_path(file),
             Some(file) => format!("{} ({comment})", short_path(file)),
         }
     }
@@ -452,7 +486,7 @@ impl Wording {
 
     fn pin(action: String, mut facts: Vec<(&'static str, String)>, card: &CardPin) -> Self {
         let left = km_hardware::card::tries(card.tries);
-        facts.push(("Card", format!("{} ({left})", printable(&card.name))));
+        facts.push(("Card", format!("{} ({left})", short(&card.name))));
         Self {
             subject: Subject::Card,
             title: "Unlock your card".to_owned(),
@@ -474,7 +508,7 @@ impl Wording {
             title: "Unlock your security key".to_owned(),
             mistake: None,
             action: "Use an SSH key on your security key".to_owned(),
-            facts: vec![("OpenSSH asks", printable(question))],
+            facts: vec![("OpenSSH asks", short(question))],
             warning: None,
             field: "PIN of the security key".to_owned(),
             button: "Continue".to_owned(),
@@ -540,7 +574,7 @@ const PATIENCE: Duration = Duration::from_secs(120);
 
 /// The person at the terminal or the desktop.
 pub struct User {
-    /// Whether to ask in the terminal of this program.
+    /// Whether to ask in the terminal of this program, while it is in front there.
     pub terminal: bool,
     /// Another terminal that the user chose for questions.
     #[cfg(unix)]
@@ -616,7 +650,12 @@ fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
 impl User {
     /// Finds out where to ask, or `None` if nobody can be asked.
     fn place(&self) -> Option<Place> {
-        if self.terminal {
+        // The user can move the agent there and back at any time.
+        #[cfg(unix)]
+        let in_background = km_platform::tty::in_background();
+        #[cfg(not(unix))]
+        let in_background = false;
+        if self.terminal && !in_background {
             #[cfg(unix)]
             if let Some(path) = km_platform::tty::current()
                 && let Ok(terminal) = Tty::open(&path)
@@ -644,13 +683,12 @@ impl User {
         has_window().then_some(Place::Window)
     }
 
-    fn ask_to_approve(&self, request: &Request) -> Result<bool> {
+    fn ask_to_approve(&self, place: Place, request: &Request) -> Result<bool> {
         let words = Wording::approval(request);
         let text = format!("{}{}? [y/N] ", words.in_terminal(), words.button);
         let is_yes = |answer: &str| matches!(answer.trim(), "y" | "Y" | "yes");
-        match self.place() {
-            None => Ok(false),
-            Some(Place::Here) => {
+        match place {
+            Place::Here => {
                 eprint!("{text}");
                 std::io::stderr().flush()?;
                 let mut answer = String::new();
@@ -658,12 +696,12 @@ impl User {
                 Ok(is_yes(&answer))
             }
             #[cfg(unix)]
-            Some(Place::Terminal(mut terminal, _)) => {
+            Place::Terminal(mut terminal, _) => {
                 let ask = |withdrawn: &_| terminal.ask(&text, false, PATIENCE, withdrawn);
                 let answer = self.open.ask(ask)?;
                 Ok(answer.is_some_and(|answer| is_yes(&answer)))
             }
-            Some(Place::Window) => {
+            Place::Window => {
                 let prompt = Prompt::Approve(request.clone());
                 let answer = self.open.ask(|w| ask_in_window(&prompt, w))?;
                 Ok(answer.is_some())
@@ -671,27 +709,30 @@ impl User {
         }
     }
 
-    fn ask_for_passphrase(&self, request: &Request, wrong: bool) -> Result<Option<SecretString>> {
+    fn ask_for_passphrase(
+        &self,
+        place: Place,
+        request: &Request,
+        wrong: bool,
+    ) -> Result<Option<SecretString>> {
         let words = Wording::unlocking(request, wrong);
         let text = format!("{}{}: ", words.in_terminal(), words.field);
-        let answer = match self.place() {
-            None => return Ok(None),
-            Some(Place::Here) => Zeroizing::new(rpassword::prompt_password(text)?),
+        let answer = match place {
+            Place::Here => Zeroizing::new(rpassword::prompt_password(text)?),
             #[cfg(unix)]
-            Some(Place::Terminal(mut terminal, _)) => {
+            Place::Terminal(mut terminal, _) => {
                 let ask = |withdrawn: &_| terminal.ask(&text, true, PATIENCE, withdrawn);
                 match self.open.ask(ask)? {
                     Some(answer) => answer,
                     None => return Ok(None),
                 }
             }
-            Some(Place::Window) => {
+            Place::Window => {
                 let request = request.clone();
                 let prompt = Prompt::Unlock { request, wrong };
                 let Some(answer) = self.open.ask(|w| ask_in_window(&prompt, w))? else {
                     return Ok(None);
                 };
-                let answer = Zeroizing::new(answer);
                 Zeroizing::new(std::str::from_utf8(&answer)?.to_owned())
             }
         };
@@ -699,41 +740,55 @@ impl User {
         Ok((!answer.is_empty()).then(|| SecretString::from(answer.as_str())))
     }
 
-    /// What the log says about a key that was not used.
-    fn refusal(&self) -> &'static str {
-        if self.can_ask() { REFUSED } else { UNASKED }
+    /// Asks at the right place.
+    fn ask<T>(&self, ask: impl FnOnce(Place) -> Result<T>) -> Result<T, CannotAsk> {
+        let place = self.place().ok_or(CannotAsk::Nowhere)?;
+        ask(place).map_err(|_| CannotAsk::Failed)
     }
 
     fn record(&self, request: &Request, action: &str) {
-        let subject = format!("{}, to {}", request.key, request.purpose);
+        let purpose = request.purpose.to_string();
+        let subject = format!("{}, to {}", short(&request.key), short(&purpose));
         crate::activity::record(&self.paths, action, &subject);
     }
 }
 
 /// What the log says when the user did not agree or did not answer.
 const REFUSED: &str = "Refused the use of a key";
-/// The same when there was nowhere to ask.
-const UNASKED: &str = "Refused the use of a key, since nobody could be asked";
+
+/// The same when the user was not asked.
+const fn unasked(reason: CannotAsk) -> &'static str {
+    match reason {
+        CannotAsk::Nowhere => "Refused the use of a key, since nobody could be asked",
+        CannotAsk::Failed => "Refused the use of a key, since the question could not be shown",
+    }
+}
 
 /// What the log says when a server accepts, or `gpg` wants, no better signature.
 const SIGNED_WITH_SHA1: &str = "Used an outdated SHA-1 signature";
 
 impl Approver for User {
-    fn approve(&self, request: &Request) -> bool {
-        let allowed = self.ask_to_approve(request).unwrap_or(false);
-        let action = if allowed {
-            "Allowed the use of a key"
-        } else {
-            self.refusal()
+    fn approve(&self, request: &Request) -> Result<bool, CannotAsk> {
+        let answer = self.ask(|place| self.ask_to_approve(place, request));
+        let action = match answer {
+            Ok(true) => "Allowed the use of a key",
+            Ok(false) => REFUSED,
+            Err(reason) => unasked(reason),
         };
         self.record(request, action);
-        allowed
+        answer
     }
 
-    fn passphrase(&self, request: &Request, wrong: bool) -> Option<SecretString> {
-        let answer = self.ask_for_passphrase(request, wrong).ok().flatten();
-        if answer.is_none() {
-            self.record(request, self.refusal());
+    fn passphrase(
+        &self,
+        request: &Request,
+        wrong: bool,
+    ) -> Result<Option<SecretString>, CannotAsk> {
+        let answer = self.ask(|place| self.ask_for_passphrase(place, request, wrong));
+        match &answer {
+            Ok(Some(_)) => {}
+            Ok(None) => self.record(request, REFUSED),
+            Err(reason) => self.record(request, unasked(*reason)),
         }
         answer
     }
@@ -752,7 +807,7 @@ impl Approver for User {
     }
 
     fn touch_now(&self, key: &str) -> Box<dyn Send> {
-        let key = printable(key);
+        let key = short(key);
         let text = format!("Touch the card with the key of {key} now if it blinks.");
         match self.place() {
             None => {}
@@ -819,7 +874,7 @@ impl Approver for User {
     }
 
     fn signed_with_sha1(&self, key: &str, purpose: &Purpose) {
-        let subject = format!("{key}, to {purpose}");
+        let subject = format!("{}, to {}", short(key), short(&purpose.to_string()));
         crate::activity::record(&self.paths, SIGNED_WITH_SHA1, &subject);
     }
 
@@ -857,15 +912,14 @@ fn secret(text: &str, prompt: &Prompt) -> Result<Option<SecretString>> {
     if !has_window() {
         return Ok(None);
     }
-    let answer =
-        Zeroizing::new(ask_in_window(prompt, &AtomicBool::new(false))?.context("cancelled")?);
+    let answer = ask_in_window(prompt, &AtomicBool::new(false))?.context("cancelled")?;
     Ok(Some(std::str::from_utf8(&answer)?.into()))
 }
 
 /// Asks for the passphrase of a key while standard input is in use.
 pub fn passphrase(key: KeyUse) -> Result<SecretString> {
     let text = key.subject.passphrase_question(&key.name);
-    let name = printable(&key.name);
+    let name = short(&key.name);
     secret(&text, &Prompt::Passphrase(key))?.with_context(|| {
         format!(
             "the key of {name} needs a passphrase, and there is nowhere to ask for it; add the \
@@ -877,7 +931,7 @@ pub fn passphrase(key: KeyUse) -> Result<SecretString> {
 /// Names a card, and tells how many tries are left.
 fn describe_pin(card: &CardPin) -> String {
     let left = km_hardware::card::tries(card.tries);
-    format!("PIN of the card {} ({left})", printable(&card.name))
+    format!("PIN of the card {} ({left})", short(&card.name))
 }
 
 /// Asks for the PIN of the card that has a key, while standard input is in use.
@@ -975,6 +1029,38 @@ mod wording_tests {
             words.facts,
             [("Key", name.to_owned()), (FINGERPRINT, "ABCD".to_owned())]
         );
+    }
+
+    #[test]
+    fn long_names_from_others_do_not_hide_the_question() {
+        let long = |end: &str| format!("{}{end}", "a".repeat(100_000));
+        for purpose in [Purpose::Login(long("user")), Purpose::Signature(long("n"))] {
+            let request = Request {
+                key: long("key"),
+                host: Some(long("host")),
+                program: Some(long("program")),
+                file: Some(long("file")),
+                card: Some(CardPin {
+                    name: long("card"),
+                    tries: 3,
+                }),
+                ..request(purpose)
+            };
+            for words in [
+                Wording::approval(&request),
+                Wording::unlocking(&request, true),
+            ] {
+                let text = words.in_terminal();
+                assert!(text.chars().count() < 2_000, "{}", text.len());
+                assert!(text.contains(" more characters] a"), "{text}");
+                assert!(text.contains("aprogram\n"), "{text}");
+            }
+        }
+        let label = Subject::Ssh.passphrase_label(&long("key"));
+        assert!(label.len() < 200, "{}", label.len());
+        // Nothing is left out where that would save nothing.
+        let usual = "b".repeat(SHOWN.0 + SHOWN.1);
+        assert_eq!(short(&usual), usual);
     }
 
     #[test]
@@ -1105,9 +1191,14 @@ mod tests {
         let window = |line: &str| {
             let mut shell = Command::new("sh");
             let shell = shell.args(["-c", line]).stdout(Stdio::piped());
-            wait_for_answer(shell.spawn().unwrap(), &AtomicBool::new(false)).unwrap()
+            wait_for_answer(shell.spawn().unwrap(), &AtomicBool::new(false))
         };
-        assert_eq!(window("printf secret"), Some(b"secret".to_vec()));
-        assert_eq!(window("exit 1"), None);
+        let answer = window("printf secret").unwrap();
+        assert_eq!(answer.unwrap().as_slice(), b"secret");
+        assert!(window("exit 1").unwrap().is_none());
+        // The user has not refused in these cases.
+        for failure in ["exit 2", "exit 101", "kill -9 $$"] {
+            assert!(window(failure).is_err(), "{failure}");
+        }
     }
 }

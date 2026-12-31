@@ -1,24 +1,27 @@
 //! S-expressions in the form that libgcrypt calls canonical: every text comes
 //! with its length, as in `(5:value3:abc)`.
 
+use zeroize::Zeroizing;
+
 /// Most lists inside each other. `GnuPG` uses four.
 const DEEPEST: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Sexp {
-    Text(Vec<u8>),
+    /// Can be the key of a message, so it is erased at its end.
+    Text(Zeroizing<Vec<u8>>),
     List(Vec<Self>),
 }
 
 impl From<&str> for Sexp {
     fn from(text: &str) -> Self {
-        Self::Text(text.as_bytes().to_vec())
+        Self::Text(text.as_bytes().to_vec().into())
     }
 }
 
 impl From<Vec<u8>> for Sexp {
     fn from(text: Vec<u8>) -> Self {
-        Self::Text(text)
+        Self::Text(text.into())
     }
 }
 
@@ -50,7 +53,7 @@ fn parse_at(data: &mut &[u8], depth: usize) -> Option<Sexp> {
     let length = std::str::from_utf8(digits).ok()?.parse().ok()?;
     let (text, rest) = data.get(colon + 1..)?.split_at_checked(length)?;
     *data = rest;
-    Some(Sexp::Text(text.to_vec()))
+    Some(Sexp::Text(text.to_vec().into()))
 }
 
 impl Sexp {
@@ -60,12 +63,35 @@ impl Sexp {
         data.iter().all(|byte| *byte == 0).then_some(found)
     }
 
-    pub fn write(&self) -> Vec<u8> {
+    pub fn write(&self) -> Zeroizing<Vec<u8>> {
+        // Growing would leave copies behind.
+        let mut written = Zeroizing::new(Vec::with_capacity(self.room()));
+        self.write_to(&mut written);
+        written
+    }
+
+    /// At least as many bytes as it takes to write this.
+    fn room(&self) -> usize {
         match self {
-            Self::Text(text) => [text.len().to_string().as_bytes(), b":", text].concat(),
+            // No length has more digits, and there is a colon.
+            Self::Text(text) => 21 + text.len(),
+            Self::List(elements) => 2 + elements.iter().map(Self::room).sum::<usize>(),
+        }
+    }
+
+    fn write_to(&self, written: &mut Vec<u8>) {
+        match self {
+            Self::Text(text) => {
+                written.extend_from_slice(text.len().to_string().as_bytes());
+                written.push(b':');
+                written.extend_from_slice(text);
+            }
             Self::List(elements) => {
-                let inside: Vec<_> = elements.iter().flat_map(Self::write).collect();
-                [b"(", &inside[..], b")"].concat()
+                written.push(b'(');
+                for element in elements {
+                    element.write_to(written);
+                }
+                written.push(b')');
             }
         }
     }
@@ -82,7 +108,7 @@ impl Sexp {
         let Self::List(elements) = self else {
             return false;
         };
-        matches!(elements.first(), Some(Self::Text(text)) if text == name.as_bytes())
+        matches!(elements.first(), Some(Self::Text(text)) if **text == name.as_bytes())
     }
 
     /// The text behind the name, as in `(1:a3:abc)`.
@@ -105,7 +131,7 @@ mod tests {
     fn expression_is_read_and_written() {
         let text = b"(7:enc-val(4:ecdh(1:s2:ab)(1:e3:c)()))";
         let read = Sexp::parse(text).unwrap();
-        assert_eq!(read.write(), text);
+        assert_eq!(*read.write(), text);
         assert!(read.is_named("enc-val"));
         let point = read.find("ecdh").and_then(|inner| inner.find("e"));
         assert_eq!(point.and_then(Sexp::value), Some(&b"c)("[..]));

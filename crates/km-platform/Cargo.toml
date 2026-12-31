@@ -22,7 +22,11 @@ ureq.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
+signal-hook.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-permissions.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { workspace = true, features = ["pty"] }

@@ -3,9 +3,11 @@
 
 use crate::server::ServeError;
 use km_platform::fs::create_private_dir;
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, Metadata, OpenOptions, TryLockError};
 use std::io;
-use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::os::unix::net::UnixListener as Passed;
 use std::path::{Path, PathBuf};
 use tokio::net::{UnixListener, UnixStream};
@@ -13,9 +15,25 @@ use tokio::net::{UnixListener, UnixStream};
 pub struct Socket {
     pub listener: UnixListener,
     pub path: PathBuf,
-    /// Held for as long as the agent runs. Without one, the service manager
-    /// listens there, and the file of the socket stays when the agent ends.
-    lock: Option<File>,
+    /// Without this, the service manager listens there, and the file of the socket
+    /// stays when the agent ends.
+    own: Option<Own>,
+}
+
+/// What shows that a socket belongs to this agent.
+struct Own {
+    /// Held for as long as the agent runs.
+    lock: File,
+    /// The file of the socket, as another agent can have one of the same name.
+    socket: FileId,
+}
+
+/// The disk of a file and its number there. The number is not used again while
+/// the file is open.
+type FileId = (u64, u64);
+
+fn file_id(metadata: &Metadata) -> FileId {
+    (metadata.dev(), metadata.ino())
 }
 
 impl Socket {
@@ -30,14 +48,22 @@ impl Socket {
         }
     }
 
+    /// Removes the files of the socket, unless another agent took the place.
     pub fn remove(&self) {
-        if self.lock.is_none() {
-            return;
-        }
+        let Some(own) = &self.own else { return };
         // An agent that starts right now waits until both files are gone.
-        let _starting = self.path.parent().and_then(|dir| lock_directory(dir).ok());
-        let _ = std::fs::remove_file(&self.path);
-        let _ = std::fs::remove_file(lock_path(&self.path));
+        let Ok(_starting) = Starting::wait(&self.path) else {
+            return;
+        };
+        let remove = |path: &Path, id: FileId| {
+            if path.symlink_metadata().is_ok_and(|now| file_id(&now) == id) {
+                let _ = std::fs::remove_file(path);
+            }
+        };
+        remove(&self.path, own.socket);
+        if let Ok(lock) = own.lock.metadata() {
+            remove(&lock_path(&self.path), file_id(&lock));
+        }
     }
 }
 
@@ -49,24 +75,59 @@ fn failure(path: &Path) -> impl Fn(io::Error) -> ServeError {
     }
 }
 
-/// Where the agent at the socket `path` shows that it still runs.
-fn lock_path(path: &Path) -> PathBuf {
+/// A file next to the socket `path`.
+fn beside(path: &Path, ending: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
-    name.push(".lock");
+    name.push(ending);
     name.into()
 }
 
-/// Waits for other agents that start or end. The lock ends with the file.
-fn lock_directory(directory: &Path) -> io::Result<File> {
-    let file = File::open(directory)?;
-    file.lock()?;
-    Ok(file)
+/// Where the agent at the socket `path` shows that it still runs.
+fn lock_path(path: &Path) -> PathBuf {
+    beside(path, ".lock")
+}
+
+/// Opens a file only to lock it. NFS locks only files that can be written, and
+/// no folders.
+fn lockable() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.write(true).mode(0o600);
+    options
+}
+
+/// The turn to open or remove a socket. Others wait until this is dropped.
+struct Starting {
+    path: PathBuf,
+    /// Keeps the lock.
+    _file: File,
+}
+
+impl Starting {
+    fn wait(socket: &Path) -> io::Result<Self> {
+        let path = beside(socket, ".start");
+        loop {
+            let file = lockable().create(true).truncate(false).open(&path)?;
+            file.lock()?;
+            // Whoever had the turn before has removed the file.
+            let id = file_id(&file.metadata()?);
+            if path.symlink_metadata().is_ok_and(|now| file_id(&now) == id) {
+                return Ok(Self { path, _file: file });
+            }
+        }
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        // Before the lock ends, or else it could be the file of the next one.
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// Whether the agent at the socket `path` still runs. Agents of earlier versions
 /// have no lock, and count as dead.
 fn is_alive(path: &Path) -> io::Result<bool> {
-    let file = match File::open(lock_path(path)) {
+    let file = match lockable().open(lock_path(path)) {
         Ok(file) => file,
         Err(missing) if missing.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(other) => return Err(other),
@@ -87,11 +148,7 @@ fn hold(path: &Path) -> io::Result<File> {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
+    let file = lockable().create_new(true).open(path)?;
     file.lock()?;
     Ok(file)
 }
@@ -114,7 +171,7 @@ fn adopt(path: &Path, passed: Passed) -> Result<Socket, ServeError> {
     Ok(Socket {
         listener: UnixListener::from_std(passed).map_err(failure(&path))?,
         path,
-        lock: None,
+        own: None,
     })
 }
 
@@ -127,7 +184,7 @@ async fn bind(path: &Path) -> Result<Socket, ServeError> {
     // Two agents that start together would both find the socket of a dead one,
     // and the second would remove what the first has just opened. The lock ends
     // with this function.
-    let _starting = lock_directory(directory).map_err(&error)?;
+    let _starting = Starting::wait(path).map_err(&error)?;
     if let Ok(metadata) = path.symlink_metadata() {
         if !metadata.file_type().is_socket() {
             return Err(error(io::ErrorKind::AlreadyExists.into()));
@@ -152,10 +209,12 @@ async fn bind(path: &Path) -> Result<Socket, ServeError> {
         }
     }
     let lock = hold(path).map_err(&error)?;
+    let listener = UnixListener::bind(path).map_err(&error)?;
+    let socket = file_id(&path.symlink_metadata().map_err(error)?);
     Ok(Socket {
-        listener: UnixListener::bind(path).map_err(error)?,
+        listener,
         path: path.to_owned(),
-        lock: Some(lock),
+        own: Some(Own { lock, socket }),
     })
 }
 
@@ -190,7 +249,7 @@ mod tests {
     async fn refused_connection_of_a_running_agent_is_no_reason_to_replace_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("run/agent.sock");
-        let Socket { listener, lock, .. } = Socket::open(&path, None).await.unwrap();
+        let Socket { listener, own, .. } = Socket::open(&path, None).await.unwrap();
         drop(listener);
         let refused = Socket::open(&path, None).await.err();
         assert!(
@@ -198,11 +257,45 @@ mod tests {
             "{refused:?}"
         );
         // It was killed, so the next one takes over.
-        drop(lock);
+        drop(own);
         let next = Socket::open(&path, None).await.unwrap();
         UnixStream::connect(&path).await.unwrap();
         next.remove();
         let left = path.parent().unwrap().read_dir().unwrap().count();
         assert_eq!(left, 0);
+    }
+    #[tokio::test]
+    async fn ending_agent_leaves_the_socket_of_another_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run/agent.sock");
+        let first = Socket::open(&path, None).await.unwrap();
+        // For example, someone cleaned up the folder.
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        let second = Socket::open(&path, None).await.unwrap();
+        first.remove();
+        UnixStream::connect(&path).await.unwrap();
+        assert!(is_alive(&path).unwrap());
+        second.remove();
+        let left = path.parent().unwrap().read_dir().unwrap().count();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn only_one_agent_at_a_time_opens_a_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.sock");
+        let busy = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        let _turn = Starting::wait(&path).unwrap();
+                        assert!(!busy.swap(true, std::sync::atomic::Ordering::SeqCst));
+                        busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     }
 }

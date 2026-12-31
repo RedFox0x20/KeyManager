@@ -576,6 +576,29 @@ fn the_agent_asks_for_the_pin_and_then_uses_the_card() {
 
 #[test]
 #[cfg(all(unix, debug_assertions))]
+fn the_agent_learns_of_a_changed_pin() {
+    let home = Home::with_card_key();
+    let _agent = Agent(&home);
+    let unlock = |pin: &str| {
+        let signed = home.gpg_signs(&[], Some(pin));
+        assert!(signed.status.success(), "{signed:?}");
+    };
+    let key = || home.json(&["agent", "status"])["keys"][0].clone();
+    unlock("123456");
+    assert_eq!(key()["waiting"], false);
+    home.write("new", "654321\n");
+    let change = ["hardware", "pgp", "pin", "--new-pin-file"];
+    home.ok(&[&change[..], &["new", "--pin-file", "pin"]].concat());
+    assert_eq!(key()["waiting"], true);
+    unlock("654321");
+    let by_admin = ["pin", "--unblock", "--pin-file", "admin"];
+    home.ok(&[&change[..], &by_admin].concat());
+    assert_eq!(key()["waiting"], true);
+    assert_eq!(home.card()["pin_tries"], 3);
+}
+
+#[test]
+#[cfg(all(unix, debug_assertions))]
 fn the_pin_for_git_is_typed_once() {
     let home = Home::with_card_key();
     let _agent = Agent(&home);

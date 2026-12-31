@@ -56,10 +56,17 @@ fn open(socket: &Path) -> io::Result<Stream> {
     #[cfg(unix)]
     return Stream::connect(socket);
     #[cfg(windows)]
-    return std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(socket);
+    {
+        use km_platform::windows::{SECURITY_IDENTIFICATION, check_owner};
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(socket)?;
+        check_owner(&pipe)?;
+        Ok(pipe)
+    }
 }
 
 /// Why the agent no longer asks in a terminal that was kept for it.

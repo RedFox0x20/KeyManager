@@ -7,7 +7,7 @@
 use km_agent::cards::ReadCards;
 use km_agent::client::Client;
 use km_agent::gnupg;
-use km_agent::policy::{Approval, Approver, Policy, Purpose, Request};
+use km_agent::policy::{Approval, Approver, CannotAsk, Policy, Purpose, Request};
 use km_agent::server::{self, Offer, Preferences, Setup};
 use km_core::algorithm::PgpProfile;
 use km_pgp::edit;
@@ -29,6 +29,8 @@ use std::time::Duration;
 struct User {
     refuses: AtomicBool,
     absent: AtomicBool,
+    /// Whether no window opens, although there is a display.
+    fails: AtomicBool,
     unlocked: Mutex<Vec<Request>>,
     approved: Mutex<Vec<Request>>,
     /// How many signatures used SHA-1.
@@ -36,19 +38,25 @@ struct User {
 }
 
 impl Approver for User {
-    fn approve(&self, request: &Request) -> bool {
+    fn approve(&self, request: &Request) -> Result<bool, CannotAsk> {
+        if self.fails.load(Ordering::SeqCst) {
+            return Err(CannotAsk::Failed);
+        }
         self.approved.lock().unwrap().push(request.clone());
-        !self.refuses.load(Ordering::SeqCst)
+        Ok(!self.refuses.load(Ordering::SeqCst))
     }
 
-    fn passphrase(&self, request: &Request, _: bool) -> Option<SecretString> {
+    fn passphrase(&self, request: &Request, _: bool) -> Result<Option<SecretString>, CannotAsk> {
+        if self.fails.load(Ordering::SeqCst) {
+            return Err(CannotAsk::Failed);
+        }
         self.unlocked.lock().unwrap().push(request.clone());
         let answer = if request.card.is_some() {
             "123456"
         } else {
             "secret"
         };
-        (!self.refuses.load(Ordering::SeqCst)).then(|| answer.into())
+        Ok((!self.refuses.load(Ordering::SeqCst)).then(|| answer.into()))
     }
 
     fn signed_with_sha1(&self, _: &str, purpose: &Purpose) {
@@ -572,6 +580,12 @@ fn users_no_reaches_gpg() {
     assert!(!output.status.success());
     let message = String::from_utf8_lossy(&output.stderr);
     assert!(message.contains("cancelled"), "{message}");
+    // Without a question, the user has cancelled nothing.
+    agent.user.fails.store(true, Ordering::SeqCst);
+    let output = agent.run(&format!("-u {id} -bs"), b"hello");
+    assert!(!output.status.success());
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("No pinentry"), "{message}");
 }
 
 #[test]
@@ -733,13 +747,17 @@ fn programs_learn_that_the_agent_cannot_help() {
     let status = agent.client().status().unwrap().gnupg.unwrap();
     assert_eq!(status.problem.as_deref(), Some("no\nGnuPG"));
     assert_eq!(status.socket, agent.socket);
-    for socket in [&agent.socket, &agent.extra] {
+    // Another computer does not learn the reason.
+    for (socket, reason) in [
+        (&agent.socket, "no GnuPG"),
+        (&agent.extra, "this agent cannot serve GnuPG"),
+    ] {
         let stream = UnixStream::connect(socket).unwrap();
         let patience = Some(Duration::from_secs(10));
         stream.set_read_timeout(patience).unwrap();
         let mut answer = String::new();
         BufReader::new(stream).read_to_string(&mut answer).unwrap();
-        assert!(answer.starts_with("ERR ") && answer.ends_with("no GnuPG\n"));
+        assert!(answer.starts_with("ERR ") && answer.ends_with(&format!("{reason}\n")));
     }
 }
 
@@ -1003,4 +1021,192 @@ fn script_cannot_send_the_pin_of_a_card() {
     agent.gpg(&sign, b"");
     // The card is unlocked, and this use of it was approved.
     agent.with_passphrase("wrong", &sign).unwrap();
+}
+
+/// Sends `ssh-add -x` or `-X` without its question.
+fn lock(agent: &Agent, kind: u8, password: &str) {
+    let length = |length: usize| u32::try_from(length).unwrap().to_be_bytes();
+    let password = [&length(password.len())[..], password.as_bytes()].concat();
+    let message = [&length(1 + password.len())[..], &[kind], &password].concat();
+    let mut stream = UnixStream::connect(agent.sandbox.path().join("run/agent.sock")).unwrap();
+    stream.write_all(&message).unwrap();
+    let mut answer = [0; 5];
+    stream.read_exact(&mut answer).unwrap();
+    assert_eq!(answer, [0, 0, 0, 1, 6]);
+}
+
+#[test]
+fn locked_agent_uses_no_key_of_gnupg() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let create = "--passphrase EMPTY --quick-gen-key other default default never";
+    agent.gpg(create, b"");
+    let listed = agent.gpg("--with-colons --with-keygrip -K other", b"");
+    let listed = String::from_utf8(listed).unwrap();
+    let grip = listed.lines().find_map(|line| line.strip_prefix("grp:"));
+    let grip = grip.unwrap().trim_matches(':');
+    // Chosen before, and in the middle of a request.
+    let mut signs = Talk::start(&agent.socket);
+    assert_eq!(signs.ask(&format!("SIGKEY {grip}")), "OK");
+    assert_eq!(signs.ask(DIGEST), "OK");
+    let mut decrypts = Talk::start(&agent.socket);
+    assert_eq!(decrypts.ask(&format!("SETKEY {grip}")), "OK");
+    decrypts.send(b"PKDECRYPT");
+    while decrypts.line() != "INQUIRE CIPHERTEXT" {}
+    lock(&agent, 22, "password");
+    let missing = "67108881 No secret key";
+    for command in [
+        format!("HAVEKEY {grip}"),
+        format!("KEYINFO {grip}"),
+        "HAVEKEY --list".to_owned(),
+        "KEYINFO --list".to_owned(),
+        "PKSIGN".to_owned(),
+        format!("SIGKEY {grip}"),
+        format!("READKEY {grip}"),
+    ] {
+        let answer = signs.ask(&command);
+        assert!(answer.contains(missing), "{command}: {answer}");
+    }
+    for command in [
+        "GETINFO pid",
+        "KILLAGENT",
+        "CLEAR_PASSPHRASE x",
+        "PUT_SECRET x",
+        "nonsense",
+    ] {
+        let answer = signs.ask(command);
+        assert!(answer.contains("Forbidden"), "{command}: {answer}");
+    }
+    for command in [
+        "OPTION ttyname=/dev/null",
+        "GETINFO version",
+        "NOP",
+        "RESET",
+    ] {
+        assert_eq!(signs.ask(command), "OK", "{command}");
+    }
+    decrypts.send(b"D 1");
+    decrypts.send(b"END");
+    // It ends without an answer from the real agent.
+    assert_eq!(decrypts.line(), "");
+    lock(&agent, 23, "password");
+    assert_eq!(signs.ask(&format!("HAVEKEY {grip}")), "OK");
+    agent.signs("other");
+}
+
+#[test]
+fn other_computers_learn_as_little_as_from_gnupg() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    let [sign, _] = keygrips(&agent.generate(), &agent);
+    let mut talk = Talk::start(&agent.extra);
+    // The first one starts the agent of GnuPG, which stands behind ours.
+    let mut real = Talk::start(&agent.sandbox.path().join("run/gnupg/S.extra"));
+    for command in [
+        "HAVEKEY --list",
+        "HAVEKEY --list=1000",
+        "GETINFO pid",
+        "GETINFO socket_name",
+        "READKEY 0000000000000000000000000000000000000000",
+    ] {
+        for talk in [&mut talk, &mut real] {
+            let answer = talk.ask(command);
+            assert!(answer.contains("Forbidden"), "{command}: {answer}");
+        }
+    }
+    let answer = talk.ask(&format!("READKEY {sign}"));
+    assert!(answer.contains("Forbidden"), "{answer}");
+    for command in ["KEYINFO --list", "KEYINFO --ssh-list"] {
+        for talk in [&mut talk, &mut real] {
+            talk.send(command.as_bytes());
+            assert_eq!(talk.line(), "OK", "{command}");
+        }
+    }
+    // It must know the name of a key to use it.
+    assert_eq!(talk.ask(&format!("HAVEKEY {sign}")), "OK");
+    let mut greeting = String::new();
+    BufReader::new(UnixStream::connect(&agent.extra).unwrap())
+        .read_line(&mut greeting)
+        .unwrap();
+    assert_eq!(greeting, "OK Pleased to meet you\n");
+}
+
+/// How often parts of a secret are in the memory of this process. It is hidden, so that
+/// it is not found itself.
+#[cfg(target_os = "linux")]
+fn copies(hidden: &[u8]) -> usize {
+    use std::os::unix::fs::FileExt as _;
+    // Encoded, some bytes of it look different.
+    let parts = hidden.as_chunks::<8>().0;
+    let parts: Vec<_> = parts.iter().map(|part| u64::from_be_bytes(*part)).collect();
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let memory = std::fs::File::open("/proc/self/mem").unwrap();
+    let mut found = 0;
+    for line in maps.lines().filter(|line| line.contains(" rw-p ")) {
+        let (start, end) = line.split_once(' ').unwrap().0.split_once('-').unwrap();
+        let [start, end] = [start, end].map(|n| u64::from_str_radix(n, 16).unwrap());
+        let mut part = vec![0; usize::try_from(end - start).unwrap()];
+        // Some parts cannot be read.
+        if memory.read_exact_at(&mut part, start).is_ok() {
+            let mut last = 0;
+            for byte in &part {
+                last = last << 8 | u64::from(*byte);
+                found += usize::from(parts.contains(&!last));
+            }
+        }
+        part.fill(0);
+    }
+    found
+}
+
+/// Opens a message with an RSA key, for which the agent gives the whole session
+/// key to `gpg`.
+#[cfg(target_os = "linux")]
+#[test]
+fn session_keys_are_erased() {
+    if !have_tools(&TOOLS) {
+        return;
+    }
+    let agent = Agent::start();
+    // One key stays with the agent of GnuPG, the other one moves to us.
+    agent.gpg(
+        "--passphrase EMPTY --quick-gen-key Theirs rsa2048 encr never",
+        b"",
+    );
+    let origin = Sandbox::new();
+    let gpg = |arguments: &str| {
+        let common = "--batch --yes --pinentry-mode loopback --passphrase secret";
+        let arguments: Vec<_> = common.split(' ').chain(arguments.split(' ')).collect();
+        origin.run_ok("gpg", &arguments, b"")
+    };
+    gpg("--quick-gen-key Ours rsa2048 sign never");
+    let listed = String::from_utf8(gpg("--with-colons -k")).unwrap();
+    let id = listed.lines().find(|line| line.starts_with("fpr")).unwrap();
+    let id = id.split(':').nth(9).unwrap();
+    gpg(&format!("--quick-add-key {id} rsa2048 encr never"));
+    agent.import(&gpg("--export-secret-keys"), &gpg("--export"));
+    for user in ["Theirs", "Ours"] {
+        let mut left = 0;
+        for _ in 0..3 {
+            let sealed = agent.gpg(&format!("-r {user} -e"), b"text");
+            let opened = agent.run("--show-session-key -d", &sealed);
+            let shown = String::from_utf8(opened.stderr).unwrap();
+            let key = shown.split_once("session key: '9:");
+            let (_, key) = key.unwrap_or_else(|| panic!("{user}: {shown}"));
+            let key = &key.as_bytes()[..64];
+            let digit = |byte: u8| char::from(byte).to_digit(16).unwrap();
+            let hidden: Vec<u8> = key
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[a, b]| !u8::try_from(digit(*a) << 4 | digit(*b)).unwrap())
+                .collect();
+            left += copies(&hidden);
+        }
+        assert_eq!(left, 0, "{user}");
+    }
 }

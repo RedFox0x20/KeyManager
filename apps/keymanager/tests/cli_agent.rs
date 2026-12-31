@@ -297,6 +297,37 @@ fn agent_keeps_keys_at_the_lock_if_the_user_wants_that() {
     assert_eq!(home.keys(), 1);
 }
 
+#[test]
+fn agent_keeps_the_settings_that_it_could_read() {
+    if !have_tools(&["dbus-daemon", "ssh-add"]) {
+        return;
+    }
+    let home = Home::start("");
+    home.delays.recv_timeout(PATIENCE).unwrap();
+    home.ok("ssh generate id --no-passphrase");
+    home.ok("ssh generate other --no-passphrase");
+    let settings = "[agent]\nforget_on_lock = false\nforget_after_minutes = 5\n";
+    home.sandbox.write("config/settings.toml", settings);
+    home.ok("agent add id");
+    // For example, an editor has written only a part of the file so far.
+    home.sandbox.write("config/settings.toml", "[agent");
+    home.lock(OWN_SESSION);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(home.keys(), 1);
+    let added = home
+        .sandbox
+        .command("ssh-add")
+        .arg("ssh/other")
+        .env("SSH_AUTH_SOCK", home.sandbox.path().join("run/agent.sock"))
+        .status();
+    assert!(added.unwrap().success());
+    let keys = home.status()["keys"].take();
+    for key in keys.as_array().unwrap() {
+        let left = key["seconds_left"].as_u64();
+        assert!(left.is_some_and(|left| left <= 300), "{key}");
+    }
+}
+
 /// Runs a line of shell in a terminal of its own, where `$PROGRAM` is ours.
 fn open_terminal(home: &Home, line: &str) -> Child {
     home.sandbox
@@ -654,6 +685,47 @@ fn key_that_needs_an_answer_is_refused_without_anybody_to_ask() {
     let (added, error) = run(&command);
     assert!(added && !error.contains(hint), "{error}");
     home.ok(sign);
+}
+
+#[test]
+fn agent_in_the_background_leaves_the_terminal_alone() {
+    if !have_tools(&["dbus-daemon", "script", "ssh-keygen", "timeout"]) {
+        return;
+    }
+    let home = home_with_forgotten_key();
+    home.ok("agent stop");
+    // The shell gives each program a group of its own, and the terminal to those in
+    // front. The system would stop the agent if it asked there from the background.
+    let line = "set -m; $PROGRAM agent run & \
+                until $PROGRAM agent status > /dev/null 2>&1; do sleep 0.1; done; \
+                $PROGRAM agent add id --approval ask --passphrase-file pw; \
+                timeout 10 ssh-keygen -Y sign -n git -f id.pub < pw; echo code $?; sleep 0.5; fg";
+    let terminal = Waiting::open(&home, line);
+    let shown = terminal.sees("code 255");
+    assert!(!shown.contains("[y/N]"), "{shown}");
+    // In front, it asks there, also for programs elsewhere.
+    terminal.sees("agent run");
+    let program = sign(&home);
+    terminal.sees("[y/N]");
+    terminal.types("y\n");
+    assert!(signs(program));
+}
+
+/// A refusal has code 1.
+#[cfg(feature = "gui")]
+#[test]
+fn window_that_cannot_open_is_no_refusal() {
+    let sandbox = Sandbox::new();
+    let mut window = isolated(env!("CARGO_BIN_EXE_keymanager"), sandbox.path());
+    let mut window = window
+        .args(["agent", "ask"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let question = br#"{"TouchCard":"Me"}"#;
+    window.stdin.take().unwrap().write_all(question).unwrap();
+    assert_eq!(window.wait().unwrap().code(), Some(6));
 }
 
 #[test]

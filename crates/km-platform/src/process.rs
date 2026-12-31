@@ -84,13 +84,44 @@ mod swap {
 
     /// Whether some swap space would keep data as it is.
     pub fn is_open() -> bool {
-        let is_encrypted = |device: &str| {
-            let name = device.strip_prefix("/dev/").unwrap_or_default();
-            let kind = read_to_string(format!("/sys/block/{name}/dm/uuid"));
-            kind.is_ok_and(|kind| kind.starts_with("CRYPT-"))
-        };
         let list = read_to_string("/proc/swaps").unwrap_or_default();
-        devices(&list).any(|device| !is_encrypted(device))
+        devices(&list).any(|device| {
+            let name = device.strip_prefix("/dev/").unwrap_or_default();
+            !is_encrypted(Path::new("/sys/class/block"), name, DEPTH)
+        })
+    }
+
+    /// So many layers can lie between a swap space and its disk.
+    pub const DEPTH: u8 = 8;
+
+    /// Whether everything on this device is encrypted, by itself or because all
+    /// devices below it are, such as an LVM volume on a LUKS partition.
+    pub fn is_encrypted(devices: &Path, name: &str, depth: u8) -> bool {
+        // These only check the data.
+        const CHECKS: [&str; 3] = ["CRYPT-VERITY", "CRYPT-INTEGRITY", "CRYPT-SUBDEV"];
+        // A swap file is not a device.
+        if name.is_empty() || name.contains('/') {
+            return false;
+        }
+        let device = devices.join(name);
+        let kind = read_to_string(device.join("dm/uuid")).unwrap_or_default();
+        if kind.starts_with("CRYPT-") && !CHECKS.iter().any(|check| kind.starts_with(check)) {
+            return true;
+        }
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        let Ok(below) = device.join("slaves").read_dir() else {
+            return false;
+        };
+        let mut below = below.peekable();
+        below.peek().is_some()
+            && below.all(|entry| {
+                let name = entry
+                    .ok()
+                    .and_then(|entry| entry.file_name().into_string().ok());
+                name.is_some_and(|name| is_encrypted(devices, &name, depth))
+            })
     }
 
     /// The swap spaces on a disk.
@@ -135,7 +166,34 @@ mod swap {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::swap::{devices, locked};
+    use super::swap::{DEPTH, devices, is_encrypted, locked};
+
+    #[test]
+    fn volumes_on_an_encrypted_disk_are_encrypted() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = |name: &str, kind: &str, below: &[&str]| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.join("dm")).unwrap();
+            std::fs::write(path.join("dm/uuid"), format!("{kind}\n")).unwrap();
+            for name in below {
+                std::fs::create_dir_all(path.join("slaves").join(name)).unwrap();
+            }
+        };
+        std::fs::create_dir_all(dir.path().join("sda2/slaves")).unwrap();
+        device("dm-0", "CRYPT-LUKS2-0123-root", &["sda2"]);
+        device("dm-1", "LVM-abc", &["dm-0"]);
+        device("dm-2", "LVM-def", &["dm-0", "sda2"]);
+        device("dm-3", "LVM-ghi", &["sda2"]);
+        device("dm-4", "CRYPT-VERITY-0123-usr", &["sda2"]);
+        device("dm-5", "LVM-loop", &["dm-5"]);
+        let encrypted = |name| is_encrypted(dir.path(), name, DEPTH);
+        assert!(encrypted("dm-0"));
+        assert!(encrypted("dm-1"));
+        // A part of them is on an open disk.
+        for open in ["dm-2", "dm-3", "dm-4", "dm-5", "sda2", "missing", ""] {
+            assert!(!encrypted(open), "{open}");
+        }
+    }
 
     #[test]
     fn compressed_memory_is_no_disk() {

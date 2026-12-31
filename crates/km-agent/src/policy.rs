@@ -286,17 +286,37 @@ pub struct CardPin {
     pub tries: u8,
 }
 
+/// Why the user was not asked. This is no refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CannotAsk {
+    /// There is no terminal or display.
+    Nowhere,
+    /// There is one, but the question could not be shown there, or its answer not
+    /// be read.
+    Failed,
+}
+
 /// Asks the user. Called outside the threads that serve other requests, one
 /// question at a time.
 pub trait Approver: Send + Sync {
-    /// Whether the user agrees. When nobody can be asked, the answer is no.
-    fn approve(&self, request: &Request) -> bool;
+    /// Whether the user agrees.
+    ///
+    /// # Errors
+    /// Tells why the user could not be asked. The key is not used then either.
+    fn approve(&self, request: &Request) -> Result<bool, CannotAsk>;
 
     /// Asks for the passphrase of a key that was forgotten, or for the PIN of the
-    /// card if the request names one. `wrong` tells that
-    /// the answer before was wrong. When nobody can be asked, there is none.
-    fn passphrase(&self, _request: &Request, _wrong: bool) -> Option<SecretString> {
-        None
+    /// card if the request names one. `wrong` tells that the answer before was
+    /// wrong. Returns `None` when the user refuses.
+    ///
+    /// # Errors
+    /// Tells why the user could not be asked.
+    fn passphrase(
+        &self,
+        _request: &Request,
+        _wrong: bool,
+    ) -> Result<Option<SecretString>, CannotAsk> {
+        Err(CannotAsk::Nowhere)
     }
 
     /// Whether anybody can be asked now.

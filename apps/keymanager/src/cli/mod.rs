@@ -56,6 +56,9 @@ pub enum Exit {
     UnknownSigner = 4,
     /// A passphrase is missing or wrong.
     Passphrase = 5,
+    /// The agent's window with a question failed, which is no refusal.
+    #[cfg(feature = "gui")]
+    CannotAsk = 6,
 }
 
 /// Takes the algorithm that the user named, or the usual one, and tells why.

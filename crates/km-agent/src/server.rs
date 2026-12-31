@@ -34,7 +34,7 @@ use ssh_agent_lib::proto::{
     PrivateCredential, RemoveIdentity, Request as Message, Response, SignRequest, SmartcardKey,
 };
 use ssh_agent_lib::ssh_encoding::{Decode, Decoder, Encode};
-use ssh_key::{Certificate, PrivateKey, PublicKey, Signature};
+use ssh_key::{Algorithm, Certificate, PrivateKey, PublicKey, Signature};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -275,7 +275,7 @@ async fn listen(listener: &mut Listener, shared: Arc<Shared>) -> io::Result<()> 
         tokio::spawn(async move {
             // An error means that the program is gone or does not speak the
             // protocol. Either way, there is nobody to tell.
-            while let Ok(Some(message)) = wire::read(&mut stream).await {
+            while let Ok(Some(message)) = wire::read(&mut stream, connection.longest()).await {
                 let (shared, caller) = (
                     Arc::clone(&connection.shared),
                     Arc::clone(&connection.caller),
@@ -338,7 +338,17 @@ impl Connection {
             remote: false,
             sha1,
         };
-        self.shared.authorize(id, purpose, from).await
+        let secret = self.shared.authorize(id, purpose, from).await;
+        secret.map_err(String::from)
+    }
+
+    /// Longest message to accept. Nobody else may fill our memory.
+    const fn longest(&self) -> usize {
+        if self.peer.stranger || self.bindings.is_forwarded() {
+            wire::LONGEST_OPENSSH
+        } else {
+            wire::LONGEST
+        }
     }
 
     /// Only the user's own programs on this computer may change the agent.
@@ -396,7 +406,8 @@ impl Connection {
 
     /// Adds a certificate for a key that is here already. `ssh-add` sends the
     /// key first and then, once more, the key with its certificate. For kinds of
-    /// keys whose second message the library cannot read, the first suffices.
+    /// keys whose second message the library cannot read, the first suffices, but
+    /// the limits in the second one count too.
     fn attach_certificate(&self, message: &[u8]) -> Option<()> {
         self.check_control().ok()?;
         let (&kind, mut rest) = message.split_first()?;
@@ -405,11 +416,26 @@ impl Connection {
         }
         let _algorithm = wire::string(&mut rest)?;
         let certificate = Certificate::from_bytes(wire::string(&mut rest)?).ok()?;
+        let limits = if kind == wire::ADD_ID_CONSTRAINED {
+            skip_private(&certificate.algorithm(), &mut rest)?;
+            let _comment = wire::string(&mut rest)?;
+            Limits::read(read_constraints(rest)?).ok()?
+        } else {
+            Limits::default()
+        };
+        let mut policy = limits.policy;
+        let usual = || (self.shared.preferences)().lifetime;
+        policy.lifetime = policy.lifetime.or_else(usual);
         let id = PublicKey::from(certificate.public_key().clone());
         let mut state = self.shared.state();
-        // With the limits of the key, since those in the message are unread.
         let held = state.find(&id.to_bytes().ok()?)?.certified(&certificate);
-        state.add(held.ok()?);
+        let mut held = held.ok()?.limited(policy)?;
+        if let Some(old) = state.find(&held.id) {
+            held.keep_limits(old);
+        }
+        // It is here because of the program, not because of the settings.
+        held.offered = false;
+        state.add(held);
         Some(())
     }
 
@@ -587,6 +613,9 @@ impl Connection {
                 self.shared.close_devices().await;
             }
             Command::ForgetCard { card } => {
+                if let Some(cards) = &self.shared.cards {
+                    cards.pin_changed(&card);
+                }
                 let source = Some(Source::Card(card));
                 self.shared.state().forget(|key| key.source == source);
             }
@@ -698,6 +727,7 @@ impl Connection {
         if loaded.is_err() {
             // The attempt has closed the token.
             self.shared.state().keys.retain(|key| !is_there(key));
+            self.shared.drop_lost_devices().await;
         }
         self.shared.close_devices().await;
         (loaded.is_ok() && added)
@@ -790,6 +820,8 @@ impl Connection {
         let failed = answer.first() == Some(&wire::FAILURE);
         let mut rest = message.get(1..).unwrap_or_default();
         let subject = wire::string(&mut rest).unwrap_or_default();
+        let caller = Arc::clone(&self.caller);
+        // If the program ends, we hang up, and the other agent takes its question back.
         let help = match kind {
             // Told even while we are locked, or else they would take later
             // requests from another computer for ones from here.
@@ -807,7 +839,10 @@ impl Connection {
                     return answer;
                 }
                 match self.others() {
-                    Some(others) => others.ask_holder(subject, &message).await,
+                    Some(others) => {
+                        let work = others.ask_holder(subject, &message);
+                        caller.unless_gone(work).await.flatten()
+                    }
                     None => None,
                 }
             }
@@ -817,16 +852,26 @@ impl Connection {
             {
                 None
             }
-            // What we cannot hold, such as security keys and PKCS#11 tokens.
-            wire::ADD_IDENTITY
-            | wire::ADD_ID_CONSTRAINED
-            | wire::ADD_SMARTCARD_KEY
-            | wire::ADD_SMARTCARD_KEY_CONSTRAINED
-            | wire::REMOVE_SMARTCARD_KEY
+            wire::ADD_SMARTCARD_KEY | wire::ADD_SMARTCARD_KEY_CONSTRAINED
                 if failed && self.check_control().is_ok() =>
             {
                 match self.others() {
-                    Some(others) => others.ask_any(&message).await,
+                    Some(others) => {
+                        let work = others.hand_over(&message);
+                        caller.unless_gone(work).await.flatten()
+                    }
+                    None => None,
+                }
+            }
+            // What we cannot hold, such as security keys.
+            wire::ADD_IDENTITY | wire::ADD_ID_CONSTRAINED | wire::REMOVE_SMARTCARD_KEY
+                if failed && self.check_control().is_ok() =>
+            {
+                match self.others() {
+                    Some(others) => {
+                        let work = others.ask_any(&message);
+                        caller.unless_gone(work).await.flatten()
+                    }
                     None => None,
                 }
             }
@@ -865,7 +910,10 @@ impl Connection {
             Secret::SecurityKey(key) => {
                 let devices = self.shared.devices.as_ref().ok_or(AgentError::Failure)?;
                 let prompts = self.shared.approver.device_prompts();
-                let signature = devices.sign_with_key(&key, &request, prompts).await;
+                let work = devices.sign_with_key(&key, &request, prompts);
+                // The security key stops blinking when nobody waits any more.
+                let signature = self.caller.unless_gone(work).await;
+                let signature = signature.ok_or(AgentError::Failure)?;
                 return signature.map_err(AgentError::other);
             }
             Secret::Card(key) => {
@@ -877,6 +925,9 @@ impl Connection {
             Secret::Token(key) => {
                 let devices = self.shared.devices.as_ref().ok_or(AgentError::Failure)?;
                 let signature = devices.sign_with_token(&key, &request).await;
+                if signature.is_err() {
+                    self.shared.drop_lost_devices().await;
+                }
                 return signature.map_err(AgentError::other);
             }
         };
@@ -906,6 +957,38 @@ fn read_ssh(
         return Err("the certificate is for another key".into());
     }
     Ok((key, certificate))
+}
+
+/// Skips the secret part of a key that comes with a certificate, for the kinds that
+/// the library does not know. `None` for all others.
+fn skip_private(algorithm: &Algorithm, rest: &mut &[u8]) -> Option<()> {
+    match algorithm {
+        Algorithm::MlDsa44Ed25519 | Algorithm::MlDsa87P384 => {
+            wire::string(rest)?;
+        }
+        Algorithm::SkEd25519 | Algorithm::SkEcdsaSha2NistP256 => {
+            if *algorithm == Algorithm::SkEd25519 {
+                let _public = wire::string(rest)?;
+            }
+            let _application = wire::string(rest)?;
+            let (_flags, after) = rest.split_first()?;
+            *rest = after;
+            let _handle = wire::string(rest)?;
+            let _reserved = wire::string(rest)?;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Reads the limits at the end of a message.
+fn read_constraints(rest: &[u8]) -> Option<Vec<KeyConstraint>> {
+    let mut decoder = Decoder::from_bytes(rest).ok()?;
+    let mut constraints = Vec::new();
+    while !decoder.is_finished() {
+        constraints.push(KeyConstraint::decode(&mut decoder).ok()?);
+    }
+    Some(constraints)
 }
 
 /// Why a command was not carried out.
@@ -990,7 +1073,7 @@ fn add_pgp(
     let secret = match (&source, passphrase) {
         (Source::Card(card), Some(pin)) => {
             let cards = cards.ok_or("this agent does not use cards")?;
-            let pin = Pin::new(pin);
+            let pin = (Pin::new(pin), cards.changes(card));
             // The card has checked the PIN, and may still be in use.
             Some(on_card(card, id, &store, cards, pin).map_err(|e| e.to_string())?)
         }
@@ -1091,8 +1174,10 @@ impl Session for Connection {
             return Err(AgentError::Failure);
         }
         if let Some(devices) = &self.shared.devices {
-            // If this fails, the token is closed the hard way.
-            let _ = devices.unload(&key).await;
+            // If this fails, all tokens are closed the hard way.
+            if devices.unload(&key).await.is_err() {
+                self.shared.drop_lost_devices().await;
+            }
         }
         self.shared.close_devices().await;
         Ok(())
@@ -1114,14 +1199,25 @@ impl Session for Connection {
     }
 
     async fn lock(&mut self, password: String) -> Result<(), AgentError> {
+        let password = SecretString::from(password);
         self.control()?;
-        self.shared.state().locked = Some(password.into());
+        let mut state = self.shared.state();
+        // Another program may have been faster.
+        if state.locked.is_some() {
+            return Err(AgentError::Failure);
+        }
+        state.locked = Some(password);
         Ok(())
     }
 
     async fn unlock(&mut self, password: String) -> Result<(), AgentError> {
         let password = SecretString::from(password);
         if self.peer.stranger || self.bindings.is_forwarded() {
+            return Err(AgentError::Failure);
+        }
+        // Through several connections, guessing would not be slow.
+        let _turn = self.shared.unlocking.lock().await;
+        if self.caller.is_gone() {
             return Err(AgentError::Failure);
         }
         let unlocked = {
@@ -1294,6 +1390,7 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
             misses_lock: AtomicBool::new(false),
             asking: tokio::sync::Mutex::default(),
             asks_for: Mutex::default(),
+            unlocking: tokio::sync::Mutex::default(),
             stop: Notify::new(),
         });
         #[cfg(unix)]
@@ -1343,16 +1440,16 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
 mod tests {
     use super::*;
     use crate::keys::State;
-    use crate::policy::Request;
+    use crate::policy::{CannotAsk, Request};
 
     /// Agrees to everything and counts the questions.
     #[derive(Default)]
     struct User(Mutex<Vec<Request>>);
 
     impl Approver for User {
-        fn approve(&self, request: &Request) -> bool {
+        fn approve(&self, request: &Request) -> Result<bool, CannotAsk> {
             self.0.lock().unwrap().push(request.clone());
-            true
+            Ok(true)
         }
     }
 
@@ -1393,6 +1490,7 @@ mod tests {
             misses_lock: AtomicBool::new(false),
             asking: tokio::sync::Mutex::default(),
             asks_for: Mutex::default(),
+            unlocking: tokio::sync::Mutex::default(),
             stop: Notify::new(),
         };
         (Arc::new(shared), user)
@@ -1417,7 +1515,9 @@ mod tests {
     }
 
     fn run<T>(work: impl Future<Output = T>) -> T {
-        let runtime = tokio::runtime::Builder::new_current_thread().build();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build();
         runtime.unwrap().block_on(work)
     }
 
@@ -1454,6 +1554,30 @@ mod tests {
         let asked = user.0.lock().unwrap();
         let remembered: Vec<_> = asked.iter().map(|r| r.remember.is_some()).collect();
         assert_eq!(remembered, [true, false, false]);
+    }
+
+    #[test]
+    fn only_one_password_at_a_time_is_tried() {
+        let (shared, _) = agent();
+        let mut first = connect(&shared, "ssh-add", false);
+        let mut second = connect(&shared, "ssh-add", false);
+        run(async {
+            first.lock("right".to_owned()).await.unwrap();
+            // The first password stays.
+            assert!(second.lock("other".to_owned()).await.is_err());
+            let start = std::time::Instant::now();
+            let (wrong, right) = tokio::join!(
+                first.unlock("wrong".to_owned()),
+                second.unlock("right".to_owned())
+            );
+            assert!(wrong.is_err() && right.is_ok());
+            assert!(start.elapsed() >= PENALTY);
+            // Of a program that has ended, none is tried.
+            first.lock("right".to_owned()).await.unwrap();
+            second.caller.leave();
+            assert!(second.unlock("right".to_owned()).await.is_err());
+        });
+        assert!(shared.state().locked.is_some());
     }
 
     #[test]

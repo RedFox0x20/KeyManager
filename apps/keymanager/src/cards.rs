@@ -8,6 +8,7 @@ use crate::activity;
 use crate::messages::printable;
 use crate::own::{self, PGP_HINT};
 use anyhow::{Context as _, Result, anyhow, bail};
+use km_agent::client::{Client, ClientError};
 use km_hardware::card::{
     self, CardError, CardInfo, CardSource, NewCardKey, OpenCard, Pin, Readers, Slot,
 };
@@ -174,6 +175,21 @@ pub fn opening_card(
     }
     let mut encrypting = entry.info.subkeys.iter().filter(|subkey| subkey.encrypts);
     Ok(encrypting.find_map(|subkey| on_card(entry, &subkey.fingerprint)))
+}
+
+/// Lets the agent ask for the PIN of this card again, because it was changed,
+/// unblocked or reset. With the old one, the agent would use up a try.
+///
+/// The result says what to tell the user if that did not work.
+pub fn forget_pin(paths: &Paths, card: &str) -> Option<&'static str> {
+    let told = Client::connect(&paths.agent_socket()).and_then(|mut agent| agent.forget_card(card));
+    match told {
+        Ok(()) | Err(ClientError::NotRunning) => None,
+        Err(_) => Some(
+            "The agent may still use the old PIN, which would count as a wrong one. Restart it \
+             with `keymanager agent stop` and `keymanager agent start`.",
+        ),
+    }
 }
 
 /// Prepares one signature by a card.

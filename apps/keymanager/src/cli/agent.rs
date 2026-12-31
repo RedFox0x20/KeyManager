@@ -5,7 +5,7 @@ use super::pgp::current_passphrase;
 use super::{Context, Exit};
 use crate::activity::record;
 use crate::agent_keys;
-use crate::agent_process::{self, Started};
+use crate::agent_process::{self, Current, Started};
 #[cfg(unix)]
 use crate::gnupg_setup;
 use crate::messages::{printable, shell_quote};
@@ -18,7 +18,7 @@ use clap::{Args, Subcommand};
 #[cfg(unix)]
 use km_agent::client::{self, Ended};
 use km_agent::client::{Client, ClientError, HeldKey};
-use km_agent::policy::{Approval, Policy, is_until_forgotten};
+use km_agent::policy::{Approval, Approver as _, Policy, is_until_forgotten};
 use km_agent::server::{Preferences, Setup};
 use km_core::outdated::Outdated;
 use km_core::settings::{Agent as AgentSettings, Settings};
@@ -47,7 +47,7 @@ pub enum Command {
     /// Run the agent in the foreground, for service managers
     ///
     /// Questions appear in this terminal, or in a window when there is no
-    /// terminal.
+    /// terminal or the agent runs in its background.
     Run {
         /// Offer the keys of this SSH agent too, besides those that `join`
         /// added; can be repeated
@@ -534,6 +534,8 @@ fn print_env(socket: &Path, cx: &Context) -> Result<()> {
 
 /// Runs the agent until it is stopped.
 fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Result<()> {
+    // A signal ends the agent in an orderly way, which includes its sockets.
+    km_platform::temporary::leave_signals_alone();
     #[cfg(unix)]
     let passed = agent_process::Passed::take()?;
     if detached {
@@ -554,7 +556,7 @@ fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Resul
         terminal: !cx.batch && std::io::stdin().is_terminal(),
         paths: cx.paths.clone(),
     };
-    if !user.terminal && !prompt::has_window() {
+    if !user.can_ask() {
         cx.message("There is no terminal or display, so keys that need approval are refused.");
     }
     // A mistake in the settings must not leave the user without an agent.
@@ -562,8 +564,9 @@ fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Resul
         .inspect_err(|error| cx.message(&format!("error: {error}")))
         .unwrap_or_default()
         .agent;
-    let paths = cx.paths.clone();
-    let offers = Box::new(move || agent_process::offers(&paths));
+    let current = Arc::new(Current::new(cx.paths.clone(), settings.clone()));
+    let (known, paths) = (Arc::clone(&current), cx.paths.clone());
+    let offers = Box::new(move || agent_process::offers(&paths, &known.read()));
     #[cfg(unix)]
     let gnupg = (settings.gnupg || passed.gnupg.iter().any(Option::is_some))
         .then(|| gnupg_setup::for_agent(&cx.paths, passed.gnupg));
@@ -574,9 +577,8 @@ fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Resul
     }
     let mut others = settings.join;
     others.extend(join.iter().cloned());
-    let paths = cx.paths.clone();
     let preferences = Box::new(move || {
-        let agent = Settings::load(&paths).unwrap_or_default().agent;
+        let agent = current.read();
         Preferences {
             lifetime: agent.lifetime(),
             forget_on_lock: agent.forget_on_lock,
@@ -597,10 +599,30 @@ fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Resul
         approver: Arc::new(user),
         preferences,
     };
-    km_agent::server::run(setup, || {
+    let ended = km_agent::server::run(setup, || {
         cx.message(&format!("The agent is ready at {}.", socket.display()));
-    })?;
-    Ok(())
+    });
+    // Work for which nobody waits any more ends together with this program.
+    km_platform::temporary::remove_all();
+    Ok(ended?)
+}
+
+/// Asks the user in a window.
+#[cfg(feature = "gui")]
+fn ask(
+    #[cfg(feature = "offscreen")] offscreen: &crate::gui::offscreen::Options,
+    cx: &Context,
+) -> Result<Exit> {
+    let prompt = serde_json::from_reader(std::io::stdin().lock())?;
+    #[cfg(feature = "offscreen")]
+    if offscreen.run_prompt(&cx.paths, &prompt)? {
+        return Ok(Exit::Success);
+    }
+    let Some(answer) = crate::gui::prompt::run(&cx.paths, prompt)? else {
+        return Ok(Exit::Failure);
+    };
+    cx.out.raw(answer.as_bytes())?;
+    Ok(Exit::Success)
 }
 
 /// Chooses whether the agent asks its questions in this terminal.
@@ -674,15 +696,16 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             #[cfg(feature = "offscreen")]
             offscreen,
         } => {
-            let prompt = serde_json::from_reader(std::io::stdin().lock())?;
-            #[cfg(feature = "offscreen")]
-            if offscreen.run_prompt(&cx.paths, &prompt)? {
-                return Ok(Exit::Success);
-            }
-            let Some(answer) = crate::gui::prompt::run(&cx.paths, prompt)? else {
-                return Ok(Exit::Failure);
-            };
-            cx.out.raw(answer.as_bytes())?;
+            let answered = ask(
+                #[cfg(feature = "offscreen")]
+                offscreen,
+                cx,
+            );
+            // The agent must not take a failure for a refusal.
+            return Ok(answered.unwrap_or_else(|error| {
+                cx.message(&format!("error: {error:#}"));
+                Exit::CannotAsk
+            }));
         }
     }
     Ok(Exit::Success)

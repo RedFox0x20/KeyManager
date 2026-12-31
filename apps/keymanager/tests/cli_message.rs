@@ -498,3 +498,38 @@ fn contents_cannot_control_the_terminal() {
     assert!(shown[..ours].ends_with('\n'), "{shown:?}");
     assert!(ours > shown.find("by Bank").unwrap());
 }
+
+#[cfg(unix)]
+#[test]
+fn signal_leaves_no_part_of_a_file_behind() {
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let me = Home::new("Me");
+    let mut program = isolated(env!("CARGO_BIN_EXE_keymanager"), me.0.path())
+        .args(["encrypt", "-", "-r", "Me", "--output", "sealed"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let parts = || {
+        let names = me.0.path().read_dir().unwrap();
+        let names = names.map(|entry| entry.unwrap().file_name());
+        let is_part =
+            |name: &std::ffi::OsString| name.to_string_lossy().starts_with(".keymanager-");
+        names.filter(is_part).count()
+    };
+    let start = Instant::now();
+    while parts() == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "nothing is written"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let id = program.id().to_string();
+    let killed = std::process::Command::new("kill").arg(id).status().unwrap();
+    assert!(killed.success());
+    let status = program.wait().unwrap();
+    assert_eq!(status.signal(), Some(15));
+    assert_eq!(parts(), 0);
+}

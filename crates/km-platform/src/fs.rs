@@ -1,10 +1,13 @@
 //! Files that only their owner may read, written so that a crash or a full
 //! disk never leaves a damaged file behind.
 
+use crate::temporary;
+#[cfg(windows)]
+use crate::windows::restrict_to_owner;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use tempfile::{PathPersistError, TempDir, TempPath};
+use tempfile::{NamedTempFile, PathPersistError, TempDir, TempPath};
 
 /// What to do when the target file already exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,16 +54,27 @@ pub fn create_private_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(path)?;
-    for folder in missing {
+    for folder in &missing {
         keep_names(folder_of(folder));
     }
-    restrict_to_owner(path)
+    // The outer ones first, so that the rest is out of reach at once.
+    let restricted = missing.iter().rev().try_for_each(|f| restrict_to_owner(f));
+    if restricted.is_err() {
+        // Or else the next call would find a folder that is open to others, and take it.
+        for folder in missing {
+            // Fails for a folder that someone else uses by now.
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
+    restricted
 }
 
 /// Creates an empty folder for temporary files that only the owner can open. It
 /// disappears with the result.
 ///
-/// Without this, the user's defaults decide who may look into it.
+/// Without this, the user's defaults decide who may look into it. Ctrl+C removes it
+/// as well, see [`remove_at_signals`](temporary::remove_at_signals), so do not `keep`
+/// the result.
 ///
 /// # Errors
 /// Fails when the folder cannot be created.
@@ -78,7 +92,7 @@ pub fn private_temp_dir_in(folder: &Path, prefix: &str) -> io::Result<TempDir> {
     builder.prefix(prefix);
     #[cfg(unix)]
     builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-    let dir = builder.tempdir_in(folder)?;
+    let dir = temporary::make(|| builder.tempdir_in(folder), TempDir::path)?;
     restrict_to_owner(dir.path())?;
     Ok(dir)
 }
@@ -162,7 +176,7 @@ fn target(path: &Path) -> io::Result<PathBuf> {
 /// disappears when this value is dropped.
 #[derive(Debug)]
 pub struct Staged {
-    file: tempfile::NamedTempFile,
+    file: NamedTempFile,
     path: PathBuf,
     existing: Existing,
 }
@@ -196,7 +210,8 @@ impl Staged {
         if access == Access::Default {
             builder.permissions(shared);
         }
-        let file = builder.tempfile_in(folder_of(path)).map_err(io_error)?;
+        let file = temporary::make(|| builder.tempfile_in(folder_of(path)), NamedTempFile::path)
+            .map_err(io_error)?;
         if access == Access::Private {
             restrict_to_owner(file.path()).map_err(io_error)?;
         }
@@ -240,6 +255,7 @@ impl Staged {
             source,
         };
         file.as_file().sync_all().map_err(io_error)?;
+        let _kept = temporary::keep();
         match existing {
             Existing::Replace => {
                 replace(file.into_temp_path(), &path).map_err(|e| io_error(e.error))?;
@@ -339,7 +355,7 @@ pub fn is_exposed(path: &Path) -> io::Result<bool> {
     let exposed = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o077 != 0;
     #[cfg(not(unix))]
     let exposed = {
-        drop(metadata);
+        let _ = metadata;
         false
     };
     Ok(exposed)
@@ -367,30 +383,6 @@ pub fn make_private(path: &Path) -> io::Result<()> {
 #[expect(clippy::unnecessary_wraps, reason = "the Windows version can fail")]
 fn restrict_to_owner(_path: &Path) -> io::Result<()> {
     Ok(())
-}
-
-/// Removes inherited access rules and grants access to the current user only,
-/// which OpenSSH for Windows requires for private keys.
-#[cfg(windows)]
-fn restrict_to_owner(path: &Path) -> io::Result<()> {
-    let user = std::env::var("USERNAME")
-        .map_err(|_| io::Error::other("cannot determine the current user"))?;
-    let rule = if path.is_dir() {
-        format!("{user}:(OI)(CI)F")
-    } else {
-        format!("{user}:F")
-    };
-    let output = std::process::Command::new("icacls")
-        .arg(path)
-        .args(["/inheritance:r", "/grant:r", &rule])
-        .output()?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        ))
-    }
 }
 
 #[cfg(test)]

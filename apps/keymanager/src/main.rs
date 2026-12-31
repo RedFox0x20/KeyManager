@@ -33,5 +33,6 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     program::remember();
+    km_platform::temporary::remove_at_signals();
     cli::run()
 }

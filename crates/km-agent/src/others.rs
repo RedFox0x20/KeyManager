@@ -47,12 +47,17 @@ async fn open(socket: &Path) -> io::Result<Stream> {
     #[cfg(unix)]
     return Stream::connect(socket).await;
     #[cfg(windows)]
-    return tokio::net::windows::named_pipe::ClientOptions::new().open(socket);
+    {
+        // By default, this tells the other end only who we are.
+        let pipe = tokio::net::windows::named_pipe::ClientOptions::new().open(socket)?;
+        km_platform::windows::check_owner(&pipe)?;
+        Ok(pipe)
+    }
 }
 
 async fn exchange(stream: &mut Stream, message: &[u8]) -> io::Result<Message> {
     wire::write(stream, message).await?;
-    wire::read(stream)
+    wire::read(stream, wire::LONGEST)
         .await?
         .ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
 }
@@ -210,6 +215,22 @@ impl Others {
             let held = agent.identities(&self.bindings).await.unwrap_or_default();
             if held.iter().any(|identity| identity.blob == blob) {
                 return agent.ask(message, &self.bindings).await;
+            }
+        }
+        None
+    }
+
+    /// Hands over a message with a PIN. It goes to the first agent that answers at
+    /// all, and only once, since each attempt with a wrong PIN counts.
+    pub async fn hand_over(&mut self, message: &[u8]) -> Option<Message> {
+        for agent in &mut self.agents {
+            // The agent of GnuPG uses no such tokens for SSH.
+            if agent.behind.is_none() && agent.identities(&self.bindings).await.is_some() {
+                // Open, since there was an answer just now.
+                let mut stream = agent.stream.take()?;
+                let answer = exchange(&mut stream, message).await.ok()?;
+                agent.stream = Some(stream);
+                return Some(answer);
             }
         }
         None

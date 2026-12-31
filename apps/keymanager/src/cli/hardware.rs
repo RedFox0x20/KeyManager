@@ -555,6 +555,7 @@ fn pgp(command: &Pgp, cx: &Context) -> Result<()> {
             cx.message(
                 "The card is empty. The PIN is 123456 and the admin PIN is 12345678; change both.",
             );
+            forget_pin(&name, cx);
             Ok(())
         }
     }
@@ -566,6 +567,13 @@ fn link_card(card: &CardChoice, cx: &Context) -> Result<()> {
         cx.message(&message);
     }
     show(&info, cx)
+}
+
+/// Tells the agent that it needs another PIN now.
+fn forget_pin(card: &str, cx: &Context) {
+    if let Some(problem) = cards::forget_pin(&cx.paths, card) {
+        cx.message(problem);
+    }
 }
 
 fn change_pin(command: &Pgp, cx: &Context) -> Result<()> {
@@ -598,6 +606,9 @@ fn change_pin(command: &Pgp, cx: &Context) -> Result<()> {
     }
     activity::record(&cx.paths, "Changed a PIN", &info.name());
     cx.message(&format!("The {kind} was changed."));
+    if kind == PinKind::User {
+        forget_pin(&info.name(), cx);
+    }
     Ok(())
 }
 
