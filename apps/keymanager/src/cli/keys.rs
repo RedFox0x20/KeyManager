@@ -431,7 +431,10 @@ impl Work<'_> {
 
     fn describe_difference(&self, found: &Restrictions) -> String {
         let public_key = &self.rotation.new_public_key;
-        let expected = printable(&found.lines_for(public_key).join("\n"));
+        let lines = found.lines_for(public_key);
+        // One by one, since this replaces line breaks.
+        let expected: Vec<_> = lines.iter().map(|line| printable(line)).collect();
+        let expected = expected.join("\n");
         if found.new.is_empty() {
             return format!(
                 "the server accepts {}, but not because of ~/.ssh/authorized_keys. Expected \

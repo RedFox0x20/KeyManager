@@ -358,6 +358,21 @@ fn unreadable_restrictions_stop_the_work_on_a_host() {
 }
 
 #[test]
+fn several_lines_of_the_old_key_are_shown_as_lines() {
+    if !have_recent_tools(&TOOLS) {
+        return;
+    }
+    let (home, _server) = world("no-pty ", &["id"]);
+    home.ok("ssh generate next --no-passphrase");
+    let new = home.ok("ssh public next");
+    let more = format!("no-user-rc {}{new}", home.ok("ssh public id"));
+    home.write(LIST, &(home.read(LIST) + &more));
+    let messages = home.fail("keys rotate id --to next --yes").1;
+    let expected = format!("\nno-pty {new}no-user-rc {}\n", new.trim_end());
+    assert!(messages.contains(&expected), "{messages}");
+}
+
+#[test]
 fn key_without_known_hosts_is_retired_only_on_request() {
     if !have_tools(&["ssh"]) {
         return;
