@@ -123,7 +123,7 @@ pub(crate) fn backups_of(dir: &Path, name: &str) -> Vec<PathBuf> {
 }
 
 /// Whether the file belongs to a tool that would overwrite our changes.
-fn is_managed(path: &Path) -> bool {
+pub(crate) fn is_managed(path: &Path) -> bool {
     path.canonicalize().is_ok_and(|target| {
         target.starts_with("/nix/store")
             || target

@@ -10,7 +10,7 @@ use crate::authorized_keys::blob;
 use crate::config::{Document, EditError, Scope};
 use crate::login::{Login, path_option, try_login};
 use crate::server::Listed;
-use crate::session::{Client, Outcome, SessionError, TestReport, is_complete};
+use crate::session::{Client, Outcome, SessionError, TestReport, effective_settings, is_complete};
 use crate::store::{KeyEntry, StoreError, check_existing_name};
 use km_core::stored::{self, StoredError};
 use km_platform::fs::{Existing, WriteError, create_private_dir, private_temp_dir, write_private};
@@ -446,23 +446,7 @@ pub fn hosts_with_key(
 
 /// Asks OpenSSH whether it would use a key. The error is for the user.
 fn uses_key(arguments: Vec<OsString>, key: &Path) -> Result<bool, String> {
-    let output = background_command("ssh")
-        .arg("-G")
-        .args(arguments)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| SessionError::Start(error).to_string())?;
-    if !output.status.success() {
-        let messages = String::from_utf8_lossy(&output.stderr);
-        let lines = messages.lines().map(str::trim);
-        let lines: Vec<_> = lines.filter(|line| !line.is_empty()).collect();
-        return Err(if lines.is_empty() {
-            format!("ssh failed ({})", output.status)
-        } else {
-            lines.join("; ")
-        });
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = effective_settings(arguments)?;
     let mut files = text
         .lines()
         .filter_map(|line| line.strip_prefix("identityfile "));
