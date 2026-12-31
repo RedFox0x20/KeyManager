@@ -6,5 +6,6 @@
 
 mod hostile;
 mod make;
+mod names;
 mod random;
 mod table;

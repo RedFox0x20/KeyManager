@@ -5,7 +5,7 @@ use crate::inspect::address;
 use crate::name::Name;
 use crate::verify::Problem;
 use std::net::IpAddr;
-use x509_parser::asn1_rs::{Oid, oid};
+use x509_parser::asn1_rs::{Any, Class, FromDer, Oid, Tag, oid};
 use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::{GeneralName, NameConstraints, ParsedExtension};
 
@@ -18,8 +18,8 @@ pub(crate) const NAME_LIMITS: &str = "name constraints";
 pub(crate) struct Names {
     /// Those that can be compared.
     list: Vec<Name>,
-    /// The kinds of the others.
-    others: Vec<u8>,
+    /// The kinds of all names.
+    kinds: Vec<u8>,
     /// The kinds of those that make no sense, so that no limit can be checked.
     unreadable: Vec<u8>,
     /// Whether there is a mail address outside of the subject. `webpki` refuses
@@ -28,6 +28,7 @@ pub(crate) struct Names {
 }
 
 const MAIL: u8 = 1;
+const HOST: u8 = 2;
 const ADDRESS: u8 = 7;
 const LAST_KIND: u8 = 8;
 
@@ -36,7 +37,7 @@ fn kind(name: &GeneralName<'_>) -> u8 {
     match name {
         GeneralName::OtherName(..) => 0,
         GeneralName::RFC822Name(_) => MAIL,
-        GeneralName::DNSName(_) => 2,
+        GeneralName::DNSName(_) => HOST,
         GeneralName::X400Address(_) => 3,
         GeneralName::DirectoryName(_) => 4,
         GeneralName::EDIPartyName(_) => 5,
@@ -51,10 +52,11 @@ impl Names {
     pub fn read(certificate: &X509Certificate<'_>) -> Self {
         // Every certificate has the name of its owner, which is a directory name.
         let mut names = Self {
-            others: vec![4],
+            kinds: vec![4],
             ..Self::default()
         };
         for email in certificate.subject().iter_email() {
+            names.note(MAIL);
             match email.as_str() {
                 Ok(email) => names.add_mail(email),
                 Err(_) => names.unreadable.push(MAIL),
@@ -77,9 +79,19 @@ impl Names {
         names
     }
 
+    fn note(&mut self, kind: u8) {
+        if !self.kinds.contains(&kind) {
+            self.kinds.push(kind);
+        }
+    }
+
     fn add(&mut self, name: &GeneralName<'_>) {
+        self.note(kind(name));
         match name {
-            GeneralName::DNSName(host) => self.list.push(Name::Dns((*host).to_owned())),
+            GeneralName::DNSName(host) if is_host_name(host) => {
+                self.list.push(Name::Dns((*host).to_owned()));
+            }
+            GeneralName::DNSName(_) => self.unreadable.push(HOST),
             GeneralName::RFC822Name(email) => {
                 self.has_mail = true;
                 self.add_mail(email);
@@ -92,21 +104,103 @@ impl Names {
                 self.has_mail |= kind(name) == MAIL;
                 self.unreadable.push(kind(name));
             }
-            other => self.others.push(kind(other)),
+            _ => {}
         }
     }
 
     fn add_mail(&mut self, email: &str) {
-        let is_address = email.bytes().all(|byte| byte.is_ascii_graphic())
-            && email
-                .rsplit_once('@')
-                .is_some_and(|(mailbox, host)| !mailbox.is_empty() && !host.is_empty());
-        if is_address {
+        if is_mail_address(email) {
             self.list.push(Name::Email(email.to_owned()));
         } else {
             self.unreadable.push(MAIL);
         }
     }
+}
+
+/// Whether a host name is well formed. Others may ignore a final dot, so a limit must
+/// not be compared with such a name as it is written. The rules are those of `webpki`.
+fn is_host(name: &str) -> bool {
+    let is_label = |label: &str| {
+        let is_known = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+        (1..=63).contains(&label.len())
+            && label.bytes().all(is_known)
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    };
+    // A last label of digits only would be an IP address.
+    let last = name.rsplit('.').next().unwrap_or_default();
+    name.len() <= 253
+        && name.split('.').all(is_label)
+        && !last.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// The same for a name in a certificate, which can stand for several hosts.
+fn is_host_name(name: &str) -> bool {
+    match name.strip_prefix("*.") {
+        Some(parent) => name.len() <= 253 && parent.contains('.') && is_host(parent),
+        None => is_host(name),
+    }
+}
+
+fn is_mail_address(address: &str) -> bool {
+    address.rsplit_once('@').is_some_and(|(mailbox, host)| {
+        let is_known = |byte: u8| byte.is_ascii_graphic() && byte != b'@';
+        (1..=255).contains(&mailbox.len()) && mailbox.bytes().all(is_known) && is_host(host)
+    })
+}
+
+/// Whether it is clear which names of its kind a limit is about.
+fn is_clear(rule: &GeneralName<'_>) -> bool {
+    let is_domain = |rule: &str| rule.is_empty() || is_host(rule.strip_prefix('.').unwrap_or(rule));
+    match rule {
+        GeneralName::DNSName(rule) => is_domain(rule),
+        GeneralName::RFC822Name(rule) => is_domain(rule) || is_mail_address(rule),
+        // An address and its mask, which has all ones at the start.
+        GeneralName::IPAddress(network) => {
+            let mask = &network[network.len() / 2..];
+            let ones: u32 = mask.iter().map(|byte| byte.leading_ones()).sum();
+            let zeros: u32 = mask.iter().map(|byte| byte.trailing_zeros()).sum();
+            let has_order = mask.is_sorted_by(|one, next| *one == u8::MAX || *next == 0);
+            matches!(network.len(), 8 | 32)
+                && usize::try_from(ones + zeros).is_ok_and(|bits| bits == mask.len() * 8)
+                && has_order
+        }
+        _ => false,
+    }
+}
+
+/// Whether limits consist of nothing but names. The usual library skips everything
+/// else, such as a minimum or a second list, which would change what they mean.
+pub(crate) fn has_only_names(extension: &[u8]) -> bool {
+    fn read(der: &[u8]) -> Option<(&[u8], Any<'_>)> {
+        Any::from_der(der).ok()
+    }
+    let is_list = |mut list: &[u8]| {
+        while let Some((rest, limit)) = read(list) {
+            let has_one = read(limit.data).is_some_and(|(more, _)| more.is_empty());
+            if limit.tag() != Tag::Sequence || !has_one {
+                return false;
+            }
+            list = rest;
+        }
+        list.is_empty()
+    };
+    let Some(([], limits)) = read(extension) else {
+        return false;
+    };
+    let mut rest = limits.data;
+    for number in 0..=1 {
+        if let Some((more, list)) = read(rest)
+            && list.class() == Class::ContextSpecific
+            && list.tag() == Tag(number)
+        {
+            if !is_list(list.data) {
+                return false;
+            }
+            rest = more;
+        }
+    }
+    limits.tag() == Tag::Sequence && rest.is_empty()
 }
 
 /// All limits, the permitting ones first.
@@ -126,21 +220,20 @@ pub(crate) fn check_names(
     let mut problems = Vec::new();
     let [permitted, excluded] = rules(limits).map(Iterator::collect::<Vec<_>>);
     let count = permitted.len() + excluded.len();
-    let names = below.list.len() + below.others.len() + below.unreadable.len();
+    let names = below.list.len() + below.kinds.len() + below.unreadable.len();
     spend(left, count.saturating_mul(names))?;
-    let is_checked = |rule: &GeneralName<'_>| match rule {
-        GeneralName::DNSName(_) | GeneralName::RFC822Name(_) => true,
-        // An address and its mask.
-        GeneralName::IPAddress(network) => matches!(network.len(), 8 | 32),
-        GeneralName::Invalid(..) => false,
+    let is_checked = |rule: &GeneralName<'_>| {
         // A limit on something that does not occur changes nothing.
-        rule => !below.others.contains(&kind(rule)),
+        let kind = kind(rule);
+        is_clear(rule) || kind <= LAST_KIND && !below.kinds.contains(&kind)
     };
     let all = || permitted.iter().chain(&excluded);
     if !all().all(|rule| is_checked(rule)) {
         problems.push(Problem::UnknownExtension(NAME_LIMITS.to_owned()));
     }
-    let is_limited = |unreadable: &u8| all().any(|rule| kind(rule) == *unreadable);
+    // Nobody can tell what a name of an unknown kind stands for.
+    let is_limited =
+        |unreadable: &u8| all().any(|rule| *unreadable > LAST_KIND || kind(rule) == *unreadable);
     if below.unreadable.iter().any(is_limited) {
         problems.push(Problem::UnreadableName);
     }
@@ -325,9 +418,23 @@ mod tests {
         assert_eq!(check([&page, &[]], &mail), []);
         assert_eq!(check([&page, &[]], &page), unknown);
         assert_eq!(check([&[], &page], &page), unknown);
-        // Nobody can tell what such a limit means.
-        let odd = [GeneralName::IPAddress(&[10, 0, 0, 0])];
-        assert_eq!(check([&odd, &[]], &mail), unknown);
+        // Nobody can tell what such limits mean.
+        let address = [GeneralName::IPAddress(&[192, 0, 2, 1])];
+        for odd in [&[10, 0, 0, 0][..], &[10, 0, 0, 0, 255, 0, 255, 0]] {
+            let odd = [GeneralName::IPAddress(odd)];
+            assert_eq!(check([&[], &odd], &mail), []);
+            assert_eq!(check([&[], &odd], &address), unknown);
+        }
+        for odd in [
+            "example.org.",
+            "a..org",
+            "*.example.org",
+            ".",
+            "@example.org",
+        ] {
+            let odd = [GeneralName::RFC822Name(odd)];
+            assert_eq!(check([&[], &odd], &mail), unknown);
+        }
     }
 
     #[test]
@@ -348,7 +455,7 @@ mod tests {
         }
         let mut left = 200;
         check_names(&limits, &below, &mut left).unwrap();
-        assert_eq!(left, 90);
+        assert_eq!(left, 79);
         let again = check_names(&limits, &below, &mut left);
         assert!(again.is_err());
     }

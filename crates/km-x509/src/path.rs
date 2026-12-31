@@ -10,7 +10,7 @@
 
 pub(crate) mod names;
 
-use self::names::{Names, check_names, rules};
+use self::names::{Names, check_names, has_only_names, rules};
 use crate::chain::Certificate;
 use crate::inspect::{SAFE_RSA, parse, rsa_bits, seconds};
 use crate::revocation::Record;
@@ -134,7 +134,7 @@ fn check_contents(certificate: &X509Certificate<'_>, is_trusted: bool) -> Vec<Pr
             | ParsedExtension::SubjectAlternativeName(_) => true,
             ParsedExtension::NameConstraints(limits) => {
                 let [permitted, excluded] = rules(limits);
-                permitted.chain(excluded).next().is_some()
+                permitted.chain(excluded).next().is_some() && has_only_names(extension.value)
             }
             _ => false,
         };
@@ -738,7 +738,8 @@ impl<'a> Search<'a> {
         let all: Vec<_> = path.iter().map(|&index| &self.entries[index]).collect();
         let opinion = match second_opinion(&all, self.purposes, weak, moment) {
             // It cannot compare mail addresses, so it refuses all of them below a limit.
-            // It finds this after everything else, and we compared all names before.
+            // It finds this after everything else, except more about names, and we
+            // compared all of them before, at least as strictly.
             Err(webpki::Error::NameConstraintViolation) if has_limited_mail(&all) => Ok(()),
             result => result.map_err(|error| error.to_string()),
         };
