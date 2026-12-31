@@ -36,7 +36,7 @@ use std::time::Duration;
 pub enum Command {
     /// List the keys in ~/.ssh
     List,
-    /// Create a key pair, post-quantum by default
+    /// Create a key pair. It is post-quantum if your OpenSSH knows such keys
     Generate(Generate),
     /// Copy a private key into ~/.ssh
     ///
@@ -460,6 +460,9 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 }
                 (None, None) => format!("Delete {name} ({id}) permanently?"),
             };
+            if let Some(note) = crate::rotation::git_note(&cx.paths, &key, None) {
+                cx.message(&note);
+            }
             cx.confirm(&question)?;
             cx.message(&delete_key(&cx.paths, &key)?);
         }

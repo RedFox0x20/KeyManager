@@ -254,7 +254,7 @@ fn agent_lets_git_sign_with_protected_keys() {
     let status = home.json("agent status");
     assert_eq!(status["keys"].as_array().unwrap().len(), 1, "{status}");
     home.ok("agent stop");
-    assert_eq!(home.run("agent status").status.code(), Some(1));
+    assert_eq!(home.run("agent status").status.code(), Some(6));
 }
 
 #[test]
@@ -645,4 +645,18 @@ fn keys_of_gnupg_are_offered_and_not_said_to_be_removed() {
     assert!(settings.contains(&socket), "{settings}");
     assert!(left.status.success(), "{left:?}");
     assert_eq!(after["others"], serde_json::json!([]));
+}
+
+#[test]
+fn deleting_the_key_that_git_uses_says_so() {
+    if !have_tools(&["git", "ssh-keygen"]) {
+        return;
+    }
+    let home = Home::new();
+    home.ok("ssh generate id --no-passphrase");
+    home.ok("git setup --ssh-key id --save");
+    let refused = home.run("ssh delete id");
+    assert_eq!(refused.status.code(), Some(1));
+    let text = error(&refused);
+    assert!(text.contains("Git signs with id"), "{text}");
 }

@@ -29,7 +29,7 @@ use std::time::Duration;
 pub enum Command {
     /// List the authorities
     List,
-    /// Create an authority, post-quantum by default
+    /// Create an authority. It is post-quantum if your OpenSSH accepts such authorities
     Create(Create),
     /// Change, add or remove the passphrase of an authority
     Passwd {
