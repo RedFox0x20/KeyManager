@@ -5,7 +5,7 @@ use super::{Slow, two_cards};
 use crate::activity;
 use crate::files::{MinisignKeys, minisign_keys, open_counted};
 use crate::gui::pages::Shared;
-use crate::gui::pages::parts::{FileField, reports};
+use crate::gui::pages::parts::{FileField, Finding, reports};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     SecretInput, callout, labelled, primary_button, section_gap, strength_badge, text_field,
@@ -26,6 +26,8 @@ use std::path::{Path, PathBuf};
 #[derive(Default)]
 pub struct KeyChoice {
     pub chosen: Option<String>,
+    /// Whether the chosen key has a passphrase.
+    locked: bool,
     passphrase: SecretInput,
 }
 
@@ -33,6 +35,7 @@ impl KeyChoice {
     /// Shows the choice. `none` is the label for no key, if that is possible.
     /// Returns whether everything needed is filled in.
     pub fn show(&mut self, ui: &mut Ui, label: &str, keys: &[Key], none: Option<&str>) -> bool {
+        let before = self.chosen.clone();
         let own: Vec<_> = keys.iter().filter(|key| key.is_own()).collect();
         if !own
             .iter()
@@ -67,8 +70,14 @@ impl KeyChoice {
             });
             row.inner
         });
+        if self.chosen != before {
+            // It was meant for the other key.
+            self.passphrase = SecretInput::default();
+        }
         let chosen = own.iter().find(|key| is_chosen(key, &self.chosen));
-        let Some(key) = chosen.filter(|key| key.is_locked()) else {
+        let chosen = chosen.filter(|key| key.is_locked());
+        self.locked = chosen.is_some();
+        let Some(key) = chosen else {
             return true;
         };
         self.passphrase
@@ -76,9 +85,11 @@ impl KeyChoice {
         !self.passphrase.is_empty()
     }
 
-    /// Hands over the passphrase and clears the field.
+    /// Hands over the passphrase and clears the field. There is none if the chosen key
+    /// does not need it.
     pub fn take_passphrase(&mut self) -> Option<SecretString> {
-        (!self.passphrase.is_empty()).then(|| self.passphrase.take())
+        let passphrase = self.passphrase.take();
+        self.locked.then_some(passphrase)
     }
 }
 
@@ -94,7 +105,7 @@ pub struct Minisign {
     checking: Slow<Report>,
     /// What is or was checked.
     checked: (String, String),
-    report: Option<Report>,
+    report: Finding<Report>,
 }
 
 impl Default for Minisign {
@@ -110,7 +121,7 @@ impl Default for Minisign {
             data: FileField::default(),
             checking: Slow::default(),
             checked: Default::default(),
-            report: None,
+            report: Finding::default(),
         }
     }
 }
@@ -135,17 +146,22 @@ fn sign(
     Ok(target)
 }
 
-fn verify(paths: &Paths, signature: &Path, data: &Path) -> Result<Report> {
+fn verify(paths: &Paths, signature: &Path, data: &Path, progress: &Progress) -> Result<Report> {
     let text = std::fs::read_to_string(signature)
         .with_context(|| format!("cannot read {}", signature.display()))?;
     MinisignKeys::load(paths)?
-        .verify(&Signature::parse(&text)?, || File::open(data))
+        .verify(&Signature::parse(&text)?, || {
+            let file = File::open(data)?;
+            progress.expect(file.metadata()?.len());
+            Ok(progress.reader(file))
+        })
         .with_context(|| format!("cannot check {}", data.display()))
 }
 
 impl Minisign {
     pub fn refresh(&mut self) {
         self.keys.refresh();
+        self.report.page_opened();
     }
 
     pub fn import_key(&mut self, path: Option<&Path>) {
@@ -161,15 +177,17 @@ impl Minisign {
         self.data.path = signature.with_extension("").display().to_string();
     }
 
-    pub fn collect(&mut self, shared: &mut Shared) {
-        self.keys.collect(shared);
+    /// Returns whether the keys may have changed.
+    pub fn collect(&mut self, shared: &mut Shared) -> bool {
+        let is_changed = self.keys.collect(shared);
         if let Some(path) = self.signing.collect(shared) {
             let text = format!("Saved the signature as {}.", path.display());
             shared.notices.success(text);
         }
         if let Some(report) = self.checking.collect(shared) {
-            self.report = Some(report);
+            self.report.set(report);
         }
+        is_changed
     }
 
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
@@ -229,12 +247,13 @@ impl Minisign {
         let current = (self.signature.path.clone(), self.data.path.clone());
         if current != self.checked {
             // The result would seem to be about the new choice.
-            self.report = None;
+            self.report.clear();
+            self.checking.abandon();
         }
         ui.horizontal(|ui| {
             let ready = !self.signature.is_empty() && !self.checking.is_running();
             if primary_button(ui, "Check", ready) {
-                self.report = None;
+                self.report.clear();
                 self.checked = current;
                 let paths = shared.paths.clone();
                 let signature = self.signature.path();
@@ -243,14 +262,92 @@ impl Minisign {
                 } else {
                     self.data.path()
                 };
-                self.checking
-                    .start(ui, move |_| verify(&paths, &signature, &data));
+                self.checking.start_check(ui, move |progress| {
+                    verify(&paths, &signature, &data, progress)
+                });
             }
             self.checking.show(ui);
         });
-        if let Some(report) = &self.report {
+        if self.report.get().is_some() {
             section_gap(ui);
+        }
+        if let Some(report) = self.report.show(ui) {
             reports(ui, std::slice::from_ref(report));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::pages::Page;
+    use crate::gui::pages::testing::{open, wait};
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn passphrase_of_another_key_is_not_handed_over() {
+        for locked in [false, true] {
+            let mut choice = KeyChoice {
+                chosen: Some("release".to_owned()),
+                locked,
+                passphrase: SecretInput::typed("secret"),
+            };
+            assert_eq!(choice.take_passphrase().is_some(), locked);
+            assert!(choice.passphrase.is_empty());
+        }
+    }
+
+    #[test]
+    fn cancelled_check_stops_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let data = dir.path().join("download");
+        std::fs::write(&data, vec![0; 1 << 20]).unwrap();
+        let signer = minisign_keys(&paths);
+        let algorithm = km_files::minisign::Algorithm::default();
+        signer.generate("release", algorithm, None).unwrap();
+        let progress = Progress::default();
+        let sign = || sign(&paths, "release", None, &data, None, false, &progress);
+        let signature = sign().unwrap();
+        assert!(verify(&paths, &signature, &data, &progress).is_ok());
+        progress.cancel();
+        assert!(verify(&paths, &signature, &data, &progress).is_err());
+    }
+
+    #[test]
+    fn check_of_another_file_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = open(Page::Files, Paths::below(dir.path()));
+        harness.state_mut().files.open = [false, true, false];
+        harness.run_steps(3);
+        let minisign = &mut harness.state_mut().files.minisign;
+        minisign.checking.is_check = true;
+        let progress = minisign.checking.progress.clone();
+        minisign.signature.path = "/other.minisig".to_owned();
+        harness.run_steps(3);
+        assert!(progress.is_cancelled());
+    }
+
+    #[test]
+    fn new_key_can_sign_releases_right_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = open(Page::Files, Paths::below(dir.path()));
+        // The section for releases reads the keys now.
+        harness.state_mut().files.open = [false, true, true];
+        wait(&mut harness, |h| {
+            h.query_by_label_contains("New minisign key").is_some()
+        });
+        harness.get_by_label_contains("New minisign key").click();
+        harness.run_steps(6);
+        let name = harness.get_by_role_and_label(egui::Role::TextInput, "Name");
+        name.focus();
+        harness.run_steps(2);
+        let name = harness.get_by_role_and_label(egui::Role::TextInput, "Name");
+        name.type_text("release");
+        harness.run_steps(6);
+        harness.get_by_label("No passphrase (less secure)").click();
+        harness.run_steps(6);
+        harness.get_by_label("Create key").click();
+        wait(&mut harness, |h| h.state().files.releases.offers("release"));
     }
 }

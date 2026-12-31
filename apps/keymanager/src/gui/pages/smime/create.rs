@@ -31,10 +31,9 @@ struct Created {
     warnings: Vec<(String, Vec<String>)>,
 }
 
-/// Everything that a protected text depends on.
+/// Everything that a protected text depends on, apart from the text itself.
 #[derive(Default, PartialEq, Eq)]
 struct Question {
-    input: Subject,
     signer: Option<String>,
     recipients: Vec<String>,
     for_old_software: bool,
@@ -53,7 +52,7 @@ pub struct Create {
     replace: bool,
     work: Option<Task<Result<Created>>>,
     /// What the text is the answer to.
-    asked: Question,
+    asked: (Subject, Question),
     text: Option<String>,
     /// What the user should know about each chosen recipient.
     checks: BTreeMap<String, Task<Result<Vec<String>, String>>>,
@@ -135,7 +134,8 @@ impl Create {
         self.checks.clear();
     }
 
-    pub fn show(&mut self, ui: &mut Ui, certificates: &[Stored], shared: &mut Shared) {
+    /// Takes the result of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
         if let Some(created) = collect(&mut self.work, shared) {
             // The newest state counts.
             let newest = created.warnings.into_iter();
@@ -149,6 +149,9 @@ impl Create {
                 }
             }
         }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, certificates: &[Stored], shared: &mut Shared) {
         self.input.show(ui, "Text or file to protect", shared);
         let own: Vec<_> = certificates.iter().filter(|c| c.can_sign()).collect();
         self.signer
@@ -187,7 +190,9 @@ impl Create {
                 ui.spinner();
             }
         });
-        if self.text.is_some() && self.asked != self.question() {
+        if self.text.is_some()
+            && !(self.input.is_about(&self.asked.0) && self.asked.1 == self.question())
+        {
             // The text would seem to be for the new recipients.
             self.text = None;
         }
@@ -258,7 +263,6 @@ impl Create {
 
     fn question(&self) -> Question {
         Question {
-            input: self.input.subject(),
             signer: self.signer.chosen.clone(),
             recipients: self.all_recipients(),
             for_old_software: self.for_old_software,
@@ -268,7 +272,7 @@ impl Create {
 
     fn start(&mut self, ui: &Ui, shared: &Shared) {
         self.text = None;
-        self.asked = self.question();
+        self.asked = (self.input.subject(), self.question());
         let passphrase = self.signer.take_passphrase();
         let job = Job {
             paths: shared.paths.clone(),

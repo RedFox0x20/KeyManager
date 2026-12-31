@@ -22,6 +22,8 @@ use std::time::Duration;
 struct Slow<T> {
     task: Option<Task<Result<Option<T>>>>,
     progress: Progress,
+    /// Whether it only reads something.
+    is_check: bool,
 }
 
 impl<T> Default for Slow<T> {
@@ -29,6 +31,7 @@ impl<T> Default for Slow<T> {
         Self {
             task: None,
             progress: Progress::default(),
+            is_check: false,
         }
     }
 }
@@ -39,19 +42,47 @@ impl<T: Send + 'static> Slow<T> {
     }
 
     fn start(&mut self, ui: &Ui, work: impl FnOnce(&Progress) -> Result<T> + Send + 'static) {
+        let work = self.prepare(work);
+        self.is_check = false;
+        self.task = Some(Task::action(ui.ctx(), work));
+    }
+
+    /// Like [`Self::start`], for work that only reads something.
+    fn start_check(&mut self, ui: &Ui, work: impl FnOnce(&Progress) -> Result<T> + Send + 'static) {
+        let work = self.prepare(work);
+        self.is_check = true;
+        self.task = Some(Task::spawn(ui.ctx(), work));
+    }
+
+    fn prepare<F>(&mut self, work: F) -> impl FnOnce() -> Result<Option<T>> + Send + use<T, F>
+    where
+        F: FnOnce(&Progress) -> Result<T> + Send + 'static,
+    {
         self.progress = Progress::default();
         let progress = self.progress.clone();
-        self.task = Some(Task::action(ui.ctx(), move || match work(&progress) {
+        move || match work(&progress) {
             Err(_) if progress.is_cancelled() => Ok(None),
             result => result.map(Some),
-        }));
+        }
+    }
+
+    /// Forgets a check whose result nobody wants any more, and stops it.
+    fn abandon(&mut self) {
+        if self.is_check {
+            self.progress.cancel();
+            self.task = None;
+        }
     }
 
     /// Returns the result once it is there. Errors go to the notices.
     fn collect(&mut self, shared: &mut Shared) -> Option<T> {
         let result = collect(&mut self.task, shared)?;
         if result.is_none() {
-            shared.notices.success("Cancelled. Nothing was changed.");
+            shared.notices.success(if self.is_check {
+                "Cancelled."
+            } else {
+                "Cancelled. Nothing was changed."
+            });
         }
         result
     }
@@ -208,7 +239,10 @@ impl Files {
     /// Takes the results of work that has ended, also in folded sections.
     pub fn collect(&mut self, shared: &mut Shared) {
         self.age.collect(shared);
-        self.minisign.collect(shared);
+        if self.minisign.collect(shared) {
+            // It offers the same keys.
+            self.releases.refresh_keys();
+        }
         self.releases.collect(shared);
     }
 

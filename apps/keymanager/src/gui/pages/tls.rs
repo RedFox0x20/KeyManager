@@ -1,12 +1,12 @@
 //! The certificate and encryption of a server.
 
-use super::parts::{FileField, collect};
+use super::parts::{FileField, Finding, collect};
 use super::{Page, Shared};
 use crate::certificates::check_server;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    callout, card, columns, field_width, labelled, page_header, primary_button, section_gap,
-    strength_badge, text_field,
+    announced_callout, callout, card, columns, field_width, labelled, page_header, primary_button,
+    section_gap, strength_badge, text_field,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
@@ -23,7 +23,7 @@ pub struct Tls {
     authority: FileField,
     list: FileField,
     work: Option<Task<Result<Report>>>,
-    report: Option<Report>,
+    report: Finding<Report>,
 }
 
 const fn describe(start: Start) -> &'static str {
@@ -82,10 +82,10 @@ fn show_certificate(ui: &mut Ui, index: usize, certificate: &Certificate) {
 fn show_report(ui: &mut Ui, report: &Report) {
     card(ui, &format!("Result for {}", report.address), |ui| {
         if report.problems.is_empty() {
-            callout(ui, Tone::Good, "No problems found.");
+            announced_callout(ui, Tone::Good, "No problems found.");
         }
         for problem in &report.problems {
-            callout(ui, Tone::Error, &printable(problem));
+            announced_callout(ui, Tone::Error, &printable(problem));
         }
         for note in &report.notes {
             callout(ui, Tone::Info, note);
@@ -118,11 +118,17 @@ fn show_connection(ui: &mut Ui, report: &Report) {
 }
 
 impl Tls {
-    /// Keeps the last result, which does not depend on the stored keys.
-    // The window calls this on each page alike. Nothing can be forgotten here,
-    // since there is no state to refresh.
-    #[expect(clippy::unused_self, reason = "every page has this function")]
-    pub const fn refresh(&mut self) {}
+    /// Called when the page opens. The last result stays, with a note.
+    pub const fn refresh(&mut self) {
+        self.report.page_opened();
+    }
+
+    /// Takes the result of a check that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        if let Some(report) = collect(&mut self.work, shared) {
+            self.report.set(report);
+        }
+    }
 
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
         let is_requested = shared.take_request(Page::Tls).is_some();
@@ -131,12 +137,11 @@ impl Tls {
             "TLS check",
             "Shows the certificate and encryption of a server.",
         );
-        if let Some(report) = collect(&mut self.work, shared) {
-            self.report = Some(report);
-        }
         card(ui, "Server", |ui| self.form(ui, shared, is_requested));
-        if let Some(report) = &self.report {
+        if self.report.get().is_some() {
             section_gap(ui);
+        }
+        if let Some(report) = self.report.show(ui) {
             show_report(ui, report);
         }
     }
@@ -156,7 +161,7 @@ impl Tls {
         });
         columns(ui, 2, 300.0, |ui, index| {
             if index == 0 {
-                let hint = "The authorities of your system";
+                let hint = "Those that you or this system trust";
                 self.authority
                     .show(ui, "Trust only this authority", hint, shared);
             } else {
@@ -167,7 +172,7 @@ impl Tls {
         let ready = !self.server.trim().is_empty() && self.work.is_none();
         ui.horizontal(|ui| {
             if primary_button(ui, "Check", ready) || (enter && ready) {
-                self.report = None;
+                self.report.clear();
                 let (paths, server) = (shared.paths.clone(), self.server.clone());
                 let start = self.start;
                 let authority = (!self.authority.is_empty())

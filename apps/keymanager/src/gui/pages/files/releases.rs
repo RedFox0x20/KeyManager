@@ -10,10 +10,12 @@ use crate::files::{
 };
 use crate::gui::pages::Shared;
 use crate::gui::pages::parts::{
-    FileField, KeyList, Keys as MessageKeys, SignerField, SigningKey, reports,
+    FileField, Finding, KeyList, Keys as MessageKeys, SignerField, SigningKey, reports,
 };
 use crate::gui::theme::Tone;
-use crate::gui::widgets::{callout, description, item_title, primary_button, section_gap};
+use crate::gui::widgets::{
+    announced_callout, description, item_title, primary_button, section_gap,
+};
 use crate::messages::{KnownKeys, printable};
 use egui::Ui;
 use egui_phosphor::regular as icon;
@@ -39,7 +41,7 @@ pub struct Releases {
     checking: Slow<ReleaseReport>,
     /// What is or was checked.
     checked: (String, bool, bool),
-    report: Option<ReleaseReport>,
+    report: Finding<ReleaseReport>,
 }
 
 impl Default for Releases {
@@ -59,7 +61,7 @@ impl Default for Releases {
             tolerance: Tolerance::default(),
             checking: Slow::default(),
             checked: Default::default(),
-            report: None,
+            report: Finding::default(),
         }
     }
 }
@@ -78,7 +80,7 @@ const fn tone_of(outcome: ReleaseOutcome) -> Tone {
 }
 
 fn show_report(ui: &mut Ui, report: &ReleaseReport) {
-    callout(ui, tone_of(report.outcome), report.summary());
+    announced_callout(ui, tone_of(report.outcome), report.summary());
     let count = |state| report.files.iter().filter(|f| f.state == state).count();
     let counts = [
         (State::Intact, "intact"),
@@ -125,6 +127,18 @@ fn show_report(ui: &mut Ui, report: &ReleaseReport) {
 impl Releases {
     pub fn refresh(&mut self) {
         self.keys.refresh();
+        self.refresh_keys();
+        self.report.page_opened();
+    }
+
+    /// Whether a key for minisign can be chosen.
+    #[cfg(test)]
+    pub fn offers(&self, name: &str) -> bool {
+        self.minisign_keys.has(name)
+    }
+
+    /// Reads the keys for minisign again.
+    pub fn refresh_keys(&mut self) {
         self.minisign_keys.refresh();
     }
 
@@ -149,7 +163,7 @@ impl Releases {
                 .success(format!("Saved {}.", names.join(", ")));
         }
         if let Some(report) = self.checking.collect(shared) {
-            self.report = Some(report);
+            self.report.set(report);
         }
     }
 
@@ -178,6 +192,7 @@ impl Releases {
         let mut complete = true;
         let ssh = MessageKeys {
             ssh: keys.ssh.clone(),
+            ssh_warnings: keys.ssh_warnings.clone(),
             ..MessageKeys::default()
         };
         for (field, label, keys, with_ssh) in [
@@ -272,16 +287,17 @@ impl Releases {
         let current = (self.download.path.clone(), missing, additional);
         if current != self.checked {
             // The result would seem to be about the new choice.
-            self.report = None;
+            self.report.clear();
+            self.checking.abandon();
         }
         ui.horizontal(|ui| {
             let ready = !self.download.is_empty() && !self.checking.is_running();
             if primary_button(ui, "Check release", ready) {
-                self.report = None;
+                self.report.clear();
                 self.checked = current;
                 let paths = shared.paths.clone();
                 let (path, tolerance) = (self.download.path(), self.tolerance);
-                self.checking.start(ui, move |progress| {
+                self.checking.start_check(ui, move |progress| {
                     let known = KnownKeys::load(&paths, None)?;
                     let minisign = MinisignKeys::load(&paths)?;
                     verify_release(&path, &known, &minisign, tolerance, progress)
@@ -289,8 +305,10 @@ impl Releases {
             }
             self.checking.show(ui);
         });
-        if let Some(report) = &self.report {
+        if self.report.get().is_some() {
             section_gap(ui);
+        }
+        if let Some(report) = self.report.show(ui) {
             show_report(ui, report);
         }
     }

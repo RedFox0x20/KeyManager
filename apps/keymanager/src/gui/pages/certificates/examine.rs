@@ -30,7 +30,6 @@ struct Findings {
 }
 
 /// What the findings are about.
-#[derive(PartialEq, Eq)]
 struct Question {
     subject: parts::Subject,
     name: String,
@@ -67,6 +66,14 @@ impl Examine {
             name: self.name.trim().to_owned(),
             usage: self.usage,
         }
+    }
+
+    /// Whether the fields still say what was asked. Copies nothing, as it runs in every
+    /// frame.
+    fn asks(&self, asked: &Question) -> bool {
+        self.input.is_about(&asked.subject)
+            && self.name.trim() == asked.name
+            && self.usage == asked.usage
     }
 
     /// The name that the certificate has to be valid for.
@@ -133,7 +140,7 @@ impl Examine {
         }
         let mut wanted_root = None;
         // The findings are about the text before, not about a changed one.
-        if self.asked.as_ref() == Some(&self.question())
+        if self.asked.as_ref().is_some_and(|asked| self.asks(asked))
             && let Some(findings) = &self.findings
         {
             section_gap(ui);

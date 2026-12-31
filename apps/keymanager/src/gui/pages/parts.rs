@@ -4,12 +4,13 @@ use super::Shared;
 use crate::agent_keys::InAgent;
 use crate::cards::{self, OnCard};
 use crate::contacts::{Advice, open_book};
+use crate::gui::browser::Group;
 use crate::gui::card_pin::{CardPin, Unlock};
 use crate::gui::clipboard::copy_secret;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    SecretInput, announced_callout, callout, description, field_width, labelled, loaded,
-    secret_text, section_gap,
+    NewPassphrase, SecretInput, announced_callout, buttons, callout, description, field_width,
+    item_title, labelled, secret_text, section_gap,
 };
 use crate::gui::worker::Task;
 use crate::messages::{Outcome, Report, can_sign, can_sign_somehow, printable};
@@ -21,6 +22,7 @@ use km_pgp::gnupg::GnupgKey;
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::paths::Paths;
 use km_ssh::store::{KeyEntry as SshKeyEntry, KeyStore as SshKeyStore};
+use secrecy::SecretString;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -160,6 +162,17 @@ impl Input {
         Subject(self.is_file, text)
     }
 
+    /// Whether a result is about what is entered now. Unlike a comparison with
+    /// [`Self::subject`], this copies nothing, so it can run in every frame.
+    pub fn is_about(&self, subject: &Subject) -> bool {
+        let text = if self.is_file {
+            self.file.path.trim()
+        } else {
+            &self.text
+        };
+        subject.0 == self.is_file && *subject.1 == text
+    }
+
     pub fn source(&self) -> Source {
         if self.is_file {
             Source::File(self.file.path())
@@ -224,27 +237,255 @@ fn load_keys(paths: &Paths) -> anyhow::Result<Keys> {
     })
 }
 
+/// Something that a page reads in the background, such as a list of keys. What was read
+/// last stays until it was read again, so that choices and dialogs keep their places.
+pub struct Reading<T> {
+    task: Option<Task<Result<T, String>>>,
+    /// The last result, or why there is none.
+    last: Option<Result<Arc<T>, String>>,
+    is_current: bool,
+}
+
+impl<T> Default for Reading<T> {
+    fn default() -> Self {
+        Self {
+            task: None,
+            last: None,
+            is_current: false,
+        }
+    }
+}
+
+impl<T: Send + 'static> Reading<T> {
+    /// Reads it again when it is needed next.
+    pub fn refresh(&mut self) {
+        // What is being read could be from before the change.
+        self.task = None;
+        self.is_current = false;
+    }
+
+    /// Returns it once it is there, and starts to read it if that is needed.
+    pub fn get(
+        &mut self,
+        ctx: &egui::Context,
+        paths: &Paths,
+        read: impl FnOnce(&Paths) -> Result<T, String> + Send + 'static,
+    ) -> Option<Arc<T>> {
+        if !self.is_current && self.task.is_none() {
+            let paths = paths.clone();
+            self.task = Some(Task::spawn(ctx, move || read(&paths)));
+        }
+        if let Some(task) = &mut self.task {
+            task.poll();
+        }
+        match self.task.take() {
+            Some(Task::Done(result)) => self.finish(result.map(Arc::new)),
+            Some(Task::Failed) => self.finish(Err("The files could not be read.".to_owned())),
+            running => self.task = running,
+        }
+        self.last.as_ref()?.as_ref().ok().cloned()
+    }
+
+    /// Whether nothing changed since it was read.
+    pub const fn is_current(&self) -> bool {
+        self.is_current
+    }
+
+    fn finish(&mut self, result: Result<Arc<T>, String>) {
+        self.last = Some(result);
+        self.is_current = true;
+    }
+
+    /// What was read last.
+    #[cfg(test)]
+    pub fn last(&self) -> Option<&T> {
+        self.last.as_ref()?.as_deref().ok()
+    }
+
+    /// Like [`Self::get`], and shows progress or the error.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        paths: &Paths,
+        read: impl FnOnce(&Paths) -> Result<T, String> + Send + 'static,
+    ) -> Option<Arc<T>> {
+        let found = self.get(ui.ctx(), paths, read);
+        if found.is_none() {
+            self.show_state(ui);
+        }
+        found
+    }
+
+    /// Shows progress, or why there is nothing.
+    pub fn show_state(&self, ui: &mut Ui) {
+        match &self.last {
+            Some(Err(error)) => {
+                announced_callout(ui, Tone::Error, error);
+            }
+            _ => {
+                ui.spinner();
+            }
+        }
+    }
+}
+
+/// The groups of a list. They are made again only if the list or the search changed, as
+/// that takes long with many entries.
+pub struct Groups<T> {
+    source: Option<(Arc<T>, String)>,
+    groups: Arc<[Group]>,
+}
+
+impl<T> Default for Groups<T> {
+    fn default() -> Self {
+        Self {
+            source: None,
+            groups: Arc::new([]),
+        }
+    }
+}
+
+impl<T> Groups<T> {
+    /// `make` gets the search in lower case.
+    pub fn get(
+        &mut self,
+        list: &Arc<T>,
+        search: &str,
+        make: impl FnOnce(&str) -> Vec<Group>,
+    ) -> Arc<[Group]> {
+        let is_same = |(old, text): &(Arc<T>, String)| Arc::ptr_eq(old, list) && text == search;
+        if !self.source.as_ref().is_some_and(is_same) {
+            self.groups = make(&search.to_lowercase()).into();
+            self.source = Some((Arc::clone(list), search.to_owned()));
+        }
+        Arc::clone(&self.groups)
+    }
+}
+
+/// What to say after the passphrase of a key changed.
+pub fn passphrase_changed(name: &str, is_protected: bool) -> String {
+    if is_protected {
+        format!("Changed the passphrase of {name}.")
+    } else {
+        format!("The private key of {name} has no passphrase now.")
+    }
+}
+
 /// The keys, read in the background.
 #[derive(Default)]
-pub struct KeyList(Option<Task<Result<Arc<Keys>, String>>>);
+pub struct KeyList(Reading<Keys>);
 
 impl KeyList {
     /// Reads the keys again when they are needed next.
     pub fn refresh(&mut self) {
-        self.0 = None;
+        self.0.refresh();
     }
 
     /// Returns the keys once they are there, and shows progress or errors.
     pub fn show(&mut self, ui: &mut Ui, paths: &Paths) -> Option<Arc<Keys>> {
-        let task = self.0.get_or_insert_with(|| {
-            let paths = paths.clone();
-            Task::spawn(ui.ctx(), move || {
-                load_keys(&paths)
-                    .map(Arc::new)
-                    .map_err(|error| format!("{error:#}"))
-            })
-        });
-        loaded(ui, task, "The keys could not be read.").cloned()
+        let read = |paths: &Paths| load_keys(paths).map_err(|error| format!("{error:#}"));
+        self.0.show(ui, paths, read)
+    }
+}
+
+/// The result of a check. It stays when the user leaves the page. Afterwards it says that
+/// it is from before, because what counts may have changed in the meantime: a key that was
+/// imported or rejected, an authority that is trusted now, or the file itself.
+pub struct Finding<T> {
+    value: Option<T>,
+    was_shown: bool,
+    is_old: bool,
+}
+
+impl<T> Default for Finding<T> {
+    fn default() -> Self {
+        Self {
+            value: None,
+            was_shown: false,
+            is_old: false,
+        }
+    }
+}
+
+impl<T> Finding<T> {
+    pub fn set(&mut self, value: T) {
+        *self = Self {
+            value: Some(value),
+            was_shown: false,
+            is_old: false,
+        };
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub const fn get(&self) -> Option<&T> {
+        self.value.as_ref()
+    }
+
+    /// Called when the page opens. A check that ended while another page was open is new.
+    pub const fn page_opened(&mut self) {
+        self.is_old = self.was_shown;
+    }
+
+    /// Returns what to show, below a note if it is old.
+    pub fn show(&mut self, ui: &mut Ui) -> Option<&T> {
+        let value = self.value.as_ref()?;
+        self.was_shown = true;
+        if self.is_old {
+            let text = "This result is from before you left the page. Check again if something \
+                        changed.";
+            callout(ui, Tone::Info, text);
+        }
+        Some(value)
+    }
+}
+
+/// Fields that change the passphrase of a key.
+#[derive(Default)]
+pub struct PassphraseChange {
+    /// Whether the key has a passphrase now.
+    locked: bool,
+    old: SecretInput,
+    new: NewPassphrase,
+}
+
+impl PassphraseChange {
+    pub fn new(locked: bool) -> Self {
+        Self {
+            locked,
+            ..Self::default()
+        }
+    }
+
+    /// Shows the dialog for the key with this name. The result is as for [`buttons`].
+    pub fn show(&mut self, ui: &mut Ui, name: &str) -> (bool, bool) {
+        ui.heading("Change passphrase");
+        ui.label(name);
+        if self.locked {
+            self.old.show(ui, "Current passphrase");
+            section_gap(ui);
+        }
+        item_title(ui, "New passphrase");
+        self.new.show(ui);
+        let problem = if self.locked && self.old.is_empty() {
+            Some("Enter the current passphrase.")
+        } else {
+            self.new.problem()
+        };
+        if let Some(problem) = problem
+            && ui.is_enabled()
+        {
+            description(ui, problem);
+        }
+        buttons(ui, "Change passphrase", problem.is_none())
+    }
+
+    /// Hands over the old and the new passphrase, and clears the fields.
+    pub fn take(&mut self) -> [Option<SecretString>; 2] {
+        let old = self.old.take();
+        [self.locked.then_some(old), self.new.take()]
     }
 }
 
@@ -513,7 +754,7 @@ impl SignerField {
 
     /// Hands over the passphrase and clears the field. There is none if the chosen
     /// key does not need it, even if one was typed for another key.
-    pub fn take_passphrase(&mut self) -> Option<secrecy::SecretString> {
+    pub fn take_passphrase(&mut self) -> Option<SecretString> {
         let is_needed = self.locked || self.in_gnupg.is_some();
         let is_there = is_needed && !self.passphrase.is_empty();
         let passphrase = self.passphrase.take();
@@ -671,6 +912,44 @@ mod tests {
             assert_eq!(field.take_passphrase().is_some(), locked);
             assert!(field.passphrase.is_empty());
         }
+    }
+
+    #[test]
+    fn list_stays_until_it_was_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let ctx = egui::Context::default();
+        let mut reading = Reading::default();
+        let wait_for = |reading: &mut Reading<u8>, number: u8| {
+            let before = reading.get(&ctx, &paths, move |_| Ok(number));
+            for _ in 0..500 {
+                if reading.is_current {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                reading.get(&ctx, &paths, |_| Err("read twice".to_owned()));
+            }
+            (before, reading.get(&ctx, &paths, |_| Ok(0)))
+        };
+        let (_, first) = wait_for(&mut reading, 1);
+        assert_eq!(first.as_deref(), Some(&1));
+        reading.refresh();
+        let (before, second) = wait_for(&mut reading, 2);
+        assert_eq!((before.as_deref(), second.as_deref()), (Some(&1), Some(&2)));
+    }
+
+    #[test]
+    fn only_a_result_that_was_seen_before_is_old() {
+        let mut finding = Finding::default();
+        finding.set("fine");
+        // The check ended while another page was open.
+        finding.page_opened();
+        assert!(!finding.is_old);
+        egui::__run_test_ui(|ui| assert_eq!(finding.show(ui), Some(&"fine")));
+        finding.page_opened();
+        assert!(finding.is_old);
+        finding.set("new");
+        assert!(!finding.is_old);
     }
 
     #[test]
