@@ -123,7 +123,12 @@ fn is_recent(name: &str) -> bool {
     static OPENSSL: LazyLock<bool> = LazyLock::new(|| {
         output_of("openssl", &["list", "-signature-algorithms"]).contains("ML-DSA-65")
     });
-    static OPENSSH: LazyLock<bool> = LazyLock::new(creates_post_quantum_ssh_keys);
+    // Versions 10.4 and 10.5 have an experiment with another format, whose name only
+    // adds `@openssh.com`.
+    static OPENSSH: LazyLock<bool> = LazyLock::new(|| {
+        let keys = output_of("ssh", &["-Q", "key"]);
+        keys.lines().any(|key| key.trim() == "ssh-mldsa44-ed25519")
+    });
     static GNUPG: LazyLock<bool> =
         LazyLock::new(|| is_recent_gnupg(&output_of("gpg", &["--version"])));
     // Version 2 added post-quantum keys, and the option for the others.
@@ -132,25 +137,11 @@ fn is_recent(name: &str) -> bool {
     match name {
         "openssl" => *OPENSSL,
         "minisign" => *MINISIGN,
-        // One package has them all.
+        // One package has them all, and only `ssh` tells what it knows.
         "ssh" | "sshd" | "ssh-add" | "ssh-agent" | "ssh-keygen" => *OPENSSH,
         "gpg" => *GNUPG,
         _ => true,
     }
-}
-
-/// Whether OpenSSH can really use post-quantum keys. The `ssh` of macOS 26 lists them
-/// under `ssh -Q key`, but its tools refuse them.
-fn creates_post_quantum_ssh_keys() -> bool {
-    let directory = tempfile::tempdir().unwrap();
-    let status = Command::new("ssh-keygen")
-        .args(["-q", "-t", "mldsa44-ed25519", "-N", "", "-f"])
-        .arg(directory.path().join("key"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    status.is_ok_and(|status| status.success())
 }
 
 /// Whether `gpg` encrypts and decrypts with keys on this curve. Since version 2.5,
