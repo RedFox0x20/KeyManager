@@ -43,7 +43,6 @@ pub struct Dialog {
     prompt: Prompt,
     appearance: Option<Appearance>,
     passphrase: SecretInput,
-    focused: bool,
 }
 
 /// What the user decided.
@@ -128,13 +127,14 @@ fn introduction(ui: &mut Ui, words: &Wording) {
     }
 }
 
+/// Whether the window just began to receive what the user types.
+fn is_window_entered(input: &egui::InputState) -> bool {
+    let entered = |event: &egui::Event| matches!(event, egui::Event::WindowFocused(true));
+    input.events.iter().any(entered)
+}
+
 /// Asks for a passphrase or PIN.
-fn ask_secret(
-    ui: &mut Ui,
-    input: &mut SecretInput,
-    focused: &mut bool,
-    words: &Wording,
-) -> Option<Decision> {
+fn ask_secret(ui: &mut Ui, input: &mut SecretInput, words: &Wording) -> Option<Decision> {
     introduction(ui, words);
     ui.add_space(4.0);
     if let Some(mistake) = words.mistake {
@@ -147,11 +147,14 @@ fn ask_secret(
         );
     }
     let field = input.show_sized(ui, &words.field, f32::INFINITY);
-    if !*focused {
-        field.request_focus();
-        *focused = true;
-    }
     let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    // There is only one thing to type, so the field is always ready for it: also
+    // after a click beside it, and when the user comes back to the window. The Tab
+    // key still reaches the buttons.
+    let is_nothing_focused = ui.memory(|memory| memory.focused().is_none());
+    if is_nothing_focused || ui.input(is_window_entered) {
+        field.request_focus();
+    }
     if let Some(note) = words.note {
         ui.label(RichText::new(note).weak());
     }
@@ -201,7 +204,6 @@ impl Dialog {
             prompt,
             appearance: Some(appearance),
             passphrase: SecretInput::default(),
-            focused: false,
         }
     }
 
@@ -256,7 +258,7 @@ impl Dialog {
             Prompt::Passphrase(_)
             | Prompt::CardPin { .. }
             | Prompt::Unlock { .. }
-            | Prompt::Pin(_) => ask_secret(ui, &mut self.passphrase, &mut self.focused, &words),
+            | Prompt::Pin(_) => ask_secret(ui, &mut self.passphrase, &words),
         }
     }
 }
@@ -347,6 +349,7 @@ pub fn run(paths: &Paths, prompt: Prompt) -> Result<Option<Answer>> {
 mod tests {
     use super::*;
     use crate::prompt::KeyUse;
+    use egui::Event;
     use km_agent::policy::{CardPin, KeyKind, Purpose, Request};
     use km_core::settings::Density;
 
@@ -438,6 +441,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Whether the field for the passphrase receives what is typed after these
+    /// events, which come in one frame each.
+    fn is_typed_into_the_field(events: Vec<Event>) -> bool {
+        let prompt = unlocking();
+        let appearance = Appearance::default();
+        let size = Dialog::size(&prompt, &appearance);
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut dialog = Dialog::new(prompt, appearance);
+        let typed = Event::Text("secret".to_owned());
+        let frames = [vec![], vec![]].into_iter();
+        let frames = frames.chain(events.into_iter().map(|event| vec![event]));
+        for events in frames.chain([vec![], vec![typed]]) {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                dialog.contents(ui);
+            });
+            output.textures_delta.clear();
+        }
+        !dialog.passphrase.is_empty()
+    }
+
+    fn unlocking() -> Prompt {
+        Prompt::Unlock {
+            request: request("somebody@example.org"),
+            wrong: false,
+        }
+    }
+
+    fn press_tab() -> Event {
+        Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn field_is_ready_at_once() {
+        assert!(is_typed_into_the_field(vec![]));
+    }
+
+    #[test]
+    fn field_stays_ready_after_a_click_beside_it() {
+        // In the margin, where nothing is.
+        let pos = Pos2::new(5.0, 5.0);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let click = vec![Event::PointerMoved(pos), button(true), button(false)];
+        assert!(is_typed_into_the_field(click));
+    }
+
+    #[test]
+    fn field_is_ready_when_the_user_comes_back_to_the_window() {
+        // Otherwise, the button keeps the focus.
+        assert!(!is_typed_into_the_field(vec![press_tab()]));
+        let back = vec![
+            press_tab(),
+            Event::WindowFocused(false),
+            Event::WindowFocused(true),
+        ];
+        assert!(is_typed_into_the_field(back));
     }
 
     #[test]
