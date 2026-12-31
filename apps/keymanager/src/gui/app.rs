@@ -2,6 +2,7 @@
 
 mod sidebar;
 
+use super::accessible::hide_icons;
 use super::clipboard::{Clipboard, Outcome, take_copied};
 use super::commands::Command;
 use super::dropped::Dropped;
@@ -462,6 +463,7 @@ impl App {
         self.confirm_close(ui);
         self.sync_settings(ui);
         theme::show_focus(ui.ctx());
+        hide_icons(ui.ctx());
     }
 }
 
@@ -544,7 +546,7 @@ mod tests {
     fn sidebar_opens_the_settings() {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = harness(&dir);
-        harness.get_by_label_contains("  Settings").click();
+        harness.get_by_label("Settings").click();
         harness.run_steps(5);
         assert_eq!(harness.state().page, Page::Settings);
     }
@@ -705,7 +707,8 @@ mod tests {
                     let color = egui::Color32::PLACEHOLDER;
                     fonts.layout_no_wrap(label.clone(), body.clone(), color)
                 });
-                let button = harness.get_by_label(&label).rect();
+                let button = harness.get_by_role_and_label(egui::Role::Button, page.title());
+                let button = button.rect();
                 let padding = 2.0 * harness.ctx.global_style().spacing.button_padding;
                 assert!(
                     button.width() >= needed.size().x + padding.x,
@@ -754,10 +757,12 @@ mod tests {
             node.value().unwrap_or_default()
         };
         // The page that is open already.
-        harness.get_by_label_contains("  Encrypt & decrypt").click();
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Encrypt & decrypt")
+            .click();
         harness.run_steps(5);
         assert_ne!(value(&harness, "Password"), "");
-        harness.get_by_label_contains("  Settings").click();
+        harness.get_by_label("Settings").click();
         harness.run_steps(2);
         open(&mut harness, Page::Encryption);
         wait_for(&mut harness, |harness| {
@@ -911,10 +916,10 @@ mod tests {
             settings.lists.view = km_core::settings::ListView::Grid;
             open(&mut harness, Page::Hosts);
             wait_for(&mut harness, |harness| {
-                harness.query_by_label_contains("  Both ways").is_some()
+                harness.query_by_label("Both ways").is_some()
             });
-            let last = harness.get_by_label_contains("  Both ways").rect();
-            let install = harness.get_by_label_contains("  Install key").rect();
+            let last = harness.get_by_label("Both ways").rect();
+            let install = harness.get_by_label("Install key").rect();
             assert!((last.top() - install.top()).abs() < 1.0, "at {size}");
         }
     }
@@ -1001,7 +1006,7 @@ mod tests {
         });
         // Draws only as many frames as the window asks for, like a desktop.
         harness.run();
-        let target = harness.get_by_label_contains("  Hosts").rect().center();
+        let target = harness.get_by_label("Hosts").rect().center();
         let button = |pressed| egui::Event::PointerButton {
             pos: target,
             button: egui::PointerButton::Primary,
@@ -1027,7 +1032,7 @@ mod tests {
         let mut harness = harness(dir);
         open(&mut harness, Page::SshConfig);
         type_into(&mut harness, "New host", "fresh");
-        harness.get_by_label_contains("  Add").click();
+        harness.get_by_label("Add").click();
         harness.run_steps(3);
         assert!(harness.state().content.ssh_config.has_changes());
         assert!(harness.query_by_label_contains("SSH config *").is_some());
@@ -1114,7 +1119,7 @@ mod tests {
         type_into(&mut harness, "New host", "gamma");
         // Back in the field, so that the click has to take the focus away.
         type_into(&mut harness, "User name", "3");
-        click_at(&mut harness, "  Add");
+        click_at(&mut harness, "Add");
         let text = config_text(&harness);
         assert!(text.contains("User me23\n"), "{text}");
         assert!(text.contains("Host gamma\n"), "{text}");
@@ -1135,7 +1140,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = type_user(&dir);
         assert!(harness.query_by_label("Discard and reload").is_some());
-        click_at(&mut harness, "  Hosts");
+        click_at(&mut harness, "Hosts");
         assert_eq!(harness.state().page, Page::Hosts);
         assert!(harness.state().content.ssh_config.has_changes());
         open(&mut harness, Page::SshConfig);
@@ -1384,7 +1389,7 @@ mod tests {
         wait_for(&mut harness, |h| {
             h.query_by_label("This is an SSH private key.").is_some()
         });
-        harness.get_by_label_contains("  Import an SSH key").click();
+        harness.get_by_label("Import an SSH key").click();
         harness.run_steps(4);
         assert_eq!(harness.state().page, Page::SshKeys);
         let path = harness.get_by_label("Private key file").value().unwrap();
@@ -1482,9 +1487,9 @@ mod tests {
         settings.appearance.accent = [0, 120, 140];
         let file = dir.path().join("Sea.toml");
         type_into(&mut harness, "Theme file", &file.display().to_string());
-        harness.get_by_label_contains("  Export").click_accesskit();
+        harness.get_by_label("Export").click_accesskit();
         wait_for(&mut harness, |_| file.exists());
-        harness.get_by_label_contains("  Import").click_accesskit();
+        harness.get_by_label("Import").click_accesskit();
         let themes = |h: &Harness<'static, App>| h.state().content.shared.settings.themes.clone();
         wait_for(&mut harness, |h| !themes(h).is_empty());
         assert_eq!(themes(&harness)["Sea"].accent, [0, 120, 140]);
@@ -1545,8 +1550,8 @@ mod tests {
         harness.set_size(egui::vec2(900.0, 420.0));
         open(&mut harness, Page::Settings);
         harness.run_steps(30);
-        let name = section_label(Page::Settings);
-        let entry = harness.get_by_role_and_label(egui::Role::Button, &name);
+        let name = Page::Settings.title();
+        let entry = harness.get_by_role_and_label(egui::Role::Button, name);
         assert!(entry.rect().bottom() <= 420.0, "{:?}", entry.rect());
     }
 
@@ -1564,8 +1569,7 @@ mod tests {
             press_key(&mut harness, egui::Modifiers::NONE, Key::Tab);
             // Scrolling is animated.
             harness.run_steps(30);
-            let label = section_label(page);
-            let section = harness.get_by_label(&label);
+            let section = harness.get_by_role_and_label(egui::Role::Button, page.title());
             assert!(section.is_focused(), "{page:?}");
             let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 420.0));
             assert!(window.contains_rect(section.rect()), "{page:?}");

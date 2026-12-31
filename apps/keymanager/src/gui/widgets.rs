@@ -1,5 +1,6 @@
 //! Small building blocks shared by the pages.
 
+use super::accessible::announce;
 use super::clipboard::copy_secret;
 use super::theme::{self, Tone};
 use super::worker::Task;
@@ -68,6 +69,19 @@ pub fn section_gap(ui: &mut Ui) {
 
 /// A message that stands out, such as a problem and what to do about it.
 pub fn callout(ui: &mut Ui, tone: Tone, text: &str) {
+    show_callout(ui, tone, text);
+}
+
+/// Like [`callout`], for the result of what the user did. Screen readers say it as soon as
+/// it appears.
+pub fn announced_callout(ui: &mut Ui, tone: Tone, text: &str) -> Response {
+    let response = show_callout(ui, tone, text);
+    announce(&response, tone == Tone::Error);
+    response
+}
+
+/// Returns the text of the message.
+fn show_callout(ui: &mut Ui, tone: Tone, text: &str) -> Response {
     let (color, fill) = theme::tone_colors(tone, ui.visuals());
     let symbol = match tone {
         Tone::Neutral | Tone::Info => icon::INFO,
@@ -84,9 +98,11 @@ pub fn callout(ui: &mut Ui, tone: Tone, text: &str) {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
                 ui.label(RichText::new(symbol).color(color));
-                ui.add(egui::Label::new(text).wrap());
-            });
-        });
+                ui.add(egui::Label::new(text).wrap())
+            })
+            .inner
+        })
+        .inner
 }
 
 /// Draws parts beside each other, as many as fit when each one gets at least
@@ -170,7 +186,7 @@ pub fn loaded<'a, T: Send + 'static>(
         Task::Done(Err(error)) => error.as_str(),
         Task::Failed => failed,
     };
-    callout(ui, Tone::Error, error);
+    announced_callout(ui, Tone::Error, error);
     None
 }
 

@@ -74,8 +74,8 @@ fn device_is_added_to_the_configuration() {
     harness.run_steps(3);
     assert!(phone(&harness));
 
-    let set_up = format!("{}  Set up", icon::PLUS);
-    press(&mut harness, &set_up);
+    let set_up = "Set up";
+    press(&mut harness, set_up);
     wait_for(&mut harness, |h| chosen_key(h).as_deref() == Some("id"));
     type_into(&mut harness, "User name there", "me");
     assert!(shows(&harness, "also let it log in to this computer"));
@@ -101,7 +101,7 @@ fn add_host(dir: &tempfile::TempDir) -> Harness<'static, App> {
         .unwrap();
     let mut harness = harness(dir);
     open(&mut harness, Page::Hosts);
-    press(&mut harness, &format!("{}  Add host", icon::PLUS));
+    press(&mut harness, "Add host");
     wait_for(&mut harness, |h| chosen_key(h).as_deref() == Some("id"));
     harness
 }
@@ -146,7 +146,7 @@ fn host_can_be_set_up_without_the_configuration() {
 fn add_host_with_new_key(dir: &tempfile::TempDir) -> Harness<'static, App> {
     let mut harness = harness(dir);
     open(&mut harness, Page::Hosts);
-    press(&mut harness, &format!("{}  Add host", icon::PLUS));
+    press(&mut harness, "Add host");
     wait_for(&mut harness, |h| {
         chosen_key(h).as_deref() == Some("New key…")
     });

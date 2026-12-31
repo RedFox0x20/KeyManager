@@ -129,6 +129,21 @@ fn choices(harness: &Harness<'static, App>, has_card: bool) -> Vec<(Role, String
         .collect()
 }
 
+/// The names that a screen reader cannot say, because they contain an icon.
+fn names_with_icons(harness: &Harness<'static, App>) -> Vec<String> {
+    let nodes = harness.root().children_recursive();
+    let names = nodes.flat_map(|node| {
+        let node = node.accesskit_node();
+        // The lines of a text are for its cursor. The text itself has the name.
+        let is_read = !node.is_hidden() && node.role() != Role::TextRun;
+        let names = [node.label(), node.value()].map(|name| name.filter(|_| is_read));
+        names.into_iter().flatten()
+    });
+    names
+        .filter(|name| name.contains(|c| ('\u{e000}'..='\u{f8ff}').contains(&c)))
+        .collect()
+}
+
 fn click(harness: &mut Harness<'static, App>, role: Role, label: &str) {
     if let Some(node) = harness.query_all_by_role_and_label(role, label).next() {
         node.click_accesskit();
@@ -160,6 +175,9 @@ fn walk(
         let mut check = |harness: &Harness<'static, App>, after: &str| {
             for control in unnamed_controls(harness) {
                 problems.insert(format!("{place}, after {after:?}: {control}"));
+            }
+            for name in names_with_icons(harness) {
+                problems.insert(format!("{place}: icon in {name:?}"));
             }
         };
         check(&harness, "opening");

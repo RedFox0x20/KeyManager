@@ -2,7 +2,7 @@
 
 use super::notice::Notices;
 use super::theme::Tone;
-use super::widgets::{callout, form_dialog, start_again};
+use super::widgets::{announced_callout, form_dialog, start_again};
 use super::worker::{Task, Work};
 use crate::messages::printable_lines;
 use egui::{Context, Ui};
@@ -201,9 +201,9 @@ impl<D> Dialogs<D> {
             let fields = |ui: &mut Ui| contents(ui, &mut open.contents);
             let action = ui.add_enabled_ui(!is_working, fields).inner;
             if let Some(problem) = &open.problem {
-                callout(ui, Tone::Error, problem);
+                let shown = announced_callout(ui, Tone::Error, problem);
                 if is_new {
-                    ui.scroll_to_cursor(None);
+                    shown.scroll_to_me(None);
                 }
             }
             let goes_on = is_working && {
@@ -237,8 +237,9 @@ impl<D> Dialogs<D> {
 mod tests {
     use super::*;
     use crate::gui::widgets::{buttons, text_field};
+    use egui::accesskit::Live;
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
     use std::sync::mpsc::{Sender, channel};
 
     type Answer = Result<String, String>;
@@ -322,7 +323,8 @@ mod tests {
         finish(&mut harness, 0, Ok("Saved.".to_owned()));
         assert!(harness.state_mut().dialogs.current().is_none());
         assert!(!harness.state().dialogs.is_working());
-        assert!(shows(&harness, "Saved."));
+        let shown = harness.get_by_label("Saved.");
+        assert_eq!(shown.accesskit_node().live(), Live::Polite);
     }
 
     #[test]
@@ -331,8 +333,9 @@ mod tests {
         finish(&mut harness, 0, Err("The disk is full.".to_owned()));
         let name = harness.state_mut().dialogs.current().cloned();
         assert_eq!(name.as_deref(), Some("anna"));
-        // Once, in the dialog.
-        assert_eq!(harness.query_all_by_label("The disk is full.").count(), 1);
+        // Once, in the dialog, where screen readers say it.
+        let shown = harness.get_by_label("The disk is full.");
+        assert_eq!(shown.accesskit_node().live(), Live::Assertive);
         harness.get_by_label("Save").click();
         harness.run_steps(3);
         assert!(!shows(&harness, "The disk is full."));

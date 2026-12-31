@@ -8,7 +8,8 @@ use crate::gui::card_pin::{CardPin, Unlock};
 use crate::gui::clipboard::copy_secret;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    SecretInput, callout, description, field_width, labelled, loaded, secret_text, section_gap,
+    SecretInput, announced_callout, callout, description, field_width, labelled, loaded,
+    secret_text, section_gap,
 };
 use crate::gui::worker::Task;
 use crate::messages::{Outcome, Report, can_sign, can_sign_somehow, printable};
@@ -527,7 +528,7 @@ pub fn reports(ui: &mut Ui, reports: &[Report]) {
         callout(ui, Tone::Warning, text);
     }
     for report in reports {
-        callout(ui, tone_of(report.outcome), &report.summary);
+        announced_callout(ui, tone_of(report.outcome), &report.summary);
         for warning in &report.warnings {
             callout(ui, Tone::Warning, &printable(&warning.to_string()));
         }

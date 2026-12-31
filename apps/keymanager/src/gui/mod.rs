@@ -1,5 +1,6 @@
 //! The graphical interface.
 
+mod accessible;
 mod app;
 mod browser;
 mod card_pin;

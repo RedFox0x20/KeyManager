@@ -10,12 +10,12 @@ fn stored(dir: &tempfile::TempDir) -> Sidebar {
 }
 
 fn area(harness: &Harness<'static, App>, page: Page) -> egui::Rect {
-    let label = section_label(page);
-    harness.get_by_role_and_label(Role::Button, &label).rect()
+    let label = page.title();
+    harness.get_by_role_and_label(Role::Button, label).rect()
 }
 
 fn is_shown(harness: &Harness<'static, App>, page: Page) -> bool {
-    harness.query_by_label(&section_label(page)).is_some()
+    harness.query_by_label(page.title()).is_some()
 }
 
 fn drag(harness: &mut Harness<'static, App>, page: Page, to: Pos2) {
@@ -32,8 +32,8 @@ fn drag_and_drop(harness: &mut Harness<'static, App>, page: Page, to: Pos2) {
 }
 
 fn open_menu(harness: &mut Harness<'static, App>, page: Page) {
-    let label = section_label(page);
-    let entry = harness.get_by_role_and_label(Role::Button, &label);
+    let label = page.title();
+    let entry = harness.get_by_role_and_label(Role::Button, label);
     entry.click_button(PointerButton::Secondary);
     harness.run_steps(4);
 }
@@ -123,7 +123,7 @@ fn hidden_section_opens_and_comes_back() {
     assert!(stored(&dir).hidden.contains(Page::Hosts.id()));
     harness.get_by_label("Hidden (1)").click();
     harness.run_steps(30);
-    click_at(&mut harness, &section_label(Page::Hosts));
+    click_at(&mut harness, Page::Hosts.title());
     assert_eq!(harness.state().page, Page::Hosts);
     choose(&mut harness, Page::Hosts, "Show");
     assert_eq!(stored(&dir), Sidebar::default());
@@ -154,26 +154,26 @@ fn menu_works_with_the_keyboard_alone() {
             let entry = harness.get_by_role_and_label(Role::Button, label);
             entry.is_focused()
         };
-        let hosts = section_label(Page::Hosts);
-        harness.get_by_label(&hosts).focus();
+        let hosts = Page::Hosts.title();
+        harness.get_by_label(hosts).focus();
         harness.run_steps(2);
         press_key(&mut harness, modifiers, key);
         assert!(focused(&harness, "Move up"));
         press_key(&mut harness, Modifiers::NONE, Key::Escape);
         assert!(harness.query_by_label("Move up").is_none());
-        assert!(focused(&harness, &hosts));
+        assert!(focused(&harness, hosts));
         // The focus follows the section.
         press_key(&mut harness, modifiers, key);
         press_key(&mut harness, Modifiers::NONE, Key::Enter);
         assert_eq!(Group::Ssh.pages(&stored(&dir))[0], Page::Hosts);
-        assert!(focused(&harness, &hosts));
+        assert!(focused(&harness, hosts));
         // Moving up is not possible any more, so the next entry is the first.
         press_key(&mut harness, modifiers, key);
         assert!(focused(&harness, "Move down"));
         press_key(&mut harness, Modifiers::NONE, Key::ArrowDown);
         press_key(&mut harness, Modifiers::NONE, Key::Enter);
         assert!(stored(&dir).hidden.contains(Page::Hosts.id()));
-        assert!(focused(&harness, &section_label(Page::SshKeys)));
+        assert!(focused(&harness, Page::SshKeys.title()));
         assert_eq!(harness.state().page, Page::Dashboard);
     }
 }
