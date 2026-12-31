@@ -750,11 +750,12 @@ fn delete(
         );
     }
     ui.label(RichText::new(&key.fingerprint).monospace());
+    text_field(ui, "Type the name of the key to confirm", typed, "");
+    // Below the field, which would lose the focus if something appeared above it.
     git.poll();
     if let Task::Done(Some(note)) = git {
         callout(ui, Tone::Warning, note);
     }
-    text_field(ui, "Type the name of the key to confirm", typed, "");
     match delete_buttons(ui, "Delete permanently", *typed == key.name) {
         (true, _) => Action::Close,
         (_, true) => {
@@ -852,6 +853,31 @@ mod tests {
         });
         harness.run_steps(3);
         assert!(harness.query_by_label("Git signs with id_git").is_some());
+    }
+
+    #[test]
+    fn note_about_git_does_not_interrupt_typing() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        generate(&paths, "id_git");
+        let key = KeyStore::new(paths.ssh()).get("id_git").unwrap();
+        let mut harness = open(Page::SshKeys, paths);
+        let (answer, git) = std::sync::mpsc::channel();
+        harness.state_mut().ssh_keys.dialogs.open(Dialog::Delete {
+            key,
+            target: None,
+            git: Task::Running(git),
+            typed: String::new(),
+        });
+        harness.run_steps(3);
+        let field = "Type the name of the key to confirm";
+        assert!(harness.get_by_label(field).is_focused());
+        answer
+            .send(Some("Git signs with id_git".to_owned()))
+            .unwrap();
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Git signs with id_git").is_some());
+        assert!(harness.get_by_label(field).is_focused());
     }
 
     #[test]
