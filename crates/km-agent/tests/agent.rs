@@ -520,7 +520,8 @@ fn locked_agent_neither_signs_nor_tells_its_keys() {
             .add_ssh("id", &key, None, Policy::default(), None)
             .is_err()
     );
-    assert!(client.unlock(&wrong).is_err());
+    let error = client.unlock(&wrong).unwrap_err();
+    assert!(matches!(error, ClientError::WrongSecret(_)), "{error}");
     assert!(!agent.signs("git"));
     client.unlock(&right).unwrap();
     assert!(agent.signs("git"));
@@ -538,7 +539,7 @@ fn openpgp_key_signs_without_handing_out_its_passphrase() {
         .fingerprint;
     let mut client = agent.client();
     let refused = client.add_pgp(&id, Some(&wrong), Policy::default());
-    assert!(matches!(refused, Err(ClientError::Refused(_))));
+    assert!(matches!(refused, Err(ClientError::WrongSecret(_))));
     assert!(client.add_pgp(&id, Some(&right), only("git")).is_err());
     client
         .add_pgp(&id, Some(&right), Policy::default())
@@ -1964,6 +1965,21 @@ fn card_works_after_its_pin_was_asked_for_once() {
         card.tries
     });
     assert_eq!(tries.collect::<Vec<_>>(), [3, 2]);
+}
+
+#[test]
+fn changed_pin_is_asked_for_again() {
+    let card = Card::new(Policy::default());
+    card.agent.types(&["123456"]);
+    card.signs().unwrap();
+    let mut client = card.agent.client();
+    client.forget_card("FFFE:99999999").unwrap();
+    assert!(!client.status().unwrap().keys[0].waiting);
+    client.forget_card("FFFE:00000001").unwrap();
+    assert!(client.status().unwrap().keys[0].waiting);
+    card.agent.types(&["123456"]);
+    card.signs().unwrap();
+    assert_eq!(card.agent.unlocked(), [false, false]);
 }
 
 #[test]

@@ -80,6 +80,10 @@ pub enum Command {
         /// Where the key can be read again after the agent forgot it.
         #[serde(default)]
         file: Option<PathBuf>,
+        /// What the agent has to know to respect the limits. It refuses the key if a
+        /// name is new to it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        needs: Vec<String>,
     },
     AddPgp {
         fingerprint: String,
@@ -92,6 +96,13 @@ pub enum Command {
         /// answer of a key which asks at its first use.
         #[serde(default)]
         used_for: Option<Purpose>,
+        /// As for an SSH key.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        needs: Vec<String>,
+    },
+    /// The PIN of this card has changed, so the agent has to ask for it again.
+    ForgetCard {
+        card: String,
     },
     SignPgp {
         fingerprint: String,
@@ -249,6 +260,8 @@ pub enum Reply {
         key: SecretBytes,
     },
     Failed(String),
+    /// The passphrase or PIN is missing or wrong. Another one may work.
+    WrongSecret(String),
 }
 
 /// Time for the user to see, in whole seconds.
@@ -314,6 +327,7 @@ mod tests {
             policy: Policy::default(),
             card: None,
             used_for: None,
+            needs: Vec::new(),
         };
         let message = request(&command).unwrap();
         let text = r#""passphrase":"a \"b\"\n","policy""#;

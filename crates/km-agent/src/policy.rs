@@ -65,6 +65,27 @@ pub struct Policy {
     pub destinations: Vec<Destination>,
 }
 
+/// Name of [`Policy::destinations`] in the list of what an agent has to know.
+const DESTINATIONS: &str = "destinations";
+
+impl Policy {
+    /// The limits here that not every agent knows. One that does not would drop them
+    /// without a word, so it has to refuse the key. A new kind of limit needs a name
+    /// here and in [`unknown_limit`].
+    pub(crate) fn needs(&self) -> Vec<String> {
+        let destinations = (!self.destinations.is_empty()).then(|| DESTINATIONS.to_owned());
+        destinations.into_iter().collect()
+    }
+}
+
+/// The first of these limits that this agent does not know.
+pub(crate) fn unknown_limit(needed: &[String]) -> Option<&str> {
+    needed
+        .iter()
+        .map(String::as_str)
+        .find(|name| *name != DESTINATIONS)
+}
+
 /// A step from one host to another that a key may take.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Destination {
@@ -361,6 +382,26 @@ mod tests {
             Purpose::Signature("git".to_owned())
         );
         assert_eq!(Purpose::of(&login()), Purpose::Login("me".to_owned()));
+    }
+
+    #[test]
+    fn agent_has_to_know_every_limit_that_a_key_needs() {
+        assert_eq!(Policy::default().needs(), Vec::<String>::new());
+        let host = Stop {
+            user: String::new(),
+            host: "server".to_owned(),
+            keys: Vec::new(),
+        };
+        let policy = Policy {
+            destinations: vec![Destination {
+                from: None,
+                to: host,
+            }],
+            ..Policy::default()
+        };
+        assert_eq!(unknown_limit(&policy.needs()), None);
+        let newer = [policy.needs(), vec!["office hours".to_owned()]].concat();
+        assert_eq!(unknown_limit(&newer), Some("office hours"));
     }
 
     #[test]

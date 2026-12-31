@@ -13,7 +13,7 @@ use crate::keys::{
 #[cfg(unix)]
 use crate::others::{Behind, Reach};
 use crate::others::{Others, new_id};
-use crate::policy::{Approval, Approver, Policy, Purpose};
+use crate::policy::{Approval, Approver, Policy, Purpose, unknown_limit};
 use crate::protocol::{self, Command, Reply, SecretBytes, SecretText, Status, pack, unpack};
 #[cfg(unix)]
 use crate::socket::Socket;
@@ -513,21 +513,21 @@ impl Connection {
         status
     }
 
-    async fn command(&mut self, command: Command) -> Result<Reply, String> {
+    async fn command(&mut self, command: Command) -> Result<Reply, Refusal> {
         let command = match command {
             Command::SignPgp { fingerprint, data } => {
-                return self.sign_pgp(&fingerprint, data).await;
+                return Ok(self.sign_pgp(&fingerprint, data).await?);
             }
             Command::SignPgpDigest {
                 fingerprint,
                 part,
                 hash,
                 digest,
-            } => return self.sign_digest(&fingerprint, part, hash, digest).await,
+            } => return Ok(self.sign_digest(&fingerprint, part, hash, digest).await?),
             Command::OpenPgpSessionKey {
                 fingerprint,
                 packet,
-            } => return self.open_session_key(&fingerprint, packet).await,
+            } => return Ok(self.open_session_key(&fingerprint, packet).await?),
             other => other,
         };
         if matches!(command, Command::Status)
@@ -537,7 +537,10 @@ impl Connection {
             return Ok(Reply::Status(self.status().await));
         }
         // These give nobody access to anything.
-        let is_harmless = matches!(command, Command::Stop | Command::LeaveTerminal(_));
+        let is_harmless = matches!(
+            command,
+            Command::Stop | Command::LeaveTerminal(_) | Command::ForgetCard { .. }
+        );
         if !is_harmless || self.peer.stranger || self.bindings.is_forwarded() {
             self.check_control()?;
         }
@@ -548,21 +551,10 @@ impl Connection {
                 certificate,
                 policy,
                 file,
+                needs,
             } => {
-                let key = PrivateKey::from_openssh(&*key.0).map_err(|e| e.to_string())?;
-                if key.is_encrypted() {
-                    return Err("the key is locked".to_owned());
-                }
-                let certificate = certificate
-                    .map(|text| Certificate::from_openssh(&text))
-                    .transpose()
-                    .map_err(|e| e.to_string())?;
-                if certificate
-                    .as_ref()
-                    .is_some_and(|c| c.public_key() != key.public_key().key_data())
-                {
-                    return Err("the certificate is for another key".to_owned());
-                }
+                refuse_unknown_limits(&needs)?;
+                let (key, certificate) = read_ssh(&key, certificate.as_deref())?;
                 self.add_ssh(name, key, certificate.as_ref(), policy, file)
                     .await?;
             }
@@ -572,7 +564,9 @@ impl Connection {
                 policy,
                 card,
                 used_for,
+                needs,
             } => {
+                refuse_unknown_limits(&needs)?;
                 let shared = Arc::clone(&self.shared);
                 let used_for = used_for.map(|purpose| (purpose, self.peer.program.clone()));
                 let add =
@@ -588,9 +582,13 @@ impl Connection {
                     .state()
                     .remove(|key| key.fingerprint == fingerprint)
                 {
-                    return Err("the agent does not hold this key".to_owned());
+                    return Err("the agent does not hold this key".into());
                 }
                 self.shared.close_devices().await;
+            }
+            Command::ForgetCard { card } => {
+                let source = Some(Source::Card(card));
+                self.shared.state().forget(|key| key.source == source);
             }
             Command::Join(socket) => {
                 let mut others = self.shared.others();
@@ -888,6 +886,76 @@ impl Connection {
     }
 }
 
+/// Reads an unlocked SSH key and its certificate.
+fn read_ssh(
+    key: &SecretText,
+    certificate: Option<&str>,
+) -> Result<(PrivateKey, Option<Certificate>), Refusal> {
+    let key = PrivateKey::from_openssh(&*key.0).map_err(|e| e.to_string())?;
+    if key.is_encrypted() {
+        return Err("the key is locked".into());
+    }
+    let certificate = certificate
+        .map(Certificate::from_openssh)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    if certificate
+        .as_ref()
+        .is_some_and(|c| c.public_key() != key.public_key().key_data())
+    {
+        return Err("the certificate is for another key".into());
+    }
+    Ok((key, certificate))
+}
+
+/// Why a command was not carried out.
+#[derive(Debug)]
+enum Refusal {
+    Reason(String),
+    /// Another passphrase or PIN may work.
+    Secret(String),
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self::Reason(reason)
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(reason: &str) -> Self {
+        Self::Reason(reason.to_owned())
+    }
+}
+
+impl From<LoadError> for Refusal {
+    fn from(error: LoadError) -> Self {
+        match error {
+            LoadError::Passphrase | LoadError::Pin(_) => Self::Secret(error.to_string()),
+            LoadError::Other(reason) => Self::Reason(reason),
+        }
+    }
+}
+
+impl From<Refusal> for Reply {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Reason(reason) => Self::Failed(reason),
+            Refusal::Secret(reason) => Self::WrongSecret(reason),
+        }
+    }
+}
+
+fn refuse_unknown_limits(needed: &[String]) -> Result<(), Refusal> {
+    match unknown_limit(needed) {
+        None => Ok(()),
+        Some(name) => Err(format!(
+            "this agent is older than the program and does not know the limit `{name}`; restart it"
+        )
+        .into()),
+    }
+}
+
 /// Adds an OpenPGP key from our own programs. Deriving a key from the passphrase
 /// takes a while. `used_for` tells for what the user has typed the passphrase, and
 /// in which program.
@@ -898,9 +966,9 @@ fn add_pgp(
     policy: &Policy,
     card: Option<String>,
     used_for: Option<(Purpose, Option<String>)>,
-) -> Result<(), String> {
+) -> Result<(), Refusal> {
     if !policy.only.is_empty() {
-        return Err("the purpose of OpenPGP signatures cannot be checked".to_owned());
+        return Err("the purpose of OpenPGP signatures cannot be checked".into());
     }
     let passphrase = passphrase.map(|text| SecretString::from(text.0.as_str()));
     let used_for = used_for.filter(|_| passphrase.is_some());
@@ -911,12 +979,12 @@ fn add_pgp(
     let cards = shared.cards.as_ref();
     let keys = Held::openpgp(&entry, &store, cards.is_some(), policy)?;
     if keys.is_empty() {
-        return Err("there is no secret here that signs, opens messages or logs in".to_owned());
+        return Err("there is no secret here that signs, opens messages or logs in".into());
     }
     let source = card.map_or(Source::Store, Source::Card);
     if matches!(source, Source::Card(_)) && keys.iter().all(|k| k.source.as_ref() != Some(&source))
     {
-        return Err("the key is not on this card".to_owned());
+        return Err("the key is not on this card".into());
     }
     let has_card = keys.iter().any(|key| key.source != Some(Source::Store));
     let secret = match (&source, passphrase) {
@@ -930,7 +998,7 @@ fn add_pgp(
             match load(&Source::Store, id, &store, cards, passphrase.as_ref()) {
                 // The card may be all that is needed.
                 Err(LoadError::Passphrase) if passphrase.is_none() && has_card => None,
-                secret => Some(secret.map_err(|error| error.to_string())?),
+                secret => Some(secret?),
             }
         }
         // A card asks for its PIN at the first use.
@@ -1099,7 +1167,7 @@ impl Session for Connection {
             self.others.come_through(way);
             return pack(&Reply::Done).map(Some).map_err(AgentError::other);
         }
-        let reply = self.command(command).await.unwrap_or_else(Reply::Failed);
+        let reply = self.command(command).await.unwrap_or_else(Refusal::into);
         pack(&reply).map(Some).map_err(AgentError::other)
     }
 }
@@ -1399,8 +1467,8 @@ mod tests {
             .err()
             .unwrap();
         assert!(
-            refused.contains("on the computer of the agent"),
-            "{refused}"
+            matches!(&refused, Refusal::Reason(why) if why.contains("on the computer of the agent")),
+            "{refused:?}"
         );
         assert!(user.0.lock().unwrap().is_empty());
     }

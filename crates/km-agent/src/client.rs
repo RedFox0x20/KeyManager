@@ -29,8 +29,11 @@ pub enum ClientError {
     /// The agent gave a reason.
     #[error("{0}")]
     Refused(String),
-    /// The password for unlocking is wrong, or the agent is already locked.
-    #[error("the agent refused; the password may be wrong, or it is locked or unlocked already")]
+    /// The passphrase, password or PIN is wrong. Another one may work.
+    #[error("{0}")]
+    WrongSecret(String),
+    /// The agent is locked already, or not locked at all.
+    #[error("the agent refused; it may be locked or unlocked already")]
     Lock,
     /// The agent is another program, or of another version.
     #[error("the agent gave an answer that cannot be understood; restart it")]
@@ -150,6 +153,7 @@ impl Client {
         let answer = wire::exchange(&mut self.stream, &request(command)?)?;
         match read_reply(&answer).ok_or(ClientError::Unexpected)? {
             Reply::Failed(reason) => Err(ClientError::Refused(reason)),
+            Reply::WrongSecret(reason) => Err(ClientError::WrongSecret(reason)),
             reply => Ok(reply),
         }
     }
@@ -191,6 +195,7 @@ impl Client {
             name: name.to_owned(),
             key: SecretText(key.to_openssh(LineEnding::LF)?),
             certificate: certificate.map(str::to_owned),
+            needs: policy.needs(),
             policy,
             file: file.map(Path::to_owned),
         })
@@ -225,6 +230,7 @@ impl Client {
         self.order(&Command::AddPgp {
             fingerprint: fingerprint.to_owned(),
             passphrase: passphrase.map(secret_text),
+            needs: policy.needs(),
             policy,
             card: None,
             used_for: None,
@@ -244,10 +250,12 @@ impl Client {
         secret: Option<&SecretString>,
         purpose: Purpose,
     ) -> Result<(), ClientError> {
+        let policy = held.limits();
         self.order(&Command::AddPgp {
             fingerprint: held.fingerprint.clone(),
             passphrase: secret.map(secret_text),
-            policy: held.limits(),
+            needs: policy.needs(),
+            policy,
             card: card.map(str::to_owned),
             used_for: Some(purpose),
         })
@@ -268,10 +276,21 @@ impl Client {
         self.order(&Command::AddPgp {
             fingerprint: fingerprint.to_owned(),
             passphrase: Some(secret_text(pin)),
+            needs: policy.needs(),
             policy,
             card: Some(card.to_owned()),
             used_for: None,
         })
+    }
+
+    /// Lets the agent ask for the PIN of this card again, because it was changed or
+    /// unblocked. An outdated one would use up a try.
+    ///
+    /// # Errors
+    /// Fails when the agent does not answer.
+    pub fn forget_card(&mut self, card: &str) -> Result<(), ClientError> {
+        let card = card.to_owned();
+        self.order(&Command::ForgetCard { card })
     }
 
     /// Makes a separate OpenPGP signature as text. This waits for the user if
@@ -403,7 +422,12 @@ impl Client {
     /// # Errors
     /// Fails when the password is wrong.
     pub fn unlock(&mut self, password: &SecretString) -> Result<(), ClientError> {
-        self.send_password(wire::UNLOCK, password)
+        let result = self.send_password(wire::UNLOCK, password);
+        // The protocol of OpenSSH has only one answer for every failure.
+        if result.is_err() && self.status().is_ok_and(|status| status.locked) {
+            return Err(ClientError::WrongSecret("the password is wrong".to_owned()));
+        }
+        result
     }
 
     fn send_password(&mut self, kind: u8, password: &SecretString) -> Result<(), ClientError> {
