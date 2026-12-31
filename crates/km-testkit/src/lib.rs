@@ -205,7 +205,15 @@ impl Sandbox {
     pub fn new() -> Self {
         // Kept short: gpg-agent puts sockets here, and their paths are limited
         // to about 100 bytes.
-        let dir = tempfile::Builder::new().prefix("km-").tempdir().unwrap();
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("km-");
+        // Otherwise the umask decides, and our agent refuses to put its socket into a
+        // directory that others can enter.
+        #[cfg(unix)]
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        #[cfg(unix)]
+        builder.permissions(private);
+        let dir = builder.tempdir().unwrap();
         Self { dir }
     }
 
