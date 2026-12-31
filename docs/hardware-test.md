@@ -12,7 +12,7 @@ fails. At the end, run `keymanager agent stop`.
 
 ## Security key (FIDO2)
 
-1. `keymanager hardware fido create id_test` asks for a touch.
+1. `keymanager hardware fido generate id_test` asks for a touch.
 2. `keymanager agent add id_test` works, and `keymanager agent status` says that the key is on
    a security key.
 3. `ssh-keygen -Y sign -n file -f "$KEYMANAGER_HOME/ssh/id_test.pub" FILE` asks whether to allow
@@ -25,7 +25,8 @@ fails. At the end, run `keymanager agent stop`.
 
 ## OpenPGP card
 
-`keymanager hardware pgp reset` deletes all keys on the card.
+`keymanager hardware pgp reset --serial SERIAL` deletes all keys on the card. Try to unblock the PIN
+before you need that, see step 12.
 
 1. `keymanager hardware show` prints the name and the tries that are left.
 2. `keymanager hardware pgp generate "Test <test@example.org>"` creates the keys.
@@ -41,6 +42,10 @@ fails. At the end, run `keymanager agent stop`.
 10. Pull the card out and sign: the message says that the card is missing. Plug it in again:
     signing works.
 11. Lock the screen: the next use asks for the PIN again.
+12. Type a wrong PIN with `keymanager hardware pgp pin` until it is blocked. `keymanager hardware pgp
+    pin --unblock` asks for the admin PIN and sets a new one. Signing works again.
+13. Now delete everything with `keymanager hardware pgp reset --serial SERIAL`. `keymanager hardware
+    show` lists no keys any more.
 
 ## PKCS#11 token
 

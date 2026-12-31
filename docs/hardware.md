@@ -7,11 +7,11 @@ are not post-quantum. For encryption that has to last, use a key on the computer
 
 ## SSH keys on a security key (FIDO2)
 
-    keymanager hardware fido create id_token
-    keymanager hardware fido create id_token --resident --verify-required
-    keymanager hardware fido load
+    keymanager hardware fido generate id_token
+    keymanager hardware fido generate id_token --resident --verify-required
+    keymanager hardware fido import
 
-You touch the device at each use. `--resident` also stores the key on the device, and `load`
+You touch the device at each use. `--resident` also stores the key on the device, and `import`
 brings it to another computer. With `--verify-required`, you also type the PIN of the device at
 each use, so that a stolen device is not enough. Set the PIN with the program of its manufacturer
 first. This works as with `ssh-keygen`, which has to support security keys.
@@ -26,9 +26,17 @@ first. This works as with `ssh-keygen`, which has to support security keys.
     keymanager hardware pgp link                       # use the card on this computer
 
 `move` deletes the secret from this computer unless you add `--keep`. Make a backup before:
-a card cannot give a key back. A few wrong PINs block the card, and `hardware pgp reset`
-deletes everything on it. If an [import replaced](openpgp.md#when-an-import-replaces-your-secret-key)
+a card cannot give a key back. If an [import replaced](openpgp.md#when-an-import-replaces-your-secret-key)
 the secret key before, the previous one stays in a file, and `move` says where.
+
+**If the PIN is blocked** after a few wrong tries, set a new one with the admin PIN:
+
+    keymanager hardware pgp pin --unblock
+
+Only if the admin PIN is blocked too, or you do not know it, is there nothing left but to delete
+everything on the card:
+
+    keymanager hardware pgp reset --serial SERIAL      # `hardware list` prints the serial number
 
 On Linux, cards need the service `pcscd`. On NixOS, set `programs.keymanager.smartCards`.
 
