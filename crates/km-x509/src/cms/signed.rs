@@ -317,9 +317,9 @@ impl<'a> Signers<'a> {
     }
 }
 
-fn check_signature<'a>(
+fn check_signature(
     info: &SignerInfo,
-    signers: &mut Signers<'a>,
+    signers: &mut Signers<'_>,
     content_type: ObjectIdentifier,
     content: &[u8],
 ) -> Signature {
@@ -515,9 +515,9 @@ mod tests {
             verify(&message, None, &Trusted::default(), now(), Weak::NONE)
         };
         let most = u64::try_from(MOST_SIGNERS).unwrap();
-        let signed = check(most).unwrap();
-        assert_eq!(signed.signatures.len(), MOST_SIGNERS);
-        for signature in &signed.signatures {
+        let found = check(most).unwrap();
+        assert_eq!(found.signatures.len(), MOST_SIGNERS);
+        for signature in &found.signatures {
             assert_eq!(signature.verdict, Verdict::UnknownSigner);
         }
         assert!(matches!(check(most + 1), Err(CmsError::TooManySigners(33))));
@@ -534,18 +534,18 @@ mod tests {
             now: now(),
             accepted: Weak::NONE,
         };
-        let mut signers = Signers {
+        let mut known = Signers {
             judge: &judge,
             certificates: &certificates,
             judged: Vec::new(),
         };
         let mut check = |text: &[u8]| {
             for info in message.signer_infos.0.iter() {
-                let found = check_signature(info, &mut signers, ID_DATA, text);
+                let found = check_signature(info, &mut known, ID_DATA, text);
                 assert_eq!(found.intact, text == TEXT);
                 assert_eq!(found.certificate.as_ref(), Some(signer.certificate()));
             }
-            signers.judged.len()
+            known.judged.len()
         };
         assert_eq!(check(b"Pay 99 euros to Bob"), 0);
         assert_eq!(check(TEXT), 1);

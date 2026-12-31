@@ -1085,7 +1085,7 @@ fn check_server(home: &Home, port: u16, system: &str, options: &str) -> (i32, Va
     command.env("SSL_CERT_FILE", home.0.path().join(system));
     command.env_remove("SSL_CERT_DIR");
     let output = command.output().unwrap();
-    let result: Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
     (output.status.code().unwrap(), result["data"].clone())
 }
 

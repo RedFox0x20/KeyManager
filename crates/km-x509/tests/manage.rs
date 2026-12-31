@@ -751,11 +751,11 @@ fn import_limited(home: &Home, limit: impl Fn(&mut CertificateParams, &str)) {
     manage::import(&home.store, "ca", vec![own], Some(&key), None).unwrap();
 }
 
-fn hosts_only(allowed: &str) -> Option<NameConstraints> {
-    Some(NameConstraints {
+fn hosts_only(allowed: &str) -> NameConstraints {
+    NameConstraints {
         permitted_subtrees: vec![GeneralSubtree::DnsName(allowed.to_owned())],
         excluded_subtrees: Vec::new(),
-    })
+    }
 }
 
 #[test]
@@ -764,7 +764,7 @@ fn an_authority_does_not_issue_what_its_limits_forbid() {
         let home = Home::new();
         import_limited(&home, |params, name| {
             if name == limited {
-                params.name_constraints = hosts_only("example.org");
+                params.name_constraints = Some(hosts_only("example.org"));
             }
         });
         let issuer = manage::open_authority(&home.store, "ca", None).unwrap();
