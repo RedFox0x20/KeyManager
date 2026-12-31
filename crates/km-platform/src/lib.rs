@@ -8,6 +8,7 @@ pub mod fs;
 pub mod http;
 pub mod paths;
 pub mod process;
+pub mod temporary;
 pub mod terminal;
 pub mod tools;
 #[cfg(unix)]

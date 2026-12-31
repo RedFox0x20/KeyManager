@@ -534,6 +534,8 @@ fn print_env(socket: &Path, cx: &Context) -> Result<()> {
 
 /// Runs the agent until it is stopped.
 fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Result<()> {
+    // A signal ends the agent in an orderly way, which includes its sockets.
+    km_platform::temporary::leave_signals_alone();
     #[cfg(unix)]
     let passed = agent_process::Passed::take()?;
     if detached {
@@ -597,10 +599,12 @@ fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Resul
         approver: Arc::new(user),
         preferences,
     };
-    km_agent::server::run(setup, || {
+    let ended = km_agent::server::run(setup, || {
         cx.message(&format!("The agent is ready at {}.", socket.display()));
-    })?;
-    Ok(())
+    });
+    // Work for which nobody waits any more ends together with this program.
+    km_platform::temporary::remove_all();
+    Ok(ended?)
 }
 
 /// Asks the user in a window.
