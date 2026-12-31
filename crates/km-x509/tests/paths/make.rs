@@ -12,7 +12,11 @@ use rcgen::{
     KeyUsagePurpose, NameConstraints, RevokedCertParams, SanType, SerialNumber, SigningKey,
     date_time_ymd,
 };
+use rsa::PrivateKey;
+use rsa::pkcs1::EncodeRsaPublicKey;
 use rustls::pki_types::{CertificateDer, UnixTime};
+use sha1::Sha1;
+use sha2::Sha256;
 use std::time::Duration;
 
 pub type Der = Vec<u8>;
@@ -21,7 +25,40 @@ pub type Der = Vec<u8>;
 pub struct Party {
     pub name: DistinguishedName,
     pub key: KeyPair,
+    /// Replaces the key, for signatures that the usual library does not make.
+    old: Option<OldKey>,
 }
+
+/// An RSA key of any length, which can also sign with SHA-1.
+struct OldKey {
+    key: PrivateKey,
+    /// The public key as certificates have it.
+    public: Der,
+}
+
+impl OldKey {
+    fn new(bits: usize) -> Self {
+        let key = PrivateKey::new(&mut rand::rng(), bits).unwrap();
+        let public = key.to_public_key().to_pkcs1_der().unwrap();
+        let public = [&[0], public.as_bytes()].concat();
+        Self {
+            key,
+            public: tlv(0x30, &[RSA.to_vec(), tlv(3, &public)].concat()),
+        }
+    }
+
+    fn sign(&self, data: &[u8], has_sha1: bool) -> Der {
+        if has_sha1 {
+            self.key.pkcs1v15_sign::<Sha1>(data).unwrap()
+        } else {
+            self.key.pkcs1v15_sign::<Sha256>(data).unwrap()
+        }
+    }
+}
+
+const RSA: &[u8] = b"\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00";
+const RSA_SHA1: &[u8] = b"\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x05\x05\x00";
+const RSA_SHA256: &[u8] = b"\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b\x05\x00";
 
 pub fn named(name: &str) -> DistinguishedName {
     let mut all = DistinguishedName::new();
@@ -77,11 +114,38 @@ impl Party {
     }
 
     pub const fn with(name: DistinguishedName, key: KeyPair) -> Self {
-        Self { name, key }
+        Self {
+            name,
+            key,
+            old: None,
+        }
+    }
+
+    /// Somebody with an RSA key of this length.
+    pub fn old(name: &str, bits: usize) -> Self {
+        Self {
+            old: Some(OldKey::new(bits)),
+            ..Self::new(name)
+        }
+    }
+
+    /// Whether this one can sign with SHA-1.
+    pub const fn is_old(&self) -> bool {
+        self.old.is_some()
     }
 
     /// Certifies the key of somebody.
     pub fn issue(&self, to: &Self, change: impl FnOnce(&mut CertificateParams)) -> Der {
+        self.issue_with(false, to, change)
+    }
+
+    /// The same with SHA-1, if this is an old key.
+    pub fn issue_with(
+        &self,
+        has_sha1: bool,
+        to: &Self,
+        change: impl FnOnce(&mut CertificateParams),
+    ) -> Der {
         let mut params = CertificateParams::default();
         person(&mut params);
         params.distinguished_name = to.name.clone();
@@ -89,7 +153,15 @@ impl Party {
         let mut own = CertificateParams::default();
         own.distinguished_name = self.name.clone();
         let issuer = Issuer::from_params(&own, &self.key);
-        params.signed_by(&to.key, &issuer).unwrap().der().to_vec()
+        let der = params.signed_by(&to.key, &issuer).unwrap().der().to_vec();
+        if self.old.is_none() && to.old.is_none() {
+            return der;
+        }
+        self.seal(&der, 2, has_sha1, |fields| {
+            if let Some(old) = &to.old {
+                fields[6].clone_from(&old.public);
+            }
+        })
     }
 
     pub fn root(&self) -> Der {
@@ -121,7 +193,36 @@ impl Party {
             key_identifier_method: KeyIdMethod::Sha256,
         };
         let issuer = Issuer::from_params(&own, &self.key);
-        list.signed_by(&issuer).unwrap().der().to_vec()
+        let der = list.signed_by(&issuer).unwrap().der().to_vec();
+        if self.old.is_none() {
+            return der;
+        }
+        self.seal(&der, 1, false, |_| {})
+    }
+
+    /// Changes signed fields and signs them again. The number of the algorithm is in
+    /// this field, too.
+    fn seal(
+        &self,
+        der: &[u8],
+        place: usize,
+        has_sha1: bool,
+        change: impl FnOnce(&mut Vec<Der>),
+    ) -> Der {
+        let (contents, _) = split(der);
+        let mut signed = fields(split(contents).0);
+        change(&mut signed);
+        if self.old.is_some() {
+            signed[place] = if has_sha1 { RSA_SHA1 } else { RSA_SHA256 }.to_vec();
+        }
+        let algorithm = signed[place].clone();
+        let body = tlv(0x30, &signed.concat());
+        let signature = self.old.as_ref().map_or_else(
+            || self.key.sign(&body).unwrap(),
+            |old| old.sign(&body, has_sha1),
+        );
+        let signature = tlv(3, &[&[0], &signature[..]].concat());
+        tlv(0x30, &[body, algorithm, signature].concat())
     }
 }
 
@@ -161,7 +262,7 @@ fn serial(der: &[u8]) -> &[u8] {
     split(split(tbs).1).0
 }
 
-/// Changes the signed fields of a certificate, and signs it again.
+/// Changes the signed fields of a certificate or a list, and signs it again.
 pub fn forge(der: &[u8], signer: &KeyPair, change: impl FnOnce(&mut Vec<Der>)) -> Der {
     let (certificate, _) = split(der);
     let mut contents = fields(split(certificate).0);
@@ -179,6 +280,20 @@ pub fn forge(der: &[u8], signer: &KeyPair, change: impl FnOnce(&mut Vec<Der>)) -
 pub fn version_1(der: &[u8], signer: &KeyPair) -> Der {
     forge(der, signer, |fields| {
         fields.retain(|field| !matches!(field[0], 0xa0 | 0xa3));
+    })
+}
+
+/// Limits a revocation list with the fields of an issuing distribution point, and
+/// signs it again.
+pub fn scoped(list: &[u8], signer: &KeyPair, limits: &[u8]) -> Der {
+    let point = tlv(4, &tlv(0x30, limits));
+    let point = tlv(
+        0x30,
+        &[b"\x06\x03\x55\x1d\x1c\x01\x01\xff", &point[..]].concat(),
+    );
+    forge(list, signer, |fields| {
+        fields.retain(|field| field[0] != 0xa0);
+        fields.push(tlv(0xa0, &tlv(0x30, &point)));
     })
 }
 

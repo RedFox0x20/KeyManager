@@ -1,21 +1,27 @@
-//! Many random sets of certificates, always the same ones. Both checks have to
-//! agree about them, and with `webpki` and OpenSSL as far as those can judge.
+//! Many random sets of certificates, always the same ones. Both checks have to agree about
+//! them with [`crate::judge`], which knows how they were made, and with `webpki` and
+//! OpenSSL as far as those can judge.
 
-use crate::make::{Der, Party, Question, ca, dns, mail, outcome, permit, person, word};
+use crate::judge::{Expected, Fact, Judge, List};
+use crate::make::{Der, Party, Question, ca, dns, mail, named_with_mail, outcome, person, word};
 use km_testkit::{Sandbox, have_recent_tools};
 use km_x509::chain::Certificate;
+use km_x509::chain::{Judgement, Trust};
 use km_x509::inspect::fingerprint;
-use km_x509::verify::{Outcome, Problem, Report};
+use km_x509::trust::{Revocation, TrustedBy};
+use km_x509::verify::{Check, Outcome, Problem, Report, SignatureError};
 use km_x509::weak::Weak;
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa,
-    KeyIdMethod, KeyUsagePurpose, date_time_ymd,
+    KeyIdMethod, KeyPair, KeyUsagePurpose, NameConstraints, SerialNumber, date_time_ymd,
 };
 use std::collections::BTreeMap;
 
-const CASES: u64 = 3000;
-/// OpenSSL is a program of its own, so it judges only some of them.
-const SAMPLE: u64 = 25;
+const CASES: u64 = 4000;
+/// OpenSSL is a program of its own, so it judges only some of them: the first few of
+/// this many.
+const SAMPLE: u64 = 40;
+const SAMPLE_PART: u64 = 4;
 const THREADS: usize = 4;
 
 /// The generator `SplitMix64`.
@@ -38,11 +44,13 @@ impl Dice {
 
 const FOR_ANYTHING: &str = "for anything";
 const LIMITED_MAIL: &str = "limited mail";
+const LISTED: &str = "listed";
 const FOR_LISTS: &str = "key only for lists";
 const NO_AUTHORITY: &str = "no authority";
 const OTHER_IDENTIFIER: &str = "wrong key identifier";
 /// `webpki` reads nothing in a trusted authority but its limits on names.
-const IGNORED_IN_ROOTS: [&str; 7] = [
+const IGNORED_IN_ROOTS: [&str; 8] = [
+    FOR_ANYTHING,
     "expired",
     "not valid yet",
     "limited depth",
@@ -54,6 +62,7 @@ const IGNORED_IN_ROOTS: [&str; 7] = [
 
 struct Made {
     der: Der,
+    fact: Fact,
     /// What is unusual about it, for whoever reads a failure.
     notes: Vec<&'static str>,
 }
@@ -64,10 +73,25 @@ impl Made {
     }
 }
 
+/// Limits names to those of a host, or to others.
+fn limit(dice: &mut Dice, params: &mut CertificateParams, rule: GeneralSubtree) {
+    let is_exception = dice.one_in(3);
+    let (permitted_subtrees, excluded_subtrees) = if is_exception {
+        (Vec::new(), vec![rule])
+    } else {
+        (vec![rule], Vec::new())
+    };
+    params.name_constraints = Some(NameConstraints {
+        permitted_subtrees,
+        excluded_subtrees,
+    });
+}
+
 /// Gives a certificate a fault or a harmless oddity.
-fn vary(dice: &mut Dice, params: &mut CertificateParams, made: &mut Made) {
+fn vary(dice: &mut Dice, params: &mut CertificateParams) -> &'static str {
     let is_ca = matches!(params.is_ca, IsCa::Ca(_));
-    let note = match dice.roll(12) {
+    let domain = ["example.org", "example.com"][dice.roll(2)].to_owned();
+    match dice.roll(14) {
         0 => {
             params.not_after = date_time_ymd(2021, 1, 1);
             "expired"
@@ -102,94 +126,169 @@ fn vary(dice: &mut Dice, params: &mut CertificateParams, made: &mut Made) {
             FOR_ANYTHING
         }
         8 | 9 if is_ca => {
-            let host = ["example.org", "example.com"][dice.roll(2)];
-            permit(params, GeneralSubtree::DnsName(host.to_owned()));
+            limit(dice, params, GeneralSubtree::DnsName(domain));
             "limited hosts"
         }
         10 if is_ca => {
-            permit(params, GeneralSubtree::Rfc822Name("example.org".to_owned()));
+            limit(dice, params, GeneralSubtree::Rfc822Name(domain));
             LIMITED_MAIL
         }
         11 if is_ca => {
             params.key_identifier_method = KeyIdMethod::PreSpecified(vec![1, 2, 3]);
             OTHER_IDENTIFIER
         }
+        12 if is_ca => {
+            params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+            "key not for lists"
+        }
+        13 if is_ca => {
+            params.is_ca = IsCa::ExplicitNoCa;
+            NO_AUTHORITY
+        }
         _ => {
             params.use_authority_key_identifier_extension = true;
             "names the key of its issuer"
         }
-    };
-    made.notes.push(note);
+    }
 }
 
-fn issue(dice: &mut Dice, issuer: &Party, to: &Party, is_ca: bool) -> Made {
-    let mut made = Made {
-        der: Vec::new(),
-        notes: Vec::new(),
-    };
-    made.der = issuer.issue(to, |params| {
-        if is_ca {
-            ca(params);
-        } else {
-            person(params);
-            params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-            params.subject_alt_names = match dice.roll(4) {
-                0 => vec![mail("alice@example.org")],
-                1 => vec![mail("alice@example.com")],
-                2 => vec![dns("www.example.org")],
-                _ => Vec::new(),
-            };
+/// The mail address in the name of the owner, whose certificates have that name.
+const MAIL_IN_NAME: [Option<&str>; 3] = [None, Some("alice@example.org"), Some("a@example.com")];
+const PEOPLE: usize = 8;
+const ROOTS: usize = 4;
+/// The number of the first one who only has a certificate. The roots are before that, and
+/// first come the authorities in the middle.
+const ALICE: usize = PEOPLE + ROOTS;
+/// Those whose keys are too short.
+const SHORT: [usize; 3] = [4, 5, 11];
+
+/// Everybody who can have a certificate. Making the keys takes most of the time.
+struct Cast(Vec<Party>);
+
+impl Cast {
+    fn new() -> Self {
+        let mut all: Vec<_> = ["A", "B", "C", "D"].map(Party::new).into();
+        all.push(Party::old("E", 1024));
+        all.push(Party::old("F", 1024));
+        all.push(Party::old("G", 2048));
+        // Two have the same name, but not the same key.
+        all.push(Party::new("A"));
+        all.extend(["Root", "Other", "Root"].map(Party::new));
+        all.push(Party::old("Old", 1024));
+        assert_eq!(all.len(), ALICE);
+        all.extend(MAIL_IN_NAME.map(|mail| match mail {
+            None => Party::new("Alice"),
+            Some(mail) => Party::with(named_with_mail("Alice", mail), KeyPair::generate().unwrap()),
+        }));
+        Self(all)
+    }
+
+    fn issue(&self, dice: &mut Dice, issuer: usize, owner: usize) -> Made {
+        let has_sha1 = self.0[issuer].is_old() && dice.one_in(2);
+        let mut notes = Vec::new();
+        let mut made = None;
+        let der = self.0[issuer].issue_with(has_sha1, &self.0[owner], |params| {
+            if owner < ALICE {
+                ca(params);
+            } else {
+                person(params);
+                params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+                params.subject_alt_names = match dice.roll(5) {
+                    0 => vec![mail("alice@example.org")],
+                    1 => vec![mail("alice@example.com")],
+                    2 => vec![dns("www.example.org")],
+                    3 => vec![dns("www.example.com"), mail("alice@example.org")],
+                    _ => Vec::new(),
+                };
+            }
+            // Otherwise all certificates for a key would have the same one.
+            let number = u64::try_from(dice.roll(usize::MAX)).unwrap();
+            params.serial_number = Some(SerialNumber::from(number | 1));
+            while dice.one_in(7) {
+                notes.push(vary(dice, params));
+            }
+            made = Some(params.clone());
+        });
+        Made {
+            der,
+            fact: Fact {
+                issuer,
+                owner,
+                params: made.unwrap(),
+                mail: owner
+                    .checked_sub(ALICE)
+                    .and_then(|number| MAIL_IN_NAME[number]),
+                weak: Weak::new(has_sha1, SHORT.contains(&owner)),
+                trusted_by: None,
+                is_given: false,
+                is_distrusted: false,
+            },
+            notes,
         }
-        while dice.one_in(9) {
-            vary(dice, params, &mut made);
-        }
-    });
-    made
+    }
 }
 
 struct Case {
     question: Question,
     all: Vec<Made>,
+    lists: Vec<List>,
+    accepted: Weak,
+}
+
+/// Lets an authority withdraw some certificates, whoever issued them.
+fn revoke(dice: &mut Dice, cast: &Cast, issuer: usize, all: &mut [Made]) -> (Der, List) {
+    let mut revoked = Vec::new();
+    for (place, made) in all.iter_mut().enumerate() {
+        if dice.one_in(5) {
+            made.notes.push(LISTED);
+            revoked.push(place);
+        }
+    }
+    let is_current = !dice.one_in(3);
+    let ders: Vec<_> = revoked.iter().map(|place| &all[*place].der).collect();
+    let end = if is_current { 2040 } else { 2022 };
+    let der = cast.0[issuer].list(&ders, end);
+    let list = List {
+        issuer,
+        revoked,
+        is_current,
+    };
+    (der, list)
 }
 
 /// Several ways of random length from one certificate, some to somebody trusted.
-fn make(dice: &mut Dice, people: &[Party], roots: &[Party], alice: &Party) -> Case {
+fn make(dice: &mut Dice, cast: &Cast) -> Case {
     let mut all = Vec::new();
     let mut lists = Vec::new();
-    let start = dice.roll(people.len());
+    let start = dice.roll(PEOPLE);
     // The next one after the first is another certificate for the same chain.
     let mut length = dice.roll(4);
     if dice.one_in(6) {
         length += 4;
     }
-    let person = |step: usize| &people[(start + step) % people.len()];
-    let root = |number: usize| &roots[number % roots.len()];
-    let first_root = dice.roll(roots.len());
+    let person = |step: usize| (start + step) % PEOPLE;
+    let root = |number: usize| PEOPLE + number % ROOTS;
+    let first_root = dice.roll(ROOTS);
     let top = root(first_root);
     let issuer = if length == 0 { top } else { person(0) };
-    all.push(issue(dice, issuer, alice, false));
+    let alice = ALICE + dice.roll(MAIL_IN_NAME.len());
+    all.push(cast.issue(dice, issuer, alice));
     for step in 0..length {
         let is_last = step + 1 == length;
         let above = if is_last { top } else { person(step + 1) };
-        all.push(issue(dice, above, person(step), true));
+        all.push(cast.issue(dice, above, person(step)));
         while dice.one_in(3) {
-            let other = root(first_root + dice.roll(roots.len()));
+            let other = root(first_root + dice.roll(ROOTS));
             let anyone = dice.roll(length);
             all.push(match dice.roll(4) {
-                0 => issue(dice, above, person(step), true),
-                1 => issue(dice, other, person(step), true),
-                2 => issue(dice, person(step), person(step), true),
-                _ => issue(dice, person(anyone), person(step), true),
+                0 => cast.issue(dice, above, person(step)),
+                1 => cast.issue(dice, other, person(step)),
+                2 => cast.issue(dice, person(step), person(step)),
+                _ => cast.issue(dice, person(anyone), person(step)),
             });
         }
         if dice.one_in(12) {
-            let mut revoked = Vec::new();
-            for made in &all {
-                if dice.one_in(3) {
-                    revoked.push(&made.der);
-                }
-            }
-            lists.push(above.revoke(&revoked));
+            lists.push(revoke(dice, cast, above, &mut all));
         }
     }
     let mut others: Vec<usize> = (1..all.len()).collect();
@@ -197,33 +296,109 @@ fn make(dice: &mut Dice, people: &[Party], roots: &[Party], alice: &Party) -> Ca
         others.swap(index, dice.roll(index + 1));
     }
     others.retain(|_| !dice.one_in(20));
-    let mut question = Question::new(&[&all[0].der], &[]);
-    if dice.one_in(3) {
-        question = question.server();
-    }
-    question
-        .chain
-        .extend(others.iter().map(|&index| all[index].der.clone()));
-    question.lists = lists;
-    for number in 0..roots.len() {
-        let made = issue(dice, root(number), root(number), true);
-        let der = made.der.clone();
+    for number in 0..ROOTS {
+        let mut made = cast.issue(dice, root(number), root(number));
         match dice.roll(if number == first_root { 9 } else { 5 }) {
-            0 => question.chain.push(der),
-            1 => question.distrusted.push(der),
+            0 => others.push(all.len()),
+            1 => made.fact.is_distrusted = true,
             2 => {}
-            3 | 5 => question.system.push(der),
-            _ => question.own.push(der),
+            3 | 5 => made.fact.trusted_by = Some(TrustedBy::System),
+            _ => made.fact.trusted_by = Some(TrustedBy::You),
         }
         all.push(made);
     }
-    // One in the middle can be trusted, too.
-    if all.len() > 4 && dice.one_in(12) {
-        question
-            .own
-            .push(all[1 + dice.roll(all.len() - 4)].der.clone());
+    // One in the middle can be trusted or not wanted, too, and Alice herself trusted.
+    let middle = all.len() - ROOTS;
+    if middle > 1 && dice.one_in(8) {
+        let place = 1 + dice.roll(middle - 1);
+        let by = [TrustedBy::You, TrustedBy::System][dice.roll(2)];
+        all[place].fact.trusted_by = Some(by);
+        if dice.one_in(2) {
+            others.retain(|other| *other != place);
+        }
     }
-    Case { question, all }
+    if middle > 1 && dice.one_in(20) {
+        all[1 + dice.roll(middle - 1)].fact.is_distrusted = true;
+    }
+    if dice.one_in(40) {
+        all[0].fact.trusted_by = Some(TrustedBy::You);
+    }
+    let choices = [
+        Weak::NONE,
+        Weak::NONE,
+        Weak::SHA1,
+        Weak::SHORT_RSA,
+        Weak::BOTH,
+    ];
+    let accepted = choices[dice.roll(choices.len())];
+    Case::new(dice, all, &others, lists, accepted)
+}
+
+impl Case {
+    fn new(
+        dice: &mut Dice,
+        mut all: Vec<Made>,
+        others: &[usize],
+        lists: Vec<(Der, List)>,
+        accepted: Weak,
+    ) -> Self {
+        let mut question = Question::new(&[&all[0].der], &[]);
+        if dice.one_in(3) {
+            question = question.server();
+        }
+        for &place in others {
+            all[place].fact.is_given = true;
+            question.chain.push(all[place].der.clone());
+        }
+        for made in &all {
+            let der = made.der.clone();
+            if made.fact.is_distrusted {
+                question.distrusted.push(der.clone());
+            }
+            match made.fact.trusted_by {
+                Some(TrustedBy::You) => question.own.push(der),
+                Some(TrustedBy::System) => question.system.push(der),
+                None => {}
+            }
+        }
+        // All certificates of the same owner share that nobody wants them.
+        let owners: Vec<_> = all.iter().filter(|made| made.fact.is_distrusted).collect();
+        let owners: Vec<_> = owners.iter().map(|made| made.fact.owner).collect();
+        for made in &mut all {
+            made.fact.is_distrusted = owners.contains(&made.fact.owner);
+        }
+        let (ders, mut lists): (Vec<_>, Vec<_>) = lists.into_iter().unzip();
+        question.lists = ders;
+        // A short key proves nothing about a list.
+        lists.retain(|list| !SHORT.contains(&list.issuer));
+        Self {
+            question,
+            all,
+            lists,
+            accepted,
+        }
+    }
+
+    /// The answer that is right about a certificate. Without purposes, all count.
+    fn expected(&self, first: usize, purposes: &[ExtendedKeyUsagePurpose]) -> Expected {
+        let facts: Vec<_> = self.all.iter().map(|made| &made.fact).collect();
+        Judge {
+            facts: &facts,
+            lists: &self.lists,
+            purposes,
+        }
+        .judge(first, self.accepted)
+    }
+
+    const fn purposes(&self) -> &'static [ExtendedKeyUsagePurpose] {
+        match self.question.purpose {
+            km_x509::chain::Purpose::Server => &[ExtendedKeyUsagePurpose::ServerAuth],
+            _ => &[
+                ExtendedKeyUsagePurpose::EmailProtection,
+                ExtendedKeyUsagePurpose::Any,
+            ],
+        }
+    }
 }
 
 fn is_only(report: &Report, is_expected: fn(&Problem) -> bool) -> bool {
@@ -231,59 +406,140 @@ fn is_only(report: &Report, is_expected: fn(&Problem) -> bool) -> bool {
     problems.all(is_expected)
 }
 
-/// Whether the two checks agree, which use different words.
-fn agree(word: &str, report: &Report) -> bool {
+fn has(report: &Report, is_wanted: fn(&Problem) -> bool) -> bool {
+    let mut problems = report.links.iter().flat_map(|link| &link.problems);
+    problems.any(is_wanted)
+}
+
+/// Whether the answer about a signature or a server is right.
+fn is_right_judgement(expected: Expected, judgement: &Judgement) -> bool {
+    let by = judgement.voucher.as_ref().map(|voucher| voucher.by);
+    let is_outdated = judgement.revocation == Revocation::Outdated;
+    let needs = judgement.needs;
+    match (expected, &judgement.trust) {
+        (
+            Expected::Trusted {
+                by: wanted,
+                relies_on,
+            },
+            Trust::Trusted,
+        ) => by == Some(wanted) && judgement.accepted == relies_on && needs.is_none(),
+        (Expected::Needs { weak, .. }, Trust::Refused(_)) => needs == weak && !is_outdated,
+        (Expected::Outdated, Trust::Refused(_)) => needs.is_none() && is_outdated,
+        (Expected::Nobody, Trust::Refused(_)) => needs.is_none() && !is_outdated,
+        (Expected::Nobody, Trust::Unknown)
+        | (Expected::Expired, Trust::Expired)
+        | (Expected::Revoked, Trust::Revoked(_)) => needs.is_none(),
+        _ => false,
+    }
+}
+
+/// Whether the answer of `cert verify` is right.
+fn is_right_report(expected: Expected, report: &Report) -> bool {
+    let is_expired = |problem: &Problem| *problem == Problem::Expired;
+    let is_weak = |problem: &Problem| matches!(problem, Problem::Signature(_));
     let is_revoked =
         |problem: &Problem| matches!(problem, Problem::Revoked(_) | Problem::RevokedAuthority(_));
-    let is_expired = |problem: &Problem| *problem == Problem::Expired;
-    let mut problems = report.links.iter().flat_map(|link| &link.problems);
-    match report.outcome() {
-        Outcome::Trusted => word == "trusted",
-        Outcome::UnknownAuthority => word == "unknown",
-        Outcome::Invalid if problems.any(is_revoked) => word == "revoked",
-        // The report names the date, whoever is at the end.
-        Outcome::Invalid if is_only(report, is_expired) => {
-            matches!(word, "expired" | "unknown")
+    let is_invalid = report.outcome() == Outcome::Invalid;
+    // The other check can still tell that something on the way has expired.
+    let needs = match expected {
+        Expected::Needs {
+            weak,
+            is_expired: false,
+        } => weak,
+        _ => Weak::NONE,
+    };
+    let is_right = match expected {
+        Expected::Trusted { by, .. } => {
+            report.outcome() == Outcome::Trusted && report.trusted_by == Some(by)
         }
-        Outcome::Invalid => word == "refused",
-    }
+        Expected::Expired => {
+            is_invalid && report.trusted_by.is_some() && is_only(report, is_expired)
+        }
+        Expected::Needs {
+            is_expired: also, ..
+        } => {
+            is_invalid
+                && report.trusted_by.is_some()
+                && has(report, is_weak)
+                && has(report, is_expired) == also
+        }
+        Expected::Revoked => is_invalid && has(report, is_revoked),
+        Expected::Outdated => {
+            is_invalid
+                && !has(report, is_revoked)
+                && has(report, |problem| *problem == Problem::OldRevocationList)
+        }
+        Expected::Nobody => {
+            report.outcome() != Outcome::Trusted
+                && !has(report, is_revoked)
+                && !has(report, |problem| *problem == Problem::OldRevocationList)
+        }
+    };
+    is_right && report.needs == needs
+}
+
+/// Whether the two checks agree if nobody vouches, which use different words.
+fn agree(judgement: &Judgement, report: &Report) -> bool {
+    let is_harmless = |problem: &Problem| {
+        matches!(
+            problem,
+            Problem::Expired
+                | Problem::Signature(
+                    SignatureError::Weak
+                        | SignatureError::ShortKey(_)
+                        | SignatureError::WeakShortKey(_)
+                )
+        )
+    };
+    // The report names dates and weak signatures, whoever is at the end.
+    let is_unknown = is_only(report, is_harmless);
+    is_unknown == (judgement.trust == Trust::Unknown)
 }
 
 impl Case {
     fn describe(&self) -> String {
-        let place = |der: &Der| {
-            let has = |list: &[Der]| list.contains(der);
-            [
-                ("given", has(&self.question.chain)),
-                ("own", has(&self.question.own)),
-                ("system", has(&self.question.system)),
-                ("distrusted", has(&self.question.distrusted)),
-            ]
-            .into_iter()
-            .filter_map(|(name, is_there)| is_there.then_some(name))
-            .collect::<Vec<_>>()
-        };
-        let lines = self.all.iter().map(|made| {
-            let read = Certificate::from_der(&made.der).unwrap();
+        let lines = self.all.iter().enumerate().map(|(place, made)| {
+            let fact = &made.fact;
+            let trust = match fact.trusted_by {
+                Some(by) => by.label(),
+                None => "",
+            };
             format!(
-                "{} by {}: {:?} {:?} {}\n",
-                read.subject,
-                read.issuer,
+                "{place}: {} by {}: {:?}{}{}{} {trust} {}\n",
+                fact.owner,
+                fact.issuer,
                 made.notes,
-                place(&made.der),
+                if fact.weak.sha1 { " SHA-1" } else { "" },
+                if fact.is_given { " given" } else { "" },
+                if fact.is_distrusted {
+                    " distrusted"
+                } else {
+                    ""
+                },
                 &fingerprint(&made.der)[..11],
             )
         });
-        lines.collect()
+        let lists = self.lists.iter().map(|list| {
+            format!(
+                "list by {}: {:?}, current: {}\n",
+                list.issuer, list.revoked, list.is_current
+            )
+        });
+        format!(
+            "{:?}, accepted {:?}\n{}{}",
+            self.question.purpose,
+            self.accepted,
+            lines.collect::<String>(),
+            lists.collect::<String>()
+        )
     }
 
     /// The question without anybody whom the user does not trust.
     fn without_distrusted(&self) -> Question {
-        let read = |der: &Der| Certificate::from_der(der).unwrap();
-        let distrusted: Vec<_> = self.question.distrusted.iter().map(read).collect();
         let is_kept = |der: &Der| {
-            let owner = read(der);
-            !distrusted.iter().any(|other| owner.is_same_owner(other))
+            let mut all = self.all.iter();
+            !all.any(|made| made.der == *der && made.fact.is_distrusted)
         };
         let mut question = self.question.clone();
         question.chain.retain(is_kept);
@@ -292,15 +548,20 @@ impl Case {
         question
     }
 
-    /// Whether `webpki` agrees, if it can judge.
-    fn webpki_agrees(&self, is_trusted: bool) -> bool {
-        // It asks for exactly one purpose, and cannot compare mail addresses.
-        if self
-            .all
-            .iter()
-            .any(|made| made.has(&[FOR_ANYTHING, LIMITED_MAIL]))
+    /// What `webpki` alone should say, if it can judge.
+    fn webpki_agrees(&self, is_trusted: bool) -> Option<bool> {
+        let first = &self.all[0].fact;
+        let is_mail = |name: &rcgen::SanType| matches!(name, rcgen::SanType::Rfc822Name(_));
+        let has_mail = first.mail.is_some() || first.params.subject_alt_names.iter().any(is_mail);
+        // It asks for exactly one purpose, knows nobody who is trusted without an issuer,
+        // and cannot compare mail addresses.
+        let has = |note| self.all.iter().any(|made| made.has(&[note]));
+        let is_message = self.question.purpose != km_x509::chain::Purpose::Server;
+        if first.trusted_by.is_some()
+            || is_message && has(FOR_ANYTHING)
+            || has_mail && has(LIMITED_MAIL)
         {
-            return true;
+            return None;
         }
         let mut question = self.without_distrusted();
         if !is_trusted {
@@ -315,102 +576,176 @@ impl Case {
                 .system
                 .retain(|der| is_kept(der, &IGNORED_IN_ROOTS));
         }
-        question.webpki() == is_trusted
+        Some(question.webpki() == is_trusted)
     }
 
-    /// Whether OpenSSL agrees. It does not go back if a way leads nowhere, so it gets
-    /// only the one that was found.
-    fn openssl_agrees(&self, report: &Report, sandbox: &Sandbox) -> bool {
-        // It also trusts an old root that does not say what it is, and allows any
-        // number of levels.
+    /// Whether OpenSSL agrees, if it can judge. It does not go back if a way leads
+    /// nowhere, so it gets only the one that was found.
+    fn openssl_agrees(&self, report: &Report, sandbox: &Sandbox) -> Option<bool> {
+        // It also trusts an old root that does not say what it is, allows any number of
+        // levels, and does not ask about weak signatures.
         let notes = [FOR_ANYTHING, OTHER_IDENTIFIER, NO_AUTHORITY];
-        let is_deep = !is_only(report, |problem| *problem != Problem::TooManyLevels);
-        if is_deep || self.all.iter().any(|made| made.has(&notes)) {
-            return true;
-        }
+        let is_odd = |made: &Made| made.has(&notes) || !made.fact.weak.is_none();
         if report.outcome() != Outcome::Trusted {
-            return !self.without_distrusted().openssl(sandbox);
+            let is_deep = has(report, |problem| *problem == Problem::TooManyLevels);
+            let is_known = |fact: &Fact| fact.is_given || fact.trusted_by.is_some();
+            let mut known = self.all.iter().filter(|made| is_known(&made.fact));
+            if is_deep || is_odd(&self.all[0]) || known.any(is_odd) {
+                return None;
+            }
+            return Some(!self.without_distrusted().openssl(sandbox));
         }
         let find = |link: &km_x509::verify::Link| {
             let mut all = self.all.iter();
-            let made = all.find(|made| fingerprint(&made.der) == link.fingerprint);
-            &made.unwrap().der
+            all.find(|made| fingerprint(&made.der) == link.fingerprint)
+                .unwrap()
         };
         let way: Vec<_> = report.links.iter().map(find).collect();
+        if way.iter().any(|made| is_odd(made)) {
+            return None;
+        }
         let (top, below) = way.split_last().unwrap();
         // It takes one with a new key for a root if both keys have the same name.
-        let is_self_issued = |der: &&Der| Certificate::from_der(der).unwrap().is_self_issued;
-        if below.iter().any(is_self_issued) {
-            return true;
+        let is_self_issued =
+            |made: &&Made| Certificate::from_der(&made.der).unwrap().is_self_issued;
+        if below.is_empty() || below.iter().any(is_self_issued) {
+            return None;
         }
-        let mut question = Question::new(below, &[top]);
+        let below: Vec<_> = below.iter().map(|made| &made.der).collect();
+        let mut question = Question::new(&below, &[&top.der]);
         question.purpose = self.question.purpose;
-        question.openssl(sandbox)
+        Some(question.openssl(sandbox))
+    }
+
+    /// Asks `cert verify` about an authority, which the others cannot judge.
+    fn report_about(&self, first: usize) -> Report {
+        let question = &self.question;
+        let others = question.chain[1..].iter();
+        let read = |der: &Der| Certificate::from_der(der).unwrap();
+        Check {
+            chain: std::iter::once(&self.all[first].der)
+                .chain(others)
+                .cloned()
+                .collect(),
+            trusted: question.own.clone(),
+            system: question.system.clone(),
+            distrusted: question.distrusted.iter().map(read).collect(),
+            lists: question.lists.clone(),
+            time: question.time,
+            accepted: self.accepted,
+            ..Check::default()
+        }
+        .run()
+        .unwrap()
     }
 }
 
-/// Judges every fourth case. Returns how often each word was the answer, and
-/// everything that somebody disagrees with.
-fn judge(first: u64, has_openssl: bool) -> (BTreeMap<&'static str, u32>, Vec<String>) {
-    let sandbox = Sandbox::new();
-    let mut people: Vec<_> = ["A", "B", "C", "D", "E", "F", "G"].map(Party::new).into();
-    // Two have the same name, but not the same key.
-    people.push(Party::new("A"));
-    let roots = ["Root", "Other", "Root"].map(Party::new);
-    let alice = Party::new("Alice");
-    let mut words = BTreeMap::new();
-    let mut wrong = Vec::new();
-    for seed in (first..CASES).step_by(THREADS) {
-        let case = make(&mut Dice(seed), &people, &roots, &alice);
-        let judgement = case.question.judge(Weak::NONE);
-        let report = case.question.report(Weak::NONE);
-        let word = word(&judgement);
-        *words.entry(word).or_insert(0) += 1;
-        let is_trusted = report.outcome() == Outcome::Trusted;
-        // The others do not know what was revoked.
-        let is_comparable = word != "revoked";
-        let is_sample = has_openssl && seed % SAMPLE == 0;
-        let who = if !agree(word, &report) {
-            "each other"
-        } else if !is_only(&report, |one| !matches!(one, Problem::SecondCheck(_))) {
-            "webpki about something that we did not notice"
-        } else if is_comparable && !case.webpki_agrees(is_trusted) {
-            "webpki"
-        } else if is_comparable && is_sample && !case.openssl_agrees(&report, &sandbox) {
-            "OpenSSL"
-        } else {
-            continue;
-        };
-        wrong.push(format!(
-            "number {seed} disagrees with {who}: {:?}, {} {:?}\n{}",
-            judgement.trust,
-            outcome(&report),
-            report.links,
-            case.describe()
-        ));
+#[derive(Default)]
+struct Results {
+    /// How often something was the answer, or somebody could judge.
+    counts: BTreeMap<&'static str, u32>,
+    /// Everything that somebody disagrees with.
+    wrong: Vec<String>,
+}
+
+impl Results {
+    fn count(&mut self, what: &'static str) {
+        *self.counts.entry(what).or_insert(0) += 1;
     }
-    (words, wrong)
+
+    fn judge(&mut self, seed: u64, everyone: &Cast, sandbox: Option<&Sandbox>) {
+        let case = make(&mut Dice(seed), everyone);
+        let expected = case.expected(0, case.purposes());
+        let judgement = case.question.judge(case.accepted);
+        let report = case.question.report(case.accepted);
+        self.count(word(&judgement));
+        let mut wrong = Vec::new();
+        if !is_right_judgement(expected, &judgement) {
+            wrong.push("the check for signatures and servers");
+        }
+        if !is_right_report(expected, &report) {
+            wrong.push("cert verify");
+        }
+        if expected == Expected::Nobody && !agree(&judgement, &report) {
+            wrong.push("each other");
+        }
+        if has(&report, |one| matches!(one, Problem::SecondCheck(_))) {
+            wrong.push("webpki about something that we did not notice");
+        }
+        // The others do not know what was revoked, and accept nothing weak.
+        if !matches!(expected, Expected::Revoked | Expected::Outdated) {
+            let is_trusted =
+                matches!(expected, Expected::Trusted { relies_on, .. } if relies_on.is_none());
+            match case.webpki_agrees(is_trusted) {
+                Some(true) => self.count("webpki"),
+                Some(false) => wrong.push("webpki"),
+                None => {}
+            }
+            let sandbox = sandbox.filter(|_| seed % SAMPLE < SAMPLE_PART);
+            match sandbox.and_then(|sandbox| case.openssl_agrees(&report, sandbox)) {
+                Some(true) => self.count("OpenSSL"),
+                Some(false) => wrong.push("OpenSSL"),
+                None => {}
+            }
+        }
+        if !wrong.is_empty() {
+            self.wrong.push(format!(
+                "number {seed} disagrees with {wrong:?}: expected {expected:?}, found {:?} {:?} {:?}, {} {:?} {:?}\n{}",
+                judgement.trust,
+                judgement.needs,
+                judgement.voucher,
+                outcome(&report),
+                report.needs,
+                report.links,
+                case.describe()
+            ));
+        }
+        for first in 1..case.all.len() {
+            let expected = case.expected(first, &[]);
+            let report = case.report_about(first);
+            self.count("authorities");
+            if !is_right_report(expected, &report) {
+                self.wrong.push(format!(
+                    "number {seed}, authority {first}: expected {expected:?}, found {} {:?} {:?}\n{}",
+                    outcome(&report),
+                    report.needs,
+                    report.links,
+                    case.describe()
+                ));
+            }
+        }
+    }
 }
 
 #[test]
 fn all_checks_agree_about_random_chains() {
     let has_openssl = have_recent_tools(&["openssl"]);
+    let cast = Cast::new();
+    let judge = |first: u64| {
+        let sandbox = has_openssl.then(Sandbox::new);
+        let mut results = Results::default();
+        for seed in (first..CASES).step_by(THREADS) {
+            results.judge(seed, &cast, sandbox.as_ref());
+        }
+        results
+    };
     let parts: Vec<_> = std::thread::scope(|scope| {
         let mut threads = Vec::new();
         for first in (0..CASES).take(THREADS) {
-            threads.push(scope.spawn(move || judge(first, has_openssl)));
+            threads.push(scope.spawn(move || judge(first)));
         }
         let results = threads.into_iter().map(|thread| thread.join().unwrap());
         results.collect()
     });
-    let mut words = BTreeMap::new();
+    let mut counts = BTreeMap::new();
     let mut wrong = Vec::new();
-    for (some_words, some_wrong) in parts {
-        for (word, count) in some_words {
-            *words.entry(word).or_insert(0) += count;
+    for part in parts {
+        for (word, count) in part.counts {
+            *counts.entry(word).or_insert(0) += count;
         }
-        wrong.extend(some_wrong);
+        wrong.extend(part.wrong);
     }
+    println!("{counts:?}");
     assert!(
         wrong.is_empty(),
         "{} of {CASES}, such as\n{}",
@@ -418,10 +753,15 @@ fn all_checks_agree_about_random_chains() {
         wrong[..wrong.len().min(3)].join("\n")
     );
     // Otherwise the test would say little.
-    for word in ["trusted", "unknown", "expired", "revoked", "refused"] {
+    let mut words = vec![
+        "trusted", "unknown", "expired", "revoked", "refused", "refused?",
+    ];
+    words.push("webpki");
+    words.extend(has_openssl.then_some("OpenSSL"));
+    for word in words {
         assert!(
-            words.get(word).is_some_and(|count| *count > 30),
-            "{words:?}"
+            counts.get(word).is_some_and(|count| *count > 30),
+            "{word}: {counts:?}"
         );
     }
 }
