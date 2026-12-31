@@ -423,3 +423,33 @@ fn contents_of_an_age_file_cannot_control_the_terminal() {
         "{shown:?}"
     );
 }
+
+#[test]
+fn passphrases_of_age_and_minisign_keys_are_changed_and_removed() {
+    let home = Home::new();
+    home.ok("age generate a --no-passphrase");
+    home.ok("minisign generate m --no-passphrase");
+    for (kind, name, secret) in [
+        ("age", "a", "age export a"),
+        ("minisign", "m", "minisign export m"),
+    ] {
+        let public = home.ok(secret);
+        let passwd = format!("{kind} passwd {name}");
+        let state = || home.json(&format!("{kind} list"))[0]["private_key"].take();
+        assert_eq!(state(), "unencrypted");
+        // Nobody can be asked for the new one.
+        assert_eq!(home.code(&passwd), 5);
+        home.ok(&format!("{passwd} --new-passphrase-file pw"));
+        assert_eq!(state(), "encrypted");
+        let remove = format!("{passwd} --no-passphrase --passphrase-file");
+        assert_eq!(home.code(&format!("{remove} bad")), 5);
+        assert_eq!(state(), "encrypted");
+        home.ok(&format!("{remove} pw"));
+        assert_eq!(state(), "unencrypted");
+        assert_eq!(home.ok(secret), public);
+        assert_ne!(
+            home.code(&format!("{kind} passwd other --no-passphrase")),
+            0
+        );
+    }
+}

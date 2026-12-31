@@ -36,6 +36,15 @@ pub enum Command {
         #[arg(long)]
         secret: bool,
     },
+    /// Change, add or remove the passphrase of a private key
+    Passwd {
+        name: String,
+        /// Current passphrase
+        #[command(flatten)]
+        source: Source,
+        #[command(flatten)]
+        new: passphrase::New,
+    },
     /// Delete a key
     Delete { name: String },
     /// Encrypt a file or a folder for people, or with a password
@@ -191,6 +200,23 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 let text = keys.get(name)?.recipient.to_string();
                 cx.out.text(&format!("{text}\n"))?;
             }
+        }
+        Command::Passwd { name, source, new } => {
+            let old = match keys.get(name)?.private {
+                PrivatePart::Missing => bail!("only the public part of {name} is here"),
+                PrivatePart::Encrypted => {
+                    let question = format!("Current passphrase of {name}: ");
+                    Some(source.existing(&question, cx.batch)?)
+                }
+                PrivatePart::Unencrypted => None,
+            };
+            let new = new.read(cx.batch)?;
+            keys.change_passphrase(name, old.as_ref(), new.as_ref())?;
+            activity::record(&cx.paths, "Changed a passphrase", name);
+            cx.message(&match new {
+                Some(_) => format!("Changed the passphrase of {name}."),
+                None => format!("The private key of {name} has no passphrase now."),
+            });
         }
         Command::Delete { name } => {
             // Also if its public file is lost.

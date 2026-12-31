@@ -117,9 +117,11 @@ age list
     [{algorithm name private_key public_key strength}]
 age export mine
     {text}
+age passwd mine --new-passphrase-file pw
+    nothing
 age encrypt letter -r mine -o letter.age
     {file}
-age decrypt letter.age -o opened.age
+age decrypt letter.age --passphrase-file pw -o opened.age
     {file}
 minisign generate mini --no-passphrase
     {algorithm id name private_key public_key strength}

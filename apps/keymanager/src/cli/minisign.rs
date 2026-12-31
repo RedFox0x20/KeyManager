@@ -1,7 +1,7 @@
 //! `keymanager minisign`: keys and signatures in the format of minisign.
 
 use super::message::{Target, is_stream, open, print_verified};
-use super::passphrase::Source;
+use super::passphrase::{self, Source};
 use super::{Context, Demand, Exit};
 use crate::activity;
 use crate::files::{MinisignKeys, minisign_keys, private_state};
@@ -56,6 +56,15 @@ pub enum Command {
         /// Print the private key, still protected by its passphrase
         #[arg(long)]
         secret: bool,
+    },
+    /// Change, add or remove the passphrase of a private key
+    Passwd {
+        name: String,
+        /// Current passphrase
+        #[command(flatten)]
+        source: Source,
+        #[command(flatten)]
+        new: passphrase::New,
     },
     /// Delete a key
     Delete { name: String },
@@ -204,6 +213,23 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 let text = keys.get(name)?.key.text();
                 cx.out.text(&text)?;
             }
+        }
+        Command::Passwd { name, source, new } => {
+            let old = match keys.get(name)?.private {
+                PrivatePart::Missing => bail!("only the public part of {name} is here"),
+                PrivatePart::Encrypted => {
+                    let question = format!("Current passphrase of {name}: ");
+                    Some(source.existing(&question, cx.batch)?)
+                }
+                PrivatePart::Unencrypted => None,
+            };
+            let new = new.read(cx.batch)?;
+            keys.change_passphrase(name, old.as_ref(), new.as_ref())?;
+            activity::record(&cx.paths, "Changed a passphrase", name);
+            cx.message(&match new {
+                Some(_) => format!("Changed the passphrase of {name}."),
+                None => format!("The private key of {name} has no passphrase now."),
+            });
         }
         Command::Delete { name } => {
             // Also if its public file is lost.
