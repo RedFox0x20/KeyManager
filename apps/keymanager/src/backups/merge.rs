@@ -162,6 +162,7 @@ impl Merge {
                 }
                 match path.strip_prefix(OPENPGP) {
                     Some(name) if !name.contains('/') => self.open_pgp(path, name, sides),
+                    Some(name) if name.starts_with("revoked/") => revoked_key(path, sides),
                     _ => Ok(Decision::Saved),
                 }
             }
@@ -363,6 +364,7 @@ impl Merge {
 
     /// Adds what is known here to a key, above all a revocation.
     fn open_pgp(&self, path: &str, name: &str, sides: &Sides<'_>) -> Result<Decision, BackupError> {
+        const DAMAGED: &str = "it is damaged in the backup";
         const HALVES: [&str; 2] = [".key.asc", ".pub.asc"];
         let Some(id) = HALVES.iter().find_map(|half| name.strip_suffix(half)) else {
             return Ok(Decision::Saved);
@@ -373,6 +375,25 @@ impl Merge {
         }
         let saved = sides.saved(path).unwrap_or_default();
         if files.is_empty() {
+            let record = format!("{OPENPGP}revoked/{id}.asc");
+            if let Some(revoked) = sides.here(&record)? {
+                if update_older(saved, &[saved]).is_err() {
+                    return Ok(Decision::Skip(DAMAGED.to_owned()));
+                }
+                return Ok(match update_older(saved, &[revoked.as_slice()]) {
+                    Ok(Some(key)) => {
+                        self.note(format!(
+                            "You deleted the OpenPGP key {id} here, and the backup brought it \
+                             back. What was revoked stays revoked."
+                        ));
+                        Decision::Combined {
+                            contents: Zeroizing::new(key.text.as_bytes().to_vec()),
+                            copy: false,
+                        }
+                    }
+                    _ => Decision::Skip(format!("{record} is damaged, and says what was revoked")),
+                });
+            }
             // Stays when a key is deleted.
             let revocation = format!("{OPENPGP}revocation/{id}.asc");
             if sides.here(&revocation)?.is_some() {
@@ -384,7 +405,7 @@ impl Merge {
             return Ok(Decision::Saved);
         }
         if update_older(saved, &[saved]).is_err() {
-            return Ok(Decision::Skip("it is damaged in the backup".to_owned()));
+            return Ok(Decision::Skip(DAMAGED.to_owned()));
         }
         let files: Vec<_> = files.iter().map(|file| file.as_slice()).collect();
         Ok(match update_older(saved, &files) {
@@ -396,6 +417,18 @@ impl Merge {
             Err(_) => self.replace_damaged(path),
         })
     }
+}
+
+/// What is left of a deleted key. Both sides can know of a revocation.
+fn revoked_key(path: &str, sides: &Sides<'_>) -> Result<Decision, BackupError> {
+    let Some(here) = sides.here(path)? else {
+        return Ok(Decision::Saved);
+    };
+    let saved = sides.saved(path).unwrap_or_default();
+    Ok(match update_older(saved, &[here.as_slice()]) {
+        Ok(Some(key)) => combined(key.text.to_string()),
+        Ok(None) | Err(_) => Decision::Keep,
+    })
 }
 
 fn known_hosts(sides: &Sides<'_>) -> Result<Decision, BackupError> {

@@ -639,8 +639,21 @@ fn older_backup_does_not_bring_a_revoked_key_back_to_life() {
     restore_all(&home);
     assert_eq!(home.json(&["pgp", "list"]), before);
 
-    // Nothing remembers whether a deleted key was revoked, so the user has to know.
-    home.ok(&["pgp", "delete", "Me", "--yes"]);
+    // Deleting it does not help either.
+    for name in ["Me", "Friend"] {
+        home.ok(&["pgp", "delete", name, "--yes"]);
+    }
+    let message = restore_all(&home);
+    assert!(message.contains("stays revoked"), "{message}");
+    for name in ["Me", "Friend"] {
+        assert_eq!(home.json(&["pgp", "show", name])["status"], "revoked");
+    }
+
+    // Earlier versions did not remember that, so the user has to know.
+    for name in ["Me", "Friend"] {
+        home.ok(&["pgp", "delete", name, "--yes"]);
+    }
+    std::fs::remove_dir_all(home.0.path().join("data/openpgp/revoked")).unwrap();
     let message = restore_all(&home);
     assert!(message.contains("You deleted the OpenPGP key"), "{message}");
     let start = message.find("data/openpgp/revocation/").unwrap();

@@ -29,6 +29,9 @@ const PUBLIC: &str = ".pub.asc";
 const OWN: &str = "own";
 /// Folder with the secret keys that an import replaced.
 const REPLACED: &str = "replaced";
+/// Folder with what is left of deleted keys that were revoked, so that an old copy
+/// of one does not count as valid again.
+const REVOKED: &str = "revoked";
 /// Taken from reading a key until the changed one is written.
 const LOCK: &str = ".lock";
 
@@ -81,6 +84,12 @@ pub enum StoreError {
         /// What to do first.
         first: &'static str,
     },
+    /// Without this file, a revoked key could look valid.
+    #[error(
+        "{0} is damaged. It says that this key was revoked before you deleted it. Delete the file \
+         only if you know that the key is valid"
+    )]
+    DamagedRecord(PathBuf),
     /// GnuPG failed.
     #[error(transparent)]
     Gnupg(#[from] GnupgError),
@@ -308,6 +317,23 @@ pub fn update_older(older: &[u8], here: &[&[u8]]) -> Result<Option<Updated>, Sto
     }))
 }
 
+/// The public parts of a key that were revoked, together with the primary key, or
+/// `None` if there are none. Names are left out: the user wants them gone.
+fn revoked_parts(key: &PublicOrSecret) -> Option<SignedPublicKey> {
+    let mut key = to_public(key);
+    let is_revocation = |signature: &pgp::packet::Signature| {
+        signature.typ() == Some(SignatureType::SubkeyRevocation)
+    };
+    key.public_subkeys
+        .retain(|subkey| subkey.signatures.iter().any(is_revocation));
+    key.details.direct_signatures.clear();
+    key.details.users.clear();
+    key.details.user_attributes.clear();
+    let is_revoked =
+        !key.details.revocation_signatures.is_empty() || !key.public_subkeys.is_empty();
+    is_revoked.then_some(key)
+}
+
 /// Whether all secret parts of the first key are in the second one, with the same
 /// protection.
 fn has_same_secrets(first: &PublicOrSecret, second: &PublicOrSecret) -> bool {
@@ -407,6 +433,30 @@ impl KeyStore {
         self.dir
             .join("revocation")
             .join(format!("{fingerprint}.asc"))
+    }
+
+    /// What is left of a deleted key that was revoked.
+    fn revoked_path(&self, fingerprint: &str) -> PathBuf {
+        self.dir.join(REVOKED).join(format!("{fingerprint}.asc"))
+    }
+
+    /// Adds the revocation of an earlier copy that was deleted here.
+    fn with_record(
+        &self,
+        fingerprint: &str,
+        key: PublicOrSecret,
+    ) -> Result<PublicOrSecret, StoreError> {
+        let path = self.revoked_path(fingerprint);
+        let record = match Self::load_file(&path) {
+            Ok(None) if !path.exists() => return Ok(key),
+            Ok(Some(record)) => record,
+            Err(error @ StoreError::Io { .. }) => return Err(error),
+            Ok(None) | Err(_) => return Err(StoreError::DamagedRecord(path)),
+        };
+        if crate::info::hex(&to_public(&record).primary_key) != fingerprint {
+            return Err(StoreError::DamagedRecord(path));
+        }
+        Ok(merge(key, record)?.key)
     }
 
     fn lock(&self) -> Result<std::fs::File, StoreError> {
@@ -744,7 +794,7 @@ impl KeyStore {
                 let merged = merge(old, key)?;
                 (merged.key, false, merged.new_protection)
             }
-            Err(StoreError::NotFound(_)) => (key, true, false),
+            Err(StoreError::NotFound(_)) => (self.with_record(fingerprint, key)?, true, false),
             Err(error) => return Err(error),
         };
         // A key that is already like this must still accept news, such as a
@@ -1047,14 +1097,23 @@ impl KeyStore {
     }
 
     /// Deletes a key, with all copies of its secret that [`Self::import`] kept.
-    /// The revocation stays, because it is still useful for copies of the
-    /// public key elsewhere.
+    /// The prepared revocation stays, because it is still useful for copies of the
+    /// public key elsewhere. If the key was revoked, that is remembered too.
     ///
     /// # Errors
     /// Fails when there is no such key or a file cannot be removed.
     pub fn delete(&self, fingerprint: &str) -> Result<(), StoreError> {
         let _lock = self.lock()?;
         let mut found = false;
+        // A damaged key can be deleted too, but says nothing any more.
+        let key = self.load(fingerprint).ok();
+        if let Some(record) = key.as_ref().and_then(revoked_parts) {
+            let folder = self.dir.join(REVOKED);
+            create_private_dir(&folder).map_err(StoreError::io(&folder))?;
+            let text = record.to_armored_string(ArmorOptions::default())?;
+            let path = self.revoked_path(fingerprint);
+            write_private(&path, text.as_bytes(), Existing::Replace)?;
+        }
         // First, so that nobody takes a key for deleted whose secret is left.
         for copy in self.replaced_copies(fingerprint)? {
             std::fs::remove_file(&copy).map_err(StoreError::io(&copy))?;
@@ -1473,6 +1532,65 @@ mod tests {
         let other = store.export_public(&other.info.fingerprint).unwrap();
         assert!(update_older(&older, &[other.as_bytes()]).is_err());
         assert!(update_older(&older, &[b"damaged"]).is_err());
+    }
+
+    /// Other programs can do this.
+    fn revoke_first_subkey(key: &mut SignedSecretKey, password: &Password) -> Result<(), KeyError> {
+        use pgp::packet::{SignatureConfig, Subpacket, SubpacketData};
+        let signer = &key.primary_key;
+        let kind = SignatureType::SubkeyRevocation;
+        let mut config = SignatureConfig::from_key(&mut rand::rng(), signer, kind)?;
+        let created = SubpacketData::SignatureCreationTime(pgp::types::Timestamp::now());
+        let issuer = SubpacketData::IssuerFingerprint(signer.fingerprint());
+        config.hashed_subpackets = vec![Subpacket::regular(created)?, Subpacket::regular(issuer)?];
+        let subkey = &mut key.secret_subkeys[0];
+        let public = subkey.key.public_key();
+        let revocation =
+            config.sign_subkey_binding(signer, signer.public_key(), password, public)?;
+        subkey.signatures.push(revocation);
+        Ok(())
+    }
+
+    #[test]
+    fn deleted_key_stays_revoked() {
+        for whole_key in [true, false] {
+            let (_dir, store) = store();
+            let key = store.generate(FAST, ME, None, None).unwrap();
+            let id = id(&key);
+            let copies = [
+                std::fs::read(store.path(id, SECRET)).unwrap(),
+                store.export_public(id).unwrap().into_bytes(),
+            ];
+            store.delete(id).unwrap();
+            assert!(!store.revoked_path(id).exists());
+
+            store.import(&copies[0]).unwrap();
+            if whole_key {
+                store.revoke(id, None, Reason::Compromised, "lost").unwrap();
+            } else {
+                store.edit(id, None, revoke_first_subkey).unwrap();
+            }
+            let expected = store.find(id).unwrap().info;
+            assert_ne!(expected, key.info);
+            store.delete(id).unwrap();
+            let record = std::fs::read_to_string(store.revoked_path(id)).unwrap();
+            assert!(!record.contains("PRIVATE"));
+            let left = transfer::read(record.as_bytes()).keys.remove(0);
+            assert_eq!(to_public(&left).details.users, []);
+
+            for copy in &copies {
+                let imported = store.import(copy).unwrap().keys.remove(0);
+                assert!(imported.new);
+                let info = imported.key.info;
+                assert_eq!(info.status(now()), expected.status(now()));
+                assert_eq!(info.subkeys, expected.subkeys);
+                store.delete(id).unwrap();
+            }
+            std::fs::write(store.revoked_path(id), "").unwrap();
+            let error = store.import(&copies[0]).unwrap_err();
+            assert!(matches!(error, StoreError::DamagedRecord(_)), "{error}");
+            assert_eq!(store.list().unwrap().keys, []);
+        }
     }
 
     #[test]
