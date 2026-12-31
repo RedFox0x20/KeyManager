@@ -7,6 +7,7 @@ use super::{Gnupg, GnupgError, unescape_percent};
 use crate::info::Seconds;
 use crate::key::KeyError;
 use crate::message::{MessageError, Verdict, broken_hash};
+use km_platform::fs::private_temp_dir;
 use pgp::composed::SignedPublicKey;
 use pgp::ser::Serialize as _;
 use secrecy::{ExposeSecret, SecretString};
@@ -284,7 +285,7 @@ impl Gnupg {
         output: &mut impl Write,
     ) -> Result<Answer, MessageError> {
         // Nobody else can look into this folder, or put something there.
-        let folder = tempfile::tempdir()?;
+        let folder = private_temp_dir("keymanager-")?;
         let status = folder.path().join("status");
         // The network says who reads a message, and when.
         let mut command = self.command(&["--no-auto-key-retrieve", "--status-file"]);
@@ -378,7 +379,7 @@ impl Gnupg {
             return Err(MessageError::NoRecipient);
         }
         // Nobody else can replace the keys in this folder.
-        let folder = tempfile::tempdir()?;
+        let folder = private_temp_dir("keymanager-")?;
         let mut files = Vec::new();
         for (index, recipient) in recipients.iter().enumerate() {
             let file = folder.path().join(index.to_string());
@@ -421,7 +422,7 @@ impl Gnupg {
         signature: &[u8],
         data: impl Read + Send,
     ) -> Result<Vec<Judged>, MessageError> {
-        let folder = tempfile::tempdir()?;
+        let folder = private_temp_dir("keymanager-")?;
         let file = folder.path().join("signature");
         std::fs::write(&file, signature)?;
         let answer = self.work(&["--verify"], Some(&file), None, data, &mut io::sink())?;

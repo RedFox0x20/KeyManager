@@ -389,7 +389,7 @@ impl SecurityKeys {
 
 /// Only the user can look into it, and it disappears afterwards.
 fn private_directory() -> io::Result<TempDir> {
-    tempfile::Builder::new().prefix("keymanager-").tempdir()
+    km_platform::fs::private_temp_dir("keymanager-")
 }
 
 /// Turns the file name from `ssh-keygen` into one that is allowed here.
@@ -459,6 +459,27 @@ mod tests {
         assert_eq!(loaded.keys.len(), 1);
         assert_eq!(loaded.keys[0].key.fingerprint, good.fingerprint);
         assert!(loaded.error.is_some());
+    }
+
+    /// Whatever the defaults of the user allow, the handle of a key is in there.
+    #[cfg(unix)]
+    #[test]
+    fn nobody_else_can_look_into_the_working_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (program, seen) = (dir.path().join("ssh-keygen"), dir.path().join("seen"));
+        let script = format!("#!/bin/sh\nls -ld . > '{}'\nexit 1\n", seen.display());
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, PermissionsExt::from_mode(0o700)).unwrap();
+        let keys = SecurityKeys {
+            prompts: Prompts::Window("askpass".into()),
+            program: program.into(),
+            environment: Vec::new(),
+        };
+        let store = KeyStore::new(dir.path().join("ssh"));
+        assert!(keys.load(&store, None).is_err());
+        let seen = std::fs::read_to_string(seen).unwrap();
+        assert!(seen.starts_with("drwx------"), "{seen}");
     }
 
     #[test]

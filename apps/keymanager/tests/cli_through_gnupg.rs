@@ -326,3 +326,59 @@ fn gnupg_signs_and_encrypts_for_people_that_only_we_know() {
     assert!(messages(&both).contains("password"), "{both:?}");
     assert_eq!(both.status.code(), Some(1));
 }
+
+/// Whatever the defaults of the user allow, others must not exchange keys or
+/// signatures there.
+#[test]
+fn folders_for_gnupg_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    if !have_tools(&["gpg", "gpgconf"]) {
+        return;
+    }
+    let home = Home::new();
+    home.generate("secp256k1", "secp256k1");
+    home.ok(&[
+        "pgp",
+        "generate",
+        "Bob",
+        "--no-passphrase",
+        "--algorithm",
+        "gnupg-compatible",
+    ]);
+    let real = km_testkit::find_tool("gpg").unwrap();
+    std::fs::create_dir(home.0.path().join("bin")).unwrap();
+    let script = format!(
+        "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in */status|*/signature|*/0)\n\
+         echo \"${{a##*/}} $(ls -ld \"${{a%/*}}\")\" >> \"$HOME/seen\";; esac; done\n\
+         exec '{}' \"$@\"\n",
+        real.display()
+    );
+    let fake = home.0.write("bin/gpg", script);
+    std::fs::set_permissions(&fake, PermissionsExt::from_mode(0o700)).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let folders = std::iter::once(home.0.path().join("bin")).chain(std::env::split_paths(&path));
+    let path = std::env::join_paths(folders).unwrap();
+    for arguments in [
+        &["sign", "-u", "Ann", "note"][..],
+        &["encrypt", "note", "--sign", "Ann", "-r", "Bob"],
+        &["verify", "note.asc"],
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_keymanager"));
+        command.env("PATH", &path);
+        let arguments = match arguments[0] {
+            "verify" => arguments.to_vec(),
+            _ => with_passphrase(arguments),
+        };
+        let output = home.start(command, &arguments, b"");
+        assert!(output.status.success(), "{output:?}");
+    }
+    let seen = home.read("seen");
+    for file in ["status", "signature", "0"] {
+        let mut lines = seen
+            .lines()
+            .filter(|line| line.split(' ').next() == Some(file));
+        let line = lines.next().unwrap();
+        assert!(line.contains(" drwx------"), "{line}");
+        assert!(lines.all(|line| line.contains(" drwx------")), "{seen}");
+    }
+}
