@@ -495,7 +495,7 @@ impl PrivateAgent {
         // From here on, dropping the value ends the process.
         let agent = Self { process, directory };
         let deadline = Instant::now() + AGENT_START;
-        while !socket.exists() {
+        while !is_listening(&socket) {
             if Instant::now() > deadline {
                 return Err(RotationError::Agent("it does not start".to_owned()));
             }
@@ -515,6 +515,18 @@ impl Drop for PrivateAgent {
         let _ = self.process.kill();
         let _ = self.process.wait();
     }
+}
+
+/// Whether an agent accepts connections at this socket. The file exists a moment before
+/// that.
+#[cfg(unix)]
+fn is_listening(socket: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(socket).is_ok()
+}
+
+#[cfg(not(unix))]
+fn is_listening(socket: &Path) -> bool {
+    socket.exists()
 }
 
 /// The new key, ready for logging in with nothing else.
@@ -685,6 +697,18 @@ mod tests {
     use km_core::algorithm::SshAlgorithm;
     #[cfg(unix)]
     use std::{io::Write as _, process::Command};
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_without_a_listener_does_not_count() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("agent");
+        assert!(!is_listening(&socket));
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(is_listening(&socket));
+        drop(listener);
+        assert!(socket.exists() && !is_listening(&socket));
+    }
 
     fn keys(dir: &Path) -> (KeyStore, KeyEntry, KeyEntry) {
         let store = KeyStore::new(dir.join("ssh"));
