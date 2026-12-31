@@ -32,7 +32,7 @@ done
 "$root/packaging/stage.sh" "$universal" "$target/macos/stage"
 cp "$target/macos/stage/bin/"* "$contents/MacOS/"
 cp -R "$target/macos/stage/share" "$contents/Resources/share"
-cp "$root/packaging/macos/io.keymanager.agent.plist" "$contents/Resources/"
+cp "$root/packaging/macos/io.github.redfox0x20.keymanager.agent.plist" "$contents/Resources/"
 sed "s/@VERSION@/$version/g" "$root/packaging/macos/Info.plist" > "$contents/Info.plist"
 
 iconset=$target/macos/keymanager.iconset
