@@ -356,9 +356,10 @@ fn decrypt_file(args: &Decrypt, keys: &Identities, cx: &Context) -> Result<()> {
     let file = target.as_deref();
     let sealed = Sealed::read(open(&args.file)?)?;
     let opener = find_opener(args, &sealed, keys, cx)?;
-    args.target.write(file, Access::Private, cx, |mut output| {
-        Ok(sealed.open(&opener, &mut output)?)
-    })?;
+    args.target
+        .write_contents(file, Access::Private, cx, |mut output| {
+            Ok(sealed.open(&opener, &mut output)?)
+        })?;
     record(&cx.paths, "Decrypted with age", &args.file);
     if is_folder_name(&args.file) {
         cx.message("This is a folder in one file. Use --unpack to get its contents.");

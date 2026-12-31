@@ -9,8 +9,9 @@ use crate::agent_keys::{self, Asking};
 use crate::cards;
 use crate::contacts::{Advice, open_book};
 use crate::messages::{
-    DEFAULT_NAMESPACE, KnownKeys, Outcome, Report, can_sign_somehow, forged, keys_for,
-    other_revocation, overall, printable, quantum_warning, read_secret, with_extension, without_extension, write_file,
+    DEFAULT_NAMESPACE, KnownKeys, Outcome, Report, can_sign_somehow, for_terminal, forged,
+    keys_for, other_revocation, overall, printable, quantum_warning, read_secret, with_extension,
+    without_extension, write_file,
 };
 use crate::{outdated_pgp, through_gnupg};
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -269,13 +270,44 @@ impl Target {
         cx: &Context,
         write: impl FnOnce(&mut dyn Write) -> Result<T>,
     ) -> Result<T> {
+        self.write_with(file, access, write, |output| cx.out.raw(output))
+    }
+
+    /// Like [`Self::write`], for contents that somebody else wrote. In a terminal,
+    /// they could imitate what this program says about them.
+    pub(super) fn write_contents<T>(
+        &self,
+        file: Option<&Path>,
+        access: Access,
+        cx: &Context,
+        write: impl FnOnce(&mut dyn Write) -> Result<T>,
+    ) -> Result<T> {
+        self.write_with(file, access, write, |output| {
+            if !io::stdout().is_terminal() {
+                return cx.out.raw(output);
+            }
+            let text = for_terminal(output).context(
+                "the contents are not text, so they are not shown here. Choose a file for them \
+                 with --output",
+            )?;
+            cx.out.raw(text.as_bytes())
+        })
+    }
+
+    fn write_with<T>(
+        &self,
+        file: Option<&Path>,
+        access: Access,
+        write: impl FnOnce(&mut dyn Write) -> Result<T>,
+        show: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<T> {
         if let Some(path) = file {
             return write_file(path, self.force, access, |output| write(output));
         }
         // Held back in memory, because it may turn out to be wrong.
         let mut output = Zeroizing::new(Vec::new());
         let result = write(&mut *output)?;
-        cx.out.raw(&output)?;
+        show(&output)?;
         Ok(result)
     }
 }
@@ -511,9 +543,10 @@ pub fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
                     return Err(bad_signature(&reports).into());
                 }
                 let file = (!is_stream(output)).then_some(output.as_path());
-                args.target.write(file, Access::Default, cx, |output| {
-                    Ok(output.write_all(&contents)?)
-                })?;
+                args.target
+                    .write_contents(file, Access::Default, cx, |output| {
+                        Ok(output.write_all(&contents)?)
+                    })?;
             }
             reports
         }
@@ -840,13 +873,14 @@ pub fn decrypt(args: &Decrypt, cx: &Context) -> Result<Exit> {
     }
     let keys = KeyStore::new(cx.paths.openpgp());
     let write = |open: &mut dyn FnMut(&mut dyn Write) -> Result<Vec<Report>>| {
-        args.target.write(file, Access::Private, cx, |output| {
-            let reports = open(output)?;
-            if let Some(report) = forged(&reports) {
-                return Err(BadSignature(report.summary.clone()).into());
-            }
-            Ok(reports)
-        })
+        args.target
+            .write_contents(file, Access::Private, cx, |output| {
+                let reports = open(output)?;
+                if let Some(report) = forged(&reports) {
+                    return Err(BadSignature(report.summary.clone()).into());
+                }
+                Ok(reports)
+            })
     };
     let (reports, used) = if let Some(key) = find_in_gnupg(args, &sealed, &keys, cx)? {
         // Each try has a file of its own, so nothing of a failed one can stay.

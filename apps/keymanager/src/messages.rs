@@ -51,6 +51,24 @@ pub fn clean_lines(text: &str) -> impl Iterator<Item = char> {
         .map(move |(_, c)| if is_kept(c) { c } else { '\u{fffd}' })
 }
 
+/// Contents from others in a form that a terminal may show, or `None` if they are
+/// not text. They end with a line break, so that whatever we say next has a line of
+/// its own, and cannot look like a part of them.
+pub fn for_terminal(contents: &[u8]) -> Option<Zeroizing<String>> {
+    let text = std::str::from_utf8(contents).ok()?;
+    if text.contains('\0') {
+        return None;
+    }
+    let size: usize = clean_lines(text).map(char::len_utf8).sum();
+    // Large enough at once, since the contents can be secret.
+    let mut clean = Zeroizing::new(String::with_capacity(size + 1));
+    clean.extend(clean_lines(text));
+    if !clean.is_empty() && !clean.ends_with('\n') {
+        clean.push('\n');
+    }
+    Some(clean)
+}
+
 /// Writes to standard output. The buffer of the standard library would keep
 /// copies of secrets, so this goes around it where that is possible.
 pub fn write_stdout(bytes: &[u8]) -> io::Result<()> {
