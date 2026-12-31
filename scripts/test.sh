@@ -17,6 +17,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # As in CI, there is no desktop, no agent and no terminal that could ask.
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SSH_AUTH_SOCK
+# macOS and Windows have no such variables, and would open windows.
+export KEYMANAGER_NO_WINDOW=1
 
 # Tests add a line for each check that they skip, usually because a reference
 # tool is missing or too old.

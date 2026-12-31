@@ -41,6 +41,7 @@ impl Home {
             .env("KEYMANAGER_HOME", self.0.path())
             .env("PATH", std::env::join_paths(path).unwrap())
             .env_remove("SSH_AUTH_SOCK")
+            .env("KEYMANAGER_NO_WINDOW", "1")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .args(arguments.split_whitespace())

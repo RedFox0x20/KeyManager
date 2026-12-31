@@ -33,6 +33,7 @@ impl Home {
             .current_dir(self.0.path())
             .env("HOME", self.0.path())
             .env("KEYMANAGER_HOME", self.0.path())
+            .env("KEYMANAGER_NO_WINDOW", "1")
             .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent")
             .stdin(Stdio::null());
         for name in [

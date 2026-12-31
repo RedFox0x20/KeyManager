@@ -19,7 +19,9 @@ fn isolated(home: &Path) -> Command {
     ] {
         command.env_remove(name);
     }
-    command.env("KEYMANAGER_HOME", home);
+    command
+        .env("KEYMANAGER_HOME", home)
+        .env("KEYMANAGER_NO_WINDOW", "1");
     command
 }
 

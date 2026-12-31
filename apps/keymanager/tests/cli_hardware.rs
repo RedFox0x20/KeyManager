@@ -66,6 +66,7 @@ impl Home {
             // Even a mistake must not reach the devices of the user.
             .env("PCSCLITE_CSOCK_NAME", home.join("no-service"))
             .env("SSH_SK_PROVIDER", home.join("no-provider"))
+            .env("KEYMANAGER_NO_WINDOW", "1")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("SSH_AUTH_SOCK")

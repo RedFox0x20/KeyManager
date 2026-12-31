@@ -10,6 +10,7 @@ fn keymanager(home: &tempfile::TempDir) -> Command {
     let mut command = Command::cargo_bin("keymanager").unwrap();
     command
         .env("KEYMANAGER_HOME", home.path())
+        .env("KEYMANAGER_NO_WINDOW", "1")
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("WAYLAND_SOCKET");
@@ -169,7 +170,7 @@ fn invalid_settings_are_reported_on_standard_error() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("settings.toml"));
 }
 
-#[cfg(all(target_os = "linux", feature = "gui"))]
+#[cfg(feature = "gui")]
 #[test]
 fn gui_without_a_display_fails_with_an_explanation() {
     let home = tempfile::tempdir().unwrap();

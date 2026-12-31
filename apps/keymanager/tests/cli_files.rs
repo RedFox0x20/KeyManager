@@ -36,6 +36,7 @@ impl Home {
             .unwrap()
             .current_dir(self.0.path())
             .env("KEYMANAGER_HOME", self.0.path().join("home"))
+            .env("KEYMANAGER_NO_WINDOW", "1")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .args(arguments.split(' '))

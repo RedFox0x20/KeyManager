@@ -28,7 +28,9 @@ impl Home {
         ] {
             command.env_remove(name);
         }
-        command.env("KEYMANAGER_HOME", self.0.path());
+        command
+            .env("KEYMANAGER_HOME", self.0.path())
+            .env("KEYMANAGER_NO_WINDOW", "1");
         command
     }
 
