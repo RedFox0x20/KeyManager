@@ -11,9 +11,9 @@ use crate::backups::{
 use crate::dates;
 use crate::messages::{printable, read_secret_text};
 use crate::own::SSH_HINT;
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{ArgGroup, Args, Subcommand};
-use km_backup::archive::{Backup, Entry, Places, Skipped, State, default_name};
+use km_backup::archive::{Backup, BackupError, Entry, Places, Skipped, State, default_name};
 use km_backup::shares::{Share, ShareError, combine, split};
 use km_backup::{RECOVERY_TEXT, paper, passphrase};
 use secrecy::{ExposeSecret, SecretString};
@@ -119,13 +119,14 @@ pub struct Unlock {
 
 #[derive(Debug, Args)]
 #[command(group = ArgGroup::new("target").required(true).args(["to", "in_place"]))]
+#[command(group = ArgGroup::new("what").args(["items", "all"]))]
 pub struct Restore {
     file: PathBuf,
     /// Restore into this folder, with the folders ssh, config and data in it
     #[arg(long, value_name = "FOLDER")]
     to: Option<PathBuf>,
-    /// Restore chosen items to where they belong
-    #[arg(long, requires = "items")]
+    /// Restore to where the files belong. Needs --item or --all
+    #[arg(long, requires = "what")]
     in_place: bool,
     // This is the help text, which shows backticks as they are.
     #[expect(clippy::doc_markdown, reason = "part of the help text")]
@@ -133,11 +134,25 @@ pub struct Restore {
     /// data/openpgp; can be repeated
     #[arg(long = "item", value_name = "PATH")]
     items: Vec<String>,
+    /// Restore everything
+    #[arg(long)]
+    all: bool,
     /// Replace files that exist with other contents
     #[arg(long)]
     force: bool,
     #[command(flatten)]
     unlock: Unlock,
+}
+
+impl Restore {
+    /// What to do when files are in the way.
+    fn replace_hint(&self) -> &'static str {
+        if self.to.is_some() {
+            "Nothing was restored. Choose an empty folder, or replace the files with --force"
+        } else {
+            "Nothing was restored. Replace them with --force, or choose other files with --item"
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -411,7 +426,11 @@ fn test(backup: &Backup, cx: &Context) -> Result<()> {
 fn restore(args: &Restore, cx: &Context) -> Result<()> {
     let backup = args.unlock.open(&args.file, cx)?;
     let target = args.to.clone().map_or(Target::InPlace, Target::Folder);
-    let restored = backups::restore(&cx.paths, &backup, &target, &args.items, args.force)?;
+    let restored = backups::restore(&cx.paths, &backup, &target, &args.items, args.force);
+    let restored = restored.map_err(|error| match error.downcast_ref() {
+        Some(BackupError::Exists(_)) => anyhow!("{error}. {}", args.replace_hint()),
+        _ => error,
+    })?;
     let text = lines(&restored.written, |text, path| {
         writeln!(text, "{}", printable(path))
     });

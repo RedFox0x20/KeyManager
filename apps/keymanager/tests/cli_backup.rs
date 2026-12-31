@@ -459,3 +459,30 @@ fn older_ssh_key_from_paper_gets_the_current_format_among_those_of_ssh() {
     home.ok(&["backup", "from-paper", "typed", "-o", "elsewhere"]);
     assert_eq!(home.read("elsewhere"), old);
 }
+
+#[test]
+fn everything_returns_to_its_place_on_request() {
+    let (old, new) = (Home::new(), Home::empty());
+    old.ok(&with_passphrase(&["backup", "create", "-o", "b"]));
+    new.write("b", old.read("b"));
+    let restore = with_passphrase(&["backup", "restore", "b", "--in-place"]);
+    let with = |rest: &[&'static str]| new.run(&[&restore[..], rest].concat());
+    let both = with(&["--all", "--item", "ssh"]);
+    assert_eq!(both.status.code(), Some(2));
+    assert!(with(&["--all"]).status.success());
+    for name in ["ssh/id_a", "data/contacts.json"] {
+        assert_eq!(new.read(name), old.read(name), "{name}");
+    }
+    new.write("ssh/id_a", "mine");
+    let output = with(&["--all"]);
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        message.contains("ssh/id_a. Nothing was restored"),
+        "{message}"
+    );
+    assert!(message.contains("--force"), "{message}");
+    assert_eq!(new.read("ssh/id_a"), b"mine");
+    assert!(with(&["--all", "--force"]).status.success());
+    assert_eq!(new.read("ssh/id_a"), old.read("ssh/id_a"));
+}
