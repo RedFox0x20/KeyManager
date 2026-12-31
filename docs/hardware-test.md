@@ -7,6 +7,9 @@ separate place, so that your own keys and settings stay as they are:
     export KEYMANAGER_HOME=$(mktemp -d)
     eval "$(keymanager agent start)"
 
+The programs of OpenSSH still use `~/.ssh`: a login to a new server adds it to your `known_hosts`.
+`keymanager ssh host forget-key SERVER` removes it again.
+
 Note the model of the device, its firmware, the system, and the output of the first step that
 fails. At the end, run `keymanager agent stop`.
 
