@@ -709,3 +709,47 @@ fn backup_repairs_damaged_lists() {
     assert!(message.contains("newer version"), "{message}");
     assert_eq!(home.read("data/contacts.json"), b"{ \"version\": 99 }");
 }
+
+/// Files that version 0.1.0 made, see the README next to them.
+#[test]
+fn files_of_the_first_version_are_understood() {
+    const FILES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/0.1.0");
+    let fixture = |name: &str| std::fs::read(format!("{FILES}/{name}")).unwrap();
+    let home = Home::empty();
+    home.write("pw", "fixture passphrase\n");
+    home.write("b", fixture("backup.tar.pgp"));
+    home.ok(&with_passphrase(&["backup", "test", "b"]));
+    restore_all(&home);
+    for (name, path) in [
+        ("contacts.json", "data/contacts.json"),
+        ("revoked.json", "data/certificates/root/revoked.json"),
+        ("rotation.json", "data/ssh-rotations/id_old.json"),
+    ] {
+        assert_eq!(home.read(path), fixture(name), "{name}");
+    }
+
+    let log = km_core::activity::Log::new(format!("{FILES}/activity.jsonl"));
+    assert_eq!(log.entries().unwrap().len(), 16);
+
+    assert_eq!(trust_in(&home, "Colleague"), "verified");
+    assert!(
+        home.read("config/settings.toml")
+            .starts_with(b"[appearance]")
+    );
+    // The passphrase opens every key that has one.
+    home.write("note", "hello");
+    home.ok(&with_passphrase(&["sign", "note", "--ssh-key", "id_old"]));
+    home.ok(&["verify", "note.sig"]);
+    home.ok(&with_passphrase(&["sign", "note", "--key", "Fixture"]));
+    home.ok(&["verify", "note.asc"]);
+    home.ok(&["age", "export", "files"]);
+    home.ok(&["minisign", "export", "release"]);
+    let issued = home.ok(&["ssh-ca", "issued", "people"]);
+    assert!(issued.contains("revoked"), "{issued}");
+    home.write(
+        "list.pem",
+        home.ok(&["cert", "crl", "root", "--issuer-passphrase-file", "pw"]),
+    );
+    let info = home.json(&["cert", "inspect", "list.pem"]);
+    assert_eq!(info[0]["revoked"].as_array().unwrap().len(), 1);
+}

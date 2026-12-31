@@ -1,0 +1,1 @@
+Made with version 0.1.0 in an empty home, only for tests; the passphrase of the backup and of all keys is `fixture passphrase`. `backup.tar.pgp` holds a key of each kind and also the JSON files next to it.
