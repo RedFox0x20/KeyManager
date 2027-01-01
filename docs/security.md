@@ -15,7 +15,11 @@
   message alone.
 - Decrypted contents are written after the whole message was checked.
 - Passphrases are never arguments of a command, because other programs could see them.
-- Other programs are started with separate arguments, never through a shell.
+- Other programs are started with separate arguments. A shell only runs a few fixed scripts, which
+  are [for servers](https://github.com/RedFox0x20/KeyManager/tree/master/crates/km-ssh/src/scripts)
+  and [for the agent](https://github.com/RedFox0x20/KeyManager/tree/master/crates/km-agent/src/scripts).
+  Names, keys and passphrases are never put into their text. Commands that you choose yourself, and
+  the terminal that opens on macOS, can use a shell too.
 - A secret that you copy in the window stays out of the history of the clipboard. It is removed
   after 60 seconds, and when the program ends. Where that is not possible, the window says so: then
   copy something else after you used it.

@@ -29,7 +29,7 @@ const LIBRARIES: &str = "/usr/lib*/*,/usr/local/*,/opt/*,/nix/store/*,/Library/O
 /// Runs beside the agent and ends it when we close the pipe, which also happens
 /// if we crash. The first line says that its socket is there.
 #[cfg(unix)]
-const GUARD: &str = r#"echo; read -r _; kill "$SSH_AGENT_PID""#;
+const GUARD: &str = include_str!("scripts/guard-ssh-agent.sh");
 
 /// The constraint with which `ssh-add` names the library for a security key.
 pub(crate) const PROVIDER: &str = "sk-provider@openssh.com";

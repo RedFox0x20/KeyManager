@@ -39,18 +39,8 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// Wait before the next connection after one failed.
 const BREAK: Duration = Duration::from_millis(200);
 
-/// Hands the sockets over. The program expects them behind the usual three, and
-/// checks that they are meant for this process. `GnuPG` 2.5.3 gave the option for
-/// this another name, and refuses the old one.
-const START: &str = r#"
-exec 3<&0 4<&1 5<&2 </dev/null >/dev/null 2>&1
-case $("$0" --dump-options) in
-  *--deprecated-supervised*) mode=--deprecated-supervised ;;
-  *) mode=--supervised ;;
-esac
-export LISTEN_PID=$$ LISTEN_FDS=3 LISTEN_FDNAMES=std:extra:ssh
-exec "$0" "$mode"
-"#;
+/// Becomes the agent of `GnuPG`, and hands the sockets over to it.
+const START: &str = include_str!("scripts/start-gpg-agent.sh");
 
 /// Where to stand in for the agent of `GnuPG`.
 #[derive(Debug)]

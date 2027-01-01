@@ -16,62 +16,8 @@ use std::path::Path;
 use zeroize::Zeroizing;
 
 /// Prints the public key of the account, and creates a key if that is wanted.
-///
-/// Reads these lines from standard input:
-/// 1. `find`, or `make` to create a key if there is none
-/// 2. the file name for a new key
-/// 3. the options for `ssh-keygen`
-/// 4. `usual`, or `exact` if the user chose the name: then no other file counts
-/// 5. the keys of this computer, in Base64 and with spaces between them
-/// 6. the passphrase for a new key, which is empty for none
-///
-/// A copy of a key of this computer does not count, so that each direction has a key of
-/// its own. Without a name from the user, only those that OpenSSH tries by itself count,
-/// so that the host needs no configuration.
-///
-/// The passphrase must not be an argument of `ssh-keygen`, because other users of the
-/// host could see it. So `ssh-keygen` asks a program for it, which takes it from a
-/// variable that only processes of this account can read. Before version 8.4, OpenSSH
-/// does so only if there seems to be a display. Whether the key really got a passphrase
-/// is checked afterwards.
-///
-/// OpenSSH 10.4 and 10.5 create post-quantum keys in an experimental format, which
-/// nobody else reads. Such a key is neither created nor offered.
-///
-/// Contains no single quotes, because the remote shell gets it as `sh -c '…'`.
-const OFFER_KEY: &str = "umask 077; read -r mode && read -r name && read -r options && \
-    read -r names && read -r ours && IFS= read -r pass || exit 4; \
-    d=~/.ssh; mkdir -p \"$d\" || exit 5; \
-    is_own() { for o in $ours; do \
-    if grep -qF -- \"$o\" \"$1\"; then return 1; fi; done; return 0; }; \
-    usable() { [ -f \"$d/$1\" ] && [ -f \"$d/$1.pub\" ] && \
-    ! grep -q \"^ssh-mldsa44-ed25519@\" \"$d/$1.pub\" && is_own \"$d/$1.pub\"; }; \
-    search() { if [ \"$names\" = exact ]; then k=$name; usable \"$k\"; return; fi; \
-    for k in \"$name\" id_mldsa44_ed25519 id_ed25519 id_ecdsa id_rsa; do \
-    if usable \"$k\"; then return 0; fi; done; return 1; }; \
-    knows() { case \"$1\" in \
-    *mldsa44*) ssh -Q key 2> /dev/null | grep -qx ssh-mldsa44-ed25519;; esac; }; \
-    generate() { if [ -z \"$pass\" ]; then \
-    ssh-keygen -q -N \"\" -f \"$d/$1\" $2 < /dev/null >&2; return; fi; \
-    KM_PASS=$pass DISPLAY=none:0 SSH_ASKPASS=$t/ask SSH_ASKPASS_REQUIRE=force \
-    ssh-keygen -q -f \"$d/$1\" $2 < /dev/null >&2 || return 1; \
-    if ssh-keygen -y -P \"\" -f \"$d/$1\" < /dev/null > /dev/null 2>&1; then \
-    rm -f \"$d/$1\" \"$d/$1.pub\"; echo \"the key got no passphrase\" >&2; exit 5; fi; }; \
-    make() { [ ! -e \"$d/$1\" ] && [ ! -e \"$d/$1.pub\" ] && knows \"$2\" && \
-    generate \"$1\" \"$2\"; }; \
-    other() { if [ \"$names\" = exact ]; then echo \"$name\"; else echo \"$1\"; fi; }; \
-    state=found; if ! search; then \
-    if [ \"$names\" = exact ] && { [ -e \"$d/$name\" ] || [ -e \"$d/$name.pub\" ]; }; then \
-    exit 6; fi; \
-    if [ \"$mode\" = find ]; then echo keymanager-none; echo keymanager-end; exit 0; fi; \
-    if [ -n \"$pass\" ]; then t=$(mktemp -d \"$d/.km-XXXXXX\") || exit 5; \
-    trap \"rm -rf \\\"$t\\\"\" EXIT; trap \"exit 5\" HUP INT TERM; \
-    echo \"printf %s \\\"\\$KM_PASS\\\"\" > \"$t/ask\" && chmod 700 \"$t/ask\" || exit 5; fi; \
-    state=created; \
-    make \"$name\" \"$options\" || make \"$(other id_ed25519)\" \"-t ed25519\" || \
-    make \"$(other id_ecdsa)\" \"-t ecdsa\" || exit 5; \
-    search || exit 5; fi; \
-    echo keymanager-$state; echo \"$k\"; cat \"$d/$k.pub\" || exit 5; echo; echo keymanager-end";
+/// [`request`] makes its input.
+const OFFER_KEY: &str = include_str!("scripts/offer-key.sh");
 /// The exit code if another file has the name that the user chose.
 const TAKEN: i32 = 6;
 
@@ -445,7 +391,6 @@ mod tests {
         mode: Mode<'_>,
     ) -> (Option<i32>, Option<HostKey>) {
         use std::{io::Write as _, process::Stdio};
-        assert!(!OFFER_KEY.contains('\''));
         let usual = std::env::var_os("PATH").unwrap();
         let mut child = std::process::Command::new("sh")
             .args(["-c", OFFER_KEY])

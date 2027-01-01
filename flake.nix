@@ -91,6 +91,7 @@
               gh
               jq
               shellcheck
+              shfmt
             ]
             # Only for Linux, and broken elsewhere.
             ++ lib.optionals stdenv.hostPlatform.isLinux [ cargo-deb ];

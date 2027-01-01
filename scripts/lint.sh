@@ -12,6 +12,9 @@ cargo clippy --package keymanager --all-targets --no-default-features --locked -
 actionlint
 shellcheck -x scripts/*.sh packaging/*.sh packaging/*/*.sh packaging/appimage/AppRun \
   packaging/linux/services/runit/*/run
+# These are a part of the program.
+shellcheck crates/*/src/scripts/*.sh
+shfmt -i 4 -d crates/*/src/scripts/*.sh
 # The wiki is made from `docs`; this finds links that lead nowhere.
 wiki=$(mktemp -d)
 trap 'rm -rf "$wiki"' EXIT

@@ -107,7 +107,7 @@ fn serve(home: &Home, settings: &str) -> Server {
              case $(grep -F -- \"$key\" \"$HOME/.ssh/authorized_keys\") in\n\
              *command=*) touch \"$HOME/ran\";;\n\
              *) exec sh -c \"$(printf %s \"$SSH_ORIGINAL_COMMAND\" | \
-             sed \"s,/etc/,{dir}/remote/etc/,g\")\";;\nesac\n"
+             sed \"s,2>/dev/null,& | sed s:/etc/:{dir}/remote/etc/:g,\")\";;\nesac\n"
         ),
     );
     let program = find_tool("sshd").unwrap().canonicalize().unwrap();

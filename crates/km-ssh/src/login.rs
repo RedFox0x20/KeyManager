@@ -178,6 +178,15 @@ pub(crate) fn try_login(command: &mut Command) -> io::Result<(Option<i32>, Strin
     Ok((None, attempt.log))
 }
 
+/// The command that runs a script of this length on a server. The script comes first
+/// on standard input, and then what the script itself reads.
+///
+/// The login shell there can be of any kind, and some refuse a text of several lines.
+/// This line means the same to all of them. `dd` takes no byte more than it should.
+fn run_from_input(length: usize) -> String {
+    format!("sh -c 'eval \"$(dd bs=1 count={length} 2>/dev/null)\"'")
+}
+
 /// How a script ended.
 #[derive(Debug)]
 pub(crate) struct Finished {
@@ -301,7 +310,7 @@ impl Login {
         &self.accepted
     }
 
-    /// Runs a script, which must contain no single quotes.
+    /// Runs a script for the shell `sh`, which gets this input.
     ///
     /// # Errors
     /// Fails without starting anything when the key may run only one command.
@@ -317,15 +326,16 @@ impl Login {
         };
         let mut child = command
             .args(&self.arguments)
-            // The remote shell can be of any kind.
-            .arg(format!("sh -c '{script}'"))
+            .arg(run_from_input(script.len()))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
         if let Some(mut stdin) = child.stdin.take() {
             // If ssh has already failed, its exit status says so.
-            let _ = stdin.write_all(input.as_bytes());
+            let _ = stdin
+                .write_all(script.as_bytes())
+                .and_then(|()| stdin.write_all(input.as_bytes()));
         }
         let output = child.wait_with_output()?;
         Ok(Finished {
@@ -407,6 +417,27 @@ mod tests {
         let connected = "echo 'debug1: Connecting to a [192.0.2.1] port 22.' >&2; \
                          echo 'debug1: Connection established.' >&2";
         assert_eq!(shown(&format!("{connected}; sleep 1; exit 255")), "");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn script_and_its_input_arrive_as_they_are() {
+        let script = "#!/bin/sh\n# It's \"more\" than $one `line`, caf\u{e9}.\n\
+                      while IFS= read -r line; do\n    printf '<%s>\\n' \"$line\"\ndone\nexit 7\n";
+        let mut child = Command::new("sh")
+            .args(["-c", &run_from_input(script.len())])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let input = "first 'line'\n\n  $HOME \\ \"x\"\n";
+        write!(stdin, "{script}{input}").unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text, "<first 'line'>\n<>\n<  $HOME \\ \"x\">\n");
     }
 
     #[test]
