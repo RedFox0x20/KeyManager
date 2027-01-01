@@ -1,6 +1,7 @@
 //! Editor for the OpenSSH configuration. It writes only when asked to.
 
 use super::Shared;
+use super::parts::{Browse, Picker};
 use crate::activity::record;
 use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::Tone;
@@ -40,6 +41,8 @@ pub struct Editor {
     host: Option<String>,
     /// Text of the form fields for the selected host.
     fields: [String; FIELDS.len()],
+    /// Looks for the key file.
+    picker: Picker,
     /// The form field that had the focus when it was last drawn.
     typing: Option<usize>,
     new_host: String,
@@ -69,6 +72,7 @@ impl Editor {
             redo: Vec::new(),
             host: None,
             fields: Default::default(),
+            picker: Picker::default(),
             typing: None,
             new_host: String::new(),
             dialogs: Dialogs::new(),
@@ -527,12 +531,18 @@ fn host_form(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) {
         };
         ui.separator();
         columns(ui, FIELDS.len(), 250.0, |ui, index| {
-            let (_, label, hint) = FIELDS[index];
-            let response = text_field(ui, label, &mut editor.fields[index], hint);
+            let (option, label, hint) = FIELDS[index];
+            let field = &mut editor.fields[index];
+            let response = if option == "IdentityFile" {
+                let picker = &mut editor.picker;
+                picker.show(ui, label, field, hint, Browse::File, shared)
+            } else {
+                text_field(ui, label, field, hint)
+            };
             // `lost_focus` would miss that the user left the page or the file.
             if response.has_focus() {
                 editor.typing = Some(index);
-            } else if editor.typing == Some(index) {
+            } else if editor.typing == Some(index) || response.changed() {
                 editor.typing = None;
                 if let Err(error) = editor.apply_field(index) {
                     shared.notices.error(error);

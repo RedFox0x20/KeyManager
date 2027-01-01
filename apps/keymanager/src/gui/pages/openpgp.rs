@@ -1,7 +1,7 @@
 //! OpenPGP keys: list, create, change, and exchange with others and GnuPG.
 
 use super::parts::{
-    FileField, Groups, PassphraseChange, Reading, danger_button, danger_zone, identifier,
+    Browse, FileField, Groups, PassphraseChange, Reading, danger_button, danger_zone, identifier,
     outdated_notes, passphrase_changed,
 };
 use super::{Page, Shared};
@@ -124,7 +124,7 @@ enum Dialog {
     },
     Export {
         key: KeyEntry,
-        path: String,
+        path: FileField,
         secret: bool,
     },
     ToGnupg {
@@ -352,7 +352,9 @@ impl OpenPgp {
                 } => change_key(ui, key, change, passphrase, places),
                 Dialog::Revoke(form) => revoke(ui, form, places),
                 Dialog::Passphrase { key, change } => change_passphrase(ui, key, change, places),
-                Dialog::Export { key, path, secret } => export(ui, key, path, secret, places),
+                Dialog::Export { key, path, secret } => {
+                    export(ui, key, path, secret, shared, places)
+                }
                 Dialog::ToGnupg { key, secret } => to_gnupg(ui, key, secret, places),
                 Dialog::FromGnupg {
                     list,
@@ -477,7 +479,7 @@ fn share_buttons(
     if to_file.clicked() {
         next = Some(Dialog::Export {
             key: key.clone(),
-            path: String::new(),
+            path: FileField::default(),
             secret: false,
         });
     }
@@ -1201,8 +1203,9 @@ fn change_passphrase(
 fn export(
     ui: &mut Ui,
     key: &KeyEntry,
-    path: &mut String,
+    path: &mut FileField,
     secret: &mut bool,
+    shared: &Shared,
     places: &Places,
 ) -> Action {
     ui.heading("Save key to file");
@@ -1218,12 +1221,12 @@ fn export(
         };
         callout(ui, Tone::Warning, warning);
     }
-    text_field(ui, "File", path, "/path/to/key.asc");
-    match buttons(ui, "Save", !path.trim().is_empty()) {
+    path.show_for(ui, "File", "/path/to/key.asc", Browse::NewFile, shared);
+    match buttons(ui, "Save", !path.is_empty()) {
         (true, _) => Action::Close,
         (_, true) => {
             let (store, id) = (places.store.clone(), key.info.fingerprint.clone());
-            let (path, secret) = (PathBuf::from(path.trim()), *secret);
+            let (path, secret) = (path.path(), *secret);
             let shown = path.display().to_string();
             let action = if secret {
                 "Exported a secret OpenPGP key"

@@ -4,7 +4,10 @@ use super::Places;
 use super::forms::{choose_algorithm, read_names};
 use crate::activity;
 use crate::certificates::client;
-use crate::gui::pages::{Shared, parts::FileField};
+use crate::gui::pages::{
+    Shared,
+    parts::{Browse, FileField},
+};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     NewPassphrase, SecretInput, announced_callout, card, columns, description, field_width,
@@ -20,7 +23,6 @@ use km_x509::acme::{self, DnsRecord, Method, Observer, Server, Settings, Stop};
 use km_x509::manage::Stored;
 use km_x509::store::{PrivatePart, check_name};
 use secrecy::SecretString;
-use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// What became of an order after a frame.
@@ -78,8 +80,8 @@ struct Form {
     method: MethodChoice,
     port: String,
     listen_at: String,
-    directory: String,
-    program: String,
+    directory: FileField,
+    program: FileField,
     arguments: String,
     wait: String,
     contact: String,
@@ -98,8 +100,8 @@ impl Default for Form {
             method: MethodChoice::Listen,
             port: "80".to_owned(),
             listen_at: String::new(),
-            directory: String::new(),
-            program: String::new(),
+            directory: FileField::default(),
+            program: FileField::default(),
             arguments: String::new(),
             wait: "30".to_owned(),
             contact: String::new(),
@@ -229,7 +231,7 @@ impl Form {
                 },
             },
             MethodChoice::Webroot => {
-                let directory = PathBuf::from(self.directory.trim());
+                let directory = self.directory.path();
                 if !directory.is_absolute() {
                     return Err("Enter the full path of the directory.".to_owned());
                 }
@@ -238,7 +240,7 @@ impl Form {
             MethodChoice::DnsManual => Method::DnsManual,
             MethodChoice::DnsHook => {
                 let arguments = self.arguments.lines().filter(|line| !line.is_empty());
-                let program = std::iter::once(self.program.trim());
+                let program = std::iter::once(self.program.path.trim());
                 Method::DnsHook {
                     command: program.chain(arguments).map(str::to_owned).collect(),
                     wait: self
@@ -278,7 +280,7 @@ impl Form {
             } else {
                 self.show_server(ui, shared);
                 section_gap(ui);
-                self.show_method(ui);
+                self.show_method(ui, shared);
             }
         });
     }
@@ -318,7 +320,7 @@ impl Form {
         }
     }
 
-    fn show_method(&mut self, ui: &mut Ui) {
+    fn show_method(&mut self, ui: &mut Ui, shared: &Shared) {
         item_title(ui, "Proof");
         labelled(ui, "How to prove that the names are yours", |ui| {
             ComboBox::from_id_salt("order-method")
@@ -354,14 +356,16 @@ impl Form {
             }
             MethodChoice::Webroot => {
                 let label = "Directory that the web server publishes";
-                text_field(ui, label, &mut self.directory, "/var/www/html");
+                self.directory
+                    .show_for(ui, label, "/var/www/html", Browse::Folder, shared);
             }
             MethodChoice::DnsManual => {
                 description(ui, "You will see the records in a later step.");
             }
             MethodChoice::DnsHook => {
                 let label = "Program";
-                text_field(ui, label, &mut self.program, "/usr/local/bin/dns-hook");
+                self.program
+                    .show(ui, label, "/usr/local/bin/dns-hook", shared);
                 labelled(ui, "Arguments, one per line", |ui| {
                     let width = field_width(ui);
                     let field = TextEdit::multiline(&mut self.arguments);

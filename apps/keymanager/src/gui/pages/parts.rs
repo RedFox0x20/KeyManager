@@ -7,10 +7,11 @@ use crate::contacts::{Advice, open_book};
 use crate::gui::browser::Group;
 use crate::gui::card_pin::{CardPin, Unlock};
 use crate::gui::clipboard::copy_secret;
+pub use crate::gui::file_field::{Browse, FileField, Picker};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    NewPassphrase, SecretInput, WIDEST_FIELD, announced_callout, button_width, buttons, callout,
-    description, field_width, item_title, labelled, secret_text, section_gap, working,
+    NewPassphrase, SecretInput, announced_callout, buttons, callout, description, field_width,
+    item_title, labelled, secret_text, section_gap, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::{Outcome, Report, can_sign, can_sign_somehow, printable};
@@ -27,69 +28,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeroize::Zeroizing;
-
-/// Field for the name of a file, with a button to look for it.
-#[derive(Default)]
-pub struct FileField {
-    pub path: String,
-    picker: Option<Task<Option<PathBuf>>>,
-}
-
-impl FileField {
-    pub fn show(&mut self, ui: &mut Ui, label: &str, hint: &str, shared: &Shared) {
-        if let Some(picker) = &mut self.picker {
-            picker.poll();
-            match picker {
-                Task::Running(_) => {}
-                Task::Done(chosen) => {
-                    if let Some(path) = chosen.take() {
-                        self.path = path.display().to_string();
-                    }
-                    self.picker = None;
-                }
-                Task::Failed => self.picker = None,
-            }
-        }
-        labelled(ui, label, |ui| {
-            let text = format!("{}  Browse", icon::FOLDER_OPEN);
-            let beside = button_width(ui, &text) + ui.spacing().item_spacing.x;
-            let space = ui.available_width();
-            // In a narrow column, the button goes below the field.
-            let width = if space - beside < 120.0 {
-                space
-            } else {
-                space - beside
-            };
-            let row = ui.horizontal_wrapped(|ui| {
-                let width = width.min(WIDEST_FIELD);
-                let field = TextEdit::singleline(&mut self.path)
-                    .hint_text(hint)
-                    .desired_width(width);
-                let field = ui.add(field);
-                let button = egui::Button::new(text);
-                let ready = self.picker.is_none() && shared.may_open_windows;
-                if ui.add_enabled(ready, button).clicked() {
-                    // Some systems insist on starting this in the main thread. The
-                    // waiting must not happen there.
-                    let choice = rfd::AsyncFileDialog::new().pick_file();
-                    self.picker = Some(Task::spawn(ui.ctx(), move || {
-                        pollster::block_on(choice).map(|file| file.path().to_owned())
-                    }));
-                }
-                field
-            });
-            row.inner
-        });
-    }
-
-    pub fn path(&self) -> PathBuf {
-        PathBuf::from(self.path.trim())
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.path.trim().is_empty()
-    }
-}
 
 /// What to work on.
 pub enum Source {
@@ -121,13 +59,18 @@ pub struct Input {
 
 impl Input {
     pub fn show(&mut self, ui: &mut Ui, label: &str, shared: &Shared) {
+        self.show_for(ui, label, Browse::File, shared);
+    }
+
+    /// The same where a folder is possible too.
+    pub fn show_for(&mut self, ui: &mut Ui, label: &str, browse: Browse, shared: &Shared) {
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.is_file, false, "Text");
             ui.selectable_value(&mut self.is_file, true, "File");
         });
         if self.is_file {
             let hint = crate::gui::file_hint();
-            self.file.show(ui, label, hint, shared);
+            self.file.show_for(ui, label, hint, browse, shared);
         } else {
             labelled(ui, label, |ui| {
                 // Long texts scroll inside, so that the button stays near.

@@ -2,7 +2,7 @@
 
 use super::keys::{Keys, Kind};
 use super::minisign::KeyChoice;
-use super::{FolderButton, Slow, two_cards};
+use super::{Slow, two_cards};
 use crate::cards;
 use crate::files::{
     MinisignKeys, ReleaseOutcome, ReleaseReport, ReleaseSigner, Tolerance, sign_release,
@@ -10,7 +10,7 @@ use crate::files::{
 };
 use crate::gui::pages::Shared;
 use crate::gui::pages::parts::{
-    FileField, Finding, KeyList, Keys as MessageKeys, SignerField, SigningKey, reports,
+    Browse, FileField, Finding, KeyList, Keys as MessageKeys, SignerField, SigningKey, reports,
 };
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
@@ -29,14 +29,12 @@ pub struct Releases {
     keys: KeyList,
     minisign_keys: Keys,
     folder: FileField,
-    folder_button: FolderButton,
     pgp: SignerField,
     ssh: SignerField,
     minisign: KeyChoice,
     replace: bool,
     signing: Slow<Vec<PathBuf>>,
     download: FileField,
-    download_button: FolderButton,
     tolerance: Tolerance,
     checking: Slow<ReleaseReport>,
     /// What is or was checked.
@@ -50,14 +48,12 @@ impl Default for Releases {
             keys: KeyList::default(),
             minisign_keys: Keys::new(Kind::Minisign),
             folder: FileField::default(),
-            folder_button: FolderButton::default(),
             pgp: SignerField::default(),
             ssh: SignerField::default(),
             minisign: KeyChoice::default(),
             replace: false,
             signing: Slow::default(),
             download: FileField::default(),
-            download_button: FolderButton::default(),
             tolerance: Tolerance::default(),
             checking: Slow::default(),
             checked: Default::default(),
@@ -213,10 +209,9 @@ impl Releases {
 
     fn sign_card(&mut self, ui: &mut Ui, shared: &Shared) {
         let hint = "Folder with all files, or one file";
-        self.folder.show(ui, "Files to release", hint, shared);
-        if let Some(folder) = self.folder_button.show(ui, shared) {
-            self.folder.path = folder.display().to_string();
-        }
+        let browse = Browse::FileOrFolder;
+        self.folder
+            .show_for(ui, "Files to release", hint, browse, shared);
         let ready = self.signers(ui, shared);
         let text = "Replace an existing list and its signatures";
         ui.checkbox(&mut self.replace, text);
@@ -268,10 +263,9 @@ impl Releases {
 
     fn check_card(&mut self, ui: &mut Ui, shared: &Shared) {
         let hint = "Folder with SHA256SUMS, or drop it here";
-        self.download.show(ui, "Release to check", hint, shared);
-        if let Some(folder) = self.download_button.show(ui, shared) {
-            self.download.path = folder.display().to_string();
-        }
+        let browse = Browse::FileOrFolder;
+        self.download
+            .show_for(ui, "Release to check", hint, browse, shared);
         ui.checkbox(
             &mut self.tolerance.missing,
             "Accept missing files, because I downloaded only some",

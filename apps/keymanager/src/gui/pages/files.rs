@@ -17,7 +17,7 @@ use anyhow::Result;
 use egui::{RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_files::progress::Progress;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 /// Work that shows how far it is, and can be stopped.
@@ -111,36 +111,6 @@ impl<T: Send + 'static> Slow<T> {
             self.progress.cancel();
         }
         ui.ctx().request_repaint_after(Duration::from_millis(100));
-    }
-}
-
-/// Button to look for a folder.
-#[derive(Default)]
-struct FolderButton(Option<Task<Option<PathBuf>>>);
-
-impl FolderButton {
-    /// Returns the folder that the user has just chosen.
-    fn show(&mut self, ui: &mut Ui, shared: &Shared) -> Option<PathBuf> {
-        let mut chosen = None;
-        if let Some(picker) = &mut self.0 {
-            picker.poll();
-            if !matches!(picker, Task::Running(_))
-                && let Some(Task::Done(folder)) = self.0.take()
-            {
-                chosen = folder;
-            }
-        }
-        let button = egui::Button::new(format!("{}  Choose a folder", icon::FOLDER));
-        let ready = self.0.is_none() && shared.may_open_windows;
-        if ui.add_enabled(ready, button).clicked() {
-            // Some systems insist on starting this in the main thread. The
-            // waiting must not happen there.
-            let choice = rfd::AsyncFileDialog::new().pick_folder();
-            self.0 = Some(Task::spawn(ui.ctx(), move || {
-                pollster::block_on(choice).map(|folder| folder.path().to_owned())
-            }));
-        }
-        chosen
     }
 }
 

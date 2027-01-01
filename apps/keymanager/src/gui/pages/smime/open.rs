@@ -3,12 +3,12 @@
 use super::fields::{MoreFiles, WeakChoice, reports, warning};
 use crate::activity;
 use crate::gui::pages::parts::{
-    FileField, Finding, Input, Source, Subject, collect, secret_box, warnings,
+    Browse, FileField, Finding, Input, Source, Subject, collect, secret_box, warnings,
 };
 use crate::gui::pages::{Shared, finish_work};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    SecretInput, callout, description, primary_button, section_gap, text_field, working,
+    SecretInput, callout, description, primary_button, section_gap, working,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable_lines, write_file};
@@ -84,7 +84,7 @@ pub struct Open {
     subject: (Subject, String, [String; 2]),
     opened: Finding<Opened>,
     /// Where to save the contents.
-    target: String,
+    target: FileField,
     saving: Option<Work>,
 }
 
@@ -409,13 +409,14 @@ impl Open {
             description(ui, "The contents are no text. You can save them.");
         }
         let label = "Save the contents as";
-        text_field(ui, label, &mut self.target, "/path/to/file");
+        self.target
+            .show_for(ui, label, "/path/to/file", Browse::NewFile, shared);
         let mut is_cleared = false;
         ui.horizontal_wrapped(|ui| {
-            let ready = !self.target.trim().is_empty() && self.saving.is_none();
+            let ready = !self.target.is_empty() && self.saving.is_none();
             if ui.add_enabled(ready, egui::Button::new("Save")).clicked() {
                 let (data, paths) = (Arc::clone(&contents.data), shared.paths.clone());
-                let file = PathBuf::from(self.target.trim());
+                let file = self.target.path();
                 self.saving = Some(Task::action(ui.ctx(), move || {
                     save(&paths, &data, &file).map_err(|error| format!("{error:#}"))
                 }));

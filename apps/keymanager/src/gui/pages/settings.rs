@@ -2,7 +2,7 @@
 
 use super::Shared;
 use super::agent::{choice, describe_lifetime};
-use super::parts::FileField;
+use super::parts::{Browse, FileField};
 use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::facts::named;
 use crate::gui::logo;
@@ -146,8 +146,13 @@ impl SettingsPage {
     }
 
     fn theme_files(&mut self, ui: &mut Ui, shared: &Shared) {
-        self.theme_file
-            .show(ui, "Theme file", "/path/to/theme.toml", shared);
+        self.theme_file.show_for(
+            ui,
+            "Theme file",
+            "/path/to/theme.toml",
+            Browse::AnyFile,
+            shared,
+        );
         let ready = !self.theme_file.is_empty();
         let path = self.theme_file.path();
         ui.horizontal_wrapped(|ui| {

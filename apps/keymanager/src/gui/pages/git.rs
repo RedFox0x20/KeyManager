@@ -1,6 +1,6 @@
 //! Signed commits and tags.
 
-use super::parts::{KeyList, SignerField, SigningKey, output_box};
+use super::parts::{Browse, FileField, KeyList, SignerField, SigningKey, output_box};
 use super::smime::{CertificateField, CertificateList};
 use super::{Page, Shared};
 use crate::activity::record;
@@ -9,7 +9,7 @@ use crate::gui::facts::facts;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     callout, card, columns, delete_buttons, description, item_title, loaded, page_header,
-    primary_button, section_gap, sentence, text_field, working,
+    primary_button, section_gap, sentence, working,
 };
 use crate::gui::worker::{Latest, Task};
 use crate::messages::{allowed_signers_file, printable};
@@ -81,7 +81,7 @@ pub struct GitSigning {
     /// Whether to set up only one repository.
     is_single: bool,
     /// The folder of the repository, as the user types it.
-    folder: String,
+    folder: FileField,
     /// The folder that is shown.
     repository: Option<PathBuf>,
     current: Latest<Result<State, String>>,
@@ -133,7 +133,7 @@ impl GitSigning {
     }
 
     /// Lets the user choose between all repositories and a single one.
-    fn choose_scope(&mut self, ui: &mut Ui) {
+    fn choose_scope(&mut self, ui: &mut Ui, shared: &Shared) {
         let before = self.scope();
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.is_single, false, "All repositories");
@@ -141,13 +141,15 @@ impl GitSigning {
         });
         if self.is_single {
             let label = "Folder of the repository";
-            let field = text_field(ui, label, &mut self.folder, "/path/to/repository");
+            let hint = "/path/to/repository";
+            let browse = Browse::Folder;
+            let field = self.folder.show_for(ui, label, hint, browse, shared);
             let entered = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
-            let folder = self.folder.trim();
+            let is_empty = self.folder.is_empty();
             let button = egui::Button::new("Show this repository");
-            let clicked = ui.add_enabled(!folder.is_empty(), button).clicked();
-            if clicked || entered && !folder.is_empty() {
-                self.repository = Some(PathBuf::from(folder));
+            let clicked = ui.add_enabled(!is_empty, button).clicked();
+            if clicked || entered && !is_empty {
+                self.repository = Some(self.folder.path());
                 self.current = Latest::default();
                 self.preview = None;
             }
@@ -164,7 +166,7 @@ impl GitSigning {
             "Git signing",
             "Lets git sign your commits and tags, everywhere or in one repository.",
         );
-        self.choose_scope(ui);
+        self.choose_scope(ui, shared);
         let Some(scope) = self.scope() else { return };
         columns(ui, 2, 380.0, |ui, part| {
             if part == 0 {

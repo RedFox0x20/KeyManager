@@ -1,6 +1,6 @@
 //! Backups, shares of their passphrases, and keys on paper.
 
-use super::parts::{FileField, Reading, collect, secret_box};
+use super::parts::{Browse, FileField, Reading, collect, secret_box};
 use super::{Page, Shared};
 use crate::backups::{
     self, PAPER_HINT, PaperKey, Target, combine_text, passphrase_page, print_key, share_pages,
@@ -11,8 +11,7 @@ use crate::gui::commands::Intent;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     SecretInput, announced_callout, callout, card, columns, description, field_width, item_title,
-    labelled, page_header, primary_button, scroll_to_card, secret_text, section_gap, text_field,
-    working,
+    labelled, page_header, primary_button, scroll_to_card, secret_text, section_gap, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
@@ -53,7 +52,7 @@ struct Protection {
     threshold: u8,
     count: u8,
     paper: bool,
-    paper_file: String,
+    paper_file: FileField,
 }
 
 impl Protection {
@@ -66,11 +65,11 @@ impl Protection {
             threshold: 2,
             count: 3,
             paper: false,
-            paper_file: at_home(paths, "keymanager-recovery.html"),
+            paper_file: FileField::at(at_home(paths, "keymanager-recovery.html")),
         }
     }
 
-    fn show(&mut self, ui: &mut Ui) {
+    fn show(&mut self, ui: &mut Ui, shared: &Shared) {
         ui.radio_value(&mut self.generate, true, "Create a random password");
         ui.radio_value(&mut self.generate, false, "Choose a password");
         if !self.generate {
@@ -95,7 +94,9 @@ impl Protection {
         if self.split || self.generate {
             ui.checkbox(&mut self.paper, "Make pages to print, with QR codes");
             if self.paper {
-                text_field(ui, "File for printing", &mut self.paper_file, "");
+                let label = "File for printing";
+                self.paper_file
+                    .show_for(ui, label, "", Browse::NewFile, shared);
             }
         }
     }
@@ -122,8 +123,7 @@ impl Protection {
             },
             show_passphrase: self.generate && !self.split,
             parts: self.split.then_some((self.threshold, self.count)),
-            paper: (self.paper && (self.split || self.generate))
-                .then(|| PathBuf::from(self.paper_file.trim())),
+            paper: (self.paper && (self.split || self.generate)).then(|| self.paper_file.path()),
         }
     }
 }
@@ -245,7 +245,7 @@ fn restore(
 struct Restoring {
     chosen: BTreeSet<String>,
     to_folder: bool,
-    folder: String,
+    folder: FileField,
     replace: bool,
 }
 
@@ -268,18 +268,10 @@ fn key_names(paths: &Paths) -> Result<Vec<(PaperKey, String)>> {
     Ok(ssh.chain(pgp).collect())
 }
 
-/// Field for a file that will be written.
-fn path_field(ui: &mut Ui, label: &str, path: &mut String, hint: &str) {
-    let field = TextEdit::singleline(path)
-        .hint_text(hint)
-        .desired_width(f32::INFINITY);
-    labelled(ui, label, |ui| ui.add(field));
-}
-
 // Each one is a choice in another card or a mark, and every combination is valid.
 #[expect(clippy::struct_excessive_bools, reason = "independent choices")]
 pub struct Backup {
-    file: String,
+    file: FileField,
     /// The name that was suggested for it, which has the date.
     suggested: String,
     protection: Protection,
@@ -306,13 +298,13 @@ pub struct Backup {
     prints_file: bool,
     paper_key: Option<PaperKey>,
     key_file: FileField,
-    paper_file: String,
+    paper_file: FileField,
     replace_paper: bool,
     printing: Option<Task<Result<String>>>,
 
     /// Lines of a printed key.
     typed: Zeroizing<String>,
-    typed_file: String,
+    typed_file: FileField,
     /// The passphrase of the typed key, once it is known that one is needed.
     typed_passphrase: Option<SecretInput>,
     /// Tells where the key is, and whether nobody confirmed it.
@@ -324,7 +316,7 @@ impl Backup {
         let file = at_home(paths, &default_name());
         Self {
             suggested: file.clone(),
-            file,
+            file: FileField::at(file),
             protection: Protection::new(paths),
             replace: false,
             making: None,
@@ -344,11 +336,11 @@ impl Backup {
             prints_file: false,
             paper_key: None,
             key_file: FileField::default(),
-            paper_file: at_home(paths, "keymanager-key.html"),
+            paper_file: FileField::at(at_home(paths, "keymanager-key.html")),
             replace_paper: false,
             printing: None,
             typed: Zeroizing::default(),
-            typed_file: String::new(),
+            typed_file: FileField::default(),
             typed_passphrase: None,
             typing: None,
         }
@@ -446,8 +438,8 @@ impl Backup {
             return;
         }
         let suggested = at_home(paths, &default_name());
-        if self.file == self.suggested {
-            self.file.clone_from(&suggested);
+        if self.file.path == self.suggested {
+            self.file.path.clone_from(&suggested);
         }
         self.suggested = suggested;
         if let Some(opened) = &self.opened {
@@ -520,20 +512,21 @@ impl Backup {
             }
             return;
         }
-        path_field(ui, "Backup file", &mut self.file, "");
+        self.file
+            .show_for(ui, "Backup file", "", Browse::NewFile, shared);
         ui.scope(|ui| {
             // A choice is as high as a button already.
             ui.spacing_mut().item_spacing.y /= 3.0;
-            self.protection.show(ui);
+            self.protection.show(ui, shared);
             ui.checkbox(&mut self.replace, "Replace existing files");
         });
         let problem = self.protection.problem();
         ui.horizontal_wrapped(|ui| {
-            let ready = problem.is_none() && self.making.is_none() && !self.file.trim().is_empty();
+            let ready = problem.is_none() && self.making.is_none() && !self.file.is_empty();
             if primary_button(ui, "Create backup", ready) {
                 let secrets = self.protection.take();
                 let (paths, replace) = (shared.paths.clone(), self.replace);
-                let file = PathBuf::from(self.file.trim());
+                let file = self.file.path();
                 self.making = Some(Task::action(ui.ctx(), move || {
                     make(&paths, file, &secrets, replace)
                 }));
@@ -689,10 +682,12 @@ impl Backup {
             ui.radio_value(&mut form.to_folder, true, "Put them into another folder");
         });
         if form.to_folder {
-            text_field(ui, "Folder", &mut form.folder, "/path/to/folder");
+            let hint = "/path/to/folder";
+            form.folder
+                .show_for(ui, "Folder", hint, Browse::Folder, shared);
         }
         ui.checkbox(&mut form.replace, "Replace files with other contents");
-        let missing_folder = form.to_folder && form.folder.trim().is_empty();
+        let missing_folder = form.to_folder && form.folder.is_empty();
         let mut close = false;
         ui.horizontal_wrapped(|ui| {
             let ready = !form.chosen.is_empty() && !missing_folder && self.restored.is_none();
@@ -707,7 +702,7 @@ impl Backup {
                 let (paths, archive) = (shared.paths.clone(), Arc::clone(&opened.archive));
                 let items: Vec<_> = form.chosen.iter().cloned().collect();
                 let target = if form.to_folder {
-                    Target::Folder(PathBuf::from(form.folder.trim()))
+                    Target::Folder(form.folder.path())
                 } else {
                     Target::InPlace
                 };
@@ -769,7 +764,8 @@ impl Backup {
             self.key_file
                 .show(ui, "Key file", "/path/to/key.txt", shared);
         }
-        path_field(ui, "Page to write", &mut self.paper_file, "");
+        self.paper_file
+            .show_for(ui, "Page to write", "", Browse::NewFile, shared);
         ui.checkbox(&mut self.replace_paper, "Replace the page if there is one");
         callout(
             ui,
@@ -778,12 +774,12 @@ impl Backup {
         );
         let file = || (!self.key_file.is_empty()).then(|| PaperKey::File(self.key_file.path()));
         let key = choice.or_else(file);
-        let ready = key.is_some() && !self.paper_file.trim().is_empty() && self.printing.is_none();
+        let ready = key.is_some() && !self.paper_file.is_empty() && self.printing.is_none();
         if primary_button(ui, "Make page", ready)
             && let Some(key) = key
         {
             let (paths, replace) = (shared.paths.clone(), self.replace_paper);
-            let file = PathBuf::from(self.paper_file.trim());
+            let file = self.paper_file.path();
             self.printing = Some(Task::action(ui.ctx(), move || {
                 let note = print_key(&paths, &key, &file, replace)
                     .with_context(|| format!("cannot make {}", file.display()))?;
@@ -796,12 +792,12 @@ impl Backup {
     fn typing_card(&mut self, ui: &mut Ui, shared: &Shared) {
         let is_idle = self.typing.is_none();
         // What was typed is erased once it is saved, so it must not change before.
-        ui.add_enabled_ui(is_idle, |ui| self.typing_fields(ui));
+        ui.add_enabled_ui(is_idle, |ui| self.typing_fields(ui, shared));
         ui.horizontal_wrapped(|ui| {
-            let is_filled = !self.typed.trim().is_empty() && !self.typed_file.trim().is_empty();
+            let is_filled = !self.typed.trim().is_empty() && !self.typed_file.is_empty();
             if primary_button(ui, "Save key", is_filled && is_idle) {
                 let (paths, typed) = (shared.paths.clone(), self.typed.clone());
-                let file = PathBuf::from(self.typed_file.trim());
+                let file = self.typed_file.path();
                 let secret = self.typed_passphrase.as_mut().map(SecretInput::take);
                 self.typing = Some(Task::action(ui.ctx(), move || {
                     let is_doubtful =
@@ -815,14 +811,15 @@ impl Backup {
         });
     }
 
-    fn typing_fields(&mut self, ui: &mut Ui) {
+    fn typing_fields(&mut self, ui: &mut Ui, shared: &Shared) {
         let field = TextEdit::multiline(&mut *self.typed)
             .code_editor()
             .desired_width(f32::INFINITY)
             .desired_rows(4);
         labelled(ui, LINES, |ui| secret_text(ui, field));
         let hint = "/path/to/key";
-        path_field(ui, "Save the key as", &mut self.typed_file, hint);
+        self.typed_file
+            .show_for(ui, "Save the key as", hint, Browse::NewFile, shared);
         if let Some(passphrase) = &mut self.typed_passphrase {
             callout(
                 ui,
@@ -986,7 +983,7 @@ mod tests {
         let mut harness = open(Page::Backup, paths);
         let backup = &mut harness.state_mut().backup;
         backup.typed.push_str("nothing that was printed");
-        backup.typed_file = file.display().to_string();
+        backup.typed_file.path = file.display().to_string();
         harness.run_steps(3);
         harness.get_by_label("Save key").click();
         harness.step();

@@ -29,7 +29,7 @@ use km_x509::revocation::{self, DEFAULT_LIST_DAYS, MAX_LIST_DAYS, Reason};
 use km_x509::store::{KEY, PrivatePart, Store, StoreError, check_name};
 use secrecy::SecretString;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use zeroize::Zeroizing;
 
 /// What a form creates.
@@ -216,7 +216,7 @@ pub enum Dialog {
         choices: Vec<Content>,
         content: Content,
         encrypted: bool,
-        path: String,
+        path: parts::FileField,
     },
     Delete {
         name: String,
@@ -362,7 +362,7 @@ impl Dialog {
             content: choices[0],
             choices,
             encrypted: stored.entry.private == PrivatePart::Encrypted,
-            path: String::new(),
+            path: parts::FileField::default(),
         }
     }
 
@@ -1203,7 +1203,7 @@ fn export(
     ui: &mut Ui,
     name: &str,
     content: Content,
-    path: &mut String,
+    path: &mut parts::FileField,
     shared: &mut Shared,
     places: &Places,
 ) -> Action {
@@ -1218,11 +1218,12 @@ fn export(
             Err(error) => shared.notices.error(format!("{error:#}")),
         }
     }
-    text_field(ui, "File", path, "/path/to/file.pem");
-    match buttons(ui, "Save", !path.trim().is_empty()) {
+    let browse = parts::Browse::NewFile;
+    path.show_for(ui, "File", "/path/to/file.pem", browse, shared);
+    match buttons(ui, "Save", !path.is_empty()) {
         (true, _) => Action::Close,
         (_, true) => {
-            let (name, path) = (name.to_owned(), PathBuf::from(path.trim()));
+            let (name, path) = (name.to_owned(), path.path());
             let (action, access) = if content == Content::Key {
                 ("Exported a private key", Access::Private)
             } else {

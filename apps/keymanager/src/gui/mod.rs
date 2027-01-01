@@ -10,6 +10,7 @@ mod detect;
 mod dialogs;
 mod dropped;
 mod facts;
+mod file_field;
 #[cfg(unix)]
 mod handoff;
 mod logo;

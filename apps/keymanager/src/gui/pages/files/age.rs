@@ -1,7 +1,7 @@
 //! Encrypting and decrypting with age.
 
 use super::keys::{Key, Keys, Kind};
-use super::{FolderButton, Slow, two_cards};
+use super::{Slow, two_cards};
 use crate::activity;
 use crate::contacts::{Advice, open_book};
 use crate::files::{
@@ -9,7 +9,7 @@ use crate::files::{
 };
 use crate::gui::pages::Shared;
 use crate::gui::pages::parts::{
-    Input, Source, Subject, output_box, recipient_box, secret_box, unverified_notes,
+    Browse, Input, Source, Subject, output_box, recipient_box, secret_box, unverified_notes,
 };
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
@@ -59,7 +59,6 @@ struct Question {
 pub struct Age {
     keys: Keys,
     input: Input,
-    folder: FolderButton,
     with_password: bool,
     recipients: BTreeSet<String>,
     password: SecretInput,
@@ -90,7 +89,6 @@ impl Default for Age {
         Self {
             keys: Keys::new(Kind::Age),
             input: input(),
-            folder: FolderButton::default(),
             with_password: false,
             recipients: BTreeSet::new(),
             password: SecretInput::default(),
@@ -332,13 +330,9 @@ impl Age {
     }
 
     fn encrypt_card(&mut self, ui: &mut Ui, shared: &mut Shared) {
+        let browse = Browse::FileOrFolder;
         self.input
-            .show(ui, "Text, file or folder to encrypt", shared);
-        if self.input.is_file
-            && let Some(folder) = self.folder.show(ui, shared)
-        {
-            self.input.choose(&folder);
-        }
+            .show_for(ui, "Text, file or folder to encrypt", browse, shared);
         ui.horizontal_wrapped(|ui| {
             ui.radio_value(&mut self.with_password, false, "For chosen people");
             ui.radio_value(&mut self.with_password, true, "With a password");
