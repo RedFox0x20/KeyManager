@@ -40,6 +40,8 @@ Both scripts need the tools of `nix develop`.
 - `unsafe` is forbidden. So are `unwrap` and `expect` outside of tests.
 - Secrets are never arguments of a process, and never in logs or error messages. Our
   own copies are erased (`zeroize`, `secrecy`).
+- No shell scripts in Rust code. If the program needs one, it is a file in `src/scripts`
+  of its crate, for a plain POSIX `sh`, and comes in with `include_str!`.
 - Write files that belong to the user with `km_platform::fs`, which keeps the old file
   until the new one is complete. Temporary folders come from `private_temp_dir`.
 - Stored JSON has a version, see `km_core::stored`. Later versions of the program have
