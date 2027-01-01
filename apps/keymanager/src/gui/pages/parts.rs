@@ -10,7 +10,7 @@ use crate::gui::clipboard::copy_secret;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     NewPassphrase, SecretInput, announced_callout, buttons, callout, description, field_width,
-    item_title, labelled, secret_text, section_gap,
+    item_title, labelled, secret_text, section_gap, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::{Outcome, Report, can_sign, can_sign_somehow, printable};
@@ -323,7 +323,7 @@ impl<T: Send + 'static> Reading<T> {
                 announced_callout(ui, Tone::Error, error);
             }
             _ => {
-                ui.spinner();
+                working(ui, "Loading");
             }
         }
     }

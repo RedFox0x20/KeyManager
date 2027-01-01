@@ -15,7 +15,7 @@ use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     SecretInput, badge, buttons, callout, came_back, card_frame, columns, delete_buttons,
     description, field_width, icon_button, item_title, labelled, page_header, primary_button,
-    section_gap, section_title, sentence,
+    section_gap, section_title, sentence, working,
 };
 use crate::gui::worker::{Latest, Task, Work};
 use crate::messages::printable;
@@ -234,7 +234,7 @@ impl Agent {
         }
         match self.state(ui, shared) {
             Some(state) => self.overview(ui, shared, &state),
-            None => _ = ui.spinner(),
+            None => working(ui, "Asking the agent"),
         }
         self.dialog(ui, shared);
     }
@@ -327,7 +327,7 @@ impl Agent {
                     Ok(Some(_)) => _ = badge(ui, Tone::Good, "Running"),
                 }
                 if !self.is_idle() {
-                    ui.spinner();
+                    working(ui, "Working");
                 }
             });
             let idle = self.is_idle();

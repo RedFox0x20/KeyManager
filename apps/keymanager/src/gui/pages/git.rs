@@ -8,7 +8,7 @@ use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     callout, card, columns, delete_buttons, description, item_title, loaded, page_header,
-    primary_button, section_gap, sentence, text_field,
+    primary_button, section_gap, sentence, text_field, working,
 };
 use crate::gui::worker::{Latest, Task};
 use crate::messages::{allowed_signers_file, printable};
@@ -238,7 +238,7 @@ impl GitSigning {
                 self.dialogs.open(Undo::new(ui, scope, paths));
             }
             if !idle {
-                ui.spinner();
+                working(ui, "Working");
             }
         });
     }

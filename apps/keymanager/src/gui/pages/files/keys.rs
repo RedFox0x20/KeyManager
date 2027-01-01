@@ -11,7 +11,7 @@ use crate::gui::pages::parts::{
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     NewPassphrase, SecretInput, badge, buttons, callout, card, delete_buttons, description,
-    item_title, labelled, strength_badge, symbol_button, text_field,
+    item_title, labelled, strength_badge, symbol_button, text_field, working,
 };
 use crate::gui::worker::Task;
 use anyhow::{Context as _, Result, ensure};
@@ -346,7 +346,7 @@ impl Keys {
                     self.import(None);
                 }
                 if self.dialogs.is_working() {
-                    ui.spinner();
+                    working(ui, "Reading your keys");
                 }
             });
         });

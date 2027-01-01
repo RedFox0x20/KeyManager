@@ -8,7 +8,7 @@ use crate::gui::pages::{Shared, parts::FileField};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     NewPassphrase, SecretInput, announced_callout, card, columns, description, field_width,
-    item_title, labelled, primary_button, section_gap, text_field,
+    item_title, labelled, primary_button, section_gap, text_field, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
@@ -470,14 +470,11 @@ impl Running {
             ui.label(printable(note));
         }
         if self.records.is_empty() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                if self.is_cancelled {
-                    ui.label("Cancelling, and cleaning up");
-                } else {
-                    ui.label(format!("Working with {}", printable(&self.host)));
-                }
-            });
+            if self.is_cancelled {
+                working(ui, "Cancelling, and cleaning up");
+            } else {
+                working(ui, &format!("Working with {}", printable(&self.host)));
+            }
             section_gap(ui);
             let button = egui::Button::new("Cancel");
             if ui.add_enabled(!self.is_cancelled, button).clicked() {
@@ -632,7 +629,7 @@ impl Order {
                 self.begin(ui, places);
             }
             if asking {
-                ui.spinner();
+                working(ui, "Asking the server");
             }
         });
         progress

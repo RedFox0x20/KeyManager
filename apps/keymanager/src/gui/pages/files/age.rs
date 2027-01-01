@@ -14,7 +14,7 @@ use crate::gui::pages::parts::{
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     SecretInput, callout, description, field_width, labelled, primary_button, section_gap,
-    strength_badge,
+    strength_badge, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::{with_extension, write_file};
@@ -442,7 +442,7 @@ impl Age {
         match self.need.as_ref().map(|(_, task)| task) {
             None => (None, false),
             Some(Task::Running(_)) => {
-                ui.spinner();
+                working(ui, "Reading the file");
                 (None, false)
             }
             Some(Task::Failed) => {

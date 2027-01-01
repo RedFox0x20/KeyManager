@@ -6,7 +6,7 @@ use crate::gui::commands::{Command, Intent};
 use crate::gui::theme::{self, Tone};
 use crate::gui::widgets::{
     badge, callout, columns, description, hideable_card, item_title, page_header, section_gap,
-    strength_badge,
+    strength_badge, working,
 };
 use crate::gui::worker::Task;
 use crate::through_gnupg;
@@ -249,10 +249,7 @@ impl Pages {
         task.poll();
         match task {
             Task::Running(_) => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Checking installed programs");
-                });
+                working(ui, "Checking installed programs");
             }
             Task::Failed => {
                 callout(ui, Tone::Error, "The system check failed.");

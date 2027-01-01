@@ -165,7 +165,9 @@ fn verify(args: &Verify, cx: &Context) -> Result<Exit> {
         additional: args.ignore_additional,
     };
     let progress = Progress::default();
-    let report = verify_release(&args.path, &known, &minisign, tolerance, &progress)?;
+    let report = cx.wait_with("Checking the files", &progress, || {
+        verify_release(&args.path, &known, &minisign, tolerance, &progress)
+    })?;
     let files = report.files.iter().map(|file| FileRow {
         file: &file.path,
         state: file.state.id(),

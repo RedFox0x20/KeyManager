@@ -351,7 +351,8 @@ impl Unlock {
     fn open(&self, file: &Path, cx: &Context) -> Result<Backup> {
         // Before asking for the passphrase.
         std::fs::File::open(file).with_context(|| format!("cannot read {}", file.display()))?;
-        Ok(Backup::open(file, &self.passphrase(cx)?)?)
+        let passphrase = self.passphrase(cx)?;
+        Ok(cx.wait("Opening the backup", || Backup::open(file, &passphrase))?)
     }
 }
 
@@ -374,7 +375,9 @@ fn create(args: &Create, cx: &Context) -> Result<()> {
         Some(parts) => split(&passphrase, parts.threshold, parts.count)?,
         None => Vec::new(),
     };
-    let created = backups::create(&cx.paths, &passphrase, &file, args.force)?;
+    let created = cx.wait("Creating the backup", || {
+        backups::create(&cx.paths, &passphrase, &file, args.force)
+    })?;
     for skipped in &created.skipped {
         let path = printable(&skipped.path.display().to_string());
         cx.message(&format!("warning: left out {path}: {}", skipped.reason));

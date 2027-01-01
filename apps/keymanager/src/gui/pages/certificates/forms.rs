@@ -11,7 +11,7 @@ use crate::gui::pages::{Shared, parts};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     NewPassphrase, SecretInput, buttons, callout, columns, delete_buttons, description,
-    field_width, item_title, labelled, section_gap, strength_badge, text_field,
+    field_width, item_title, labelled, section_gap, strength_badge, text_field, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::{printable, write_file};
@@ -852,7 +852,7 @@ fn read_request(
         running.poll();
         match running {
             Task::Running(_) => {
-                ui.spinner();
+                working(ui, "Reading the file");
             }
             Task::Done(Ok(found)) => {
                 return Ok((std::mem::take(&mut found.0), found.1.clone()));

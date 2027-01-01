@@ -9,7 +9,9 @@ use super::parts::collect;
 use super::{Page, Shared};
 use crate::gui::commands::Intent;
 use crate::gui::theme;
-use crate::gui::widgets::{card, columns, description, page_header, scroll_to_card, section_gap};
+use crate::gui::widgets::{
+    card, columns, description, page_header, scroll_to_card, section_gap, working,
+};
 use crate::gui::worker::Task;
 use anyhow::Result;
 use egui::{RichText, Ui};
@@ -98,7 +100,7 @@ impl<T: Send + 'static> Slow<T> {
                 ui.add(bar.desired_width(200.0));
             }
             None => {
-                ui.spinner();
+                working(ui, "Working");
             }
         }
         let stopping = self.progress.is_cancelled();

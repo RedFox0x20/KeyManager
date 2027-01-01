@@ -14,7 +14,7 @@ use crate::gui::dialogs::Dialogs;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     callout, card, description, description_text, item_title, labelled, name_for_screen_readers,
-    page_header, primary_button, search_field, section_gap,
+    page_header, primary_button, search_field, section_gap, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
@@ -297,7 +297,7 @@ impl Hosts {
                     ui.label("Add a host to set up a server and install a key there.");
                 });
             } else if self.rows.is_none() {
-                ui.spinner();
+                working(ui, "Reading the SSH configuration");
             }
             return;
         }
@@ -432,7 +432,7 @@ impl Hosts {
         item_title(ui, "Log in with a key");
         let names = match &self.keys {
             None => {
-                ui.spinner();
+                working(ui, "Reading your keys");
                 return;
             }
             Some(Err(error)) => {
@@ -494,10 +494,7 @@ impl Hosts {
         task.poll();
         match task {
             Task::Running(_) => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Testing the connection");
-                });
+                working(ui, "Testing the connection");
             }
             Task::Failed => callout(ui, Tone::Error, "The test failed unexpectedly."),
             Task::Done(Err(error)) => callout(ui, Tone::Error, error),

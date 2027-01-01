@@ -539,6 +539,26 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_shows_on_every_page_that_something_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let work = worker::Task::action(&harness.ctx, move || ended.recv().is_ok());
+        open(&mut harness, Page::Algorithms);
+        assert!(harness.query_by_label_contains("Working").is_none());
+        wait_for(&mut harness, |h| {
+            h.query_by_label_contains("Working").is_some()
+        });
+        open(&mut harness, Page::Settings);
+        assert!(harness.query_by_label_contains("Working").is_some());
+        end.send(()).unwrap();
+        wait_for(&mut harness, |h| {
+            h.query_by_label_contains("Working").is_none()
+        });
+        drop(work);
+    }
+
+    #[test]
     fn sidebar_opens_the_settings() {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = harness(&dir);

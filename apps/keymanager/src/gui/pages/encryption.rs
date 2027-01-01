@@ -15,7 +15,7 @@ use crate::gui::commands::Intent;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     SecretInput, callout, card, columns, description, field_width, labelled, page_header,
-    primary_button, scroll_to_card, search_field, section_gap, strength_badge,
+    primary_button, scroll_to_card, search_field, section_gap, strength_badge, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::{
@@ -515,7 +515,7 @@ impl Encryption {
             if primary_button(ui, "Encrypt", ready) {
                 self.start_encrypting(ui, shared);
             } else if self.encrypting.is_some() {
-                ui.spinner();
+                working(ui, "Encrypting");
                 self.signer.card.light.show(ui);
             } else if let Some(problem) = problem {
                 description(ui, problem);
@@ -610,7 +610,7 @@ impl Encryption {
         match self.need.as_ref().map(|(_, task)| task) {
             None => {}
             Some(Task::Running(_)) => {
-                ui.spinner();
+                working(ui, "Reading the message");
             }
             Some(Task::Failed) => {
                 callout(ui, Tone::Error, "The message could not be read.");
@@ -691,7 +691,7 @@ impl Encryption {
                 }));
             }
             if self.decrypting.is_some() {
-                ui.spinner();
+                working(ui, "Decrypting");
                 self.card.light.show(ui);
             }
         });

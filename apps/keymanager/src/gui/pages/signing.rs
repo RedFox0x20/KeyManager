@@ -11,7 +11,7 @@ use crate::cards;
 use crate::gui::card_pin::Unlock;
 use crate::gui::commands::Intent;
 use crate::gui::widgets::{
-    card, columns, page_header, primary_button, scroll_to_card, section_gap,
+    card, columns, page_header, primary_button, scroll_to_card, section_gap, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::{
@@ -298,7 +298,7 @@ impl Signing {
                 }));
             }
             if self.work.is_some() {
-                ui.spinner();
+                working(ui, "Signing");
                 self.signer.card.light.show(ui);
             }
         });
@@ -340,7 +340,7 @@ impl Signing {
                 self.checking = Some(Task::spawn(ui.ctx(), work));
             }
             if self.checking.is_some() {
-                ui.spinner();
+                working(ui, "Checking the signature");
             }
         });
         if self.verified.get().is_some() {

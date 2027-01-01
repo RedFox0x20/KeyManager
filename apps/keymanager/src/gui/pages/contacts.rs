@@ -14,7 +14,7 @@ use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     badge, buttons, callout, card, delete_buttons, description, description_text, field_width,
     item_text, item_title, labelled, page_header, primary_button, search_field, section_gap,
-    strength_badge, symbol_button, text_field,
+    strength_badge, symbol_button, text_field, working,
 };
 use crate::gui::worker::{Latest, Task, Work};
 use crate::messages::printable;
@@ -454,7 +454,7 @@ impl Contacts {
                 book: Err(error), ..
             }) => callout(ui, Tone::Error, error),
             Some(listing) => self.people(ui, listing, shared),
-            None => _ = ui.spinner(),
+            None => working(ui, "Reading your contacts"),
         }
         // Also with a damaged list, because not all dialogs need it.
         self.dialog(ui, listing, shared);
@@ -505,7 +505,7 @@ impl Contacts {
             search_field(ui, &mut self.search);
             view_switch(ui, &mut shared.settings.lists.view);
             if self.dialogs.is_working() {
-                ui.spinner();
+                working(ui, "Working");
             }
         });
     }
@@ -763,7 +763,7 @@ fn known_book<'a>(
     match book {
         Some(Ok(book)) => return Some(book),
         Some(Err(problem)) => callout(ui, Tone::Error, problem),
-        None => _ = ui.spinner(),
+        None => working(ui, "Reading your contacts"),
     }
     None
 }
@@ -857,7 +857,7 @@ fn import(
         callout(ui, Tone::Error, problem);
     }
     if reading.is_some() {
-        ui.spinner();
+        working(ui, "Reading the key");
     }
     let is_given = !file.is_empty() || !text.trim().is_empty();
     match buttons(ui, "Continue", is_given && reading.is_none()) {
@@ -946,7 +946,7 @@ fn find(ui: &mut Ui, form: &mut FindForm) -> Step {
         callout(ui, Tone::Error, problem);
     }
     if form.running.is_some() {
-        ui.spinner();
+        working(ui, "Asking the server");
     }
     let ready = search.is_ok() && !form.query.trim().is_empty() && form.running.is_none();
     let clicked = buttons(ui, "Ask the server", ready);
@@ -1196,7 +1196,7 @@ fn publish_key(
     let keys = own.and_then(|own| own.as_deref().ok()).unwrap_or_default();
     let Some(key) = keys.get(*chosen) else {
         match own {
-            None => _ = ui.spinner(),
+            None => working(ui, "Reading your keys"),
             Some(Err(problem)) => callout(ui, Tone::Error, problem),
             Some(Ok(_)) => {
                 ui.label("You have no OpenPGP key yet. Create one on the page OpenPGP keys.");

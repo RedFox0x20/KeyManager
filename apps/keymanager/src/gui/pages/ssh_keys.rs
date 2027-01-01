@@ -14,7 +14,7 @@ use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     SecretInput, buttons, callout, card, delete_buttons, description, loaded, page_header,
-    primary_button, search_field, strength_badge, symbol_button, text_field,
+    primary_button, search_field, strength_badge, symbol_button, text_field, working,
 };
 use crate::gui::worker::Task;
 use crate::own;
@@ -201,7 +201,7 @@ impl SshKeys {
             search_field(ui, &mut self.search);
             view_switch(ui, &mut shared.settings.lists.view);
             if self.dialogs.is_working() {
-                ui.spinner();
+                working(ui, "Working");
             }
         });
     }

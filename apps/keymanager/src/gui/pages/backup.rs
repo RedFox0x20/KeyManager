@@ -12,6 +12,7 @@ use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     SecretInput, announced_callout, callout, card, columns, description, field_width, item_title,
     labelled, page_header, primary_button, scroll_to_card, secret_text, section_gap, text_field,
+    working,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
@@ -538,7 +539,7 @@ impl Backup {
                 }));
             }
             if self.making.is_some() {
-                ui.spinner();
+                working(ui, "Creating the backup");
             } else if let Some(problem) = problem {
                 description(ui, problem);
             }
@@ -593,7 +594,7 @@ impl Backup {
                 }));
             }
             if self.opening.is_some() {
-                ui.spinner();
+                working(ui, "Opening the backup");
             }
         });
     }
@@ -720,7 +721,7 @@ impl Backup {
             let button = egui::Button::new("Close backup");
             close = ui.add_enabled(self.restored.is_none(), button).clicked();
             if self.restored.is_some() {
-                ui.spinner();
+                working(ui, "Restoring");
             }
         });
         if close {
@@ -809,7 +810,7 @@ impl Backup {
                 }));
             }
             if self.typing.is_some() {
-                ui.spinner();
+                working(ui, "Saving the key");
             }
         });
     }

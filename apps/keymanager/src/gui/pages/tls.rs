@@ -6,7 +6,7 @@ use crate::certificates::check_server;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     announced_callout, callout, card, columns, field_width, labelled, page_header, primary_button,
-    section_gap, strength_badge, text_field,
+    section_gap, strength_badge, text_field, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
@@ -188,7 +188,7 @@ impl Tls {
                 }));
             }
             if self.work.is_some() {
-                ui.spinner();
+                working(ui, "Checking the server");
             }
         });
     }

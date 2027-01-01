@@ -464,7 +464,9 @@ fn generate(args: &Generate, keys: &KeyStore, cx: &Context) -> Result<()> {
     } else {
         Some(args.source.new_one(cx.batch)?)
     };
-    let key = keys.generate(algorithm, &args.name, args.expires.0, secret.as_ref())?;
+    let key = cx.wait("Creating the key", || {
+        keys.generate(algorithm, &args.name, args.expires.0, secret.as_ref())
+    })?;
     record(&cx.paths, "Created an OpenPGP key", key.info.name());
     let revocation = keys.revocation_path(&key.info.fingerprint);
     cx.message(&format!(

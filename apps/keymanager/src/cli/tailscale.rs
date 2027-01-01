@@ -43,7 +43,7 @@ pub struct Add {
 /// Asks Tailscale for the devices.
 fn network(cx: &Context) -> Result<Network> {
     let tailscale = Tailscale::find().context("Tailscale is not installed")?;
-    let network = tailscale.network()?;
+    let network = cx.wait("Asking Tailscale", || tailscale.network())?;
     if !network.is_direct {
         cx.message(tailnet::NOT_DIRECT);
     }

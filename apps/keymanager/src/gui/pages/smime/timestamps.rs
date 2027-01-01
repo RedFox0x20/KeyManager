@@ -5,7 +5,7 @@ use crate::activity;
 use crate::gui::detect::FileKind;
 use crate::gui::pages::Shared;
 use crate::gui::pages::parts::{FileField, Finding, collect};
-use crate::gui::widgets::{description, primary_button, section_gap, text_field};
+use crate::gui::widgets::{description, primary_button, section_gap, text_field, working};
 use crate::gui::worker::Task;
 use crate::messages::{with_extension, write_file};
 use crate::smime::{
@@ -139,7 +139,7 @@ impl Timestamps {
             self.show_request(ui, shared);
         }
         if self.work.is_some() {
-            ui.spinner();
+            working(ui, "Working");
         }
         if !self.is_current() {
             // The result would seem to be about the new choice.

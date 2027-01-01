@@ -30,6 +30,7 @@ pub mod ssh_ca;
 mod tailscale;
 mod timestamp;
 mod tls;
+mod waiting;
 
 use crate::messages::{self, Outcome, printable, printable_lines, tell};
 use crate::new_keys::Choice;
@@ -38,12 +39,14 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use exit::Exit;
 use km_core::settings::{Defaults, Settings};
+use km_files::progress::Progress;
 use km_platform::paths::Paths;
 use output::Output;
 use serde::Serialize;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use waiting::waiting;
 
 /// Takes the algorithm that the user named, or the usual one, and tells why.
 fn algorithm<T: Copy>(
@@ -134,6 +137,17 @@ impl Context {
     /// Tells the user what happened, without disturbing the results.
     pub fn message(&self, text: &str) {
         self.out.message(text);
+    }
+
+    /// Does something that can take long, and shows on a terminal that it goes on. The
+    /// work must neither ask nor tell anything there.
+    pub fn wait<T>(&self, what: &str, work: impl FnOnce() -> T) -> T {
+        waiting(self.out.is_json(), what, None, work)
+    }
+
+    /// Like [`Self::wait`], and shows how much is done.
+    pub fn wait_with<T>(&self, what: &str, progress: &Progress, work: impl FnOnce() -> T) -> T {
+        waiting(self.out.is_json(), what, Some(progress), work)
     }
 
     /// Asks whether an imported secret key belongs to the user. Scripts get no

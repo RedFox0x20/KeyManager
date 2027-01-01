@@ -315,7 +315,7 @@ fn find(args: &Find, cx: &Context) -> Result<()> {
         _ => bail!("say what to look for"),
     };
     cx.message(&format!("Asking {}…", search.servers()?));
-    let mut found = search.run()?;
+    let mut found = cx.wait("Waiting for an answer", || search.run())?;
     if let Some(wanted) = &args.key {
         let wanted: String = wanted.split_whitespace().collect();
         found.retain(|candidate| candidate.key.id.eq_ignore_ascii_case(&wanted));
@@ -439,7 +439,9 @@ fn send(key: &str, server: &Server, cx: &Context) -> Result<()> {
          there, for good."
     ))?;
     cx.message(&format!("Contacting {server}…"));
-    publish(&cx.paths, server, &key.info.fingerprint)?;
+    cx.wait("Waiting for an answer", || {
+        publish(&cx.paths, server, &key.info.fingerprint)
+    })?;
     cx.message(&format!(
         "{server} accepted the key. Some servers show your name only after you confirm \
          your address there."

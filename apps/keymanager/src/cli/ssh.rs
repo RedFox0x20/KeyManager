@@ -431,7 +431,9 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             } else {
                 Some(args.source.new_one(cx.batch)?)
             };
-            let key = keys.generate(&args.name, algorithm, &args.comment, secret.as_ref())?;
+            let key = cx.wait("Creating the key", || {
+                keys.generate(&args.name, algorithm, &args.comment, secret.as_ref())
+            })?;
             record(&cx.paths, "Created an SSH key", &key.name);
             print_key(&key, out)?;
         }
@@ -675,7 +677,9 @@ fn test_host(client: &Client, host: &str, cx: &Context) -> Result<Exit> {
         /// What OpenSSH said.
         messages: Option<&'a str>,
     }
-    let report = client.test(host)?;
+    let report = cx.wait(&format!("Connecting to {}", printable(host)), || {
+        client.test(host)
+    })?;
     let (outcome, exit) = test_result(&report);
     let known_keys = host_keys::known(client, host, &report);
     let mut text = host_keys::explain(host, &report, &known_keys)
@@ -715,6 +719,10 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
             host,
             wait_on_error,
         } => {
+            if *wait_on_error {
+                // In a window of its own, where nobody saw the command.
+                cx.message(&format!("Connecting to {}…", printable(host)));
+            }
             let status = client.connect(host)?.status()?;
             // OpenSSH uses 255 for its own errors, otherwise the exit code of
             // the last command, which is no reason to keep a window open.
@@ -772,12 +780,15 @@ fn deploy(
              you. Go on?"
         ))?;
     }
+    cx.message(&format!("Connecting to {}…", printable(host)));
     let login = Login::open(client, host)?;
     if !super::keys::may_run_commands(&login, host, cx)? {
         bail!("nothing was sent to {host}; add the key there in another way");
     }
+    cx.message("Logged in. Installing the key…");
     let mut is_complete = install(&login, host, key, cx)?;
     if both_ways {
+        cx.message(&format!("Looking for the key of {}…", printable(host)));
         is_complete &= let_in(&login, host, cx)?;
     }
     Ok(is_complete)

@@ -10,7 +10,7 @@ use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     NewPassphrase, SecretInput, buttons, callout, card, columns, delete_buttons, description,
-    field_width, item_title, labelled, loaded, page_header, primary_button, text_field,
+    field_width, item_title, labelled, loaded, page_header, primary_button, text_field, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
@@ -185,7 +185,7 @@ impl Hardware {
         callout(ui, Tone::Warning, NOT_QUANTUM_SAFE);
         if self.dialogs.is_working() {
             ui.horizontal(|ui| {
-                ui.spinner();
+                working(ui, "Working");
                 self.light.show(ui);
             });
         }
@@ -268,7 +268,7 @@ impl Hardware {
         task.poll();
         let found = match task {
             Task::Running(_) => {
-                ui.spinner();
+                working(ui, "Looking for cards");
                 return;
             }
             Task::Failed => Err("The cards could not be read.".to_owned()),

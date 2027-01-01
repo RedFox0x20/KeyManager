@@ -8,7 +8,7 @@ use crate::gui::pages::parts::{
 use crate::gui::pages::{Shared, finish_work};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    SecretInput, callout, description, primary_button, section_gap, text_field,
+    SecretInput, callout, description, primary_button, section_gap, text_field, working,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable_lines, write_file};
@@ -277,7 +277,7 @@ impl Open {
                 return;
             }
             _ => {
-                ui.spinner();
+                working(ui, "Reading the message");
                 return;
             }
         };
@@ -316,7 +316,7 @@ impl Open {
             self.start(ui, shared);
         }
         if self.work.is_some() {
-            ui.spinner();
+            working(ui, "Opening the message");
         }
         self.show_result(ui, shared);
     }
