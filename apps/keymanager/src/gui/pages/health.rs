@@ -134,7 +134,7 @@ impl Health {
         });
         let mut reload = false;
         if let Some(state) = loaded(ui, task, "The keys could not be checked.") {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let button = format!("{}  Check again", icon::ARROWS_CLOCKWISE);
                 reload = ui.button(button).clicked();
                 if !is_fresh {

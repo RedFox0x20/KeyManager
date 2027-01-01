@@ -323,7 +323,7 @@ impl SshConfig {
         if std::mem::take(&mut shared.ssh_config_changed) || came_back(ui) {
             self.refresh();
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.show_hosts, false, "Main file");
             ui.selectable_value(&mut self.show_hosts, true, "Separate hosts file")
                 .on_hover_text("Where Key Manager adds hosts");
@@ -588,7 +588,7 @@ fn history(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) {
             );
         }
         for path in backups {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(file_name(&path)).monospace());
                 if ui.button("Load into editor").clicked() {
                     match std::fs::read_to_string(&path) {

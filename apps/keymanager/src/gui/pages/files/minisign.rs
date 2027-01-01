@@ -219,7 +219,7 @@ impl Minisign {
             &mut self.replace,
             "Replace the signature file if there is one",
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let ready = ready && !self.file.is_empty() && !self.signing.is_running();
             if primary_button(ui, "Sign", ready)
                 && let Some(name) = self.key.chosen.clone()
@@ -250,7 +250,7 @@ impl Minisign {
             self.report.clear();
             self.checking.abandon();
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let ready = !self.signature.is_empty() && !self.checking.is_running();
             if primary_button(ui, "Check", ready) {
                 self.report.clear();

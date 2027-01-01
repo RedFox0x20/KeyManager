@@ -120,6 +120,9 @@ All changes that users can notice. The format is that of
 
 ### Fixed
 
+- Window: cards no longer cover each other or leave the window, for example on the pages TLS check
+  and S/MIME. In narrow windows, fields and buttons go below each other.
+- Window: TLS check shows the first names of a server, and all on request.
 - Window: copying and pasting works with other programs, also pasting into password fields.
 - The agent forgets a key once its file in `~/.ssh` is deleted, also if `ssh` or `ssh-add` added
   the key. Before, you could still log in with it. `ssh delete` and *Delete* also remove the key

@@ -10,6 +10,7 @@ use crate::cli::ssh_ca::{
 use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, view_switch};
 use crate::gui::commands::{Intent, Request as Started};
 use crate::gui::dialogs::{Action, Dialogs};
+use crate::gui::facts::facts;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     NewPassphrase, SecretInput, algorithm_badges, algorithm_label, algorithm_warning, buttons,
@@ -22,7 +23,7 @@ use crate::health::ends_soon;
 use crate::messages::printable;
 use crate::new_keys::{self, Choice};
 use crate::ssh_keys;
-use egui::{ComboBox, Grid, RichText, ScrollArea, Ui};
+use egui::{ComboBox, RichText, ScrollArea, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::SshAlgorithm;
 use km_platform::paths::Paths;
@@ -737,18 +738,7 @@ fn show_certificate(ui: &mut Ui, found: &Inspected) {
 const WRONG_SIGNATURE: &str = "WRONG signature. The certificate was changed.";
 
 fn show_details(ui: &mut Ui, certificate: &Certificate, authority: Option<&str>) {
-    let gap = ui.spacing().item_spacing.x;
-    Grid::new("ssh-certificate")
-        .num_columns(2)
-        .min_row_height(20.0)
-        .spacing([gap, 6.0])
-        .show(ui, |ui| {
-            for (name, value) in details(certificate, authority) {
-                ui.label(RichText::new(name).weak());
-                ui.add(egui::Label::new(value).wrap());
-                ui.end_row();
-            }
-        });
+    facts(ui, details(certificate, authority));
 }
 
 fn copy_button(ui: &mut Ui, certificate: &Certificate, shared: &mut Shared) {

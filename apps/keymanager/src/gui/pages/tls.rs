@@ -3,6 +3,7 @@
 use super::parts::{FileField, Finding, collect};
 use super::{Page, Shared};
 use crate::certificates::check_server;
+use crate::gui::facts::facts;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     announced_callout, callout, card, columns, field_width, labelled, page_header, primary_button,
@@ -12,7 +13,7 @@ use crate::gui::worker::Task;
 use crate::messages::printable;
 use crate::smime::{describe_revocation, validity};
 use anyhow::Result;
-use egui::{ComboBox, Grid, RichText, Ui};
+use egui::{ComboBox, Ui};
 use km_x509::chain::Certificate;
 use km_x509::tls::{Report, Start, Target, WARN_DAYS};
 
@@ -26,6 +27,9 @@ pub struct Tls {
     report: Finding<Report>,
 }
 
+/// A server can have more than a hundred names. The first ones say enough.
+const SOME_NAMES: usize = 8;
+
 const fn describe(start: Start) -> &'static str {
     match start {
         Start::Direct => "Web server and others: encrypted from the start",
@@ -34,32 +38,23 @@ const fn describe(start: Start) -> &'static str {
     }
 }
 
-fn rows(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, rows: &[(&str, String)]) {
-    // The rest of the width, so that long names wrap instead of growing the
-    // page.
-    let labels = 90.0;
-    let gap = ui.spacing().item_spacing.x;
-    let width = (ui.available_width() - labels - gap).max(120.0);
-    let grid = Grid::new(id).num_columns(2).min_col_width(labels);
-    grid.min_row_height(20.0)
-        .spacing([gap, 6.0])
-        .show(ui, |ui| {
-            for (name, value) in rows {
-                ui.label(RichText::new(*name).weak());
-                ui.scope(|ui| {
-                    ui.set_max_width(width);
-                    ui.add(egui::Label::new(value.as_str()).wrap());
-                });
-                ui.end_row();
-            }
-        });
-}
-
 fn show_certificate(ui: &mut Ui, index: usize, certificate: &Certificate) {
-    let hosts = if certificate.hosts.is_empty() {
-        "None".to_owned()
+    let count = certificate.hosts.len();
+    let id = egui::Id::unique(("all server names", certificate.fingerprint()));
+    let is_long = count > SOME_NAMES;
+    let shows_all = ui.data(|data| data.get_temp(id)).unwrap_or(false);
+    let shown = if is_long && !shows_all {
+        &certificate.hosts[..SOME_NAMES]
     } else {
-        printable(&certificate.hosts.join(", "))
+        &certificate.hosts[..]
+    };
+    let hosts = match shown.len() {
+        0 => "None".to_owned(),
+        shown_count if shown_count < count => {
+            let more = count - shown_count;
+            format!("{} and {more} more", printable(&shown.join(", ")))
+        }
+        _ => printable(&shown.join(", ")),
     };
     let title = if index == 0 {
         "Certificate of the server".to_owned()
@@ -75,7 +70,17 @@ fn show_certificate(ui: &mut Ui, index: usize, certificate: &Certificate) {
             ("Key", certificate.algorithm.clone()),
             ("Fingerprint", certificate.fingerprint()),
         ];
-        rows(ui, ("certificate", index), &values);
+        facts(ui, values);
+        if is_long {
+            let text = if shows_all {
+                "Show fewer names".to_owned()
+            } else {
+                format!("Show all {count} names")
+            };
+            if ui.button(text).clicked() {
+                ui.data_mut(|data| data.insert_temp(id, !shows_all));
+            }
+        }
     });
 }
 
@@ -113,7 +118,7 @@ fn show_connection(ui: &mut Ui, report: &Report) {
         ];
         let revocation = describe_revocation(&report.revocation);
         values.extend(revocation.map(|text| ("Revocation", text)));
-        rows(ui, "connection", &values);
+        facts(ui, values);
     });
 }
 
@@ -170,7 +175,7 @@ impl Tls {
             }
         });
         let ready = !self.server.trim().is_empty() && self.work.is_none();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if primary_button(ui, "Check", ready) || (enter && ready) {
                 self.report.clear();
                 let (paths, server) = (shared.paths.clone(), self.server.clone());
@@ -213,6 +218,7 @@ impl Tls {
 mod tests {
     use super::*;
     use crate::gui::theme::{install_fonts, tone_colors};
+    use crate::gui::widgets::{card_problems, drawn_cards};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
     use km_core::algorithm::Strength;
@@ -254,6 +260,67 @@ mod tests {
         };
         let (good, bad) = (count(Tone::Good), count(Tone::Error));
         (harness, good, bad)
+    }
+
+    /// A server with a chain of three, and 130 names.
+    fn large_report() -> Report {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = km_platform::paths::Paths::below(dir.path());
+        let words = ["cert", "authority", "generate", "root", "--no-passphrase"];
+        crate::cli::run_for_test(&paths, &words).unwrap();
+        let store = km_x509::store::Store::new(paths.certificates());
+        let chain = store.get("root").unwrap().chain;
+        let other = Certificate::read_all(chain.as_bytes()).unwrap().remove(0);
+        let mut first = other.clone();
+        first.hosts = (0..130)
+            .map(|number| format!("*.service-{number}.example.org"))
+            .collect();
+        Report {
+            chain: vec![first, other.clone(), other],
+            ..report(&[])
+        }
+    }
+
+    #[test]
+    fn cards_of_a_large_report_do_not_cover_each_other() {
+        let report = large_report();
+        for (width, text) in [
+            (300.0, 14.0),
+            (900.0, 14.0),
+            (1300.0, 14.0),
+            (1300.0, 20.0),
+            (1700.0, 14.0),
+        ] {
+            let report = report.clone();
+            let mut harness = Harness::builder()
+                .with_size([width, 1500.0])
+                .with_context_setup(move |ctx: &egui::Context| {
+                    install_fonts(ctx);
+                    let appearance = km_core::settings::Appearance {
+                        font_size: text,
+                        ..Default::default()
+                    };
+                    crate::gui::theme::apply(ctx, &appearance);
+                })
+                .build_ui(move |ui| show_report(ui, &report));
+            harness.run_steps(3);
+            let problems = card_problems(&harness.ctx, width);
+            assert!(problems.is_empty(), "{width}, {text}: {problems:?}");
+            assert!(drawn_cards(&harness.ctx).len() > 4);
+        }
+    }
+
+    #[test]
+    fn all_names_of_a_server_are_shown_on_request() {
+        let report = large_report();
+        let mut harness = Harness::builder()
+            .with_context_setup(install_fonts)
+            .build_ui(move |ui| show_report(ui, &report));
+        let last = "service-129.";
+        assert!(harness.query_by_label_contains(last).is_none());
+        harness.get_by_label("Show all 130 names").click();
+        harness.run_steps(3);
+        assert!(harness.query_by_label_contains(last).is_some());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use super::{Page, Pages, Shared};
 use crate::activity::{BACKED_UP, INSTALLED_SSH_KEY};
 use crate::gui::commands::{Command, Intent};
+use crate::gui::facts::named;
 use crate::gui::theme::{self, Tone};
 use crate::gui::widgets::{
     badge, callout, columns, description, hideable_card, item_title, page_header, section_gap,
@@ -10,7 +11,7 @@ use crate::gui::widgets::{
 };
 use crate::gui::worker::Task;
 use crate::through_gnupg;
-use egui::{Align, Grid, Layout, RichText, Ui};
+use egui::{Align, Layout, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_agent::git::Scope;
 use km_core::activity::Log;
@@ -222,20 +223,13 @@ impl Pages {
                 defaults.certificate.strength(),
             ),
         ];
-        let space = ui.available_width();
-        Grid::new("defaults").num_columns(3).show(ui, |ui| {
-            for (purpose, algorithm, strength) in rows {
-                let start = ui.cursor().left();
-                ui.label(purpose);
+        let names = rows.map(|(purpose, ..)| purpose);
+        named(ui, &names, |ui, index, _| {
+            let (_, algorithm, strength) = rows[index];
+            ui.horizontal_wrapped(|ui| {
                 strength_badge(ui, strength);
-                // A grid does not limit its last column by itself.
-                let used = ui.cursor().left() - start;
-                ui.scope(|ui| {
-                    ui.set_max_width((space - used).max(80.0));
-                    ui.add(egui::Label::new(algorithm).wrap());
-                });
-                ui.end_row();
-            }
+                ui.label(algorithm);
+            });
         });
         if ui.button("Change defaults").clicked() {
             self.shared.requested = Some(Page::Settings);

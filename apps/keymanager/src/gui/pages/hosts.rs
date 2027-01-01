@@ -9,7 +9,6 @@ mod setup;
 mod tailnet;
 
 use self::install::Direction;
-use super::parts::facts;
 use super::ssh_keys::SshKeys;
 use super::{Page, Shared};
 use crate::cli::ssh::{client, explain};
@@ -18,6 +17,7 @@ use crate::gui::browser::{
 };
 use crate::gui::commands::Intent;
 use crate::gui::dialogs::Dialogs;
+use crate::gui::facts::facts;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     callout, card, description, description_text, item_title, name_for_screen_readers, page_header,

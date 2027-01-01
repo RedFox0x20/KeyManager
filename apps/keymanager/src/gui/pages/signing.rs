@@ -278,7 +278,7 @@ impl Signing {
             ui.checkbox(&mut self.replace, text);
         }
         let ready = ready && !self.input.is_empty() && self.work.is_none();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if primary_button(ui, "Sign", ready)
                 && let Some(key) = self.signer.chosen.clone()
             {
@@ -328,7 +328,7 @@ impl Signing {
             self.weak = WeakChoice::default();
         }
         let ready = !self.check.is_empty() && self.checking.is_none();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if primary_button(ui, "Check", ready) {
                 self.verified.clear();
                 self.checked = (self.check.subject(), self.data.path.clone());

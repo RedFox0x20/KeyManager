@@ -32,7 +32,7 @@ const FOR_SHELL: &str = "keymanager agent start | Out-Null\n\
 
 /// Name of a program, and in a few words how it stands with our agent.
 fn state(ui: &mut Ui, name: &str, tone: Tone, text: &str) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         item_title(ui, name);
         badge(ui, tone, text);
     });
@@ -60,7 +60,7 @@ pub(super) fn left_gnupg(ui: &mut Ui) -> Action {
     let steps = gnupg_setup::undo_steps();
     ui.add(egui::Label::new(&steps).wrap().selectable(true));
     ui.add_space(8.0);
-    let close = ui.horizontal(|ui| {
+    let close = ui.horizontal_wrapped(|ui| {
         if ui.button(format!("{}  Copy", icon::COPY)).clicked() {
             ui.ctx().copy_text(steps);
         }

@@ -13,9 +13,9 @@ use crate::dates;
 use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    SecretInput, badge, buttons, callout, came_back, card_frame, columns, delete_buttons,
-    description, field_width, icon_button, item_title, labelled, page_header, primary_button,
-    section_gap, section_title, sentence, working,
+    SecretInput, badge, button_width, buttons, callout, came_back, card_frame, columns,
+    delete_buttons, description, field_width, icon_button, item_title, labelled, page_header,
+    primary_button, section_gap, section_title, sentence, working,
 };
 use crate::gui::worker::{Latest, Task, Work};
 use crate::messages::printable;
@@ -156,20 +156,29 @@ fn row(
     button: Option<(&str, bool)>,
     contents: impl FnOnce(&mut Ui),
 ) -> Option<Response> {
+    let space = button.map_or(0.0, |(text, _)| {
+        button_width(ui, text) + ui.spacing().item_spacing.x
+    });
+    let text = TextStyle::Body.resolve(ui.style()).size;
+    let width = ui.available_width() - space;
+    let draw = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing.y /= 3.0;
+        contents(ui);
+    };
+    let add = |ui: &mut Ui| {
+        button.map(|(text, enabled)| ui.add_enabled(enabled, egui::Button::new(text)))
+    };
+    // Too narrow for both beside each other.
+    if width < text * 11.0 {
+        ui.scope(draw);
+        return add(ui);
+    }
     ui.horizontal_top(|ui| {
-        let space = button.map_or(0.0, |(text, _)| {
-            let font = TextStyle::Button.resolve(ui.style());
-            let color = ui.visuals().text_color();
-            let text = ui.painter().layout_no_wrap(text.to_owned(), font, color);
-            text.size().x + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x
-        });
-        let width = ui.available_width() - space;
         ui.vertical(|ui| {
             ui.set_width(width);
-            ui.spacing_mut().item_spacing.y /= 3.0;
-            contents(ui);
+            draw(ui);
         });
-        button.map(|(text, enabled)| ui.add_enabled(enabled, egui::Button::new(text)))
+        add(ui)
     })
     .inner
 }
@@ -318,7 +327,7 @@ impl Agent {
     /// Whether our agent runs, and what can be done with it as a whole.
     fn status(&mut self, ui: &mut Ui, shared: &Shared, state: &State) {
         card_frame(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 section_title(ui, "Status");
                 match state {
                     Err(_) => {}

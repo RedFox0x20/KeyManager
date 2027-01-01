@@ -456,7 +456,7 @@ impl Encryption {
                     if !chosen && !name.to_lowercase().contains(&search) {
                         continue;
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if recipient_box(ui, &mut chosen, &name, key.own, advice(id))
                             .on_hover_text(id)
                             .changed()
@@ -726,7 +726,7 @@ impl Encryption {
             let text = "Replace the decrypted file if there is one";
             ui.checkbox(&mut self.replace_opened, text);
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if primary_button(ui, "Decrypt", ready && self.decrypting.is_none()) {
                 let is_typed = !self.secret.is_empty();
                 let secret = self.secret.take();

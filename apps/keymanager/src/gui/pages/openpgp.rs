@@ -1,7 +1,7 @@
 //! OpenPGP keys: list, create, change, and exchange with others and GnuPG.
 
 use super::parts::{
-    FileField, Groups, PassphraseChange, Reading, danger_button, danger_zone, facts, identifier,
+    FileField, Groups, PassphraseChange, Reading, danger_button, danger_zone, identifier,
     outdated_notes, passphrase_changed,
 };
 use super::{Page, Shared};
@@ -11,6 +11,7 @@ use crate::dates;
 use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, view_switch};
 use crate::gui::commands::Intent;
 use crate::gui::dialogs::{Action, Dialogs};
+use crate::gui::facts::facts;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     NewPassphrase, SecretInput, algorithm_badges, algorithm_label, algorithm_warning, badge,

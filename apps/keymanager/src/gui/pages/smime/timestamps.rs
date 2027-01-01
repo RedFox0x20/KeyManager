@@ -127,7 +127,7 @@ impl Timestamps {
     }
 
     pub fn show(&mut self, ui: &mut Ui, shared: &Shared) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.checks, false, "New timestamp");
             ui.selectable_value(&mut self.checks, true, "Existing timestamp");
         });

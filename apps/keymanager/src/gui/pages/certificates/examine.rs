@@ -142,7 +142,7 @@ impl Examine {
             description(ui, printable(problem));
         }
         let mut is_closed = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             is_closed = ui.button("Close").clicked();
             let ready = !self.input.is_empty() && self.work.is_none() && wanted.is_ok();
             if primary_button(ui, "Inspect", ready) {
@@ -258,7 +258,7 @@ fn show_findings(ui: &mut Ui, findings: &Findings) -> Option<Wish> {
             wish = Some(Wish::Revoke(certificate.clone()));
         }
     }
-    for (index, item) in findings.items.iter().enumerate() {
+    for item in &findings.items {
         section_gap(ui);
         let (title, key) = match item {
             Item::Certificate(info) => ("Certificate", Some(&info.key)),
@@ -266,7 +266,7 @@ fn show_findings(ui: &mut Ui, findings: &Findings) -> Option<Wish> {
             Item::RevocationList(info) => ("Revocation list", Some(&info.signature)),
             Item::PrivateKey => ("Private key, not shown", None),
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             item_title(ui, title);
             if let Some(strength) = key.and_then(|key| key.strength) {
                 strength_badge(ui, strength);
@@ -278,7 +278,7 @@ fn show_findings(ui: &mut Ui, findings: &Findings) -> Option<Wish> {
             Item::RevocationList(info) => list_parts(info),
             Item::PrivateKey => continue,
         };
-        show_parts(ui, &format!("found-{index}"), &parts);
+        show_parts(ui, &parts);
         if let Item::Certificate(info) = item
             && report.is_none_or(|report| report.outdated.is_empty())
         {

@@ -594,7 +594,7 @@ impl Form {
     fn show_fields(&mut self, ui: &mut Ui, all: &[Stored]) {
         if let Purpose::Sign(_, info) = &self.purpose {
             ui.label("The request holds this. Only the key is taken over as it is.");
-            show_parts(ui, "request", &request_parts(info));
+            show_parts(ui, &request_parts(info));
             section_gap(ui);
         }
         let hint = match self.purpose {
@@ -1007,7 +1007,7 @@ impl RenewForm {
                 ("Used for", usages.join(", ")),
                 ("Signed by", self.authority.clone()),
             ];
-            show_parts(ui, "renewal", &parts);
+            show_parts(ui, &parts);
             description(ui, "It gets a new key, and replaces the old certificate.");
             text_field(ui, "Expires", &mut self.expires, "1y, 90d or a date");
             let choices = possible_algorithms(Some(&self.template.usages));

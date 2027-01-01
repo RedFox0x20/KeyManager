@@ -697,7 +697,7 @@ fn add_to_agent(
     if encrypted {
         passphrase.show(ui, &format!("Password of the SSH key {}", key.name));
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let caption = ui.label("Remove it after");
         ui.add(
             egui::DragValue::new(minutes)

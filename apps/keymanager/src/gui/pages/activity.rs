@@ -96,6 +96,16 @@ impl Activity {
     }
 }
 
+/// An entry where three columns have no space.
+fn narrow_line(ui: &mut Ui, entry: &Entry) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        description(ui, dates::format_time(entry.time));
+        let text = format!("{}: {}", entry.action, entry.subject);
+        ui.add(egui::Label::new(printable(&text)).wrap());
+    });
+}
+
 fn list(ui: &mut Ui, entries: &[Entry], filter: &str) {
     if entries.is_empty() {
         card(ui, "Nothing yet", |ui| {
@@ -113,6 +123,13 @@ fn list(ui: &mut Ui, entries: &[Entry], filter: &str) {
         return;
     }
     card(ui, "Newest first", |ui| {
+        let text = egui::TextStyle::Body.resolve(ui.style()).size;
+        if ui.available_width() < text * 42.0 {
+            for entry in found.iter().take(SHOWN) {
+                narrow_line(ui, entry);
+            }
+            return;
+        }
         Grid::new("activity")
             .num_columns(3)
             .spacing([20.0, 6.0])

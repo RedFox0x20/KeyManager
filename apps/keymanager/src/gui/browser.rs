@@ -411,6 +411,8 @@ impl Browser {
                 });
         });
         let response = shown.response;
+        #[cfg(test)]
+        super::widgets::note_card(ui, response.rect);
         if space.is_none() && self.heights.layout.is_some() {
             self.remember(ui, entry, &response);
         }

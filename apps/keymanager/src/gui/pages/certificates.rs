@@ -13,6 +13,7 @@ use crate::certificates::{certificate_parts, is_due, report_lines, request_parts
 use crate::gui::browser::{Browser, Place, card_actions, line, view_switch};
 use crate::gui::commands::{Intent, Request};
 use crate::gui::dialogs::{Action, Dialogs};
+use crate::gui::facts::facts;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     announced_callout, callout, card, description, description_text, follow_focus, item_title,
@@ -22,7 +23,7 @@ use crate::gui::worker::Task;
 use crate::messages::{printable, printable_lines};
 use crate::smime::{authorities, certificate_check, needs_trust, system_authorities};
 use anyhow::{Context as _, Result};
-use egui::{Grid, RichText, Ui};
+use egui::{RichText, Ui};
 use egui_phosphor::regular as icon;
 use examine::{Examine, Wish};
 use forms::{Dialog, OwnIssue, Purpose};
@@ -410,12 +411,12 @@ impl Certificates {
                 rest = others;
                 section_gap(ui);
                 item_title(ui, title);
-                show_parts(ui, title, &parts);
+                show_parts(ui, &parts);
             }
         } else if let Some(info) = &stored.request {
             section_gap(ui);
             item_title(ui, "Request");
-            show_parts(ui, "request", &request_parts(info));
+            show_parts(ui, &request_parts(info));
         }
         show_order(ui, stored);
         self.show_trust(ui, stored, listing, places);
@@ -714,28 +715,14 @@ fn scrolling(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
 }
 
 /// Shows labels and values, without the empty ones.
-fn show_parts(ui: &mut Ui, id: &str, parts: &[(&str, String)]) {
-    // The same for every part, so that the values are below each other.
-    let labels = 90.0;
-    let gap = ui.spacing().item_spacing.x;
-    let width = (ui.available_width() - labels - gap).max(120.0);
-    Grid::new(("certificate-parts", id))
-        .num_columns(2)
-        .min_row_height(20.0)
-        .min_col_width(labels)
-        .spacing([gap, 6.0])
-        .max_col_width(width)
-        .show(ui, |ui| {
-            for (label, value) in parts.iter().filter(|(_, value)| !value.is_empty()) {
-                ui.label(RichText::new(*label).weak());
-                let mut text = RichText::new(printable(value));
-                if matches!(*label, "Serial" | "SHA-256") {
-                    text = text.monospace();
-                }
-                ui.add(egui::Label::new(text).wrap());
-                ui.end_row();
-            }
-        });
+fn show_parts(ui: &mut Ui, parts: &[(&str, String)]) {
+    let parts = parts.iter().filter(|(_, value)| !value.is_empty());
+    let lines = parts.map(|(label, value)| {
+        let text = RichText::new(printable(value));
+        let is_code = matches!(*label, "Serial" | "SHA-256");
+        (*label, if is_code { text.monospace() } else { text })
+    });
+    facts(ui, lines);
 }
 
 /// Shows the result of a check, and every certificate on the way. Returns the

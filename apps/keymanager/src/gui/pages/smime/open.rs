@@ -411,7 +411,7 @@ impl Open {
         let label = "Save the contents as";
         text_field(ui, label, &mut self.target, "/path/to/file");
         let mut is_cleared = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let ready = !self.target.trim().is_empty() && self.saving.is_none();
             if ui.add_enabled(ready, egui::Button::new("Save")).clicked() {
                 let (data, paths) = (Arc::clone(&contents.data), shared.paths.clone());

@@ -92,7 +92,7 @@ impl Exchange {
             ui,
             "PKCS#12 files (.p12, .pfx) hold a certificate and its private key.",
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.exports, false, "Import");
             ui.selectable_value(&mut self.exports, true, "Export");
         });

@@ -9,8 +9,8 @@ use crate::gui::card_pin::{CardPin, Unlock};
 use crate::gui::clipboard::copy_secret;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    NewPassphrase, SecretInput, announced_callout, buttons, callout, description, field_width,
-    item_title, labelled, secret_text, section_gap, working,
+    NewPassphrase, SecretInput, WIDEST_FIELD, announced_callout, button_width, buttons, callout,
+    description, field_width, item_title, labelled, secret_text, section_gap, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::{Outcome, Report, can_sign, can_sign_somehow, printable};
@@ -51,14 +51,22 @@ impl FileField {
             }
         }
         labelled(ui, label, |ui| {
-            let row = ui.horizontal(|ui| {
-                // Leaves space for the button in a narrow column.
-                let width = (ui.available_width() - 130.0).clamp(120.0, 480.0);
+            let text = format!("{}  Browse", icon::FOLDER_OPEN);
+            let beside = button_width(ui, &text) + ui.spacing().item_spacing.x;
+            let space = ui.available_width();
+            // In a narrow column, the button goes below the field.
+            let width = if space - beside < 120.0 {
+                space
+            } else {
+                space - beside
+            };
+            let row = ui.horizontal_wrapped(|ui| {
+                let width = width.min(WIDEST_FIELD);
                 let field = TextEdit::singleline(&mut self.path)
                     .hint_text(hint)
                     .desired_width(width);
                 let field = ui.add(field);
-                let button = egui::Button::new(format!("{}  Browse", icon::FOLDER_OPEN));
+                let button = egui::Button::new(text);
                 let ready = self.picker.is_none() && shared.may_open_windows;
                 if ui.add_enabled(ready, button).clicked() {
                     // Some systems insist on starting this in the main thread. The
@@ -113,7 +121,7 @@ pub struct Input {
 
 impl Input {
     pub fn show(&mut self, ui: &mut Ui, label: &str, shared: &Shared) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.is_file, false, "Text");
             ui.selectable_value(&mut self.is_file, true, "File");
         });
@@ -837,25 +845,6 @@ fn result_text(
             show(ui, field)
         });
         area.inner
-    });
-}
-
-/// Lines with a name and a value each, below one another.
-pub fn facts<'a>(ui: &mut Ui, lines: impl IntoIterator<Item = (&'a str, String)>) {
-    /// Space for the longest name.
-    const NAME: f32 = 116.0;
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y /= 3.0;
-        for (name, value) in lines {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().interact_size.y = 0.0;
-                ui.vertical(|ui| {
-                    ui.set_width(NAME);
-                    description(ui, name);
-                });
-                ui.add(egui::Label::new(value).wrap());
-            });
-        }
     });
 }
 

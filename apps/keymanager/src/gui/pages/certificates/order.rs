@@ -490,7 +490,7 @@ impl Running {
         item_title(ui, "Add these TXT records to your DNS zone");
         for record in &self.records {
             for (label, value) in [("Name", &record.name), ("Value", &record.value)] {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(label).weak());
                     ui.label(RichText::new(printable(value)).monospace());
                     let button =
@@ -507,7 +507,7 @@ impl Running {
             ui,
             "It can take some minutes until all name servers know them.",
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Cancel").clicked() {
                 self.cancel();
             }
@@ -613,7 +613,7 @@ impl Order {
             description(ui, printable(problem));
         }
         let mut progress = Progress::Open;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Cancel").clicked() {
                 progress = Progress::Closed;
             }

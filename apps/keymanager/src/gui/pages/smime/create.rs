@@ -182,7 +182,7 @@ impl Create {
         };
         let ready =
             (signs || encrypts) && unlocked && !self.input.is_empty() && self.work.is_none();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if primary_button(ui, action, ready) {
                 self.start(ui, shared);
             }

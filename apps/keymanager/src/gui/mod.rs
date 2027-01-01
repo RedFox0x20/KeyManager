@@ -9,6 +9,7 @@ mod commands;
 mod detect;
 mod dialogs;
 mod dropped;
+mod facts;
 #[cfg(unix)]
 mod handoff;
 mod logo;

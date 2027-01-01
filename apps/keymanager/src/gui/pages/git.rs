@@ -5,6 +5,7 @@ use super::smime::{CertificateField, CertificateList};
 use super::{Page, Shared};
 use crate::activity::record;
 use crate::gui::dialogs::{Action, Dialogs};
+use crate::gui::facts::facts;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     callout, card, columns, delete_buttons, description, item_title, loaded, page_header,
@@ -15,7 +16,7 @@ use crate::messages::{allowed_signers_file, printable};
 use crate::signing_setup::{
     apply, describe_scope, git, plan_certificate, plan_pgp, plan_ssh, program_warning,
 };
-use egui::{Grid, Key, RichText, Ui};
+use egui::{Key, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_agent::git::{Current, Plan, Scope, to_home_manager};
 use km_platform::paths::Paths;
@@ -134,7 +135,7 @@ impl GitSigning {
     /// Lets the user choose between all repositories and a single one.
     fn choose_scope(&mut self, ui: &mut Ui) {
         let before = self.scope();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.is_single, false, "All repositories");
             ui.selectable_value(&mut self.is_single, true, "One repository");
         });
@@ -202,18 +203,7 @@ impl GitSigning {
             ("Your address", or_none(&current.address)),
             ("Accepted signers", signers.clone()),
         ];
-        // Leaves space for the names. Paths and fingerprints can be long.
-        let width = (ui.available_width() - 150.0).max(100.0);
-        let grid = Grid::new("git-current").num_columns(2).spacing([20.0, 8.0]);
-        grid.min_row_height(0.0)
-            .max_col_width(width)
-            .show(ui, |ui| {
-                for (name, value) in rows {
-                    description(ui, name);
-                    ui.add(egui::Label::new(value).wrap());
-                    ui.end_row();
-                }
-            });
+        facts(ui, rows);
         let idle = !self.dialogs.is_working();
         let can_undo = idle && (current.signs_commits || current.key.is_some());
         let ready = idle && current.key.is_some() && shared.may_open_windows;
@@ -245,7 +235,7 @@ impl GitSigning {
 
     /// Lets the user choose a key or a certificate.
     fn choose(&mut self, ui: &mut Ui, shared: &Shared) -> Option<Signer> {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let choice = &mut self.with_certificate;
             ui.selectable_value(choice, false, "OpenPGP or SSH key");
             ui.selectable_value(choice, true, "Certificate");

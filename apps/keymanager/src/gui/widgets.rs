@@ -141,7 +141,15 @@ pub fn columns(ui: &mut Ui, count: usize, min_width: f32, mut part: impl FnMut(&
 }
 
 /// Widest that a field gets, however much space there is.
-const WIDEST_FIELD: f32 = 480.0;
+pub const WIDEST_FIELD: f32 = 480.0;
+
+/// Width of a button with this text, to leave space for it.
+pub fn button_width(ui: &Ui, text: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let color = ui.visuals().text_color();
+    let text = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+    (text.size().x + 2.0 * ui.spacing().button_padding.x).ceil()
+}
 
 /// Width for a field that uses the space of its column.
 pub fn field_width(ui: &Ui) -> f32 {
@@ -300,10 +308,15 @@ fn keep_in_view(ui: &Ui, title: &str, area: egui::Rect) {
 pub fn hideable_card(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui)) -> bool {
     card_frame(ui, |ui| {
         let hide = ui.horizontal(|ui| {
-            section_title(ui, title);
             let end = egui::Layout::right_to_left(egui::Align::Center);
             ui.with_layout(end, |ui| {
-                icon_button(ui, icon::EYE_SLASH, &format!("Hide {title}"), true).clicked()
+                let name = format!("Hide {title}");
+                let hide = icon_button(ui, icon::EYE_SLASH, &name, true).clicked();
+                // What is left over, where a long title wraps.
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    section_title(ui, title);
+                });
+                hide
             })
             .inner
         });
@@ -319,7 +332,7 @@ pub fn section_title(ui: &mut Ui, title: &str) {
 
 pub fn card_frame<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
     let visuals = ui.visuals();
-    Frame::new()
+    let shown = Frame::new()
         .fill(theme::card_fill(visuals))
         .stroke(Stroke::new(
             1.0,
@@ -330,8 +343,61 @@ pub fn card_frame<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             contents(ui)
-        })
-        .inner
+        });
+    #[cfg(test)]
+    note_card(ui, shown.response.rect);
+    shown.inner
+}
+
+/// The areas of the cards that were drawn in a pass.
+#[cfg(test)]
+type Cards = (u64, Vec<egui::Rect>);
+
+#[cfg(test)]
+const CARDS: &str = "cards for tests";
+
+/// Remembers where a card is, for [`drawn_cards`].
+#[cfg(test)]
+pub fn note_card(ui: &Ui, area: egui::Rect) {
+    if ui.layer_id() != egui::LayerId::background() {
+        return;
+    }
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.data_mut(|data| {
+        let cards: &mut Cards = data.get_temp_mut_or_default(egui::Id::unique(CARDS));
+        if cards.0 != pass {
+            *cards = (pass, Vec::new());
+        }
+        cards.1.push(area);
+    });
+}
+
+/// Where the cards of the page are, without those in dialogs.
+#[cfg(test)]
+pub fn drawn_cards(ctx: &egui::Context) -> Vec<egui::Rect> {
+    let cards: Option<Cards> = ctx.data(|data| data.get_temp(egui::Id::unique(CARDS)));
+    cards.unwrap_or_default().1
+}
+
+/// What is wrong with the cards that are visible now.
+#[cfg(test)]
+pub fn card_problems(ctx: &egui::Context, right: f32) -> Vec<String> {
+    let cards = drawn_cards(ctx);
+    let mut problems = Vec::new();
+    let has = |one: &egui::Rect, other: &egui::Rect| one.expand(0.5).contains_rect(*other);
+    for (at, card) in cards.iter().enumerate() {
+        if card.right() > right + 0.5 {
+            problems.push(format!("{card:?} ends after {right}"));
+        }
+        for other in &cards[at + 1..] {
+            let common = card.intersect(*other);
+            let overlaps = common.width() > 0.5 && common.height() > 0.5;
+            if overlaps && !has(card, other) && !has(other, card) {
+                problems.push(format!("{card:?} covers {other:?}"));
+            }
+        }
+    }
+    problems
 }
 
 /// How an algorithm stands up to quantum computers.

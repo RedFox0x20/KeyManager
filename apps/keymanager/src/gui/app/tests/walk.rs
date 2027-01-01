@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 /// Runs command lines that fill a home with something for every page.
-fn fill(dir: &tempfile::TempDir) {
+pub(super) fn fill(dir: &tempfile::TempDir) {
     let paths = Paths::below(dir.path());
     let work = dir.path().join("w");
     std::fs::create_dir_all(work.join("release")).unwrap();
@@ -64,7 +64,7 @@ fn fill_card(dir: &tempfile::TempDir) {
 /// Draws until nothing changes any more. Some pages are never at rest, so the
 /// number of frames without work is limited. Work gets much longer, because other
 /// tests may keep the computer busy.
-fn settle(harness: &mut Harness<'static, App>) {
+pub(super) fn settle(harness: &mut Harness<'static, App>) {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut frames = 0;
     while frames < 12 && Instant::now() < deadline {

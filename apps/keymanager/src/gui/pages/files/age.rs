@@ -289,7 +289,7 @@ impl Age {
             .max_height(180.0)
             .show(ui, |ui| {
                 for key in keys {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let mut chosen = self.recipients.contains(&key.name);
                         let own = key.is_own();
                         if recipient_box(ui, &mut chosen, &key.name, own, &key.advice).changed() {
@@ -367,7 +367,7 @@ impl Age {
             let text = "Replace the encrypted file if there is one";
             ui.checkbox(&mut self.replace, text);
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let ready = problem.is_none() && !self.encrypting.is_running();
             if primary_button(ui, "Encrypt", ready) {
                 self.start_encrypting(ui, shared);
@@ -505,7 +505,7 @@ impl Age {
             };
             ui.checkbox(&mut self.replace_opened, text);
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let ready = ready && !self.decrypting.is_running();
             if primary_button(ui, "Decrypt", ready) {
                 self.decrypted = None;

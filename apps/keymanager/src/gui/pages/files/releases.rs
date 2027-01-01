@@ -290,7 +290,7 @@ impl Releases {
             self.report.clear();
             self.checking.abandon();
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let ready = !self.download.is_empty() && !self.checking.is_running();
             if primary_button(ui, "Check release", ready) {
                 self.report.clear();

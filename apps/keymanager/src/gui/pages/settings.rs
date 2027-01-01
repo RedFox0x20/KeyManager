@@ -4,6 +4,7 @@ use super::Shared;
 use super::agent::{choice, describe_lifetime};
 use super::parts::FileField;
 use crate::gui::dialogs::{Action, Dialogs};
+use crate::gui::facts::named;
 use crate::gui::logo;
 use crate::gui::theme::{self, Tone};
 use crate::gui::widgets::{
@@ -114,7 +115,7 @@ impl SettingsPage {
             });
         let mut save = false;
         labelled(ui, "Name", |ui| {
-            let line = ui.horizontal(|ui| {
+            let line = ui.horizontal_wrapped(|ui| {
                 // Leaves space for the button.
                 let width = (ui.available_width() - 180.0).clamp(120.0, 260.0);
                 let field = TextEdit::singleline(&mut self.theme_name)
@@ -149,7 +150,7 @@ impl SettingsPage {
             .show(ui, "Theme file", "/path/to/theme.toml", shared);
         let ready = !self.theme_file.is_empty();
         let path = self.theme_file.path();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let import = egui::Button::new(format!("{}  Import", icon::DOWNLOAD_SIMPLE));
             if ui.add_enabled(ready, import).clicked() {
                 let path = path.clone();
@@ -266,7 +267,7 @@ fn agent(ui: &mut Ui, agent: &mut Agent) {
 
 /// Returns whether the user is typing the terminal command.
 fn other(ui: &mut Ui, settings: &mut Settings) -> bool {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Show lists as");
         for (value, name) in [(ListView::List, "Lines"), (ListView::Grid, "Cards")] {
             ui.selectable_value(&mut settings.lists.view, value, name);
@@ -291,47 +292,41 @@ fn other(ui: &mut Ui, settings: &mut Settings) -> bool {
 }
 
 fn appearance(ui: &mut Ui, appearance: &mut Appearance, usual: &Appearance) {
-    let space = ui.available_width();
-    Grid::new("appearance").num_columns(2).show(ui, |ui| {
-        ui.label("Theme");
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut appearance.theme, ThemeMode::System, "System");
-            ui.selectable_value(&mut appearance.theme, ThemeMode::Light, "Light");
-            ui.selectable_value(&mut appearance.theme, ThemeMode::Dark, "Dark");
-        });
-        ui.end_row();
-
-        let caption = ui.label("Accent colour");
-        ui.color_edit_button_srgb(&mut appearance.accent)
-            .labelled_by(caption.id);
-        ui.end_row();
-
-        let start = ui.cursor().left();
-        ui.label("Icon");
-        // A grid does not limit its last column by itself.
-        let used = ui.cursor().left() - start;
-        ui.vertical(|ui| {
-            ui.set_max_width((space - used).max(80.0));
-            icon_colors(ui, &mut appearance.icon);
-        });
-        ui.end_row();
-
-        ui.label("Spacing");
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut appearance.density, Density::Comfortable, "Comfortable");
-            ui.selectable_value(&mut appearance.density, Density::Compact, "Compact");
-        });
-        ui.end_row();
-
-        let caption = ui.label("Text size");
-        text_size(ui, &mut appearance.font_size, caption.id);
-        ui.end_row();
-
-        let caption = ui.label("Rounded corners");
-        let corners = 0..=Appearance::MAX_CORNER_RADIUS;
-        ui.add(Slider::new(&mut appearance.corner_radius, corners))
-            .labelled_by(caption.id);
-        ui.end_row();
+    let names = [
+        "Theme",
+        "Accent colour",
+        "Icon",
+        "Spacing",
+        "Text size",
+        "Rounded corners",
+    ];
+    named(ui, &names, |ui, index, caption| match index {
+        0 => {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut appearance.theme, ThemeMode::System, "System");
+                ui.selectable_value(&mut appearance.theme, ThemeMode::Light, "Light");
+                ui.selectable_value(&mut appearance.theme, ThemeMode::Dark, "Dark");
+            });
+        }
+        1 => {
+            ui.color_edit_button_srgb(&mut appearance.accent)
+                .labelled_by(caption);
+        }
+        2 => icon_colors(ui, &mut appearance.icon),
+        3 => {
+            let density = &mut appearance.density;
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(density, Density::Comfortable, "Comfortable");
+                ui.selectable_value(density, Density::Compact, "Compact");
+            });
+        }
+        4 => text_size(ui, &mut appearance.font_size, caption),
+        _ => {
+            let corners = 0..=Appearance::MAX_CORNER_RADIUS;
+            fit_slider(ui);
+            ui.add(Slider::new(&mut appearance.corner_radius, corners))
+                .labelled_by(caption);
+        }
     });
     accent_check(ui, appearance);
     if ui.button("Restore default appearance").clicked() {
@@ -388,6 +383,14 @@ fn accent_check(ui: &mut Ui, appearance: &mut Appearance) {
     }
 }
 
+/// Leaves space for the number beside a slider.
+fn fit_slider(ui: &mut Ui) {
+    let number = ui.spacing().interact_size.x * 1.6;
+    let space = ui.available_width() - number;
+    let width = &mut ui.spacing_mut().slider_width;
+    *width = width.min(space.max(40.0));
+}
+
 /// Slider for the text size, which changes only when the user lets go.
 ///
 /// A new size moves everything, including the slider. During a drag it would
@@ -395,6 +398,7 @@ fn accent_check(ui: &mut Ui, appearance: &mut Appearance) {
 fn text_size(ui: &mut Ui, size: &mut f32, caption: egui::Id) {
     let id = ui.scope_id().with("text-size-draft");
     let mut draft = ui.data(|data| data.get_temp(id)).unwrap_or(*size);
+    fit_slider(ui);
     ui.add(
         Slider::new(&mut draft, Appearance::FONT_SIZES)
             .step_by(0.5)
@@ -419,7 +423,7 @@ fn algorithm(
 ) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y /= 3.0;
-        let caption = ui.horizontal(|ui| {
+        let caption = ui.horizontal_wrapped(|ui| {
             // Only as high as the badge.
             ui.spacing_mut().interact_size.y = 0.0;
             let caption = ui.label(label);

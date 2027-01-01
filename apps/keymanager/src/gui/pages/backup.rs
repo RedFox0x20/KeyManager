@@ -528,7 +528,7 @@ impl Backup {
             ui.checkbox(&mut self.replace, "Replace existing files");
         });
         let problem = self.protection.problem();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let ready = problem.is_none() && self.making.is_none() && !self.file.trim().is_empty();
             if primary_button(ui, "Create backup", ready) {
                 let secrets = self.protection.take();
@@ -557,7 +557,7 @@ impl Backup {
         );
         self.source
             .show(ui, "Backup to open", "/path/to/backup.tar.pgp", shared);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.with_shares, false, "Password");
             ui.selectable_value(&mut self.with_shares, true, "Shares");
         });
@@ -574,7 +574,7 @@ impl Backup {
             !self.secret.is_empty()
         };
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let ready = has_secret && !self.source.is_empty() && self.opening.is_none();
             if primary_button(ui, "Test backup", ready) {
                 let (paths, file) = (shared.paths.clone(), self.source.path());
@@ -634,7 +634,7 @@ impl Backup {
         }
         item_title(ui, "Files to restore");
         let chosen = &mut self.restoring.chosen;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (label, wanted) in [
                 ("All", None),
                 ("Missing", Some(State::Missing)),
@@ -657,7 +657,7 @@ impl Backup {
                 .auto_shrink([false, true])
                 .show_rows(ui, ui.spacing().interact_size.y, files.len(), |ui, rows| {
                     for (path, state) in files.get(rows).unwrap_or_default() {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             let mut is_chosen = chosen.contains(path);
                             if ui.checkbox(&mut is_chosen, printable(path)).changed() {
                                 if is_chosen {
@@ -694,7 +694,7 @@ impl Backup {
         ui.checkbox(&mut form.replace, "Replace files with other contents");
         let missing_folder = form.to_folder && form.folder.trim().is_empty();
         let mut close = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let ready = !form.chosen.is_empty() && !missing_folder && self.restored.is_none();
             let label = match form.chosen.len() {
                 0 => "Restore".to_owned(),
@@ -797,7 +797,7 @@ impl Backup {
         let is_idle = self.typing.is_none();
         // What was typed is erased once it is saved, so it must not change before.
         ui.add_enabled_ui(is_idle, |ui| self.typing_fields(ui));
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let is_filled = !self.typed.trim().is_empty() && !self.typed_file.trim().is_empty();
             if primary_button(ui, "Save key", is_filled && is_idle) {
                 let (paths, typed) = (shared.paths.clone(), self.typed.clone());

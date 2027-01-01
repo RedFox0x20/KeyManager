@@ -7,6 +7,7 @@ use super::{Page, Shared};
 use crate::cards::{self, Movable, NOT_QUANTUM_SAFE, PRIMARY_MOVES, describe_security_key};
 use crate::gui::card_pin::{PinField, TouchLight};
 use crate::gui::dialogs::{Action, Dialogs};
+use crate::gui::facts::facts;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     NewPassphrase, SecretInput, buttons, callout, card, columns, delete_buttons, description,
@@ -17,7 +18,7 @@ use crate::messages::printable;
 use crate::pgp_import::leftover_note;
 use crate::{activity, dates};
 use anyhow::Result;
-use egui::{ComboBox, Grid, Ui};
+use egui::{ComboBox, Ui};
 use egui_phosphor::regular as icon;
 use km_hardware::card::{
     CardAlgorithm, CardInfo, NewCardKey, OpenCard, Pin, PinKind, Slot, Touch, tries,
@@ -420,53 +421,42 @@ fn movable_keys(paths: &Paths) -> Result<Choices> {
 }
 
 fn card_details(ui: &mut Ui, info: &CardInfo, keys: &Keys) {
-    // Leaves space for the names. Fingerprints have no place to break.
-    let width = (ui.available_width() - 130.0).max(100.0);
-    Grid::new(("card-details", info.id))
-        .num_columns(2)
-        .spacing([20.0, 8.0])
-        .min_row_height(0.0)
-        .max_col_width(width)
-        .show(ui, |ui| {
-            let mut line = |title: &str, value: &str| {
-                description(ui, title);
-                ui.add(egui::Label::new(value).wrap());
-                ui.end_row();
-            };
-            let holder = if info.holder.is_empty() {
-                "not set".to_owned()
-            } else {
-                printable(&info.holder)
-            };
-            line("Holder", &holder);
-            line("Version", &info.version);
-            line("PIN", &tries(info.user_tries));
-            line("Admin PIN", &tries(info.admin_tries));
-            for slot in &info.slots {
-                let title = match slot.slot {
-                    Slot::Signing => "Signing",
-                    Slot::Decryption => "Decryption",
-                    Slot::Authentication => "Authentication",
-                };
-                let Some(part) = &slot.fingerprint else {
-                    line(title, "empty");
-                    continue;
-                };
-                let mut text = slot.algorithm.clone();
-                // Writing to a string cannot fail, so the results do not matter.
-                if let Some(created) = slot.created {
-                    let _ = write!(text, ", created {}", dates::format(created));
-                }
-                if let Some(touch) = slot.touch {
-                    let _ = write!(text, ", {touch}");
-                }
-                let owner = cards::owner(&keys.pgp, part).map_or_else(
-                    || "Its public key is not stored here.".to_owned(),
-                    |key| format!("Belongs to {}", printable(key.info.name())),
-                );
-                line(title, &format!("{text}\n{part}\n{owner}"));
-            }
-        });
+    let holder = if info.holder.is_empty() {
+        "not set".to_owned()
+    } else {
+        printable(&info.holder)
+    };
+    let mut lines = vec![
+        ("Holder", holder),
+        ("Version", info.version.clone()),
+        ("PIN", tries(info.user_tries)),
+        ("Admin PIN", tries(info.admin_tries)),
+    ];
+    for slot in &info.slots {
+        let title = match slot.slot {
+            Slot::Signing => "Signing",
+            Slot::Decryption => "Decryption",
+            Slot::Authentication => "Authentication",
+        };
+        let Some(part) = &slot.fingerprint else {
+            lines.push((title, "empty".to_owned()));
+            continue;
+        };
+        let mut text = slot.algorithm.clone();
+        // Writing to a string cannot fail, so the results do not matter.
+        if let Some(created) = slot.created {
+            let _ = write!(text, ", created {}", dates::format(created));
+        }
+        if let Some(touch) = slot.touch {
+            let _ = write!(text, ", {touch}");
+        }
+        let owner = cards::owner(&keys.pgp, part).map_or_else(
+            || "Its public key is not stored here.".to_owned(),
+            |key| format!("Belongs to {}", printable(key.info.name())),
+        );
+        lines.push((title, format!("{text}\n{part}\n{owner}")));
+    }
+    facts(ui, lines);
 }
 
 fn link_card(ui: &Ui, info: CardInfo, paths: &Paths) -> Action {
@@ -486,7 +476,7 @@ fn create_fido(ui: &mut Ui, form: &mut FidoForm, paths: &Paths) -> Action {
     // A choice is as high as a button already.
     let gap = ui.spacing().item_spacing.y;
     ui.spacing_mut().item_spacing.y = gap / 3.0;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.radio_value(&mut form.algorithm, FidoAlgorithm::Ed25519, "Ed25519");
         ui.radio_value(
             &mut form.algorithm,
