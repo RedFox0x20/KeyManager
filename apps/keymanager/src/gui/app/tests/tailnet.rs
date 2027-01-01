@@ -160,6 +160,19 @@ fn add_host_with_new_key(dir: &tempfile::TempDir) -> Harness<'static, App> {
     harness
 }
 
+/// The button in the form, if `in_form`, or that of the host behind it.
+fn install_button<'a>(
+    harness: &'a Harness<'static, App>,
+    in_form: bool,
+) -> Option<egui_kittest::Node<'a>> {
+    let mut buttons = harness.query_all_by_role_and_label(egui::Role::Button, "Install key");
+    buttons.find(|button| {
+        let parent = egui_kittest::kittest::AccessKitNode::parent;
+        let mut around = std::iter::successors(button.accesskit_node().parent(), parent);
+        around.any(|node| node.role() == egui::Role::Dialog) == in_form
+    })
+}
+
 #[test]
 fn host_is_added_with_a_new_key() {
     let dir = tempfile::tempdir().unwrap();
@@ -188,7 +201,9 @@ fn host_is_added_with_a_new_key() {
 
     // Another attempt only installs the key.
     assert_eq!(chosen_key(&harness).as_deref(), Some(name));
-    press(&mut harness, "Install key");
+    // By now, the new host can be in the list behind the form, with such a button too.
+    wait_for(&mut harness, |h| install_button(h, false).is_some());
+    install_button(&harness, true).unwrap().click();
     harness.run_steps(5);
     assert_eq!(std::fs::read_to_string(paths.ssh_config()).unwrap(), config);
     assert_eq!(store.list().unwrap().len(), 1);

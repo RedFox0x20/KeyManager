@@ -530,10 +530,13 @@ fn signal_leaves_no_part_of_a_file_behind() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    // Waiting closes the input, and the program could finish before the signal arrives.
+    let input = program.stdin.take();
     let id = program.id().to_string();
     let killed = std::process::Command::new("kill").arg(id).status().unwrap();
     assert!(killed.success());
     let status = program.wait().unwrap();
+    drop(input);
     assert_eq!(status.signal(), Some(15));
     assert_eq!(parts(), 0);
 }
