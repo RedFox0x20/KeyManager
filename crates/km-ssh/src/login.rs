@@ -19,6 +19,10 @@ use std::time::{Duration, Instant};
 /// after the login.
 const OPTIONS_TIME: Duration = Duration::from_secs(5);
 
+/// How long a server may stay silent before the user hears why nothing happens.
+/// `ssh` itself only gives up when the system does, often after two minutes.
+const PATIENCE: Duration = Duration::from_secs(4);
+
 /// Whether the server runs the commands that we send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Commands {
@@ -94,9 +98,22 @@ struct Attempt {
     status: Status,
 }
 
+/// The address and port to which `ssh` opens a connection, if this line says so.
+fn place_in(line: &str) -> Option<String> {
+    let text = line.strip_prefix("debug1: Connecting to ")?.trim_end();
+    let (host, port) = text.strip_suffix('.')?.rsplit_once(" port ")?;
+    let address = host.split_once(" [").and_then(|(_, a)| a.strip_suffix(']'));
+    Some(format!("{}, port {port},", address.unwrap_or(host)))
+}
+
 /// Starts `ssh -v -N`, and waits until the server has let us in or `ssh` gives
-/// up. Messages for the user go to standard error if `visible`.
-fn attempt(command: &mut Command, visible: bool) -> io::Result<Attempt> {
+/// up. `show` gets the messages for the user, also one about a server that does
+/// not answer within `patience`.
+fn attempt(
+    command: &mut Command,
+    patience: Duration,
+    mut show: impl FnMut(&str),
+) -> io::Result<Attempt> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -111,7 +128,28 @@ fn attempt(command: &mut Command, visible: bool) -> io::Result<Attempt> {
         log: String::new(),
         status: Status::Running,
     };
-    while let Ok(line) = attempt.lines.recv() {
+    // Set while `ssh` waits for an answer to its attempt to connect.
+    let mut silent = None;
+    loop {
+        let received = if silent.is_some() {
+            attempt.lines.recv_timeout(patience)
+        } else {
+            attempt.lines.recv().map_err(RecvTimeoutError::from)
+        };
+        let line = match received {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(place) = silent.take() {
+                    show(&format!(
+                        "{place} does not answer. Still trying; Ctrl+C stops. Is the computer on, \
+                         and does it allow SSH logins, also in its firewall?\n"
+                    ));
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        silent = place_in(&line);
         attempt.log.push_str(&line);
         // Servers on the way let us in too, so all messages count.
         if line.starts_with("Authenticated to ")
@@ -119,8 +157,8 @@ fn attempt(command: &mut Command, visible: bool) -> io::Result<Attempt> {
         {
             return Ok(attempt);
         }
-        if visible && !TestReport::is_debugging(&line) {
-            let _ = io::stderr().write_all(line.as_bytes());
+        if !TestReport::is_debugging(&line) {
+            show(&line);
         }
     }
     attempt.status = Status::GaveUp(attempt.child.wait()?.code());
@@ -130,7 +168,7 @@ fn attempt(command: &mut Command, visible: bool) -> io::Result<Attempt> {
 /// Logs in and out again, without running anything there. Returns the exit code,
 /// if `ssh` gave up, and all messages.
 pub(crate) fn try_login(command: &mut Command) -> io::Result<(Option<i32>, String)> {
-    let mut attempt = attempt(command, false)?;
+    let mut attempt = attempt(command, PATIENCE, |_| {})?;
     if let Status::GaveUp(code) = attempt.status {
         return Ok((code, attempt.log));
     }
@@ -226,7 +264,11 @@ impl Login {
         // Not a background command, since it may need the terminal.
         let mut command = Command::new("ssh");
         command.args(["-v", "-N"]).args(first);
-        let attempt = attempt(&mut command, visible)?;
+        let attempt = attempt(&mut command, PATIENCE, |text| {
+            if visible {
+                let _ = io::stderr().write_all(text.as_bytes());
+            }
+        })?;
         if let Status::GaveUp(code) = attempt.status {
             let messages = TestReport::parse(code, &attempt.log).messages;
             return Err(SessionError::Login(messages));
@@ -334,6 +376,47 @@ mod tests {
         }
         assert_eq!(options("Pty allocation disabled."), None);
         assert_eq!(commands_in("key options: pty"), None);
+    }
+
+    /// What the user sees of a program that prints this instead of `ssh`.
+    #[cfg(unix)]
+    fn shown(script: &str) -> String {
+        let mut text = String::new();
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        let patience = Duration::from_millis(300);
+        attempt(&mut command, patience, |message| text.push_str(message)).unwrap();
+        text
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn user_hears_of_a_server_that_does_not_answer() {
+        let connecting = "echo 'debug1: Connecting to a [192.0.2.1] port 22.' >&2";
+        let text = shown(&format!(
+            "{connecting}; sleep 1; echo 'timed out' >&2; exit 255"
+        ));
+        let hint = "192.0.2.1, port 22, does not answer.";
+        assert_eq!(text.matches(hint).count(), 1, "{text}");
+        assert!(text.ends_with("timed out\n"), "{text}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn waiting_for_the_user_is_not_blamed_on_the_server() {
+        let connected = "echo 'debug1: Connecting to a [192.0.2.1] port 22.' >&2; \
+                         echo 'debug1: Connection established.' >&2";
+        assert_eq!(shown(&format!("{connected}; sleep 1; exit 255")), "");
+    }
+
+    #[test]
+    fn address_is_found_in_the_messages_of_ssh() {
+        let place = |text: &str| place_in(&format!("debug1: {text}\r\n"));
+        let found = place("Connecting to a.example [2001:db8::1] port 2222.");
+        assert_eq!(found.as_deref(), Some("2001:db8::1, port 2222,"));
+        let found = place("Connecting to a.example port 22.");
+        assert_eq!(found.as_deref(), Some("a.example, port 22,"));
+        assert_eq!(place("Connection established."), None);
     }
 
     #[test]

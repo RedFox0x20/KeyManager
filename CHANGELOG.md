@@ -100,6 +100,7 @@ All changes that users can notice. The format is that of
 - An OpenPGP primary key that only certifies no longer counts as a signing key.
 - `keymanager encrypt - --password` asks for the password although the data comes from a pipe.
 - Commands go on if nobody reads their messages any more.
+- Installing a key on a server that does not answer says so, instead of waiting in silence.
 - Error messages name the option that helps.
 - `keymanager agent run &` no longer stops at a question.
 - `--passphrase-fd` works with sockets.
