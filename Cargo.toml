@@ -67,7 +67,7 @@ rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"
 rfd = "0.18"
 rpassword = "8"
 rsa = { version = "0.10", default-features = false, features = ["encoding"] }
-rustix = { version = "1", features = ["event", "fs", "mm", "process", "termios"] }
+rustix = { version = "1", features = ["event", "fs", "mm", "process", "system", "termios"] }
 secrecy = "0.10"
 signature = "3"
 signal-hook = "0.4"

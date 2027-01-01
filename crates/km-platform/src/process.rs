@@ -2,6 +2,19 @@
 
 use std::io;
 
+/// The name of this computer in its network, if it has one.
+#[must_use]
+pub fn computer_name() -> Option<String> {
+    #[cfg(unix)]
+    let name = rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned();
+    #[cfg(not(unix))]
+    let name = std::env::var("COMPUTERNAME").ok()?;
+    (!name.is_empty()).then_some(name)
+}
+
 /// Leaves the terminal, so that neither closing it nor Ctrl+C ends this program.
 ///
 /// Does nothing on Windows, where a program gets its own console when it is

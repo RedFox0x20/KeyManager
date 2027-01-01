@@ -13,6 +13,7 @@ pub mod config;
 pub mod config_file;
 pub mod config_tree;
 pub mod health;
+pub mod host_config;
 pub mod key;
 pub mod known_hosts;
 pub mod login;

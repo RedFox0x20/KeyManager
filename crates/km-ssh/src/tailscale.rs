@@ -94,6 +94,8 @@ impl Tailscale {
 pub struct Network {
     /// All of them, first those that can be reached.
     pub devices: Vec<Device>,
+    /// Where the other devices reach this computer, if the network tells.
+    pub own_address: Option<String>,
     /// Whether programs such as `ssh` reach the devices without help. They do
     /// not where Tailscale runs without a network interface.
     pub is_direct: bool,
@@ -148,6 +150,8 @@ struct Status {
     #[serde(rename = "TUN", default = "yes")]
     tun: bool,
     current_tailnet: Option<Tailnet>,
+    #[serde(rename = "Self")]
+    own: Option<Peer>,
     peer: Option<BTreeMap<String, Peer>>,
 }
 
@@ -246,6 +250,7 @@ impl Network {
             return Err(TailscaleError::NotConnected(problem));
         }
         let has_names = status.current_tailnet.is_some_and(|t| t.has_names);
+        let own = status.own.and_then(|own| own.device(has_names));
         let mut devices: Vec<_> = status
             .peer
             .unwrap_or_default()
@@ -258,6 +263,7 @@ impl Network {
         });
         Ok(Self {
             devices,
+            own_address: own.map(|own| own.address),
             is_direct: status.tun,
         })
     }
@@ -301,6 +307,18 @@ mod tests {
             assert_eq!(network.find(host).len(), 1, "{host}");
         }
         assert_eq!(network.find("web.example.org"), Vec::<&Device>::new());
+    }
+
+    #[test]
+    fn network_tells_how_to_reach_this_computer() {
+        let json = format!(
+            r#"{{"BackendState": "Running", "CurrentTailnet": {{"MagicDNSEnabled": true}},
+            {}}}"#,
+            peer("desk", "").replacen("desk", "Self", 1)
+        );
+        let network = Network::parse(json.as_bytes()).unwrap();
+        assert_eq!(network.own_address.as_deref(), Some("desk.example.ts.net"));
+        assert_eq!(network.devices, []);
     }
 
     #[test]
