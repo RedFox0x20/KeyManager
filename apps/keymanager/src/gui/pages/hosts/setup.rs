@@ -3,7 +3,7 @@
 //!
 //! The host is added last, so that the configuration has only hosts that are ready.
 
-use super::install::{BothWays, Installing, Wish};
+use super::install::{BothWays, Installing, Wish, access_here, added_lines, called, short_name};
 use super::{Hosts, host_id};
 use crate::activity::record;
 use crate::gui::pages::Shared;
@@ -11,13 +11,13 @@ use crate::gui::pages::ssh_keys::SshKeys;
 use crate::gui::pages::ssh_keys::new_key::{NewKey, Request};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    buttons, callout, columns, description, diff_lines, form_dialog, item_title, labelled,
-    section_gap, sentence, text_field, working,
+    callout, card, columns, description, follow_focus, form_dialog, item_title, labelled, sentence,
+    step_buttons, text_field, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
 use crate::tailnet::{self, Entry, Key, NEEDS_INCLUDE, Plan, TAILSCALE_SSH, check_login};
-use egui::{ComboBox, Ui};
+use egui::{ComboBox, ScrollArea, Ui};
 use km_platform::paths::Paths;
 use km_ssh::store::KeyEntry;
 use km_ssh::tailscale::Device;
@@ -29,18 +29,32 @@ const NOT_SAVED: &str = "Nothing is written to your SSH configuration. OpenSSH t
 const CHANGED: &str = "Your SSH configuration has changed in the meantime. Check the new preview, \
     then save again.";
 /// What to do if the key could not be installed.
-const NOT_ADDED: &str = "The host was not added. Try again, or add it without \u{201c}Install the \
-    key there\u{201d}.";
+const NOT_ADDED: &str = "The host was not added. Try again, or choose \u{201c}No key\u{201d} to add \
+    only the host.";
 
 /// Width of the form with two columns, and with one, which is as wide as the
 /// widest field.
 const WIDE: f32 = 860.0;
 const NARROW: f32 = 480.0;
 
+/// The two halves of the form. In a narrow window, each has a tab of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Ours,
+    Theirs,
+}
+
+/// What the user did with the buttons at the end.
+#[derive(Default)]
+struct Pressed {
+    cancel: bool,
+    go: bool,
+}
+
 /// The key to log in with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KeyChoice {
-    /// Leaves the choice to OpenSSH.
+    /// Installs none, and leaves the choice to OpenSSH.
     Any,
     New,
     Existing(String),
@@ -88,8 +102,6 @@ struct Finished {
     result: Result<Option<String>, String>,
 }
 
-// Each one is a checkbox or a wish of the page, and every combination is valid.
-#[expect(clippy::struct_excessive_bools, reason = "independent choices")]
 pub(super) struct Setup {
     /// The device in the Tailscale network, unless the user types an address.
     device: Option<Device>,
@@ -99,8 +111,13 @@ pub(super) struct Setup {
     new_key: Option<NewKey>,
     /// Whether to choose a key once the existing ones are known.
     awaits_key: bool,
-    install: bool,
-    /// Whether the host may log in here too.
+    /// The key with which the user came here.
+    brought: Option<String>,
+    /// What is shown if only one half fits.
+    side: Side,
+    /// Height of what stays below the two halves, as it was drawn last.
+    end_height: f32,
+    /// The key of the host, which may log in here too.
     both_ways: BothWays,
     /// Whether to add the host to the configuration.
     save: bool,
@@ -123,7 +140,14 @@ fn describe(error: &anyhow::Error) -> String {
 }
 
 impl Setup {
-    pub(super) fn new(device: Option<Device>, paths: &Paths) -> Self {
+    /// `device` comes with the address of this computer in the same network. `brought` is the
+    /// key that the user wants to install. Otherwise, a new one is offered.
+    pub(super) fn new(
+        device: Option<(Device, Option<&str>)>,
+        brought: Option<String>,
+        paths: &Paths,
+    ) -> Self {
+        let (device, here) = device.unzip();
         let has_tailscale_ssh = device.as_ref().is_some_and(|d| d.has_tailscale_ssh);
         let of_device = |get: fn(&Device) -> &String| device.as_ref().map(get).cloned();
         let mut setup = Self {
@@ -135,8 +159,10 @@ impl Setup {
             key: KeyChoice::Any,
             new_key: None,
             awaits_key: !has_tailscale_ssh,
-            install: !has_tailscale_ssh,
-            both_ways: BothWays::default(),
+            brought,
+            side: Side::Ours,
+            end_height: 60.0,
+            both_ways: BothWays::new(true, here.flatten(), paths),
             // An entry that OpenSSH does not read yet would be of little use.
             save: !tailnet::needs_include(paths),
             is_installed: false,
@@ -176,18 +202,42 @@ impl Setup {
         self.plan = plan;
     }
 
-    /// Chooses the key of the page, or a new one if there is none.
-    fn choose_key(&mut self, preferred: &str, keys: &[KeyEntry]) {
-        let is_known = keys.iter().any(|key| key.name == preferred);
-        self.key = match keys.first() {
-            None => KeyChoice::New,
-            Some(_) if is_known => KeyChoice::Existing(preferred.to_owned()),
-            Some(first) => KeyChoice::Existing(first.name.clone()),
-        };
+    /// Chooses a new key, unless the user came with one.
+    fn choose_key(&mut self, keys: &[KeyEntry]) {
+        let brought = self.brought.take();
+        let known = brought.filter(|name| keys.iter().any(|key| key.name == *name));
+        self.key = known.map_or(KeyChoice::New, KeyChoice::Existing);
     }
 
     fn installs(&self) -> bool {
-        self.install && self.key != KeyChoice::Any
+        self.key != KeyChoice::Any && !self.has_tailscale_ssh()
+    }
+
+    /// The name of the host, as far as the user has entered it.
+    fn host(&self) -> &str {
+        let name = self.input.name.trim();
+        if name.is_empty() {
+            self.input.address.trim()
+        } else {
+            name
+        }
+    }
+
+    /// Names a new key after the host.
+    fn suggest_name(&mut self, keys: &[KeyEntry]) {
+        let host = short_name(self.host()).to_owned();
+        if let Some(key) = &mut self.new_key {
+            key.suggest_for(&host, keys);
+        }
+    }
+
+    /// Name of the key that is installed there.
+    fn key_name(&self) -> &str {
+        match &self.key {
+            KeyChoice::Any => "",
+            KeyChoice::New => self.new_key.as_ref().map_or("", NewKey::name),
+            KeyChoice::Existing(name) => name,
+        }
     }
 
     /// Whether the next step is to install the key.
@@ -195,11 +245,16 @@ impl Setup {
         self.installs() && !self.is_installed
     }
 
-    /// Why a new key cannot be created yet, here or on the host.
-    fn key_problem(&self) -> Option<String> {
+    /// Why a new key cannot be created here yet.
+    fn our_problem(&self) -> Option<String> {
         let key = self.new_key.as_ref();
         key.filter(|_| self.key == KeyChoice::New)
             .and_then(NewKey::problem)
+    }
+
+    /// The same, here or on the host.
+    fn key_problem(&self) -> Option<String> {
+        self.our_problem()
             .or_else(|| self.both_ways.problem().filter(|_| self.has_to_install()))
     }
 
@@ -316,7 +371,7 @@ impl Hosts {
         {
             setup.awaits_key = false;
             if let Ok(keys) = keys {
-                setup.choose_key(&self.key, keys);
+                setup.choose_key(keys);
                 setup.offer_new_key(shared, keys);
             }
             setup.update(&shared.paths);
@@ -329,23 +384,25 @@ impl Hosts {
         } else {
             NARROW
         };
-        let (dismissed, (cancel, go)) = form_dialog(ui.ctx(), "host-setup", width, |ui| {
+        let (dismissed, pressed) = form_dialog(ui.ctx(), "host-setup", width, |ui| {
             if let Some(installing) = &mut setup.installing {
-                return (installing.show(ui), false);
+                let cancel = installing.show(ui);
+                return Pressed { cancel, go: false };
             }
-            let form = |ui: &mut Ui| form(ui, setup, shared, keys);
+            let form = |ui: &mut Ui| form(ui, setup, shared, keys, is_wide);
             ui.add_enabled_ui(!is_working, form).inner
         });
+        let cancel = pressed.cancel || dismissed;
         if let Some(installing) = &setup.installing {
-            if cancel || dismissed && installing.can_stop() {
+            if pressed.cancel || dismissed && installing.can_stop() {
                 setup.installing = None;
                 setup.update(&shared.paths);
             }
         } else if is_working {
             // The work would go on without the form, and then ask questions.
-        } else if cancel || dismissed {
+        } else if cancel {
             self.setup = None;
-        } else if go {
+        } else if pressed.go {
             setup.start(ui, &shared.paths);
         }
     }
@@ -470,18 +527,20 @@ impl Setup {
     /// Prepares the fields for a new key, if one is chosen.
     fn offer_new_key(&mut self, shared: &Shared, keys: &[KeyEntry]) {
         if self.key == KeyChoice::New && self.new_key.is_none() {
-            self.new_key = Some(NewKey::new(&shared.settings.defaults, keys));
+            self.new_key = Some(NewKey::for_host(&shared.settings.defaults, keys));
+            self.suggest_name(keys);
         }
     }
 }
 
-/// Draws the form. Returns whether to cancel and whether to go on.
+/// Draws the form, with our key on the left and the one of the host on the right.
 fn form(
     ui: &mut Ui,
     setup: &mut Setup,
     shared: &Shared,
     keys: Option<Result<&[KeyEntry], &str>>,
-) -> (bool, bool) {
+    is_wide: bool,
+) -> Pressed {
     if let Some(device) = &setup.device {
         ui.heading(format!("Set up {}", printable(&device.name)));
         description(ui, &device.address);
@@ -491,75 +550,165 @@ fn form(
     } else {
         ui.heading("Add a host");
     }
+    let has_tabs = !is_wide && setup.installs();
+    if !has_tabs {
+        setup.side = Side::Ours;
+    } else if setup.is_installed {
+        // Only the configuration here is left to do.
+        setup.side = Side::Ours;
+    } else {
+        tabs(ui, setup);
+    }
+    let known = keys.and_then(Result::ok).unwrap_or_default();
     let is_open = !setup.is_installed;
     let mut changed = false;
-    columns(ui, 2, 380.0, |ui, index| {
-        if index == 0 {
-            // After that, the key would be on another host than the one in the form.
-            let fields = ui.add_enabled_ui(is_open, |ui| {
-                let changed = login_fields(ui, setup);
-                let changed = key_fields(ui, setup, shared, keys) || changed;
-                installation_fields(ui, setup);
-                changed
-            });
-            changed |= fields.inner;
-            return;
-        }
-        ui.add_enabled(
-            is_open,
-            egui::Checkbox::new(&mut setup.save, "Add it to your SSH configuration"),
-        );
-        if setup.save {
-            let (label, hint) = ("Name in the configuration", "same as the address");
-            changed |= text_field(ui, label, &mut setup.input.name, hint).changed();
-        }
+    if !has_tabs || setup.side == Side::Ours {
+        // After the installation, the key would be on another host than the one in the form.
+        changed |= login_fields(ui, setup, is_open);
         if changed {
-            setup.error = None;
-            setup.update(&shared.paths);
+            setup.suggest_name(known);
         }
-        section_gap(ui);
-        if setup.work.is_some() {
-            working(ui, "Setting up the host");
-        } else {
-            show_outcome(ui, setup);
-        }
+    }
+    let count = if is_wide && setup.installs() { 2 } else { 1 };
+    // The buttons stay in sight, however low the window is.
+    let used = ui.cursor().top() - ui.min_rect().top();
+    let space = ui.ctx().content_rect().height() - used - setup.end_height - 44.0;
+    let area = ScrollArea::vertical().max_height(space.max(160.0));
+    area.min_scrolled_height(160.0).show(ui, |ui| {
+        columns(ui, count, 380.0, |ui, index| {
+            if index == 1 || (has_tabs && setup.side == Side::Theirs) {
+                their_side(ui, setup, is_open);
+            } else {
+                changed |= our_side(ui, setup, shared, keys, is_open);
+            }
+        });
+        follow_focus(ui);
     });
-    if let Some(error) = &setup.error {
-        callout(ui, Tone::Error, error);
+    let start = ui.cursor().top();
+    let pressed = end(ui, setup, has_tabs, changed, &shared.paths);
+    setup.end_height = ui.cursor().top() - start;
+    pressed
+}
+
+/// What stays below the two halves: problems and the buttons.
+fn end(ui: &mut Ui, setup: &mut Setup, has_tabs: bool, changed: bool, paths: &Paths) -> Pressed {
+    if changed {
+        setup.error = None;
+        setup.update(paths);
+    }
+    if setup.work.is_some() {
+        working(ui, "Setting up the host");
+    } else {
+        show_problems(ui, setup);
+    }
+    if has_tabs && setup.side == Side::Ours && !setup.is_installed {
+        // What is missing here is shown above.
+        let is_done = !setup.awaits_key && setup.login.is_ok() && setup.our_problem().is_none();
+        let (cancel, _, go) = step_buttons(ui, false, "Continue", is_done);
+        if go {
+            setup.side = Side::Theirs;
+        }
+        return Pressed { cancel, go: false };
     }
     let label = if setup.has_to_install() {
         "Set up"
     } else {
         "Save"
     };
-    buttons(ui, label, setup.is_ready())
+    let has_back = setup.side == Side::Theirs;
+    let (cancel, back, go) = step_buttons(ui, has_back, label, setup.is_ready());
+    if back {
+        setup.side = Side::Ours;
+    }
+    Pressed { cancel, go }
 }
 
-/// What to do with the key on the host.
-fn installation_fields(ui: &mut Ui, setup: &mut Setup) {
-    if setup.key != KeyChoice::Any && !setup.has_tailscale_ssh() {
-        ui.checkbox(&mut setup.install, "Install the key there")
-            .on_hover_text("You may have to enter the password of the server once");
-        if setup.install {
-            setup.both_ways.show(ui, setup.input.address.trim());
+/// Lets the user switch between the two halves.
+fn tabs(ui: &mut Ui, setup: &mut Setup) {
+    let theirs = format!("Key of {}", called(setup.host()));
+    ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(&mut setup.side, Side::Ours, "Your key");
+        ui.selectable_value(&mut setup.side, Side::Theirs, theirs);
+    });
+}
+
+/// Our key, and what changes on this computer. Returns whether something changed that the
+/// configuration contains.
+fn our_side(
+    ui: &mut Ui,
+    setup: &mut Setup,
+    shared: &Shared,
+    keys: Option<Result<&[KeyEntry], &str>>,
+    is_open: bool,
+) -> bool {
+    card(ui, "Your key", |ui| {
+        let host = called(setup.host());
+        description(ui, format!("Logs you in to {host}."));
+        let fields = ui.add_enabled_ui(is_open, |ui| key_fields(ui, setup, shared, keys));
+        ui.add_space(8.0);
+        item_title(ui, "Changes on this computer");
+        ui.checkbox(
+            &mut setup.save,
+            format!("Add {host} to your SSH configuration"),
+        );
+        if !setup.save {
+            description(ui, NOT_SAVED);
+        } else if let Ok(plan) = &setup.plan {
+            let (old, new) = (plan.file.text(), &plan.text);
+            let diff = similar::TextDiff::from_lines(old, new);
+            let added = diff
+                .iter_all_changes()
+                .filter(|change| change.tag() == similar::ChangeTag::Insert)
+                .map(|change| change.value().trim_end());
+            let file = plan.file.path();
+            let file = match file.strip_prefix(shared.paths.home()) {
+                Ok(rest) => format!("~/{}", rest.display()),
+                Err(_) => file.display().to_string(),
+            };
+            added_lines(ui, &file, added.filter(|line| !line.is_empty()));
+            if plan.needs_include {
+                callout(ui, Tone::Warning, NEEDS_INCLUDE);
+            }
         }
-    }
+        if setup.has_to_install() && setup.both_ways.is_on {
+            access_here(ui, &host);
+        }
+        fields.inner
+    })
+}
+
+/// The key of the host, and what changes there.
+fn their_side(ui: &mut Ui, setup: &mut Setup, is_open: bool) {
+    let host = setup.host().to_owned();
+    card(ui, &format!("Key of {}", called(&host)), |ui| {
+        let called = called(&host);
+        description(ui, format!("Created on {called}, and never leaves it."));
+        ui.add_enabled_ui(is_open, |ui| setup.both_ways.show(ui, &host));
+        ui.add_space(8.0);
+        setup.both_ways.changes(ui, &host, setup.key_name());
+    });
 }
 
 /// Returns whether something changed.
-fn login_fields(ui: &mut Ui, setup: &mut Setup) -> bool {
+fn login_fields(ui: &mut Ui, setup: &mut Setup, is_open: bool) -> bool {
+    let is_typed = setup.device.is_none();
     let input = &mut setup.input;
     let mut changed = false;
-    if setup.device.is_none() {
-        let hint = "server.example.org";
-        changed |= text_field(ui, "Address", &mut input.address, hint).changed();
-    }
-    columns(ui, 2, 160.0, |ui, index| {
-        changed |= if index == 0 {
-            text_field(ui, "User name there", &mut input.user, "same as here").changed()
-        } else {
-            text_field(ui, "Port", &mut input.port, "22").changed()
+    columns(ui, 3 + usize::from(is_typed), 160.0, |ui, index| {
+        // The name matters only here, so it can change until the end.
+        let index = index + usize::from(!is_typed);
+        let (label, text, hint) = match index {
+            0 => ("Address", &mut input.address, "server.example.org"),
+            1 => ("User name there", &mut input.user, "same as here"),
+            2 => ("Port", &mut input.port, "22"),
+            _ => (
+                "Name in the configuration",
+                &mut input.name,
+                "same as the address",
+            ),
         };
+        let field = |ui: &mut Ui| text_field(ui, label, text, hint).changed();
+        changed |= ui.add_enabled_ui(is_open || index == 3, field).inner;
     });
     changed
 }
@@ -573,8 +722,36 @@ fn key_fields(
     keys: Option<Result<&[KeyEntry], &str>>,
 ) -> bool {
     let known = keys.and_then(Result::ok).unwrap_or_default();
-    let (new, any) = ("New key…", "Whatever OpenSSH finds");
-    let before = setup.key.clone();
+    let (before, name) = (setup.key.clone(), setup.key_name().to_owned());
+    let count = 1 + usize::from(setup.key == KeyChoice::New);
+    columns(ui, count, 160.0, |ui, index| {
+        if index == 0 {
+            key_choice(ui, setup, known);
+        } else if let Some(key) = &mut setup.new_key {
+            key.name_field(ui);
+        }
+    });
+    if let Some(Err(error)) = keys {
+        callout(ui, Tone::Error, error);
+    }
+    if setup.key != before {
+        // The user was faster than the list.
+        setup.awaits_key = false;
+        setup.offer_new_key(shared, known);
+    }
+    if setup.key == KeyChoice::New
+        && let Some(key) = &mut setup.new_key
+    {
+        key.show_short(ui);
+        if let Some(problem) = key.problem() {
+            callout(ui, Tone::Warning, &problem);
+        }
+    }
+    setup.key != before || setup.key_name() != name
+}
+
+fn key_choice(ui: &mut Ui, setup: &mut Setup, known: &[KeyEntry]) {
+    let (new, any) = ("New key", "No key");
     labelled(ui, "Key", |ui| {
         let chosen = match &setup.key {
             _ if setup.awaits_key => "Looking for keys",
@@ -584,76 +761,36 @@ fn key_fields(
         };
         ComboBox::from_id_salt("setup-key")
             .selected_text(chosen.to_owned())
-            .width(220.0)
+            .width(ui.available_width().min(220.0))
+            .truncate()
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut setup.key, KeyChoice::New, new);
-                ui.selectable_value(&mut setup.key, KeyChoice::Any, any);
                 for key in known {
                     let choice = KeyChoice::Existing(key.name.clone());
                     ui.selectable_value(&mut setup.key, choice, &key.name);
                 }
+                ui.selectable_value(&mut setup.key, KeyChoice::Any, any)
+                    .on_hover_text("Adds only the host to your SSH configuration");
             })
             .response
     });
-    if let Some(Err(error)) = keys {
-        callout(ui, Tone::Error, error);
-    }
-    let mut changed = setup.key != before;
-    if changed {
-        // The user was faster than the list.
-        setup.awaits_key = false;
-        setup.offer_new_key(shared, known);
-    }
-    if setup.key == KeyChoice::New
-        && let Some(key) = &mut setup.new_key
-    {
-        let name = key.name().to_owned();
-        ui.indent("new-key", |ui| key.show_short(ui));
-        changed |= key.name() != name;
-    }
-    changed
 }
 
-/// Tells what is wrong with the input, or what will happen.
-fn show_outcome(ui: &mut Ui, setup: &Setup) {
+/// Tells what is wrong with the input, apart from the keys.
+fn show_problems(ui: &mut Ui, setup: &Setup) {
     if setup.is_installed {
         ui.label("The key is installed there. The host still has to be added.");
     }
     if setup.input.address.trim().is_empty() {
         description(ui, "Enter the address of the host.");
-        return;
-    }
-    if let Err(problem) = &setup.login {
+    } else if let Err(problem) = &setup.login {
         callout(ui, Tone::Warning, problem);
-        return;
+    } else if setup.our_problem().is_some() {
+        // It is beside the field.
+    } else if let (true, Err(problem)) = (setup.save, &setup.plan) {
+        callout(ui, Tone::Warning, problem);
     }
-    if let Some(problem) = setup.key_problem() {
-        description(ui, problem);
-    }
-    if !setup.save {
-        description(ui, NOT_SAVED);
-        return;
-    }
-    match &setup.plan {
-        Err(problem) => callout(ui, Tone::Warning, problem),
-        Ok(plan) => {
-            item_title(ui, "Change to your SSH configuration");
-            let path = plan.file.path().display();
-            description(
-                ui,
-                if setup.has_to_install() {
-                    format!("Added to {path} once the key is installed, after a backup.")
-                } else {
-                    format!("Added to {path}, after a backup.")
-                },
-            );
-            ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                diff_lines(ui, plan.file.text(), &plan.text);
-            });
-            if plan.needs_include {
-                callout(ui, Tone::Warning, NEEDS_INCLUDE);
-            }
-        }
+    if let Some(error) = &setup.error {
+        callout(ui, Tone::Error, error);
     }
 }

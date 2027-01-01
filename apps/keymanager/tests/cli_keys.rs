@@ -1394,11 +1394,12 @@ fn window_sets_up_both_ways_without_a_terminal() {
         &home,
         &[
             "click:Both ways",
-            "click:File name of the host's own key",
+            "click:File name there",
+            "key:Ctrl+A",
             "type:back",
-            "click:Passphrase for the host's key",
+            "click:Passphrase there",
             "type:battery staple",
-            "click:Repeat the passphrase for the host's key",
+            "click:Repeat passphrase there",
             "type:battery staple",
             "click:Set up both ways",
             "click:Close",
@@ -1407,6 +1408,12 @@ fn window_sets_up_both_ways_without_a_terminal() {
     let theirs = home.read("remote/.ssh/back.pub");
     assert_eq!(home.read("ssh/authorized_keys"), theirs);
     assert!(opens(&home, "remote/.ssh/back", Some("battery staple")));
+    let config = home.read("remote/.ssh/config");
+    assert!(config.starts_with("Host "), "{config}");
+    assert!(
+        config.contains("\n  IdentityFile ~/.ssh/back\n"),
+        "{config}"
+    );
 }
 
 /// Makes this a server that only the key `id` from the general part of the
@@ -1437,6 +1444,11 @@ fn window_adds_a_host_only_after_its_key_is_installed() {
         "type:127.0.0.1",
         "click:Port",
         &port,
+        "click:Name in the configuration",
+        "type:web",
+        "click:Address of this computer",
+        "key:Ctrl+A",
+        "type:desk.example.org",
         "click:Set up",
     ];
     // The session fails, although the login works.
@@ -1451,15 +1463,27 @@ fn window_adds_a_host_only_after_its_key_is_installed() {
     let change =
         format!("grep -q other '{file}' || printf '\\nHost other\\n' >>'{file}'\n{session}");
     home.write("session", &change);
-    let steps = [&add[..], &["click:Save"]].concat();
-    on_page_of_hosts(&home, &steps);
+    // The key of the first attempt is still there.
+    let again = ["click:Save", "click:Close"];
+    on_page_of_hosts(&home, &[&add[..], &again].concat());
     let now = home.read("ssh/config");
     assert!(now.contains("Host other\n"), "{now}");
+    assert!(now.contains("Host web\n  HostName 127.0.0.1\n"), "{now}");
+    assert!(now.contains("ssh/id_web_2\n"), "{now}");
     assert!(
-        now.contains("Host 127.0.0.1\n  HostName 127.0.0.1\n"),
-        "{now}"
+        home.read(LIST)
+            .contains(home.ok("ssh export id_web_2").trim())
     );
-    assert!(home.read(LIST).contains(home.ok("ssh export admin").trim()));
+    let theirs = home.read("remote/.ssh/config");
+    assert!(
+        theirs.contains("\n  HostName desk.example.org\n"),
+        "{theirs}"
+    );
+    let name = theirs.trim().rsplit_once("~/.ssh/").unwrap().1;
+    assert_eq!(
+        home.read("ssh/authorized_keys"),
+        home.read(&format!("remote/.ssh/{name}.pub"))
+    );
 }
 
 #[test]

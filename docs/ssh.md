@@ -33,10 +33,18 @@ Keys in an older format, such as `BEGIN RSA PRIVATE KEY`, work with a warning.
 *Hosts* lists the servers in your SSH configuration. You can open a session in your
 terminal, test the login, and install a key.
 
-*Add host* sets up a server for the first time. Enter its address, choose a key or create a
-[new one](#keys) in the same form, and decide
-whether to install the key there, to set up [both ways](#both-ways), and to add the server to
-your SSH configuration. None of these needs an entry in the configuration beforehand. On the
+*Add host* sets up a server for the first time, usually in both directions. Enter its address. Below
+are two keys, side by side or, in a narrow window, one after the other:
+
+- **Your key** logs you in there. A new one is offered, named after the server, such as `id_web`. You
+  can also choose one that you have. *No key* only adds the server to your SSH configuration.
+- **The key of the server** logs it in to this computer, see [Both ways](#both-ways). It is named after
+  this computer. Turn off *Let … log in to this computer* if you do not want that.
+
+If you leave the passphrase of a key empty, the key has none, and whoever gets its file can use it.
+Below each key, you see which lines are added to which files, here and on the server.
+
+The server needs no entry in the configuration beforehand. On the
 command line, use the address, and `--port` if it is not the usual one:
 
     keymanager ssh host deploy-key me@server.example.org --port 2222 --key id_work --both-ways
@@ -46,7 +54,7 @@ OpenSSH gets the password for this one login, and it is not stored. The server i
 your SSH configuration only after the installation has worked. If it fails, or you refuse a question,
 nothing is added and you can try again. On Windows, the questions appear in small windows of their own.
 To add a server without a key, for example
-because its administrator has to install it, turn off *Install the key there*.
+because its administrator has to install it, choose *No key*.
 
 A server that is not added to the configuration does not appear in the list later.
 
@@ -151,7 +159,12 @@ also log in to this computer. For a new host, choose it in the form of *Add host
 - In scripts, `--remote-passphrase-file` reads the passphrase from a file. Without a terminal or
   with `--batch`, nobody is asked, and a new key has no passphrase unless you name such a file.
 - A key that exists on the host keeps its passphrase. To change it, run `ssh-keygen -p` there.
-- OpenSSH tries only keys with usual names by itself. With another name, log in from the host
+- The window also adds this computer to `~/.ssh/config` on the host, so that `ssh NAME` is enough
+  there. Check *Address of this computer*: it is the name of this computer, or its address in your
+  Tailscale network, and the host has to reach it. Empty means that nothing is added. The old file is
+  copied to `~/.ssh/backups` there. An entry that exists, and a file that another program manages,
+  stay as they are.
+- OpenSSH tries only keys with usual names by itself. Without such an entry, log in from the host
   with `ssh -i ~/.ssh/NAME`, or add `IdentityFile ~/.ssh/NAME` to the configuration there.
 - The public key goes into `~/.ssh/authorized_keys` here, if the SSH server reads that file.
   Otherwise, see [below](#keys-managed-by-nixos-or-an-administrator).

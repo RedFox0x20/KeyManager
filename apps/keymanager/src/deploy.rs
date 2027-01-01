@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use km_core::settings::Settings;
 use km_platform::paths::Paths;
 use km_platform::tools::POST_QUANTUM_SSH_KEY;
+use km_ssh::host_config::{Added, Here};
 use km_ssh::login::Login;
 use km_ssh::session::Client;
 use km_ssh::store::{KeyEntry, KeyStore};
@@ -57,6 +58,9 @@ pub struct Deployment<'a> {
     pub both_ways: bool,
     /// File name of the key on the host for that, if the user chose one.
     pub remote_name: Option<&'a str>,
+    /// What to add to the SSH configuration on the host for logging in here, if the user
+    /// wants that.
+    pub here: Option<&'a Here>,
 }
 
 /// What both ways mean for this computer. The user has to agree to it.
@@ -110,6 +114,7 @@ impl Deployment<'_> {
             guide.step(&format!("Looking for the key of {host}"));
             let key = self.key_of_host(login, guide)?;
             deployed.is_complete &= self.let_in(&key, guide)?;
+            self.configure(login, &key, guide);
         }
         Ok(deployed)
     }
@@ -182,6 +187,37 @@ impl Deployment<'_> {
             "Created the key ~/.ssh/{} on {host}, {protection}.",
             key.name
         ));
+        Ok(key)
+    }
+
+    /// Makes the host use its key for this computer. If that is not possible, the user
+    /// hears what to do there, as both keys work without it.
+    fn configure(&self, login: &Login, key: &HostKey, guide: &dyn Guide) {
+        let host = &printable(self.host);
+        if let Some(here) = self.here {
+            guide.step(&format!(
+                "Adding this computer to the configuration on {host}"
+            ));
+            let name = &here.name;
+            match login.add_to_config(here, &key.name) {
+                Ok(Added::Yes) => {
+                    guide.tell(&format!(
+                        "Added {name} to ~/.ssh/config on {host}. To log in here from there, use: \
+                         ssh {name}"
+                    ));
+                    return;
+                }
+                Ok(Added::Exists) => guide.tell(&format!(
+                    "warning: ~/.ssh/config on {host} has an entry named {name} already. It stays \
+                     as it is."
+                )),
+                Ok(Added::Managed) => guide.tell(&format!(
+                    "warning: another program manages ~/.ssh/config on {host}, so {name} was not \
+                     added there."
+                )),
+                Err(error) => guide.tell(&format!("warning: {name} was not added. {error}")),
+            }
+        }
         if !key.has_usual_name() {
             guide.tell(&format!(
                 "OpenSSH on {host} does not try this key by itself. Use it there with ssh -i \
@@ -190,7 +226,6 @@ impl Deployment<'_> {
                 key.name
             ));
         }
-        Ok(key)
     }
 
     /// Allows the host to log in to this computer with its key. Returns false if the user

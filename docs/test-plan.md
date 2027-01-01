@@ -101,7 +101,8 @@ there `me`.
 3. Create a key with other software, `ssh-keygen -t ed25519 -f other -N ""`, and import it with
    *Browse*, as `id_other`. It is in the list, with the note *No passphrase*.
 4. On the page *Hosts*, choose *Add host*. Enter the address of the server, your user name there and
-   the key `id_test`. As *Name in the configuration*, enter `testserver`, and press *Set up*. The
+   the key `id_test`. As *Name in the configuration*, enter `testserver`. Turn off *Let testserver log in
+   to this computer*, and press *Set up*. The
    window asks whether this is the right server. No terminal opens. On Windows, a small window asks
    instead. Press *Refuse*. The form is back, and `testserver` is not in the list. Press *Set up* again.
 5. Compare the fingerprint with the one that `ssh-keygen -lf` shows on the server for its key in
@@ -114,9 +115,10 @@ there `me`.
 8. `ssh -F ssh/config testserver` in your terminal logs in too.
 9. Look into your own `~/.ssh/known_hosts`. The server is not in it.
 10. **Test account:** turn on the SSH server of this computer, and choose *Both ways* for
-    `testserver`. The form warns you, and asks for the name and the passphrase of the key on the server.
-    Choose no passphrase, and press *Set up both ways*. Afterwards, `ssh` on the server logs in
-    to this computer without a password. For this step, leave out the variables of
+    `testserver`. The form warns you, and shows which lines both computers get. As *Address of this
+    computer*, enter one that the server reaches. Leave the passphrases empty, and press *Set up both
+    ways*. Afterwards, `ssh` on the server, with the name from the form, logs in to this computer
+    without a password. For this step, leave out the variables of
     [Prepare](#prepare), as the SSH server of the system does not know them.
 11. Choose *Manage keys* for `testserver`. Your key and the one of the server are listed. Select the
     one of the server, leave *Also delete* off, and remove it. The server can no longer log in to this

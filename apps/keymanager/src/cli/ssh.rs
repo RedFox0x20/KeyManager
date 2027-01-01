@@ -911,6 +911,7 @@ fn deploy(
         key,
         both_ways,
         remote_name: remote.name.as_deref(),
+        here: None,
     };
     Ok(deployment.run(&login, &guide)?.is_complete)
 }

@@ -91,6 +91,8 @@ fn system(os: &str) -> String {
 
 pub(super) struct Listed {
     pub(super) rows: Vec<Row>,
+    /// Where the devices reach this computer.
+    own_address: Option<String>,
     is_direct: bool,
 }
 
@@ -116,6 +118,7 @@ fn load(tailscale: &Tailscale, paths: &Paths) -> Result<Listed, String> {
     };
     Ok(Listed {
         is_direct: network.is_direct,
+        own_address: network.own_address,
         rows: network.devices.into_iter().map(row).collect(),
     })
 }
@@ -225,7 +228,7 @@ impl Hosts {
         card_actions(ui, |ui| {
             self.device_buttons(ui, row, shared);
             if row.takes_keys() {
-                self.key_buttons(ui, row.target());
+                self.key_buttons(ui, row.target(), &shared.paths);
                 self.manage_button(ui, row.target(), row.can_connect(), shared);
             }
         });
@@ -241,7 +244,14 @@ impl Hosts {
                 .on_hover_text(hint)
                 .clicked()
         {
-            self.setup = Some(Setup::new(Some(row.device.clone()), &shared.paths));
+            let listed = self
+                .tailnet
+                .listed
+                .as_ref()
+                .and_then(|list| list.as_ref().ok());
+            let here = listed.and_then(|listed| listed.own_address.as_deref());
+            let device = Some((row.device.clone(), here));
+            self.setup = Some(Setup::new(device, None, &shared.paths));
         }
     }
 }

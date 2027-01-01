@@ -6,7 +6,7 @@ use crate::gui::widgets::{
     text_field,
 };
 use crate::new_keys::{self, Choice};
-use crate::rotation::free_name;
+use crate::rotation::{free_name, numbered};
 use egui::{ComboBox, Ui};
 use km_core::algorithm::SshAlgorithm;
 use km_core::settings::Defaults;
@@ -22,14 +22,47 @@ pub struct NewKey {
     passphrase: NewPassphrase,
     /// Also create an Ed25519 key for hosts without post-quantum support.
     fallback: bool,
+    /// The name that was suggested last. The user has not changed it while it is the same.
+    suggested_name: String,
+}
+
+/// The name for a key that one computer uses for another one, with that name.
+pub fn name_for(computer: &str) -> String {
+    let letter = |c: char| match c.to_ascii_lowercase() {
+        c if c.is_ascii_alphanumeric() || ".-".contains(c) => c,
+        _ => '_',
+    };
+    format!(
+        "id_{}",
+        computer.trim().chars().map(letter).collect::<String>()
+    )
 }
 
 impl NewKey {
+    /// A key for a single host, which may go without a passphrase. [`Self::suggest_for`]
+    /// gives it a name.
+    pub fn for_host(defaults: &Defaults, existing: &[KeyEntry]) -> Self {
+        let mut key = Self::new(defaults, existing);
+        key.passphrase = NewPassphrase::optional();
+        key
+    }
+
+    /// Names the key after a host, unless the user chose a name.
+    pub fn suggest_for(&mut self, host: &str, existing: &[KeyEntry]) {
+        if self.name != self.suggested_name {
+            return;
+        }
+        self.name = numbered(name_for(host), existing);
+        self.suggested_name.clone_from(&self.name);
+    }
+
     /// Suggests an algorithm, and a name that no other key has.
     pub fn new(defaults: &Defaults, existing: &[KeyEntry]) -> Self {
         let suggested = new_keys::ssh(defaults);
+        let name = free_name(suggested.algorithm, existing);
         Self {
-            name: free_name(suggested.algorithm, existing),
+            suggested_name: name.clone(),
+            name,
             comment: String::new(),
             algorithm: suggested.algorithm,
             suggested,
@@ -65,14 +98,14 @@ impl NewKey {
         self.passphrase.show(ui);
     }
 
-    /// Draws only the fields that matter for a single host.
+    /// Draws what matters for a single host, except for the name.
     pub fn show_short(&mut self, ui: &mut Ui) {
-        self.name_field(ui);
         self.algorithm_field(ui);
-        self.passphrase.show(ui);
+        let fields = ("Passphrase", "Repeat the passphrase");
+        self.passphrase.show_fields(ui, fields);
     }
 
-    fn name_field(&mut self, ui: &mut Ui) {
+    pub fn name_field(&mut self, ui: &mut Ui) {
         text_field(ui, "File name", &mut self.name, "id_mldsa44_ed25519");
     }
 

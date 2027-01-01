@@ -60,7 +60,11 @@ pub fn mentions(paths: &Paths, key: &KeyEntry) -> Vec<String> {
 
 /// A free name for a new key, in the style of `ssh-keygen`.
 pub fn free_name(algorithm: SshAlgorithm, existing: &[KeyEntry]) -> String {
-    let base = format!("id_{}", algorithm.id().replace('-', "_"));
+    numbered(format!("id_{}", algorithm.id().replace('-', "_")), existing)
+}
+
+/// This name, with a number if a key has it already.
+pub fn numbered(base: String, existing: &[KeyEntry]) -> String {
     let taken = |name: &str| existing.iter().any(|key| key.name == name);
     std::iter::once(base.clone())
         .chain((2..=u32::MAX).map(|number| format!("{base}_{number}")))

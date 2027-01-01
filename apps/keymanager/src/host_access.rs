@@ -79,7 +79,7 @@ impl Found {
 }
 
 /// Name of the user on this computer.
-fn user_name(paths: &Paths) -> String {
+pub fn user_name(paths: &Paths) -> String {
     let variables = ["USER", "LOGNAME", "USERNAME"];
     let name = variables.iter().find_map(|name| std::env::var(name).ok());
     name.filter(|name| !name.is_empty()).unwrap_or_else(|| {

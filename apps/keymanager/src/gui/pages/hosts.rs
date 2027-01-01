@@ -30,7 +30,6 @@ use egui_phosphor::regular as icon;
 use km_platform::paths::Paths;
 use km_ssh::config::{Scope, check_host_name};
 use km_ssh::session::{Outcome, SessionError, TestReport};
-use km_ssh::store::check_new_name;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -207,7 +206,7 @@ impl Hosts {
         let request = shared.take_request(Page::Hosts);
         let is_requested = request.is_some_and(|request| {
             if request.intent == Intent::AddHost {
-                self.setup = Some(setup::Setup::new(None, &shared.paths));
+                self.setup = Some(setup::Setup::new(None, self.brought_key(), &shared.paths));
                 return false;
             }
             true
@@ -228,6 +227,11 @@ impl Hosts {
         host_key::dialog(ui, &mut self.dialogs, shared);
         remove::dialog(ui, &mut self.removals, shared);
         access::dialog(ui, &mut self.access, shared);
+    }
+
+    /// The key with which the user came here to install it.
+    fn brought_key(&self) -> Option<String> {
+        self.wants_host.then(|| self.key.clone())
     }
 
     /// Finds out which keys there are, and keeps the choice valid.
@@ -252,7 +256,7 @@ impl Hosts {
     fn toolbar(&mut self, ui: &mut Ui, shared: &mut Shared) {
         ui.horizontal_wrapped(|ui| {
             if primary_button(ui, format!("{}  Add host", icon::PLUS), true) {
-                self.setup = Some(setup::Setup::new(None, &shared.paths));
+                self.setup = Some(setup::Setup::new(None, self.brought_key(), &shared.paths));
             }
             if ui
                 .button(format!("{}  Edit hosts", icon::PENCIL_SIMPLE))
@@ -405,7 +409,7 @@ impl Hosts {
         }
         card_actions(ui, |ui| {
             self.connect_buttons(ui, &row.name, true, shared);
-            self.key_buttons(ui, &row.name);
+            self.key_buttons(ui, &row.name, &shared.paths);
             self.manage_button(ui, &row.name, true, shared);
             if !row.missing_keys.is_empty() {
                 self.remove_button(ui, row);
@@ -440,7 +444,7 @@ impl Hosts {
     }
 
     /// Buttons that open the dialog to install a key on a host.
-    fn key_buttons(&mut self, ui: &mut Ui, host: &str) {
+    fn key_buttons(&mut self, ui: &mut Ui, host: &str, paths: &Paths) {
         if !matches!(&self.keys, Some(Ok(names)) if !names.is_empty()) {
             return;
         }
@@ -457,7 +461,7 @@ impl Hosts {
         if install || both_ways {
             self.wants_host = false;
             // The user may have come here with a key.
-            self.install = Some(install::Install::new(host, &self.key, both_ways));
+            self.install = Some(install::Install::new(host, &self.key, both_ways, paths));
         }
     }
 
@@ -497,7 +501,7 @@ impl Hosts {
             }
             return;
         }
-        ui.horizontal_wrapped(|ui| self.key_buttons(ui, host));
+        ui.horizontal_wrapped(|ui| self.key_buttons(ui, host, &shared.paths));
     }
 
     fn start_test(&mut self, ui: &Ui, shared: &Shared, host: String) {
@@ -591,15 +595,6 @@ fn show_report(ui: &mut Ui, report: &TestReport, place: Place) -> bool {
 
 fn connect(shared: &mut Shared, host: &str) {
     in_terminal(shared, &["ssh", "host", "connect", "--wait-on-error", host]);
-}
-
-/// Why a key of a host cannot have this name. Empty stands for the usual name.
-fn remote_name_problem(name: &str) -> Option<String> {
-    let name = name.trim();
-    if name.is_empty() {
-        return None;
-    }
-    check_new_name(name).err().map(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -758,15 +753,6 @@ mod tests {
             .collect();
         let expected = [("web", true), ("a", false), ("b", false), ("web", false)];
         assert_eq!(removable, expected);
-    }
-
-    #[test]
-    fn name_of_the_key_on_a_host_is_checked() {
-        assert_eq!(remote_name_problem(" "), None);
-        assert_eq!(remote_name_problem("id_laptop"), None);
-        for name in ["../id", "-x", "config", "a$b"] {
-            assert!(remote_name_problem(name).is_some(), "{name}");
-        }
     }
 
     #[test]

@@ -758,9 +758,23 @@ fn diff_color(line: &str, visuals: &egui::Visuals) -> egui::Color32 {
 /// }
 /// ```
 pub fn buttons(ui: &mut Ui, label: &str, enabled: bool) -> (bool, bool) {
-    let (cancel, clicked) = delete_buttons(ui, label, enabled);
+    let (cancel, _, go) = step_buttons(ui, false, label, enabled);
+    (cancel, go)
+}
+
+/// Like [`buttons`], for a dialog with several steps. Returns whether to cancel, to go back
+/// and to go on.
+pub fn step_buttons(ui: &mut Ui, has_back: bool, label: &str, enabled: bool) -> (bool, bool, bool) {
+    ui.add_space(8.0);
+    let (cancel, back, clicked) = ui
+        .horizontal(|ui| {
+            let cancel = ui.button("Cancel").clicked();
+            let back = has_back && ui.button("Back").clicked();
+            (cancel, back, primary_button(ui, label, enabled))
+        })
+        .inner;
     let entered = Enter::presses_button(ui, enabled && ui.is_enabled());
-    (cancel, clicked || entered)
+    (cancel, back, clicked || entered)
 }
 
 /// Like [`buttons`], for what deletes something or cannot be undone. Enter does nothing
@@ -780,28 +794,44 @@ pub struct NewPassphrase {
     passphrase: SecretInput,
     repeat: SecretInput,
     unprotected: bool,
+    /// Whether empty fields mean that there is none.
+    is_optional: bool,
 }
 
 impl NewPassphrase {
-    pub fn show(&mut self, ui: &mut Ui) {
-        let fields = ("Passphrase", "Repeat the passphrase");
-        self.show_named(ui, "No passphrase (less secure)", fields);
+    /// Fields that can stay empty for a key without a passphrase.
+    pub fn optional() -> Self {
+        Self {
+            is_optional: true,
+            ..Self::default()
+        }
     }
 
-    /// The same with other names, for a form with the passphrases of two keys.
-    pub fn show_named(&mut self, ui: &mut Ui, none: &str, (first, second): (&str, &str)) {
-        ui.checkbox(&mut self.unprotected, none);
+    pub fn show(&mut self, ui: &mut Ui) {
+        ui.checkbox(&mut self.unprotected, "No passphrase (less secure)");
         if !self.unprotected {
-            self.passphrase.show(ui, first);
-            self.repeat.show(ui, second);
+            self.passphrase.show(ui, "Passphrase");
+            self.repeat.show(ui, "Repeat the passphrase");
         }
+    }
+
+    /// Only the fields, beside each other if there is space. For [`Self::optional`].
+    pub fn show_fields(&mut self, ui: &mut Ui, (first, second): (&str, &str)) {
+        columns(ui, 2, 160.0, |ui, index| {
+            if index == 0 {
+                self.passphrase.show(ui, first);
+            } else {
+                self.repeat.show(ui, second);
+            }
+        });
+        description(ui, "Leave both empty for a key without a passphrase.");
     }
 
     /// Explains why the passphrase cannot be used yet.
     pub fn problem(&self) -> Option<&'static str> {
         if self.unprotected {
             None
-        } else if self.passphrase.is_empty() {
+        } else if self.passphrase.is_empty() && !self.is_optional {
             Some("Enter a passphrase, or choose to store the key without one.")
         } else if !self.passphrase.matches(&self.repeat) {
             Some("The passphrases do not match.")
@@ -814,8 +844,9 @@ impl NewPassphrase {
     /// empty afterwards.
     pub fn take(&mut self) -> Option<SecretString> {
         self.repeat = SecretInput::default();
+        let is_none = self.unprotected || (self.is_optional && self.passphrase.is_empty());
         let passphrase = self.passphrase.take();
-        (!self.unprotected).then_some(passphrase)
+        (!is_none).then_some(passphrase)
     }
 }
 
@@ -901,6 +932,7 @@ mod tests {
                 passphrase: SecretInput::typed("secret"),
                 repeat: SecretInput::typed("secret"),
                 unprotected,
+                is_optional: false,
             };
             let taken = fields.take();
             let taken = taken.as_ref().map(ExposeSecret::expose_secret);

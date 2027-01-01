@@ -1,25 +1,29 @@
 //! Installs a key on a host in the background. The dialog that started it shows the
 //! questions of OpenSSH, such as the one for the password of the server.
 
-use super::{Hosts, remote_name_problem};
+use super::Hosts;
 use crate::cli::ssh::client;
 use crate::deploy::{Deployment, Guide, Named, both_ways_warning};
 use crate::gui::pages::Shared;
+use crate::gui::pages::ssh_keys::new_key::name_for;
 use crate::gui::questions::{Asker, Questions, Shown};
-use crate::gui::theme::Tone;
+use crate::gui::theme::{self, Tone};
 use crate::gui::widgets::{
-    NewPassphrase, buttons, callout, description, form_dialog, labelled, primary_button, sentence,
-    text_field, working,
+    NewPassphrase, buttons, callout, columns, description, form_dialog, item_title, labelled,
+    primary_button, section_gap, sentence, text_field, working,
 };
 use crate::gui::worker::Task;
+use crate::host_access::user_name;
 use crate::messages::{printable, printable_lines};
 use crate::prompt::{Prompt, asking_for_setup};
 use anyhow::{Context as _, Result};
-use egui::{ComboBox, ScrollArea, Ui};
+use egui::{ComboBox, RichText, ScrollArea, Ui};
 use km_platform::paths::Paths;
+use km_platform::process::computer_name;
+use km_ssh::host_config::Here;
 use km_ssh::login::{Commands, Login};
 use km_ssh::session::{Asking, SessionError};
-use km_ssh::store::KeyStore;
+use km_ssh::store::{KeyStore, check_new_name};
 use km_ssh::way_back::Wanted;
 use secrecy::SecretString;
 use std::sync::Arc;
@@ -29,58 +33,122 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 /// Width of the dialogs.
 const WIDTH: f32 = 520.0;
 
-/// Whether the host may log in here too, and with which key.
-#[derive(Default)]
+/// The key of the host, and whether it may log in here with it.
 pub(super) struct BothWays {
     pub is_on: bool,
-    /// File name of the key on the host. Empty for the usual one.
+    /// File name of the key on the host.
     name: String,
     passphrase: NewPassphrase,
+    /// How the host reaches this computer.
+    here: Here,
 }
 
-/// The key of the host, if it may log in here.
+/// What the user chose for the key of the host, if it may log in here.
 pub(super) struct Theirs {
-    name: Option<String>,
+    name: String,
     passphrase: Option<SecretString>,
+    /// What its SSH configuration gets, unless the user wants none of that.
+    here: Option<Here>,
+}
+
+/// The first part of a name such as `web.example.org`. Addresses stay whole.
+pub(super) fn short_name(host: &str) -> &str {
+    let host = host.trim();
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return host;
+    }
+    host.split('.').next().unwrap_or(host)
+}
+
+/// Shows lines that a file will get.
+pub(super) fn added_lines<'a>(ui: &mut Ui, file: &str, lines: impl Iterator<Item = &'a str>) {
+    description(ui, file);
+    let color = theme::tone_colors(Tone::Good, ui.visuals()).0;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for line in lines {
+            ui.label(RichText::new(format!("+ {line}")).monospace().color(color));
+        }
+    });
+}
+
+/// How a host is called in the middle of a sentence. The full name is in the lines that are
+/// added.
+pub(super) fn called(host: &str) -> String {
+    // The user name can be a part of it.
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    let host = printable(short_name(host));
+    if host.is_empty() {
+        "the host".to_owned()
+    } else {
+        host
+    }
 }
 
 impl BothWays {
+    /// `address` is where the host reaches this computer, if that is known.
+    pub fn new(is_on: bool, address: Option<&str>, paths: &Paths) -> Self {
+        let own = computer_name().unwrap_or_else(|| "computer".to_owned());
+        let name = short_name(&own).to_lowercase().replace(' ', "_");
+        Self {
+            is_on,
+            name: name_for(&name),
+            passphrase: NewPassphrase::optional(),
+            here: Here {
+                name,
+                address: address.unwrap_or(&own).to_owned(),
+                user: user_name(paths),
+            },
+        }
+    }
+
     /// Draws the fields, and says what this means.
     pub fn show(&mut self, ui: &mut Ui, host: &str) {
+        let host = called(host);
         ui.checkbox(
             &mut self.is_on,
-            "Set up both ways: also let it log in to this computer",
+            format!("Let {host} log in to this computer"),
         );
         if !self.is_on {
             return;
         }
-        let host = if host.is_empty() { "the host" } else { host };
-        callout(ui, Tone::Warning, &both_ways_warning(host));
-        ui.indent("both-ways", |ui| {
-            text_field(
-                ui,
-                "File name of the host's own key",
-                &mut self.name,
-                "the usual name",
-            );
-            if let Some(problem) = remote_name_problem(&self.name) {
-                callout(ui, Tone::Warning, &problem);
+        callout(ui, Tone::Warning, &both_ways_warning(&host));
+        columns(ui, 2, 160.0, |ui, index| {
+            if index == 0 {
+                text_field(ui, "File name there", &mut self.name, "id_computer");
+            } else {
+                let hint = "not added there";
+                let address = &mut self.here.address;
+                text_field(ui, "Address of this computer", address, hint)
+                    .on_hover_text("As the host reaches it. It goes into the configuration there.");
             }
-            let fields = (
-                "Passphrase for the host's key",
-                "Repeat the passphrase for the host's key",
-            );
-            self.passphrase.show_named(
-                ui,
-                "No passphrase for the host's key (less secure)",
-                fields,
-            );
-            description(
-                ui,
-                "The key is created on the host and stays there. If the host has one already, it \
-                 is used with the passphrase that it has.",
-            );
         });
+        let fields = ("Passphrase there", "Repeat passphrase there");
+        self.passphrase.show_fields(ui, fields);
+        if let Some(problem) = self.problem() {
+            callout(ui, Tone::Warning, &problem);
+        }
+    }
+
+    /// Shows what changes in the files of the host. `key` is the one from here.
+    pub fn changes(&self, ui: &mut Ui, host: &str, key: &str) {
+        item_title(ui, format!("Changes on {}", called(host)));
+        let line = format!("the public key of {key}");
+        added_lines(ui, "~/.ssh/authorized_keys", std::iter::once(line.as_str()));
+        if let Some(lines) = self
+            .entry()
+            .and_then(|here| here.lines(self.name.trim()).ok())
+        {
+            added_lines(ui, "~/.ssh/config", lines.lines());
+        }
+    }
+
+    fn entry(&self) -> Option<Here> {
+        let address = self.here.address.trim();
+        (self.is_on && !address.is_empty()).then(|| Here {
+            address: address.to_owned(),
+            ..self.here.clone()
+        })
     }
 
     /// Why the key of the host cannot be created yet.
@@ -88,17 +156,20 @@ impl BothWays {
         if !self.is_on {
             return None;
         }
-        remote_name_problem(&self.name).or_else(|| {
-            let problem = self.passphrase.problem()?;
-            Some(format!("The host's key: {problem}"))
-        })
+        if let Err(error) = check_new_name(self.name.trim()) {
+            return Some(error.to_string());
+        }
+        if let Some(Err(error)) = self.entry().map(|here| here.check()) {
+            return Some(sentence(&error.to_string()));
+        }
+        self.passphrase.problem().map(str::to_owned)
     }
 
     /// Hands over what was entered, and clears the passphrase.
     pub fn take(&mut self) -> Option<Theirs> {
-        let name = self.name.trim();
         self.is_on.then(|| Theirs {
-            name: (!name.is_empty()).then(|| name.to_owned()),
+            name: self.name.trim().to_owned(),
+            here: self.entry(),
             passphrase: self.passphrase.take(),
         })
     }
@@ -190,7 +261,8 @@ fn install(paths: &Paths, wish: &Wish, place: &Asking, guide: &InWindow) -> Resu
         host: &wish.host,
         key: &key,
         both_ways: theirs.is_some(),
-        remote_name: theirs.and_then(|theirs| theirs.name.as_deref()),
+        remote_name: theirs.map(|theirs| theirs.name.as_str()),
+        here: theirs.and_then(|theirs| theirs.here.as_ref()),
     };
     Ok(deployment.run(&login, guide)?.is_complete)
 }
@@ -311,14 +383,11 @@ pub(super) struct Install {
 }
 
 impl Install {
-    pub fn new(host: &str, key: &str, both_ways: bool) -> Self {
+    pub fn new(host: &str, key: &str, both_ways: bool, paths: &Paths) -> Self {
         Self {
             host: host.to_owned(),
             key: key.to_owned(),
-            both_ways: BothWays {
-                is_on: both_ways,
-                ..BothWays::default()
-            },
+            both_ways: BothWays::new(both_ways, None, paths),
             installing: None,
             error: None,
         }
@@ -340,8 +409,11 @@ impl Install {
         });
         self.both_ways.show(ui, &self.host);
         let problem = self.both_ways.problem();
-        if let Some(problem) = &problem {
-            description(ui, problem);
+        section_gap(ui);
+        self.both_ways.changes(ui, &self.host, &self.key);
+        if self.both_ways.is_on {
+            section_gap(ui);
+            changes_here(ui, &self.host);
         }
         if let Some(error) = &self.error {
             callout(ui, Tone::Error, error);
@@ -353,6 +425,17 @@ impl Install {
         };
         buttons(ui, label, problem.is_none())
     }
+}
+
+/// Shows what changes here if the host may log in.
+pub(super) fn changes_here(ui: &mut Ui, host: &str) {
+    item_title(ui, "Changes on this computer");
+    access_here(ui, host);
+}
+
+pub(super) fn access_here(ui: &mut Ui, host: &str) {
+    let line = format!("the public key of {}", called(host));
+    added_lines(ui, "~/.ssh/authorized_keys", std::iter::once(line.as_str()));
 }
 
 /// What was done, for the user to read.
@@ -446,6 +529,35 @@ impl Hosts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_of_the_host_needs_a_usable_name_and_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut theirs = BothWays::new(true, Some("desk.example.org"), &Paths::below(dir.path()));
+        assert_eq!(theirs.problem(), None);
+        for name in ["", "../x", "a\tb"] {
+            theirs.name = name.to_owned();
+            assert!(theirs.problem().is_some(), "{name}");
+        }
+        theirs.name = "id_desk".to_owned();
+        theirs.here.address = "a b".to_owned();
+        assert!(theirs.problem().is_some());
+        // Without an address, the host gets only the key.
+        theirs.here.address = String::new();
+        assert_eq!(theirs.problem(), None);
+        let taken = theirs.take().unwrap();
+        assert!(taken.here.is_none() && taken.passphrase.is_none());
+        theirs.is_on = false;
+        assert!(theirs.take().is_none());
+    }
+
+    #[test]
+    fn hosts_are_called_by_their_short_name() {
+        assert_eq!(called("me@web.example.org"), "web");
+        assert_eq!(called("192.0.2.1"), "192.0.2.1");
+        assert_eq!(called(" "), "the host");
+        assert_eq!(name_for("My Web"), "id_my_web");
+    }
 
     #[test]
     fn names_keep_their_letters_in_messages() {

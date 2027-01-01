@@ -36,12 +36,28 @@ fn chosen_key(harness: &Harness<'static, App>) -> Option<String> {
         .and_then(|node| node.value())
 }
 
-/// Adds the host only to the configuration.
-fn leave_out_the_key(harness: &mut Harness<'static, App>) {
+/// Chooses another key in the form.
+fn choose_key(harness: &mut Harness<'static, App>, name: &str) {
     harness
-        .get_by_role_and_label(egui::Role::CheckBox, "Install the key there")
+        .get_by_role_and_label(egui::Role::ComboBox, "Key")
         .click();
     harness.run_steps(3);
+    harness
+        .get_by_role_and_label(egui::Role::Button, name)
+        .click();
+    harness.run_steps(3);
+}
+
+/// Adds the host only to the configuration.
+fn leave_out_the_key(harness: &mut Harness<'static, App>) {
+    choose_key(harness, "No key");
+}
+
+fn can_press(harness: &Harness<'static, App>, label: &str) -> bool {
+    !harness
+        .get_by_role_and_label(egui::Role::Button, label)
+        .accesskit_node()
+        .is_disabled()
 }
 
 #[test]
@@ -84,9 +100,11 @@ fn device_is_added_to_the_configuration() {
 
     let set_up = "Set up";
     press(&mut harness, set_up);
-    wait_for(&mut harness, |h| chosen_key(h).as_deref() == Some("id"));
+    wait_for(&mut harness, |h| {
+        chosen_key(h).as_deref() == Some("New key")
+    });
     type_into(&mut harness, "User name there", "me");
-    assert!(shows(&harness, "also let it log in to this computer"));
+    assert!(shows(&harness, "Let web log in to this computer"));
     assert_eq!(unnamed_controls(&harness), Vec::<String>::new());
     assert!(!paths.ssh_config().exists());
     leave_out_the_key(&mut harness);
@@ -95,8 +113,8 @@ fn device_is_added_to_the_configuration() {
         shows(h, "In your SSH configuration as web")
     });
     let config = std::fs::read_to_string(paths.ssh_config()).unwrap();
-    let start = "Host web\n  HostName web.example.ts.net\n  User me\n  IdentityFile ";
-    assert!(config.starts_with(start), "{config}");
+    let start = "Host web\n  HostName web.example.ts.net\n  User me\n";
+    assert_eq!(config, start);
 
     open(&mut harness, Page::SshConfig);
     wait_for(&mut harness, |h| {
@@ -107,7 +125,7 @@ fn device_is_added_to_the_configuration() {
 /// Lets every login fail at once, without the network.
 const UNREACHABLE: &str = "ProxyCommand false\n";
 
-/// The form for a new host, in a home with a key, from which no host can be reached.
+/// The form for a new host with the key `id`, from which no host can be reached.
 fn add_host(dir: &tempfile::TempDir) -> Harness<'static, App> {
     let paths = Paths::below(dir.path());
     std::fs::create_dir_all(paths.ssh()).unwrap();
@@ -118,7 +136,10 @@ fn add_host(dir: &tempfile::TempDir) -> Harness<'static, App> {
     let mut harness = harness(dir);
     open(&mut harness, Page::Hosts);
     press(&mut harness, "Add host");
-    wait_for(&mut harness, |h| chosen_key(h).as_deref() == Some("id"));
+    wait_for(&mut harness, |h| {
+        chosen_key(h).as_deref() == Some("New key")
+    });
+    choose_key(&mut harness, "id");
     harness
 }
 
@@ -133,7 +154,7 @@ fn unknown_host_is_added_to_the_list() {
     press(&mut harness, "Save");
     wait_for(&mut harness, |h| shows(h, "new.example.org:2222"));
     let config = std::fs::read_to_string(Paths::below(dir.path()).ssh_config()).unwrap();
-    let start = "Host new.example.org\n  HostName new.example.org\n  Port 2222\n  IdentityFile ";
+    let start = "Host new.example.org\n  HostName new.example.org\n  Port 2222\n";
     assert!(config.contains(start), "{config}");
 }
 
@@ -146,7 +167,7 @@ fn host_that_cannot_be_reached_is_not_added() {
     wait_for(&mut harness, |h| shows(h, "The host was not added"));
     // The form is still there, for another attempt without the configuration.
     harness
-        .get_by_role_and_label(egui::Role::CheckBox, "Add it to your SSH configuration")
+        .get_by_role_and_label(egui::Role::CheckBox, "Add new to your SSH configuration")
         .click();
     harness.run_steps(3);
     assert!(shows(
@@ -162,32 +183,63 @@ fn host_that_cannot_be_reached_is_not_added() {
 }
 
 #[test]
-fn key_of_the_host_is_described_before_anything_starts() {
+fn both_keys_are_named_after_the_other_computer() {
     let dir = tempfile::tempdir().unwrap();
     let mut harness = add_host(&dir);
-    type_into(&mut harness, "Address", "new.example.org");
-    harness
-        .get_by_label_contains("also let it log in to this computer")
-        .click();
-    harness.run_steps(3);
-    assert!(shows(
-        &harness,
-        "account on new.example.org will be able to log in to this computer"
-    ));
+    choose_key(&mut harness, "New key");
+    type_into(&mut harness, "Address", "Web.example.org");
+    let name = |h: &Harness<'static, App>, label| h.get_by_label(label).value();
+    assert_eq!(name(&harness, "File name").as_deref(), Some("id_web"));
+    assert!(name(&harness, "File name there").unwrap().len() > 3);
+    for text in [
+        "Changes on this computer",
+        "Changes on Web",
+        "your account on Web will be able to log in to this computer",
+        "+ the public key of id_web",
+        "+ the public key of Web",
+    ] {
+        assert!(shows(&harness, text), "{text}");
+    }
     assert_eq!(unnamed_controls(&harness), Vec::<String>::new());
-    let is_ready = |h: &Harness<'static, App>| {
-        !h.get_by_role_and_label(egui::Role::Button, "Set up")
-            .accesskit_node()
-            .is_disabled()
-    };
-    assert!(!is_ready(&harness));
-    let first = "Passphrase for the host's key";
-    let second = "Repeat the passphrase for the host's key";
-    type_into(&mut harness, first, "battery staple");
-    type_into(&mut harness, second, "battery staple");
-    assert!(is_ready(&harness));
-    type_into(&mut harness, "File name of the host's own key", "../x");
-    assert!(!is_ready(&harness));
+
+    // Empty passphrases mean none, but both have to be the same.
+    assert!(can_press(&harness, "Set up"));
+    for (first, second) in [
+        ("Passphrase", "Repeat the passphrase"),
+        ("Passphrase there", "Repeat passphrase there"),
+    ] {
+        type_into(&mut harness, first, "battery staple");
+        assert!(!can_press(&harness, "Set up"));
+        type_into(&mut harness, second, "battery staple");
+        assert!(can_press(&harness, "Set up"));
+    }
+
+    // A name that the user typed stays.
+    type_into(&mut harness, "File name", "_2");
+    let typed = name(&harness, "File name");
+    type_into(&mut harness, "Name in the configuration", "other");
+    assert_eq!(name(&harness, "File name"), typed);
+    type_into(&mut harness, "File name there", "/x");
+    assert!(!can_press(&harness, "Set up"));
+}
+
+#[test]
+fn narrow_window_has_a_tab_for_each_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = add_host(&dir);
+    type_into(&mut harness, "Address", "web.example.org");
+    harness.set_size(egui::vec2(760.0, 800.0));
+    harness.run_steps(5);
+    let has = |h: &Harness<'static, App>, label| h.query_by_label(label).is_some();
+    assert!(has(&harness, "Address") && !has(&harness, "File name there"));
+    assert!(!has(&harness, "Set up"));
+    press(&mut harness, "Continue");
+    harness.run_steps(5);
+    assert!(has(&harness, "File name there") && !has(&harness, "Address"));
+    assert!(can_press(&harness, "Set up"));
+    press(&mut harness, "Back");
+    harness.run_steps(5);
+    assert!(has(&harness, "Address") && has(&harness, "Continue"));
 }
 
 /// The form for a new host in a home without keys, filled in with a passphrase
@@ -200,11 +252,10 @@ fn add_host_with_new_key(dir: &tempfile::TempDir) -> Harness<'static, App> {
     open(&mut harness, Page::Hosts);
     press(&mut harness, "Add host");
     wait_for(&mut harness, |h| {
-        chosen_key(h).as_deref() == Some("New key…")
+        chosen_key(h).as_deref() == Some("New key")
     });
     assert_eq!(unnamed_controls(&harness), Vec::<String>::new());
     type_into(&mut harness, "Address", "new.example.org");
-    assert!(shows(&harness, "Enter a passphrase"));
     type_into(&mut harness, "Passphrase", "correct horse");
     type_into(&mut harness, "Repeat the passphrase", "correct horse");
     harness
@@ -216,7 +267,7 @@ fn host_is_added_with_a_new_key() {
     let paths = Paths::below(dir.path());
     let store = km_ssh::store::KeyStore::new(paths.ssh());
     let mut harness = add_host_with_new_key(&dir);
-    let name = "id_mldsa44_ed25519";
+    let name = "id_new";
     // The preview names the key, which does not exist yet.
     let file = paths.ssh().join(name).display().to_string();
     assert!(shows(&harness, &format!("IdentityFile {file}")));
@@ -232,39 +283,32 @@ fn host_is_added_with_a_new_key() {
 
     // Another attempt uses the same key.
     assert_eq!(chosen_key(&harness).as_deref(), Some(name));
+    assert!(shows(&harness, &format!("IdentityFile {file}")));
     leave_out_the_key(&mut harness);
     press(&mut harness, "Save");
     wait_for(&mut harness, |_| config().contains("Host new.example.org"));
-    let section =
-        format!("Host new.example.org\n  HostName new.example.org\n  IdentityFile {file}\n");
-    assert!(config().contains(&section), "{}", config());
+    assert!(!config().contains("IdentityFile"), "{}", config());
     assert_eq!(store.list().unwrap().len(), 1);
 }
 
 #[test]
-fn failed_save_does_not_lead_to_a_second_key() {
+fn change_by_another_program_is_shown_before_saving() {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::below(dir.path());
-    let store = km_ssh::store::KeyStore::new(paths.ssh());
     let mut harness = add_host_with_new_key(&dir);
-    // Another program is faster, so the preview is not valid any more.
-    std::fs::create_dir_all(paths.ssh()).unwrap();
-    std::fs::write(paths.ssh_config(), "Host other\n").unwrap();
     leave_out_the_key(&mut harness);
+    // Another program is faster, so the preview is not valid any more.
+    std::fs::write(paths.ssh_config(), "Host other\n").unwrap();
     press(&mut harness, "Save");
     wait_for(&mut harness, |h| shows(h, "changed in the meantime"));
-    let name = "id_mldsa44_ed25519";
-    assert!(shows(&harness, &format!("Created {name}.")));
-    assert_eq!(chosen_key(&harness).as_deref(), Some(name));
     let config = || std::fs::read_to_string(paths.ssh_config()).unwrap();
     assert_eq!(config(), "Host other\n");
 
-    // The form moves when the message appears.
-    harness.run_steps(3);
     press(&mut harness, "Save");
     wait_for(&mut harness, |_| config().contains("Host new.example.org"));
-    assert!(config().contains(name));
-    assert_eq!(store.list().unwrap().len(), 1);
+    // Without an installation, no key is created.
+    let store = km_ssh::store::KeyStore::new(paths.ssh());
+    assert_eq!(store.list().unwrap().len(), 0);
 }
 
 #[test]
