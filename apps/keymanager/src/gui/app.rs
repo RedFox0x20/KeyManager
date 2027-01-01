@@ -505,6 +505,7 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    mod clipboard;
     mod closing;
     mod sidebar;
     mod ssh_ca;

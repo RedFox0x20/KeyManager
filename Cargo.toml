@@ -44,7 +44,7 @@ clap_complete = "4.5"
 crypto-bigint = { version = "0.7", default-features = false, features = ["alloc", "zeroize"] }
 des = "0.9"
 directories = "6"
-eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "persistence", "wayland", "x11"] }
 elliptic-curve = { version = "0.14", default-features = false, features = ["alloc", "arithmetic", "sec1"] }
 egui = { version = "0.38", features = ["serde"] }
 egui-phosphor = "0.15"

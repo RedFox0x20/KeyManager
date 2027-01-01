@@ -120,6 +120,7 @@ All changes that users can notice. The format is that of
 
 ### Fixed
 
+- Window: copying and pasting works with other programs, also pasting into password fields.
 - The agent forgets a key once its file in `~/.ssh` is deleted, also if `ssh` or `ssh-add` added
   the key. Before, you could still log in with it. `ssh delete` and *Delete* also remove the key
   from another agent that SSH uses.

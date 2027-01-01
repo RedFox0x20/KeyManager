@@ -2048,7 +2048,42 @@ SOFTWARE.
 ================================================================================
 MIT License (MIT)
 
+  form_urlencoded 1.2.3  https://github.com/servo/rust-url
+--------------------------------------------------------------------------------
+
+Copyright (c) 2013-2016 The rust-url developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
+  idna 1.1.0  https://github.com/servo/rust-url/
   percent-encoding 2.3.2  https://github.com/servo/rust-url/
+  url 2.5.9  https://github.com/servo/rust-url
 --------------------------------------------------------------------------------
 
 Copyright (c) 2013-2025 The rust-url developers
@@ -2535,6 +2570,8 @@ MIT License (MIT)
   wayland-backend 0.3.17  https://github.com/smithay/wayland-rs
   wayland-client 0.31.15  https://github.com/smithay/wayland-rs
   wayland-cursor 0.31.14  https://github.com/smithay/wayland-rs
+  wayland-protocols-experimental 20250721.0.1  https://github.com/smithay/wayland-rs
+  wayland-protocols-misc 0.3.12  https://github.com/smithay/wayland-rs
   wayland-protocols-plasma 0.3.12  https://github.com/smithay/wayland-rs
   wayland-protocols-wlr 0.3.12  https://github.com/smithay/wayland-rs
   wayland-protocols 0.32.13  https://github.com/smithay/wayland-rs
@@ -2631,6 +2668,33 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
+  quick-error 2.0.1  http://github.com/tailhook/quick-error
+--------------------------------------------------------------------------------
+
+Copyright (c) 2015 The quick-error Developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 
 ================================================================================
@@ -4046,6 +4110,33 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 
+  smithay-clipboard 0.7.3  https://github.com/smithay/smithay-clipboard
+--------------------------------------------------------------------------------
+
+Copyright (c) 2018 Lucas Timmins & Victor Berger
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
   fearless_simd 1.4.0  https://github.com/linebender/fearless_simd
   kurbo 0.13.2  https://github.com/linebender/kurbo
   peniko 0.6.1  https://github.com/linebender/peniko
@@ -4149,6 +4240,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 
   smithay-client-toolkit 0.19.2  https://github.com/smithay/client-toolkit
+  smithay-client-toolkit 0.20.0  https://github.com/smithay/client-toolkit
 --------------------------------------------------------------------------------
 
 Copyright (c) 2018 Victor Berger
@@ -4175,6 +4267,7 @@ THE SOFTWARE.
 MIT License (MIT)
 
   calloop 0.13.0  https://github.com/Smithay/calloop
+  calloop 0.14.5  https://github.com/Smithay/calloop
 --------------------------------------------------------------------------------
 
 Copyright (c) 2018 Victor Berger
@@ -5833,6 +5926,7 @@ SOFTWARE.
 MIT License (MIT)
 
   calloop-wayland-source 0.3.0  https://github.com/smithay/calloop-wayland-source
+  calloop-wayland-source 0.4.2  https://github.com/smithay/calloop-wayland-source
 --------------------------------------------------------------------------------
 
 Copyright (c) 2023 Kirill Chibisov
@@ -6547,6 +6641,39 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 
+  idna_adapter 1.2.2  https://github.com/hsivonen/idna_adapter
+--------------------------------------------------------------------------------
+
+Copyright (c) The rust-url developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
   tar 0.4.47  https://github.com/composefs/tar-rs
 --------------------------------------------------------------------------------
 
@@ -6903,6 +7030,55 @@ DEALINGS IN THE SOFTWARE.
 ================================================================================
 MIT License (MIT)
 
+  utf8_iter 1.1.0  https://github.com/hsivonen/utf8_iter
+  utf_types 1.0.0  https://github.com/hsivonen/utf_types
+--------------------------------------------------------------------------------
+
+Copyright Mozilla Foundation
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
+  fax 0.2.7  https://github.com/pdf-rs/fax
+--------------------------------------------------------------------------------
+
+Copyright © 2021 The pdf-rs contributers.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the “Software”), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
   glutin-winit 0.5.0  https://github.com/rust-windowing/glutin
 --------------------------------------------------------------------------------
 
@@ -7042,6 +7218,35 @@ MIT License (MIT)
 MIT License
 
 Copyright (c) 2017 crc-rs Developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
+  tiff 0.11.3  https://github.com/image-rs/image-tiff
+--------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2018 PistonDevelopers
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -7817,6 +8022,36 @@ SOFTWARE.
 ================================================================================
 MIT License (MIT)
 
+  zune-core 0.5.6  https://github.com/etemesi254/zune-image
+  zune-jpeg 0.5.19  https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg
+--------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) zune-image developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
   miniz_oxide 0.8.9  https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
   miniz_oxide 0.9.1  https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
 --------------------------------------------------------------------------------
@@ -7886,6 +8121,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 
   color 0.3.3  https://github.com/linebender/color
+  half 2.7.1  https://github.com/VoidStarKat/half-rs
   ident_case 1.0.1  https://github.com/TedDriggs/ident_case
   linebender_resource_handle 0.1.1  https://github.com/linebender/raw_resource_handle
 --------------------------------------------------------------------------------
@@ -8517,6 +8753,41 @@ SOFTWARE.
 ================================================================================
 MIT License (MIT)
 
+  webbrowser 1.2.8  https://github.com/amodm/webbrowser-rs
+--------------------------------------------------------------------------------
+
+The MIT License (MIT)
+
+Copyright (c) 2015-2022 Amod Malviya
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
   derive_more-impl 2.1.1  https://github.com/JelteF/derive_more
   derive_more 2.1.1  https://github.com/JelteF/derive_more
 --------------------------------------------------------------------------------
@@ -8899,6 +9170,36 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+
+================================================================================
+MIT License (MIT)
+
+  weezl 0.1.12  https://github.com/image-rs/weezl
+--------------------------------------------------------------------------------
+
+The MIT License (MIT)
+
+Copyright (c) HeroicKatora 2020
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 
 
 ================================================================================
@@ -9715,11 +10016,24 @@ authorization of the copyright holder.
 ================================================================================
 Unicode License v3 (Unicode-3.0)
 
+  icu_collections 2.4.0  https://github.com/unicode-org/icu4x
+  icu_locale_core 2.4.0  https://github.com/unicode-org/icu4x
+  icu_normalizer 2.4.0  https://github.com/unicode-org/icu4x
+  icu_normalizer_data 2.4.0  https://github.com/unicode-org/icu4x
+  icu_properties 2.4.0  https://github.com/unicode-org/icu4x
+  icu_properties_data 2.4.0  https://github.com/unicode-org/icu4x
+  icu_provider 2.4.0  https://github.com/unicode-org/icu4x
+  litemap 0.8.3  https://github.com/unicode-org/icu4x
+  potential_utf 0.1.6  https://github.com/unicode-org/icu4x
   tinystr 0.8.5  https://github.com/unicode-org/icu4x
+  writeable 0.6.4  https://github.com/unicode-org/icu4x
   yoke-derive 0.8.4  https://github.com/unicode-org/icu4x
   yoke 0.8.4  https://github.com/unicode-org/icu4x
   zerofrom-derive 0.1.8  https://github.com/unicode-org/icu4x
   zerofrom 0.1.8  https://github.com/unicode-org/icu4x
+  zerotrie 0.2.5  https://github.com/unicode-org/icu4x
+  zerovec-derive 0.11.7  https://github.com/unicode-org/icu4x
+  zerovec 0.11.9  https://github.com/unicode-org/icu4x
 --------------------------------------------------------------------------------
 
 UNICODE LICENSE V3
