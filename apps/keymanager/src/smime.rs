@@ -1171,11 +1171,12 @@ mod tests {
     #[test]
     fn nothing_is_signed_after_the_certificate_expired() {
         let (_dir, paths) = paths();
-        let end = now() + 2;
-        create(&paths, "alice", end);
-        // Another one, as a busy computer may need longer than that until here.
-        create(&paths, "bob", end + 3600);
+        // Shows that it works before. Alice's may be over by the time it is there.
+        create(&paths, "bob", now() + 3600);
         signer(&paths, "bob", None).unwrap();
+        // Long enough to create it on a busy computer.
+        let end = now() + 4;
+        create(&paths, "alice", end);
         while now() <= end {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
