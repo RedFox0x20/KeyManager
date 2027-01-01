@@ -41,6 +41,9 @@ use zeroize::Zeroizing;
 
 const ENCRYPT: &str = "Encrypt";
 const DECRYPT: &str = "Decrypt";
+/// What to know before combining a password with recipients.
+const NOT_ONLY_PASSWORD: &str = "The chosen people can open it with their keys, without the \
+    password. If everybody shall need the password, choose nobody.";
 
 enum Output {
     Text(Zeroizing<String>),
@@ -67,6 +70,12 @@ enum Need {
     /// This key, which only GnuPG has.
     Gnupg(GnupgKey),
     Password,
+}
+
+struct Found {
+    need: Need,
+    /// Whether the password of the message opens it too, or instead.
+    takes_password: bool,
 }
 
 /// Everything that an encrypted text depends on, apart from the text itself.
@@ -99,7 +108,9 @@ pub struct Encryption {
     asked: (Subject, Question),
     encrypted: Option<Zeroizing<String>>,
     sealed: Input,
-    need: Option<(Subject, Task<Result<Need, String>>)>,
+    need: Option<(Subject, Task<Result<Found, String>>)>,
+    /// Whether to open the message with its password, although a key is here.
+    prefers_password: bool,
     /// Which of several keys to try.
     candidate: usize,
     secret: SecretInput,
@@ -213,12 +224,19 @@ fn read(source: &Source) -> Result<Sealed<'_>> {
     Ok(sealed)
 }
 
-fn find_need(paths: &Paths, source: &Source) -> Result<Need> {
+fn find_need(paths: &Paths, source: &Source) -> Result<Found> {
     let sealed = read(source)?;
+    Ok(Found {
+        need: need_of(paths, &sealed)?,
+        takes_password: sealed.accepts_password(),
+    })
+}
+
+fn need_of(paths: &Paths, sealed: &Sealed<'_>) -> Result<Need> {
     let store = KeyStore::new(paths.openpgp());
     let in_agent = InAgent::find(paths);
-    let candidates = keys_for(&sealed, &store)?.into_iter().map(|entry| {
-        let place = cards::opening_card(&sealed, &store, &entry)?;
+    let candidates = keys_for(sealed, &store)?.into_iter().map(|entry| {
+        let place = cards::opening_card(sealed, &store, &entry)?;
         // Where the message does not say for whom it is, the agent is not asked.
         let named = store.public_key(&entry.info.fingerprint)?;
         let in_agent = in_agent.opening.contains(&entry.info.fingerprint)
@@ -232,7 +250,7 @@ fn find_need(paths: &Paths, source: &Source) -> Result<Need> {
     let candidates = candidates.collect::<Result<Vec<_>>>()?;
     if !candidates.is_empty() {
         Ok(Need::Key(candidates))
-    } else if let Some(key) = through_gnupg::opener(paths, &sealed)? {
+    } else if let Some(key) = through_gnupg::opener(paths, sealed)? {
         Ok(Need::Gnupg(key))
     } else if sealed.accepts_password() {
         Ok(Need::Password)
@@ -499,6 +517,9 @@ impl Encryption {
             self.repeat.show(ui, "Repeat the password");
             let text = "Readable with GnuPG 2.4 (weaker protection against guessing)";
             ui.checkbox(&mut self.for_gnupg, text);
+            if !self.recipients.is_empty() {
+                callout(ui, Tone::Info, NOT_ONLY_PASSWORD);
+            }
         }
         self.signer.with_gnupg = true;
         let ready = self.signer.show(ui, &keys, Some("Do not sign"), false);
@@ -592,12 +613,35 @@ impl Encryption {
             });
             self.need = Some((subject, task));
             self.candidate = 0;
-            // It was meant for the message before.
+            // They were meant for the message before.
             self.secret = SecretInput::default();
+            self.prefers_password = false;
         }
         if let Some((_, task)) = &mut self.need {
             task.poll();
         }
+    }
+
+    /// Lets the user choose between a key and the password if both open the message.
+    /// Returns whether to ask for the password.
+    fn password_choice(&mut self, ui: &mut Ui) -> bool {
+        let Some((_, Task::Done(Ok(found)))) = &self.need else {
+            return false;
+        };
+        if matches!(found.need, Need::Password) {
+            return true;
+        }
+        if !found.takes_password {
+            return false;
+        }
+        let text = "You have a key that opens this message, so its password is not needed.";
+        description(ui, text);
+        let text = "Use the password instead";
+        if ui.checkbox(&mut self.prefers_password, text).changed() {
+            // It was meant for the other one.
+            self.secret = SecretInput::default();
+        }
+        self.prefers_password
     }
 
     fn decrypt_card(&mut self, ui: &mut Ui, shared: &mut Shared) {
@@ -607,8 +651,18 @@ impl Encryption {
         let mut on_card = None;
         let mut needs_secret = true;
         let mut ready = false;
+        let asks_for_password = self.password_choice(ui);
         match self.need.as_ref().map(|(_, task)| task) {
-            None => {}
+            _ if asks_for_password => {
+                self.secret.show(ui, "Password of the message");
+                ready = !self.secret.is_empty();
+            }
+            // The password is asked for above.
+            None
+            | Some(Task::Done(Ok(Found {
+                need: Need::Password,
+                ..
+            }))) => {}
             Some(Task::Running(_)) => {
                 working(ui, "Reading the message");
             }
@@ -618,7 +672,10 @@ impl Encryption {
             Some(Task::Done(Err(problem))) => {
                 callout(ui, Tone::Warning, problem);
             }
-            Some(Task::Done(Ok(Need::Key(entries)))) => {
+            Some(Task::Done(Ok(Found {
+                need: Need::Key(entries),
+                ..
+            }))) => {
                 if entries.len() > 1 {
                     let text =
                         "The message does not say which key opens it. Try one after another.";
@@ -655,15 +712,14 @@ impl Encryption {
                     ready = true;
                 }
             }
-            Some(Task::Done(Ok(Need::Gnupg(key)))) => {
+            Some(Task::Done(Ok(Found {
+                need: Need::Gnupg(key),
+                ..
+            }))) => {
                 gnupg_passphrase(ui, key, &mut self.secret);
                 outdated_notes(ui, through_gnupg::outdated(key));
                 with = With::Gnupg;
                 ready = true;
-            }
-            Some(Task::Done(Ok(Need::Password))) => {
-                self.secret.show(ui, "Password of the message");
-                ready = !self.secret.is_empty();
             }
         }
         if self.sealed.is_file {
@@ -672,10 +728,6 @@ impl Encryption {
         }
         ui.horizontal(|ui| {
             if primary_button(ui, "Decrypt", ready && self.decrypting.is_none()) {
-                self.decrypted.clear();
-                self.opened = self.sealed.subject();
-                let paths = shared.paths.clone();
-                let source = self.sealed.source();
                 let is_typed = !self.secret.is_empty();
                 let secret = self.secret.take();
                 let unlock = Unlock {
@@ -683,12 +735,7 @@ impl Encryption {
                     passphrase: (needs_secret && is_typed).then_some(secret),
                     card: on_card.map(|place| self.card.take(ui.ctx(), place)),
                 };
-                let replace = self.replace_opened;
-                self.decrypting = Some(Task::action(ui.ctx(), move || {
-                    let decrypted = decrypt(&paths, &source, &with, unlock, replace)?;
-                    record(&paths, "Decrypted", &source.describe());
-                    Ok(decrypted)
-                }));
+                self.start_decrypting(ui, &shared.paths, with, unlock);
             }
             if self.decrypting.is_some() {
                 working(ui, "Decrypting");
@@ -696,6 +743,18 @@ impl Encryption {
             }
         });
         self.show_decrypted(ui);
+    }
+
+    fn start_decrypting(&mut self, ui: &Ui, paths: &Paths, with: With, unlock: Unlock) {
+        self.decrypted.clear();
+        self.opened = self.sealed.subject();
+        let (paths, source) = (paths.clone(), self.sealed.source());
+        let replace = self.replace_opened;
+        self.decrypting = Some(Task::action(ui.ctx(), move || {
+            let decrypted = decrypt(&paths, &source, &with, unlock, replace)?;
+            record(&paths, "Decrypted", &source.describe());
+            Ok(decrypted)
+        }));
     }
 
     fn show_decrypted(&mut self, ui: &mut Ui) {
@@ -721,6 +780,7 @@ impl Encryption {
 
 #[cfg(test)]
 mod tests {
+    use super::Output;
     use crate::contacts::{self, read_candidates};
     use crate::files::age_keys;
     use crate::gui::pages::testing::{open, wait};
@@ -731,6 +791,7 @@ mod tests {
     use km_core::algorithm::PgpProfile;
     use km_discovery::contacts::Trust;
     use km_files::age::Algorithm;
+    use km_pgp::message::{self, Options, Recipient};
     use km_pgp::store::KeyStore;
     use km_platform::paths::Paths;
 
@@ -764,6 +825,69 @@ mod tests {
         harness.state_mut().encryption.input.text.push('!');
         harness.run_steps(3);
         assert!(harness.state().encryption.encrypted.is_none());
+    }
+
+    /// Encrypts "hello" for these people and with a password.
+    fn with_password(paths: &Paths, recipients: &[String]) -> String {
+        let store = KeyStore::new(paths.openpgp());
+        let recipients = recipients.iter();
+        let options = Options {
+            recipients: recipients
+                .map(|id| Recipient::new(&store.public_key(id).unwrap()).unwrap())
+                .collect(),
+            passwords: vec!["right".into()],
+            armor: true,
+            ..Options::default()
+        };
+        let mut output = Vec::new();
+        message::encrypt(&options, &b"hello"[..], &mut output).unwrap();
+        String::from_utf8(output).unwrap()
+    }
+
+    #[test]
+    fn user_learns_when_a_key_opens_a_message_without_its_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let store = KeyStore::new(paths.openpgp());
+        let key = store.generate(PgpProfile::GnupgCompatible, "Me", None, None);
+        let id = key.unwrap().info.fingerprint;
+        let button = |h: &Harness<'_, Pages>| {
+            let button = h.get_by_role_and_label(egui::Role::Button, "Decrypt");
+            !button.accesskit_node().is_disabled()
+        };
+        let field = "Password of the message";
+        let choice = "Use the password instead";
+
+        // Only the password opens it, although there is a key.
+        let mut harness = open(Page::Encryption, paths.clone());
+        harness.state_mut().encryption.sealed.text = with_password(&paths, &[]).into();
+        wait(&mut harness, |h| h.query_by_label(field).is_some());
+        assert!(!button(&harness));
+        assert!(harness.query_by_label(choice).is_none());
+
+        // The key opens it too, and the user can choose.
+        harness.state_mut().encryption.sealed.text = with_password(&paths, &[id]).into();
+        wait(&mut harness, |h| h.query_by_label(choice).is_some());
+        assert!(button(&harness));
+        assert!(harness.query_by_label(field).is_none());
+        harness.get_by_label(choice).click();
+        harness.run_steps(3);
+        assert!(!button(&harness));
+        for (password, text) in [("wrong", None), ("right", Some("hello"))] {
+            harness.state_mut().encryption.secret = SecretInput::typed(password);
+            harness.run_steps(3);
+            harness
+                .get_by_role_and_label(egui::Role::Button, "Decrypt")
+                .click();
+            harness.run_steps(1);
+            wait(&mut harness, |h| h.state().encryption.decrypting.is_none());
+            let decrypted = harness.state().encryption.decrypted.get();
+            let shown = decrypted.map(|decrypted| match &decrypted.output {
+                Output::Text(text) => text.as_str(),
+                Output::File(_) => "a file",
+            });
+            assert_eq!(shown, text);
+        }
     }
 
     #[test]
