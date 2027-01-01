@@ -168,8 +168,8 @@ also log in to this computer. For a new host, choose it in the form of *Add host
   with `ssh -i ~/.ssh/NAME`, or add `IdentityFile ~/.ssh/NAME` to the configuration there.
 - The public key goes into `~/.ssh/authorized_keys` here, if the SSH server reads that file.
   Otherwise, see [below](#keys-managed-by-nixos-or-an-administrator).
-- Whoever controls your account on the host can then log in here as you, so the program warns
-  you before it does anything. To undo it, use [*Manage keys*](#removing-keys-from-a-host).
+- Whoever controls your account on the host can then log in here as you. The command line
+  asks before it does anything, unless you add `--yes`. To undo it, use [*Manage keys*](#removing-keys-from-a-host).
 - This computer needs a running SSH server that accepts the type of key. The program does not
   check that, and does not test the way back. On Windows, the server reads another file for
   administrators, so add the line there.

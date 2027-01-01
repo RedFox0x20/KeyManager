@@ -63,14 +63,6 @@ pub struct Deployment<'a> {
     pub here: Option<&'a Here>,
 }
 
-/// What both ways mean for this computer. The user has to agree to it.
-pub fn both_ways_warning(host: &str) -> String {
-    format!(
-        "Whoever controls your account on {} will be able to log in to this computer as you.",
-        printable(host)
-    )
-}
-
 /// Warns that a server does not accept a key, whoever has it in the list there.
 pub fn refused_kind(host: &str, name: &str, public_key: &str) -> String {
     let instead = if public_key.starts_with(POST_QUANTUM_SSH_KEY) {

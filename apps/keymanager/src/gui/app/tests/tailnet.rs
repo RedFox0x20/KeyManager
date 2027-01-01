@@ -194,7 +194,7 @@ fn both_keys_are_named_after_the_other_computer() {
     for text in [
         "Changes on this computer",
         "Changes on Web",
-        "your account on Web will be able to log in to this computer",
+        "Let Web log in to this computer",
         "+ the public key of id_web",
         "+ the public key of Web",
     ] {

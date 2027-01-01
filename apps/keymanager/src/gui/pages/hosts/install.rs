@@ -3,7 +3,7 @@
 
 use super::Hosts;
 use crate::cli::ssh::client;
-use crate::deploy::{Deployment, Guide, Named, both_ways_warning};
+use crate::deploy::{Deployment, Guide, Named};
 use crate::gui::pages::Shared;
 use crate::gui::pages::ssh_keys::new_key::name_for;
 use crate::gui::questions::{Asker, Questions, Shown};
@@ -102,7 +102,7 @@ impl BothWays {
         }
     }
 
-    /// Draws the fields, and says what this means.
+    /// Draws the fields.
     pub fn show(&mut self, ui: &mut Ui, host: &str) {
         let host = called(host);
         ui.checkbox(
@@ -112,7 +112,6 @@ impl BothWays {
         if !self.is_on {
             return;
         }
-        callout(ui, Tone::Warning, &both_ways_warning(&host));
         columns(ui, 2, 160.0, |ui, index| {
             if index == 0 {
                 text_field(ui, "File name there", &mut self.name, "id_computer");

@@ -8,7 +8,7 @@ use super::rows::{OldRow, known, outdated};
 use super::{Context, Exit, access, tailscale};
 use crate::activity::record;
 use crate::agent_keys;
-use crate::deploy::{Deployment, Guide, Named, both_ways_warning};
+use crate::deploy::{Deployment, Guide, Named};
 use crate::messages::{ask, printable};
 use crate::new_keys;
 use crate::own;
@@ -448,6 +448,14 @@ fn describe(key: &KeyEntry) -> String {
         let _ = writeln!(text, "{:<20} {note}", "");
     }
     text
+}
+
+/// What both ways mean for this computer. The user has to agree to it.
+fn both_ways_warning(host: &str) -> String {
+    format!(
+        "Whoever controls your account on {} will be able to log in to this computer as you.",
+        printable(host)
+    )
 }
 
 pub fn client(paths: &km_platform::paths::Paths) -> Client {

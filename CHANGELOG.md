@@ -15,8 +15,7 @@ All changes that users can notice. The format is that of
   The keys are named after the other computer, and you see which lines both computers get. The host
   also gets an entry for this computer in its SSH configuration.
 - Window: keys are installed on a host without a terminal. The window itself asks for the password
-  of the server, and warns you before the host may log in to this computer. On Windows, questions
-  appear in small windows.
+  of the server. On Windows, questions appear in small windows.
 - A note if somebody whom the owner allowed seems to have revoked an OpenPGP key.
 - Packages contain the licences of all libraries and fonts.
 - `keymanager git setup --undo` ends signing in git.
