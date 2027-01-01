@@ -41,9 +41,11 @@ command line, use the address, and `--port` if it is not the usual one:
 
     keymanager ssh host deploy-key me@server.example.org --port 2222 --key id_work --both-ways
 
-The key is installed first, in a terminal that can ask for your password. The form waits for it,
-and adds the server to your SSH configuration only after that has worked. If it fails, or you close
-the terminal, the form says so and you can try again. To add a server without a key, for example
+The key is installed first. If the server is new, or wants your password, the same window asks you.
+OpenSSH gets the password for this one login, and it is not stored. The server is added to
+your SSH configuration only after the installation has worked. If it fails, or you refuse a question,
+nothing is added and you can try again. On Windows, the questions appear in small windows of their own.
+To add a server without a key, for example
 because its administrator has to install it, turn off *Install the key there*.
 
 A server that is not added to the configuration does not appear in the list later.
@@ -131,7 +133,7 @@ system, and those about authorities or revoked keys, stay.
 
 ### Both ways
 
-With *Set up both ways* in *Hosts*, or the option `--both-ways`, your account on the host can
+With *Both ways* in *Hosts*, or the option `--both-ways`, your account on the host can
 also log in to this computer. For a new host, choose it in the form of *Add host*, or of
 *Set up* for a Tailscale device.
 
@@ -141,10 +143,11 @@ also log in to this computer. For a new host, choose it in the form of *Add host
 - Each direction has its own key. The host uses its key in `~/.ssh`. If it has none, or only a
   copy of a key from this computer, one is created there, with your default algorithm if the
   host knows it, and otherwise with Ed25519. The private key never leaves the host.
-- If a key has to be created on the host, the terminal asks for its file name and its
-  passphrase. Leave them empty for the usual name and for no passphrase. This passphrase is
-  independent of the one of your key here. You can set the name beforehand in the window, or
-  with `--remote-name`. If you do, only a key with this name is used, even if the host has others.
+- If a key has to be created on the host, it gets the file name and the passphrase from the form in
+  the window. On the command line, you are asked for them. Leave them empty there for the usual name
+  and for no passphrase. This passphrase is independent of the one of your key here. If you choose a
+  name, in the window or with `--remote-name`, only a key with this name is used, even if the host
+  has others.
 - In scripts, `--remote-passphrase-file` reads the passphrase from a file. Without a terminal or
   with `--batch`, nobody is asked, and a new key has no passphrase unless you name such a file.
 - A key that exists on the host keeps its passphrase. To change it, run `ssh-keygen -p` there.
@@ -152,8 +155,8 @@ also log in to this computer. For a new host, choose it in the form of *Add host
   with `ssh -i ~/.ssh/NAME`, or add `IdentityFile ~/.ssh/NAME` to the configuration there.
 - The public key goes into `~/.ssh/authorized_keys` here, if the SSH server reads that file.
   Otherwise, see [below](#keys-managed-by-nixos-or-an-administrator).
-- Whoever controls your account on the host can then log in here as you, so the program asks
-  before it does anything. To undo it, use [*Manage keys*](#removing-keys-from-a-host).
+- Whoever controls your account on the host can then log in here as you, so the program warns
+  you before it does anything. To undo it, use [*Manage keys*](#removing-keys-from-a-host).
 - This computer needs a running SSH server that accepts the type of key. The program does not
   check that, and does not test the way back. On Windows, the server reads another file for
   administrators, so add the line there.

@@ -5,6 +5,7 @@ use super::passphrase::Source;
 use super::ssh::{client, explain};
 use super::{Context, Exit, host_keys};
 use crate::activity::{INSTALLED_SSH_KEY, record};
+use crate::deploy::refused_kind;
 use crate::health::{self, Finding, Severity};
 use crate::messages::printable;
 use crate::new_keys;
@@ -16,7 +17,6 @@ use crate::rotation::{
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
 use km_core::algorithm::SshAlgorithm;
-use km_platform::tools::POST_QUANTUM_SSH_KEY;
 use km_ssh::authorized_keys::{self, Restrictions};
 use km_ssh::login::{Commands, Login};
 use km_ssh::rotation::{
@@ -221,20 +221,6 @@ pub fn may_run_commands(login: &Login, host: &str, cx: &Context) -> Result<bool>
             ask(question, cx)
         }
     }
-}
-
-/// Warns that a server does not accept a key, whoever has it in the list there.
-pub fn refused_kind(host: &str, name: &str, public_key: &str) -> String {
-    let instead = if public_key.starts_with(POST_QUANTUM_SSH_KEY) {
-        " Post-quantum keys need OpenSSH 10.6 or newer there. For older servers, create a key with \
-         `--algorithm ed25519`."
-    } else {
-        ""
-    };
-    format!(
-        "warning: {host} does not accept keys of this kind, so {name} cannot log in there \
-         yet.{instead}"
-    )
 }
 
 /// Everything that the steps of a rotation need.

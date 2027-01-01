@@ -983,9 +983,12 @@ mod tests {
             h.query_by_role(egui::Role::ComboBox)
                 .and_then(|node| node.value())
         };
+        let has = |h: &Harness<'static, App>, text| h.query_by_label_contains(text).is_some();
+        wait_for(&mut harness, |h| {
+            has(h, "Choose a host to install second") && has(h, "Install key")
+        });
+        harness.get_by_label_contains("Install key").click();
         wait_for(&mut harness, |h| chosen(h).as_deref() == Some("second"));
-        let hint = harness.query_by_label_contains("Choose a host to install second");
-        assert!(hint.is_some());
     }
 
     #[test]

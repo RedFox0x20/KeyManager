@@ -7,13 +7,14 @@
 use crate::authorized_keys::{blob, end_of_options, is_authority};
 use crate::login::{Commands, Login};
 use crate::server::Listed;
-use crate::session::{Client, SessionError, is_complete};
+use crate::session::{Asking, Client, SessionError, is_complete};
 use crate::store::check_existing_name;
 use crate::way_back::{HostKey, has_key};
 use km_platform::fs::{Existing, WriteError, write_private};
 use ssh_key::{HashAlg, PublicKey};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 const LIST_KEYS: &str = include_str!("scripts/list-keys.sh");
 const REMOVE_LINES: &str = include_str!("scripts/remove-lines.sh");
@@ -225,7 +226,9 @@ impl Login {
     /// our commands.
     pub fn quiet(client: &Client, host: &str) -> Result<Self, AccessError> {
         let options = ["BatchMode=yes".into(), "ConnectTimeout=10".into()];
-        let login = Self::with(client, host, &options, false)?;
+        // It asks nothing, because of the options.
+        let (place, stop) = (Asking::Terminal, AtomicBool::new(false));
+        let login = Self::with(client, host, &options, &place, &stop, false)?;
         match login.commands() {
             Commands::Allowed => Ok(login),
             Commands::Forced => Err(SessionError::ForcedCommand.into()),

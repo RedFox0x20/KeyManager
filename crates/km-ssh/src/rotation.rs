@@ -10,7 +10,9 @@ use crate::authorized_keys::blob;
 use crate::config::{Document, EditError, Scope};
 use crate::login::{Login, path_option, try_login};
 use crate::server::Listed;
-use crate::session::{Client, Outcome, SessionError, TestReport, effective_settings, is_complete};
+use crate::session::{
+    Asking, Client, Outcome, SessionError, TestReport, effective_settings, is_complete,
+};
 use crate::store::{KeyEntry, StoreError, check_existing_name};
 use km_core::stored::{self, StoredError};
 use km_platform::fs::{Existing, WriteError, create_private_dir, private_temp_dir, write_private};
@@ -23,6 +25,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 /// Version of the file with the progress.
@@ -730,7 +733,16 @@ impl Identity {
     /// # Errors
     /// Fails when the login fails.
     pub fn log_in(&self, client: &Client, host: &str) -> Result<Login, RotationError> {
-        Ok(Login::with(client, host, &self.options(), false)?)
+        // It asks nothing, because of the options.
+        let (place, stop) = (Asking::Terminal, AtomicBool::new(false));
+        Ok(Login::with(
+            client,
+            host,
+            &self.options(),
+            &place,
+            &stop,
+            false,
+        )?)
     }
 }
 

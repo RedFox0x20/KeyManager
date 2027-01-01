@@ -6,13 +6,14 @@
 //! use the very same connection.
 
 use crate::rotation::accepted_key;
-use crate::session::{Accepted, Client, Outcome, SessionError, TestReport};
+use crate::session::{Accepted, Asking, Client, Outcome, SessionError, TestReport};
 use km_platform::fs::private_temp_dir;
 use km_platform::tools::background_command;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStderr, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,8 @@ const OPTIONS_TIME: Duration = Duration::from_secs(5);
 /// How long a server may stay silent before the user hears why nothing happens.
 /// `ssh` itself only gives up when the system does, often after two minutes.
 const PATIENCE: Duration = Duration::from_secs(4);
+/// How often to look whether the user has given up.
+const LOOK: Duration = Duration::from_millis(50);
 
 /// Whether the server runs the commands that we send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,10 +112,12 @@ fn place_in(line: &str) -> Option<String> {
 
 /// Starts `ssh -v -N`, and waits until the server has let us in or `ssh` gives
 /// up. `show` gets the messages for the user, also one about a server that does
-/// not answer within `patience`.
+/// not answer within `patience`. Once `stop` is set, `ssh` is ended, which counts as
+/// giving up.
 fn attempt(
     command: &mut Command,
     patience: Duration,
+    stop: &AtomicBool,
     mut show: impl FnMut(&str),
 ) -> io::Result<Attempt> {
     let mut child = command
@@ -130,17 +135,16 @@ fn attempt(
         status: Status::Running,
     };
     // Set while `ssh` waits for an answer to its attempt to connect.
-    let mut silent = None;
+    let mut silent: Option<(String, Instant)> = None;
     loop {
-        let received = if silent.is_some() {
-            attempt.lines.recv_timeout(patience)
-        } else {
-            attempt.lines.recv().map_err(RecvTimeoutError::from)
-        };
-        let line = match received {
+        if stop.load(Ordering::SeqCst) {
+            attempt.child.kill()?;
+            break;
+        }
+        let line = match attempt.lines.recv_timeout(LOOK) {
             Ok(line) => line,
             Err(RecvTimeoutError::Timeout) => {
-                if let Some(place) = silent.take() {
+                if let Some((place, _)) = silent.take_if(|(_, since)| since.elapsed() >= patience) {
                     show(&format!(
                         "{place} does not answer. Still trying; Ctrl+C stops. Is the computer on, \
                          and does it allow SSH logins, also in its firewall?\n"
@@ -150,7 +154,7 @@ fn attempt(
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
-        silent = place_in(&line);
+        silent = place_in(&line).map(|place| (place, Instant::now()));
         attempt.log.push_str(&line);
         // Servers on the way let us in too, so all messages count.
         if line.starts_with("Authenticated to ")
@@ -172,7 +176,7 @@ pub(crate) fn try_login(
     command: &mut Command,
     show: impl FnMut(&str),
 ) -> io::Result<(Option<i32>, String)> {
-    let mut attempt = attempt(command, PATIENCE, show)?;
+    let mut attempt = attempt(command, PATIENCE, &AtomicBool::new(false), show)?;
     if let Status::GaveUp(code) = attempt.status {
         return Ok((code, attempt.log));
     }
@@ -208,6 +212,8 @@ pub struct Login {
     accepted: Accepted,
     /// Fingerprint of the key that logged in, if it was one.
     used_key: Option<String>,
+    /// Where OpenSSH asks if it has to log in again.
+    asking: Asking,
     /// Starts another `ssh` that runs a command, which has to be added.
     arguments: Vec<OsString>,
     /// Holds the socket through which other processes use the connection.
@@ -227,7 +233,28 @@ impl Login {
     /// # Errors
     /// Fails when the host name is not usable or the login fails.
     pub fn open(client: &Client, host: &str) -> Result<Self, SessionError> {
-        Self::with(client, host, &[], true)
+        let stop = AtomicBool::new(false);
+        Self::with(client, host, &[], &Asking::Terminal, &stop, true)
+    }
+
+    /// Logs in from the background. OpenSSH asks its questions in this `place`. Setting
+    /// `stop` ends the attempt.
+    ///
+    /// # Errors
+    /// As for [`Self::open`], and if it was stopped.
+    pub fn asking(
+        client: &Client,
+        host: &str,
+        place: &Asking,
+        stop: &AtomicBool,
+    ) -> Result<Self, SessionError> {
+        // Nobody could press Ctrl+C if the server goes away later.
+        let options = ["ServerAliveInterval=15".into()];
+        let login = Self::with(client, host, &options, place, stop, false);
+        if stop.load(Ordering::SeqCst) {
+            return Err(SessionError::Stopped);
+        }
+        login
     }
 
     /// Logs in with additional options for `ssh`.
@@ -235,6 +262,8 @@ impl Login {
         client: &Client,
         host: &str,
         options: &[OsString],
+        place: &Asking,
+        stop: &AtomicBool,
         visible: bool,
     ) -> Result<Self, SessionError> {
         let mut common: Vec<OsString> = vec!["-T".into()];
@@ -276,10 +305,9 @@ impl Login {
         first.extend(target.iter().cloned());
         later.extend(target);
 
-        // Not a background command, since it may need the terminal.
-        let mut command = Command::new("ssh");
+        let mut command = place.command();
         command.args(["-v", "-N"]).args(first);
-        let attempt = attempt(&mut command, PATIENCE, |text| {
+        let attempt = attempt(&mut command, PATIENCE, stop, |text| {
             if visible {
                 let _ = io::stderr().write_all(text.as_bytes());
             }
@@ -302,6 +330,7 @@ impl Login {
             commands,
             accepted: Accepted::parse(&attempt.log),
             used_key,
+            asking: place.clone(),
             arguments: later,
             directory,
         })
@@ -337,8 +366,8 @@ impl Login {
         let mut command = if self.directory.is_some() {
             background_command("ssh")
         } else {
-            // A new login, which may need the terminal.
-            Command::new("ssh")
+            // A new login, which may have questions.
+            self.asking.command()
         };
         let mut child = command
             .args(&self.arguments)
@@ -411,7 +440,11 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
         let patience = Duration::from_millis(300);
-        attempt(&mut command, patience, |message| text.push_str(message)).unwrap();
+        let stop = AtomicBool::new(false);
+        attempt(&mut command, patience, &stop, |message| {
+            text.push_str(message);
+        })
+        .unwrap();
         text
     }
 
@@ -433,6 +466,19 @@ mod tests {
         let connected = "echo 'debug1: Connecting to a [192.0.2.1] port 22.' >&2; \
                          echo 'debug1: Connection established.' >&2";
         assert_eq!(shown(&format!("{connected}; sleep 1; exit 255")), "");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn attempt_ends_when_the_user_gives_up() {
+        let stop = AtomicBool::new(false);
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo ready >&2; exec sleep 60"]);
+        let start = Instant::now();
+        let ready = |_: &str| stop.store(true, Ordering::SeqCst);
+        let attempt = attempt(&mut command, PATIENCE, &stop, ready).unwrap();
+        assert!(matches!(attempt.status, Status::GaveUp(None)));
+        assert!(start.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

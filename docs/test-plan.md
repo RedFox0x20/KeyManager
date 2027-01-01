@@ -101,20 +101,21 @@ there `me`.
 3. Create a key with other software, `ssh-keygen -t ed25519 -f other -N ""`, and import it with
    *Browse*, as `id_other`. It is in the list, with the note *No passphrase*.
 4. On the page *Hosts*, choose *Add host*. Enter the address of the server, your user name there and
-   the key `id_test`. As *Name in the configuration*, enter `testserver`, and press *Set up*. A terminal
-   opens and asks for the password of the server. Close it. The form says so, and `testserver` is not
-   in the list. Press *Set up* again.
-5. Before you accept the server, compare the fingerprint in the terminal with the one that
-   `ssh-keygen -lf` shows on the server for its key in `/etc/ssh`. They are the same. Accept it and
-   type the password. The terminal says that the key can now log in, and `testserver` appears in
-   the list.
+   the key `id_test`. As *Name in the configuration*, enter `testserver`, and press *Set up*. The
+   window asks whether this is the right server. No terminal opens. On Windows, a small window asks
+   instead. Press *Refuse*. The form is back, and `testserver` is not in the list. Press *Set up* again.
+5. Compare the fingerprint with the one that `ssh-keygen -lf` shows on the server for its key in
+   `/etc/ssh`. They are the same. Press *Trust this server*. Type a wrong password first: you are
+   asked again. Then type the right one. The window says that the key can now log in, and
+   `testserver` appears in the list.
 6. Start the [agent](#questions-of-the-agent) and add the key, as in the first two steps there. Press
    *Test* for `testserver`. It says *Logging in works.*
 7. Press *Connect*. A terminal opens, and you are logged in without the password of the server.
 8. `ssh -F ssh/config testserver` in your terminal logs in too.
 9. Look into your own `~/.ssh/known_hosts`. The server is not in it.
-10. **Test account:** turn on the SSH server of this computer, and choose *Set up both ways* for
-    `testserver`. The terminal asks before it does anything. Afterwards, `ssh` on the server logs in
+10. **Test account:** turn on the SSH server of this computer, and choose *Both ways* for
+    `testserver`. The form warns you, and asks for the name and the passphrase of the key on the server.
+    Choose no passphrase, and press *Set up both ways*. Afterwards, `ssh` on the server logs in
     to this computer without a password. For this step, leave out the variables of
     [Prepare](#prepare), as the SSH server of the system does not know them.
 11. Choose *Manage keys* for `testserver`. Your key and the one of the server are listed. Select the

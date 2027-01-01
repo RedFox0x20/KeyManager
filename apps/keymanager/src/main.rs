@@ -12,6 +12,7 @@ mod certificates;
 mod cli;
 mod contacts;
 mod dates;
+mod deploy;
 mod files;
 #[cfg(unix)]
 mod gnupg_setup;
@@ -26,7 +27,6 @@ mod own;
 mod pgp_import;
 mod program;
 mod prompt;
-mod report;
 mod rotation;
 mod signing_setup;
 mod smime;

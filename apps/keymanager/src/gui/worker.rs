@@ -128,6 +128,9 @@ const ALL: &str = "work in the background";
 /// What the user started.
 const ACTIONS: &str = "actions in the background";
 
+/// What waits for an answer of the user.
+const QUESTIONS: &str = "questions in the background";
+
 /// Counts work of one kind in the background of one window while it exists.
 pub struct Running(Counter);
 
@@ -152,16 +155,23 @@ impl Drop for Running {
     }
 }
 
-/// Tells whether work that this window started is still running.
+/// Tells whether work that this window started is still running, and does not wait for the
+/// user.
 #[cfg(any(test, feature = "offscreen"))]
 pub fn is_working(ctx: &egui::Context) -> bool {
-    Running::counter(ctx, ALL).load(std::sync::atomic::Ordering::SeqCst) > 0
+    let count = |kind| Running::counter(ctx, kind).load(std::sync::atomic::Ordering::SeqCst);
+    count(ALL) > 0 && !is_asking(ctx)
 }
 
-/// Counts as something that the user started, like [`Task::action`], while it exists. For
-/// what does not run in this process.
-pub fn acting(ctx: &egui::Context) -> Running {
-    Running::new(ctx, ACTIONS)
+/// Counts as waiting for the user while it exists. Work that has a question does not go on
+/// before the answer.
+pub fn asking(ctx: &egui::Context) -> Running {
+    Running::new(ctx, QUESTIONS)
+}
+
+/// Tells whether work waits for an answer of the user.
+pub fn is_asking(ctx: &egui::Context) -> bool {
+    Running::counter(ctx, QUESTIONS).load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
 /// Tells whether something that the user started with [`Task::action`] is still running.

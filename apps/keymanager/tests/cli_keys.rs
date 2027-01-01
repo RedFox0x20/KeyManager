@@ -861,7 +861,7 @@ fn key_that_the_server_does_not_know_is_installed_with_a_warning() {
         messages.contains("does not accept keys of this kind"),
         "{messages}"
     );
-    assert!(messages.contains("--algorithm ed25519"), "{messages}");
+    assert!(messages.contains("create an Ed25519 key"), "{messages}");
     assert!(!messages.contains("can now log in"), "{messages}");
     assert!(home.read(LIST).ends_with(&home.ok("ssh export next")));
     let messages = deploy("small");
@@ -1336,31 +1336,130 @@ fn window_removes_keys_from_a_host() {
     assert!(!home.file("remote/.ssh/id_mldsa44_ed25519").exists());
 }
 
+/// Does these steps on the page for hosts, without an answer that is known in advance, so
+/// that the questions appear in the window itself.
+#[cfg(feature = "offscreen")]
+fn on_page_of_hosts(home: &Home, steps: &[&str]) {
+    let mut arguments = vec!["gui", "--only-steps", "--step", "click:Hosts"];
+    for step in steps {
+        arguments.extend(["--step", step]);
+    }
+    let output = home.run_words(&arguments);
+    assert!(output.status.success(), "{steps:?}: {output:?}");
+}
+
+#[cfg(feature = "offscreen")]
 #[test]
-fn result_of_an_installation_is_reported_to_the_window() {
+fn window_installs_a_key_and_asks_for_its_passphrase() {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    // Only a locked key can log in, and the server is not known yet.
+    let (home, _server) = world("", &["locked"]);
+    home.ok("ssh generate locked --algorithm ed25519 --passphrase-file pass");
+    let before = home.ok("ssh export locked");
+    home.write(LIST, &before);
+    home.write("known", "");
+    let install = ["click:Install key", "click:Install the key"];
+    let trust = [&install[..], &["click:Trust this server"]].concat();
+
+    // Each refusal ends the login, and nothing has happened by then.
+    on_page_of_hosts(&home, &[&install[..], &["click:Refuse"]].concat());
+    assert_eq!(home.read("known"), "");
+    on_page_of_hosts(&home, &[&trust[..], &["click:Cancel"]].concat());
+    assert!(home.read("known").starts_with("test "));
+    assert_eq!(home.read(LIST), before);
+
+    let words = [
+        "click:Key passphrase",
+        "type:wrong",
+        "click:Unlock",
+        "click:Key passphrase",
+        "type:correct horse",
+        "click:Unlock",
+    ];
+    on_page_of_hosts(&home, &[&install[..], &words].concat());
+    // The first key of the list was chosen.
+    assert_eq!(home.read(LIST), before + &home.ok("ssh export admin"));
+}
+
+#[cfg(feature = "offscreen")]
+#[test]
+fn window_sets_up_both_ways_without_a_terminal() {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let (home, _server) = world("", &["id"]);
+    on_page_of_hosts(
+        &home,
+        &[
+            "click:Both ways",
+            "click:File name of the host's own key",
+            "type:back",
+            "click:Passphrase for the host's key",
+            "type:battery staple",
+            "click:Repeat the passphrase for the host's key",
+            "type:battery staple",
+            "click:Set up both ways",
+            "click:Close",
+        ],
+    );
+    let theirs = home.read("remote/.ssh/back.pub");
+    assert_eq!(home.read("ssh/authorized_keys"), theirs);
+    assert!(opens(&home, "remote/.ssh/back", Some("battery staple")));
+}
+
+/// Makes this a server that only the key `id` from the general part of the
+/// configuration can reach, and that is not in the list of hosts.
+#[cfg(feature = "offscreen")]
+fn forget_host(home: &Home) -> String {
+    let dir = home.0.path().display();
+    let config = format!(
+        "IdentityFile {dir}/ssh/id\nIdentityAgent none\nHostKeyAlias test\n\
+         UserKnownHostsFile {dir}/known\nGlobalKnownHostsFile /dev/null\n"
+    );
+    home.write("ssh/config", &config);
+    config
+}
+
+#[cfg(feature = "offscreen")]
+#[test]
+fn window_adds_a_host_only_after_its_key_is_installed() {
     if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
         return;
     }
     let (home, server) = world("", &["id"]);
-    home.ok("ssh generate next --no-passphrase");
-    let run = |folder: &str| {
-        home.write(&format!("{folder}/lock"), "");
-        let report = home.file(folder).display().to_string();
-        let output = home.run(&format!(
-            "ssh host deploy-key test --key next --report {report}"
-        ));
-        (
-            output.status.success(),
-            home.read(&format!("{folder}/result")),
-        )
-    };
-    assert_eq!(run("one"), (true, "done".to_owned()));
-    // The window has given up, so nothing may happen.
-    home.fail("ssh host deploy-key test --key next --report none");
+    let config = forget_host(&home);
+    let port = format!("type:{}", server.port);
+    let add = [
+        "click:Add host",
+        "click:Address",
+        "type:127.0.0.1",
+        "click:Port",
+        &port,
+        "click:Set up",
+    ];
+    // The session fails, although the login works.
+    let session = home.read("session");
+    home.write("session", "exit 1\n");
+    on_page_of_hosts(&home, &add);
+    assert_eq!(home.read("ssh/config"), config);
 
-    drop(server);
-    let (is_done, text) = run("two");
-    assert!(!is_done && text != "done" && !text.is_empty(), "{text}");
+    // While the key is installed, somebody changes the configuration. The new preview has to
+    // be confirmed then.
+    let file = home.file("ssh/config").display().to_string();
+    let change =
+        format!("grep -q other '{file}' || printf '\\nHost other\\n' >>'{file}'\n{session}");
+    home.write("session", &change);
+    let steps = [&add[..], &["click:Save"]].concat();
+    on_page_of_hosts(&home, &steps);
+    let now = home.read("ssh/config");
+    assert!(now.contains("Host other\n"), "{now}");
+    assert!(
+        now.contains("Host 127.0.0.1\n  HostName 127.0.0.1\n"),
+        "{now}"
+    );
+    assert!(home.read(LIST).contains(home.ok("ssh export admin").trim()));
 }
 
 #[test]
@@ -1373,15 +1472,10 @@ fn key_that_the_server_ignores_is_not_called_installed() {
     let (home, _server) = world_with(settings, "", &["id"]);
     home.ok("ssh generate next --no-passphrase");
     home.write("remote/other", &home.read(LIST));
-    home.write("report/lock", "");
-    let report = home.file("report").display().to_string();
-    let (code, messages) = home.fail(&format!(
-        "ssh host deploy-key test --key next --report {report}"
-    ));
+    let (code, messages) = home.fail("ssh host deploy-key test --key next");
     assert_eq!(code, 1);
     assert!(messages.contains("does not accept it"), "{messages}");
     assert!(!messages.contains("can now log in"), "{messages}");
-    assert!(home.read("report/result").contains("cannot log in there"));
     assert!(home.read(LIST).ends_with(&home.ok("ssh export next")));
 }
 

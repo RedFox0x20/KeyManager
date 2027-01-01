@@ -784,11 +784,16 @@ pub struct NewPassphrase {
 
 impl NewPassphrase {
     pub fn show(&mut self, ui: &mut Ui) {
-        let text = "No passphrase (less secure)";
-        ui.checkbox(&mut self.unprotected, text);
+        let fields = ("Passphrase", "Repeat the passphrase");
+        self.show_named(ui, "No passphrase (less secure)", fields);
+    }
+
+    /// The same with other names, for a form with the passphrases of two keys.
+    pub fn show_named(&mut self, ui: &mut Ui, none: &str, (first, second): (&str, &str)) {
+        ui.checkbox(&mut self.unprotected, none);
         if !self.unprotected {
-            self.passphrase.show(ui, "Passphrase");
-            self.repeat.show(ui, "Repeat the passphrase");
+            self.passphrase.show(ui, first);
+            self.repeat.show(ui, second);
         }
     }
 

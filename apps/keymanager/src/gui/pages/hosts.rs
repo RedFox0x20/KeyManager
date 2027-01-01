@@ -2,6 +2,7 @@
 
 mod access;
 mod host_key;
+mod install;
 mod remove;
 mod setup;
 mod tailnet;
@@ -17,14 +18,14 @@ use crate::gui::commands::Intent;
 use crate::gui::dialogs::Dialogs;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    callout, card, description, description_text, item_title, labelled, name_for_screen_readers,
-    page_header, primary_button, search_field, section_gap, symbol_button, text_field, working,
+    callout, card, description, description_text, item_title, name_for_screen_readers, page_header,
+    primary_button, search_field, section_gap, symbol_button, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
 use crate::prompt::asking_for_test;
 use crate::rotation::user_files;
-use egui::{ComboBox, RichText, ScrollArea, TextEdit, Ui};
+use egui::{RichText, ScrollArea, TextEdit, Ui};
 use egui_phosphor::regular as icon;
 use km_platform::paths::Paths;
 use km_ssh::config::{Scope, check_host_name};
@@ -32,7 +33,7 @@ use km_ssh::session::{Outcome, SessionError, TestReport};
 use km_ssh::store::check_new_name;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// A host from the configuration.
 struct HostRow {
@@ -72,8 +73,6 @@ pub struct Hosts {
     keys: Option<Result<Vec<String>, String>>,
     /// Name of the key to install on a host.
     key: String,
-    /// File name for the key of a host, if it gets access here. Empty for the usual one.
-    remote_name: String,
     /// Whether the user came with that key, and still has to choose a host.
     wants_host: bool,
     tests: BTreeMap<String, Task<Result<TestReport, String>>>,
@@ -83,11 +82,10 @@ pub struct Hosts {
     access: Dialogs<access::Manage>,
     /// The form for a host that is set up for the first time.
     setup: Option<setup::Setup>,
+    /// The dialog that installs a key.
+    install: Option<install::Install>,
+    outcome: Option<install::Outcome>,
 }
-
-/// Where a passphrase for the key of a host is set.
-const REMOTE_PASSPHRASE: &str = "Used for both ways. If this key does not exist there yet, the \
-    terminal asks for its passphrase.";
 
 fn load(paths: &Paths) -> Result<Vec<HostRow>, String> {
     let mut rows: Vec<HostRow> = Vec::new();
@@ -225,6 +223,8 @@ impl Hosts {
         self.load_rows(ui, shared);
         self.hosts(ui, shared);
         self.setup(ui, shared, keys);
+        self.install_dialog(ui, shared);
+        self.outcome_dialog(ui);
         host_key::dialog(ui, &mut self.dialogs, shared);
         remove::dialog(ui, &mut self.removals, shared);
         access::dialog(ui, &mut self.access, shared);
@@ -405,7 +405,7 @@ impl Hosts {
         }
         card_actions(ui, |ui| {
             self.connect_buttons(ui, &row.name, true, shared);
-            self.key_menus(ui, &row.name, shared);
+            self.key_buttons(ui, &row.name);
             self.manage_button(ui, &row.name, true, shared);
             if !row.missing_keys.is_empty() {
                 self.remove_button(ui, row);
@@ -439,47 +439,25 @@ impl Hosts {
         }
     }
 
-    /// Buttons of a card that install a key. There is no space to choose the key
-    /// first, so they ask for it if there are several.
-    fn key_menus(&mut self, ui: &mut Ui, host: &str, shared: &mut Shared) {
-        let Some(Ok(names)) = &self.keys else { return };
-        if names.is_empty() {
+    /// Buttons that open the dialog to install a key on a host.
+    fn key_buttons(&mut self, ui: &mut Ui, host: &str) {
+        if !matches!(&self.keys, Some(Ok(names)) if !names.is_empty()) {
             return;
         }
-        // The user may have come here with a key.
-        let is_known = self.wants_host || names.len() == 1;
-        let mut chosen = None;
-        let install = format!("{}  Install key", icon::KEY);
-        let both_ways = format!("{}  Both ways", icon::ARROWS_LEFT_RIGHT);
-        for (label, both_ways) in [(install, false), (both_ways, true)] {
-            let mut key = None;
-            if is_known {
-                let response = ui.button(label);
-                key = response.clicked().then(|| self.key.clone());
-                response.on_hover_text(install_hint(&self.key, both_ways));
-            } else {
-                let menu = ui.menu_button(label, |ui| {
-                    description(ui, "Key to install");
-                    for name in names {
-                        if ui.button(name).clicked() {
-                            key = Some(name.clone());
-                        }
-                    }
-                });
-                let hint = install_hint("a key", both_ways);
-                menu.response.on_hover_text(hint);
-            }
-            chosen = chosen.or(key.map(|key| (key, both_ways)));
-        }
-        if let Some((key, both_ways)) = chosen {
-            self.install(&key, host, both_ways.then_some(""), shared);
-        }
-    }
-
-    fn install(&mut self, key: &str, host: &str, both_ways: Option<&str>, shared: &mut Shared) {
-        self.wants_host = false;
-        if let Err(error) = install_key(shared, key, host, None, both_ways, None) {
-            shared.notices.error(error);
+        let install = ui
+            .button(format!("{}  Install key", icon::KEY))
+            .on_hover_text("Allow one of your keys to log in to this account")
+            .clicked();
+        let both_ways = ui
+            .button(format!("{}  Both ways", icon::ARROWS_LEFT_RIGHT))
+            .on_hover_text(
+                "Install a key, and let your account there log in to this computer with its own key",
+            )
+            .clicked();
+        if install || both_ways {
+            self.wants_host = false;
+            // The user may have come here with a key.
+            self.install = Some(install::Install::new(host, &self.key, both_ways));
         }
     }
 
@@ -519,36 +497,7 @@ impl Hosts {
             }
             return;
         }
-        labelled(ui, "Key to install", |ui| {
-            ComboBox::from_id_salt("deploy-key")
-                .selected_text(&self.key)
-                .width(220.0)
-                .show_ui(ui, |ui| {
-                    for name in names {
-                        ui.selectable_value(&mut self.key, name.clone(), name);
-                    }
-                })
-                .response
-        });
-        remote_name_field(ui, &mut self.remote_name);
-        ui.horizontal_wrapped(|ui| self.key_buttons(ui, host, shared));
-    }
-
-    /// Buttons that install the chosen key on a host.
-    fn key_buttons(&mut self, ui: &mut Ui, host: &str, shared: &mut Shared) {
-        let install = ui
-            .button(format!("{}  Install key", icon::KEY))
-            .on_hover_text(install_hint(&self.key, false))
-            .clicked();
-        let is_usable = remote_name_problem(&self.remote_name).is_none();
-        let text = "Set up both ways";
-        let both_ways = symbol_button(ui, is_usable, icon::ARROWS_LEFT_RIGHT, text)
-            .on_hover_text(install_hint(&self.key, true))
-            .clicked();
-        if install || both_ways {
-            let (key, name) = (self.key.clone(), self.remote_name.clone());
-            self.install(&key, host, both_ways.then_some(&name), shared);
-        }
+        ui.horizontal_wrapped(|ui| self.key_buttons(ui, host));
     }
 
     fn start_test(&mut self, ui: &Ui, shared: &Shared, host: String) {
@@ -606,17 +555,6 @@ fn missing_key_text(files: &[PathBuf]) -> Option<String> {
     }
 }
 
-/// What a button does that installs a key.
-fn install_hint(key: &str, both_ways: bool) -> String {
-    if both_ways {
-        format!(
-            "Install {key}, and let your account there log in to this computer with its own key"
-        )
-    } else {
-        format!("Allow {key} to log in to this account")
-    }
-}
-
 /// Shows the result of a test. The messages of `ssh` are only in the details. Returns
 /// whether the user wants to forget the old key of the server.
 fn show_report(ui: &mut Ui, report: &TestReport, place: Place) -> bool {
@@ -662,59 +600,6 @@ fn remote_name_problem(name: &str) -> Option<String> {
         return None;
     }
     check_new_name(name).err().map(|error| error.to_string())
-}
-
-/// Field for the file name of the key that a host uses to log in here.
-fn remote_name_field(ui: &mut Ui, name: &mut String) {
-    let label = "File name of the host's own key";
-    text_field(ui, label, name, "the usual name");
-    match remote_name_problem(name) {
-        Some(problem) => callout(ui, Tone::Warning, &problem),
-        None => {
-            description(ui, REMOTE_PASSPHRASE);
-        }
-    }
-}
-
-/// Installs a key on a host. With `both_ways`, the host may log in here too, with a key
-/// of its own. That has this file name, or the usual one if it is empty. The command tells
-/// its result in the folder `report`.
-fn install_key(
-    shared: &Shared,
-    key: &str,
-    host: &str,
-    port: Option<u16>,
-    both_ways: Option<&str>,
-    report: Option<&Path>,
-) -> Result<(), String> {
-    let port = port.map(|port| port.to_string());
-    let report = report.map(Path::to_string_lossy);
-    let mut arguments = install_arguments(key, host, port.as_deref(), both_ways);
-    if let Some(report) = &report {
-        arguments.extend(["--report", report]);
-    }
-    open_terminal(shared, &arguments)
-}
-
-fn install_arguments<'a>(
-    key: &'a str,
-    host: &'a str,
-    port: Option<&'a str>,
-    both_ways: Option<&'a str>,
-) -> Vec<&'a str> {
-    let mut arguments = vec!["ssh", "host", "deploy-key", "--wait"];
-    if let Some(name) = both_ways {
-        arguments.push("--both-ways");
-        let name = name.trim();
-        if !name.is_empty() {
-            arguments.extend(["--remote-name", name]);
-        }
-    }
-    if let Some(port) = port {
-        arguments.extend(["--port", port]);
-    }
-    arguments.extend(["--key", key, host]);
-    arguments
 }
 
 #[cfg(test)]
@@ -876,19 +761,12 @@ mod tests {
     }
 
     #[test]
-    fn name_of_the_key_on_a_host_is_checked_and_passed_on() {
+    fn name_of_the_key_on_a_host_is_checked() {
         assert_eq!(remote_name_problem(" "), None);
         assert_eq!(remote_name_problem("id_laptop"), None);
         for name in ["../id", "-x", "config", "a$b"] {
             assert!(remote_name_problem(name).is_some(), "{name}");
         }
-        let arguments = |name| install_arguments("id", "web", Some("22"), name).join(" ");
-        let start = "ssh host deploy-key --wait";
-        let end = "--port 22 --key id web";
-        assert_eq!(arguments(None), format!("{start} {end}"));
-        assert_eq!(arguments(Some("")), format!("{start} --both-ways {end}"));
-        let named = format!("{start} --both-ways --remote-name my key {end}");
-        assert_eq!(arguments(Some(" my key")), named);
     }
 
     #[test]

@@ -11,6 +11,9 @@ All changes that users can notice. The format is that of
 - `keymanager pgp revoke KEY --prepared` revokes an OpenPGP key without its passphrase,
   with the revocation that was made together with the key.
 - Setting up both ways lets you choose the file name and the passphrase of the key on the host.
+- Window: keys are installed on a host without a terminal. The window itself asks for the password
+  of the server, and warns you before the host may log in to this computer. On Windows, questions
+  appear in small windows.
 - A note if somebody whom the owner allowed seems to have revoked an OpenPGP key.
 - Packages contain the licences of all libraries and fonts.
 - `keymanager git setup --undo` ends signing in git.
@@ -110,7 +113,7 @@ All changes that users can notice. The format is that of
 - *Test* and `ssh host test` ask for the passphrase of a key that is still locked. Before, they said
   that the server accepts none of your keys.
 - *Add host* adds a host to your SSH configuration only after its key was installed. Before, it was
-  added even if that failed or the terminal was closed.
+  added even if that failed.
 - After a key was installed on a host, the program checks that the server accepts it.
 - Window: if a key and a password open a message, it says so, and lets you use the password.
 - For keys that are not post-quantum, `keymanager keys health` names commands that create a

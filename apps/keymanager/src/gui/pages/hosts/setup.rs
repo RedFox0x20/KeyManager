@@ -3,7 +3,8 @@
 //!
 //! The host is added last, so that the configuration has only hosts that are ready.
 
-use super::{Hosts, host_id, install_key, remote_name_field, remote_name_problem};
+use super::install::{BothWays, Installing, Wish};
+use super::{Hosts, host_id};
 use crate::activity::record;
 use crate::gui::pages::Shared;
 use crate::gui::pages::ssh_keys::SshKeys;
@@ -13,15 +14,13 @@ use crate::gui::widgets::{
     buttons, callout, columns, description, diff_lines, form_dialog, item_title, labelled,
     section_gap, sentence, text_field, working,
 };
-use crate::gui::worker::{self, Task};
-use crate::messages::{printable, printable_lines};
-use crate::report::{Expected, State};
+use crate::gui::worker::Task;
+use crate::messages::printable;
 use crate::tailnet::{self, Entry, Key, NEEDS_INCLUDE, Plan, TAILSCALE_SSH, check_login};
 use egui::{ComboBox, Ui};
 use km_platform::paths::Paths;
 use km_ssh::store::KeyEntry;
 use km_ssh::tailscale::Device;
-use std::time::Duration;
 
 /// What to know before leaving the configuration alone.
 const NOT_SAVED: &str = "Nothing is written to your SSH configuration. OpenSSH then finds the key \
@@ -32,8 +31,6 @@ const CHANGED: &str = "Your SSH configuration has changed in the meantime. Check
 /// What to do if the key could not be installed.
 const NOT_ADDED: &str = "The host was not added. Try again, or add it without \u{201c}Install the \
     key there\u{201d}.";
-/// How often to look whether the terminal is done.
-const PAUSE: Duration = Duration::from_millis(250);
 
 /// Width of the form with two columns, and with one, which is as wide as the
 /// widest field.
@@ -91,13 +88,6 @@ struct Finished {
     result: Result<Option<String>, String>,
 }
 
-/// The installation of a key, which runs in a terminal.
-struct Installation {
-    report: Expected,
-    /// Makes the window ask before it closes, since the host would not be added then.
-    _running: worker::Running,
-}
-
 // Each one is a checkbox or a wish of the page, and every combination is valid.
 #[expect(clippy::struct_excessive_bools, reason = "independent choices")]
 pub(super) struct Setup {
@@ -111,9 +101,7 @@ pub(super) struct Setup {
     awaits_key: bool,
     install: bool,
     /// Whether the host may log in here too.
-    both_ways: bool,
-    /// File name for the key of the host. Empty for the usual one.
-    remote_name: String,
+    both_ways: BothWays,
     /// Whether to add the host to the configuration.
     save: bool,
     /// Whether the key is on the host by now.
@@ -123,7 +111,9 @@ pub(super) struct Setup {
     /// What saving would do with the current input.
     plan: Result<Plan, String>,
     work: Option<Task<Finished>>,
-    installation: Option<Installation>,
+    installing: Option<Installing>,
+    /// What the installation has done.
+    messages: Vec<String>,
     /// Why the last attempt failed.
     error: Option<String>,
 }
@@ -146,8 +136,7 @@ impl Setup {
             new_key: None,
             awaits_key: !has_tailscale_ssh,
             install: !has_tailscale_ssh,
-            both_ways: false,
-            remote_name: String::new(),
+            both_ways: BothWays::default(),
             // An entry that OpenSSH does not read yet would be of little use.
             save: !tailnet::needs_include(paths),
             is_installed: false,
@@ -155,7 +144,8 @@ impl Setup {
             login: Ok(()),
             plan: Err(String::new()),
             work: None,
-            installation: None,
+            installing: None,
+            messages: Vec::new(),
             error: None,
         };
         setup.update(paths);
@@ -205,20 +195,16 @@ impl Setup {
         self.installs() && !self.is_installed
     }
 
-    fn sets_up_both_ways(&self) -> bool {
-        self.installs() && self.both_ways
-    }
-
-    /// Why a new key cannot be created yet.
+    /// Why a new key cannot be created yet, here or on the host.
     fn key_problem(&self) -> Option<String> {
         let key = self.new_key.as_ref();
-        key.filter(|_| self.key == KeyChoice::New)?.problem()
+        key.filter(|_| self.key == KeyChoice::New)
+            .and_then(NewKey::problem)
+            .or_else(|| self.both_ways.problem().filter(|_| self.has_to_install()))
     }
 
     fn is_ready(&self) -> bool {
-        let has_problem = self.key_problem().is_some()
-            || (self.sets_up_both_ways() && remote_name_problem(&self.remote_name).is_some());
-        if self.installation.is_some() || self.awaits_key || self.login.is_err() || has_problem {
+        if self.awaits_key || self.login.is_err() || self.key_problem().is_some() {
             return false;
         }
         if self.save {
@@ -320,7 +306,7 @@ fn save(
 impl Hosts {
     pub(super) fn setup(&mut self, ui: &Ui, shared: &mut Shared, keys: &mut SshKeys) {
         self.go_on(ui, shared, keys);
-        self.watch_terminal(ui, shared);
+        self.watch_installation(ui, shared);
         let Some(setup) = &mut self.setup else {
             return;
         };
@@ -338,14 +324,26 @@ impl Hosts {
         let is_working = setup.work.is_some();
         // In one column, the buttons would be below the end of most windows.
         let is_wide = ui.ctx().content_rect().width() >= WIDE + 80.0;
-        let width = if is_wide { WIDE } else { NARROW };
+        let width = if is_wide && setup.installing.is_none() {
+            WIDE
+        } else {
+            NARROW
+        };
         let (dismissed, (cancel, go)) = form_dialog(ui.ctx(), "host-setup", width, |ui| {
+            if let Some(installing) = &mut setup.installing {
+                return (installing.show(ui), false);
+            }
             let form = |ui: &mut Ui| form(ui, setup, shared, keys);
             ui.add_enabled_ui(!is_working, form).inner
         });
-        if is_working {
-            // The work would go on without the form, and then open a terminal.
-        } else if cancel || dismissed && setup.installation.is_none() {
+        if let Some(installing) = &setup.installing {
+            if cancel || dismissed && installing.can_stop() {
+                setup.installing = None;
+                setup.update(&shared.paths);
+            }
+        } else if is_working {
+            // The work would go on without the form, and then ask questions.
+        } else if cancel || dismissed {
             self.setup = None;
         } else if go {
             setup.start(ui, &shared.paths);
@@ -378,14 +376,20 @@ impl Hosts {
             }
             Ok(saved) => {
                 let is_saved = saved.is_some();
-                if is_saved && setup.is_installed {
-                    news.push("The key is installed.".to_owned());
+                let messages = std::mem::take(&mut setup.messages);
+                // More than that the key works has to be read in peace.
+                let mut long = None;
+                if is_saved && messages.len() > 1 {
+                    long = Some([messages, saved.into_iter().collect()].concat());
+                } else {
+                    news.extend(messages);
+                    news.extend(saved);
                 }
-                news.extend(saved);
                 if !news.is_empty() {
                     shared.notices.success(news.join(" "));
                 }
                 if is_saved {
+                    let host = setup.entry().map(|entry| entry.name.to_owned());
                     shared.ssh_config_changed = true;
                     if setup.device.is_none()
                         && let Ok(entry) = setup.entry()
@@ -394,6 +398,9 @@ impl Hosts {
                     }
                     self.refresh();
                     self.setup = None;
+                    if let (Some(messages), Ok(host)) = (long, host) {
+                        self.tell_outcome(shared, &host, messages);
+                    }
                 } else if setup.has_to_install() {
                     setup.install(ui, shared);
                 }
@@ -401,82 +408,58 @@ impl Hosts {
         }
     }
 
-    /// Continues when the terminal is done. The host is added only if that worked.
-    fn watch_terminal(&mut self, ui: &Ui, shared: &mut Shared) {
+    /// Continues when the installation has ended. The host is added only if it worked.
+    fn watch_installation(&mut self, ui: &Ui, shared: &mut Shared) {
         let Some(setup) = &mut self.setup else {
             return;
         };
-        let Some(installation) = &setup.installation else {
+        let result = setup.installing.as_mut().and_then(Installing::result);
+        let Some(result) = result else {
             return;
         };
-        let problem = match installation.report.state() {
-            State::Opening | State::Running => {
-                ui.ctx().request_repaint_after(PAUSE);
-                return;
+        setup.installing = None;
+        match result {
+            Err(problem) => {
+                let problem = problem.trim_end();
+                let end = if problem.ends_with('.') { "" } else { "." };
+                let advice = if setup.save { NOT_ADDED } else { "Try again." };
+                setup.error = Some(format!("{problem}{end}\n\n{advice}"));
+                setup.update(&shared.paths);
             }
-            State::Done => {
-                setup.installation = None;
+            Ok(messages) => {
                 setup.is_installed = true;
                 if setup.save {
+                    setup.messages = messages;
                     setup.start(ui, &shared.paths);
                 } else {
-                    shared.notices.success("The key is installed.".to_owned());
+                    let host = setup.input.address.trim().to_owned();
                     self.setup = None;
+                    self.tell_outcome(shared, &host, messages);
                 }
-                return;
             }
-            State::Failed(problem) => sentence(&printable_lines(&problem)),
-            State::Stopped => "The terminal was closed before it was done.".to_owned(),
-        };
-        setup.installation = None;
-        let end = if problem.ends_with('.') { "" } else { "." };
-        let advice = if setup.save { NOT_ADDED } else { "Try again." };
-        setup.error = Some(format!("{problem}{end} {advice}"));
-        setup.update(&shared.paths);
-    }
-}
-
-impl Installation {
-    fn show(&self, ui: &mut Ui, saves: bool) {
-        if self.report.state() == State::Opening {
-            working(ui, "Opening a terminal");
-            description(
-                ui,
-                "If none appears, cancel, and choose another terminal in the settings.",
-            );
-            return;
         }
-        working(ui, "Installing the key");
-        ui.label(if saves {
-            "Go on in the terminal. The host is added as soon as the key is installed."
-        } else {
-            "Go on in the terminal."
-        });
     }
 }
 
 impl Setup {
-    /// Opens a terminal that installs the key.
+    /// Starts to install the key.
     fn install(&mut self, ui: &Ui, shared: &Shared) {
-        let KeyChoice::Existing(key) = &self.key else {
+        let KeyChoice::Existing(key) = self.key.clone() else {
             return;
         };
+        let both_ways = self.both_ways.take();
         let started = self.entry().and_then(|entry| {
-            let report = Expected::new().map_err(|error| sentence(&error.to_string()))?;
-            // Not by the new name, which OpenSSH does not know yet.
-            let login = entry.login();
-            let both_ways = self.both_ways.then_some(self.remote_name.as_str());
-            let folder = Some(report.folder());
-            install_key(shared, key, &login, entry.port, both_ways, folder)?;
-            Ok(report)
+            let wish = Wish {
+                // Not by the new name, which OpenSSH does not know yet.
+                host: entry.login(),
+                port: entry.port,
+                key,
+                both_ways,
+            };
+            Installing::start(ui, shared, wish)
         });
         match started {
-            Ok(report) => {
-                self.installation = Some(Installation {
-                    report,
-                    _running: worker::acting(ui.ctx()),
-                });
-            }
+            Ok(installing) => self.installing = Some(installing),
             Err(error) => {
                 self.error = Some(error);
                 self.update(&shared.paths);
@@ -508,30 +491,27 @@ fn form(
     } else {
         ui.heading("Add a host");
     }
-    let is_waiting = setup.installation.is_some();
-    let is_open = !is_waiting && !setup.is_installed;
+    let is_open = !setup.is_installed;
     let mut changed = false;
     columns(ui, 2, 380.0, |ui, index| {
         if index == 0 {
             // After that, the key would be on another host than the one in the form.
             let fields = ui.add_enabled_ui(is_open, |ui| {
                 let changed = login_fields(ui, setup);
-                key_fields(ui, setup, shared, keys) || changed
+                let changed = key_fields(ui, setup, shared, keys) || changed;
+                installation_fields(ui, setup);
+                changed
             });
             changed |= fields.inner;
             return;
         }
-        ui.add_enabled_ui(is_open, |ui| {
-            // The choices belong together.
-            ui.spacing_mut().item_spacing.y = 2.0;
-            choices(ui, setup);
-        });
+        ui.add_enabled(
+            is_open,
+            egui::Checkbox::new(&mut setup.save, "Add it to your SSH configuration"),
+        );
         if setup.save {
             let (label, hint) = ("Name in the configuration", "same as the address");
-            let name = ui.add_enabled_ui(!is_waiting, |ui| {
-                text_field(ui, label, &mut setup.input.name, hint)
-            });
-            changed |= name.inner.changed();
+            changed |= text_field(ui, label, &mut setup.input.name, hint).changed();
         }
         if changed {
             setup.error = None;
@@ -540,8 +520,6 @@ fn form(
         section_gap(ui);
         if setup.work.is_some() {
             working(ui, "Setting up the host");
-        } else if let Some(installation) = &setup.installation {
-            installation.show(ui, setup.save);
         } else {
             show_outcome(ui, setup);
         }
@@ -557,23 +535,15 @@ fn form(
     buttons(ui, label, setup.is_ready())
 }
 
-/// What to do with the key and the configuration.
-fn choices(ui: &mut Ui, setup: &mut Setup) {
+/// What to do with the key on the host.
+fn installation_fields(ui: &mut Ui, setup: &mut Setup) {
     if setup.key != KeyChoice::Any && !setup.has_tailscale_ssh() {
         ui.checkbox(&mut setup.install, "Install the key there")
-            .on_hover_text("Opens a terminal, where you may have to enter a password once");
-        ui.add_enabled_ui(setup.install, |ui| {
-            let text = "Set up both ways: also let it log in to this computer";
-            ui.checkbox(&mut setup.both_ways, text)
-                .on_hover_text("The terminal asks you to confirm this");
-        });
-        if setup.sets_up_both_ways() {
-            ui.indent("both-ways", |ui| {
-                remote_name_field(ui, &mut setup.remote_name);
-            });
+            .on_hover_text("You may have to enter the password of the server once");
+        if setup.install {
+            setup.both_ways.show(ui, setup.input.address.trim());
         }
     }
-    ui.checkbox(&mut setup.save, "Add it to your SSH configuration");
 }
 
 /// Returns whether something changed.

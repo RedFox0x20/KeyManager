@@ -29,6 +29,9 @@ pub enum SessionError {
     /// The login failed. OpenSSH may have shown its messages already.
     #[error("the login failed{}", explanation(.0))]
     Login(String),
+    /// The user has given up.
+    #[error("the login was stopped")]
+    Stopped,
     /// The key that logged in may run only one command.
     #[error(
         "the key that logs in there may run only one command, so nothing was sent to the server"
@@ -67,6 +70,24 @@ pub enum Asking {
         /// More variables for its environment.
         variables: Vec<(OsString, OsString)>,
     },
+}
+
+impl Asking {
+    /// Prepares `ssh` so that it asks there.
+    pub(crate) fn command(&self) -> Command {
+        match self {
+            // Not a background command, since it may need the terminal.
+            Self::Terminal => Command::new("ssh"),
+            Self::Program { program, variables } => {
+                let mut command = background_command("ssh");
+                command
+                    .env("SSH_ASKPASS", program)
+                    .env("SSH_ASKPASS_REQUIRE", "force")
+                    .envs(variables.iter().map(|(name, value)| (name, value)));
+                command
+            }
+        }
+    }
 }
 
 /// Starts OpenSSH with the right configuration.
@@ -169,19 +190,11 @@ impl Client {
     /// As for [`Self::test`].
     pub fn test_asking(&self, host: &str, place: &Asking) -> Result<TestReport, SessionError> {
         let only_keys = ["BatchMode=no", "PreferredAuthentications=publickey"];
-        match place {
-            Asking::Terminal => self.test_with(Command::new("ssh"), host, &only_keys, |text| {
+        self.test_with(place.command(), host, &only_keys, |text| {
+            if matches!(place, Asking::Terminal) {
                 let _ = io::stderr().write_all(text.as_bytes());
-            }),
-            Asking::Program { program, variables } => {
-                let mut command = background_command("ssh");
-                command
-                    .env("SSH_ASKPASS", program)
-                    .env("SSH_ASKPASS_REQUIRE", "force")
-                    .envs(variables.iter().map(|(name, value)| (name, value)));
-                self.test_with(command, host, &only_keys, |_| {})
             }
-        }
+        })
     }
 
     fn test_with(

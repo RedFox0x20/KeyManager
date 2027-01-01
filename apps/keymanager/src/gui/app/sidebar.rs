@@ -165,7 +165,7 @@ impl App {
         ui.add_space(16.0);
 
         // On every page, because the user can go to another one while something runs.
-        if worker::is_acting(ui.ctx()) {
+        if worker::is_acting(ui.ctx()) && !worker::is_asking(ui.ctx()) {
             if waited(ui.ctx(), "in the background") >= BRIEF {
                 egui::Panel::bottom("in-background").show(ui, |ui| working(ui, "Working"));
             }

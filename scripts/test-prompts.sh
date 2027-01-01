@@ -11,7 +11,7 @@
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 require_display
 
-[ $# -gt 0 ] || set -- approve login sha1 passphrase card-pin unlock unlock-card login-test pin touch touch-card
+[ $# -gt 0 ] || set -- approve login sha1 passphrase card-pin unlock unlock-card login-test server-key server commands pin touch touch-card
 for name in "$@"; do
   case $name in
     approve)
@@ -35,7 +35,12 @@ for name in "$@"; do
     unlock-card)
       question='{"Unlock":{"request":{"key":"Somebody <somebody@example.org>","fingerprint":"0123456789ABCDEF0123456789ABCDEF01234567","purpose":"open-pgp-decrypt","host":null,"program":"gpg","forwarded":false,"remember":null,"card":{"name":"0006:12345678","tries":1},"kind":"open-pgp","file":null,"sha1":false},"wrong":false}}'
       ;;
-    login-test) question='{"LoginTest":{"host":"github.com","file":"/home/somebody/.ssh/id_work","wrong":true}}' ;;
+    login-test) question='{"LoginTest":{"host":"github.com","file":"/home/somebody/.ssh/id_work","wrong":true,"sets_up":false}}' ;;
+    server-key)
+      question='{"ServerKey":{"host":"server.example.org (2001:db8::1)","fingerprint":"SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU","more":""}}'
+      ;;
+    server) question='{"Server":{"question":"somebody@server.example.org password:","again":true}}' ;;
+    commands) question='{"Commands":"server.example.org"}' ;;
     pin) question='{"Pin":"Enter PIN for ED25519-SK key /home/somebody/.ssh/id_ed25519_sk:"}' ;;
     touch) question='{"Touch":"Confirm user presence for key ED25519-SK"}' ;;
     touch-card) question='{"TouchCard":"Somebody <somebody@example.org>"}' ;;

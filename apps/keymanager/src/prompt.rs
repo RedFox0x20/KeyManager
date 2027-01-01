@@ -31,6 +31,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
+#[cfg(unix)]
+pub mod window;
+
 /// What to ask in a window.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Prompt {
@@ -48,6 +51,13 @@ pub enum Prompt {
     },
     /// The passphrase of a key with which OpenSSH logs in, to test a host.
     LoginTest(LoginTest),
+    /// Whether a server that OpenSSH does not know yet is the right one.
+    ServerKey(ServerKey),
+    /// What the server itself wants to know for a login, such as a password.
+    Server(ServerQuestion),
+    /// Whether our commands may run on this host, although the server does not tell if the
+    /// key that logs in may run only one command.
+    Commands(String),
     /// The PIN of a security key, with the words of OpenSSH.
     Pin(String),
     /// Tells the user to touch the security key. OpenSSH closes the window.
@@ -75,6 +85,28 @@ pub struct LoginTest {
     pub file: String,
     /// Whether the answer before was wrong.
     pub wrong: bool,
+    /// Whether this is no test, but the login that sets up the host.
+    #[serde(default)]
+    pub sets_up: bool,
+}
+
+/// The key of a server that OpenSSH does not know yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerKey {
+    /// The name and the address, as OpenSSH shows them.
+    pub host: String,
+    pub fingerprint: String,
+    /// What else OpenSSH knows about the key. Usually empty.
+    pub more: String,
+}
+
+/// A question of a server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerQuestion {
+    /// The words of OpenSSH or of the server.
+    pub question: String,
+    /// Whether the server did not accept the answer before.
+    pub again: bool,
 }
 
 /// How much of a long name is shown, from its start and from its end.
@@ -114,6 +146,9 @@ impl Prompt {
             Self::Passphrase(key) => Wording::passphrase(key),
             Self::CardPin { key, card } => Wording::card_pin(key, card),
             Self::LoginTest(test) => Wording::login_test(test),
+            Self::ServerKey(key) => Wording::server_key(key),
+            Self::Server(question) => Wording::server(question),
+            Self::Commands(host) => Wording::commands(host),
             Self::Pin(question) => Wording::security_key_pin(question),
             Self::Touch(question) => Wording::touch(
                 Subject::SecurityKey,
@@ -133,8 +168,12 @@ impl Prompt {
 #[cfg(unix)]
 const ASKPASS_TERMINAL: &str = "KEYMANAGER_ASKPASS_TERMINAL";
 
-/// Names the host whose login is tested, if OpenSSH asks for that.
+/// Names the host, if OpenSSH asks for a login that the window tests or sets up.
 const ASKPASS_HOST: &str = "KEYMANAGER_ASKPASS_HOST";
+/// Exists if the host is set up. Then the server may ask for more than a key.
+const ASKPASS_SETUP: &str = "KEYMANAGER_ASKPASS_SETUP";
+/// Names the socket of the window that shows the questions itself.
+const ASKPASS_WINDOW: &str = "KEYMANAGER_ASKPASS_WINDOW";
 /// What to say after a wrong passphrase.
 const WRONG_PASSPHRASE: &str = "That was not the right passphrase.";
 /// How often a passphrase may be wrong.
@@ -154,6 +193,64 @@ pub fn asking_for_test(host: &str) -> Option<Asking> {
     })
 }
 
+/// How OpenSSH can ask while a host is set up: in the window that listens at this socket, or
+/// else in windows of their own. Nothing if that is not possible either.
+#[cfg(feature = "gui")]
+pub fn asking_for_setup(host: &str, window: Option<&Path>) -> Option<Asking> {
+    let program = crate::program::path().ok()?;
+    let mut variables = vec![
+        (ASKPASS_MARKER.into(), "1".into()),
+        (ASKPASS_HOST.into(), host.into()),
+        (ASKPASS_SETUP.into(), "1".into()),
+    ];
+    match window {
+        Some(socket) => variables.push((ASKPASS_WINDOW.into(), socket.into())),
+        None if !has_window() => return None,
+        None => {}
+    }
+    Some(Asking::Program {
+        program: program.to_owned(),
+        variables,
+    })
+}
+
+/// Understands the question of OpenSSH about a server that it does not know.
+fn server_key_in(question: &str) -> Option<ServerKey> {
+    let (_, text) = question.split_once("The authenticity of host '")?;
+    let (host, text) = text.split_once("' can't be established.")?;
+    let (text, _) = text.split_once("Are you sure you want to continue connecting")?;
+    let fingerprint = text
+        .split_whitespace()
+        .find(|word| word.starts_with("SHA256:"))?;
+    let is_known = |line: &&str| {
+        line.is_empty() || line.contains("SHA256:") || line.contains("not known by any other names")
+    };
+    let more = text.lines().map(str::trim).filter(|line| !is_known(line));
+    Some(ServerKey {
+        host: host.to_owned(),
+        fingerprint: fingerprint.trim_end_matches('.').to_owned(),
+        more: more.collect::<Vec<_>>().join(" "),
+    })
+}
+
+/// Asks what OpenSSH or the server wants to know when a host is set up, apart from keys.
+fn ask_for_setup(question: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let withdrawn = AtomicBool::new(false);
+    if question.contains("(yes/no") || question.contains("type 'yes'") {
+        // Nobody may agree to something that we do not understand.
+        let Some(key) = server_key_in(question) else {
+            return Ok(None);
+        };
+        let answer = ask_in_window(&Prompt::ServerKey(key), &withdrawn)?;
+        return Ok(answer.map(|_| Zeroizing::new(b"yes".to_vec())));
+    }
+    let question = ServerQuestion {
+        question: question.trim().to_owned(),
+        again: false,
+    };
+    ask_in_window(&Prompt::Server(question), &withdrawn)
+}
+
 /// The file of the key for which OpenSSH wants the passphrase.
 fn key_in_question(question: &str) -> Option<&str> {
     question
@@ -162,15 +259,16 @@ fn key_in_question(question: &str) -> Option<&str> {
         .strip_suffix("':")
 }
 
-/// Asks for the passphrase of a key. OpenSSH would ask again after a wrong one, without
+/// Asks for the passphrase of a key with which OpenSSH logs in. OpenSSH would ask again after a wrong one, without
 /// telling why, so it is checked here.
-fn ask_for_test(host: String, file: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+fn ask_for_login(host: String, file: &str, sets_up: bool) -> Result<Option<Zeroizing<Vec<u8>>>> {
     // OpenSSH shortens long names. Then it has to check the passphrase.
     let key = std::fs::read(file).ok().map(Zeroizing::new);
     let mut prompt = LoginTest {
         host,
         file: file.to_owned(),
         wrong: false,
+        sets_up,
     };
     let withdrawn = AtomicBool::new(false);
     for left in (0..TRIES).rev() {
@@ -199,12 +297,14 @@ pub fn answer_openssh(question: &str) -> Result<bool> {
     let only_informs = std::env::var_os("SSH_ASKPASS_PROMPT").is_some_and(|kind| kind == "none");
     let answer = match std::env::var(ASKPASS_HOST) {
         Ok(host) if !only_informs && !question.starts_with("Enter PIN for ") => {
-            // Anything else would be about the server, such as its key or a password. A
-            // test does not ask for that, and the server may have chosen the words.
-            let Some(file) = key_in_question(question) else {
-                return Ok(false);
-            };
-            ask_for_test(host, file)?
+            let sets_up = std::env::var_os(ASKPASS_SETUP).is_some();
+            match key_in_question(question) {
+                Some(file) => ask_for_login(host, file, sets_up)?,
+                None if sets_up => ask_for_setup(question)?,
+                // This is about the server, such as its key or a password. A test does not
+                // ask for that, and the server may have chosen the words.
+                None => return Ok(false),
+            }
         }
         _ => ask_for_openssh(short(question.trim()), only_informs)?,
     };
@@ -237,11 +337,16 @@ fn ask_for_openssh(question: String, only_informs: bool) -> Result<Option<Zeroiz
         )?;
         return Ok(answer.map(|text| Zeroizing::new(text.as_bytes().to_vec())));
     }
-    ask_in_this_process(if only_informs {
+    let prompt = if only_informs {
         Prompt::Touch(question)
     } else {
         Prompt::Pin(question)
-    })
+    };
+    #[cfg(unix)]
+    if let Some(socket) = std::env::var_os(ASKPASS_WINDOW) {
+        return window::ask(socket.as_ref(), &prompt);
+    }
+    ask_in_this_process(prompt)
 }
 
 /// Opens the window here, since OpenSSH ends this process after the touch.
@@ -284,6 +389,8 @@ fn open_window(prompt: &Prompt) -> Result<Child> {
         // would answer too, instead of opening the window.
         .env_remove(ASKPASS_MARKER)
         .env_remove(ASKPASS_HOST)
+        .env_remove(ASKPASS_SETUP)
+        .env_remove(ASKPASS_WINDOW)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -344,6 +451,10 @@ fn wait_for_answer(
 fn ask_in_window(prompt: &Prompt, withdrawn: &AtomicBool) -> Result<Option<Zeroizing<Vec<u8>>>> {
     if let Some(answer) = simulated_answer() {
         return Ok((!answer.is_empty()).then(|| Zeroizing::new(answer)));
+    }
+    #[cfg(unix)]
+    if let Some(socket) = std::env::var_os(ASKPASS_WINDOW) {
+        return window::ask(socket.as_ref(), prompt);
     }
     wait_for_answer(open_window(prompt)?, withdrawn)
 }
@@ -551,12 +662,96 @@ impl Wording {
     /// Asks for the passphrase of a key that shall log in to a host.
     #[cfg(feature = "gui")]
     fn login_test(test: &LoginTest) -> Self {
-        let action = format!("Test the login to {}", short(&test.host));
+        let host = short(&test.host);
+        let action = if test.sets_up {
+            format!("Log in to {host}")
+        } else {
+            format!("Test the login to {host}")
+        };
         let facts = vec![("Key", short_path(&test.file))];
         let purpose = Purpose::Login(String::new());
         let mut words = Self::secret(Subject::Ssh, action, facts, &purpose);
         words.mistake = test.wrong.then_some(WRONG_PASSPHRASE);
         words
+    }
+
+    /// Asks whether this is the right server.
+    #[cfg(feature = "gui")]
+    fn server_key(key: &ServerKey) -> Self {
+        let mut facts = vec![
+            ("Server", short(&key.host)),
+            (FINGERPRINT, short(&key.fingerprint)),
+        ];
+        if !key.more.is_empty() {
+            facts.push(("OpenSSH says", short(&key.more)));
+        }
+        Self {
+            subject: Subject::Ssh,
+            title: "Is this the right server?".to_owned(),
+            mistake: None,
+            action: "OpenSSH does not know this server yet".to_owned(),
+            facts,
+            warning: None,
+            field: String::new(),
+            button: "Trust this server".to_owned(),
+            note: Some(
+                "Compare the fingerprint with the one that the administrator gave you, or that \
+                 ssh-keygen -lf shows on the server for its key in /etc/ssh. If they differ, \
+                 somebody may be between you and the server.",
+            ),
+        }
+    }
+
+    /// Asks what a server wants to know.
+    #[cfg(feature = "gui")]
+    fn server(question: &ServerQuestion) -> Self {
+        let text = question.question.trim_end_matches([':', ' ']);
+        let is_password = text.to_lowercase().ends_with("password");
+        let (field, note) = if is_password {
+            (
+                "Password of the server",
+                "Not the passphrase of a key. The password goes only to the server, and is not \
+                 saved.",
+            )
+        } else {
+            (
+                "Answer",
+                "Your answer goes only to the server, and is not saved.",
+            )
+        };
+        Self {
+            subject: Subject::Ssh,
+            title: "The server asks".to_owned(),
+            mistake: question
+                .again
+                .then_some("The server did not accept that. Try again."),
+            action: "Log in to install the key".to_owned(),
+            facts: vec![("Question", short(&question.question))],
+            warning: None,
+            field: field.to_owned(),
+            button: "Continue".to_owned(),
+            note: Some(note),
+        }
+    }
+
+    /// Asks whether our commands may run.
+    #[cfg(feature = "gui")]
+    fn commands(host: &str) -> Self {
+        Self {
+            subject: Subject::Ssh,
+            title: "Run commands on this server?".to_owned(),
+            mistake: None,
+            action: "Installing the key needs a few commands there".to_owned(),
+            facts: vec![("Server", short(host))],
+            warning: Some(
+                "The server does not tell whether the key that logs in may run only one command. \
+                 If so, that command would run now instead of ours."
+                    .to_owned(),
+            ),
+            field: String::new(),
+            button: "Go on".to_owned(),
+            note: None,
+        }
     }
 
     /// Asks for the PIN of the card that has a key which one of our programs needs.
@@ -1304,9 +1499,40 @@ mod tests {
                 Prompt::Touch(_) => 5,
                 Prompt::TouchCard(_) => 6,
                 Prompt::LoginTest(_) => 7,
+                Prompt::ServerKey(_) => 8,
+                Prompt::Server(_) => 9,
+                Prompt::Commands(_) => 10,
             });
         }
-        assert_eq!(kinds.len(), 8);
+        assert_eq!(kinds.len(), 11);
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn question_about_an_unknown_server_is_understood() {
+        let question = "The authenticity of host 'web (192.0.2.1)' can't be established.\n\
+            ED25519 key fingerprint is: SHA256:abc+/1.\n\
+            This host key is known by the following other names/addresses:\n    \
+            ~/.ssh/known_hosts:3: old\n\
+            Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
+        let key = server_key_in(question).unwrap();
+        assert_eq!(key.host, "web (192.0.2.1)");
+        assert_eq!(key.fingerprint, "SHA256:abc+/1");
+        assert!(key.more.contains("~/.ssh/known_hosts:3: old"));
+        assert!(!key.more.contains("SHA256"));
+
+        let plain = "This key is not known by any other names.";
+        let lines: Vec<_> = question.lines().collect();
+        let question = [lines[0], lines[1], plain, lines[4]].join("\n");
+        assert_eq!(server_key_in(&question).unwrap().more, "");
+
+        // Nobody can agree to what we do not understand.
+        for other in [
+            "Continue anyway (yes/no)?",
+            &question.replace("SHA256", "MD5"),
+        ] {
+            assert!(server_key_in(other).is_none(), "{other}");
+        }
     }
 
     #[test]

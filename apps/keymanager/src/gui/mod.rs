@@ -16,6 +16,7 @@ pub mod offscreen;
 mod pages;
 mod palette;
 pub mod prompt;
+mod questions;
 mod theme;
 mod widgets;
 mod worker;

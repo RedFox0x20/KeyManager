@@ -225,7 +225,7 @@ impl Hosts {
         card_actions(ui, |ui| {
             self.device_buttons(ui, row, shared);
             if row.takes_keys() {
-                self.key_menus(ui, row.target(), shared);
+                self.key_buttons(ui, row.target());
                 self.manage_button(ui, row.target(), row.can_connect(), shared);
             }
         });

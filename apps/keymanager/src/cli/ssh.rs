@@ -6,21 +6,19 @@ use super::output::{Output, lines};
 use super::passphrase::{self, Source};
 use super::rows::{OldRow, known, outdated};
 use super::{Context, Exit, access, tailscale};
-use crate::activity::{INSTALLED_SSH_KEY, LET_HOST_IN, record};
+use crate::activity::record;
 use crate::agent_keys;
-use crate::host_access::account_here;
+use crate::deploy::{Deployment, Guide, Named, both_ways_warning};
 use crate::messages::{ask, printable};
 use crate::new_keys;
 use crate::own;
 use crate::prompt::Subject;
-use crate::report::Reporter;
 use crate::rotation::{mentions, user_files};
 use crate::ssh_keys;
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use km_core::algorithm::SshAlgorithm;
 use km_core::outdated::Outdated;
-use km_core::settings::Settings;
 use km_platform::fs::Access;
 use km_platform::paths::Paths;
 use km_ssh::config::{Document, Scope, to_home_manager};
@@ -29,7 +27,7 @@ use km_ssh::health::{Unlisted, unlisted_keys};
 use km_ssh::login::Login;
 use km_ssh::session::{Asking, Client, HostKeyIssue, Outcome, SessionError, TestReport};
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart};
-use km_ssh::way_back::{self, HostKey, Wanted};
+use km_ssh::way_back::{self, Wanted};
 use km_ssh::{agent_client, store};
 use secrecy::SecretString;
 use serde::Serialize;
@@ -198,12 +196,6 @@ pub enum Host {
         /// Port of the server, if not the one in the configuration
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         port: Option<u16>,
-        /// Wait for a key press before closing
-        #[arg(long, hide = true)]
-        wait: bool,
-        /// Folder in which the window waits for the result
-        #[arg(long, hide = true)]
-        report: Option<PathBuf>,
     },
 }
 
@@ -814,27 +806,15 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
             both_ways,
             remote,
             port,
-            wait,
-            report,
         } => {
             let client = client.with_port(*port);
-            let both_ways = both_ways.then_some(remote);
-            let work = || {
-                let reporter = report.as_deref().map(Reporter::start).transpose()?;
-                let result = keys.get(key).map_err(Into::into).and_then(|key| {
-                    warn_about(&key.name, ssh_keys::warnings(&key), cx);
-                    deploy(&client, host, &key, both_ways, cx)
-                });
-                if let Some(reporter) = reporter {
-                    let problem = match &result {
-                        Ok(deployed) => deployed.problem().map(str::to_owned),
-                        Err(error) => Some(format!("{error:#}")),
-                    };
-                    reporter.finish(problem.as_deref());
-                }
-                Ok(result?.is_complete)
-            };
-            return end_of(work(), *wait, cx);
+            let key = keys.get(key)?;
+            warn_about(&key.name, ssh_keys::warnings(&key), cx);
+            return Ok(if deploy(&client, host, &key, *both_ways, remote, cx)? {
+                Exit::Success
+            } else {
+                Exit::Failure
+            });
         }
     }
     Ok(Exit::Success)
@@ -857,104 +837,82 @@ fn end_of(result: Result<bool>, wait: bool, cx: &Context) -> Result<Exit> {
     })
 }
 
-/// What became of installing a key.
-#[derive(Debug, Default)]
-struct Deployed {
-    /// Whether nothing is left to do for the user.
-    is_complete: bool,
-    /// Whether the server accepts the key, as far as it tells.
-    works: bool,
+/// Talks in the terminal during an installation.
+struct InTerminal<'a> {
+    host: &'a str,
+    remote: &'a RemoteKey,
+    /// What the file says that the options name.
+    passphrase: Option<SecretString>,
+    cx: &'a Context,
 }
 
-impl Deployed {
-    /// What the window tells the user, who has read the details in the terminal.
-    const fn problem(&self) -> Option<&'static str> {
-        if !self.works {
-            Some("the key cannot log in there yet; the terminal says why")
-        } else if !self.is_complete {
-            Some("the host cannot log in here yet; the terminal says why")
-        } else {
-            None
-        }
+impl InTerminal<'_> {
+    fn can_ask(&self) -> bool {
+        !self.cx.batch && std::io::stdin().is_terminal()
     }
 }
 
-/// Adds a key to the account on a host, and the key of that account here if the
-/// user wants it `both_ways`. Returns false if something is left for the user to do.
+impl Guide for InTerminal<'_> {
+    fn step(&self, text: &str) {
+        self.cx.message(&format!("{text}…"));
+    }
+
+    fn tell(&self, text: &str) {
+        self.cx.message(text);
+    }
+
+    fn may_run(&self, login: &Login) -> Result<bool> {
+        super::keys::may_run_commands(login, self.host, self.cx)
+    }
+
+    fn name(&self, login: &Login, wanted: &Wanted<'_>) -> Result<Named> {
+        if !self.can_ask() {
+            return Ok((None, None));
+        }
+        let host = &printable(self.host);
+        self.tell(&format!("{host} has no key yet, so one is created there."));
+        ask_remote_name(login, host, wanted, self.cx)
+    }
+
+    fn passphrase(&self) -> Result<Option<SecretString>> {
+        if self.passphrase.is_none() && !self.remote.no_passphrase && self.can_ask() {
+            return passphrase::ask_optional(&format!("the new key on {}", printable(self.host)));
+        }
+        Ok(self.passphrase.clone())
+    }
+}
+
+/// Installs a key on a host. `remote` is about the key of the host, if that may log in
+/// here. Returns false if something is left for the user to do.
 fn deploy(
     client: &Client,
     host: &str,
     key: &KeyEntry,
-    both_ways: Option<&RemoteKey>,
+    both_ways: bool,
+    remote: &RemoteKey,
     cx: &Context,
-) -> Result<Deployed> {
-    let passphrase = both_ways.map(RemoteKey::passphrase).transpose()?.flatten();
-    if both_ways.is_some() {
+) -> Result<bool> {
+    let guide = InTerminal {
+        host,
+        remote,
+        passphrase: remote.passphrase()?,
+        cx,
+    };
+    if both_ways {
         // Asked first, so that nothing has changed anywhere if the answer is no.
-        cx.confirm(&format!(
-            "Whoever controls your account on {host} will be able to log in to this computer as \
-             you. Go on?"
-        ))?;
+        cx.confirm(&format!("{} Go on?", both_ways_warning(host)))?;
     }
-    cx.message(&format!("Connecting to {}…", printable(host)));
+    guide.step(&format!("Connecting to {}", printable(host)));
     let login = Login::open(client, host)?;
-    if !super::keys::may_run_commands(&login, host, cx)? {
-        bail!("nothing was sent to {host}; add the key there in another way");
-    }
-    cx.message("Logged in. Installing the key…");
-    let mut deployed = install(&login, host, key, cx)?;
-    if !deployed.works {
-        // The user knows why by now.
-    } else if km_ssh::rotation::refuses(client, host, &key.public_key).unwrap_or(false) {
-        // For example because others may write to the home directory there.
-        cx.message(&format!(
-            "warning: {host} has {} in its list, but does not accept it. Check the settings of its \
-             SSH server, and the permissions of ~ and ~/.ssh there.",
-            key.name
-        ));
-        deployed = Deployed::default();
-    } else {
-        cx.message(&format!("{} can now log in to {host}.", key.name));
-    }
-    if let Some(remote) = both_ways {
-        cx.message(&format!("Looking for the key of {}…", printable(host)));
-        let key = key_of_host(&login, host, remote, passphrase, cx)?;
-        deployed.is_complete &= let_in(&key, host, cx)?;
-    }
-    Ok(deployed)
-}
-
-/// Installs a key on a host. Returns false if the user has to do it instead.
-fn install(login: &Login, host: &str, key: &KeyEntry, cx: &Context) -> Result<Deployed> {
-    let name = &key.name;
-    let is_refused = login.accepted().accepts(&key.public_key) == Some(false);
-    if is_refused {
-        cx.message(&super::keys::refused_kind(host, name, &key.public_key));
-    }
-    let account = login.account()?;
-    if let Some(account) = account.filter(|account| !account.takes_keys()) {
-        if login.knows(&account, &key.public_key)? {
-            return Ok(Deployed {
-                is_complete: true,
-                works: !is_refused,
-            });
-        }
-        cx.message(&format!(
-            "{host} does not take new keys from ~/.ssh/authorized_keys, so {name} cannot log in \
-             there yet. {}",
-            account.instructions(host, &key.public_key)
-        ));
-        return Ok(Deployed::default());
-    }
-    login.install_key(&key.public_key)?;
-    record(&cx.paths, INSTALLED_SSH_KEY, &format!("{name} on {host}"));
-    if is_refused {
-        cx.message(&format!("{name} is now in the list of keys on {host}."));
-    }
-    Ok(Deployed {
-        is_complete: true,
-        works: !is_refused,
-    })
+    let deployment = Deployment {
+        paths: &cx.paths,
+        client,
+        host,
+        key,
+        both_ways,
+        remote_name: remote.name.as_deref(),
+    };
+    Ok(deployment.run(&login, &guide)?.is_complete)
 }
 
 impl RemoteKey {
@@ -968,70 +926,9 @@ impl RemoteKey {
     }
 }
 
-/// Finds the key of the account on a host, or creates one. In a terminal, the user is
-/// asked for what the options do not say.
-fn key_of_host(
-    login: &Login,
-    host: &str,
-    remote: &RemoteKey,
-    mut passphrase: Option<SecretString>,
-    cx: &Context,
-) -> Result<HostKey> {
-    let can_ask = !cx.batch && std::io::stdin().is_terminal();
-    let host = &printable(host);
-    let ours = KeyStore::new(cx.paths.ssh()).list()?;
-    let mut wanted = Wanted {
-        name: remote.name.as_deref(),
-        algorithm: new_keys::ssh(&Settings::load(&cx.paths)?.defaults).algorithm,
-        our_keys: &ours,
-    };
-    let mut found = login.find_key(&wanted)?;
-    let chosen;
-    if found.is_none() && wanted.name.is_none() && can_ask {
-        cx.message(&format!("{host} has no key yet, so one is created there."));
-        (chosen, found) = ask_remote_name(login, host, &wanted, cx)?;
-        wanted.name = chosen.as_deref();
-    }
-    if let Some(key) = found {
-        cx.message(&format!(
-            "{host} has the key ~/.ssh/{} already. It is used as it is, with the passphrase \
-             that it has. For another one, use --both-ways with --remote-name.",
-            key.name
-        ));
-        return Ok(key);
-    }
-    if passphrase.is_none() && !remote.no_passphrase && can_ask {
-        passphrase = passphrase::ask_optional(&format!("the new key on {host}"))?;
-    }
-    cx.message(&format!("Creating a key on {host}…"));
-    let key = login.create_key(&wanted, passphrase.as_ref())?;
-    let protection = if passphrase.is_some() {
-        "with the passphrase"
-    } else {
-        "without a passphrase"
-    };
-    cx.message(&format!(
-        "Created the key ~/.ssh/{} on {host}, {protection}.",
-        key.name
-    ));
-    if !key.has_usual_name() {
-        cx.message(&format!(
-            "OpenSSH on {host} does not try this key by itself. Use it there with ssh -i \
-             '~/.ssh/{0}', or add this line to ~/.ssh/config there: IdentityFile \"~/.ssh/{0}\"",
-            key.name
-        ));
-    }
-    Ok(key)
-}
-
 /// Asks for the file name of a new key on a host. Returns none for the usual one, and
 /// the key if there is one with that name.
-fn ask_remote_name(
-    login: &Login,
-    host: &str,
-    wanted: &Wanted<'_>,
-    cx: &Context,
-) -> Result<(Option<String>, Option<HostKey>)> {
+fn ask_remote_name(login: &Login, host: &str, wanted: &Wanted<'_>, cx: &Context) -> Result<Named> {
     let usual = way_back::usual_name(wanted.algorithm);
     loop {
         let text = super::answer(&format!("File name of the key on {host} [{usual}]: "))?;
@@ -1053,44 +950,6 @@ fn ask_remote_name(
             Err(error) => return Err(error.into()),
         }
     }
-}
-
-/// Allows a host to log in to this computer with its key. Returns false if the user has
-/// to do it instead.
-fn let_in(key: &HostKey, host: &str, cx: &Context) -> Result<bool> {
-    let fingerprint = &key.fingerprint;
-    let list = cx.paths.ssh_authorized_keys();
-    let account = account_here(&cx.paths);
-    if !account.takes_keys() {
-        if account.knows_here(&key.public_key) {
-            cx.message(&format!(
-                "This computer accepts the key of {host} ({fingerprint}) already."
-            ));
-            return Ok(true);
-        }
-        cx.message(&format!(
-            "This computer does not take new keys from ~/.ssh/authorized_keys, so {host} \
-             ({fingerprint}) cannot log in here yet. {}",
-            account.instructions("this computer", &key.public_key)
-        ));
-        return Ok(false);
-    }
-    let place = list.display();
-    // The user can add the line there if we may not.
-    let is_added = way_back::authorize(&list, &key.public_key)
-        .with_context(|| format!("add this line to {place} yourself: {}", key.public_key))?;
-    if is_added {
-        record(&cx.paths, LET_HOST_IN, &format!("{host} ({fingerprint})"));
-        cx.message(&format!(
-            "Added the key of {host} ({fingerprint}) to {place}. It can log in here if this \
-             computer runs an SSH server that accepts this type of key. This was not tested."
-        ));
-    } else {
-        cx.message(&format!(
-            "The key of {host} ({fingerprint}) is in {place} already."
-        ));
-    }
-    Ok(true)
 }
 
 /// Deletes a key, and returns a message about what is left.
