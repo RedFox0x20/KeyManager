@@ -8,6 +8,7 @@ mod certificates;
 mod contacts;
 pub mod dashboard;
 mod encryption;
+mod file_keys;
 mod files;
 mod git;
 mod hardware;
@@ -17,6 +18,7 @@ mod openpgp;
 pub mod parts;
 pub mod settings;
 mod signing;
+mod slow;
 mod smime;
 mod ssh_ca;
 mod ssh_config;
@@ -169,7 +171,7 @@ impl Page {
             Self::Certificates => "Certificates",
             Self::Smime => "S/MIME",
             Self::Tls => "TLS check",
-            Self::Files => "Files & releases",
+            Self::Files => "Signed releases",
             Self::SshCa => "SSH certificates",
             Self::Health => "Key health",
             Self::Contacts => "Contacts",

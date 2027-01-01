@@ -168,9 +168,9 @@ there `me`.
 
 ## Encrypt, decrypt and certificates
 
-1. On the page *Encrypt & decrypt*, choose *File*, then *Browse*, and pick `note.txt`. Choose the key
+1. On the page *Encrypt & decrypt*, tab *Encrypt*, choose *File*, then *Browse*, and pick `note.txt`. Choose the key
    of *Test*, and encrypt. The window names the new file.
-2. Open the new file on the same page. The result is the same as `note.txt`.
+2. Open the new file on the tab *Decrypt*. The result is the same as `note.txt`.
 3. Create an authority and a certificate for this computer:
 
        keymanager cert authority generate testca --algorithm ecdsa-p256 --no-passphrase
@@ -292,7 +292,7 @@ Copied secrets must disappear. Public keys may stay.
    does not ask any more.
 3. Create a large file of 4 GB: on Linux with `truncate -s 4G large`, on macOS with
    `mkfile -n 4g large`, on Windows with `fsutil file createnew large 4294967296`. Encrypt it with age
-   on the page *Files & releases*, and close the window while that runs. It says that something is
+   on the page *Encrypt & decrypt*, and close the window while that runs. It says that something is
    still running.
 4. Choose *Close anyway*. The window closes, and there is no file `large.age`. Write down if another
    new file is left. Delete the large file.

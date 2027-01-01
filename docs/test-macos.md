@@ -116,7 +116,8 @@ Personality*. Only *Case-sensitive* in it means that they differ.
 1. `keymanager ssh generate id_case --no-passphrase`, then `keymanager ssh generate ID_CASE
    --no-passphrase`. The second one is refused, and `keymanager ssh export id_case` prints the same as
    before.
-2. Create an age key `laptop` and then `Laptop`, on the page *Files & releases*. The second one is
+2. Create an age key `laptop` and then `Laptop`, on the page *Encrypt & decrypt*,
+   tab *age keys*. The second one is
    refused, or both are in the list and work.
 3. Unpack a folder from Linux that has the files `a.txt` and `A.txt`, encrypted with `keymanager age
    encrypt`. The program says that a file is in the way. It does not lose one without a word.

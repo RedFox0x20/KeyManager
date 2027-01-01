@@ -1,7 +1,8 @@
 # Files and releases
 
 For OpenPGP, see [OpenPGP](openpgp.md); for certificates, [Certificates](certificates.md).
-The section *Files & releases* covers the rest.
+In the window, age is on the page *Encrypt & decrypt*, where you choose between it and OpenPGP.
+The page *Signed releases* has minisign and the signed lists.
 
 ## age
 

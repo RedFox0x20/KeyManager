@@ -1,11 +1,12 @@
 //! Signing and checking with minisign.
 
-use super::keys::{Key, Keys, Kind};
-use super::{Slow, two_cards};
+use super::two_cards;
 use crate::activity;
 use crate::files::{MinisignKeys, minisign_keys, open_counted};
 use crate::gui::pages::Shared;
+use crate::gui::pages::file_keys::{Key, Keys, Kind};
 use crate::gui::pages::parts::{FileField, Finding, reports};
+use crate::gui::pages::slow::Slow;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     SecretInput, callout, labelled, primary_button, section_gap, strength_badge, text_field,
@@ -280,8 +281,9 @@ impl Minisign {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::pages::Page;
     use crate::gui::pages::testing::{open, wait};
+    use crate::gui::pages::{Page, Pages};
+    use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
     #[test]
@@ -318,11 +320,9 @@ mod tests {
     fn check_of_another_file_is_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = open(Page::Files, Paths::below(dir.path()));
-        harness.state_mut().files.open = [false, true, false];
         harness.run_steps(3);
         let minisign = &mut harness.state_mut().files.minisign;
-        minisign.checking.is_check = true;
-        let progress = minisign.checking.progress.clone();
+        let progress = minisign.checking.pretend_check();
         minisign.signature.path = "/other.minisig".to_owned();
         harness.run_steps(3);
         assert!(progress.is_cancelled());
@@ -332,8 +332,13 @@ mod tests {
     fn new_key_can_sign_releases_right_away() {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = open(Page::Files, Paths::below(dir.path()));
-        // The section for releases reads the keys now.
-        harness.state_mut().files.open = [false, true, true];
+        let tab = |harness: &mut Harness<'_, Pages>, name| {
+            harness.get_by_role_and_label(egui::Role::Tab, name).click();
+            harness.run_steps(3);
+        };
+        // This tab reads the keys now.
+        tab(&mut harness, "Signed lists");
+        tab(&mut harness, "minisign");
         wait(&mut harness, |h| {
             h.query_by_label_contains("New minisign key").is_some()
         });
@@ -348,6 +353,8 @@ mod tests {
         harness.get_by_label("No password (less secure)").click();
         harness.run_steps(6);
         harness.get_by_label("Create key").click();
+        wait(&mut harness, |h| h.query_by_label("Create key").is_none());
+        tab(&mut harness, "Signed lists");
         wait(&mut harness, |h| h.state().files.releases.offers("release"));
     }
 }

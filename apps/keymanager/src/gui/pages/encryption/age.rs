@@ -1,20 +1,20 @@
 //! Encrypting and decrypting with age.
 
-use super::keys::{Key, Keys, Kind};
-use super::{Slow, two_cards};
 use crate::activity;
 use crate::contacts::{Advice, open_book};
 use crate::files::{
     age_keys, decrypted_name, encrypt_path, encrypted_name, is_folder_name, open_counted, unpack,
 };
 use crate::gui::pages::Shared;
+use crate::gui::pages::file_keys::{Key, Keys, Kind};
 use crate::gui::pages::parts::{
-    Browse, Input, Source, Subject, output_box, recipient_box, secret_box, unverified_notes,
+    Input, Source, Subject, output_box, recipient_box, secret_box, unverified_notes,
 };
+use crate::gui::pages::slow::Slow;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    SecretInput, callout, description, field_width, labelled, primary_button, section_gap,
-    strength_badge, working,
+    SecretInput, callout, description, field_width, labelled, primary_button, strength_badge,
+    working,
 };
 use crate::gui::worker::Task;
 use crate::messages::{with_extension, write_file};
@@ -58,7 +58,6 @@ struct Question {
 
 pub struct Age {
     keys: Keys,
-    input: Input,
     with_password: bool,
     recipients: BTreeSet<String>,
     password: SecretInput,
@@ -68,7 +67,6 @@ pub struct Age {
     /// What the encrypted text is the answer to.
     asked: (Subject, Question),
     encrypted: Option<Zeroizing<String>>,
-    sealed: Input,
     need: Option<(Subject, Task<Result<Need, String>>)>,
     candidate: usize,
     secret: SecretInput,
@@ -81,14 +79,8 @@ pub struct Age {
 
 impl Default for Age {
     fn default() -> Self {
-        // This page is about files first of all.
-        let input = || Input {
-            is_file: true,
-            ..Input::default()
-        };
         Self {
             keys: Keys::new(Kind::Age),
-            input: input(),
             with_password: false,
             recipients: BTreeSet::new(),
             password: SecretInput::default(),
@@ -97,7 +89,6 @@ impl Default for Age {
             encrypting: Slow::default(),
             asked: Default::default(),
             encrypted: None,
-            sealed: input(),
             need: None,
             candidate: 0,
             secret: SecretInput::default(),
@@ -234,12 +225,12 @@ impl Age {
         self.need = None;
     }
 
-    pub fn encrypt(&mut self, path: &Path) {
-        self.input.choose(path);
-    }
-
-    pub fn open(&mut self, path: &Path) {
-        self.sealed.choose(path);
+    /// Forgets everything about the file that was opened last.
+    pub fn forget(&mut self) {
+        self.need = None;
+        self.candidate = 0;
+        self.secret = SecretInput::default();
+        self.decrypted = None;
     }
 
     pub fn import_key(&mut self, path: Option<&Path>) {
@@ -260,16 +251,8 @@ impl Age {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
+    pub fn show_keys(&mut self, ui: &mut Ui, shared: &mut Shared) {
         self.keys.show(ui, shared);
-        section_gap(ui);
-        two_cards(ui, ["Encrypt", "Decrypt"], |ui, index| {
-            if index == 0 {
-                self.encrypt_card(ui, shared);
-            } else {
-                self.decrypt_card(ui, shared);
-            }
-        });
     }
 
     fn recipient_list(&mut self, ui: &mut Ui, keys: &[Key]) {
@@ -279,7 +262,8 @@ impl Age {
         });
         ui.label("Who can open it");
         if keys.is_empty() {
-            let text = "There is no key yet. Create or import one above, or use a password.";
+            let text =
+                "There is no key yet. Create or import one on the tab age keys, or use a password.";
             description(ui, text);
         }
         egui::ScrollArea::vertical()
@@ -304,10 +288,10 @@ impl Age {
     }
 
     /// Explains why encryption cannot start yet.
-    fn problem(&self, keys: &[Key]) -> Option<&'static str> {
+    fn problem(&self, input: &Input, keys: &[Key]) -> Option<&'static str> {
         let chosen = || keys.iter().filter(|k| self.recipients.contains(&k.name));
         let weak = |key: &Key| key.strength == Strength::Classical;
-        if self.input.is_empty() {
+        if input.is_empty() {
             Some("Enter a text or choose a file or folder.")
         } else if self.with_password {
             if self.password.is_empty() {
@@ -329,10 +313,8 @@ impl Age {
         }
     }
 
-    fn encrypt_card(&mut self, ui: &mut Ui, shared: &mut Shared) {
-        let browse = Browse::FileOrFolder;
-        self.input
-            .show_for(ui, "Text, file or folder to encrypt", browse, shared);
+    /// Everything below the text or file.
+    pub fn encrypt(&mut self, ui: &mut Ui, input: &Input, shared: &mut Shared) {
         ui.horizontal_wrapped(|ui| {
             ui.radio_value(&mut self.with_password, false, "For chosen people");
             ui.radio_value(&mut self.with_password, true, "With a password");
@@ -348,7 +330,7 @@ impl Age {
             keys = loaded;
             self.recipient_list(ui, &keys);
         }
-        let problem = self.problem(&keys);
+        let problem = self.problem(input, &keys);
         let chosen = keys.iter().filter(|k| self.recipients.contains(&k.name));
         unverified_notes(ui, chosen.clone().map(|key| &key.advice));
         let is_weak = chosen.clone().any(|key| !key.strength.is_quantum_safe());
@@ -357,14 +339,14 @@ impl Age {
                         file now could read it with a future quantum computer.";
             callout(ui, Tone::Warning, text);
         }
-        if self.input.is_file {
+        if input.is_file {
             let text = "Replace the encrypted file if there is one";
             ui.checkbox(&mut self.replace, text);
         }
         ui.horizontal_wrapped(|ui| {
             let ready = problem.is_none() && !self.encrypting.is_running();
             if primary_button(ui, "Encrypt", ready) {
-                self.start_encrypting(ui, shared);
+                self.start_encrypting(ui, input, shared);
             }
             self.encrypting.show(ui);
         });
@@ -372,7 +354,7 @@ impl Age {
             description(ui, problem);
         }
         if self.encrypted.is_some()
-            && !(self.input.is_about(&self.asked.0) && self.asked.1 == self.question())
+            && !(input.is_about(&self.asked.0) && self.asked.1 == self.question())
         {
             // The text would seem to be for the new recipients.
             self.encrypted = None;
@@ -389,35 +371,35 @@ impl Age {
         }
     }
 
-    fn start_encrypting(&mut self, ui: &Ui, shared: &Shared) {
+    fn start_encrypting(&mut self, ui: &Ui, input: &Input, shared: &Shared) {
         self.encrypted = None;
         let paths = shared.paths.clone();
         let recipients = self.recipients.clone();
         let password = self.with_password.then(|| self.password.take());
         self.repeat = SecretInput::default();
         // The password was taken out above.
-        self.asked = (self.input.subject(), self.question());
-        let (source, replace) = (self.input.source(), self.replace);
+        self.asked = (input.subject(), self.question());
+        let (source, replace) = (input.source(), self.replace);
         self.encrypting.start(ui, move |progress| {
             seal(&paths, &recipients, password, &source, replace, progress)
         });
     }
 
     /// Finds out what the file needs whenever the user changes it.
-    fn update_need(&mut self, ui: &Ui, paths: &Paths) {
-        if !self.sealed.is_about(&self.opened) {
+    fn update_need(&mut self, ui: &Ui, sealed: &Input, paths: &Paths) {
+        if !sealed.is_about(&self.opened) {
             // The result would seem to be about the new file.
             self.decrypted = None;
         }
-        if self.sealed.is_empty() {
+        if sealed.is_empty() {
             self.need = None;
         } else if self
             .need
             .as_ref()
-            .is_none_or(|(old, _)| !self.sealed.is_about(old))
+            .is_none_or(|(old, _)| !sealed.is_about(old))
         {
-            let subject = self.sealed.subject();
-            let (paths, source) = (paths.clone(), self.sealed.source());
+            let subject = sealed.subject();
+            let (paths, source) = (paths.clone(), sealed.source());
             let task = Task::spawn(ui.ctx(), move || {
                 find_need(&paths, &source).map_err(|error| format!("{error:#}"))
             });
@@ -486,12 +468,12 @@ impl Age {
         }
     }
 
-    fn decrypt_card(&mut self, ui: &mut Ui, shared: &mut Shared) {
-        self.sealed.show(ui, "Encrypted text or .age file", shared);
-        self.update_need(ui, &shared.paths);
+    /// Everything below the encrypted text or file.
+    pub fn decrypt(&mut self, ui: &mut Ui, sealed: &Input, shared: &mut Shared) {
+        self.update_need(ui, sealed, &shared.paths);
         let (key, ready) = self.show_need(ui);
-        if self.sealed.is_file {
-            let is_folder = is_folder_name(&self.sealed.file.path());
+        if sealed.is_file {
+            let is_folder = is_folder_name(&sealed.file.path());
             let text = if is_folder {
                 "Replace files in the folder if it exists"
             } else {
@@ -503,9 +485,9 @@ impl Age {
             let ready = ready && !self.decrypting.is_running();
             if primary_button(ui, "Decrypt", ready) {
                 self.decrypted = None;
-                self.opened = self.sealed.subject();
+                self.opened = sealed.subject();
                 let paths = shared.paths.clone();
-                let source = self.sealed.source();
+                let source = sealed.source();
                 let secret = (!self.secret.is_empty()).then(|| self.secret.take());
                 let replace = self.replace_opened;
                 self.decrypting.start(ui, move |progress| {
@@ -526,10 +508,20 @@ impl Age {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::pages::Page;
+    use crate::gui::pages::encryption::{Format, Tab};
     use crate::gui::pages::testing::{open, wait};
+    use crate::gui::pages::{Page, Pages};
+    use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
     use km_files::age::Algorithm;
+
+    fn open_page(paths: Paths, tab: Tab) -> Harness<'static, Pages> {
+        let mut harness = open(Page::Encryption, paths);
+        let page = &mut harness.state_mut().encryption;
+        page.tab = tab;
+        page.format = Format::Age;
+        harness
+    }
 
     #[test]
     fn encrypted_text_disappears_when_the_recipients_change() {
@@ -539,31 +531,36 @@ mod tests {
             let store = crate::files::age_keys(&paths);
             store.generate(name, Algorithm::X25519, None).unwrap();
         }
-        let mut harness = open(Page::Files, paths);
+        let mut harness = open_page(paths, Tab::Encrypt);
         wait(&mut harness, |h| h.query_by_label("bob (you)").is_some());
-        let age = &mut harness.state_mut().files.age;
-        age.input.is_file = false;
-        age.input.text.push_str("hello");
+        let page = &mut harness.state_mut().encryption;
+        page.input.text.push_str("hello");
         harness.run_steps(3);
         harness.get_by_label("anna (you)").click();
         harness.run_steps(3);
         let button = egui::Role::Button;
         harness.get_by_role_and_label(button, "Encrypt").click();
-        wait(&mut harness, |h| h.state().files.age.encrypted.is_some());
+        wait(&mut harness, |h| {
+            h.state().encryption.age.encrypted.is_some()
+        });
         harness.get_by_label("bob (you)").click();
         harness.run_steps(3);
-        assert!(harness.state().files.age.encrypted.is_none());
+        assert!(harness.state().encryption.age.encrypted.is_none());
     }
 
     #[test]
     fn passphrase_for_another_file_is_forgotten() {
         let dir = tempfile::tempdir().unwrap();
-        let mut harness = open(Page::Files, Paths::below(dir.path()));
-        harness.state_mut().files.age.sealed.file.path = "/a.age".to_owned();
+        let mut harness = open_page(Paths::below(dir.path()), Tab::Decrypt);
+        harness
+            .state_mut()
+            .encryption
+            .sealed
+            .choose(Path::new("/a.age"));
         harness.run_steps(3);
-        harness.state_mut().files.age.secret = SecretInput::typed("secret");
-        harness.state_mut().files.age.sealed.file.path = "/b.age".to_owned();
+        harness.state_mut().encryption.age.secret = SecretInput::typed("secret");
+        harness.state_mut().encryption.sealed.file.path = "/b.age".to_owned();
         harness.run_steps(3);
-        assert!(harness.state().files.age.secret.is_empty());
+        assert!(harness.state().encryption.age.secret.is_empty());
     }
 }

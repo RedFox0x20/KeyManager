@@ -83,7 +83,8 @@ const fn page_of(area: Area) -> Page {
         Area::SshAuthority => Page::SshCa,
         Area::Openpgp => Page::OpenPgp,
         Area::Certificate => Page::Certificates,
-        Area::Age | Area::Minisign => Page::Files,
+        Area::Age => Page::Encryption,
+        Area::Minisign => Page::Files,
         Area::Backup | Area::File => Page::Backup,
     }
 }
@@ -224,7 +225,11 @@ impl Health {
         let page = page_of(finding.area);
         let button = format!("{}  Open {}", icon::ARROW_RIGHT, page.title());
         if ui.button(button).clicked() {
-            shared.requested = Some(page);
+            if finding.area == Area::Age {
+                shared.start(Intent::AgeKeys, None);
+            } else {
+                shared.requested = Some(page);
+            }
         }
     }
 

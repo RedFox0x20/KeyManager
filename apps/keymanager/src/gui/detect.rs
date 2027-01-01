@@ -129,6 +129,12 @@ impl FileKind {
         })
     }
 
+    /// Recognises a text.
+    pub fn of_text(text: &str) -> Self {
+        let end = text.floor_char_boundary(64 * 1024);
+        Self::of_data(&text.as_bytes()[..end])
+    }
+
     /// Recognises a file by its first bytes.
     pub fn of_data(start: &[u8]) -> Self {
         let text = start.strip_prefix(b"\xef\xbb\xbf").unwrap_or(start);

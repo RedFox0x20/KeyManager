@@ -1,17 +1,18 @@
 //! Signing and checking the files of a release.
 
-use super::keys::{Keys, Kind};
 use super::minisign::KeyChoice;
-use super::{Slow, two_cards};
+use super::two_cards;
 use crate::cards;
 use crate::files::{
     MinisignKeys, ReleaseOutcome, ReleaseReport, ReleaseSigner, Tolerance, sign_release,
     verify_release,
 };
 use crate::gui::pages::Shared;
+use crate::gui::pages::file_keys::{Keys, Kind};
 use crate::gui::pages::parts::{
     Browse, FileField, Finding, KeyList, Keys as MessageKeys, SignerField, SigningKey, reports,
 };
+use crate::gui::pages::slow::Slow;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     announced_callout, description, item_title, primary_button, section_gap,

@@ -195,6 +195,25 @@ pub fn labelled<'a>(
     .inner
 }
 
+/// Tabs for the parts of a page.
+pub fn tabs<T: Copy + PartialEq>(ui: &mut Ui, current: &mut T, tabs: &[(T, &str)]) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().button_padding = egui::vec2(14.0, 7.0);
+        for &(tab, name) in tabs {
+            let is_open = *current == tab;
+            let response = ui.selectable_label(is_open, item_text(name));
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_role(egui::accesskit::Role::Tab);
+                node.set_selected(is_open);
+            });
+            if response.clicked() {
+                *current = tab;
+            }
+        }
+    });
+    section_gap(ui);
+}
+
 /// A framed group with a title.
 pub fn card<R>(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui) -> R) -> R {
     let shown = ui.scope(|ui| {

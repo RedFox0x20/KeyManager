@@ -1309,6 +1309,9 @@ mod tests {
         wait_for(&mut harness, |h| output(h, "Encrypted").is_some());
         let message = output(&harness, "Encrypted").unwrap();
         assert!(message.starts_with("-----BEGIN PGP MESSAGE"), "{message}");
+        let tab = harness.get_by_role_and_label(egui::Role::Tab, "Decrypt");
+        tab.click();
+        harness.run_steps(3);
         type_into(&mut harness, "Encrypted text or file", &message);
         wait_for(&mut harness, |h| {
             h.query_by_label("Opens with the key of Me.").is_some()

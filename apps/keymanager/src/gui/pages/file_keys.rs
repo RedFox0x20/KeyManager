@@ -603,6 +603,7 @@ fn delete(ui: &mut Ui, kind: Kind, key: &Key, typed: &mut String, shared: &Share
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::commands::Intent;
     use crate::gui::pages::Page;
     use crate::gui::pages::testing::{open, wait};
     use egui::Role;
@@ -610,13 +611,19 @@ mod tests {
 
     #[test]
     fn passphrase_of_a_key_can_be_changed() {
-        for (section, kind) in [Kind::Age, Kind::Minisign].into_iter().enumerate() {
+        for kind in [Kind::Age, Kind::Minisign] {
             let dir = tempfile::tempdir().unwrap();
             let paths = Paths::below(dir.path());
             let algorithm = Algorithm::default_of(kind);
             algorithm.generate(&paths, "work", None).unwrap();
-            let mut harness = open(Page::Files, paths.clone());
-            harness.state_mut().files.open = [section == 0, section == 1, false];
+            let page = match kind {
+                Kind::Age => Page::Encryption,
+                Kind::Minisign => Page::Files,
+            };
+            let mut harness = open(page, paths.clone());
+            if kind == Kind::Age {
+                harness.state_mut().shared.start(Intent::AgeKeys, None);
+            }
             let button = Role::Button;
             let label = "  Change password";
             wait(&mut harness, |h| h.query_by_label_contains(label).is_some());

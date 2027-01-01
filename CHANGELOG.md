@@ -23,6 +23,8 @@ All changes that users can notice. The format is that of
   see the line to add.
 - Window: keys are installed on a host without a terminal. The window itself asks for the password
   of the server. On Windows, questions appear in small windows.
+- Window: *Encrypt & decrypt* has OpenPGP and age on one page, with the tabs *Encrypt*, *Decrypt* and
+  *age keys*. Decrypting recognises the format. *Files & releases* is now *Signed releases*.
 - Window: every field for a file or folder of this computer has a button to look for it.
 - Window: *Connect* asks for the user name, and for a password if you want to log in with one.
   `keymanager ssh host connect` has the option `--user`.

@@ -114,7 +114,10 @@ fn choices(harness: &Harness<'static, App>, has_card: bool) -> Vec<(Role, String
         .filter_map(|node| {
             let access = node.accesskit_node();
             let role = access.role();
-            let kind = matches!(role, Role::Button | Role::RadioButton | Role::CheckBox);
+            let kind = matches!(
+                role,
+                Role::Button | Role::RadioButton | Role::CheckBox | Role::Tab
+            );
             let active = access.data().supports_action(Action::Click) && !access.is_disabled();
             // The sidebar has its own test.
             (kind && active && node.rect().left() > 200.0)
