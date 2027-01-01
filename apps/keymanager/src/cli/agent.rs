@@ -213,7 +213,7 @@ struct KeyRow<'a> {
     seconds_left: Option<u64>,
     only: &'a [String],
     certificate: Option<&'a str>,
-    /// Whether the passphrase is needed at the next use.
+    /// Whether the password is needed at the next use.
     waiting: bool,
     /// The card, security key or token that has the secret.
     device: Option<&'a str>,

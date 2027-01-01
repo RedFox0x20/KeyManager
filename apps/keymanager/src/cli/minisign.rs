@@ -43,24 +43,24 @@ pub enum Command {
         name: String,
         /// The file, or `-` for standard input
         file: PathBuf,
-        /// Passphrase of the private key
+        /// Password of the private key
         #[command(flatten)]
         source: Source,
-        /// Accept a private key that has no passphrase
+        /// Accept a private key that has no password
         #[arg(long, conflicts_with_all = ["passphrase_file", "passphrase_fd"])]
         no_passphrase: bool,
     },
     /// Print the public key, which others need to check your signatures
     Export {
         name: String,
-        /// Print the private key, still protected by its passphrase
+        /// Print the private key, still protected by its password
         #[arg(long)]
         secret: bool,
     },
-    /// Change, add or remove the passphrase of a private key
+    /// Change, add or remove the password of a private key
     Passwd {
         name: String,
-        /// Current passphrase
+        /// Current password
         #[command(flatten)]
         source: Source,
         #[command(flatten)]
@@ -190,13 +190,13 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             let text = read_secret_text(open(file)?)
                 .with_context(|| format!("cannot read {}", file.display()))?;
             let secret = if is_protected(&text) {
-                Some(source.existing("Passphrase of the key: ", cx.batch)?)
+                Some(source.existing("Password of the key: ", cx.batch)?)
             } else {
                 None
             };
             if km_files::minisign::is_private(&text) && secret.is_none() && !no_passphrase {
                 bail!(
-                    "this private key has no passphrase; add one with `minisign -C`, or use \
+                    "this private key has no password; add one with `minisign -C`, or use \
                      --no-passphrase"
                 );
             }
@@ -218,17 +218,17 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             let old = match keys.get(name)?.private {
                 PrivatePart::Missing => bail!("only the public part of {name} is here"),
                 PrivatePart::Encrypted => {
-                    let question = format!("Current passphrase of {name}: ");
+                    let question = format!("Current password of {name}: ");
                     Some(source.existing(&question, cx.batch)?)
                 }
                 PrivatePart::Unencrypted => None,
             };
             let new = new.read(cx.batch)?;
             keys.change_passphrase(name, old.as_ref(), new.as_ref())?;
-            activity::record(&cx.paths, "Changed a passphrase", name);
+            activity::record(&cx.paths, "Changed a password", name);
             cx.message(&match new {
-                Some(_) => format!("Changed the passphrase of {name}."),
-                None => format!("The private key of {name} has no passphrase now."),
+                Some(_) => format!("Changed the password of {name}."),
+                None => format!("The private key of {name} has no password now."),
             });
         }
         Command::Delete { name } => {
@@ -269,7 +269,7 @@ fn sign(args: &Sign, keys: &Keys, cx: &Context) -> Result<()> {
     let target = args.target.file(&args.file, Some(usual), cx)?;
     let passphrase: Option<SecretString> = match entry.private {
         PrivatePart::Encrypted => {
-            let text = format!("Passphrase of {}: ", entry.name);
+            let text = format!("Password of {}: ", entry.name);
             Some(args.source.existing(&text, cx.batch)?)
         }
         _ => None,

@@ -94,12 +94,12 @@ there `me`.
 
 ## SSH keys and a server
 
-1. On the page *SSH keys*, choose *New key*. Name it `id_test`, type a passphrase twice, and press
+1. On the page *SSH keys*, choose *New key*. Name it `id_test`, type a password twice, and press
    *Create key*. The key appears in the list.
 2. Choose *Import*, then *Browse*. The file dialog of your system opens. *Cancel* in it changes
    nothing.
 3. Create a key with other software, `ssh-keygen -t ed25519 -f other -N ""`, and import it with
-   *Browse*, as `id_other`. It is in the list, with the note *No passphrase*.
+   *Browse*, as `id_other`. It is in the list, with the note *No password*.
 4. On the page *Hosts*, choose *Add host*. Enter the address of the server, your user name there and
    the key `id_test`. As *Name in the configuration*, enter `testserver`. Turn off *Let testserver log in
    to this computer*, and press *Set up*. The
@@ -128,7 +128,7 @@ there `me`.
 ## OpenPGP keys
 
 1. On the page *OpenPGP keys*, choose *New key*. Enter `Test` and `test@example.org`, choose the
-   algorithms that are *GnuPG compatible*, type a passphrase twice and create it. The key appears
+   algorithms that are *GnuPG compatible*, type a password twice and create it. The key appears
    below *Your keys*.
 2. Export the public key into a file in `km-test`:
 
@@ -156,7 +156,7 @@ there `me`.
        cd repository
        git commit --allow-empty -m Test
 
-   A window asks for your approval or for the passphrase.
+   A window asks for your approval or for the password.
 5. `git log --show-signature -1` says `Good "git" signature for test@example.org`.
 6. Choose *Stop signing*. The window shows what it removes. After *Remove settings*, a new commit has
    no signature.
@@ -187,7 +187,7 @@ there `me`.
 ## Questions of the agent
 
 The agent asks in a small window. Each one must have the right size for its text, be in front of other
-windows, and be usable without the mouse where it asks for a passphrase.
+windows, and be usable without the mouse where it asks for a password.
 
 1. Start the agent in a terminal on the desktop, and let SSH programs use it. On Linux and macOS,
    `eval "$(keymanager agent start)"`. On Windows:
@@ -195,7 +195,7 @@ windows, and be usable without the mouse where it asks for a passphrase.
        keymanager agent start
        keymanager agent env | Invoke-Expression
 
-2. `keymanager agent add id_test` asks for the passphrase. `keymanager agent status` says that the key
+2. `keymanager agent add id_test` asks for the password. `keymanager agent status` says that the key
    *asks at the first use by each program*.
 3. Ask for a signature:
 
@@ -223,7 +223,7 @@ windows, and be usable without the mouse where it asks for a passphrase.
 15. Encrypt with `keymanager encrypt note.txt -r test@example.org`, and open the result with
     `keymanager decrypt note.txt.pgp --output opened.txt`. The question says *Open a message*.
 16. Remove the key with `keymanager agent remove id_test`. Log in to `testserver` with *Connect*.
-    OpenSSH itself asks for the passphrase, in the terminal.
+    OpenSSH itself asks for the password, in the terminal.
 17. Add the key again, and log in with `ssh -A -F ssh/config testserver`. The question says *Log in
     to* and names the server. There, `ssh-add -L` lists the key, and the command of step 3, with a
     copy of `id_test.pub`, asks here. The question says that it comes from *another computer*.
@@ -236,17 +236,17 @@ The pages for [Linux](test-linux.md#locked-screen-and-sleep),
 try.
 
 1. Add `id_test` and the OpenPGP key to the agent, and sign once with each, as
-   [above](#questions-of-the-agent). `keymanager agent status` does not say that a passphrase is
+   [above](#questions-of-the-agent). `keymanager agent status` does not say that a password is
    needed.
 2. Lock the screen, wait 20 seconds, and unlock it.
-3. `keymanager agent status` says for both keys *asks for the passphrase at the next use*.
-4. Sign with `id_test`. The window *Unlock your SSH key* opens, and the field for the passphrase is
+3. `keymanager agent status` says for both keys *asks for the password at the next use*.
+4. Sign with `id_test`. The window *Unlock your SSH key* opens, and the field for the password is
    ready.
-5. Type a wrong passphrase. The window opens again and says *That was not the right passphrase.*
+5. Type a wrong password. The window opens again and says *That was not the right password.*
 6. Type the right one and press Enter. The signature is made.
 7. Do steps 2 to 6 with sleep instead of the lock. Let the computer sleep for more than two minutes.
 8. Do steps 2 and 3 once more, but let the computer lock the screen by itself after a while.
-9. Add the key `id_other`, which has no passphrase, and lock the screen again. Afterwards, the agent asks
+9. Add the key `id_other`, which has no password, and lock the screen again. Afterwards, the agent asks
    whether the program may use it.
 10. `keymanager settings set agent.forget_on_lock false`, then lock the screen. The keys stay ready.
     Turn it on again with `keymanager settings unset agent.forget_on_lock`.
@@ -255,16 +255,16 @@ try.
 
 Copied secrets must disappear. Public keys may stay.
 
-1. On the page *Backup*, choose *Create a random passphrase* and *Create backup*. Press *Copy* below
-   the passphrase. A message says *Copied. It stays in the clipboard for one minute.* If it says
+1. On the page *Backup*, choose *Create a random password* and *Create backup*. Press *Copy* below
+   the password. A message says *Copied. It stays in the clipboard for one minute.* If it says
    something else, write that down.
-2. Paste it into an editor. It is the passphrase. Look into the history of the clipboard: on Windows
+2. Paste it into an editor. It is the password. Look into the history of the clipboard: on Windows
    with Win+V, on KDE with a click on the clipboard icon, on macOS and GNOME in the program that you
-   use for that. The passphrase is not there.
+   use for that. The password is not there.
 3. Wait for more than 60 seconds and paste again. Nothing appears.
-4. Copy the passphrase again. Within the minute, copy a word in another program. After two minutes,
+4. Copy the password again. Within the minute, copy a word in another program. After two minutes,
    paste: the word is still there.
-5. Copy the passphrase again, close the window at once, and choose *Close anyway*. Paste: nothing
+5. Copy the password again, close the window at once, and choose *Close anyway*. Paste: nothing
    appears.
 6. Copy a public key on the page *SSH keys*. After two minutes, it is still there.
 
@@ -277,14 +277,14 @@ Copied secrets must disappear. Public keys may stay.
 2. Open the dialog again and press Escape. It closes, and nothing is created.
 3. Choose *Delete* for that key, and type its name. Enter does nothing. Only a click on *Delete
    permanently* deletes it.
-4. On the page *Backup*, choose *Choose a passphrase* and type one. Open the page *Dashboard* and go
+4. On the page *Backup*, choose *Choose a password* and type one. Open the page *Dashboard* and go
    back. The field is empty.
 
 ### Closing the window
 
-1. On the page *Backup*, create a backup with a random passphrase, and close the window. It asks *Close
+1. On the page *Backup*, create a backup with a random password, and close the window. It asks *Close
    the window?* and says that the secrets of your new backup are still on the screen.
-2. Choose *Back*. The page *Backup* still shows the passphrase. Press *Done* there. Closing the window
+2. Choose *Back*. The page *Backup* still shows the password. Press *Done* there. Closing the window
    does not ask any more.
 3. Create a large file of 4 GB: on Linux with `truncate -s 4G large`, on macOS with
    `mkfile -n 4g large`, on Windows with `fsutil file createnew large 4294967296`. Encrypt it with age
@@ -308,10 +308,10 @@ Copied secrets must disappear. Public keys may stay.
    keys and Enter. A frame always shows where you are.
 2. Press Ctrl+K, on macOS Command+K, type `backup` and press Enter. The page opens. F1 lists the
    shortcuts.
-3. Type a passphrase with letters such as `ä`, `é` and `ß` for a new key `id_letters`. In the terminal,
-   `ssh-keygen -y -f ssh/id_letters` accepts the same passphrase.
+3. Type a password with letters such as `ä`, `é` and `ß` for a new key `id_letters`. In the terminal,
+   `ssh-keygen -y -f ssh/id_letters` accepts the same password.
 4. Turn on the screen reader: Orca on Linux, VoiceOver on macOS, Narrator on Windows. Create a key
-   again. It reads the names of sections, fields and buttons, says no passphrase, and reads the
+   again. It reads the names of sections, fields and buttons, says no password, and reads the
    message at the end.
 5. Let the agent ask a question while the screen reader is on. It reads the question.
 6. In *Settings*, set *Text size* to the largest value. All pages and the questions of the agent still
@@ -322,7 +322,7 @@ Copied secrets must disappear. Public keys may stay.
 
 The second computer can be another virtual machine or test account.
 
-1. On the page *Backup*, create a backup with *Split the passphrase into shares* and *Make pages to
+1. On the page *Backup*, create a backup with *Split the password into shares* and *Make pages to
    print*. Open the file for printing in a browser and print as many pages as are needed to open the
    backup. Text and QR code are complete on each.
 2. Scan the QR code of the page with a telephone that is offline. It shows the same text as the page.
@@ -334,10 +334,10 @@ The second computer can be another virtual machine or test account.
 6. `keymanager ssh list` and `keymanager pgp list` show the same keys as the first computer.
 7. Look into `config` and `keymanager.conf` in `km-test/ssh`. They still have the paths of the first
    computer. If your home folder has another name here, correct them. Then `ssh -F "$KEYMANAGER_HOME/ssh/config" testserver` logs in,
-   after it asked for the passphrase of the key.
+   after it asked for the password of the key.
 8. Encrypt a file for `test@example.org` on the first computer, and open it on the second one.
 9. `keymanager keys health` lists no damaged files, and none that others can read. Warnings about keys
-   without a passphrase, and about classical keys, are right here.
+   without a password, and about classical keys, are right here.
 10. **Test account:** follow [A new computer after a loss](loss.md#a-new-computer-after-a-loss) as it is
     written, without the variables. Each command works, and the keys are in their usual places.
 
@@ -363,7 +363,7 @@ These steps contact servers on the internet, and tell them your address. They us
 **Test account:** all of this section. You need the version before this one. If there is none, write
 that down and leave the section out. Leave out the variables of [Prepare](#prepare).
 
-1. Install the old version, start its agent, and add a key with a passphrase. Make a backup with it.
+1. Install the old version, start its agent, and add a key with a password. Make a backup with it.
 2. Leave the window open and the agent running. Install the new version over the old one, in the way
    that the page of your system says.
 3. Ask for a signature with `echo hello | ssh-keygen -Y sign -n file -f ~/.ssh/id_test.pub`. The old

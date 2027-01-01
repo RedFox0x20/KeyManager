@@ -32,13 +32,13 @@ The program never creates anything in an outdated format.
 
 ### SSH keys in an older format
 
-These files protect their passphrase badly. The command writes the same key in the format of
-OpenSSH, with the same passphrase, so your servers notice nothing:
+These files protect their password badly. The command writes the same key in the format of
+OpenSSH, with the same password, so your servers notice nothing:
 
     keymanager ssh convert id_old
 
 The original goes to `~/.ssh/backups`. Delete it there after a test, because that copy still has
-the weak protection. If the key has no `.pub` file and a passphrase, the program cannot know
+the weak protection. If the key has no `.pub` file and a password, the program cannot know
 what kind of key it is. Such keys are listed separately until you convert them.
 
 ### Signatures with SHA-1
@@ -63,7 +63,7 @@ with 3. `km-gpg` refuses these signatures too, so git shows old commits with SHA
   [Use your keys in programs that need gpg](openpgp.md#use-your-keys-in-programs-that-need-gpg).
   Keys that only GnuPG has keep working.
 - **Scripts** that call `gpg --batch --pinentry-mode loopback --passphrase-file FILE` work
-  with keys in Key Manager. The passphrase that they send counts as your approval. No
+  with keys in Key Manager. The password that they send counts as your approval. No
   window opens. This does not work for the PIN of a card, or from another computer.
 - **Old servers** that only know `ssh-rsa` get a signature with SHA-1, as from `ssh-agent`, if
   your settings for `ssh` allow that. The approval question and `keymanager agent status`
@@ -93,7 +93,7 @@ signer, add `--require-trusted`**, which ends with 4 in that case.
   them.
 - JSON output has the same names everywhere, see [JSON](commands.md#json). Messages and errors are JSON
   too then.
-- A wrong passphrase always ends with 5, and what cannot be reached with 6. Both were 1 in some places.
+- A wrong password always ends with 5, and what cannot be reached with 6. Both were 1 in some places.
 - `verify`, `release verify`, `minisign verify` and `ssh-ca inspect` ended with 4 for a genuine
   signature by a key that nobody confirmed. They now end with 0, unless you add
   `--require-trusted`.

@@ -704,7 +704,7 @@ impl Encryption {
                     ready = self.card.show(ui, &found.card);
                     on_card = Some(found.clone());
                 } else if entry.secret == SecretPart::Encrypted && !in_agent {
-                    self.secret.show(ui, &format!("Passphrase of {name}"));
+                    self.secret.show(ui, &format!("Password of {name}"));
                     ready = !self.secret.is_empty();
                 } else {
                     ui.label(format!("Opens with the key of {name}."));

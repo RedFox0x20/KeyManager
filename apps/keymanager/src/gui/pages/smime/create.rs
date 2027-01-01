@@ -158,7 +158,7 @@ impl Create {
             .show_choice(ui, "Sign with", &own, Some("Do not sign"));
         let unlocked = self
             .signer
-            .show_passphrase(ui, "Passphrase of the signing key");
+            .show_passphrase(ui, "Password of the signing key");
         self.show_recipients(ui, certificates, shared);
         self.show_checks(ui, &shared.paths);
         let encrypts = !self.recipients.is_empty() || !self.other.is_empty();

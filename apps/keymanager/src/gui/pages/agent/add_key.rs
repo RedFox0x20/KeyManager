@@ -108,7 +108,7 @@ impl NewKey {
         }
         let label = match &self.key.chosen {
             Some(SigningKey::Ssh(name)) => Subject::Ssh.passphrase_label(name),
-            _ => "Passphrase of the OpenPGP key".to_owned(),
+            _ => "Password of the OpenPGP key".to_owned(),
         };
         let ready = self.key.show_passphrase(ui, &label);
         choice(ui, "When a program uses it", &mut self.approval, &APPROVALS);

@@ -41,9 +41,9 @@ pub enum Command {
     },
     /// Get files back from a backup
     Restore(Restore),
-    /// Create a random passphrase that is easy to write down
+    /// Create a random password that is easy to write down
     Passphrase,
-    /// Split a passphrase into shares, of which some are enough
+    /// Split a password into shares, of which some are enough
     Split {
         /// For example 3/5: any 3 of 5 shares are enough
         parts: Parts,
@@ -56,7 +56,7 @@ pub enum Command {
         #[command(flatten)]
         source: Source,
     },
-    /// Get a passphrase back from its shares
+    /// Get a password back from its shares
     Combine {
         /// Text files with one or more shares. Without any, you can type them
         files: Vec<PathBuf>,
@@ -89,14 +89,14 @@ pub struct Create {
     /// Replace files that exist
     #[arg(long)]
     force: bool,
-    /// Create a random passphrase and show it
+    /// Create a random password and show it
     #[arg(long, conflicts_with_all = ["passphrase_file", "passphrase_fd"])]
     recovery: bool,
-    /// Split the passphrase into shares, for example 3/5. Creates a random one
+    /// Split the password into shares, for example 3/5. Creates a random one
     /// unless you choose it
     #[arg(long, value_name = "K/N")]
     split: Option<Parts>,
-    /// Write the passphrase or the shares as pages to print into this HTML file,
+    /// Write the password or the shares as pages to print into this HTML file,
     /// instead of showing them
     #[arg(long, value_name = "FILE")]
     paper: Option<PathBuf>,
@@ -104,7 +104,7 @@ pub struct Create {
     source: Source,
 }
 
-/// The passphrase of a backup, or its shares.
+/// The password of a backup, or its shares.
 #[derive(Debug, Args)]
 pub struct Unlock {
     #[command(flatten)]
@@ -112,7 +112,7 @@ pub struct Unlock {
     /// Read shares from a text file; can be repeated
     #[arg(long = "share-file", value_name = "FILE", conflicts_with_all = ["passphrase_file", "passphrase_fd"])]
     share_files: Vec<PathBuf>,
-    /// Type shares instead of the passphrase
+    /// Type shares instead of the password
     #[arg(long, conflicts_with_all = ["share_files", "passphrase_file", "passphrase_fd"])]
     shares: bool,
 }
@@ -197,9 +197,9 @@ struct CreatedRow<'a> {
     /// Of the backup, in bytes.
     size: u64,
     skipped: Vec<SkippedRow<'a>>,
-    /// The new passphrase, if it was created here and is not on paper.
+    /// The new password, if it was created here and is not on paper.
     passphrase: Option<&'a str>,
-    /// Those of the passphrase, if it was split and they are not on paper.
+    /// Those of the password, if it was split and they are not on paper.
     shares: Vec<ShareRow>,
 }
 
@@ -342,7 +342,7 @@ impl Unlock {
         if self.shares {
             type_shares(cx)
         } else if self.share_files.is_empty() {
-            self.source.existing("Passphrase of the backup: ", cx.batch)
+            self.source.existing("Password of the backup: ", cx.batch)
         } else {
             read_shares(&self.share_files)
         }
@@ -404,7 +404,7 @@ fn create(args: &Create, cx: &Context) -> Result<()> {
     if shown {
         // No formatting and no growing afterwards: both would leave a copy of the
         // passphrase in memory.
-        let label = "Passphrase: ";
+        let label = "Password: ";
         let passphrase = passphrase.expose_secret();
         text.reserve(label.len() + passphrase.len() + 1);
         text.push_str(label);
@@ -425,7 +425,7 @@ fn create(args: &Create, cx: &Context) -> Result<()> {
     };
     cx.out.print(row, &text)?;
     cx.message(&format!(
-        "Saved {} files. Copy the backup to another device, and keep the passphrase elsewhere.",
+        "Saved {} files. Copy the backup to another device, and keep the password elsewhere.",
         created.files
     ));
     Ok(())
@@ -552,7 +552,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             force,
             source,
         } => {
-            let passphrase = source.existing("Passphrase to split: ", cx.batch)?;
+            let passphrase = source.existing("Password to split: ", cx.batch)?;
             let shares = split(&passphrase, parts.threshold, parts.count)?;
             if let Some(file) = paper {
                 write_paper(&cx.paths, &share_pages(&shares), file, *force)?;
@@ -603,7 +603,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 let save = |secret| backups::type_in(&cx.paths, &typed, path, *force, secret);
                 let is_doubtful = match save(None) {
                     Err(error) if backups::needs_passphrase(&error) => {
-                        let question = "Passphrase of the SSH key on the page: ";
+                        let question = "Password of the SSH key on the page: ";
                         save(Some(&source.existing(question, cx.batch)?))
                     }
                     result => result,

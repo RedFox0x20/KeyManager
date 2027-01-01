@@ -300,7 +300,7 @@ impl Open {
                 let locked = own.private == PrivatePart::Encrypted;
                 if locked {
                     self.passphrase
-                        .show(ui, &format!("Passphrase of {}", own.name));
+                        .show(ui, &format!("Password of {}", own.name));
                 }
                 if self.input.is_file {
                     let text = "Replace the decrypted file if there is one";

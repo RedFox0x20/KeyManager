@@ -78,7 +78,7 @@ pub fn kept(original: &Path) -> String {
 /// Tells that a passphrase was changed, and where the original of the key is if the
 /// key was converted at the same time.
 pub fn changed_passphrase(name: &str, original: Option<&Path>) -> String {
-    let done = format!("Changed the passphrase of {name}.");
+    let done = format!("Changed the password of {name}.");
     match original {
         Some(original) => format!(
             "{done} The key has the current format now. {}",

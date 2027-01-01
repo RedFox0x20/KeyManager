@@ -898,8 +898,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = harness(&dir);
         open_new_ssh_key(&mut harness);
-        type_into(&mut harness, "Passphrase", "correct horse");
-        type_into(&mut harness, "Repeat the passphrase", "correct horse");
+        type_into(&mut harness, "Password", "correct horse");
+        type_into(&mut harness, "Repeat password", "correct horse");
         harness.get_by_label("Create key").click();
         let store = km_ssh::store::KeyStore::new(dir.path().join("ssh"));
         wait_for(&mut harness, |_| !store.list().unwrap().is_empty());
@@ -968,8 +968,8 @@ mod tests {
         let mut harness = harness(&dir);
         open_new_ssh_key(&mut harness);
         let long = "correct horse ".repeat(20);
-        type_into(&mut harness, "Passphrase", &long);
-        type_into(&mut harness, "Repeat the passphrase", &long);
+        type_into(&mut harness, "Password", &long);
+        type_into(&mut harness, "Repeat password", &long);
         harness.get_by_label("Create key").click();
         let store = km_ssh::store::KeyStore::new(dir.path().join("ssh"));
         let list = store.clone();
@@ -1017,8 +1017,8 @@ mod tests {
         harness.run_steps(3);
         type_into(&mut harness, "Name", "Me");
         type_into(&mut harness, "Email address", "me@example.org");
-        type_into(&mut harness, "Passphrase", "correct horse");
-        type_into(&mut harness, "Repeat the passphrase", "correct horse");
+        type_into(&mut harness, "Password", "correct horse");
+        type_into(&mut harness, "Repeat password", "correct horse");
         harness.get_by_label("Create key").click();
         let store = km_pgp::store::KeyStore::new(Paths::below(dir.path()).openpgp());
         wait_for(&mut harness, |_| !store.list().unwrap().keys.is_empty());

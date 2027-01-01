@@ -30,7 +30,7 @@ Now do the [test plan](test-plan.md). On this system, also look at these points:
 
 1. *Connect* on the page *Hosts* opens a console, in which you can type.
 2. While the window works, for example during a health check, no console flashes up.
-3. A passphrase with `ä`, `é` and `ß`, typed in the window, is accepted in the console, and the other way
+3. A password with `ä`, `é` and `ß`, typed in the window, is accepted in the console, and the other way
    round.
 4. The question windows of the agent are in front of all others. If one stays behind, its button in the task
    bar blinks.
@@ -78,7 +78,7 @@ agent. `Get-Command ssh -All` lists both.
    "\\.\pipe\keymanager-agent-$env:USERNAME"`, then log in again. An editor and other programs use the agent
    too. Remove it at the end with `reg delete HKCU\Environment /v SSH_AUTH_SOCK /f`.
 6. `keymanager git setup --ssh-key id_test --save`, then make a commit with Git for Windows. It asks for the
-   passphrase in the terminal, because the `ssh-keygen` of Git does not know the agent.
+   password in the terminal, because the `ssh-keygen` of Git does not know the agent.
 7. Let git use OpenSSH of Windows, and make another commit:
 
        git config --global gpg.ssh.program C:/Windows/System32/OpenSSH/ssh-keygen.exe
@@ -87,7 +87,7 @@ agent. `Get-Command ssh -All` lists both.
    The question of the agent appears in a window. `keymanager git setup --ssh-key id_test` leaves these
    lines as they are.
 8. `git push` to a server that knows `id_test` works, and asks for the approval.
-9. Set up git with an OpenPGP key. A commit asks for the passphrase in a window, and the next one asks for
+9. Set up git with an OpenPGP key. A commit asks for the password in a window, and the next one asks for
    nothing.
 10. Do step 7 in *Git Bash* too, and in a program with a window, such as an editor.
 
@@ -144,7 +144,7 @@ The agent looks at the screen every 10 seconds, so wait for at least 20 after yo
 4. Close the lid of a laptop for two minutes. The same.
 5. Choose *Hibernate*, if Windows offers it. The same.
 6. Unlock with a PIN, a fingerprint or the camera. The keys stay forgotten, and the agent asks for the
-   passphrase.
+   password.
 7. Lock and unlock within five seconds. The agent can miss that, so the keys may stay.
 8. Open a question for the administrator, for example with *Run as administrator*, and wait 20 seconds before
    you answer. The keys stay. If they are forgotten, write that down.
@@ -164,7 +164,7 @@ The agent does not stand in for that of GnuPG on Windows, so both work side by s
 3. Copy a key from Key Manager to GnuPG. Kleopatra shows it, with the same fingerprint.
 4. Encrypt a file in Kleopatra and open it in Key Manager, and the other way round.
 5. `git config --global gpg.program` still names `km-gpg` after `keymanager git setup`. A commit with a key
-   that only Gpg4win has is signed too, and Gpg4win asks for the passphrase.
+   that only Gpg4win has is signed too, and Gpg4win asks for the password.
 
 ## Update and remove
 

@@ -45,7 +45,7 @@ const MAX_SIZE: u64 = 1024 * 1024 * 1024;
 #[derive(Debug, thiserror::Error)]
 pub enum BackupError {
     /// The passphrase does not open the backup.
-    #[error("the passphrase is wrong")]
+    #[error("the password is wrong")]
     WrongPassphrase,
     /// The file is something else.
     #[error("this is not a backup: {0}")]
@@ -655,7 +655,7 @@ impl Write for Limited<'_> {
 fn decrypt(message: &[u8], passphrase: &SecretString) -> Result<Zeroizing<Vec<u8>>, BackupError> {
     let sealed = Sealed::read(message).map_err(|e| BackupError::NotABackup(e.to_string()))?;
     if !sealed.is_encrypted() || !sealed.accepts_password() {
-        let reason = "it is not encrypted with a passphrase";
+        let reason = "it is not encrypted with a password";
         return Err(BackupError::NotABackup(reason.to_owned()));
     }
     let mut data = Zeroizing::new(Vec::with_capacity(message.len() * 2));

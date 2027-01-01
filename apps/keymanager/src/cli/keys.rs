@@ -89,7 +89,7 @@ pub struct Rotate {
     /// hosts that are not known; needed with --yes if there are such parts
     #[arg(long)]
     accept_unresolved: bool,
-    /// Passphrase of the new key
+    /// Password of the new key
     #[command(flatten)]
     source: Source,
     /// Store the new key without protection
@@ -235,7 +235,7 @@ struct Work<'a> {
     failed: bool,
 }
 
-/// Creates the successor, or finds it, and returns its passphrase if known.
+/// Creates the successor, or finds it, and returns its password if known.
 fn begin(args: &Rotate, cx: &Context) -> Result<(Rotation, Option<SecretString>)> {
     let keys = KeyStore::new(cx.paths.ssh());
     let algorithm = super::algorithm(args.algorithm, new_keys::ssh, new_keys::ssh_warning, cx)?;
@@ -657,7 +657,7 @@ impl Work<'_> {
 }
 
 /// The rotation that was begun earlier, or a new one. Returns also the
-/// passphrase of the new key if it is known.
+/// password of the new key if it is known.
 fn continue_or_begin(
     args: &Rotate,
     rotations: &Rotations,

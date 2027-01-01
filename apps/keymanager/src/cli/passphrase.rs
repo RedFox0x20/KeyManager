@@ -10,15 +10,15 @@ use std::fs::File;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
-/// A passphrase is needed and cannot be asked for, or is not good enough. Each names
+/// A password is needed and cannot be asked for, or is not good enough. Each names
 /// the option that helps.
 #[derive(Debug, thiserror::Error)]
 pub enum PassphraseError {
-    #[error("a passphrase is needed, and nobody can be asked for it here; use {0}")]
+    #[error("a password is needed, and nobody can be asked for it here; use {0}")]
     NoTerminal(&'static str),
-    #[error("the passphrase is empty{0}")]
+    #[error("the password is empty{0}")]
     Empty(&'static str),
-    #[error("the passphrases do not match")]
+    #[error("the passwords do not match")]
     Mismatch,
     #[error("a PIN is needed, and nobody can be asked for it here; {0}")]
     NoPin(&'static str),
@@ -31,15 +31,15 @@ pub enum PassphraseError {
 /// The options of [`Source`].
 const OPTIONS: &str = "--passphrase-file or --passphrase-fd";
 
-/// Where a passphrase comes from. It is never an argument itself, because
+/// Where a password comes from. It is never an argument itself, because
 /// other users of the system can see the arguments of a process.
 #[derive(Debug, Args)]
 pub struct Source {
-    /// Read the passphrase from the first line of a file
+    /// Read the password of the key or backup from the first line of a file
     #[arg(long, value_name = "FILE", conflicts_with = "passphrase_fd")]
     passphrase_file: Option<PathBuf>,
 
-    /// Read the passphrase from an open file descriptor
+    /// Read the password of the key or backup from an open file descriptor
     // Known on every system, because other options refer to it.
     #[arg(long, value_name = "NUMBER", hide = cfg!(not(unix)))]
     passphrase_fd: Option<u32>,
@@ -57,13 +57,13 @@ fn first_line(file: std::io::Result<File>) -> std::io::Result<SecretString> {
 /// First line of a file or pipe.
 pub fn read_file(path: &Path) -> Result<SecretString> {
     first_line(File::open(path))
-        .with_context(|| format!("cannot read the passphrase from {}", path.display()))
+        .with_context(|| format!("cannot read the password from {}", path.display()))
 }
 
 #[cfg(unix)]
 fn read_descriptor(number: u32) -> Result<SecretString> {
     first_line(km_platform::descriptor::reader(number))
-        .with_context(|| format!("cannot read the passphrase from the file descriptor {number}"))
+        .with_context(|| format!("cannot read the password from the file descriptor {number}"))
 }
 
 #[cfg(not(unix))]
@@ -79,7 +79,7 @@ fn can_ask(batch: bool) -> bool {
     !batch && (std::io::stdin().is_terminal() || (!is_test && prompt::has_terminal()))
 }
 
-/// Asks for a passphrase once. `option` is what a script has to use instead.
+/// Asks for a password once. `option` is what a script has to use instead.
 pub fn ask(text: &str, option: &'static str, batch: bool) -> Result<SecretString> {
     if !can_ask(batch) {
         return Err(PassphraseError::NoTerminal(option).into());
@@ -88,12 +88,12 @@ pub fn ask(text: &str, option: &'static str, batch: bool) -> Result<SecretString
 }
 
 impl Source {
-    /// Whether the user said where the passphrase is.
+    /// Whether the user said where the password is.
     pub const fn is_named(&self) -> bool {
         self.passphrase_file.is_some() || self.passphrase_fd.is_some()
     }
 
-    /// The passphrase, unless it has to be asked for.
+    /// The password, unless it has to be asked for.
     pub fn given(&self) -> Result<Option<SecretString>> {
         if let Some(passphrase) = self.read.get() {
             return Ok(Some(passphrase.clone()));
@@ -106,7 +106,7 @@ impl Source {
         Ok(Some(self.read.get_or_init(|| passphrase).clone()))
     }
 
-    /// The passphrase of an existing key.
+    /// The password of an existing key.
     pub fn existing(&self, text: &str, batch: bool) -> Result<SecretString> {
         self.given()?.map_or_else(|| ask(text, OPTIONS, batch), Ok)
     }
@@ -118,13 +118,13 @@ impl Source {
             .map_or_else(|| ask_pin(text, instead, batch), Ok)
     }
 
-    /// A passphrase for a new key, typed twice. The command has to know the option
+    /// A password for a new key, typed twice. The command has to know the option
     /// `--no-passphrase`.
     pub fn new_one(&self, batch: bool) -> Result<SecretString> {
         self.new_with(NO_PASSPHRASE, batch)
     }
 
-    /// A new passphrase for something that must have one.
+    /// A new password for something that must have one.
     pub fn required(&self, batch: bool) -> Result<SecretString> {
         self.new_with("", batch)
     }
@@ -137,10 +137,10 @@ impl Source {
     }
 }
 
-/// The new passphrase of a key that exists.
+/// The new password of a key that exists.
 #[derive(Debug, Args)]
 pub struct New {
-    /// Read the new passphrase from the first line of a file
+    /// Read the new password from the first line of a file
     #[arg(long, value_name = "FILE", conflicts_with = "no_passphrase")]
     new_passphrase_file: Option<PathBuf>,
 
@@ -162,7 +162,7 @@ impl New {
     }
 }
 
-/// What to do if a key shall have no passphrase.
+/// What to do if a key shall have no password.
 const NO_PASSPHRASE: &str = "; use --no-passphrase for an unprotected key";
 
 pub(super) fn not_empty(passphrase: SecretString, without: &'static str) -> Result<SecretString> {
@@ -178,28 +178,28 @@ pub fn ask_new(option: &'static str, batch: bool) -> Result<SecretString> {
 }
 
 fn ask_twice(option: &'static str, without: &'static str, batch: bool) -> Result<SecretString> {
-    let first = not_empty(ask("New passphrase: ", option, batch)?, without)?;
-    let second = ask("Repeat the passphrase: ", option, batch)?;
+    let first = not_empty(ask("New password: ", option, batch)?, without)?;
+    let second = ask("Repeat password: ", option, batch)?;
     if first.expose_secret() != second.expose_secret() {
         return Err(PassphraseError::Mismatch.into());
     }
     Ok(first)
 }
 
-/// Asks twice for the passphrase of a new key that need not have one. Asks again if the
+/// Asks twice for the password of a new key that need not have one. Asks again if the
 /// two differ.
 pub fn ask_optional(of: &str) -> Result<Option<SecretString>> {
     loop {
-        let text = format!("Passphrase for {of} (empty for none): ");
+        let text = format!("Password for {of} (empty for none): ");
         let first = SecretString::from(rpassword::prompt_password(text)?);
         if first.expose_secret().is_empty() {
             return Ok(None);
         }
-        let second = SecretString::from(rpassword::prompt_password("Repeat the passphrase: ")?);
+        let second = SecretString::from(rpassword::prompt_password("Repeat password: ")?);
         if first.expose_secret() == second.expose_secret() {
             return Ok(Some(first));
         }
-        crate::messages::ask("The passphrases do not match. Try again.\n");
+        crate::messages::ask("The passwords do not match. Try again.\n");
     }
 }
 

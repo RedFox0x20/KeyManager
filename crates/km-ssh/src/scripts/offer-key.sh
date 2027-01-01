@@ -98,7 +98,7 @@ generate() {
     # Opens only if it has none after all.
     if ssh-keygen -y -P '' -f "$file" </dev/null >/dev/null 2>&1; then
         rm -f "$file" "$file.pub"
-        echo 'the key got no passphrase' >&2
+        echo 'the key got no password' >&2
         exit 5
     fi
 }

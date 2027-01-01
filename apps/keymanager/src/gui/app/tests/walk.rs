@@ -262,12 +262,12 @@ fn every_control_on_a_card_has_a_name() {
     let dir = tempfile::tempdir().unwrap();
     fill(&dir);
     for (page, names) in [
-        (Page::SshKeys, &["Change passphrase", "Delete"][..]),
+        (Page::SshKeys, &["Change password", "Delete"][..]),
         (Page::Hosts, &["server"]),
         (Page::OpenPgp, &["Change expiry", "Revoke", "Delete"]),
         (Page::Contacts, &["Remove person"]),
         (Page::Certificates, &["Export", "Delete"]),
-        (Page::SshCa, &["Change passphrase"]),
+        (Page::SshCa, &["Change password"]),
     ] {
         let (problems, clicked) = walk(&dir, page, ListView::Grid, false);
         assert!(problems.is_empty(), "{}", problems.join("\n"));

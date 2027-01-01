@@ -76,7 +76,7 @@ and *Block all incoming connections* in the options of the firewall.
 
 The test also tells whether the connection uses a post-quantum key exchange. It passes
 as soon as the login with a key succeeds, also on servers without a shell, such as github.com. If
-the server accepts a key that is locked, you are asked for its passphrase: in a small window, or in
+the server accepts a key that is locked, you are asked for its password: in a small window, or in
 the terminal if you use `ssh host test`. With `--batch`, nobody is asked, and the result is that the
 login was not completed.
 
@@ -105,7 +105,7 @@ command line, name the keys, or leave `--key` out to choose from the list:
 - Lines for certificate authorities, and those that are not understood, stay.
 - Only this list is shown and changed. If the server reads other lists, and one of them still has
   the key, you are told where.
-- If the login needs a passphrase or a password, the window offers to go on in the terminal.
+- If the login needs a password, the window offers to go on in the terminal.
 
 The list also has the host's own keys that can log in to this computer, see
 [Both ways](#both-ways). Removing one changes only `~/.ssh/authorized_keys` here. If you also
@@ -156,12 +156,12 @@ also log in to this computer. For a new host, choose it in the form of *Add host
   host knows it, and otherwise with Ed25519. The private key never leaves the host.
 - If a key has to be created on the host, it gets the file name and the password from the form in
   the window. On the command line, you are asked for them. Leave them empty there for the usual name
-  and for no passphrase. This passphrase is independent of the one of your key here. If you choose a
+  and for no password. This password is independent of the one of your key here. If you choose a
   name, in the window or with `--remote-name`, only a key with this name is used, even if the host
   has others.
-- In scripts, `--remote-passphrase-file` reads the passphrase from a file. Without a terminal or
-  with `--batch`, nobody is asked, and a new key has no passphrase unless you name such a file.
-- A key that exists on the host keeps its passphrase. To change it, run `ssh-keygen -p` there.
+- In scripts, `--remote-passphrase-file` reads the password from a file. Without a terminal or
+  with `--batch`, nobody is asked, and a new key has no password unless you name such a file.
+- A key that exists on the host keeps its password. To change it, run `ssh-keygen -p` there.
 - The window also adds this computer to `~/.ssh/keymanager.conf` on the host, so that `ssh NAME` is
   enough there. Check *Address of this computer*: it is the name of this computer, or its address in your
   Tailscale network, and the host has to reach it. Empty means that nothing is added. If `~/.ssh/config`

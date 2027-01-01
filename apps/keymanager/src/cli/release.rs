@@ -50,7 +50,7 @@ pub struct Sign {
     /// Replace an existing list and its signatures
     #[arg(long)]
     force: bool,
-    /// Passphrase of every key that has one, or PIN of the card if only a key
+    /// Password of every key that has one, or PIN of the card if only a key
     /// on a card signs. Sign with one key after the other
     /// if they differ
     #[command(flatten)]
@@ -113,7 +113,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
 
 fn sign(args: &Sign, cx: &Context) -> Result<Exit> {
     let passphrase = |name: &str| {
-        let text = format!("Passphrase of {}: ", printable(name));
+        let text = format!("Password of {}: ", printable(name));
         args.source.existing(&text, cx.batch).map(Some)
     };
     let mut signers = Vec::new();

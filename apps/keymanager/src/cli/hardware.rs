@@ -53,7 +53,7 @@ pub struct CardChoice {
 pub struct Protection {
     #[command(flatten)]
     source: Source,
-    /// Store the files without a passphrase; they are useless without the
+    /// Store the files without a password; they are useless without the
     /// security key
     #[arg(long, conflicts_with_all = ["passphrase_file", "passphrase_fd"])]
     no_passphrase: bool,
@@ -164,7 +164,7 @@ pub enum Pgp {
         card: CardChoice,
         #[command(flatten)]
         admin: AdminPin,
-        /// Passphrase of the stored key
+        /// Password of the stored key
         #[command(flatten)]
         source: Source,
     },

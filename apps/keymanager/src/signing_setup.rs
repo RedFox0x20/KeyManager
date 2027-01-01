@@ -196,7 +196,7 @@ pub const CAN_BE_SWAPPED: &str = "When memory is short, the system can write unl
 
 /// Told when the agent holds keys that it has to refuse.
 pub const CANNOT_ASK: &str = "The agent has no terminal or display to ask in, so it refuses keys \
-                              that need your approval or a passphrase. Let it ask with \
+                              that need your approval or a password. Let it ask with \
                               `keymanager agent terminal`, or add the key with `keymanager agent \
                               add --approval always`.";
 
@@ -223,7 +223,7 @@ pub fn describe_key(key: &HeldKey) -> String {
     if key.waiting {
         // Security keys and tokens ask for theirs in their own way.
         let is_card = key.openpgp && key.device.is_some();
-        let secret = if is_card { "PIN" } else { "passphrase" };
+        let secret = if is_card { "PIN" } else { "password" };
         // Writing to a string cannot fail.
         let _ = write!(text, "asks for the {secret} at the next use; then ");
     }

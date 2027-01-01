@@ -142,7 +142,7 @@ pub struct Encrypt {
     for_gnupg: bool,
     #[command(flatten)]
     target: Target,
-    /// Passphrase of the signing key
+    /// Password of the signing key
     #[command(flatten)]
     source: Source,
 }
@@ -162,7 +162,7 @@ pub struct Decrypt {
     old: AllowSha1,
     #[command(flatten)]
     target: Target,
-    /// Passphrase of the key, or PIN of the card that holds it
+    /// Password of the key, or PIN of the card that holds it
     #[command(flatten)]
     source: Source,
 }
@@ -402,14 +402,14 @@ pub(super) fn warn(list: &[Outdated], cx: &Context) {
     }
 }
 
-/// Asks for the passphrase of a key in GnuPG, unless GnuPG remembers it.
+/// Asks for the password of a key in GnuPG, unless GnuPG remembers it.
 fn unlock_gnupg<T>(
     key: &GnupgKey,
     source: &Source,
     cx: &Context,
     work: impl FnMut(Option<&SecretString>) -> Result<T>,
 ) -> Result<T> {
-    let text = format!("Passphrase of {} in GnuPG: ", printable(key.name()));
+    let text = format!("Password of {} in GnuPG: ", printable(key.name()));
     let ask = || source.existing(&text, cx.batch);
     through_gnupg::unlock(source.given()?.as_ref(), ask, work)
 }
@@ -777,7 +777,7 @@ fn find_hidden_opener(
             Ok(_) => any_unlocked = true,
             Err(MessageError::Key(KeyError::WrongPassphrase)) if given.is_none() => {
                 let name = printable(entry.info.name());
-                cx.message(&format!("Wrong passphrase; skipping the key of {name}."));
+                cx.message(&format!("Wrong password; skipping the key of {name}."));
             }
             Err(MessageError::Key(KeyError::WrongPassphrase)) => {}
             Err(error) => return Err(error.into()),

@@ -536,7 +536,7 @@ impl Certificates {
         if place == Place::Details
             && stored.kind != Kind::Unreadable
             && stored.entry.private != PrivatePart::Missing
-            && symbol_button(ui, true, icon::PASSWORD, "Change passphrase").clicked()
+            && symbol_button(ui, true, icon::PASSWORD, "Change password").clicked()
         {
             next = Some(Dialog::change_passphrase(stored));
         }
@@ -669,7 +669,7 @@ fn show_problems(ui: &mut Ui, stored: &Stored, all: &[Stored]) {
         parts::warnings(ui, &info.outdated);
     }
     if stored.entry.private == PrivatePart::Unencrypted {
-        let text = "The key has no passphrase. Anyone who copies the file can use it.";
+        let text = "The key has no password. Anyone who copies the file can use it.";
         callout(ui, Tone::Warning, text);
     }
 }
@@ -696,7 +696,7 @@ fn show_order(ui: &mut Ui, stored: &Stored) {
     let text = if stored.entry.private == PrivatePart::Unencrypted {
         "A timer can renew it with `keymanager cert acme renew --batch`."
     } else {
-        "The key has a passphrase, so a timer cannot renew the certificate."
+        "The key has a password, so a timer cannot renew the certificate."
     };
     description(ui, text);
 }

@@ -19,13 +19,13 @@ const P521: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
 #[derive(Debug, thiserror::Error)]
 pub enum KeyError {
     /// An empty passphrase would leave the key unprotected by accident.
-    #[error("the passphrase is empty")]
+    #[error("the password is empty")]
     EmptyPassphrase,
     /// The key is encrypted and no passphrase was given.
-    #[error("the key needs a passphrase")]
+    #[error("the key needs a password")]
     PassphraseNeeded,
     /// The passphrase does not match.
-    #[error("the passphrase is wrong")]
+    #[error("the password is wrong")]
     WrongPassphrase,
     /// The key is malformed, or the operation is not possible with it.
     #[error("SSH key error: {0}")]

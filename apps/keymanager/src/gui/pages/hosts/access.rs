@@ -216,7 +216,7 @@ pub(super) fn dialog(ui: &Ui, dialogs: &mut Dialogs<Manage>, shared: &mut Shared
                         callout(ui, Tone::Warning, &printable_lines(&text));
                         description(
                             ui,
-                            "The terminal can ask for a passphrase or password, and then shows \
+                            "The terminal can ask for a password, and then shows \
                              the same list.",
                         );
                         wants_terminal = ui

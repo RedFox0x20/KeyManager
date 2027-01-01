@@ -35,7 +35,7 @@ pub enum Exit {
     /// Nothing is wrong, but it is not known whose key it is, or nobody confirmed that
     /// and the user insists on it.
     Unknown = 4,
-    /// A passphrase, password or PIN is missing or wrong.
+    /// A password or PIN is missing or wrong.
     Passphrase = 5,
     /// Another try can work without any change.
     Unreachable = 6,
@@ -54,7 +54,7 @@ Exit codes:
   3  What was checked is wrong, such as a signature, a certificate or files that changed
   4  Nothing is wrong, but the signer, authority or server is not known here, or nobody
      confirmed the key and --require-trusted is given
-  5  A passphrase, password or PIN is missing or wrong
+  5  A password or PIN is missing or wrong
   6  A server, the agent, a card or a security key cannot be reached";
 
 /// Finds out what a script can react to. The words of an error can change, so they do
@@ -251,7 +251,7 @@ mod tests {
         };
         let error = Err::<(), _>(AcmeError::Http(http)).context("cannot renew");
         assert_eq!(code(&error.unwrap_err()), Exit::Unreachable);
-        assert_eq!(code(&anyhow::anyhow!("wrong passphrase")), Exit::Failure);
+        assert_eq!(code(&anyhow::anyhow!("wrong password")), Exit::Failure);
     }
 
     #[test]

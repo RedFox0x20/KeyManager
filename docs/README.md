@@ -11,7 +11,7 @@
 - [Hardware keys](hardware.md): security keys and smart cards
 - [Key care](key-care.md): health check, replacing keys, activity
 - [Backup and recovery](backup.md): backup, shares, paper, restoring
-- [Loss and theft](loss.md): a new computer, a stolen laptop, a forgotten passphrase
+- [Loss and theft](loss.md): a new computer, a stolen laptop, a forgotten password
 - [Security](security.md): how secrets are kept, and what the program cannot do
 - [Customising](customising.md): appearance, sidebar, shortcuts, settings file
 - [Packages](packages.md): install and build them, options for NixOS

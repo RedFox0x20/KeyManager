@@ -311,7 +311,7 @@ impl SshKeys {
             // The file alone is useless.
             PrivatePart::Unencrypted if key.security_key.is_some() => {}
             PrivatePart::Unencrypted | PrivatePart::OldFormat { encrypted: false } => {
-                let text = "This key has no passphrase. Anyone who copies the file can use it.";
+                let text = "This key has no password. Anyone who copies the file can use it.";
                 callout(ui, Tone::Warning, text);
             }
             PrivatePart::Unsupported => {
@@ -351,7 +351,7 @@ impl SshKeys {
                 shared.key_for_host = Some(key.name.clone());
                 shared.requested = Some(Page::Hosts);
             }
-            if is_usable && symbol_button(ui, true, icon::PASSWORD, "Change passphrase").clicked() {
+            if is_usable && symbol_button(ui, true, icon::PASSWORD, "Change password").clicked() {
                 next = Some(Dialog::Passphrase {
                     key: key.clone(),
                     old: SecretInput::default(),
@@ -474,7 +474,7 @@ fn badges(key: &KeyEntry, old: &[Outdated]) -> Vec<Badge> {
         private if private.is_encrypted() || key.security_key.is_some() => None,
         _ => Some((
             Tone::Warning,
-            "No passphrase",
+            "No password",
             "Anyone who copies the file can use it",
         )),
     };
@@ -522,14 +522,14 @@ fn convert(
     ui.heading(format!("Convert {name}"));
     ui.label(
         "The key gets the current format of OpenSSH. It stays the same key with the same \
-         passphrase, so nothing changes for your servers.",
+         password, so nothing changes for your servers.",
     );
     ui.label(
         "The original is kept in the folder backups in your .ssh folder. It still has the old \
          protection, so delete it as soon as you have tested the key.",
     );
     if encrypted {
-        passphrase.show(ui, &format!("Passphrase of the SSH key {name}"));
+        passphrase.show(ui, &format!("Password of the SSH key {name}"));
     }
     match buttons(ui, "Convert key", !(encrypted && passphrase.is_empty())) {
         (true, _) => Action::Close,
@@ -607,9 +607,9 @@ fn import(ui: &mut Ui, form: &mut ImportForm, shared: &Shared) -> Action {
     if is_locked {
         ui.label(
             "This key has an old format. The copy gets the current one, which needs the \
-             passphrase once.",
+             password once.",
         );
-        form.passphrase.show(ui, "Passphrase of the SSH key");
+        form.passphrase.show(ui, "Password of the SSH key");
     }
     ui.checkbox(&mut form.mine, "This is my own key");
     let is_named = !form.file.is_empty() && check_new_name(&form.name).is_ok();
@@ -643,22 +643,19 @@ fn change_passphrase(
     [old, new, repeat]: [&mut SecretInput; 3],
     paths: &Paths,
 ) -> Action {
-    ui.heading(format!("Change the passphrase of {}", key.name));
+    ui.heading(format!("Change the password of {}", key.name));
     let encrypted = key.private.is_encrypted();
     if encrypted {
-        old.show(
-            ui,
-            &format!("Current passphrase of the SSH key {}", key.name),
-        );
+        old.show(ui, &format!("Current password of the SSH key {}", key.name));
     }
-    new.show(ui, "New passphrase");
-    repeat.show(ui, "Repeat the new passphrase");
+    new.show(ui, "New password");
+    repeat.show(ui, "Repeat new password");
     let problem = if encrypted && old.is_empty() {
-        Some("Enter the current passphrase.")
+        Some("Enter the current password.")
     } else if new.is_empty() {
-        Some("Enter a new passphrase.")
+        Some("Enter a new password.")
     } else if !new.matches(repeat) {
-        Some("The new passphrases do not match.")
+        Some("The new passwords do not match.")
     } else {
         None
     };
@@ -667,7 +664,7 @@ fn change_passphrase(
     {
         description(ui, problem);
     }
-    match buttons(ui, "Change passphrase", problem.is_none()) {
+    match buttons(ui, "Change password", problem.is_none()) {
         (true, _) => Action::Close,
         (_, true) => {
             let name = key.name.clone();
@@ -678,7 +675,7 @@ fn change_passphrase(
             Action::Run(Task::action(ui.ctx(), move || {
                 store
                     .change_passphrase(&name, old.as_ref(), Some(&new))
-                    .inspect(|_| record(&paths, "Changed a passphrase", &name))
+                    .inspect(|_| record(&paths, "Changed a password", &name))
                     .map(|original| ssh_keys::changed_passphrase(&name, original.as_deref()))
                     .map_err(|e| e.to_string())
             }))
@@ -695,10 +692,10 @@ fn add_to_agent(
     paths: &Paths,
 ) -> Action {
     ui.heading(format!("Add {} to the agent", key.name));
-    ui.label("The agent keeps the key unlocked, so you do not need to type the passphrase again.");
+    ui.label("The agent keeps the key unlocked, so you do not need to type the password again.");
     let encrypted = key.private.is_encrypted();
     if encrypted {
-        passphrase.show(ui, &format!("Passphrase of the SSH key {}", key.name));
+        passphrase.show(ui, &format!("Password of the SSH key {}", key.name));
     }
     ui.horizontal(|ui| {
         let caption = ui.label("Remove it after");
@@ -896,8 +893,8 @@ mod tests {
         let key = KeyStore::new(paths.ssh()).get("id_open").unwrap();
         let mut harness = open(Page::SshKeys, paths);
         for (new, repeat, text) in [
-            ("", "", "Enter a new passphrase."),
-            ("a", "b", "The new passphrases do not match."),
+            ("", "", "Enter a new password."),
+            ("a", "b", "The new passwords do not match."),
         ] {
             harness
                 .state_mut()
@@ -935,7 +932,7 @@ mod tests {
         });
         harness.get_by_label_contains("  Convert").click();
         harness.run_steps(3);
-        let field = "Passphrase of the SSH key my key";
+        let field = "Password of the SSH key my key";
         harness.get_by_label(field).focus();
         harness.run_steps(2);
         harness.get_by_label(field).type_text("secret");

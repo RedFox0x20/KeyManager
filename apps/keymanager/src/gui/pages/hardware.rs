@@ -512,7 +512,7 @@ fn create_fido(ui: &mut Ui, form: &mut FidoForm, paths: &Paths) -> Action {
     });
     description(
         ui,
-        "The file is useless without the device. A passphrase protects it further.",
+        "The file is useless without the device. A password protects it further.",
     );
     form.passphrase.show(ui);
     let given = |text: &str| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
@@ -932,7 +932,7 @@ fn move_key(
     ui.label(format!("Moves the parts for {}.", purposes.join(" and ")));
     let locked = key.secret == SecretPart::Encrypted;
     if locked {
-        form.passphrase.show(ui, "Passphrase of the key");
+        form.passphrase.show(ui, "Password of the key");
     }
     ui.checkbox(&mut form.keep, "Leave the secret key on this computer too");
     if !form.keep {

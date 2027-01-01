@@ -63,7 +63,7 @@ fn sign(options: &Options, arguments: &[OsString], paths: &Paths) -> Result<Exit
     check_signer(paths, &own.name)?;
     let data = read_input()?;
     let passphrase = match own.private {
-        PrivatePart::Encrypted if options.batch => bail!("the key needs a passphrase"),
+        PrivatePart::Encrypted if options.batch => bail!("the key needs a password"),
         PrivatePart::Encrypted => Some(prompt::passphrase(KeyUse {
             subject: Subject::Certificate,
             name: own.name.clone(),

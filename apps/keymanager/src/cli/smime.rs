@@ -165,7 +165,7 @@ pub struct Encrypt {
     format: Option<Form>,
     #[command(flatten)]
     target: Target,
-    /// Passphrase of the signing key
+    /// Password of the signing key
     #[command(flatten)]
     source: Source,
 }
@@ -191,7 +191,7 @@ pub struct Decrypt {
     old: AllowWeak,
     #[command(flatten)]
     target: Target,
-    /// Passphrase of the key
+    /// Password of the key
     #[command(flatten)]
     source: Source,
 }
@@ -208,7 +208,7 @@ pub struct Import {
     /// Store the private key unprotected
     #[arg(long, conflicts_with_all = ["passphrase_file", "passphrase_fd"])]
     no_passphrase: bool,
-    /// New passphrase of the stored key
+    /// New password of the stored key
     #[command(flatten)]
     source: Source,
 }
@@ -222,7 +222,7 @@ pub struct Export {
     password_file: Option<PathBuf>,
     #[command(flatten)]
     target: Target,
-    /// Passphrase of the stored key
+    /// Password of the stored key
     #[command(flatten)]
     source: Source,
 }
@@ -360,12 +360,12 @@ fn write(
     cx.out.print(written, &format!("{}\n", file.display()))
 }
 
-/// Asks for the passphrase of a stored key if it has one.
+/// Asks for the password of a stored key if it has one.
 fn unlock(own: &Stored, source: &Source, cx: &Context) -> Result<Option<SecretString>> {
     if own.private != PrivatePart::Encrypted {
         return Ok(None);
     }
-    let text = format!("Passphrase of {}: ", own.name);
+    let text = format!("Password of {}: ", own.name);
     source.existing(&text, cx.batch).map(Some)
 }
 

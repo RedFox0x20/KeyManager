@@ -521,7 +521,7 @@ fn stop(ui: &mut Ui, shared: &Shared) -> Action {
     ui.heading("Stop the agent?");
     ui.label(
         "It forgets all keys. Programs can use them again after you have started the agent and \
-         entered the passphrases.",
+         entered the passwords.",
     );
     match delete_buttons(ui, "Stop the agent", true) {
         (true, _) => Action::Close,

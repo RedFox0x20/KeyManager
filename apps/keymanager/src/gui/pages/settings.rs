@@ -252,12 +252,12 @@ fn agent(ui: &mut Ui, agent: &mut Agent) {
         (
             &mut agent.keep_openpgp,
             "Keep OpenPGP keys after signing in git",
-            "You type the passphrase once, and the agent then keeps the key.",
+            "You type the password once, and the agent then keeps the key.",
         ),
         (
             &mut agent.offer_keys,
             "Offer all keys",
-            "Offers all your keys, and asks for the passphrase at the first use.",
+            "Offers all your keys, and asks for the password at the first use.",
         ),
     ] {
         ui.checkbox(value, label).on_hover_text(explanation);

@@ -838,7 +838,7 @@ mod tests {
             subtitle: format!("Ed25519 · person{number}@example.org"),
             badges: vec![
                 Badge::new(Tone::Good, "Post-quantum", "why"),
-                Badge::new(Tone::Warning, "No passphrase", "why"),
+                Badge::new(Tone::Warning, "No password", "why"),
             ],
             action: None,
         };

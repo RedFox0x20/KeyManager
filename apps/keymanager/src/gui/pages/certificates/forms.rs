@@ -57,13 +57,13 @@ impl Unlock {
 
     fn show(&mut self, ui: &mut Ui) {
         if self.needed {
-            self.passphrase.show(ui, "Passphrase of the authority");
+            self.passphrase.show(ui, "Password of the authority");
         }
     }
 
     fn problem(&self) -> Option<String> {
         let missing = self.needed && self.passphrase.is_empty();
-        missing.then(|| "Enter the passphrase of the authority.".to_owned())
+        missing.then(|| "Enter the password of the authority.".to_owned())
     }
 
     fn take(&mut self) -> Option<SecretString> {
@@ -569,7 +569,7 @@ impl Form {
             return Some(problem);
         }
         if self.needs_passphrase(all) && self.unlock.is_empty() {
-            return Some("Enter the passphrase of the authority.".to_owned());
+            return Some("Enter the password of the authority.".to_owned());
         }
         match self.purpose {
             Purpose::Sign(..) => None,
@@ -703,7 +703,7 @@ impl Form {
             }
         }
         if self.needs_passphrase(all) {
-            self.unlock.show(ui, "Passphrase of the authority");
+            self.unlock.show(ui, "Password of the authority");
         }
     }
 
@@ -929,8 +929,8 @@ impl ImportForm {
             self.key.show(ui, "Private key", hint, shared);
             if !self.key.is_empty() {
                 self.old_passphrase
-                    .show(ui, "Passphrase of the key file, if it has one");
-                item_title(ui, "Passphrase for the key here");
+                    .show(ui, "Password of the key file, if it has one");
+                item_title(ui, "Password for the key here");
                 self.new_passphrase.show(ui);
             }
         }
@@ -1072,7 +1072,7 @@ fn change_passphrase(
         (_, true) => {
             let name = name.to_owned();
             let [old, new] = change.take();
-            places.run(ui, "Changed a passphrase", name.clone(), move |store| {
+            places.run(ui, "Changed a password", name.clone(), move |store| {
                 store.change_passphrase(&name, old.as_ref(), new.as_ref())?;
                 Ok(parts::passphrase_changed(&name, new.is_some()))
             })
@@ -1191,7 +1191,7 @@ fn show_export_choice(
     }
     if *content == Content::Key {
         let warning = if encrypted {
-            "Keep this file to yourself. It has the same passphrase as the key here."
+            "Keep this file to yourself. It has the same password as the key here."
         } else {
             "Keep this file to yourself. Anyone who gets it can use the key."
         };

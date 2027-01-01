@@ -124,7 +124,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"prlimit --memlock=unlimited:unlimited {user} {locked_home} keymanager agent start")
         assert "swap space" not in alice(f"{locked_home} keymanager agent status")
         machine.succeed("grep -h VmLck /proc/$(pgrep -n -u alice -f \"agent run --detached\")/status | grep -v \" 0 kB\"")
-        # Checking a passphrase needs much memory at once.
+        # Checking a password needs much memory at once.
         alice("echo secret > pw")
         alice(f"{locked_home} keymanager pgp generate Alice --passphrase-file pw")
         alice(f"{locked_home} keymanager agent add --pgp Alice --approval always --passphrase-file pw")
@@ -201,6 +201,6 @@ pkgs.testers.runNixOSTest {
 
     with subtest("The agent starts again when it is needed"):
         bob("keymanager agent stop")
-        assert "asks for the passphrase" in bob("keymanager agent status")
+        assert "asks for the password" in bob("keymanager agent status")
   '';
 }

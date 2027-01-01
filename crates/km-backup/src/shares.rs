@@ -36,7 +36,7 @@ pub enum ShareError {
     #[error("at least 2 shares must be needed, and at most {MAX_SHARES} can exist")]
     Numbers,
     /// There is nothing to split.
-    #[error("the passphrase is empty")]
+    #[error("the password is empty")]
     Empty,
     /// The text has a character that shares never contain.
     #[error("`{0}` never occurs in a share; the characters 0, 1, I and O are not used")]

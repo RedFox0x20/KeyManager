@@ -90,7 +90,7 @@ through X11.
    | `sha1` | the same with a warning about SHA-1 |
    | `passphrase` | *Unlock your OpenPGP key*, to open a message, with a field |
    | `card-pin` | *Unlock your card*, with 3 tries left |
-   | `unlock` | *Unlock your SSH key*, and that the passphrase before was wrong |
+   | `unlock` | *Unlock your SSH key*, and that the password before was wrong |
    | `unlock-card` | *Unlock your card*, with 1 try left |
    | `pin` | *Unlock your security key* |
    | `touch`, `touch-card` | *Touch your security key* and *Touch your card*, with the button *Close* |
@@ -105,8 +105,8 @@ through X11.
    the window still works.
 6. On X11, drop a file on the window. It asks what to do. On Wayland, the window cannot take dropped
    files, and the *Dashboard* does not offer it.
-7. Select a part of a passphrase that is shown after a backup, and press the middle mouse button in an
-   editor. The passphrase is not pasted.
+7. Select a part of a password that is shown after a backup, and press the middle mouse button in an
+   editor. The password is not pasted.
 8. Change the colour of the *Icon* in *Settings*. On X11, the task bar shows the new colour.
 
 ## The agent and service managers
@@ -208,7 +208,7 @@ Use a virtual machine without a desktop, and the archive `keymanager-cli-*-linux
 
 1. Unpack it and run `bin/keymanager --help`. There is no command `gui`, and no library is missing.
 2. Log in with `ssh`, and create a key: `bin/keymanager ssh generate id_server`. It asks for a
-   passphrase in the terminal.
+   password in the terminal.
 3. **Test account:** follow the way with `default.target` for [systemd](#systemd), and let the agent
    run without a login with `loginctl enable-linger`. Restart. `keymanager agent status` answers right
    after you log in.

@@ -20,7 +20,7 @@ If you have not verified the key of a recipient, a note says so. Add the key to
 The program `age` before version 1.3 cannot use the post-quantum keys. For it, create a key
 with `--algorithm x25519`.
 
-`keymanager age passwd laptop` changes the passphrase of a key. Old copies of the file keep the old
+`keymanager age passwd laptop` changes the password of a key. Old copies of the file keep the old
 one.
 
 ## minisign
@@ -31,7 +31,7 @@ Small signatures for single files.
     keymanager minisign export releases                # publish this
     keymanager minisign sign app.tar.gz --key releases
     keymanager minisign verify app.tar.gz.minisig
-    keymanager minisign passwd releases                # changes the passphrase
+    keymanager minisign passwd releases                # changes the password
 
 ## Releases
 

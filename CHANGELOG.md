@@ -8,9 +8,9 @@ All changes that users can notice. The format is that of
 
 ### Added
 
-- `keymanager pgp revoke KEY --prepared` revokes an OpenPGP key without its passphrase,
+- `keymanager pgp revoke KEY --prepared` revokes an OpenPGP key without its password,
   with the revocation that was made together with the key.
-- Setting up both ways lets you choose the file name and the passphrase of the key on the host.
+- Setting up both ways lets you choose the file name and the password of the key on the host.
 - Window: *Add host* sets up both directions, with the keys for both beside each other.
   The keys are named after the other computer, and you see which lines both computers get. The host
   also gets an entry for this computer in its SSH configuration.
@@ -30,13 +30,13 @@ All changes that users can notice. The format is that of
 - `keymanager keys rotate` warns if git signs with the old key, and names the command to change it.
 - `keymanager backup restore --in-place --all` restores everything to its place.
 - When you remove a contact, the program says if git still accepts their keys.
-- `keymanager cert passwd` changes the passphrase of a certificate key.
+- `keymanager cert passwd` changes the password of a certificate key.
 - `keymanager cert issue --replace` renews a certificate with your own authority.
 - `keymanager settings list`, `get`, `set`, `unset` and `path` show and change the settings.
 - `keymanager ssh host test` and `keys rotate` tell a new server key from a changed or revoked
   one. `ssh host known-keys` lists what OpenSSH remembers, and `ssh host forget-key` removes it
   and keeps a copy.
-- `keymanager age passwd` and `keymanager minisign passwd` change the passphrase of a key.
+- `keymanager age passwd` and `keymanager minisign passwd` change the password of a key.
 - `ssh-ca user` and `ssh-ca host` also take a date for `--expires`.
 - `keymanager keys health` also checks keys on cards, mentions files that a stopped program left
   behind, and names a command for most problems.
@@ -55,9 +55,9 @@ All changes that users can notice. The format is that of
 - Window: the page Hosts can remove a host from the SSH configuration.
 - Window: contacts can be refreshed, and verifying a key asks for an address if git needs one.
 - Window: Browse when you import an SSH key or an OpenPGP key.
-- Window: an OpenPGP key can be revoked without its passphrase, with the prepared revocation.
+- Window: an OpenPGP key can be revoked without its password, with the prepared revocation.
 - Window: certificates of your own authorities can be renewed, and an inspected one revoked.
-- Window: the passphrases of certificates, age keys and minisign keys can be changed.
+- Window: the passwords of certificates, age keys and minisign keys can be changed.
 - Window: an order at a public authority and a check with minisign can be cancelled.
 - Window: the contents of an S/MIME message can be saved or cleared. Certificates, messages and
   timestamps can be checked with another authority or a revocation list.
@@ -69,6 +69,8 @@ All changes that users can notice. The format is that of
 
 ### Changed
 
+- The program says "password" everywhere, no longer also "passphrase". Options such as
+  `--passphrase-file`, the command `backup passphrase` and the names in JSON stay the same.
 - Building the program needs Rust 1.100 or newer.
 - **Breaking:** commands and options have the same form everywhere:
 
@@ -90,7 +92,7 @@ All changes that users can notice. The format is that of
 - **Breaking:** JSON output has the same names everywhere. Every field is always there, and `null`
   if there is nothing to say. Times are seconds since 1970. With `--json`, messages and errors
   are JSON too, on standard error.
-- **Breaking:** a wrong passphrase always ends with exit code 5, and a server, agent, card or key
+- **Breaking:** a wrong password always ends with exit code 5, and a server, agent, card or key
   that cannot be reached with 6. `keymanager --help` lists all codes.
 - macOS: the program has a new identifier. If you use the agent file
   `io.keymanager.agent.plist`, turn it off and delete it before you use the new one.
@@ -117,7 +119,7 @@ All changes that users can notice. The format is that of
 - The agent forgets a key once its file in `~/.ssh` is deleted, also if `ssh` or `ssh-add` added
   the key. Before, you could still log in with it. `ssh delete` and *Delete* also remove the key
   from another agent that SSH uses.
-- *Test* and `ssh host test` ask for the passphrase of a key that is still locked. Before, they said
+- *Test* and `ssh host test` ask for the password of a key that is still locked. Before, they said
   that the server accepts none of your keys.
 - *Add host* adds a host to your SSH configuration only after its key was installed. Before, it was
   added even if that failed.
@@ -144,7 +146,7 @@ All changes that users can notice. The format is that of
 - `km-gpg` and `km-gpgsm` accept pipes as files, and sockets for `--status-fd`.
 - `km-gpgsm` leaves certificates that are not here to `gpgsm`.
 - `keymanager agent gnupg undo` also names the commands for the sockets of systemd.
-- A new passphrase for an OpenPGP key is tried before the old file is replaced.
+- A new password for an OpenPGP key is tried before the old file is replaced.
 - SSH configuration: commands may contain quotes. Values with `=`, an apostrophe or a comment
   beside them are written correctly. Changes that another program makes during the check stay.
 - Certificates of an authority with several certificates are checked against all of them.
@@ -159,7 +161,7 @@ All changes that users can notice. The format is that of
 - An outdated revocation list about other certificates no longer makes a certificate invalid.
 - `tls check` says in plain words why the system refuses a certificate.
 - `release verify --ignore-missing` no longer calls a release complete if files are missing.
-- `pgp gnupg import --secret` says if GnuPG does not have the key, before it asks for a passphrase.
+- `pgp gnupg import --secret` says if GnuPG does not have the key, before it asks for a password.
 - A renewed key and its certificate are saved together.
 - Certificates from public authorities: orders survive a lost connection, servers and hooks that
   hang no longer block the program, an account that the server has lost is replaced, and
@@ -191,7 +193,7 @@ All changes that users can notice. The format is that of
   there.
 - For signatures that GnuPG checked, only a name that GnuPG holds for valid is shown.
 - Archives with sparse files are refused, and files are private while they are unpacked.
-- Key files that demand too much work for the check of the passphrase are refused.
+- Key files that demand too much work for the check of the password are refused.
 - Temporary folders are private, whatever your defaults are, and Ctrl+C removes them.
 - `git setup --repository` no longer changes files that only the configuration of the repository
   names, and replaces all programs for making and checking signatures that it names.
@@ -215,8 +217,8 @@ All changes that users can notice. The format is that of
 - After a restore, a new revocation list gets a higher number than all earlier ones.
 - `smime verify x.p7s` notices if the file `x` is something else than what was signed.
 - Imported authorities no longer issue certificates that their limits forbid.
-- Window: passphrases that you typed are erased when you open another page.
-- Window: a passphrase typed for one key or message is never tried on another.
+- Window: passwords that you typed are erased when you open another page.
+- Window: a password typed for one key or message is never tried on another.
 - Window: trusting an authority, or calling a key your own, needs a click. Enter is not enough.
 - Window: what you confirmed for one key does not count after you choose another.
 - Window: the page S/MIME notices if the file next to a signature is not what was signed.

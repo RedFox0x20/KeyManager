@@ -483,7 +483,7 @@ impl Age {
                     return (None, false);
                 };
                 if *locked {
-                    self.secret.show(ui, &format!("Passphrase of {name}"));
+                    self.secret.show(ui, &format!("Password of {name}"));
                 } else {
                     ui.label(format!("Opens with your key {name}."));
                 }

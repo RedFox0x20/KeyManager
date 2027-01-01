@@ -167,7 +167,7 @@ pub enum Source {
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
     /// Another passphrase may work.
-    #[error("the passphrase is missing or wrong")]
+    #[error("the password is missing or wrong")]
     Passphrase,
     /// The PIN of the card is missing or wrong, but may be tried again.
     #[error("the PIN of the card is missing or wrong")]

@@ -138,7 +138,7 @@ impl Kind {
         if private {
             ensure!(
                 passphrase.is_some(),
-                "This is a private key. Enter its passphrase, or a new one if it has none."
+                "This is a private key. Enter its password, or a new one if it has none."
             );
         }
         match self {
@@ -148,7 +148,7 @@ impl Kind {
             Self::Minisign => {
                 ensure!(
                     !private || minisign::is_protected(&text),
-                    "This private key has no passphrase. Add one with `minisign -C` first."
+                    "This private key has no password. Add one with `minisign -C` first."
                 );
                 minisign_keys(paths).import(name, &text, passphrase)?;
             }
@@ -171,7 +171,7 @@ impl Kind {
                 minisign_keys(paths).change_passphrase(name, old, new)?;
             }
         }
-        activity::record(paths, "Changed a passphrase", name);
+        activity::record(paths, "Changed a password", name);
         Ok(())
     }
 
@@ -390,7 +390,7 @@ impl Keys {
                 }
                 RowButton::Passphrase => {
                     if key.is_own()
-                        && symbol_button(ui, true, icon::PASSWORD, "Change passphrase").clicked()
+                        && symbol_button(ui, true, icon::PASSWORD, "Change password").clicked()
                     {
                         self.dialogs.open(Dialog::Passphrase {
                             name: key.name.clone(),
@@ -449,7 +449,7 @@ fn about(ui: &mut Ui, key: &Key) {
         PrivatePart::Encrypted => {}
         PrivatePart::Unencrypted => {
             let why = "Anyone who copies the file can use it";
-            badge(ui, Tone::Warning, "No passphrase").on_hover_text(why);
+            badge(ui, Tone::Warning, "No password").on_hover_text(why);
         }
         PrivatePart::Missing => {
             let why = "Public key of someone else";
@@ -534,7 +534,7 @@ fn import(
         "/path/to/key",
         shared,
     );
-    passphrase.show(ui, "Passphrase, only for a private key");
+    passphrase.show(ui, "Password, only for a private key");
     let ready = check_name(name).is_ok() && !file.is_empty();
     match buttons(ui, "Import", ready) {
         (true, _) => Action::Close,
@@ -618,11 +618,11 @@ mod tests {
             let mut harness = open(Page::Files, paths.clone());
             harness.state_mut().files.open = [section == 0, section == 1, false];
             let button = Role::Button;
-            let label = "  Change passphrase";
+            let label = "  Change password";
             wait(&mut harness, |h| h.query_by_label_contains(label).is_some());
             harness.get_by_label_contains(label).click();
             harness.run_steps(6);
-            for label in ["Passphrase", "Repeat the passphrase"] {
+            for label in ["Password", "Repeat password"] {
                 harness
                     .get_by_role_and_label(Role::PasswordInput, label)
                     .focus();
@@ -632,11 +632,10 @@ mod tests {
                     .type_text("secret");
                 harness.run_steps(6);
             }
-            let buttons = harness.query_all_by_role_and_label(button, "Change passphrase");
+            let buttons = harness.query_all_by_role_and_label(button, "Change password");
             buttons.last().unwrap().click();
             wait(&mut harness, |h| {
-                h.query_by_label("Changed the passphrase of work.")
-                    .is_some()
+                h.query_by_label("Changed the password of work.").is_some()
             });
             assert!(kind.list(&paths).unwrap()[0].is_locked());
         }

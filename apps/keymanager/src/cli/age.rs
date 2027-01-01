@@ -32,14 +32,14 @@ pub enum Command {
     /// Print the public key, which others need to encrypt for you
     Export {
         name: String,
-        /// Print the private key, still protected by its passphrase
+        /// Print the private key, still protected by its password
         #[arg(long)]
         secret: bool,
     },
-    /// Change, add or remove the passphrase of a private key
+    /// Change, add or remove the password of a private key
     Passwd {
         name: String,
-        /// Current passphrase
+        /// Current password
         #[command(flatten)]
         source: Source,
         #[command(flatten)]
@@ -81,10 +81,10 @@ pub struct Import {
     name: String,
     /// The file, or `-` for standard input
     file: PathBuf,
-    /// Passphrase that opens a private key, or will protect it
+    /// Password that opens a private key, or will protect it
     #[command(flatten)]
     source: Source,
-    /// Store a private key without protection. One that has a passphrase keeps it
+    /// Store a private key without protection. One that has a password keeps it
     #[arg(long, conflicts_with_all = ["passphrase_file", "passphrase_fd"])]
     no_passphrase: bool,
 }
@@ -129,7 +129,7 @@ pub struct Decrypt {
     unpack: bool,
     #[command(flatten)]
     target: Target,
-    /// Passphrase of the key
+    /// Password of the key
     #[command(flatten)]
     source: Source,
 }
@@ -205,17 +205,17 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             let old = match keys.get(name)?.private {
                 PrivatePart::Missing => bail!("only the public part of {name} is here"),
                 PrivatePart::Encrypted => {
-                    let question = format!("Current passphrase of {name}: ");
+                    let question = format!("Current password of {name}: ");
                     Some(source.existing(&question, cx.batch)?)
                 }
                 PrivatePart::Unencrypted => None,
             };
             let new = new.read(cx.batch)?;
             keys.change_passphrase(name, old.as_ref(), new.as_ref())?;
-            activity::record(&cx.paths, "Changed a passphrase", name);
+            activity::record(&cx.paths, "Changed a password", name);
             cx.message(&match new {
-                Some(_) => format!("Changed the passphrase of {name}."),
-                None => format!("The private key of {name} has no passphrase now."),
+                Some(_) => format!("Changed the password of {name}."),
+                None => format!("The private key of {name} has no password now."),
             });
         }
         Command::Delete { name } => {
@@ -248,7 +248,7 @@ fn import(args: &Import, keys: &Identities, cx: &Context) -> Result<Entry> {
     let text = read_secret_text(open(&args.file)?)
         .with_context(|| format!("cannot read {}", args.file.display()))?;
     let secret = if is_protected(&text) {
-        Some(args.source.existing("Passphrase of the key: ", cx.batch)?)
+        Some(args.source.existing("Password of the key: ", cx.batch)?)
     } else if is_private(&text) && !args.no_passphrase {
         Some(args.source.new_one(cx.batch)?)
     } else {
@@ -353,7 +353,7 @@ fn find_opener(
             (_, PrivatePart::Unencrypted) => None,
             (Some(given), _) => Some(given.clone()),
             (None, _) => {
-                let text = format!("Passphrase of {}: ", key.name);
+                let text = format!("Password of {}: ", key.name);
                 Some(args.source.existing(&text, cx.batch)?)
             }
         };
@@ -364,7 +364,7 @@ fn find_opener(
             Ok(_) => {}
             Err(error) if error.is_passphrase() && candidates.len() > 1 => {
                 if given.is_none() {
-                    cx.message(&format!("Wrong passphrase; skipping {}.", key.name));
+                    cx.message(&format!("Wrong password; skipping {}.", key.name));
                 }
                 wrong = Some(error);
             }

@@ -365,9 +365,9 @@ impl<T> Groups<T> {
 /// What to say after the passphrase of a key changed.
 pub fn passphrase_changed(name: &str, is_protected: bool) -> String {
     if is_protected {
-        format!("Changed the passphrase of {name}.")
+        format!("Changed the password of {name}.")
     } else {
-        format!("The private key of {name} has no passphrase now.")
+        format!("The private key of {name} has no password now.")
     }
 }
 
@@ -461,16 +461,16 @@ impl PassphraseChange {
 
     /// Shows the dialog for the key with this name. The result is as for [`buttons`].
     pub fn show(&mut self, ui: &mut Ui, name: &str) -> (bool, bool) {
-        ui.heading("Change passphrase");
+        ui.heading("Change password");
         ui.label(name);
         if self.locked {
-            self.old.show(ui, "Current passphrase");
+            self.old.show(ui, "Current password");
             section_gap(ui);
         }
-        item_title(ui, "New passphrase");
+        item_title(ui, "New password");
         self.new.show(ui);
         let problem = if self.locked && self.old.is_empty() {
-            Some("Enter the current passphrase.")
+            Some("Enter the current password.")
         } else {
             self.new.problem()
         };
@@ -479,7 +479,7 @@ impl PassphraseChange {
         {
             description(ui, problem);
         }
-        buttons(ui, "Change passphrase", problem.is_none())
+        buttons(ui, "Change password", problem.is_none())
     }
 
     /// Hands over the old and the new passphrase, and clears the fields.
@@ -621,7 +621,7 @@ pub fn gnupg_passphrase(ui: &mut Ui, key: &GnupgKey, passphrase: &mut SecretInpu
         printable(key.name())
     );
     description(ui, text);
-    passphrase.show(ui, "Passphrase in GnuPG, if it has one");
+    passphrase.show(ui, "Password in GnuPG, if it has one");
 }
 
 /// Shows warnings about old algorithms, without the commands that solve them. The
@@ -664,8 +664,8 @@ impl SignerField {
             return self.card.show(ui, &place.card);
         }
         let label = match &self.chosen {
-            Some(SigningKey::Ssh(key)) => format!("Passphrase of the SSH key {key}"),
-            _ => format!("Passphrase of the {name}"),
+            Some(SigningKey::Ssh(key)) => format!("Password of the SSH key {key}"),
+            _ => format!("Password of the {name}"),
         };
         self.show_passphrase(ui, &label)
     }

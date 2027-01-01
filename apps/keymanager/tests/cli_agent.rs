@@ -19,7 +19,7 @@ use zbus::zvariant::{OwnedFd, OwnedObjectPath, Value as Variant};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 /// How the agent asks for the passphrase in a terminal.
-const QUESTION: &str = "Key passphrase: ";
+const QUESTION: &str = "Key password: ";
 const OWN_SESSION: &str = "/org/freedesktop/login1/session/_31";
 const OTHER_SESSION: &str = "/org/freedesktop/login1/session/_32";
 const SESSION: &str = "org.freedesktop.login1.Session";
@@ -374,7 +374,7 @@ fn sign_in_terminal(home: &Home) -> bool {
     let id = keys["data"][0]["fingerprint"].as_str().unwrap();
     home.sandbox.write("message", "hello");
     let line = format!("$PROGRAM gpg-program --status-fd=2 -bsau {id} < message > signature");
-    let (asked, shown) = run_in_terminal(home, &line, "Passphrase of");
+    let (asked, shown) = run_in_terminal(home, &line, "Password of");
     let signature = std::fs::read_to_string(home.sandbox.path().join("signature")).unwrap();
     assert!(signature.contains("BEGIN PGP SIGNATURE"), "{shown}");
     asked
@@ -583,7 +583,7 @@ fn question_ends_with_the_program_that_needs_the_key() {
         waiting.sees(QUESTION);
     }
     waiting.types("guess\n");
-    waiting.sees("That was not the right passphrase.");
+    waiting.sees("That was not the right password.");
     waiting.types("secret\n");
     assert!(signs(next));
 

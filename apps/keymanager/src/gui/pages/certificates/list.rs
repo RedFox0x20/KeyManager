@@ -123,7 +123,7 @@ fn badges(stored: &Stored, all: &[Stored]) -> Vec<Badge> {
         PrivatePart::Encrypted => None,
         PrivatePart::Unencrypted => Some(Badge::new(
             Tone::Warning,
-            "No passphrase",
+            "No password",
             "Anyone who copies the file can use the key",
         )),
         PrivatePart::Missing => Some(Badge::new(

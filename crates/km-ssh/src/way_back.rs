@@ -68,7 +68,7 @@ fn request(wanted: &Wanted<'_>, mode: Mode<'_>) -> Result<Zeroizing<String>, Ses
         Mode::Make(passphrase) => ("make", passphrase.map_or("", ExposeSecret::expose_secret)),
     };
     if passphrase.contains(['\n', '\r', '\0']) {
-        let reason = "the passphrase must be a single line";
+        let reason = "the password must be a single line";
         return Err(SessionError::HostKey(reason.to_owned()));
     }
     // The comment can be another one on the host.

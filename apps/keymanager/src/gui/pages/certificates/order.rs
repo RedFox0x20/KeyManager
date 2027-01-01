@@ -297,7 +297,7 @@ impl Form {
         self.passphrase.show(ui);
         description(
             ui,
-            "A timer can renew the certificate only if the key has no passphrase.",
+            "A timer can renew the certificate only if the key has no password.",
         );
     }
 
@@ -784,9 +784,9 @@ fn show_renewal(
     ui.label("The certificate gets a new key. The old one stays until the new one is there.");
     let mut problem = None;
     if stored.entry.private == PrivatePart::Encrypted {
-        passphrase.show(ui, "Passphrase of the key");
+        passphrase.show(ui, "Password of the key");
         if passphrase.is_empty() {
-            problem = Some("The new key gets the same passphrase, so enter it.".to_owned());
+            problem = Some("The new key gets the same password, so enter it.".to_owned());
         }
     }
     (Some(order.server.clone()), problem)

@@ -434,9 +434,9 @@ mod tests {
             let withdrawn = Arc::clone(withdrawn);
             let (sender, answer) = channel();
             thread::spawn(move || {
-                sender.send(terminal.ask("Passphrase: ", true, patience, &withdrawn))
+                sender.send(terminal.ask("Password: ", true, patience, &withdrawn))
             });
-            person.sees("Passphrase: ");
+            person.sees("Password: ");
             then();
             answer.recv_timeout(LIMIT).unwrap()
         }
@@ -481,7 +481,7 @@ mod tests {
             let before = modes(&terminal);
             person.types("ls");
             let answer = terminal.ask(
-                "Passphrase: ",
+                "Password: ",
                 true,
                 Duration::from_secs(1),
                 &AtomicBool::new(false),

@@ -99,7 +99,7 @@ impl Outdated {
     pub fn key_file() -> Self {
         Self::new(
             Urgency::Insecure,
-            "The file of this key has an old format, in which the passphrase is easy to guess.",
+            "The file of this key has an old format, in which the password is easy to guess.",
             "Convert the file.",
         )
     }
@@ -162,7 +162,7 @@ impl Outdated {
     pub fn imported_key_file(file: &str) -> Self {
         Self::new(
             Urgency::Insecure,
-            format!("The passphrase in {file} is easy to guess, because of its old format."),
+            format!("The password in {file} is easy to guess, because of its old format."),
             "The key is stored safely here now, so delete that file when everything works.",
         )
     }

@@ -204,7 +204,7 @@ impl IssueForm {
         request.check().map_err(|e| e.to_string())?;
         let locked = self.authority.key.private.is_encrypted();
         if locked && self.passphrase.is_empty() {
-            return Err("Enter the passphrase of the authority.".to_owned());
+            return Err("Enter the password of the authority.".to_owned());
         }
         Ok(Wish {
             own_key: self.own_key.clone(),
@@ -489,7 +489,7 @@ impl SshCa {
         });
         ui.add(egui::Label::new(RichText::new(&authority.key.fingerprint).monospace()).wrap());
         if !authority.key.private.is_encrypted() {
-            let text = "The key has no passphrase. Anyone who copies the file can issue \
+            let text = "The key has no password. Anyone who copies the file can issue \
                         certificates.";
             callout(ui, Tone::Warning, text);
         }
@@ -527,7 +527,7 @@ impl SshCa {
                     self.dialogs.open(Dialog::Issue(Box::new(form)));
                 }
             }
-            let button = symbol_button(ui, true, icon::PASSWORD, "Change passphrase");
+            let button = symbol_button(ui, true, icon::PASSWORD, "Change password");
             if button.clicked() {
                 self.dialogs.open(Dialog::Passphrase {
                     authority: Box::new(authority.clone()),
@@ -833,7 +833,7 @@ fn authority_entry(loaded: &Loaded) -> Entry {
         .collect();
     if !authority.key.private.is_encrypted() {
         let why = "Anyone who copies the file can issue certificates";
-        badges.push(Badge::new(Tone::Warning, "No passphrase", why));
+        badges.push(Badge::new(Tone::Warning, "No password", why));
     }
     let damaged = match &loaded.issued {
         Ok(issued) => describe_damaged(&issued.damaged),
@@ -1053,7 +1053,7 @@ fn issue_fields(ui: &mut Ui, form: &mut IssueForm, keys: &[String]) {
         text_field(ui, "Only from these networks", &mut form.networks, hint);
     }
     if form.authority.key.private.is_encrypted() {
-        let label = format!("Passphrase of the authority {}", form.authority.name);
+        let label = format!("Password of the authority {}", form.authority.name);
         form.passphrase.show(ui, &label);
     }
 }
@@ -1065,14 +1065,14 @@ fn change_passphrase(
     new: &mut NewPassphrase,
     paths: &Paths,
 ) -> Action {
-    ui.heading(format!("Change the passphrase of {}", authority.name));
+    ui.heading(format!("Change the password of {}", authority.name));
     let locked = authority.key.private.is_encrypted();
     if locked {
-        old.show(ui, "Current passphrase");
+        old.show(ui, "Current password");
     }
     new.show(ui);
     let problem = if locked && old.is_empty() {
-        Some("Enter the current passphrase.")
+        Some("Enter the current password.")
     } else {
         new.problem()
     };
@@ -1081,7 +1081,7 @@ fn change_passphrase(
     {
         description(ui, problem);
     }
-    match buttons(ui, "Change passphrase", problem.is_none()) {
+    match buttons(ui, "Change password", problem.is_none()) {
         (true, _) => Action::Close,
         (_, true) => {
             let (paths, name) = (paths.clone(), authority.name.clone());
@@ -1090,7 +1090,7 @@ fn change_passphrase(
                 let original = Authorities::new(paths.ssh_authorities())
                     .change_passphrase(&name, old.as_ref(), new.as_ref())
                     .map_err(|e| e.to_string())?;
-                record(&paths, "Changed a passphrase", &name);
+                record(&paths, "Changed a password", &name);
                 Ok(ssh_keys::changed_passphrase(&name, original.as_deref()))
             }))
         }
@@ -1237,7 +1237,7 @@ mod tests {
             };
             assert!(about("bob").contains("Expired"), "{}", about("bob"));
             assert!(!about("alice").contains("Expire"), "{}", about("alice"));
-            assert!(about("work").contains("No passphrase"));
+            assert!(about("work").contains("No password"));
         }
         let revoke = "  Revoke";
         harness.get_by_role_and_label(Role::Button, "bob").click();
@@ -1299,14 +1299,14 @@ mod tests {
         let (_dir, paths) = world();
         let mut harness = open(Page::SshCa, paths);
         wait(&mut harness, |h| {
-            h.query_all_by_label_contains("Change passphrase")
+            h.query_all_by_label_contains("Change password")
                 .next()
                 .is_some()
         });
-        let buttons = harness.get_all_by_label_contains("Change passphrase");
+        let buttons = harness.get_all_by_label_contains("Change password");
         buttons.last().unwrap().click();
         harness.run_steps(3);
-        let missing = "Enter a passphrase, or choose to store the key without one.";
+        let missing = "Enter a password, or choose to store the key without one.";
         assert!(harness.query_by_label(missing).is_some());
     }
 

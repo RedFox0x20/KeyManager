@@ -242,7 +242,7 @@ pub fn share_pages(shares: &[Share]) -> Vec<Page> {
         text: vec![
             format!(
                 "Set {}, made on {}. Any {} of the {count} shares together give back the \
-                 passphrase of a backup. Fewer reveal nothing.",
+                 password of a backup. Fewer reveal nothing.",
                 share.set(),
                 today(),
                 share.threshold()
@@ -260,7 +260,7 @@ pub fn share_pages(shares: &[Share]) -> Vec<Page> {
 /// A page with the passphrase of a backup.
 pub fn passphrase_page(passphrase: &SecretString) -> Page {
     Page {
-        title: "Key Manager: passphrase of a backup".to_owned(),
+        title: "Key Manager: password of a backup".to_owned(),
         text: vec![format!(
             "Made on {}. Keep this page apart from the backup file.",
             today()
@@ -359,7 +359,7 @@ fn key_page(paths: &Paths, key: &PaperKey) -> Result<Page> {
         bail!("this file contains text that cannot be typed from paper");
     }
     let warning = if protected {
-        "The key is protected by its passphrase, which is not on this page. Without it, the page \
+        "The key is protected by its password, which is not on this page. Without it, the page \
          is useless."
     } else {
         "This page IS the key: nothing protects it. Whoever sees or photographs the page can use \
@@ -509,6 +509,6 @@ mod tests {
             page.warning.unwrap()
         };
         assert!(warning("open").contains("IS the key"));
-        assert!(warning("locked").contains("protected by its passphrase"));
+        assert!(warning("locked").contains("protected by its password"));
     }
 }

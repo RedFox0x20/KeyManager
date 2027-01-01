@@ -46,7 +46,7 @@ pub enum Command {
     /// Copy a private key into ~/.ssh
     ///
     /// A key in an older format, such as `BEGIN RSA PRIVATE KEY`, is stored in the
-    /// current one with the same passphrase. Only this needs the passphrase.
+    /// current one with the same password. Only this needs the password.
     Import {
         /// Name of the new key
         name: String,
@@ -58,9 +58,9 @@ pub enum Command {
         #[command(flatten)]
         source: Source,
     },
-    /// Give a key in an older format the current one, with the same passphrase
+    /// Give a key in an older format the current one, with the same password
     ///
-    /// Formats such as `BEGIN RSA PRIVATE KEY` protect the passphrase badly. The key
+    /// Formats such as `BEGIN RSA PRIVATE KEY` protect the password badly. The key
     /// itself stays the same, so nothing changes for the servers. The original is
     /// kept in ~/.ssh/backups. A missing public key file is written too.
     Convert {
@@ -70,10 +70,10 @@ pub enum Command {
     },
     /// Confirm that an imported key is your own, so that its signatures are trusted
     Claim { name: String },
-    /// Change, add or remove the passphrase of a key
+    /// Change, add or remove the password of a key
     Passwd {
         name: String,
-        /// Current passphrase
+        /// Current password
         #[command(flatten)]
         source: Source,
         #[command(flatten)]
@@ -150,7 +150,7 @@ pub enum Host {
     },
     /// Check whether logging in with a key works
     ///
-    /// In a terminal, you are asked for the passphrase of the key if it is needed. No
+    /// In a terminal, you are asked for the password of the key if it is needed. No
     /// command runs on the server.
     ///
     /// Ends with 3 if the server has another key than before or a revoked one, 4 if
@@ -189,7 +189,7 @@ pub enum Host {
         /// Also let your account on the host log in to this computer
         ///
         /// The host uses its own key, which is created there if it has none. In a
-        /// terminal, you are asked for the file name and the passphrase of a new key.
+        /// terminal, you are asked for the file name and the password of a new key.
         #[arg(long)]
         both_ways: bool,
         #[command(flatten)]
@@ -209,14 +209,14 @@ pub struct RemoteKey {
     /// host has already is used.
     #[arg(long = "remote-name", value_name = "NAME", requires = "both_ways", value_parser = new_name)]
     name: Option<String>,
-    /// Read the passphrase for a new key on the host from the first line of a file
+    /// Read the password for a new key on the host from the first line of a file
     #[arg(
         long = "remote-passphrase-file",
         value_name = "FILE",
         requires = "both_ways"
     )]
     passphrase_file: Option<PathBuf>,
-    /// Create the key on the host without a passphrase
+    /// Create the key on the host without a password
     #[arg(
         long = "remote-no-passphrase",
         requires = "both_ways",
@@ -411,7 +411,7 @@ pub fn warn(keys: &KeyStore, name: &str, cx: &Context) {
     warn_about(name, ssh_keys::warnings_for(keys, name), cx);
 }
 
-/// Asks for the passphrase of a key if it has one, after telling what is outdated
+/// Asks for the password of a key if it has one, after telling what is outdated
 /// about the key.
 pub fn key_passphrase(name: &str, source: &Source, cx: &Context) -> Result<Option<SecretString>> {
     let keys = KeyStore::new(cx.paths.ssh());
@@ -517,14 +517,14 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Passwd { name, source, new } => {
             let old = if keys.private_part(name)?.is_encrypted() {
                 let name = printable(name);
-                let question = format!("Current passphrase of the SSH key {name}: ");
+                let question = format!("Current password of the SSH key {name}: ");
                 Some(source.existing(&question, cx.batch)?)
             } else {
                 None
             };
             let new = new.read(cx.batch)?;
             let original = keys.change_passphrase(name, old.as_ref(), new.as_ref())?;
-            record(&cx.paths, "Changed a passphrase", name);
+            record(&cx.paths, "Changed a password", name);
             cx.message(&ssh_keys::changed_passphrase(name, original.as_deref()));
             warn(&keys, name, cx);
         }
@@ -565,7 +565,7 @@ fn import(name: &str, file: &Path, mine: bool, source: &Source, cx: &Context) ->
     let secret = if is_locked {
         // Checked before asking.
         KeyStore::new(cx.paths.ssh()).check_new(name)?;
-        let question = format!("Passphrase of the SSH key in {}: ", file.display());
+        let question = format!("Password of the SSH key in {}: ", file.display());
         Some(source.existing(&question, cx.batch)?)
     } else {
         None
@@ -927,7 +927,7 @@ fn deploy(
 }
 
 impl RemoteKey {
-    /// The passphrase from the file, if the user named one.
+    /// The password from the file, if the user named one.
     fn passphrase(&self) -> Result<Option<SecretString>> {
         let Some(file) = &self.passphrase_file else {
             return Ok(None);

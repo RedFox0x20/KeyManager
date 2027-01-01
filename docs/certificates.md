@@ -16,7 +16,7 @@ Keys use ML-DSA-65, which is post-quantum. Browsers and older programs do not ac
 certificates yet; choose `--algorithm ecdsa-p256` for them, also for the authority.
 
 `cert export` never prints a private key unless you add `--secret`. `cert passwd web` changes the
-passphrase of the key. In the window, *Change passphrase* is in the details of a certificate.
+password of the key. In the window, *Change password* is in the details of a certificate.
 
 ### Renew a certificate
 
@@ -73,7 +73,7 @@ running ends first.
 
 The program does not renew certificates in the background. Run `renew` from a daily timer; it
 does something only when less than a third of the lifetime is left, or with `--early`. The key must
-have no passphrase for that, so create it with `--no-passphrase`. An order that is damaged is
+have no password for that, so create it with `--no-passphrase`. An order that is damaged is
 reported.
 
 ## Look at certificates

@@ -163,14 +163,14 @@ impl Setting {
         },
         Self {
             name: "agent.keep_openpgp",
-            description: "Whether the agent keeps an OpenPGP key after you typed its passphrase.",
+            description: "Whether the agent keeps an OpenPGP key after you typed its password.",
             kind: Kind::Choice,
             values: true_or_false,
         },
         Self {
             name: "agent.offer_keys",
             description: "Whether the agent offers all your keys from the start, and asks for the \
-                          passphrase at the first use.",
+                          password at the first use.",
             kind: Kind::Choice,
             values: true_or_false,
         },

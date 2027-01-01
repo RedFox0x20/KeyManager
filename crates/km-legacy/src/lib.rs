@@ -27,13 +27,13 @@ pub enum LegacyError {
     #[error("there is no private key in an older format")]
     NotFound,
     /// The key is encrypted and no passphrase was given.
-    #[error("the key needs a passphrase")]
+    #[error("the key needs a password")]
     PassphraseNeeded,
     /// The passphrase does not match.
-    #[error("the passphrase is wrong")]
+    #[error("the password is wrong")]
     WrongPassphrase,
     /// Finding out whether the passphrase is right would take unreasonably long.
-    #[error("the key file demands too much work to check a passphrase, so it was not opened")]
+    #[error("the key file demands too much work to check a password, so it was not opened")]
     ExcessiveWork,
     /// Current programs do not accept such keys any more.
     #[error("this is a DSA key, which is insecure and which OpenSSH no longer accepts; replace it")]

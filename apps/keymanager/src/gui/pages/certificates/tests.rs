@@ -191,7 +191,7 @@ fn named_authority(store: &Store, name: &str) -> Issuer {
 fn own_authority_issues_and_revokes_a_certificate() {
     let sandbox = Sandbox::new();
     let mut window = Window::new(&sandbox);
-    let secret = [("Passphrase", "one"), ("Repeat the passphrase", "one")];
+    let secret = [("Password", "one"), ("Repeat password", "one")];
     window.create("New authority", "Create authority", "home", &secret);
     let home = window.stored("home").unwrap();
     assert!(home.can_issue());
@@ -200,9 +200,9 @@ fn own_authority_issues_and_revokes_a_certificate() {
     // The authority is suggested as the issuer, and its passphrase is needed.
     let fields = [
         ("Valid for", "www.example.org, 10.0.0.1"),
-        ("Passphrase of the authority", "one"),
-        ("Passphrase", "two"),
-        ("Repeat the passphrase", "two"),
+        ("Password of the authority", "one"),
+        ("Password", "two"),
+        ("Repeat password", "two"),
     ];
     window.create("New certificate", "Create certificate", "web", &fields);
     let web = window.stored("web").unwrap();
@@ -215,7 +215,7 @@ fn own_authority_issues_and_revokes_a_certificate() {
     window.press("Check");
     window.wait_for_label("Trusted by you.");
     window.press("Revoke");
-    window.fill("Passphrase of the authority", "wrong");
+    window.fill("Password of the authority", "wrong");
     window.press("Revoke");
     window.wait("the work ends", |w| {
         !w.harness.state().certificates.dialogs.is_working()
@@ -224,7 +224,7 @@ fn own_authority_issues_and_revokes_a_certificate() {
     // The list is read again after the work.
     window.wait_for_entry("web");
     window.press("Revoke");
-    window.fill("Passphrase of the authority", "one");
+    window.fill("Password of the authority", "one");
     window.press("Revoke");
     window.wait("revoked", |w| w.stored("web").unwrap().revoked.is_some());
     window.wait_for_label("Revoked: ");
@@ -442,7 +442,7 @@ fn order(sandbox: &Sandbox, window: &mut Window, name: &str) -> Option<Pebble> {
     window.fill("Root certificate", root.to_str().unwrap());
     window.fill("Name in this list", name);
     window.fill("Valid for", "a.example.org");
-    window.choose("No passphrase (less secure)");
+    window.choose("No password (less secure)");
     assert!(window.shows("The next step contacts 127.0.0.1"));
     Some(pebble)
 }
@@ -607,7 +607,7 @@ fn own_authority_renews_a_certificate() {
     window.press("Renew");
     window.wait_for_label("Renew web");
     assert!(window.shows("b.org"));
-    window.choose("No passphrase (less secure)");
+    window.choose("No password (less secure)");
     window.press("Renew");
     window.wait_for_label("Renewed web.");
     let new = info(&window);
@@ -623,11 +623,11 @@ fn passphrase_of_a_key_is_changed_here() {
     let mut window = Window::new(&sandbox);
     window.wait_for_entry("root");
     window.press("root");
-    window.press("Change passphrase");
-    window.fill("Passphrase", "new");
-    window.fill("Repeat the passphrase", "new");
-    window.press("Change passphrase");
-    window.wait_for_label("Changed the passphrase of root.");
+    window.press("Change password");
+    window.fill("Password", "new");
+    window.fill("Repeat password", "new");
+    window.press("Change password");
+    window.wait_for_label("Changed the password of root.");
     let root = window.stored("root").unwrap();
     assert_eq!(root.entry.private, PrivatePart::Encrypted);
 }

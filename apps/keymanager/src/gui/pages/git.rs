@@ -355,9 +355,9 @@ impl GitSigning {
             }
         });
         let note = if self.with_certificate {
-            "With a passphrase on the key, git asks for it each time."
+            "With a password on the key, git asks for it each time."
         } else {
-            "With a passphrase on the key, git asks for it each time unless an agent holds the key."
+            "With a password on the key, git asks for it each time unless an agent holds the key."
         };
         description(ui, note);
     }

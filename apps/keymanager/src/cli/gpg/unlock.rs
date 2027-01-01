@@ -140,7 +140,7 @@ fn unlock<T>(
     let secret = KeyStore::new(paths.openpgp()).secret_key(&key.info.fingerprint)?;
     let passphrase = match key.secret {
         SecretPart::Encrypted if batch => bail!(
-            "the key needs a passphrase, and --batch forbids to ask for it; add the key to the \
+            "the key needs a password, and --batch forbids to ask for it; add the key to the \
              agent first with `keymanager agent add`"
         ),
         SecretPart::Encrypted => Some(prompt::passphrase(key_use(

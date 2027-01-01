@@ -4,28 +4,28 @@
 
 - Private files belong to you alone (mode 0600, or an access list on Windows). They are
   written in full under another name and then put in place, so a crash leaves no half file.
-- Your passphrase protects the key in the file. There is no master password, and nobody can
-  recover a passphrase.
+- Your password protects the key in the file. There is no master password, and nobody can
+  recover a password.
 - The agent keeps unlocked keys only in memory. It forgets them after 4 hours, and
   also when the screen is locked or the computer sleeps, unless you
   [choose otherwise](git-signing.md#when-it-forgets-keys). It then still knows the public
-  half of your keys, and asks for the passphrase at the next use. The same holds for the PIN of
+  half of your keys, and asks for the password at the next use. The same holds for the PIN of
   an OpenPGP card.
 - The agent never hands out a private key. To open a message, it hands out the key of that
   message alone.
 - Decrypted contents are written after the whole message was checked.
-- Passphrases are never arguments of a command, because other programs could see them.
+- Passwords are never arguments of a command, because other programs could see them.
 - The password of a server goes only to OpenSSH, for one login. Between the window and OpenSSH, it
   passes through a private folder that other users cannot open, and it is never written to a file.
 - Other programs are started with separate arguments. A shell only runs a few fixed scripts, which
   are [for servers](https://github.com/RedFox0x20/KeyManager/tree/master/crates/km-ssh/src/scripts)
   and [for the agent](https://github.com/RedFox0x20/KeyManager/tree/master/crates/km-agent/src/scripts).
-  Names, keys and passphrases are never put into their text. Commands that you choose yourself, and
+  Names, keys and passwords are never put into their text. Commands that you choose yourself, and
   the terminal that opens on macOS, can use a shell too.
 - A secret that you copy in the window stays out of the history of the clipboard. It is removed
   after 60 seconds, and when the program ends. Where that is not possible, the window says so: then
   copy something else after you used it.
-- Passphrases that you typed in the window are erased when you open another page. Before the window
+- Passwords that you typed in the window are erased when you open another page. Before the window
   closes, it asks if work is running or if the secrets of a new backup are still shown.
 
 ## The network
@@ -73,7 +73,7 @@ as an administrator, can thereby vouch for certificates here too. You can
 - **A program that runs as you can do what you can.** It can read your files, record
   keystrokes, and ask the agent for signatures. Approval for each use helps, but the name of
   the requesting program is only information, not proof.
-- **Typed passphrases** pass through the memory of the graphical toolkit. They are erased as
+- **Typed passwords** pass through the memory of the graphical toolkit. They are erased as
   far as possible, but copies cannot be ruled out.
 - **The memory of the agent** is kept out of crash reports, and on Linux other programs of
   yours cannot read it. This does not stop the administrator.

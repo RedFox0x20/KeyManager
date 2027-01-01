@@ -137,7 +137,7 @@ The agent looks at the screen every 10 seconds, so wait for at least 20 after yo
 5. `pmset sleepnow`, and wake the Mac after two minutes. The keys are forgotten.
 6. Close the lid of a MacBook for two minutes. The same.
 7. Unlock with Touch ID or with an Apple Watch. The keys stay forgotten, and the agent asks for the
-   passphrase.
+   password.
 8. Switch to another user with the menu for fast user switching, wait 20 seconds and come back. Write down
    whether the keys were forgotten.
 9. Do step 1 with the agent that [starts when you log in](#the-agent-when-you-log-in), and with one that

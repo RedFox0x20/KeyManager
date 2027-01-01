@@ -12,7 +12,7 @@ Please say:
 - what somebody could do with the weakness
 - the steps that show it, with keys made for the test
 
-**Never send real private keys, passphrases or backups.**
+**Never send real private keys, passwords or backups.**
 
 One person maintains this project, so there is no promise about how fast an answer comes. If you want
 to publish your findings, please wait until a corrected version is out, or agree on a date. The notes
@@ -32,7 +32,7 @@ A weakness is, for example:
 - a key in the agent that is used without the approval or against the limits that you chose
 - a file, message, server or device that makes the program run commands, or change files that it
   should not
-- a backup that opens without its passphrase, or with too few shares
+- a backup that opens without its password, or with too few shares
 
 These are known, and described under [Limits](docs/security.md#limits):
 

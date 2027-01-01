@@ -49,7 +49,7 @@ pub enum Command {
     /// Print a key as text
     Export {
         key: String,
-        /// Print the secret key, still protected by its passphrase
+        /// Print the secret key, still protected by its password
         #[arg(long)]
         secret: bool,
         /// Print the subkeys that log in, as lines for `authorized_keys`
@@ -58,10 +58,10 @@ pub enum Command {
         #[command(flatten)]
         target: Target,
     },
-    /// Change, add or remove the passphrase of a key
+    /// Change, add or remove the password of a key
     Passwd {
         key: String,
-        /// Current passphrase
+        /// Current password
         #[command(flatten)]
         source: Source,
         #[command(flatten)]
@@ -115,7 +115,7 @@ pub enum Command {
         #[arg(long, default_value = "")]
         message: String,
         /// Use the revocation that was made together with the key. It needs no
-        /// passphrase and gives no reason
+        /// password and gives no reason
         #[arg(
             long,
             conflicts_with_all = ["reason", "message", "passphrase_file", "passphrase_fd"]
@@ -433,7 +433,7 @@ pub fn current_passphrase(
 ) -> Result<Option<SecretString>> {
     match key.secret {
         SecretPart::Encrypted => {
-            let text = format!("Passphrase of {}: ", printable(key.info.name()));
+            let text = format!("Password of {}: ", printable(key.info.name()));
             source.existing(&text, cx.batch).map(Some)
         }
         SecretPart::Missing | SecretPart::Unencrypted => Ok(None),
@@ -510,7 +510,7 @@ fn export(
     target.export(text.as_bytes(), Access::Default, cx, || cx.out.text(&text))
 }
 
-/// Asks for the new passphrase only after the current one.
+/// Asks for the new password only after the current one.
 fn change_passphrase(
     key: &str,
     source: &Source,
@@ -522,8 +522,8 @@ fn change_passphrase(
     let old = current_passphrase(&key, source, cx)?;
     let new = new()?;
     keys.change_passphrase(&key.info.fingerprint, old.as_ref(), new.as_ref())?;
-    record(&cx.paths, "Changed a passphrase", key.info.name());
-    cx.message("Passphrase changed.");
+    record(&cx.paths, "Changed a password", key.info.name());
+    cx.message("Password changed.");
     if let Some(note) = old_passphrase_note(keys, &key.info.fingerprint) {
         cx.message(&note);
     }
@@ -556,7 +556,7 @@ fn revoke(
     let key = revoked.inspect_err(|_| {
         if is_prepared {
             cx.message(&format!(
-                "If you no longer have the passphrase or the secret key, use `keymanager pgp \
+                "If you no longer have the password or the secret key, use `keymanager pgp \
                  revoke {id} --prepared`."
             ));
         }
@@ -764,7 +764,7 @@ fn exchange(command: &Exchange, keys: &KeyStore, cx: &Context) -> Result<()> {
         } => {
             let imported = if *secret {
                 gnupg.require_secret(key)?;
-                let text = "Passphrase in GnuPG (empty if there is none): ";
+                let text = "Password in GnuPG (empty if there is none): ";
                 let passphrase = source.existing(text, cx.batch)?;
                 let key = gnupg.export_secret(key, Some(&passphrase))?;
                 keys.import(key.expose_secret().as_bytes())?

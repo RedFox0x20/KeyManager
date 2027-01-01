@@ -51,7 +51,7 @@ For other keys: `keymanager pgp rotate-encryption KEY` adds a new subkey for enc
 `keymanager pgp revoke KEY` withdraws a key for good. `keymanager cert issue NAME --replace` renews a
 certificate.
 
-## Change a passphrase
+## Change a password
 
 | Key | Command |
 |---|---|
@@ -62,10 +62,10 @@ certificate.
 | age | `keymanager age passwd NAME` |
 | minisign | `keymanager minisign passwd NAME` |
 
-In the window, each of these keys has *Change passphrase*. For a certificate, it is in the details.
+In the window, each of these keys has *Change password*. For a certificate, it is in the details.
 
 Each asks for the old and the new one. With `--no-passphrase`, the key has none afterwards. Older copies of
-the file, such as those in a backup, still open with the old passphrase.
+the file, such as those in a backup, still open with the old password.
 
 ## Activity
 

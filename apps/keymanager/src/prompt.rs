@@ -175,7 +175,7 @@ const ASKPASS_SETUP: &str = "KEYMANAGER_ASKPASS_SETUP";
 /// Names the socket of the window that shows the questions itself.
 const ASKPASS_WINDOW: &str = "KEYMANAGER_ASKPASS_WINDOW";
 /// What to say after a wrong passphrase.
-const WRONG_PASSPHRASE: &str = "That was not the right passphrase.";
+const WRONG_PASSPHRASE: &str = "That was not the right password.";
 /// How often a passphrase may be wrong.
 const TRIES: usize = 3;
 
@@ -505,7 +505,7 @@ impl Subject {
 
     /// The label of the field for the passphrase of this key.
     pub fn passphrase_label(self, key: &str) -> String {
-        format!("Passphrase of the {} {}", self.key(), short(key))
+        format!("Password of the {} {}", self.key(), short(key))
     }
 
     /// The same before the cursor in a terminal.
@@ -710,7 +710,7 @@ impl Wording {
         let (field, note) = if is_password {
             (
                 "Password of the server",
-                "Not the passphrase of a key. The password goes only to the server, and is not \
+                "Not the password of a key. The password goes only to the server, and is not \
                  saved.",
             )
         } else {
@@ -774,7 +774,7 @@ impl Wording {
             action,
             facts,
             warning: None,
-            field: "Key passphrase".to_owned(),
+            field: "Key password".to_owned(),
             button: "Unlock".to_owned(),
             note: passphrase_note(purpose),
         }
@@ -1220,7 +1220,7 @@ pub fn passphrase(key: KeyUse) -> Result<SecretString> {
     let name = short(&key.name);
     secret(&text, &Prompt::Passphrase(key))?.with_context(|| {
         format!(
-            "the key of {name} needs a passphrase, and there is nowhere to ask for it; add the \
+            "the key of {name} needs a password, and there is nowhere to ask for it; add the \
              key to the agent first with `keymanager agent add`"
         )
     })
@@ -1298,7 +1298,7 @@ mod wording_tests {
     fn question_for_an_ssh_key_says_everything_once() {
         let words = Wording::unlocking(&request(login()), false);
         assert_eq!(words.title, "Unlock your SSH key");
-        assert_eq!(words.field, "Key passphrase");
+        assert_eq!(words.field, "Key password");
         assert_eq!(words.button, "Unlock");
         assert_eq!(
             words.in_terminal(),

@@ -4,7 +4,7 @@ A backup is one encrypted file with the folder `~/.ssh` and everything that Key 
 OpenPGP keys, certificates, keys for age and minisign, contacts and settings. Use the section
 *Backup*, or the command line:
 
-    keymanager backup create -o keys.tar.pgp --recovery   # creates a passphrase and shows it once
+    keymanager backup create -o keys.tar.pgp --recovery   # creates a password and shows it once
     keymanager backup inspect keys.tar.pgp                # lists the contents
     keymanager backup test keys.tar.pgp                   # opens everything, writes nothing
 
@@ -13,7 +13,7 @@ A good routine:
 1. Make a backup after you create or change keys.
 2. Copy it to a place that does not burn down or get stolen together with your computer.
 3. Test it. A backup that nobody ever opened is only a hope.
-4. Keep the passphrase somewhere else than the backup.
+4. Keep the password somewhere else than the backup.
 
 **Keys that only GnuPG has are not in it**, nor is the rest of `~/.gnupg`. Copy such a key to Key
 Manager with `keymanager pgp gnupg import FINGERPRINT --secret`, or back GnuPG up by itself. Keys on
@@ -22,13 +22,13 @@ a security key or card are not in it either, because nobody can copy them. The l
 
 ## Shares
 
-You can split the passphrase among several people or places. Here any three of five shares
+You can split the password among several people or places. Here any three of five shares
 open the backup; fewer reveal nothing:
 
     keymanager backup create -o shared.tar.pgp --split 3/5 --paper shares.html
 
 Print the pages, give them away, and delete `shares.html`. `--shares` lets you type shares
-instead of the passphrase.
+instead of the password.
 
 ## Paper
 
@@ -75,4 +75,4 @@ with other OpenPGP software.
 
 ## After a loss
 
-[Loss and theft](loss.md) says what to do after you lost a computer, a passphrase or a key.
+[Loss and theft](loss.md) says what to do after you lost a computer, a password or a key.

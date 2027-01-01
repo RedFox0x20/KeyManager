@@ -79,7 +79,7 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
 | 2 | The arguments are wrong |
 | 3 | What was checked is wrong: a signature, a certificate, or changed files |
 | 4 | Nothing is wrong, but the signer, authority or server is not known here |
-| 5 | Passphrase, password or PIN missing or wrong |
+| 5 | Password or PIN missing or wrong |
 | 6 | A server, the agent, a card or a security key cannot be reached |
 
 [All commands](docs/commands.md#in-scripts) has the details, also of the JSON output.
@@ -108,7 +108,7 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
   sign and decrypt. Other changes need the primary key.
 - With `--both-ways`, whoever controls your account on the server can log in to this computer
   as you, so the program asks first. The server uses its own key, and its private part stays
-  there. If it has none, one is created without a passphrase. See
+  there. If it has none, one is created without a password. See
   [Both ways](docs/ssh.md#both-ways).
 - If an SSH server ignores `~/.ssh/authorized_keys`, as NixOS can be set up to do, the program
   does not write there. It shows the lines for your configuration instead.
@@ -121,11 +121,11 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
   purpose such as `git` or `login`. It forgets keys after 4 hours, and when the screen
   is locked, unless the settings say otherwise. Nobody has tried the locked screen on macOS and
   Windows yet. At the next use, it asks for the
-  passphrase again. Without a terminal or display to ask in, keys that need an answer
+  password again. Without a terminal or display to ask in, keys that need an answer
   are refused.
 - Git finds OpenPGP keys through the program `km-gpg`, which is installed next to
   `keymanager`. It leaves options that it does not know, and keys that are not in Key Manager,
-  to the real `gpg`. After you typed the passphrase once, the agent keeps the
+  to the real `gpg`. After you typed the password once, the agent keeps the
   key; `km-gpg` starts the agent if it is not running.
 - `gpg` and the programs that build on it, such as `pass`, can use the agent too, after
   `keymanager agent gnupg setup`. The keys that GnuPG has itself keep working. See
@@ -143,7 +143,7 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
 - Through a connection with agent forwarding, another computer can ask for
   signatures with SSH keys, but not with OpenPGP keys, and cannot add, remove or list
   keys with their limits.
-- The graphical toolkit handles typed passphrases in ordinary memory. They are
+- The graphical toolkit handles typed passwords in ordinary memory. They are
   erased as far as possible, but copies cannot be ruled out.
 
 ## Status

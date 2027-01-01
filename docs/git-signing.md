@@ -27,7 +27,7 @@ people whose signatures git accepts stays.
 
 ## The agent
 
-The agent keeps unlocked keys in memory, so that git does not ask for the passphrase each
+The agent keeps unlocked keys in memory, so that git does not ask for the password each
 time. Signing with an OpenPGP key starts it when needed. For other keys, start it yourself:
 
     keymanager agent start                            # in the background, until `agent stop`
@@ -67,7 +67,7 @@ version goes on running.
 
 ### When it forgets keys
 
-You type a passphrase once, and the key is then ready until one of these happens:
+You type a password once, and the key is then ready until one of these happens:
 
 - **Its time is over.** This is 4 hours after it was added, unless you chose another time for
   the key. It applies to keys from `ssh-add` and from `AddKeysToAgent yes` in
@@ -79,18 +79,18 @@ You type a passphrase once, and the key is then ready until one of these happens
 - The agent stops.
 
 In the first two cases, the agent still knows which key it was and with which limits. It asks
-for the passphrase when a program needs the key again. Your approvals are forgotten too. Only
+for the password when a program needs the key again. Your approvals are forgotten too. Only
 keys from `ssh-add` have to be added again, because the agent does not read their files.
 
-The question for a passphrase names the program and the purpose. So with `--approval first`,
-typing it counts as your approval for them. A key without a passphrase would return by itself, so
+The question for a password names the program and the purpose. So with `--approval first`,
+typing it counts as your approval for them. A key without a password would return by itself, so
 the agent asks whether the program may use it. If nobody can be asked, it refuses.
 
-An OpenPGP key gets into the agent by itself: when git asks for its passphrase, the agent keeps
+An OpenPGP key gets into the agent by itself: when git asks for its password, the agent keeps
 the key. If no agent is running, for example after a restart of the computer, signing starts
-one. You have just typed the passphrase, so nothing more is asked while the agent keeps the
+one. You have just typed the password, so nothing more is asked while the agent keeps the
 key. With `keep_openpgp = false`, neither happens. The PIN of an [OpenPGP
-card](hardware.md#use-them-through-the-agent) is treated like the passphrase.
+card](hardware.md#use-them-through-the-agent) is treated like the password.
 
 All of this is in *Settings*, or in the [settings file](customising.md#the-settings-file):
 
@@ -98,15 +98,15 @@ All of this is in *Settings*, or in the [settings file](customising.md#the-setti
 [agent]
 forget_after_minutes = 240  # 0 keeps keys while the agent runs
 forget_on_lock = true
-keep_openpgp = true         # after you typed the passphrase for git
+keep_openpgp = true         # after you typed the password for git
 offer_keys = false          # offer all your keys from the start
 gnupg = false               # let gpg use this agent
 ```
 
 Changes apply to an agent that is running. A new time counts for keys that are added later, and
 `gnupg` when the agent starts the next time. With `offer_keys`, you do not add keys at all: the
-agent offers those of Key Manager, and asks for the passphrase at the first use. It asks for
-your approval if there is no passphrase, or when another program uses the key. Servers accept
+agent offers those of Key Manager, and asks for the password at the first use. It asks for
+your approval if there is no password, or when another program uses the key. Servers accept
 only a few attempts, so with many keys, name the right one with `IdentityFile`.
 
 `keymanager sign` and `keymanager decrypt` use an OpenPGP key in the agent too. A key that the
@@ -149,7 +149,7 @@ terminal instead:
     keymanager agent terminal          # until you close the terminal, or `--off`
 
 This is enough for programs that you start in the same terminal, such as `ssh` and `git`. At
-the prompt of a shell, the agent does not ask, since the shell would read the passphrase. For
+the prompt of a shell, the agent does not ask, since the shell would read the password. For
 questions from programs elsewhere, such as an editor or a second login, give the agent a
 terminal of its own:
 
@@ -158,7 +158,7 @@ terminal of its own:
 A simple shell without line editing, such as `dash`, cannot be told apart from a program that
 waits for you. If you use one, choose its terminal only with `--wait`.
 
-Without a window or terminal to ask in, it refuses keys that need a passphrase or approval, and
+Without a window or terminal to ask in, it refuses keys that need a password or approval, and
 `agent add` and `agent status` say so. On a server or for scripts, add a key with
 `--approval always`.
 

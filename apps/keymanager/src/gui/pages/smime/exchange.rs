@@ -5,7 +5,7 @@ use crate::activity;
 use crate::gui::pages::parts::FileField;
 use crate::gui::pages::{Shared, finish_work};
 use crate::gui::widgets::{
-    NewPassphrase, SecretInput, description, primary_button, text_field, working,
+    NewPassphrase, SecretInput, description, item_title, primary_button, text_field, working,
 };
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable, write_file};
@@ -119,6 +119,7 @@ impl Exchange {
         self.source.show(ui, "PKCS#12 file", hint, shared);
         self.password.show(ui, "Password of the file");
         text_field(ui, "Name for the certificate", &mut self.name, "work");
+        item_title(ui, "Password for the key here");
         ui.push_id("import", |ui| self.passphrase.show(ui));
         let problem = self.passphrase.problem();
         let is_filled = !self.source.is_empty() && !self.name.trim().is_empty();
@@ -153,7 +154,7 @@ impl Exchange {
         {
             return None;
         }
-        let unlocked = self.own.show_passphrase(ui, "Passphrase of its key");
+        let unlocked = self.own.show_passphrase(ui, "Password of its key");
         self.new_password.show(ui, "New password for the file");
         self.repeat.show(ui, "Repeat the password");
         text_field(ui, "Save as", &mut self.target, "/home/me/work.p12");

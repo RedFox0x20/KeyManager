@@ -10,7 +10,7 @@ Your computer is broken or gone, and you have a [backup](backup.md). If someone 
 
        keymanager backup test keys.tar.pgp
 
-3. Put everything in its place. With shares instead of the passphrase, add `--shares`:
+3. Put everything in its place. With shares instead of the password, add `--shares`:
 
        keymanager backup restore keys.tar.pgp --in-place --all
 
@@ -33,7 +33,7 @@ lost key any more.
 
 ## A stolen laptop
 
-Your passphrases protect the keys in the files, and an encrypted disk protects all files. But a
+Your passwords protect the keys in the files, and an encrypted disk protects all files. But a
 thief has time to guess, and if the laptop was running, the agent may have held unlocked keys. So
 replace the keys, the most important ones first. The names below are examples.
 
@@ -80,20 +80,20 @@ replace the keys, the most important ones first. The names below are examples.
    blocks after a few wrong PINs. A security key without a PIN works for everyone who touches it.
 9. **Signing in git.** Choose the new key with `keymanager git setup`, and remove the line with the
    old one from `~/.ssh/allowed_signers`, or old commits and forged ones look the same.
-10. **Make a new backup with a new passphrase.** If the old passphrase was on the laptop, old
+10. **Make a new backup with a new password.** If the old password was on the laptop, old
     backups are open to whoever finds them, so delete them.
 
-## A passphrase that you forgot
+## A password that you forgot
 
-Nobody can recover it. Look first whether an older [backup](backup.md) has the key with a passphrase
+Nobody can recover it. Look first whether an older [backup](backup.md) has the key with a password
 that you still know. Otherwise create a new key:
 
 - **OpenPGP:** [revoke the old one](openpgp.md#revoke-a-key) with the prepared revocation, which needs
-  no passphrase.
+  no password.
 - **SSH:** log in to the server in another way, and replace the public key there.
 - **Certificates:** revoke the certificate, and issue a new one. This needs only the key of the authority.
 
 ## A key that someone may have copied
 
-Replace it at once, as after a theft. A new passphrase does not help, because the copy still
+Replace it at once, as after a theft. A new password does not help, because the copy still
 has the old one.

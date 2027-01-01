@@ -4,7 +4,7 @@ Start Key Manager from your application menu, or with `keymanager`. The dashboar
 lists what to do first. If you already have keys, read
 [Coming from OpenSSH, GnuPG or OpenSSL](migration.md) as well.
 
-1. **Create an SSH key.** Keep the suggested algorithm, choose a passphrase, and
+1. **Create an SSH key.** Keep the suggested algorithm, choose a password, and
    save. The key goes into the folder `.ssh`, where every SSH program finds it.
 2. **Install it on a server.** Choose the server under *Hosts*, then *Install key*.
    *Test* shows whether you can log in. *Add host* sets up a new server, and can create

@@ -10,27 +10,27 @@ Key Manager keeps its OpenPGP keys in its own folder, apart from GnuPG.
 A new key expires after three years; you can extend it at any time. With every new key, the program
 also prepares a [revocation](#revoke-a-key), with which you can declare the key invalid later.
 
-A secret key whose parts are only partly protected by a passphrase cannot be imported. Set one
-passphrase for the whole key in the program that it comes from, then export it again. If such a
+A secret key whose parts are only partly protected by a password cannot be imported. Set one
+password for the whole key in the program that it comes from, then export it again. If such a
 key is already here, the list says `partly-encrypted`, and `keymanager pgp passwd KEY` protects
 all of it.
 
 ### When an import replaces your secret key
 
 A file can contain more secret parts of a key than you have, for example the primary key that
-you keep elsewhere. The key then takes the secret parts and the passphrase of the file. Nobody
-can check without that passphrase whether they are genuine, so the program keeps your previous
+you keep elsewhere. The key then takes the secret parts and the password of the file. Nobody
+can check without that password whether they are genuine, so the program keeps your previous
 secret key in the folder `openpgp/replaced` of its data, as it was, and
-says so. Try the new passphrase, then delete that file.
+says so. Try the new password, then delete that file.
 
-If the new passphrase does not work, go back to the previous key:
+If the new password does not work, go back to the previous key:
 
     mv PREVIOUS-FILE ~/previous.asc            # the path that the import named
     keymanager pgp delete KEY                  # also deletes the files that are still there
     keymanager pgp import ~/previous.asc --mine
 
-Then delete `~/previous.asc`. Moving a key to a card or changing its passphrase does not touch
-the files in `openpgp/replaced`. They still open with the passphrase that they had, and the
+Then delete `~/previous.asc`. Moving a key to a card or changing its password does not touch
+the files in `openpgp/replaced`. They still open with the password that they had, and the
 program reminds you of them.
 
 ## Sign and verify
@@ -93,7 +93,7 @@ subkeys are not post-quantum, because SSH and OpenPGP have different algorithms 
 
 In the window, *Revoke* offers both ways, if the key has a prepared revocation.
 
-This cannot be undone. The first command needs the passphrase. The second one does not: it uses the
+This cannot be undone. The first command needs the password. The second one does not: it uses the
 revocation that was prepared together with the key, which gives no reason. Then tell others, by
 publishing the key or by sending them the output of `keymanager pgp export`. Keep the key, because it
 still opens old messages.
@@ -138,10 +138,10 @@ own. Then turn its agent off and start that of Key Manager again; the program sh
 commands for your situation. `keymanager agent status` says whether it worked, and
 `keymanager agent gnupg undo` ends it.
 
-- The agent asks for the passphrase at the first use. The first time that it opens a message
+- The agent asks for the password at the first use. The first time that it opens a message
   after a signature, or the other way round, it asks for your approval. It forgets keys as
   described in [When it forgets keys](git-signing.md#when-it-forgets-keys).
-- Scripts can send the passphrase themselves, with `gpg --batch --pinentry-mode loopback`. That
+- Scripts can send the password themselves, with `gpg --batch --pinentry-mode loopback`. That
   counts as your approval.
 - Keys that GnuPG has itself keep working. The agent of Key Manager starts that of GnuPG
   behind it and passes on what concerns those keys and new ones.
@@ -197,7 +197,7 @@ Manager, lead to the real `gpg`. So a message is encrypted here only if all reci
   [confirmed](contacts.md), unless the program says `--always-trust`. An address counts only if you
   gave it to the contact. Add a second one with
   `keymanager contacts add NAME --address ADDRESS`.
-- With `--batch`, it does not ask for a passphrase. The agent asks if it knows the key: add the
+- With `--batch`, it does not ask for a password. The agent asks if it knows the key: add the
   key with `keymanager agent add --pgp KEY`, or set `offer_keys`.
 - It withholds the contents of a message whose signature is wrong. `gpg` only warns.
 

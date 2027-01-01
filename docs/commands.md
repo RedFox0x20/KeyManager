@@ -38,7 +38,7 @@ Each has `--help` and a manual page, such as `man keymanager-ssh-generate`.
 | 2 | the arguments are wrong |
 | 3 | what was checked is wrong: a signature, a certificate, or changed files. Also if `keys health` finds something serious, or `tls check` a problem |
 | 4 | nothing is wrong, but it cannot be checked: the signer, the authority or the server is not known here |
-| 5 | the passphrase, password or PIN is missing or wrong |
+| 5 | the password or PIN is missing or wrong |
 | 6 | a server, the agent, a card or a security key cannot be reached |
 
 A genuine signature by a key that nobody confirmed ends with 0 and a warning. `verify`,

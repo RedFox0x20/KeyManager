@@ -192,7 +192,7 @@ pub enum Command {
     Export {
         /// Name of the certificate
         name: String,
-        /// Print the private key, still protected by its passphrase
+        /// Print the private key, still protected by its password
         #[arg(long, conflicts_with_all = ["single", "der"])]
         secret: bool,
         /// Leave out the certificates of the issuers
@@ -204,10 +204,10 @@ pub enum Command {
         #[command(flatten)]
         target: Target,
     },
-    /// Change, add or remove the passphrase of a private key
+    /// Change, add or remove the password of a private key
     Passwd {
         name: String,
-        /// Current passphrase
+        /// Current password
         #[command(flatten)]
         source: Source,
         #[command(flatten)]
@@ -263,7 +263,7 @@ pub enum AcmeCommand {
     /// Order certificates again when less than a third of their lifetime is left
     ///
     /// With --batch, this can run from a timer. Only certificates with a key
-    /// that has no passphrase can be renewed that way.
+    /// that has no password can be renewed that way.
     Renew {
         /// Only these certificates
         names: Vec<String>,
@@ -382,7 +382,7 @@ pub struct KeyOptions {
     /// Kind of the key; see `keymanager algorithms`
     #[arg(long)]
     algorithm: Option<CertAlgorithm>,
-    /// Passphrase of the new key
+    /// Password of the new key
     #[command(flatten)]
     source: Source,
     /// Store the key without protection
@@ -392,7 +392,7 @@ pub struct KeyOptions {
 
 #[derive(Debug, Args)]
 pub struct Unlock {
-    /// Read the passphrase of the authority from the first line of a file
+    /// Read the password of the authority from the first line of a file
     #[arg(long, value_name = "FILE")]
     issuer_passphrase_file: Option<PathBuf>,
 }
@@ -750,7 +750,7 @@ impl Session<'_> {
         ) {
             (PrivatePart::Encrypted, Some(file)) => Some(passphrase::read_file(file)?),
             (PrivatePart::Encrypted, None) => {
-                let text = format!("Passphrase of the authority {name}: ");
+                let text = format!("Password of the authority {name}: ");
                 Some(passphrase::ask(
                     &text,
                     "--issuer-passphrase-file",
@@ -1257,7 +1257,7 @@ impl Session<'_> {
         let text = read_text(key)?;
         let encrypted = describe_key(&text).is_some_and(|key| key.encrypted);
         let old = encrypted
-            .then(|| source.existing("Passphrase of the key file: ", self.cx.batch))
+            .then(|| source.existing("Password of the key file: ", self.cx.batch))
             .transpose()?;
         let der = manage::read_key(&text, old.as_ref())?;
         let new = match old {
@@ -1295,7 +1295,7 @@ impl Session<'_> {
             let text = zeroize::Zeroizing::new(text);
             if entry.private == PrivatePart::Unencrypted {
                 self.cx
-                    .message("Anyone who reads this key can use it. It has no passphrase.");
+                    .message("Anyone who reads this key can use it. It has no password.");
             }
             self.record("Exported a private key", name);
             return export(&text, Access::Private);
@@ -1326,7 +1326,7 @@ impl Session<'_> {
         let old = match self.store.get(name)?.private {
             PrivatePart::Missing => return Err(StoreError::NoPrivateKey(name.to_owned()).into()),
             PrivatePart::Encrypted => {
-                let question = format!("Current passphrase of {name}: ");
+                let question = format!("Current password of {name}: ");
                 Some(source.existing(&question, self.cx.batch)?)
             }
             PrivatePart::Unencrypted => None,
@@ -1334,10 +1334,10 @@ impl Session<'_> {
         let new = new.read(self.cx.batch)?;
         self.store
             .change_passphrase(name, old.as_ref(), new.as_ref())?;
-        self.record("Changed a passphrase", name);
+        self.record("Changed a password", name);
         self.cx.message(&match new {
-            Some(_) => format!("Changed the passphrase of {name}."),
-            None => format!("The private key of {name} has no passphrase now."),
+            Some(_) => format!("Changed the password of {name}."),
+            None => format!("The private key of {name} has no password now."),
         });
         Ok(())
     }
@@ -1503,7 +1503,7 @@ impl Session<'_> {
             None
         } else {
             self.cx.message(
-                "A key with a passphrase cannot be renewed by a timer; use --no-passphrase for \
+                "A key with a password cannot be renewed by a timer; use --no-passphrase for \
                  that.",
             );
             Some(order.source.new_one(self.cx.batch)?)
@@ -1520,7 +1520,7 @@ impl Session<'_> {
         let name = &stored.entry.name;
         let passphrase = match stored.entry.private {
             PrivatePart::Encrypted => {
-                let text = format!("Passphrase of {name}: ");
+                let text = format!("Password of {name}: ");
                 Some(source.existing(&text, self.cx.batch)?)
             }
             _ => None,

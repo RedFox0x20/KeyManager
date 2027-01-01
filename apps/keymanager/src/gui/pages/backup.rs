@@ -71,13 +71,13 @@ impl Protection {
     }
 
     fn show(&mut self, ui: &mut Ui) {
-        ui.radio_value(&mut self.generate, true, "Create a random passphrase");
-        ui.radio_value(&mut self.generate, false, "Choose a passphrase");
+        ui.radio_value(&mut self.generate, true, "Create a random password");
+        ui.radio_value(&mut self.generate, false, "Choose a password");
         if !self.generate {
-            self.passphrase.show(ui, "Passphrase");
-            self.repeat.show(ui, "Repeat the passphrase");
+            self.passphrase.show(ui, "Password");
+            self.repeat.show(ui, "Repeat password");
         }
-        let text = "Split the passphrase into shares, of which some are enough";
+        let text = "Split the password into shares, of which some are enough";
         ui.checkbox(&mut self.split, text);
         if self.split {
             ui.horizontal_wrapped(|ui| {
@@ -104,9 +104,9 @@ impl Protection {
         if self.generate {
             None
         } else if self.passphrase.is_empty() {
-            Some("Enter a passphrase.")
+            Some("Enter a password.")
         } else if !self.passphrase.matches(&self.repeat) {
-            Some("The passphrases do not match.")
+            Some("The passwords do not match.")
         } else {
             None
         }
@@ -513,7 +513,7 @@ impl Backup {
                 let label = "Write this down now. It is not stored anywhere";
                 secret_box(ui, label, &made.secrets);
             }
-            let text = "Copy the backup to another device, and keep the passphrase elsewhere.";
+            let text = "Copy the backup to another device, and keep the password elsewhere.";
             callout(ui, Tone::Warning, text);
             if ui.button("Done").clicked() {
                 self.made = None;
@@ -558,7 +558,7 @@ impl Backup {
         self.source
             .show(ui, "Backup to open", "/path/to/backup.tar.pgp", shared);
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.with_shares, false, "Passphrase");
+            ui.selectable_value(&mut self.with_shares, false, "Password");
             ui.selectable_value(&mut self.with_shares, true, "Shares");
         });
         let has_secret = if self.with_shares {
@@ -570,7 +570,7 @@ impl Backup {
             labelled(ui, SHARES, |ui| secret_text(ui, field));
             !self.shares.trim().is_empty()
         } else {
-            self.secret.show(ui, "Passphrase of the backup");
+            self.secret.show(ui, "Password of the backup");
             !self.secret.is_empty()
         };
         ui.add_space(4.0);
@@ -774,7 +774,7 @@ impl Backup {
         callout(
             ui,
             Tone::Warning,
-            "Paper with a key that has no passphrase is itself a key: whoever sees it can use it.",
+            "Paper with a key that has no password is itself a key: whoever sees it can use it.",
         );
         let file = || (!self.key_file.is_empty()).then(|| PaperKey::File(self.key_file.path()));
         let key = choice.or_else(file);
@@ -828,9 +828,9 @@ impl Backup {
                 ui,
                 Tone::Info,
                 "This SSH key has an old format, which is replaced by the current one. That needs \
-                 the passphrase of the key.",
+                 the password of the key.",
             );
-            passphrase.show(ui, "Passphrase of the SSH key");
+            passphrase.show(ui, "Password of the SSH key");
         }
     }
 }

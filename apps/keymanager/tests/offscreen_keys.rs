@@ -62,7 +62,7 @@ fn certificate_is_issued_and_revoked_in_the_window() {
             "click:New authority",
             "click:Name",
             "type:work",
-            "click:No passphrase (less secure)",
+            "click:No password (less secure)",
             "click:Create authority",
         ],
     );
@@ -118,7 +118,7 @@ fn replacing_a_key_starts_and_stops_in_the_window() {
         "Key health",
         &[
             "click:Replace key",
-            "click:No passphrase (less secure)",
+            "click:No password (less secure)",
             "click:Start",
         ],
     );
@@ -198,7 +198,7 @@ fn message_opens_in_the_window_without_the_passphrase_that_the_agent_knows() {
     let text = format!("type:{sealed}");
     let open = ["click:Encrypted text or file", &text, "click:Decrypt"];
     // Without the agent, the passphrase has to be typed.
-    let asks = [&open[..2], &["click:Passphrase of Me"]].concat();
+    let asks = [&open[..2], &["click:Password of Me"]].concat();
     home.click("Encrypt & decrypt", &asks);
     home.run(&format!("agent add --pgp Me --approval always {pw}"));
     // The button is there once the message is open.
@@ -277,7 +277,7 @@ fn gnupg_signs_and_decrypts_for_the_window() {
     }
     let home = Home::new();
     let sealed = make_key_for_gnupg(&home);
-    let passphrase = "click:Passphrase in GnuPG, if it has one";
+    let passphrase = "click:Password in GnuPG, if it has one";
     let steps = [
         "click:Text or file to sign",
         "type:hello",

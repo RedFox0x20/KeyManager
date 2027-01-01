@@ -823,10 +823,10 @@ impl NewPassphrase {
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
-        ui.checkbox(&mut self.unprotected, "No passphrase (less secure)");
+        ui.checkbox(&mut self.unprotected, "No password (less secure)");
         if !self.unprotected {
-            self.passphrase.show(ui, "Passphrase");
-            self.repeat.show(ui, "Repeat the passphrase");
+            self.passphrase.show(ui, "Password");
+            self.repeat.show(ui, "Repeat password");
         }
     }
 
@@ -848,14 +848,9 @@ impl NewPassphrase {
         if self.unprotected {
             None
         } else if self.passphrase.is_empty() && !self.is_optional {
-            Some("Enter a passphrase, or choose to store the key without one.")
+            Some("Enter a password, or choose to store the key without one.")
         } else if !self.passphrase.matches(&self.repeat) {
-            // As the fields are called.
-            Some(if self.is_optional {
-                "The passwords do not match."
-            } else {
-                "The passphrases do not match."
-            })
+            Some("The passwords do not match.")
         } else {
             None
         }
@@ -881,7 +876,7 @@ mod tests {
         let field = (SecretInput::typed("secret"), String::from("text"));
         let mut harness = egui_kittest::Harness::new_ui_state(
             |ui, (secret, text): &mut (SecretInput, String)| {
-                secret.show(ui, "Passphrase");
+                secret.show(ui, "Password");
                 text_field(ui, "Text", text, "");
             },
             field,
@@ -927,14 +922,14 @@ mod tests {
     fn toolkit_keeps_no_earlier_version_of_a_secret() {
         use egui_kittest::kittest::Queryable;
         let show = |ui: &mut Ui, secret: &mut SecretInput| {
-            let id = secret.show(ui, "Passphrase").id;
+            let id = secret.show(ui, "Password").id;
             ui.data_mut(|data| data.insert_temp(egui::Id::unique("field"), id));
         };
         let mut harness = egui_kittest::Harness::new_ui_state(show, SecretInput::default());
-        harness.get_by_label("Passphrase").focus();
+        harness.get_by_label("Password").focus();
         harness.run();
         for text in ["one", " two", " three"] {
-            harness.get_by_label("Passphrase").type_text(text);
+            harness.get_by_label("Password").type_text(text);
             harness.run();
         }
         let id = harness

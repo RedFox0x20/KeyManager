@@ -37,13 +37,13 @@ pub enum StoreError {
     #[error("`{0}` has no private key here")]
     NoPrivateKey(String),
     /// An empty passphrase would leave the key unprotected by accident.
-    #[error("the passphrase is empty")]
+    #[error("the password is empty")]
     EmptyPassphrase,
     /// The key is encrypted and no passphrase was given.
-    #[error("the key needs a passphrase")]
+    #[error("the key needs a password")]
     PassphraseNeeded,
     /// The passphrase does not match.
-    #[error("the passphrase is wrong")]
+    #[error("the password is wrong")]
     WrongPassphrase,
     /// The key is in a format that cannot be read.
     #[error("the private key cannot be read: {0}")]

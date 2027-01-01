@@ -345,9 +345,9 @@ fn ssh_keys(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> {
         let convert = convert_command(&key.name);
         ssh_key(&key, &files, &replace, convert, &mut findings);
         if key.private.is_usable() && !key.private.is_encrypted() {
-            let problem = "It has no passphrase. Anyone who copies the file can use it.";
+            let problem = "It has no password. Anyone who copies the file can use it.";
             let solution = Solution::command(
-                "Add a passphrase.",
+                "Add a password.",
                 format!("keymanager ssh passwd {}", word(&key.name)),
             );
             findings.add(Severity::Warning, "no-passphrase", problem, solution);
@@ -476,10 +476,10 @@ fn ssh_authorities(paths: &Paths, list: &mut Vec<Finding>) -> Result<()> {
             &mut findings,
         );
         if authority.key.private.is_usable() && !authority.key.private.is_encrypted() {
-            let problem = "It has no passphrase. Anyone who copies the file can log in to every \
+            let problem = "It has no password. Anyone who copies the file can log in to every \
                            server that trusts it.";
             let solution = Solution::command(
-                "Add a passphrase.",
+                "Add a password.",
                 format!("keymanager ssh-ca passwd {}", word(&authority.name)),
             );
             findings.add(Severity::Serious, "no-passphrase", problem, solution);
@@ -620,13 +620,12 @@ fn openpgp_key(key: &PgpKey, now: u64, findings: &mut Findings<'_>) {
     }
     if key.secret == SecretPart::Unencrypted || key.partly_open {
         let problem = if key.partly_open {
-            "Only some of its parts have a passphrase. Anyone who copies the file can use the \
+            "Only some of its parts have a password. Anyone who copies the file can use the \
              others."
         } else {
-            "It has no passphrase. Anyone who copies the file can use it."
+            "It has no password. Anyone who copies the file can use it."
         };
-        let solution =
-            Solution::command("Add a passphrase.", format!("keymanager pgp passwd {id}"));
+        let solution = Solution::command("Add a password.", format!("keymanager pgp passwd {id}"));
         findings.add(Severity::Warning, "no-passphrase", problem, solution);
     }
 }
@@ -700,15 +699,15 @@ fn certificate(entry: &CertificateEntry, now: u64, renew: &Solution, findings: &
         }
     }
     if unprotected && is_authority {
-        let problem = "The key of this authority has no passphrase. Anyone who copies it can issue \
+        let problem = "The key of this authority has no password. Anyone who copies it can issue \
                        certificates that you trust.";
         let solution = Solution::command(
-            "Add a passphrase.",
+            "Add a password.",
             format!("keymanager cert passwd {}", word(&entry.name)),
         );
         findings.add(Severity::Serious, "no-passphrase", problem, solution);
     } else if unprotected {
-        let problem = "The private key has no passphrase, as most servers need it.";
+        let problem = "The private key has no password, as most servers need it.";
         let solution = Solution::command(
             "If no server needs it, add one. Otherwise make sure that nobody else can read the \
              file or its backups.",
@@ -801,9 +800,9 @@ fn keys_for_files(paths: &Paths, list: &mut Vec<Finding>) -> Result<()> {
             findings.add(Severity::Warning, "not-post-quantum", problem, solution);
         }
         if key.private == FileKey::Unencrypted {
-            let problem = "It has no passphrase. Anyone who copies the file can use it.";
+            let problem = "It has no password. Anyone who copies the file can use it.";
             let solution = Solution::command(
-                "Add a passphrase.",
+                "Add a password.",
                 format!("keymanager age passwd {}", word(&key.name)),
             );
             findings.add(Severity::Warning, "no-passphrase", problem, solution);
@@ -838,9 +837,9 @@ fn keys_for_files(paths: &Paths, list: &mut Vec<Finding>) -> Result<()> {
             findings.add(Severity::Notice, "not-post-quantum", problem, solution);
         }
         if key.private == FileKey::Unencrypted {
-            let problem = "It has no passphrase. Anyone who copies the file can use it.";
+            let problem = "It has no password. Anyone who copies the file can use it.";
             let solution = Solution::command(
-                "Add a passphrase.",
+                "Add a password.",
                 format!("keymanager minisign passwd {}", word(&key.name)),
             );
             findings.add(Severity::Warning, "no-passphrase", problem, solution);

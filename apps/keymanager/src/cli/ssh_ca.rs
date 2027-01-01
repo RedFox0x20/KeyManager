@@ -32,10 +32,10 @@ pub enum Command {
     List,
     /// Create an authority. It is post-quantum if your OpenSSH accepts such authorities
     Generate(Generate),
-    /// Change, add or remove the passphrase of an authority
+    /// Change, add or remove the password of an authority
     Passwd {
         authority: String,
-        /// Current passphrase
+        /// Current password
         #[command(flatten)]
         source: Source,
         #[command(flatten)]
@@ -114,7 +114,7 @@ struct Common {
     /// Replace the file if it exists
     #[arg(long)]
     force: bool,
-    /// Passphrase of the authority
+    /// Password of the authority
     #[command(flatten)]
     source: Source,
 }
@@ -451,7 +451,7 @@ fn authority_passphrase(
     if !authority.key.private.is_encrypted() {
         return Ok(None);
     }
-    let text = format!("Passphrase of the authority {}: ", authority.name);
+    let text = format!("Password of the authority {}: ", authority.name);
     source.existing(&text, cx.batch).map(Some)
 }
 
@@ -850,7 +850,7 @@ fn execute(command: &Command, cx: &Context) -> Result<Exit> {
             let old = authority_passphrase(&authorities.get(authority)?, source, cx)?;
             let new = new.read(cx.batch)?;
             let original = authorities.change_passphrase(authority, old.as_ref(), new.as_ref())?;
-            record(&cx.paths, "Changed a passphrase", authority);
+            record(&cx.paths, "Changed a password", authority);
             cx.message(&crate::ssh_keys::changed_passphrase(
                 authority,
                 original.as_deref(),

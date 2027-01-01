@@ -81,7 +81,7 @@ impl KeyChoice {
             return true;
         };
         self.passphrase
-            .show(ui, &format!("Passphrase of {}", key.name));
+            .show(ui, &format!("Password of {}", key.name));
         !self.passphrase.is_empty()
     }
 
@@ -345,7 +345,7 @@ mod tests {
         let name = harness.get_by_role_and_label(egui::Role::TextInput, "Name");
         name.type_text("release");
         harness.run_steps(6);
-        harness.get_by_label("No passphrase (less secure)").click();
+        harness.get_by_label("No password (less secure)").click();
         harness.run_steps(6);
         harness.get_by_label("Create key").click();
         wait(&mut harness, |h| h.state().files.releases.offers("release"));

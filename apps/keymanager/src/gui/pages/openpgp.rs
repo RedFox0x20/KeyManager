@@ -412,11 +412,11 @@ fn badges(key: &KeyEntry) -> Vec<Badge> {
         SecretPart::Encrypted if key.partly_open => Some((
             Tone::Warning,
             "Partly protected",
-            "Only some parts have a passphrase",
+            "Only some parts have a password",
         )),
         SecretPart::Unencrypted => Some((
             Tone::Warning,
-            "No passphrase",
+            "No password",
             "Anyone who copies the file can use it",
         )),
         SecretPart::Missing if !key.on_card.is_empty() => {
@@ -648,7 +648,7 @@ fn secret_buttons(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
         return Some(Dialog::Claim(key.clone()));
     }
     let clicked = key.secret != SecretPart::Missing
-        && symbol_button(ui, true, icon::PASSWORD, "Change passphrase").clicked();
+        && symbol_button(ui, true, icon::PASSWORD, "Change password").clicked();
     clicked.then(|| Dialog::Passphrase {
         key: key.clone(),
         change: PassphraseChange::new(key.secret == SecretPart::Encrypted),
@@ -760,12 +760,12 @@ fn about(ui: &mut Ui, key: &KeyEntry) {
         callout(ui, Tone::Warning, &note);
     }
     if key.secret == SecretPart::Unencrypted {
-        let text = "This key has no passphrase. Anyone who copies the file can use it.";
+        let text = "This key has no password. Anyone who copies the file can use it.";
         callout(ui, Tone::Warning, text);
     }
     if key.partly_open {
-        let text = "Only some parts of this key have a passphrase. Anyone who copies the file can \
-                    use the others. Change the passphrase to protect all of them.";
+        let text = "Only some parts of this key have a password. Anyone who copies the file can \
+                    use the others. Change the password to protect all of them.";
         callout(ui, Tone::Warning, text);
     }
     outdated_notes(ui, outdated_pgp::of_key(key));
@@ -967,7 +967,7 @@ fn passphrase_field(ui: &mut Ui, key: &KeyEntry, passphrase: &mut SecretInput) -
     if key.secret != SecretPart::Encrypted {
         return true;
     }
-    passphrase.show(ui, "Passphrase");
+    passphrase.show(ui, "Password");
     !passphrase.is_empty()
 }
 
@@ -1073,7 +1073,7 @@ fn revoke(ui: &mut Ui, form: &mut RevokeForm, places: &Places) -> Action {
             ui.radio_value(uses_prepared, true, "Use the prepared revocation");
         }
         if *uses_prepared {
-            let text = "It was made together with the key. It needs no passphrase and gives no \
+            let text = "It was made together with the key. It needs no password and gives no \
                         reason.";
             description(ui, text);
         }
@@ -1182,7 +1182,7 @@ fn change_passphrase(
             run(
                 ui,
                 places,
-                ("Changed a passphrase", key.info.name().to_owned()),
+                ("Changed a password", key.info.name().to_owned()),
                 move || store.change_passphrase(&id, old.as_ref(), new.as_ref()),
                 move |key| {
                     let text = passphrase_changed(&name_of(&key), is_protected);
@@ -1211,7 +1211,7 @@ fn export(
     }
     if *secret {
         let warning = if key.is_protected() {
-            "Keep this file to yourself. It has the same passphrase as the key."
+            "Keep this file to yourself. It has the same password as the key."
         } else {
             "Keep this file to yourself. Anyone who gets it can use the key."
         };
@@ -1311,7 +1311,7 @@ fn from_gnupg(
     if selected.as_ref().is_some_and(|key| key.secret) {
         ui.checkbox(secret, "Copy the secret key too");
         if *secret {
-            passphrase.show(ui, "Passphrase in GnuPG, if it has one");
+            passphrase.show(ui, "Password in GnuPG, if it has one");
             ui.checkbox(mine, "This is my own key");
         }
     }
@@ -1414,7 +1414,7 @@ mod tests {
                 change: PassphraseChange::new(false),
             });
         harness.run_steps(6);
-        for label in ["Passphrase", "Repeat the passphrase"] {
+        for label in ["Password", "Repeat password"] {
             let field = |h: &egui_kittest::Harness<'_, _>, text: Option<&str>| {
                 let field = h.get_by_role_and_label(Role::PasswordInput, label);
                 match text {
@@ -1428,10 +1428,10 @@ mod tests {
             harness.run_steps(6);
         }
         harness
-            .get_by_role_and_label(Role::Button, "Change passphrase")
+            .get_by_role_and_label(Role::Button, "Change password")
             .click();
         wait(&mut harness, |h| {
-            h.query_by_label_contains("Changed the passphrase of Anna. This computer still has")
+            h.query_by_label_contains("Changed the password of Anna. This computer still has")
                 .is_some()
         });
     }
@@ -1470,7 +1470,7 @@ mod tests {
         harness.run_steps(6);
         harness.get_by_label("Use the prepared revocation").click();
         harness.run_steps(6);
-        assert!(harness.query_by_label("Passphrase").is_none());
+        assert!(harness.query_by_label("Password").is_none());
         harness.get_by_label("Revoke permanently").click();
         wait(&mut harness, |h| {
             h.query_by_label_contains("Revoked the key.").is_some()
@@ -1504,11 +1504,11 @@ mod tests {
         };
         harness.state_mut().openpgp.dialogs.open(dialog);
         harness.run_steps(6);
-        assert!(harness.query_by_label("Passphrase").is_some());
+        assert!(harness.query_by_label("Password").is_some());
         harness.key_press(egui::Key::Enter);
         harness.run_steps(6);
         assert!(!harness.state().openpgp.dialogs.is_working());
-        assert!(harness.query_by_label("Passphrase").is_some());
+        assert!(harness.query_by_label("Password").is_some());
     }
 
     #[test]
@@ -1541,7 +1541,7 @@ mod tests {
         harness.get_by_label_contains("  Ben").click();
         harness.run_steps(6);
         assert_eq!(own(&harness), Some(egui::accesskit::Toggled::False));
-        let field = harness.get_by_label("Passphrase in GnuPG, if it has one");
+        let field = harness.get_by_label("Password in GnuPG, if it has one");
         assert_eq!(field.value().unwrap_or_default(), "");
     }
 
@@ -1565,7 +1565,7 @@ mod tests {
             let list = badges(key).into_iter();
             list.map(|Badge { text, .. }| text).collect::<Vec<_>>()
         };
-        assert_eq!(texts(&key), ["Classical", "No passphrase"]);
+        assert_eq!(texts(&key), ["Classical", "No password"]);
         key.info.expires = Some(key.info.created);
         assert!(texts(&key).contains(&"Expired".to_owned()));
         key.info.revoked = Some("lost".to_owned());

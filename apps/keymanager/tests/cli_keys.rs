@@ -1371,10 +1371,10 @@ fn window_installs_a_key_and_asks_for_its_passphrase() {
     assert_eq!(home.read(LIST), before);
 
     let words = [
-        "click:Key passphrase",
+        "click:Key password",
         "type:wrong",
         "click:Unlock",
-        "click:Key passphrase",
+        "click:Key password",
         "type:correct horse",
         "click:Unlock",
     ];
