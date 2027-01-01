@@ -951,7 +951,7 @@ fn keys_managed_by_nixos_are_left_to_the_user() {
     if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
         return;
     }
-    let (home, _server) = world("", &["id"]);
+    let (home, _server) = world_with(TWO_LISTS, "", &["id"]);
     home.ok("ssh generate next --no-passphrase");
     let dir = home.0.path().display().to_string();
     let before = home.read(LIST);
@@ -1334,4 +1334,53 @@ fn window_removes_keys_from_a_host() {
     assert_eq!(home.read(LIST), ours);
     assert_eq!(home.read("ssh/authorized_keys"), "");
     assert!(!home.file("remote/.ssh/id_mldsa44_ed25519").exists());
+}
+
+#[test]
+fn result_of_an_installation_is_reported_to_the_window() {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let (home, server) = world("", &["id"]);
+    home.ok("ssh generate next --no-passphrase");
+    let run = |folder: &str| {
+        home.write(&format!("{folder}/lock"), "");
+        let report = home.file(folder).display().to_string();
+        let output = home.run(&format!(
+            "ssh host deploy-key test --key next --report {report}"
+        ));
+        (
+            output.status.success(),
+            home.read(&format!("{folder}/result")),
+        )
+    };
+    assert_eq!(run("one"), (true, "done".to_owned()));
+    // The window has given up, so nothing may happen.
+    home.fail("ssh host deploy-key test --key next --report none");
+
+    drop(server);
+    let (is_done, text) = run("two");
+    assert!(!is_done && text != "done" && !text.is_empty(), "{text}");
+}
+
+#[test]
+fn key_that_the_server_ignores_is_not_called_installed() {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    // Nothing on the server tells that it reads only another list.
+    let settings = "AuthorizedKeysFile DIR/remote/other";
+    let (home, _server) = world_with(settings, "", &["id"]);
+    home.ok("ssh generate next --no-passphrase");
+    home.write("remote/other", &home.read(LIST));
+    home.write("report/lock", "");
+    let report = home.file("report").display().to_string();
+    let (code, messages) = home.fail(&format!(
+        "ssh host deploy-key test --key next --report {report}"
+    ));
+    assert_eq!(code, 1);
+    assert!(messages.contains("does not accept it"), "{messages}");
+    assert!(!messages.contains("can now log in"), "{messages}");
+    assert!(home.read("report/result").contains("cannot log in there"));
+    assert!(home.read(LIST).ends_with(&home.ok("ssh export next")));
 }

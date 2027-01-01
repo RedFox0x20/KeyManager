@@ -36,6 +36,14 @@ fn chosen_key(harness: &Harness<'static, App>) -> Option<String> {
         .and_then(|node| node.value())
 }
 
+/// Adds the host only to the configuration.
+fn leave_out_the_key(harness: &mut Harness<'static, App>) {
+    harness
+        .get_by_role_and_label(egui::Role::CheckBox, "Install the key there")
+        .click();
+    harness.run_steps(3);
+}
+
 #[test]
 fn page_does_not_mention_tailscale_without_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -81,6 +89,7 @@ fn device_is_added_to_the_configuration() {
     assert!(shows(&harness, "also let it log in to this computer"));
     assert_eq!(unnamed_controls(&harness), Vec::<String>::new());
     assert!(!paths.ssh_config().exists());
+    leave_out_the_key(&mut harness);
     press(&mut harness, "Save");
     wait_for(&mut harness, |h| {
         shows(h, "In your SSH configuration as web")
@@ -115,6 +124,7 @@ fn unknown_host_is_added_to_the_list() {
     assert_eq!(unnamed_controls(&harness), Vec::<String>::new());
     type_into(&mut harness, "Address", "new.example.org");
     type_into(&mut harness, "Port", "2222");
+    leave_out_the_key(&mut harness);
     press(&mut harness, "Save");
     wait_for(&mut harness, |h| shows(h, "new.example.org:2222"));
     let config = std::fs::read_to_string(Paths::below(dir.path()).ssh_config()).unwrap();
@@ -160,17 +170,84 @@ fn add_host_with_new_key(dir: &tempfile::TempDir) -> Harness<'static, App> {
     harness
 }
 
-/// The button in the form, if `in_form`, or that of the host behind it.
-fn install_button<'a>(
-    harness: &'a Harness<'static, App>,
-    in_form: bool,
-) -> Option<egui_kittest::Node<'a>> {
-    let mut buttons = harness.query_all_by_role_and_label(egui::Role::Button, "Install key");
-    buttons.find(|button| {
-        let parent = egui_kittest::kittest::AccessKitNode::parent;
-        let mut around = std::iter::successors(button.accesskit_node().parent(), parent);
-        around.any(|node| node.role() == egui::Role::Dialog) == in_form
-    })
+/// Uses this script in place of a terminal. It gets our command as its arguments, and
+/// `$folder` is where the window waits for the result.
+#[cfg(unix)]
+fn pretend_terminal(harness: &mut Harness<'static, App>, dir: &tempfile::TempDir, script: &str) {
+    let file = dir.path().join("terminal");
+    let find =
+        "echo \"$@\" >>\"$0.log\"\nwhile [ \"$1\" != --report ]; do shift; done\nfolder=$2\n";
+    std::fs::write(&file, format!("{find}{script}\n")).unwrap();
+    let shared = &mut harness.state_mut().content.shared;
+    shared.settings.terminal = Some(format!("sh {}", file.display()));
+    // Nothing else can open here.
+    shared.may_open_windows = true;
+}
+
+#[cfg(unix)]
+#[test]
+fn host_is_added_only_after_the_key_is_installed() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::below(dir.path());
+    let mut harness = add_host(&dir);
+    type_into(&mut harness, "Address", "new.example.org");
+    // No result yet, then a failure, a terminal that somebody closes, and success.
+    pretend_terminal(&mut harness, &dir, "exit");
+    press(&mut harness, "Set up");
+    wait_for(&mut harness, |h| shows(h, "Opening a terminal"));
+    assert!(crate::gui::worker::is_acting(&harness.ctx));
+    press(&mut harness, "Cancel");
+    wait_for(&mut harness, |h| chosen_key(h).is_none());
+    assert!(!crate::gui::worker::is_acting(&harness.ctx));
+
+    press(&mut harness, "Add host");
+    wait_for(&mut harness, |h| chosen_key(h).as_deref() == Some("id"));
+    type_into(&mut harness, "Address", "new.example.org");
+    for (script, text) in [
+        (
+            "printf 'permission denied' >\"$folder/result\"",
+            "Permission denied. The host was not",
+        ),
+        (": >\"$folder/started\"", "The terminal was closed"),
+    ] {
+        pretend_terminal(&mut harness, &dir, script);
+        press(&mut harness, "Set up");
+        wait_for(&mut harness, |h| shows(h, text));
+        assert!(!paths.ssh_config().exists(), "{text}");
+    }
+    pretend_terminal(&mut harness, &dir, "printf done >\"$folder/result\"");
+    press(&mut harness, "Set up");
+    wait_for(&mut harness, |h| shows(h, "Added new.example.org"));
+    let config = std::fs::read_to_string(paths.ssh_config()).unwrap();
+    assert!(config.starts_with("Host new.example.org\n"), "{config}");
+    assert!(chosen_key(&harness).is_none());
+    let calls = std::fs::read_to_string(dir.path().join("terminal.log")).unwrap();
+    assert_eq!(calls.matches("ssh host deploy-key --wait").count(), 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn configuration_that_changes_during_the_installation_is_shown_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::below(dir.path());
+    let mut harness = add_host(&dir);
+    type_into(&mut harness, "Address", "new.example.org");
+    let config = paths.ssh_config();
+    let script = format!(
+        "echo 'Host other' >'{}'; printf done >\"$folder/result\"",
+        config.display()
+    );
+    pretend_terminal(&mut harness, &dir, &script);
+    press(&mut harness, "Set up");
+    wait_for(&mut harness, |h| shows(h, "changed in the meantime"));
+    assert!(shows(&harness, "The key is installed there"));
+    press(&mut harness, "Save");
+    let read = || std::fs::read_to_string(&config).unwrap();
+    wait_for(&mut harness, |_| read().contains("Host new.example.org"));
+    assert!(read().starts_with("Host other\n"));
+    // The key was installed once.
+    let calls = std::fs::read_to_string(dir.path().join("terminal.log")).unwrap();
+    assert_eq!(calls.lines().count(), 1);
 }
 
 #[test]
@@ -186,26 +263,25 @@ fn host_is_added_with_a_new_key() {
     assert!(!paths.ssh_config().exists());
     assert!(store.get(name).is_err());
 
-    press(&mut harness, "Save");
-    // The terminal does not open here, so installing the key is left to do.
+    press(&mut harness, "Set up");
+    // The terminal does not open here, so the host is not added.
     wait_for(&mut harness, |h| {
         shows(h, "Opening a terminal is turned off")
     });
-    let config = std::fs::read_to_string(paths.ssh_config()).unwrap();
-    let section =
-        format!("Host new.example.org\n  HostName new.example.org\n  IdentityFile {file}\n");
-    assert_eq!(config, section);
+    assert!(!paths.ssh_config().exists());
     let key = store.get(name).unwrap();
     assert_eq!(key.private, km_ssh::store::PrivatePart::Encrypted);
     store.load(name, Some(&"correct horse".into())).unwrap();
 
-    // Another attempt only installs the key.
+    // Another attempt uses the same key.
     assert_eq!(chosen_key(&harness).as_deref(), Some(name));
-    // By now, the new host can be in the list behind the form, with such a button too.
-    wait_for(&mut harness, |h| install_button(h, false).is_some());
-    install_button(&harness, true).unwrap().click();
-    harness.run_steps(5);
-    assert_eq!(std::fs::read_to_string(paths.ssh_config()).unwrap(), config);
+    leave_out_the_key(&mut harness);
+    press(&mut harness, "Save");
+    wait_for(&mut harness, |_| paths.ssh_config().exists());
+    let config = std::fs::read_to_string(paths.ssh_config()).unwrap();
+    let section =
+        format!("Host new.example.org\n  HostName new.example.org\n  IdentityFile {file}\n");
+    assert_eq!(config, section);
     assert_eq!(store.list().unwrap().len(), 1);
 }
 
@@ -218,6 +294,7 @@ fn failed_save_does_not_lead_to_a_second_key() {
     // Another program is faster, so the preview is not valid any more.
     std::fs::create_dir_all(paths.ssh()).unwrap();
     std::fs::write(paths.ssh_config(), "Host other\n").unwrap();
+    leave_out_the_key(&mut harness);
     press(&mut harness, "Save");
     wait_for(&mut harness, |h| shows(h, "changed in the meantime"));
     let name = "id_mldsa44_ed25519";

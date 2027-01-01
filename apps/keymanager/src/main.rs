@@ -26,6 +26,7 @@ mod own;
 mod pgp_import;
 mod program;
 mod prompt;
+mod report;
 mod rotation;
 mod signing_setup;
 mod smime;

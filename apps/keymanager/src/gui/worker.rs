@@ -129,7 +129,7 @@ const ALL: &str = "work in the background";
 const ACTIONS: &str = "actions in the background";
 
 /// Counts work of one kind in the background of one window while it exists.
-struct Running(Counter);
+pub struct Running(Counter);
 
 type Counter = std::sync::Arc<std::sync::atomic::AtomicUsize>;
 
@@ -156,6 +156,12 @@ impl Drop for Running {
 #[cfg(any(test, feature = "offscreen"))]
 pub fn is_working(ctx: &egui::Context) -> bool {
     Running::counter(ctx, ALL).load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+/// Counts as something that the user started, like [`Task::action`], while it exists. For
+/// what does not run in this process.
+pub fn acting(ctx: &egui::Context) -> Running {
+    Running::new(ctx, ACTIONS)
 }
 
 /// Tells whether something that the user started with [`Task::action`] is still running.

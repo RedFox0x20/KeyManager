@@ -13,6 +13,7 @@ use crate::messages::{ask, printable};
 use crate::new_keys;
 use crate::own;
 use crate::prompt::Subject;
+use crate::report::Reporter;
 use crate::rotation::{mentions, user_files};
 use crate::ssh_keys;
 use anyhow::{Context as _, Result, bail};
@@ -197,6 +198,9 @@ pub enum Host {
         /// Wait for a key press before closing
         #[arg(long, hide = true)]
         wait: bool,
+        /// Folder in which the window waits for the result
+        #[arg(long, hide = true)]
+        report: Option<PathBuf>,
     },
 }
 
@@ -799,12 +803,26 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
             remote,
             port,
             wait,
+            report,
         } => {
             let client = client.with_port(*port);
-            let key = keys.get(key)?;
-            warn_about(&key.name, ssh_keys::warnings(&key), cx);
-            let result = deploy(&client, host, &key, both_ways.then_some(remote), cx);
-            return end_of(result, *wait, cx);
+            let both_ways = both_ways.then_some(remote);
+            let work = || {
+                let reporter = report.as_deref().map(Reporter::start).transpose()?;
+                let result = keys.get(key).map_err(Into::into).and_then(|key| {
+                    warn_about(&key.name, ssh_keys::warnings(&key), cx);
+                    deploy(&client, host, &key, both_ways, cx)
+                });
+                if let Some(reporter) = reporter {
+                    let problem = match &result {
+                        Ok(deployed) => deployed.problem().map(str::to_owned),
+                        Err(error) => Some(format!("{error:#}")),
+                    };
+                    reporter.finish(problem.as_deref());
+                }
+                Ok(result?.is_complete)
+            };
+            return end_of(work(), *wait, cx);
         }
     }
     Ok(Exit::Success)
@@ -827,6 +845,28 @@ fn end_of(result: Result<bool>, wait: bool, cx: &Context) -> Result<Exit> {
     })
 }
 
+/// What became of installing a key.
+#[derive(Debug, Default)]
+struct Deployed {
+    /// Whether nothing is left to do for the user.
+    is_complete: bool,
+    /// Whether the server accepts the key, as far as it tells.
+    works: bool,
+}
+
+impl Deployed {
+    /// What the window tells the user, who has read the details in the terminal.
+    const fn problem(&self) -> Option<&'static str> {
+        if !self.works {
+            Some("the key cannot log in there yet; the terminal says why")
+        } else if !self.is_complete {
+            Some("the host cannot log in here yet; the terminal says why")
+        } else {
+            None
+        }
+    }
+}
+
 /// Adds a key to the account on a host, and the key of that account here if the
 /// user wants it `both_ways`. Returns false if something is left for the user to do.
 fn deploy(
@@ -835,7 +875,7 @@ fn deploy(
     key: &KeyEntry,
     both_ways: Option<&RemoteKey>,
     cx: &Context,
-) -> Result<bool> {
+) -> Result<Deployed> {
     let passphrase = both_ways.map(RemoteKey::passphrase).transpose()?.flatten();
     if both_ways.is_some() {
         // Asked first, so that nothing has changed anywhere if the answer is no.
@@ -850,17 +890,30 @@ fn deploy(
         bail!("nothing was sent to {host}; add the key there in another way");
     }
     cx.message("Logged in. Installing the key…");
-    let mut is_complete = install(&login, host, key, cx)?;
+    let mut deployed = install(&login, host, key, cx)?;
+    if !deployed.works {
+        // The user knows why by now.
+    } else if km_ssh::rotation::refuses(client, host, &key.public_key).unwrap_or(false) {
+        // For example because others may write to the home directory there.
+        cx.message(&format!(
+            "warning: {host} has {} in its list, but does not accept it. Check the settings of its \
+             SSH server, and the permissions of ~ and ~/.ssh there.",
+            key.name
+        ));
+        deployed = Deployed::default();
+    } else {
+        cx.message(&format!("{} can now log in to {host}.", key.name));
+    }
     if let Some(remote) = both_ways {
         cx.message(&format!("Looking for the key of {}…", printable(host)));
         let key = key_of_host(&login, host, remote, passphrase, cx)?;
-        is_complete &= let_in(&key, host, cx)?;
+        deployed.is_complete &= let_in(&key, host, cx)?;
     }
-    Ok(is_complete)
+    Ok(deployed)
 }
 
 /// Installs a key on a host. Returns false if the user has to do it instead.
-fn install(login: &Login, host: &str, key: &KeyEntry, cx: &Context) -> Result<bool> {
+fn install(login: &Login, host: &str, key: &KeyEntry, cx: &Context) -> Result<Deployed> {
     let name = &key.name;
     let is_refused = login.accepted().accepts(&key.public_key) == Some(false);
     if is_refused {
@@ -869,24 +922,27 @@ fn install(login: &Login, host: &str, key: &KeyEntry, cx: &Context) -> Result<bo
     let account = login.account()?;
     if let Some(account) = account.filter(|account| !account.takes_keys()) {
         if login.knows(&account, &key.public_key)? {
-            cx.message(&format!("{name} can log in to {host} already."));
-            return Ok(true);
+            return Ok(Deployed {
+                is_complete: true,
+                works: !is_refused,
+            });
         }
         cx.message(&format!(
             "{host} does not take new keys from ~/.ssh/authorized_keys, so {name} cannot log in \
              there yet. {}",
             account.instructions(host, &key.public_key)
         ));
-        return Ok(false);
+        return Ok(Deployed::default());
     }
     login.install_key(&key.public_key)?;
     record(&cx.paths, INSTALLED_SSH_KEY, &format!("{name} on {host}"));
-    cx.message(&if is_refused {
-        format!("{name} is now in the list of keys on {host}.")
-    } else {
-        format!("{name} can now log in to {host}.")
-    });
-    Ok(true)
+    if is_refused {
+        cx.message(&format!("{name} is now in the list of keys on {host}."));
+    }
+    Ok(Deployed {
+        is_complete: true,
+        works: !is_refused,
+    })
 }
 
 impl RemoteKey {

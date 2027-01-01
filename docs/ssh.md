@@ -41,6 +41,11 @@ command line, use the address, and `--port` if it is not the usual one:
 
     keymanager ssh host deploy-key me@server.example.org --port 2222 --key id_work --both-ways
 
+The key is installed first, in a terminal that can ask for your password. The form waits for it,
+and adds the server to your SSH configuration only after that has worked. If it fails, or you close
+the terminal, the form says so and you can try again. To add a server without a key, for example
+because its administrator has to install it, turn off *Install the key there*.
+
 A server that is not added to the configuration does not appear in the list later.
 
     keymanager ssh host list
@@ -49,6 +54,8 @@ A server that is not added to the configuration does not appear in the list late
 
 Most servers tell which kinds of keys they accept. If yours does not accept the kind of this key,
 a warning says so. The key is installed anyway, and works once the server is upgraded.
+After the installation, the server is asked whether it accepts the key. If it does not, you are
+told, and `deploy-key` ends with 1.
 
 If a server does not answer, nothing was sent to it. Check that it is on, that its SSH server
 runs, and that its firewall allows SSH. On a Mac, these are *Remote Login* under General > Sharing,

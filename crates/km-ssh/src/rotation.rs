@@ -644,6 +644,15 @@ fn offer(
     Ok(answer_to(&log, &identity.fingerprint))
 }
 
+/// Whether a server clearly refuses a key. It is only asked, so this needs no passphrase.
+/// A server that cannot be asked without questions does not count as one that refuses.
+///
+/// # Errors
+/// Fails when the host name is not usable or OpenSSH cannot be started.
+pub fn refuses(client: &Client, host: &str, public_key: &str) -> Result<bool, RotationError> {
+    Ok(offer(client, host, public_key, None)? == Answer::Refused)
+}
+
 impl Identity {
     /// Prepares a key. `unlocked` is needed when its file has a passphrase; it
     /// goes to an agent that nobody else knows and that ends with this value.

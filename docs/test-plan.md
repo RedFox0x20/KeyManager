@@ -101,11 +101,13 @@ there `me`.
 3. Create a key with other software, `ssh-keygen -t ed25519 -f other -N ""`, and import it with
    *Browse*, as `id_other`. It is in the list, with the note *No passphrase*.
 4. On the page *Hosts*, choose *Add host*. Enter the address of the server, your user name there and
-   the key `id_test`. As *Name in the configuration*, enter `testserver`, and press *Save*. A terminal
-   opens and asks for the password of the server.
+   the key `id_test`. As *Name in the configuration*, enter `testserver`, and press *Set up*. A terminal
+   opens and asks for the password of the server. Close it. The form says so, and `testserver` is not
+   in the list. Press *Set up* again.
 5. Before you accept the server, compare the fingerprint in the terminal with the one that
    `ssh-keygen -lf` shows on the server for its key in `/etc/ssh`. They are the same. Accept it and
-   type the password. The terminal says that the key was installed.
+   type the password. The terminal says that the key can now log in, and `testserver` appears in
+   the list.
 6. Start the [agent](#questions-of-the-agent) and add the key, as in the first two steps there. Press
    *Test* for `testserver`. It says *Logging in works.*
 7. Press *Connect*. A terminal opens, and you are logged in without the password of the server.

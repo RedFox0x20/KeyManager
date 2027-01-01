@@ -31,7 +31,7 @@ use km_ssh::session::{Outcome, TestReport};
 use km_ssh::store::check_new_name;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A host from the configuration.
 struct HostRow {
@@ -477,7 +477,7 @@ impl Hosts {
 
     fn install(&mut self, key: &str, host: &str, both_ways: Option<&str>, shared: &mut Shared) {
         self.wants_host = false;
-        if let Err(error) = install_key(shared, key, host, None, both_ways) {
+        if let Err(error) = install_key(shared, key, host, None, both_ways, None) {
             shared.notices.error(error);
         }
     }
@@ -667,16 +667,22 @@ fn remote_name_field(ui: &mut Ui, name: &mut String) {
 }
 
 /// Installs a key on a host. With `both_ways`, the host may log in here too, with a key
-/// of its own. That has this file name, or the usual one if it is empty.
+/// of its own. That has this file name, or the usual one if it is empty. The command tells
+/// its result in the folder `report`.
 fn install_key(
     shared: &Shared,
     key: &str,
     host: &str,
     port: Option<u16>,
     both_ways: Option<&str>,
+    report: Option<&Path>,
 ) -> Result<(), String> {
     let port = port.map(|port| port.to_string());
-    let arguments = install_arguments(key, host, port.as_deref(), both_ways);
+    let report = report.map(Path::to_string_lossy);
+    let mut arguments = install_arguments(key, host, port.as_deref(), both_ways);
+    if let Some(report) = &report {
+        arguments.extend(["--report", report]);
+    }
     open_terminal(shared, &arguments)
 }
 
@@ -736,7 +742,7 @@ mod tests {
     }
 
     /// A home with the host `web`, whose keys OpenSSH remembers in a file of its own.
-    fn home() -> (tempfile::TempDir, Paths, std::path::PathBuf) {
+    fn home() -> (tempfile::TempDir, Paths, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::below(dir.path());
         std::fs::create_dir(paths.ssh()).unwrap();

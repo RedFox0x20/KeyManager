@@ -104,6 +104,9 @@ All changes that users can notice. The format is that of
 
 ### Fixed
 
+- *Add host* adds a host to your SSH configuration only after its key was installed. Before, it was
+  added even if that failed or the terminal was closed.
+- After a key was installed on a host, the program checks that the server accepts it.
 - Window: if a key and a password open a message, it says so, and lets you use the password.
 - For keys that are not post-quantum, `keymanager keys health` names commands that create a
   post-quantum key, also if new keys are usually classical here.
