@@ -902,8 +902,10 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let before = "[user]\n\temail = me@example.org\n";
         std::fs::write(&file, before).unwrap();
+        // The page shows the whole key. A long one could push the button out of the window,
+        // depending on where its random letters allow a new line.
         km_ssh::store::KeyStore::new(paths.ssh())
-            .generate("id", SshAlgorithm::default(), "", None)
+            .generate("id", SshAlgorithm::Ed25519, "", None)
             .unwrap();
         let mut harness = harness(&dir);
         open(&mut harness, Page::Git);
