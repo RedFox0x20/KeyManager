@@ -5,7 +5,7 @@ members = ["apps/*", "crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/RedFox0x20/KeyManager"
 # Everything is ready for crates.io. This keeps `cargo publish` from uploading it by

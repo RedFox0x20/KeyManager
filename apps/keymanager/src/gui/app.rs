@@ -531,6 +531,13 @@ mod tests {
         harness.run_steps(5);
     }
 
+    /// Opens the form for a new SSH key, which waits until the existing ones are read.
+    fn open_new_ssh_key(harness: &mut Harness<'static, App>) {
+        open(harness, Page::SshKeys);
+        harness.get_by_label_contains("New key").click();
+        wait_for(harness, |h| h.query_by_label("Create key").is_some());
+    }
+
     #[test]
     fn dashboard_opens_first() {
         let dir = tempfile::tempdir().unwrap();
@@ -848,9 +855,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = harness(&dir);
         harness.state_mut().content.shared.settings.defaults.ssh = Some(SshAlgorithm::default());
-        open(&mut harness, Page::SshKeys);
-        harness.get_by_label_contains("New key").click();
-        harness.run_steps(3);
+        open_new_ssh_key(&mut harness);
         assert!(harness.query_by_label(warning).is_some());
         harness.get_by_label("Algorithm").click();
         harness.run_steps(3);
@@ -875,9 +880,7 @@ mod tests {
     fn new_key_form_creates_a_protected_post_quantum_key() {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = harness(&dir);
-        open(&mut harness, Page::SshKeys);
-        harness.get_by_label_contains("New key").click();
-        harness.run_steps(3);
+        open_new_ssh_key(&mut harness);
         type_into(&mut harness, "Passphrase", "correct horse");
         type_into(&mut harness, "Repeat the passphrase", "correct horse");
         harness.get_by_label("Create key").click();
@@ -944,9 +947,7 @@ mod tests {
     fn long_passphrases_are_not_cut_off() {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = harness(&dir);
-        open(&mut harness, Page::SshKeys);
-        harness.get_by_label_contains("New key").click();
-        harness.run_steps(3);
+        open_new_ssh_key(&mut harness);
         let long = "correct horse ".repeat(20);
         type_into(&mut harness, "Passphrase", &long);
         type_into(&mut harness, "Repeat the passphrase", &long);
@@ -1010,9 +1011,7 @@ mod tests {
     fn sidebar_works_right_after_a_dialog_was_closed() {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = harness(&dir);
-        open(&mut harness, Page::SshKeys);
-        harness.get_by_label_contains("New key").click();
-        harness.run_steps(3);
+        open_new_ssh_key(&mut harness);
         harness.input_mut().events.push(egui::Event::Key {
             key: egui::Key::Escape,
             physical_key: None,
@@ -1186,6 +1185,9 @@ mod tests {
         for _ in 0..6000 {
             harness.run_steps(1);
             if done(harness) {
+                // What is new has its final place only after some frames, and a click
+                // could miss it before.
+                harness.run_steps(3);
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1391,7 +1393,7 @@ mod tests {
         let mut harness = harness(&dir);
         open(&mut harness, Page::SshKeys);
         press_key(&mut harness, egui::Modifiers::COMMAND, Key::N);
-        assert!(harness.query_by_label("Create key").is_some());
+        wait_for(&mut harness, |h| h.query_by_label("Create key").is_some());
         press_key(&mut harness, egui::Modifiers::COMMAND, Key::Num1);
         assert_eq!(harness.state().page, Page::SshKeys);
     }

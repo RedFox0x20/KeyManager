@@ -260,14 +260,18 @@ mod tests {
         // It was killed, so the next one takes over. A program that another test
         // starts can have a copy of the lock for a moment.
         drop(own);
-        let free = async {
-            while is_alive(&path).unwrap() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        let takes_over = async {
+            loop {
+                match Socket::open(&path, None).await {
+                    Err(ServeError::AlreadyRunning) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    other => return other.unwrap(),
+                }
             }
         };
         let limit = Duration::from_secs(20);
-        tokio::time::timeout(limit, free).await.unwrap();
-        let next = Socket::open(&path, None).await.unwrap();
+        let next = tokio::time::timeout(limit, takes_over).await.unwrap();
         UnixStream::connect(&path).await.unwrap();
         next.remove();
         let left = path.parent().unwrap().read_dir().unwrap().count();

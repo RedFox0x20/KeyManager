@@ -20,6 +20,18 @@ source_of() {
     '.packages[] | select(.name == $name) | .manifest_path' "$work/metadata.json")"
 }
 
+# What a list is about: each library with its version and licence, and the parts at the
+# end. If a library has several files with the same licence, the order of the files in
+# its folder decides which one is used, and where. That differs between computers.
+summary() {
+  awk '
+    length($0) == 80 && /^=+$/ { getline title; is_list = 1; next }
+    /^-+$/ { is_list = 0 }
+    is_list && /^  / { print title ":" $0 }
+  ' "$1" | LC_ALL=C sort --unique
+  sed --quiet '/^AWS-LC, in aws-lc-sys$/,$p' "$1"
+}
+
 cargo metadata --locked --format-version 1 >"$work/metadata.json"
 # Offline, it reads only the source of the libraries, so the result is always the same.
 cargo about generate --locked --offline --fail \
@@ -45,7 +57,8 @@ END
 
 if [ "${1-}" != --check ]; then
   cp "$work/result.txt" "$file"
-elif ! cmp -s "$work/result.txt" "$file"; then
+elif ! diff <(summary "$file") <(summary "$work/result.txt") >"$work/changes"; then
+  head --lines 40 "$work/changes" >&2
   echo "error: $file is outdated; run scripts/licenses.sh" >&2
   exit 1
 fi

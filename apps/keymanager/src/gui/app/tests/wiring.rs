@@ -65,8 +65,12 @@ fn every_action_opens_its_form() {
     for &(intent, form) in FORMS {
         start(&mut harness, intent);
         let is_open = |h: &Harness<'static, App>| h.state().page == intent.page() && shows(h, form);
-        for _ in 0..50 {
+        // Some forms wait until the keys are read, which takes long on a busy computer.
+        for round in 0..3000 {
             harness.run_steps(1);
+            if round >= 20 && is_open(&harness) {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         if !is_open(&harness) {
