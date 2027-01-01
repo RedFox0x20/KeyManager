@@ -106,17 +106,21 @@ fn device_is_added_to_the_configuration() {
     type_into(&mut harness, "User name there", "me");
     assert!(shows(&harness, "Let web log in to this computer"));
     assert_eq!(unnamed_controls(&harness), Vec::<String>::new());
-    assert!(!paths.ssh_config().exists());
+    assert!(!paths.ssh_hosts().exists());
     leave_out_the_key(&mut harness);
     press(&mut harness, "Save");
     wait_for(&mut harness, |h| {
         shows(h, "In your SSH configuration as web")
     });
-    let config = std::fs::read_to_string(paths.ssh_config()).unwrap();
+    let config = std::fs::read_to_string(paths.ssh_hosts()).unwrap();
     let start = "Host web\n  HostName web.example.ts.net\n  User me\n";
     assert_eq!(config, start);
+    // Only the first start adds the line to the main file.
+    assert!(!paths.ssh_config().exists());
 
     open(&mut harness, Page::SshConfig);
+    press(&mut harness, "Separate hosts file");
+    assert!(shows(&harness, "Add this line at the top"));
     wait_for(&mut harness, |h| {
         output(h, "File contents").as_ref() == Some(&config)
     });
@@ -153,9 +157,14 @@ fn unknown_host_is_added_to_the_list() {
     leave_out_the_key(&mut harness);
     press(&mut harness, "Save");
     wait_for(&mut harness, |h| shows(h, "new.example.org:2222"));
-    let config = std::fs::read_to_string(Paths::below(dir.path()).ssh_config()).unwrap();
+    let paths = Paths::below(dir.path());
+    let config = std::fs::read_to_string(paths.ssh_hosts()).unwrap();
     let start = "Host new.example.org\n  HostName new.example.org\n  Port 2222\n";
-    assert!(config.contains(start), "{config}");
+    assert_eq!(config, start);
+    assert_eq!(
+        std::fs::read_to_string(paths.ssh_config()).unwrap(),
+        UNREACHABLE
+    );
 }
 
 #[test]
@@ -165,21 +174,9 @@ fn host_that_cannot_be_reached_is_not_added() {
     type_into(&mut harness, "Address", "new.example.org");
     press(&mut harness, "Set up");
     wait_for(&mut harness, |h| shows(h, "The host was not added"));
-    // The form is still there, for another attempt without the configuration.
-    harness
-        .get_by_role_and_label(egui::Role::CheckBox, "Add new to your SSH configuration")
-        .click();
-    harness.run_steps(3);
-    assert!(shows(
-        &harness,
-        "Nothing is written to your SSH configuration"
-    ));
-    press(&mut harness, "Set up");
-    wait_for(&mut harness, |h| {
-        shows(h, "Try again.") && !shows(h, "The host was not added")
-    });
-    let config = std::fs::read_to_string(Paths::below(dir.path()).ssh_config()).unwrap();
-    assert_eq!(config, UNREACHABLE);
+    // The form is still there, for another attempt.
+    assert!(can_press(&harness, "Set up"));
+    assert!(!Paths::below(dir.path()).ssh_hosts().exists());
 }
 
 #[test]
@@ -277,8 +274,7 @@ fn host_is_added_with_a_new_key() {
 
     press(&mut harness, "Set up");
     wait_for(&mut harness, |h| shows(h, "The host was not added"));
-    let config = || std::fs::read_to_string(paths.ssh_config()).unwrap();
-    assert_eq!(config(), UNREACHABLE);
+    assert!(!paths.ssh_hosts().exists());
     let key = store.get(name).unwrap();
     assert_eq!(key.private, km_ssh::store::PrivatePart::Encrypted);
     store.load(name, Some(&"correct horse".into())).unwrap();
@@ -288,6 +284,7 @@ fn host_is_added_with_a_new_key() {
     assert!(shows(&harness, &format!("IdentityFile {file}")));
     leave_out_the_key(&mut harness);
     press(&mut harness, "Save");
+    let config = || std::fs::read_to_string(paths.ssh_hosts()).unwrap_or_default();
     wait_for(&mut harness, |_| config().contains("Host new.example.org"));
     assert!(!config().contains("IdentityFile"), "{}", config());
     assert_eq!(store.list().unwrap().len(), 1);
@@ -300,10 +297,10 @@ fn change_by_another_program_is_shown_before_saving() {
     let mut harness = add_host_with_new_key(&dir);
     leave_out_the_key(&mut harness);
     // Another program is faster, so the preview is not valid any more.
-    std::fs::write(paths.ssh_config(), "Host other\n").unwrap();
+    std::fs::write(paths.ssh_hosts(), "Host other\n").unwrap();
     press(&mut harness, "Save");
     wait_for(&mut harness, |h| shows(h, "changed in the meantime"));
-    let config = || std::fs::read_to_string(paths.ssh_config()).unwrap();
+    let config = || std::fs::read_to_string(paths.ssh_hosts()).unwrap();
     assert_eq!(config(), "Host other\n");
 
     press(&mut harness, "Save");
@@ -311,6 +308,24 @@ fn change_by_another_program_is_shown_before_saving() {
     // Without an installation, no key is created.
     let store = km_ssh::store::KeyStore::new(paths.ssh());
     assert_eq!(store.list().unwrap().len(), 0);
+}
+
+#[test]
+fn first_start_includes_the_hosts_in_the_main_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::below(dir.path());
+    let mut harness = add_host(&dir);
+    type_into(&mut harness, "Address", "new.example.org");
+    // Also a file that we may not change leads here.
+    assert!(shows(&harness, "Add this line at the top"));
+    harness.state_mut().include_hosts();
+    harness.run_steps(3);
+    assert!(shows(&harness, "Nothing else has changed there"));
+    let config = std::fs::read_to_string(paths.ssh_config()).unwrap();
+    let line = format!("Include {}\n\n", paths.ssh_hosts().display());
+    assert_eq!(config, line + UNREACHABLE);
+    type_into(&mut harness, "Port", "2222");
+    assert!(!shows(&harness, "Add this line at the top"));
 }
 
 #[test]

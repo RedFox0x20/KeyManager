@@ -20,7 +20,7 @@ use anyhow::{Context as _, Result};
 use egui::{ComboBox, RichText, ScrollArea, Ui};
 use km_platform::paths::Paths;
 use km_platform::process::computer_name;
-use km_ssh::host_config::Here;
+use km_ssh::host_config::{Here, INCLUDE};
 use km_ssh::login::{Commands, Login};
 use km_ssh::session::{Asking, SessionError};
 use km_ssh::store::{KeyStore, check_new_name};
@@ -61,13 +61,29 @@ pub(super) fn short_name(host: &str) -> &str {
 }
 
 /// Shows lines that a file will get.
-pub(super) fn added_lines<'a>(ui: &mut Ui, file: &str, lines: impl Iterator<Item = &'a str>) {
+fn added_lines<'a>(ui: &mut Ui, file: &str, lines: impl Iterator<Item = &'a str>) {
+    changed_lines(ui, file, lines.map(|line| (true, line)));
+}
+
+/// Shows lines that a file will get, which come with `true`, or lose.
+pub(super) fn changed_lines<'a>(
+    ui: &mut Ui,
+    file: &str,
+    lines: impl Iterator<Item = (bool, &'a str)>,
+) {
     description(ui, file);
-    let color = theme::tone_colors(Tone::Good, ui.visuals()).0;
+    let color = |tone| theme::tone_colors(tone, ui.visuals()).0;
+    let (added, removed) = (color(Tone::Good), color(Tone::Error));
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
-        for line in lines {
-            ui.label(RichText::new(format!("+ {line}")).monospace().color(color));
+        for (is_added, line) in lines {
+            let (sign, color) = if is_added {
+                ('+', added)
+            } else {
+                ('-', removed)
+            };
+            let text = RichText::new(format!("{sign} {line}")).monospace();
+            ui.label(text.color(color));
         }
     });
 }
@@ -143,7 +159,9 @@ impl BothWays {
             .entry()
             .and_then(|here| here.lines(self.name.trim()).ok())
         {
-            added_lines(ui, "~/.ssh/config", lines.lines());
+            added_lines(ui, "~/.ssh/keymanager.conf", lines.lines());
+            let file = "~/.ssh/config, if it is missing there";
+            added_lines(ui, file, std::iter::once(INCLUDE));
         }
     }
 

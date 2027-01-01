@@ -30,6 +30,7 @@ mod prompt;
 mod rotation;
 mod signing_setup;
 mod smime;
+mod ssh_include;
 mod ssh_keys;
 mod tailnet;
 mod through_gnupg;

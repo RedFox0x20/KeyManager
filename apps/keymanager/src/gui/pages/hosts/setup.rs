@@ -3,7 +3,7 @@
 //!
 //! The host is added last, so that the configuration has only hosts that are ready.
 
-use super::install::{BothWays, Installing, Wish, access_here, added_lines, called, short_name};
+use super::install::{BothWays, Installing, Wish, access_here, called, changed_lines, short_name};
 use super::{Hosts, host_id};
 use crate::activity::record;
 use crate::gui::pages::Shared;
@@ -16,15 +16,14 @@ use crate::gui::widgets::{
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
-use crate::tailnet::{self, Entry, Key, NEEDS_INCLUDE, Plan, TAILSCALE_SSH, check_login};
+use crate::ssh_include;
+use crate::tailnet::{self, Entry, Key, Plan, TAILSCALE_SSH, check_login};
 use egui::{ComboBox, ScrollArea, Ui};
 use km_platform::paths::Paths;
+use km_ssh::config::Document;
 use km_ssh::store::KeyEntry;
 use km_ssh::tailscale::Device;
 
-/// What to know before leaving the configuration alone.
-const NOT_SAVED: &str = "Nothing is written to your SSH configuration. OpenSSH then finds the key \
-    only if it has a usual name, such as id_ed25519, or is in your agent.";
 /// Why a change is not saved that differs from the one in the form.
 const CHANGED: &str = "Your SSH configuration has changed in the meantime. Check the new preview, \
     then save again.";
@@ -119,8 +118,8 @@ pub(super) struct Setup {
     end_height: f32,
     /// The key of the host, which may log in here too.
     both_ways: BothWays,
-    /// Whether to add the host to the configuration.
-    save: bool,
+    /// What the user has to do so that OpenSSH finds the host, if anything.
+    advice: Option<String>,
     /// Whether the key is on the host by now.
     is_installed: bool,
     /// Whether the input is usable, apart from the configuration.
@@ -163,8 +162,7 @@ impl Setup {
             side: Side::Ours,
             end_height: 60.0,
             both_ways: BothWays::new(true, here.flatten(), paths),
-            // An entry that OpenSSH does not read yet would be of little use.
-            save: !tailnet::needs_include(paths),
+            advice: None,
             is_installed: false,
             device,
             login: Ok(()),
@@ -199,6 +197,7 @@ impl Setup {
             ),
         };
         self.login = login;
+        self.advice = ssh_include::advice(paths);
         self.plan = plan;
     }
 
@@ -272,27 +271,20 @@ impl Setup {
     }
 
     fn is_ready(&self) -> bool {
-        if self.awaits_key || self.login.is_err() || self.key_problem().is_some() {
-            return false;
-        }
-        if self.save {
-            self.plan.is_ok()
-        } else {
-            self.installs()
-        }
+        !self.awaits_key && self.login.is_ok() && self.key_problem().is_none() && self.plan.is_ok()
     }
 
     /// Starts to create the key, and to change the configuration if the host is ready.
     fn start(&mut self, ui: &Ui, paths: &Paths) {
         self.error = None;
         let (input, paths) = (self.input.clone(), paths.clone());
-        let approved = if self.save && !self.has_to_install() {
+        let approved = if self.has_to_install() {
+            None
+        } else {
             match std::mem::replace(&mut self.plan, Err(String::new())) {
                 Ok(plan) => Some(plan),
                 Err(_) => return,
             }
-        } else {
-            None
         };
         let (request, existing) = match &self.key {
             KeyChoice::Any => (None, None),
@@ -364,10 +356,13 @@ fn save(
     saved.map_err(|error| sentence(&error.to_string()))?;
     let path = plan.file.path().display().to_string();
     record(paths, "Changed the SSH configuration", &path);
-    Ok(if plan.needs_include {
-        format!("Saved. {NEEDS_INCLUDE}")
-    } else {
-        format!("Added {} to your SSH configuration.", entry.name)
+    let name = entry.name;
+    let is_new = !Document::parse(approved.file.text()).names_host(name);
+    let done = if is_new { "Added" } else { "Updated" };
+    let saved = format!("{done} {name} in ~/.ssh/keymanager.conf.");
+    Ok(match ssh_include::advice(paths) {
+        Some(advice) => format!("{saved}\n\n{advice}"),
+        None => saved,
     })
 }
 
@@ -492,20 +487,13 @@ impl Hosts {
             Err(problem) => {
                 let problem = problem.trim_end();
                 let end = if problem.ends_with('.') { "" } else { "." };
-                let advice = if setup.save { NOT_ADDED } else { "Try again." };
-                setup.error = Some(format!("{problem}{end}\n\n{advice}"));
+                setup.error = Some(format!("{problem}{end}\n\n{NOT_ADDED}"));
                 setup.update(&shared.paths);
             }
             Ok(messages) => {
                 setup.is_installed = true;
-                if setup.save {
-                    setup.messages = messages;
-                    setup.start(ui, &shared.paths);
-                } else {
-                    let host = setup.input.address.trim().to_owned();
-                    self.setup = None;
-                    self.tell_outcome(shared, &host, messages);
-                }
+                setup.messages = messages;
+                setup.start(ui, &shared.paths);
             }
         }
     }
@@ -660,28 +648,14 @@ fn our_side(
         let fields = ui.add_enabled_ui(is_open, |ui| key_fields(ui, setup, shared, keys));
         ui.add_space(8.0);
         item_title(ui, "Changes on this computer");
-        ui.checkbox(
-            &mut setup.save,
-            format!("Add {host} to your SSH configuration"),
-        );
-        if !setup.save {
-            description(ui, NOT_SAVED);
-        } else if let Ok(plan) = &setup.plan {
-            let (old, new) = (plan.file.text(), &plan.text);
-            let diff = similar::TextDiff::from_lines(old, new);
-            let added = diff
-                .iter_all_changes()
-                .filter(|change| change.tag() == similar::ChangeTag::Insert)
-                .map(|change| change.value().trim_end());
-            let file = plan.file.path();
-            let file = match file.strip_prefix(shared.paths.home()) {
-                Ok(rest) => format!("~/{}", rest.display()),
-                Err(_) => file.display().to_string(),
-            };
-            added_lines(ui, &file, added.filter(|line| !line.is_empty()));
-            if plan.needs_include {
-                callout(ui, Tone::Warning, NEEDS_INCLUDE);
-            }
+        if let Ok(plan) = &setup.plan {
+            let diff = similar::TextDiff::from_lines(plan.file.text(), &plan.text);
+            let changes = diff.iter_all_changes().filter_map(|change| {
+                let line = change.value().trim_end();
+                let is_change = change.tag() != similar::ChangeTag::Equal && !line.is_empty();
+                is_change.then_some((change.tag() == similar::ChangeTag::Insert, line))
+            });
+            changed_lines(ui, "~/.ssh/keymanager.conf", changes);
         }
         if setup.has_to_install() && setup.both_ways.is_on {
             access_here(ui, &host);
@@ -799,8 +773,11 @@ fn show_problems(ui: &mut Ui, setup: &Setup) {
         callout(ui, Tone::Warning, problem);
     } else if setup.our_problem().is_some() {
         // It is beside the field.
-    } else if let (true, Err(problem)) = (setup.save, &setup.plan) {
+    } else if let Err(problem) = &setup.plan {
         callout(ui, Tone::Warning, problem);
+    }
+    if let Some(advice) = &setup.advice {
+        callout(ui, Tone::Warning, advice);
     }
     if let Some(error) = &setup.error {
         callout(ui, Tone::Error, error);

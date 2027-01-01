@@ -614,6 +614,62 @@ impl Document {
         found
     }
 
+    /// Whether the file includes the one where this program keeps hosts, and not only for
+    /// the named host in whose section the line is.
+    #[must_use]
+    pub fn includes_our_hosts(&self) -> bool {
+        self.includes().iter().any(|(scope, files)| {
+            scope.is_general() && files.iter().any(|file| file.ends_with(OUR_HOSTS))
+        })
+    }
+
+    /// Includes a file before everything else, so that its values count first.
+    ///
+    /// # Errors
+    /// Fails when the name is not valid.
+    pub fn include_first(&mut self, file: &str) -> Result<(), EditError> {
+        check_value("Include", file)?;
+        if !self.lines.is_empty() {
+            self.insert_line(0, "");
+        }
+        let line = format!("Include {}", format_value("Include", file));
+        self.insert_line(0, &line);
+        Ok(())
+    }
+
+    /// Adds a section for a host, or changes the one that is there. Options without a value
+    /// are removed.
+    ///
+    /// # Errors
+    /// Fails when the name, an option or a value is not valid.
+    pub fn put_host(
+        &mut self,
+        name: &str,
+        options: &[(&str, Option<&str>)],
+    ) -> Result<(), EditError> {
+        if self.host(name).is_none() {
+            self.add_host(name)?;
+        }
+        for (option, value) in options {
+            match value {
+                Some(value) => self.set(name, option, value)?,
+                None => {
+                    self.unset(name, option)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a section is for a host with this name, also together with others.
+    #[must_use]
+    pub fn names_host(&self, name: &str) -> bool {
+        self.sections().iter().any(|section| {
+            matches!(&section.scope, Scope::Host(names)
+                if names.iter().any(|other| other.eq_ignore_ascii_case(name)))
+        })
+    }
+
     /// Changes the values of an option in the whole file, for which `change`
     /// returns a new one. It gets the section too. Returns how many there were.
     ///
@@ -655,6 +711,9 @@ impl Document {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("`{0}` is not a valid host name")]
 pub struct InvalidHost(String);
+
+/// Name of the file in `~/.ssh` where this program keeps hosts.
+pub const OUR_HOSTS: &str = "keymanager.conf";
 
 /// Checks a host name or alias. Names that `ssh` could take for an option or
 /// that contain unusual characters are rejected.
@@ -803,6 +862,35 @@ Match host x exec \"test -f /tmp/x\"
         let mut document = Document::parse(SAMPLE);
         edit(&mut document);
         document.to_string()
+    }
+
+    #[test]
+    fn our_hosts_are_included_before_everything_else() {
+        for (text, rest) in [("", ""), ("Host a\n", "\nHost a\n"), ("User x", "\nUser x")] {
+            let mut document = Document::parse(text);
+            assert!(!document.includes_our_hosts());
+            document.include_first("~/.ssh/keymanager.conf").unwrap();
+            let expected = format!("Include ~/.ssh/keymanager.conf\n{rest}");
+            assert_eq!(document.to_string(), expected);
+            assert!(Document::parse(&expected).includes_our_hosts());
+        }
+        let only_for_one = "Host a\n  Include ~/.ssh/keymanager.conf\n";
+        assert!(!Document::parse(only_for_one).includes_our_hosts());
+    }
+
+    #[test]
+    fn host_is_added_once_and_then_changed() {
+        let mut document = Document::parse("");
+        let put = |document: &mut Document, address, port| {
+            let options = [("HostName", Some(address)), ("Port", port)];
+            document.put_host("web", &options).unwrap();
+            document.to_string()
+        };
+        let text = put(&mut document, "a", Some("1"));
+        assert_eq!(text, "Host web\n  HostName a\n  Port 1\n");
+        let text = put(&mut document, "b", None);
+        assert_eq!(text, "Host web\n  HostName b\n");
+        assert!(document.names_host("WEB") && !document.names_host("we"));
     }
 
     #[test]

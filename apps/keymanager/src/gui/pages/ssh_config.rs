@@ -11,6 +11,7 @@ use crate::gui::widgets::{
 };
 use crate::gui::worker::{Latest, Task};
 use crate::messages::printable_lines;
+use crate::ssh_include;
 use egui::{RichText, TextEdit, Ui};
 use egui_phosphor::regular as icon;
 use km_platform::paths::Paths;
@@ -277,6 +278,10 @@ pub struct SshConfig {
     main: Option<Result<Editor, String>>,
     hosts: Option<Result<Editor, String>>,
     show_hosts: bool,
+    /// What the user has to do so that OpenSSH reads the separate file, if anything.
+    advice: Option<String>,
+    /// Whether that was looked up since the last change.
+    knows_advice: bool,
 }
 
 impl SshConfig {
@@ -289,6 +294,7 @@ impl SshConfig {
 
     /// Looks for changes by other programs the next time the page is visible.
     pub fn refresh(&mut self) {
+        self.knows_advice = false;
         for slot in [&mut self.main, &mut self.hosts] {
             match slot {
                 Some(Ok(editor)) => editor.is_outdated = true,
@@ -320,7 +326,7 @@ impl SshConfig {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.show_hosts, false, "Main file");
             ui.selectable_value(&mut self.show_hosts, true, "Separate hosts file")
-                .on_hover_text("For systems where the main file is read-only");
+                .on_hover_text("Where Key Manager adds hosts");
         });
         let (slot, path) = if self.show_hosts {
             (&mut self.hosts, shared.paths.ssh_hosts())
@@ -328,7 +334,13 @@ impl SshConfig {
             (&mut self.main, shared.paths.ssh_config())
         };
         let reload = match slot.get_or_insert_with(|| Editor::open(path.clone())) {
-            Ok(editor) => editor_ui(ui, editor, shared),
+            Ok(editor) => {
+                if !std::mem::replace(&mut self.knows_advice, true) {
+                    self.advice = ssh_include::advice(&shared.paths);
+                }
+                let advice = self.advice.as_deref().filter(|_| self.show_hosts);
+                editor_ui(ui, editor, shared, advice)
+            }
             Err(error) => {
                 callout(ui, Tone::Error, error);
                 ui.button("Try again").clicked()
@@ -341,7 +353,7 @@ impl SshConfig {
 }
 
 /// Draws the editor. Returns whether the file should be read again.
-fn editor_ui(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) -> bool {
+fn editor_ui(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared, advice: Option<&str>) -> bool {
     editor.follow_file(ui);
     let managed = editor.file.is_managed();
     let path = editor.file.path().display().to_string();
@@ -351,19 +363,12 @@ fn editor_ui(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) -> bool {
             ui,
             Tone::Warning,
             "This file is read-only. Another program, such as home-manager, creates it. Copy the \
-             options into your Nix configuration, or keep hosts in the separate hosts file and \
-             include it once.",
+             options into your Nix configuration, or keep hosts in the separate hosts file.",
         );
         copy_nix_button(ui, editor, shared);
     }
-    if editor.file.path() == shared.paths.ssh_hosts() {
-        callout(
-            ui,
-            Tone::Info,
-            "OpenSSH reads this file only if the main file includes it:\n\
-             Include keymanager.conf\n\
-             In home-manager: programs.ssh.includes = [ \"keymanager.conf\" ];",
-        );
+    if let Some(advice) = advice {
+        callout(ui, Tone::Warning, advice);
     }
     let mut reload = false;
     if !managed {

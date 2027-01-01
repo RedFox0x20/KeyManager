@@ -12,6 +12,7 @@ use super::palette::{Choice, Palette};
 use super::theme;
 use super::widgets::{came_back, dialog, follow_focus, forget_secrets, item_title};
 use super::worker;
+use crate::ssh_include;
 use egui::{Event, Key, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_core::settings::{Settings, SettingsError};
@@ -137,6 +138,22 @@ impl App {
     /// Lets the user copy secrets to this clipboard.
     pub fn use_clipboard(&mut self, clipboard: Clipboard) {
         self.clipboard = Some(clipboard);
+    }
+
+    /// Lets OpenSSH read the hosts that this program keeps, the first time that it runs.
+    pub fn include_hosts(&mut self) {
+        let shared = &mut self.content.shared;
+        match ssh_include::include_once(&shared.paths) {
+            Ok(true) => shared.notices.success(
+                "Key Manager keeps your hosts in ~/.ssh/keymanager.conf. One line in \
+                 ~/.ssh/config now includes that file. Nothing else has changed there.",
+            ),
+            Ok(false) => {}
+            Err(error) => shared.notices.error(format!(
+                "~/.ssh/config could not be changed, so OpenSSH does not find the hosts of Key \
+                 Manager. {error:#}"
+            )),
+        }
     }
 
     /// Copies the secret that the user wanted to have, and says what became of it.

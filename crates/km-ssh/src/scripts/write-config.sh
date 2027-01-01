@@ -1,8 +1,9 @@
 #!/bin/sh
-# Replaces the SSH configuration of the account on a host, and keeps a copy of the
-# old one in ~/.ssh/backups. Runs on the host.
+# Replaces a file of the SSH configuration of the account on a host, and keeps a copy of
+# the old one in ~/.ssh/backups. Runs on the host.
 #
-# Reads:  what read-config.sh printed about the file, on one line
+# Reads:  the name of the file in ~/.ssh, on one line
+#         what read-config.sh printed about the file, on one line
 #         the number of bytes of the new contents, on one line
 #         the new contents
 # Prints: keymanager-end once the file has the new contents
@@ -10,9 +11,9 @@
 # 6 if it is not the same any more.
 
 umask 077
-IFS= read -r before && read -r size || exit 4
+read -r name && IFS= read -r before && read -r size && [ -n "$name" ] || exit 4
 folder=~/.ssh
-config=$folder/config
+config=$folder/$name
 mkdir -p "$folder" || exit 5
 
 new=$(mktemp "$folder/.km-XXXXXX") || exit 5
@@ -36,7 +37,7 @@ fi
 
 if [ -e "$config" ]; then
     mkdir -p "$folder/backups" &&
-        cp -p "$config" "$folder/backups/config.$(date +%Y%m%d-%H%M%S)" || exit 5
+        cp -p "$config" "$folder/backups/$name.$(date +%Y%m%d-%H%M%S)" || exit 5
 fi
 mv -f "$new" "$config" || exit 5
 echo keymanager-end

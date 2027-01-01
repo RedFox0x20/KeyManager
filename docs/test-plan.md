@@ -112,7 +112,8 @@ there `me`.
 6. Start the [agent](#questions-of-the-agent) and add the key, as in the first two steps there. Press
    *Test* for `testserver`. It says *Logging in works.*
 7. Press *Connect*. A terminal opens, and you are logged in without the password of the server.
-8. `ssh -F ssh/config testserver` in your terminal logs in too.
+8. `ssh -F ssh/config testserver` in your terminal logs in too. `testserver` is in
+   `km-test/ssh/keymanager.conf`, and the first line of `km-test/ssh/config` includes this file.
 9. Look into your own `~/.ssh/known_hosts`. The server is not in it.
 10. **Test account:** turn on the SSH server of this computer, and choose *Both ways* for
     `testserver`. The form shows which lines both computers get. As *Address of this
@@ -331,8 +332,8 @@ The second computer can be another virtual machine or test account.
    paper. It says that the backup is intact. With one share too few, it says how many are missing.
 5. `keymanager backup restore FILE --in-place --all --shares` puts everything in its place.
 6. `keymanager ssh list` and `keymanager pgp list` show the same keys as the first computer.
-7. Look into `km-test/ssh/config`. It still has the paths of the first computer. If your home folder has
-   another name here, correct them. Then `ssh -F "$KEYMANAGER_HOME/ssh/config" testserver` logs in,
+7. Look into `config` and `keymanager.conf` in `km-test/ssh`. They still have the paths of the first
+   computer. If your home folder has another name here, correct them. Then `ssh -F "$KEYMANAGER_HOME/ssh/config" testserver` logs in,
    after it asked for the passphrase of the key.
 8. Encrypt a file for `test@example.org` on the first computer, and open it on the second one.
 9. `keymanager keys health` lists no damaged files, and none that others can read. Warnings about keys

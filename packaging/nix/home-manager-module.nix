@@ -131,7 +131,8 @@ in
       default = false;
       description = ''
         Whether ssh also reads `~/.ssh/keymanager.conf`, where the program keeps
-        hosts when `~/.ssh/config` is read-only.
+        the hosts that you add. Turn it on if home-manager creates `~/.ssh/config`,
+        since the program cannot add the line then.
       '';
     };
   };

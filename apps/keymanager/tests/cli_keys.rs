@@ -1408,12 +1408,35 @@ fn window_sets_up_both_ways_without_a_terminal() {
     let theirs = home.read("remote/.ssh/back.pub");
     assert_eq!(home.read("ssh/authorized_keys"), theirs);
     assert!(opens(&home, "remote/.ssh/back", Some("battery staple")));
-    let config = home.read("remote/.ssh/config");
+    let include = "Include ~/.ssh/keymanager.conf\n";
+    assert_eq!(home.read("remote/.ssh/config"), include);
+    let config = home.read("remote/.ssh/keymanager.conf");
     assert!(config.starts_with("Host "), "{config}");
     assert!(
         config.contains("\n  IdentityFile ~/.ssh/back\n"),
         "{config}"
     );
+}
+
+#[cfg(feature = "offscreen")]
+#[test]
+fn read_only_configuration_of_a_host_stays_as_it_is() {
+    use std::os::unix::fs::PermissionsExt;
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let (home, _server) = world("", &["id"]);
+    let before = "Host other\n";
+    home.write("remote/.ssh/config", before);
+    let read_only = std::fs::Permissions::from_mode(0o400);
+    std::fs::set_permissions(home.file("remote/.ssh/config"), read_only).unwrap();
+    on_page_of_hosts(
+        &home,
+        &["click:Both ways", "click:Set up both ways", "click:Close"],
+    );
+    assert_eq!(home.read("remote/.ssh/config"), before);
+    let hosts = home.read("remote/.ssh/keymanager.conf");
+    assert!(hosts.starts_with("Host "), "{hosts}");
 }
 
 /// Makes this a server that only the key `id` from the general part of the
@@ -1455,18 +1478,20 @@ fn window_adds_a_host_only_after_its_key_is_installed() {
     let session = home.read("session");
     home.write("session", "exit 1\n");
     on_page_of_hosts(&home, &add);
-    assert_eq!(home.read("ssh/config"), config);
+    assert!(!home.file("ssh/keymanager.conf").exists());
 
     // While the key is installed, somebody changes the configuration. The new preview has to
     // be confirmed then.
-    let file = home.file("ssh/config").display().to_string();
-    let change =
-        format!("grep -q other '{file}' || printf '\\nHost other\\n' >>'{file}'\n{session}");
+    let file = home.file("ssh/keymanager.conf").display().to_string();
+    let change = format!(
+        "grep -q other '{file}' 2>/dev/null || printf '\\nHost other\\n' >>'{file}'\n{session}"
+    );
     home.write("session", &change);
     // The key of the first attempt is still there.
     let again = ["click:Save", "click:Close"];
     on_page_of_hosts(&home, &[&add[..], &again].concat());
-    let now = home.read("ssh/config");
+    assert_eq!(home.read("ssh/config"), config);
+    let now = home.read("ssh/keymanager.conf");
     assert!(now.contains("Host other\n"), "{now}");
     assert!(now.contains("Host web\n  HostName 127.0.0.1\n"), "{now}");
     assert!(now.contains("ssh/id_web_2\n"), "{now}");
@@ -1474,7 +1499,7 @@ fn window_adds_a_host_only_after_its_key_is_installed() {
         home.read(LIST)
             .contains(home.ok("ssh export id_web_2").trim())
     );
-    let theirs = home.read("remote/.ssh/config");
+    let theirs = home.read("remote/.ssh/keymanager.conf");
     assert!(
         theirs.contains("\n  HostName desk.example.org\n"),
         "{theirs}"

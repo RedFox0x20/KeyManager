@@ -115,8 +115,7 @@ impl Paths {
         }
     }
 
-    /// Hosts kept apart from the main configuration, for systems where that
-    /// file is read-only.
+    /// Hosts that this program adds. The main configuration includes the file.
     #[must_use]
     pub fn ssh_hosts(&self) -> PathBuf {
         self.ssh.join("keymanager.conf")

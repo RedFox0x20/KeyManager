@@ -16,6 +16,9 @@ All changes that users can notice. The format is that of
   also gets an entry for this computer in its SSH configuration.
 - Window: where you choose an algorithm, its most important property is in a few words beside its
   strength.
+- Hosts that you add are kept in `~/.ssh/keymanager.conf`, here and on a host that you set up for both
+  directions. `~/.ssh/config` only gets a line that includes this file, once. If it is read-only, you
+  see the line to add.
 - Window: keys are installed on a host without a terminal. The window itself asks for the password
   of the server. On Windows, questions appear in small windows.
 - A note if somebody whom the owner allowed seems to have revoked an OpenPGP key.

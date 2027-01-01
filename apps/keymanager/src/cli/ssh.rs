@@ -14,6 +14,7 @@ use crate::new_keys;
 use crate::own;
 use crate::prompt::Subject;
 use crate::rotation::{mentions, user_files};
+use crate::ssh_include;
 use crate::ssh_keys;
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
@@ -232,15 +233,16 @@ fn new_name(text: &str) -> Result<String, store::StoreError> {
 pub enum File {
     /// ~/.ssh/config
     Config,
-    /// ~/.ssh/keymanager.conf, for systems where the other file is read-only
+    /// ~/.ssh/keymanager.conf, where this program keeps hosts
     Hosts,
 }
 
 #[derive(Debug, Args)]
 pub struct Config {
-    /// The file to work with
-    #[arg(long, value_enum, default_value_t = File::Config)]
-    file: File,
+    /// The file to work with. Without it, new hosts go into `hosts`, changes into the file
+    /// that has the host, and everything else is about `config`
+    #[arg(long, value_enum)]
+    file: Option<File>,
     #[command(subcommand)]
     action: ConfigAction,
 }
@@ -1016,9 +1018,25 @@ pub const fn explain(outcome: Outcome) -> &'static str {
 }
 
 fn config(command: &Config, cx: &Context) -> Result<()> {
-    let path = match command.file {
-        File::Config => cx.paths.ssh_config(),
-        File::Hosts => cx.paths.ssh_hosts(),
+    let (main, hosts) = (cx.paths.ssh_config(), cx.paths.ssh_hosts());
+    let has_host = |path: &Path, host: &str| {
+        anyhow::Ok(Document::parse(ConfigFile::open(path)?.text()).names_host(host))
+    };
+    let path = match (command.file, &command.action) {
+        (Some(File::Hosts), _) => hosts,
+        (None, ConfigAction::AddHost { host, .. }) => {
+            if has_host(&main, host)? {
+                bail!("there is a host named {host} already in {}", main.display());
+            }
+            hosts
+        }
+        (
+            None,
+            ConfigAction::RemoveHost { host, .. }
+            | ConfigAction::Set { host, .. }
+            | ConfigAction::Unset { host, .. },
+        ) if has_host(&hosts, host)? => hosts,
+        _ => main,
     };
     let mut file = ConfigFile::open(path)?;
     let mut document = Document::parse(file.text());
@@ -1145,5 +1163,23 @@ pub(super) fn finish(
         Some(backup) => cx.message(&format!("Saved. Backup: {}", backup.display())),
         None => cx.message("Saved."),
     }
+    if file.path() == cx.paths.ssh_hosts() {
+        include_hosts(cx);
+    }
     Ok(())
+}
+
+/// Lets OpenSSH read the hosts of this program, or tells the user how.
+fn include_hosts(cx: &Context) {
+    match ssh_include::include_once(&cx.paths) {
+        Ok(true) => cx.message("~/.ssh/config includes this file now."),
+        Ok(false) => {
+            if let Some(advice) = ssh_include::advice(&cx.paths) {
+                cx.message(&advice);
+            }
+        }
+        Err(error) => cx.message(&format!(
+            "warning: ~/.ssh/config was not changed: {error:#}"
+        )),
+    }
 }

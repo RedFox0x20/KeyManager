@@ -44,7 +44,10 @@ are two keys, side by side or, in a narrow window, one after the other:
   this computer* if you do not want that.
 
 If you leave the password of a key empty, the key has none, and whoever gets its file can use it.
-Below each key, you see which lines are added to which files, here and on the server.
+Below each key, you see which lines change in which files, here and on the server.
+
+Key Manager keeps the hosts that it adds in `~/.ssh/keymanager.conf`, see
+[Configuration](#configuration). If one of them is there already, it is updated.
 
 The server needs no entry in the configuration beforehand. On the
 command line, use the address, and `--port` if it is not the usual one:
@@ -57,8 +60,6 @@ your SSH configuration only after the installation has worked. If it fails, or y
 nothing is added and you can try again. On Windows, the questions appear in small windows of their own.
 To add a server without a key, for example
 because its administrator has to install it, choose *No key*.
-
-A server that is not added to the configuration does not appear in the list later.
 
     keymanager ssh host list
     keymanager ssh host deploy-key server --key id_work
@@ -161,11 +162,12 @@ also log in to this computer. For a new host, choose it in the form of *Add host
 - In scripts, `--remote-passphrase-file` reads the passphrase from a file. Without a terminal or
   with `--batch`, nobody is asked, and a new key has no passphrase unless you name such a file.
 - A key that exists on the host keeps its passphrase. To change it, run `ssh-keygen -p` there.
-- The window also adds this computer to `~/.ssh/config` on the host, so that `ssh NAME` is enough
-  there. Check *Address of this computer*: it is the name of this computer, or its address in your
-  Tailscale network, and the host has to reach it. Empty means that nothing is added. The old file is
-  copied to `~/.ssh/backups` there. An entry that exists, and a file that another program manages,
-  stay as they are.
+- The window also adds this computer to `~/.ssh/keymanager.conf` on the host, so that `ssh NAME` is
+  enough there. Check *Address of this computer*: it is the name of this computer, or its address in your
+  Tailscale network, and the host has to reach it. Empty means that nothing is added. If `~/.ssh/config`
+  there does not include this file yet, it gets the line `Include ~/.ssh/keymanager.conf`. If it is
+  read-only, you are asked to add the line yourself. An entry of the same name in `~/.ssh/config`
+  stays as it is. Files are copied to `~/.ssh/backups` there before they change.
 - OpenSSH tries only keys with usual names by itself. Without such an entry, log in from the host
   with `ssh -i ~/.ssh/NAME`, or add `IdentityFile ~/.ssh/NAME` to the configuration there.
 - The public key goes into `~/.ssh/authorized_keys` here, if the SSH server reads that file.
@@ -208,24 +210,35 @@ marked *Tailscale SSH* lets people in by the rules of the network, so it needs n
 
 ## Configuration
 
-*SSH config* edits `~/.ssh/config`. Comments and options that the program does not know
+Key Manager adds hosts to a file of its own, `~/.ssh/keymanager.conf`. `~/.ssh/config` only needs
+this line at its top, so that OpenSSH reads them:
+
+    Include ~/.ssh/keymanager.conf
+
+The window adds it when it starts for the first time, and the command line when it first saves a
+host. This is the only change that Key Manager makes to `~/.ssh/config` by itself. If you remove the
+line, it is not added again.
+
+If `~/.ssh/config` is read-only, for example because home-manager made it, add the line yourself. The
+window shows it when you add a host. With home-manager, use `programs.keymanager.ssh.include = true`.
+
+*SSH config* edits both files. Comments and options that the program does not know
 stay as they are. Nothing is written until you save, and every save first makes a copy
 in `~/.ssh/backups`.
 
+    keymanager ssh config add-host server HostName=server.example.org --save
     keymanager ssh config set server User me          # only shows the change
     keymanager ssh config set server User me --save
     keymanager ssh config backups
 
+`set`, `unset` and `remove-host` change the file that has the host. The other commands are about
+`~/.ssh/config`, or with `--file hosts` about `~/.ssh/keymanager.conf`.
+
 A backslash in a value has no special meaning for the program, while OpenSSH reads some as the start
 of `\"` or `\\`. Edit such a line by hand, and check it with `ssh -G server`.
 
-If the file is read-only, for example because home-manager made it, the program does not
-replace it. You can then:
-
-- copy the configuration as home-manager options, or
-- keep your own hosts in `~/.ssh/keymanager.conf` with `--file hosts`. SSH reads it after
-  you add `Include ~/.ssh/keymanager.conf`; the home-manager option
-  `programs.keymanager.ssh.include` does that.
+The program does not replace a file that is read-only. For such a `~/.ssh/config`, *SSH config* and
+`keymanager ssh config nix` show its contents as home-manager options.
 
 ## Certificates for people and hosts
 

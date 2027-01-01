@@ -1,16 +1,22 @@
 #!/bin/sh
-# Prints the SSH configuration of the account on a host. Runs on the host.
+# Prints a file of the SSH configuration of the account on a host. Runs on the host.
 #
-# Prints: keymanager-config, and how the file is: `missing`, `linked` if another
-#         program manages it, or its checksum for write-config.sh
+# Reads:  the name of the file in ~/.ssh
+# Prints: keymanager-config, and how the file is: `missing`, `managed` if it is
+#         read-only or a link, or its checksum for write-config.sh
 #         the contents of the file
 #         keymanager-end, always on a line of its own
-# Ends with 5 if the file cannot be read.
+# Ends with 4 if the input is not complete, and 5 if the file cannot be read.
 
-config=~/.ssh/config
+read -r name && [ -n "$name" ] || exit 4
+config=~/.ssh/$name
 
-if [ -L "$config" ]; then
-    echo keymanager-config linked
+if [ -L "$config" ] || { [ -e "$config" ] && [ ! -w "$config" ]; }; then
+    echo keymanager-config managed
+    # It may lead nowhere.
+    if [ -e "$config" ]; then
+        cat "$config" || exit 5
+    fi
 elif [ ! -e "$config" ]; then
     echo keymanager-config missing
 else

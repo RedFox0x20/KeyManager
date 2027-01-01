@@ -134,9 +134,6 @@ fn add(arguments: &Add, cx: &Context) -> Result<()> {
     };
     let mut plan = tailnet::plan(&cx.paths, &entry)?;
     finish(&mut plan.file, &plan.text, &arguments.save, &cx.out, cx)?;
-    if plan.needs_include {
-        cx.message(tailnet::NEEDS_INCLUDE);
-    }
     if device.has_tailscale_ssh {
         cx.message(tailnet::TAILSCALE_SSH);
     } else if let Some(key) = &arguments.key {

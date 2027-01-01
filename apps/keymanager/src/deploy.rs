@@ -9,7 +9,7 @@ use anyhow::{Context as _, Result, bail};
 use km_core::settings::Settings;
 use km_platform::paths::Paths;
 use km_platform::tools::POST_QUANTUM_SSH_KEY;
-use km_ssh::host_config::{Added, Here};
+use km_ssh::host_config::{Added, Here, INCLUDE};
 use km_ssh::login::Login;
 use km_ssh::session::Client;
 use km_ssh::store::{KeyEntry, KeyStore};
@@ -194,8 +194,8 @@ impl Deployment<'_> {
             match login.add_to_config(here, &key.name) {
                 Ok(Added::Yes) => {
                     guide.tell(&format!(
-                        "Added {name} to ~/.ssh/config on {host}. To log in here from there, use: \
-                         ssh {name}"
+                        "{name} is in ~/.ssh/keymanager.conf on {host} now. To log in here from \
+                         there, use: ssh {name}"
                     ));
                     return;
                 }
@@ -203,10 +203,14 @@ impl Deployment<'_> {
                     "warning: ~/.ssh/config on {host} has an entry named {name} already. It stays \
                      as it is."
                 )),
-                Ok(Added::Managed) => guide.tell(&format!(
-                    "warning: another program manages ~/.ssh/config on {host}, so {name} was not \
-                     added there."
-                )),
+                Ok(Added::NeedsInclude) => {
+                    guide.tell(&format!(
+                        "warning: ~/.ssh/config on {host} is read-only, or another program manages \
+                         it. Add this line at its top: {INCLUDE}\nThen log in here from there \
+                         with: ssh {name}"
+                    ));
+                    return;
+                }
                 Err(error) => guide.tell(&format!("warning: {name} was not added. {error}")),
             }
         }

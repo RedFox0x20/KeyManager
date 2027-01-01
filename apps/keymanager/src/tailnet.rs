@@ -10,14 +10,11 @@ use km_ssh::config_tree::TreeFile;
 use km_ssh::rotation::identity_value;
 use km_ssh::store::KeyStore;
 use km_ssh::tailscale::Device;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Why connections fail although a device is online.
 pub const NOT_DIRECT: &str = "Tailscale runs here without a network interface, so ssh cannot reach \
     the devices directly.";
-/// What is missing before the separate file for hosts has an effect.
-pub const NEEDS_INCLUDE: &str = "OpenSSH reads ~/.ssh/keymanager.conf only after you add `Include \
-    ~/.ssh/keymanager.conf` to your configuration.";
 /// Why a key makes no difference.
 pub const TAILSCALE_SSH: &str = "This device uses Tailscale SSH: the rules of the network decide \
     who may log in, not keys.";
@@ -88,8 +85,6 @@ impl Entry<'_> {
 pub struct Plan {
     pub file: ConfigFile,
     pub text: String,
-    /// Whether the user still has to include the file, so that OpenSSH reads it.
-    pub needs_include: bool,
 }
 
 /// Checks what goes to `ssh` without the configuration.
@@ -110,66 +105,48 @@ pub fn check_login(entry: &Entry) -> Result<()> {
     Ok(())
 }
 
-/// Whether OpenSSH would not read a new section, because another program manages
-/// the main file, and it does not include the separate one for hosts.
-#[cfg(feature = "gui")]
-pub fn needs_include(paths: &Paths) -> bool {
-    ConfigFile::open(paths.ssh_config())
-        .is_ok_and(|main| main.is_managed() && !includes_hosts(&main))
-}
-
-/// Whether the main file includes the separate one, and not only for the named
-/// host in whose section the line is.
-fn includes_hosts(main: &ConfigFile) -> bool {
-    let includes = Document::parse(main.text()).includes();
-    includes.iter().any(|(scope, files)| {
-        scope.is_general() && files.iter().any(|f| f.ends_with("keymanager.conf"))
-    })
-}
-
-/// Adds a section to the main file, or to the separate one for hosts if another
-/// program manages the main file. Writes nothing.
+/// Adds a section to the file where this program keeps hosts, or changes the one that is
+/// there. The main file stays as it is. Writes nothing.
 pub fn plan(paths: &Paths, entry: &Entry) -> Result<Plan> {
     check_login(entry)?;
-    check_host_name(entry.name)?;
+    let name = entry.name;
+    check_host_name(name)?;
     // OpenSSH would take these for a user, a port or a pattern.
-    if entry.name.contains(['@', ':', '[', ']', '%']) {
-        bail!("`{}` cannot be the name of a host", entry.name);
+    if name.contains(['@', ':', '[', ']', '%']) {
+        bail!("`{name}` cannot be the name of a host");
     }
-    let is_taken = |file: &TreeFile| {
-        file.document.sections().iter().any(|section| {
-            matches!(&section.scope, Scope::Host(names)
-                if names.iter().any(|name| name.eq_ignore_ascii_case(entry.name)))
-        })
-    };
-    if let Some(file) = user_files(paths)?.iter().find(|file| is_taken(file)) {
-        let place = file.path.display();
-        bail!("there is a host named {} already in {place}", entry.name);
-    }
-    let main = ConfigFile::open(paths.ssh_config())?;
-    let (file, needs_include) = if main.is_managed() {
-        (ConfigFile::open(paths.ssh_hosts())?, !includes_hosts(&main))
-    } else {
-        (main, false)
-    };
+    let file = ConfigFile::open(paths.ssh_hosts())?;
     let mut document = Document::parse(file.text());
-    document.add_host(entry.name)?;
-    document.set(entry.name, "HostName", entry.address)?;
-    if let Some(user) = entry.user {
-        document.set(entry.name, "User", user)?;
+    let is_ours = document.host(name).is_some();
+    let files = user_files(paths)?;
+    let taken = files.iter().find(|other| {
+        other.document.names_host(name) && !(is_ours && is_same_file(&other.path, file.path()))
+    });
+    if let Some(other) = taken {
+        let place = other.path.display();
+        bail!("there is a host named {name} already in {place}");
     }
-    if let Some(port) = entry.port {
-        document.set(entry.name, "Port", &port.to_string())?;
+    let port = entry.port.map(|port| port.to_string());
+    let mut options = vec![
+        ("HostName", Some(entry.address)),
+        ("User", entry.user),
+        ("Port", port.as_deref()),
+    ];
+    let key = entry.key.map(|key| key.path(paths)).transpose()?;
+    let key = key.map(|path| identity_value(&path));
+    if key.is_some() {
+        // Without a choice, the one that is there stays.
+        options.push(("IdentityFile", key.as_deref()));
     }
-    if let Some(key) = entry.key {
-        let path = key.path(paths)?;
-        document.set(entry.name, "IdentityFile", &identity_value(&path))?;
-    }
+    document.put_host(name, &options)?;
     Ok(Plan {
-        file,
         text: document.to_string(),
-        needs_include,
+        file,
     })
+}
+
+fn is_same_file(one: &Path, other: &Path) -> bool {
+    one == other || matches!((one.canonicalize(), other.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 #[cfg(test)]
@@ -193,12 +170,27 @@ mod tests {
     }
 
     #[test]
-    fn section_goes_before_general_ones() {
+    fn hosts_are_added_to_their_own_file() {
         let (_dir, paths) = home("Host *\n  User other\n");
         let plan = plan(&paths, &ENTRY).unwrap();
+        assert_eq!(plan.file.path(), paths.ssh_hosts());
         let section = "Host web\n  HostName web.example.ts.net\n  User me\n";
-        assert!(plan.text.starts_with(section), "{}", plan.text);
-        assert!(!plan.needs_include);
+        assert_eq!(plan.text, section);
+    }
+
+    #[test]
+    fn host_in_this_file_is_changed() {
+        let before = "Host web\n  HostName old\n  User you\n  IdentityFile ~/x\n  Port 1\n";
+        for is_included in [false, true] {
+            let (_dir, paths) = home("");
+            if is_included {
+                crate::ssh_include::include_once(&paths).unwrap();
+            }
+            std::fs::write(paths.ssh_hosts(), before).unwrap();
+            let plan = plan(&paths, &ENTRY).unwrap();
+            let after = "Host web\n  HostName web.example.ts.net\n  User me\n  IdentityFile ~/x\n";
+            assert_eq!(plan.text, after);
+        }
     }
 
     #[test]
@@ -233,9 +225,13 @@ mod tests {
     #[test]
     fn name_that_is_taken_is_refused() {
         // The other name in the section counts too.
-        let (_dir, paths) = home("Host old WEB\n  User other\n");
+        let taken = "Host old WEB\n  User other\n";
+        let (_dir, paths) = home(taken);
         let error = plan(&paths, &ENTRY).unwrap_err().to_string();
         assert!(error.contains("already"), "{error}");
+        let (_dir, paths) = home("");
+        std::fs::write(paths.ssh_hosts(), taken).unwrap();
+        assert!(plan(&paths, &ENTRY).is_err());
     }
 
     #[test]
@@ -269,23 +265,5 @@ mod tests {
         assert_eq!(after, before);
         // The name is taken now.
         assert!(plan(&paths, &entry(Key::New("later"))).is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn managed_file_is_left_alone() {
-        use std::os::unix::fs::PermissionsExt;
-        for (config, needs_include) in [
-            ("", true),
-            ("Include ~/.ssh/keymanager.conf\n", false),
-            ("Host other\n  Include ~/.ssh/keymanager.conf\n", true),
-        ] {
-            let (_dir, paths) = home(config);
-            let read_only = std::fs::Permissions::from_mode(0o400);
-            std::fs::set_permissions(paths.ssh_config(), read_only).unwrap();
-            let plan = plan(&paths, &ENTRY).unwrap();
-            assert_eq!(plan.file.path(), paths.ssh_hosts());
-            assert_eq!(plan.needs_include, needs_include);
-        }
     }
 }

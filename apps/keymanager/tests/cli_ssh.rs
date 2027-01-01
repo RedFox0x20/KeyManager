@@ -165,10 +165,40 @@ fn config_save_makes_a_backup_that_can_be_restored() {
 fn new_host_gets_all_values_of_an_option() {
     let home = Home::with_config("");
     home.ok("ssh config add-host b User=me IdentityFile=~/x IdentityFile=~/y --save");
-    assert_eq!(
-        home.config(),
-        "Host b\n  User me\n  IdentityFile ~/x\n  IdentityFile ~/y\n"
-    );
+    let hosts = || std::fs::read_to_string(home.file("ssh/keymanager.conf")).unwrap();
+    let section = "Host b\n  User me\n  IdentityFile ~/x\n  IdentityFile ~/y\n";
+    assert_eq!(hosts(), section);
+    let config = home.config();
+    assert!(config.starts_with("Include "), "{config}");
+
+    // Changes find the host there.
+    home.ok("ssh config set b User you --save");
+    assert_eq!(hosts(), section.replace("me", "you"));
+    home.ok("ssh config remove-host b --save");
+    assert_eq!(hosts(), "");
+    assert_eq!(home.config(), config);
+}
+
+#[test]
+fn host_of_the_main_file_is_not_added_again() {
+    let home = Home::with_config(CONFIG);
+    let output = home.run("ssh config add-host a User=me --save");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!home.file("ssh/keymanager.conf").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn user_learns_what_a_read_only_configuration_needs() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::with_config(CONFIG);
+    let read_only = std::fs::Permissions::from_mode(0o400);
+    std::fs::set_permissions(home.file("ssh/config"), read_only).unwrap();
+    let output = home.run("ssh config add-host b User=me --save");
+    assert!(output.status.success(), "{output:?}");
+    let messages = String::from_utf8_lossy(&output.stderr);
+    assert!(messages.contains("\nInclude "), "{messages}");
+    assert_eq!(home.config(), CONFIG);
 }
 
 #[test]

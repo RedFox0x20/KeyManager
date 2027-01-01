@@ -1,11 +1,16 @@
 //! Adds this computer to the SSH configuration of the account on a host, so that
 //! logging in from there needs only a name.
+//!
+//! As on this computer, the entry goes into a file of its own, which the main one
+//! includes.
 
-use crate::config::{Document, EditError, check_host_name};
+use crate::config::{Document, EditError, OUR_HOSTS, check_host_name};
 use crate::login::Login;
 use crate::session::{SessionError, is_complete};
 
-/// Prints the configuration on the host.
+/// The line that the main file on the host needs.
+pub const INCLUDE: &str = "Include ~/.ssh/keymanager.conf";
+/// Prints a file of the configuration on the host.
 const READ_CONFIG: &str = include_str!("scripts/read-config.sh");
 /// Replaces it, if it is still the same.
 const WRITE_CONFIG: &str = include_str!("scripts/write-config.sh");
@@ -26,10 +31,11 @@ pub struct Here {
 pub enum Added {
     /// It is there now.
     Yes,
-    /// There was one with this name, which stays as it is.
+    /// The user made one with this name in the main file, which stays as it is.
     Exists,
-    /// Another program manages the file, so that it must not be changed.
-    Managed,
+    /// It is there, but the main file does not include ours, and is read-only or managed by
+    /// another program.
+    NeedsInclude,
 }
 
 impl Here {
@@ -58,10 +64,12 @@ impl Here {
     fn add_to(&self, document: &mut Document, key: &str) -> Result<(), EditError> {
         self.check()?;
         let name = &self.name;
-        document.add_host(name)?;
-        document.set(name, "HostName", &self.address)?;
-        document.set(name, "User", &self.user)?;
-        document.set(name, "IdentityFile", &format!("~/.ssh/{key}"))
+        let options = [
+            ("HostName", Some(self.address.as_str())),
+            ("User", Some(self.user.as_str())),
+            ("IdentityFile", Some(&format!("~/.ssh/{key}"))),
+        ];
+        document.put_host(name, &options)
     }
 
     /// The lines that a configuration gets. `key` is the file name of the key there.
@@ -93,38 +101,86 @@ fn parse(output: &str) -> Option<(&str, &str)> {
     Some((state.trim(), text))
 }
 
+/// A file of the configuration on a host.
+struct Remote {
+    name: &'static str,
+    /// Identifies the contents.
+    state: String,
+    text: String,
+}
+
+impl Remote {
+    /// Whether it is read-only, or another program manages it.
+    fn is_managed(&self) -> bool {
+        self.state == "managed"
+    }
+}
+
+fn failed(text: impl Into<String>) -> SessionError {
+    SessionError::Config(text.into())
+}
+
 impl Login {
-    /// Adds this computer to the configuration on the host. The old file is copied
-    /// first.
-    ///
-    /// # Errors
-    /// Fails when the file cannot be read, understood or changed.
-    pub fn add_to_config(&self, here: &Here, key: &str) -> Result<Added, SessionError> {
-        let failed = |text: String| SessionError::Config(text);
-        let result = self.run(READ_CONFIG, "")?;
+    fn read_config(&self, name: &'static str) -> Result<Remote, SessionError> {
+        let result = self.run(READ_CONFIG, &format!("{name}\n"))?;
         let Some((state, text)) = parse(&result.output).filter(|_| result.code == Some(0)) else {
             return Err(failed(result.messages));
         };
-        if state == "linked" {
-            return Ok(Added::Managed);
-        }
         // Writing it back would destroy letters that are not UTF-8.
         if text.contains('\u{fffd}') {
-            return Err(failed("the file has letters that are not UTF-8".to_owned()));
+            return Err(failed(format!("~/.ssh/{name} is not in UTF-8")));
         }
-        let mut document = Document::parse(text);
-        match here.add_to(&mut document, key) {
-            Ok(()) => {}
-            Err(EditError::HostExists(_)) => return Ok(Added::Exists),
-            Err(error) => return Err(failed(error.to_string())),
-        }
+        Ok(Remote {
+            name,
+            state: state.to_owned(),
+            text: text.to_owned(),
+        })
+    }
+
+    fn write_config(&self, file: &Remote, document: &Document) -> Result<(), SessionError> {
         let text = document.to_string();
-        let result = self.run(WRITE_CONFIG, &format!("{state}\n{}\n{text}", text.len()))?;
+        if text == file.text {
+            return Ok(());
+        }
+        let (name, size) = (file.name, text.len());
+        let input = format!("{name}\n{}\n{size}\n{text}", file.state);
+        let result = self.run(WRITE_CONFIG, &input)?;
         match result.code {
-            Some(0) if is_complete(&result.output) => Ok(Added::Yes),
-            Some(6) => Err(failed("the file has changed in the meantime".to_owned())),
+            Some(0) if is_complete(&result.output) => Ok(()),
+            Some(6) => Err(failed("the file has changed in the meantime")),
             _ => Err(failed(result.messages)),
         }
+    }
+
+    /// Adds this computer to the hosts of this program on the host, or changes its entry
+    /// there. The main file gets only the line that includes them, if it is missing. Files
+    /// are copied before they change.
+    ///
+    /// # Errors
+    /// Fails when a file cannot be read, understood or changed.
+    pub fn add_to_config(&self, here: &Here, key: &str) -> Result<Added, SessionError> {
+        let (main, ours) = (self.read_config("config")?, self.read_config(OUR_HOSTS)?);
+        let mut document = Document::parse(&main.text);
+        if document.names_host(&here.name) {
+            return Ok(Added::Exists);
+        }
+        if ours.is_managed() {
+            return Err(failed("~/.ssh/keymanager.conf is read-only there"));
+        }
+        let mut hosts = Document::parse(&ours.text);
+        here.add_to(&mut hosts, key)
+            .map_err(|error| failed(error.to_string()))?;
+        self.write_config(&ours, &hosts)?;
+        if !document.includes_our_hosts() {
+            if main.is_managed() {
+                return Ok(Added::NeedsInclude);
+            }
+            document
+                .include_first("~/.ssh/keymanager.conf")
+                .map_err(|error| failed(error.to_string()))?;
+            self.write_config(&main, &document)?;
+        }
+        Ok(Added::Yes)
     }
 }
 
@@ -191,7 +247,7 @@ mod tests {
             let folder = home.path().join(".ssh");
             let config = folder.join("config");
             let read = || {
-                let (code, output) = run(home.path(), READ_CONFIG, "");
+                let (code, output) = run(home.path(), READ_CONFIG, "config\n");
                 assert_eq!(code, Some(0));
                 let (state, text) = parse(&output).unwrap();
                 (state.to_owned(), text.to_owned())
@@ -200,7 +256,7 @@ mod tests {
                 run(
                     home.path(),
                     WRITE_CONFIG,
-                    &format!("{state}\n{size}\n{text}"),
+                    &format!("config\n{state}\n{size}\n{text}"),
                 )
                 .0
             };
@@ -228,9 +284,16 @@ mod tests {
             // Nothing else is left behind.
             assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
 
+            // The contents still tell what is missing.
+            let read_only = std::fs::Permissions::from_mode(0o400);
+            std::fs::set_permissions(&config, read_only).unwrap();
+            let (state, text) = read();
+            assert_eq!(state, "managed");
+            assert_ne!(text, "");
+
             std::fs::rename(&config, folder.join("other")).unwrap();
             symlink("other", &config).unwrap();
-            assert_eq!(read().0, "linked");
+            assert_eq!(read().0, "managed");
         }
     }
 }

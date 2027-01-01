@@ -10,7 +10,7 @@ programs keep working next to it. Nothing is converted without your command.
 | SSH keys in the OpenSSH format | They are listed and used where they are, in `~/.ssh`. |
 | SSH keys in an older format, such as `BEGIN RSA PRIVATE KEY` | They work, with a warning. [Convert them](#ssh-keys-in-an-older-format). |
 | SSH keys with spaces in their names | They work. Put the name in quotes. |
-| `~/.ssh/config`, `known_hosts`, `allowed_signers` | They are read as they are. The program changes them only when you ask for it, and keeps a copy of the first two. |
+| `~/.ssh/config`, `known_hosts`, `allowed_signers` | They are read as they are. The program adds one line to `~/.ssh/config`, which [includes its own hosts](ssh.md#configuration). Otherwise, it changes these files only when you ask for it. It keeps a copy of the first two. |
 | Keys in GnuPG | They stay there. [Copy them](openpgp.md#gnupg) with `keymanager pgp gnupg import`. |
 | Old kinds of OpenPGP keys: DSA, ElGamal, short RSA | They work, with a warning. |
 | Certificates and keys of OpenSSL, `.p12` files | Import them with `keymanager cert import` or `keymanager smime import`. |

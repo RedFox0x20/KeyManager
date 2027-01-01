@@ -59,6 +59,7 @@ pub fn run(paths: Paths) -> Result<()> {
             let mut app = app::App::new(paths, settings, problem, page);
             // Only here, so that tests and pictures never reach what the user copied.
             app.use_clipboard(Clipboard::of_desktop(&cc.egui_ctx));
+            app.include_hosts();
             Ok(Box::new(app))
         }),
     )

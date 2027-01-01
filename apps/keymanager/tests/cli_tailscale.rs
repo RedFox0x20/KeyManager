@@ -90,7 +90,9 @@ fn add_writes_only_when_asked_to() {
         "Host web\n  HostName web.example.ts.net\n  User me\n  IdentityFile {}\n",
         key.display()
     );
-    assert_eq!(home.config(), expected);
+    let hosts = home.0.path().join("ssh/keymanager.conf");
+    assert_eq!(std::fs::read_to_string(hosts).unwrap(), expected);
+    assert!(home.config().starts_with("Include "));
     assert!(home.error(add).contains("as web already"));
 }
 
