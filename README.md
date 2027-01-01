@@ -186,8 +186,9 @@ CI runs the same scripts with the same tools, from `flake.lock`. `scripts/test.s
 test with all features and the current releases of the programs named above. Then it repeats
 those with GnuPG with version 2.4, which many systems still have, and those that depend on
 features with the default ones and with only the command line. To run one of these suites, name
-it: `all-features`, `gnupg-2.4`, `default` or `command-line`. CI also runs `scripts/test.sh platform` on Linux, macOS and Windows with the
-latest stable Rust.
+it: `all-features`, `gnupg-2.4`, `default` or `command-line`. CI runs the first one in two
+halves at the same time, `all-features-app` and `all-features-crates`. It also runs
+`scripts/test.sh platform` on Linux, macOS and Windows with the latest stable Rust.
 
 To see a change to the interface without opening a window, draw it into an image
 file. Release builds leave this feature out:

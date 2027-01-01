@@ -40,12 +40,14 @@ jobs:
 
   # Runs all tests, including checks against GnuPG, Sequoia, OpenSSH and
   # OpenSSL in the versions pinned by the flake. A missing tool is an error.
-  # Each set of features has a suite, and so has the older GnuPG.
+  # Each set of features has a suite, and so has the older GnuPG. The largest suite
+  # is in two halves. Each job has a cache of its own, because Cargo compiles the
+  # libraries in another way for each of them.
   features:
     strategy:
       fail-fast: false
       matrix:
-        suite: [all-features, gnupg-2.4, default, command-line]
+        suite: [all-features-app, all-features-crates, gnupg-2.4, default, command-line]
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     steps:
