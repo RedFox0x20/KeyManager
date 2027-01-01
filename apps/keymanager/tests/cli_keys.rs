@@ -1119,3 +1119,219 @@ fn a_changed_host_key_is_shown_and_forgotten_after_a_yes() {
     );
     assert_eq!(data("ssh host test test").1["outcome"], "revoked-host-key");
 }
+
+/// A public key that is not in the home, with this comment, and its fingerprint.
+fn stranger(comment: &str) -> (String, String) {
+    let algorithm = km_core::algorithm::SshAlgorithm::Ed25519;
+    let key = km_ssh::key::generate(algorithm, comment, None).unwrap();
+    let line = key.public_key().to_openssh().unwrap();
+    let list = km_ssh::access::KeyList::parse(std::iter::once(line.as_str()));
+    (line, list.keys[0].fingerprint.clone())
+}
+
+const ACCESS: &str = "ssh host remove-key test";
+
+/// Removes something, and returns the messages.
+fn removes(home: &Home, options: &str) -> String {
+    let output = home.run(&format!("{ACCESS} {options} --yes"));
+    assert!(output.status.success(), "{options}: {output:?}");
+    String::from_utf8(output.stderr).unwrap()
+}
+
+#[test]
+fn keys_are_listed_and_removed_from_a_host() {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let (home, _server) = world("", &["admin", "id"]);
+    let (old, old_print) = stranger("old laptop");
+    let (authority, authority_print) = stranger("office");
+    let usual = home.read(LIST);
+    let rest = format!("# note\nnonsense\ncert-authority {authority}\n");
+    home.write(LIST, &format!("{usual}no-pty {old}\n{rest}"));
+    let before = home.read(LIST);
+
+    let list = home.ok("ssh host keys test");
+    for text in [
+        "admin\n",
+        "used for this login",
+        "old laptop",
+        "not from this computer, restricted",
+        "signs certificates",
+        &old_print,
+    ] {
+        assert!(list.contains(text), "{text}: {list}");
+    }
+
+    let json = home.ok("--json ssh host keys test");
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        km_testkit::json_fields(&json["data"]),
+        "{here host there[{algorithm authority comment fingerprint in_use name options}] \
+         unclear_lines}"
+    );
+
+    // Nothing happens without an answer, or for what is not there.
+    for (options, text) in [
+        (format!("--key {old_print}"), "--yes"),
+        ("--yes".to_owned(), "--key"),
+        ("--key nobody --yes".to_owned(), "not in the list"),
+        (format!("--key {authority_print} --yes"), "certificates"),
+        ("--both-ways --yes".to_owned(), "no key of test"),
+    ] {
+        let (_, messages) = home.fail(&format!("{ACCESS} {options}"));
+        assert!(messages.contains(text), "{options}: {messages}");
+        assert_eq!(home.read(LIST), before, "{options}");
+    }
+
+    let output = home.run(&format!("{ACCESS} --key {old_print} --key id --yes"));
+    assert!(output.status.success(), "{output:?}");
+    let shown = String::from_utf8(output.stdout).unwrap();
+    assert!(shown.contains(&format!("no-pty {old}")), "{shown}");
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(messages.contains("not from this computer"), "{messages}");
+    let admin = home.ok("ssh export admin");
+    assert_eq!(home.read(LIST), format!("{admin}{rest}"));
+
+    // The last one is the key with which we are there.
+    let messages = removes(&home, "--key admin");
+    assert!(messages.contains("No key will be left"), "{messages}");
+    assert!(messages.contains("can no longer log in"), "{messages}");
+    assert_eq!(home.read(LIST), rest);
+    home.fail("ssh host keys test");
+    let log = home.ok("log show");
+    assert!(log.contains("Removed an SSH key from a host"), "{log}");
+}
+
+#[test]
+fn key_in_a_second_list_is_reported_after_its_removal() {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let (home, _server) = world_with(TWO_LISTS, "", &["admin"]);
+    let dir = home.0.path().display().to_string();
+    let settings = TWO_LISTS.replace("DIR", &dir);
+    home.write("remote/etc/ssh/sshd_config", &settings);
+    home.write("remote/etc/keys", &home.ok("ssh export id"));
+    let (code, messages) = home.fail(&format!("{ACCESS} --key id --yes"));
+    assert_eq!(code, 1);
+    assert!(messages.contains("but is still in"), "{messages}");
+    assert!(messages.contains("remote/etc/keys"), "{messages}");
+    assert!(!home.read(LIST).contains(&home.ok("ssh export id")));
+}
+
+#[test]
+fn host_loses_its_access_here_and_its_key_only_on_request() {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let (home, _server) = world("", &["id"]);
+    // A copy of our key there is not a key of the host.
+    let own = home.ok("ssh export admin");
+    home.write("remote/.ssh/copy.pub", &own);
+    let (friend, _) = stranger("friend");
+    let others = format!("{own}{friend}\n");
+    let list = "ssh/authorized_keys";
+    let private = home.file("remote/.ssh/back");
+    let set_up = || {
+        home.write(list, &others);
+        home.ok(
+            "ssh host deploy-key test --key id --both-ways --remote-name back \
+             --remote-no-passphrase --yes",
+        );
+        assert_ne!(home.read(list), others);
+    };
+    set_up();
+    let there = home.read(LIST);
+    let shown = home.ok("ssh host keys test");
+    assert!(
+        shown.contains("can log in to this computer:\nback"),
+        "{shown}"
+    );
+    home.fail(&format!("{ACCESS} --key id --delete-remote --yes"));
+
+    let messages = removes(&home, "--both-ways");
+    assert!(messages.contains("no longer log in to this"), "{messages}");
+    assert_eq!(home.read(list), others);
+    assert!(private.exists());
+
+    set_up();
+    let output = home.ok(&format!(
+        "--json {ACCESS} --both-ways --delete-remote --yes"
+    ));
+    let json: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+        km_testkit::json_fields(&json["data"]),
+        "{deleted here host lines}"
+    );
+    assert_eq!(json["data"]["deleted"][0], "back");
+    assert_eq!(home.read(list), others);
+    assert!(!private.exists());
+    assert!(!home.file("remote/.ssh/back.pub").exists());
+    assert_eq!(home.read("remote/.ssh/copy.pub"), own);
+    assert_eq!(home.read(LIST), there);
+}
+
+#[test]
+fn host_that_is_gone_loses_its_access_here() {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let (home, server) = world("", &["id"]);
+    home.ok("ssh host deploy-key test --key id --both-ways --remote-no-passphrase --yes");
+    drop(server);
+    home.fail(&format!("{ACCESS} --both-ways --delete-remote --yes"));
+    assert_ne!(home.read("ssh/authorized_keys"), "");
+    removes(&home, "--both-ways");
+    assert_eq!(home.read("ssh/authorized_keys"), "");
+}
+
+#[test]
+fn keys_to_remove_are_chosen_in_a_terminal() {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen", "script"]) {
+        return;
+    }
+    let (home, _server) = world("", &["admin", "id"]);
+    home.ok("ssh host deploy-key test --key id --both-ways --remote-no-passphrase --yes");
+    let program = env!("CARGO_BIN_EXE_keymanager");
+    let line = format!("\"$PROGRAM\" {ACCESS}");
+    let type_in = |typed: &str| km_testkit::type_in_terminal(program, home.0.path(), &line, typed);
+    let (code, shown) = type_in("\n");
+    assert_ne!(code, Some(0), "{shown}");
+    // A wrong number, the second key and that of the host, which stays there.
+    let (code, shown) = type_in("9\n2 3\nn\ny\n");
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.contains("from 1 to 3"), "{shown}");
+    assert_eq!(home.read(LIST), home.ok("ssh export admin"));
+    assert_eq!(home.read("ssh/authorized_keys"), "");
+    assert!(home.file("remote/.ssh/id_mldsa44_ed25519").exists());
+}
+
+#[cfg(feature = "offscreen")]
+#[test]
+fn window_removes_keys_from_a_host() {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let (home, _server) = world("", &["admin", "id"]);
+    home.ok("ssh host deploy-key test --key id --both-ways --remote-no-passphrase --yes");
+    let (other, _) = stranger("old laptop");
+    home.write(LIST, &format!("{}{other}\n", home.read(LIST)));
+    let mut arguments = vec!["gui", "--only-steps"];
+    for step in [
+        "click:Hosts",
+        "click:Manage keys",
+        "click:old laptop",
+        "click:id_mldsa44_ed25519",
+        "click:Also delete the chosen key on the host",
+        "click:Remove keys",
+    ] {
+        arguments.extend(["--step", step]);
+    }
+    let output = home.run_words(&arguments);
+    assert!(output.status.success(), "{output:?}");
+    let ours = home.ok("ssh export admin") + &home.ok("ssh export id");
+    assert_eq!(home.read(LIST), ours);
+    assert_eq!(home.read("ssh/authorized_keys"), "");
+    assert!(!home.file("remote/.ssh/id_mldsa44_ed25519").exists());
+}

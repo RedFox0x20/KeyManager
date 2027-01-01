@@ -5,6 +5,7 @@
 //! of a Tailscale network.
 #![deny(missing_docs)]
 
+pub mod access;
 pub mod agent_client;
 pub mod authority;
 pub mod authorized_keys;

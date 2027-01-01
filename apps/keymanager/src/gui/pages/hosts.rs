@@ -1,5 +1,6 @@
 //! Hosts from the configuration: connect, test and install keys.
 
+mod access;
 mod host_key;
 mod remove;
 mod setup;
@@ -78,6 +79,7 @@ pub struct Hosts {
     tailnet: tailnet::Tailnet,
     dialogs: Dialogs<host_key::Forget>,
     removals: Dialogs<remove::Remove>,
+    access: Dialogs<access::Manage>,
     /// The form for a host that is set up for the first time.
     setup: Option<setup::Setup>,
 }
@@ -172,6 +174,7 @@ impl Hosts {
         if self.dialogs.collect(&mut shared.notices) {
             self.forget_tests();
         }
+        self.access.collect(&mut shared.notices);
         if self.removals.collect(&mut shared.notices) {
             self.is_outdated = true;
         }
@@ -223,6 +226,7 @@ impl Hosts {
         self.setup(ui, shared, keys);
         host_key::dialog(ui, &mut self.dialogs, shared);
         remove::dialog(ui, &mut self.removals, shared);
+        access::dialog(ui, &mut self.access, shared);
     }
 
     /// Finds out which keys there are, and keeps the choice valid.
@@ -387,6 +391,7 @@ impl Hosts {
         }
         ui.horizontal_wrapped(|ui| {
             self.connect_buttons(ui, &row.name, true, shared);
+            self.manage_button(ui, &row.name, true, shared);
             self.remove_button(ui, row);
         });
         self.test_result(ui, &row.name, Place::Details, shared);
@@ -400,11 +405,22 @@ impl Hosts {
         card_actions(ui, |ui| {
             self.connect_buttons(ui, &row.name, true, shared);
             self.key_menus(ui, &row.name, shared);
+            self.manage_button(ui, &row.name, true, shared);
             if !row.missing_keys.is_empty() {
                 self.remove_button(ui, row);
             }
         });
         self.test_result(ui, &row.name, Place::Card, shared);
+    }
+
+    fn manage_button(&mut self, ui: &mut Ui, host: &str, ready: bool, shared: &Shared) {
+        if symbol_button(ui, ready, icon::LIST_CHECKS, "Manage keys")
+            .on_hover_text("Shows which keys can log in there, and removes them")
+            .clicked()
+        {
+            self.access
+                .open(access::Manage::new(ui, host, &shared.paths));
+        }
     }
 
     fn remove_button(&mut self, ui: &mut Ui, row: &HostRow) {

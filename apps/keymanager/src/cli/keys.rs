@@ -185,7 +185,7 @@ fn check_health(fix: bool, cx: &Context) -> Result<Exit> {
     Ok(if serious { Exit::Wrong } else { Exit::Success })
 }
 
-fn is_interactive(cx: &Context) -> bool {
+pub fn is_interactive(cx: &Context) -> bool {
     !cx.batch && std::io::stdin().is_terminal()
 }
 

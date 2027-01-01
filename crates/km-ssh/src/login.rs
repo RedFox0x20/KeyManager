@@ -5,6 +5,7 @@
 //! whether there is one, and runs nothing until then. On Unix, the scripts then
 //! use the very same connection.
 
+use crate::rotation::accepted_key;
 use crate::session::{Accepted, Client, Outcome, SessionError, TestReport};
 use km_platform::fs::private_temp_dir;
 use km_platform::tools::background_command;
@@ -202,6 +203,8 @@ pub struct Login {
     process: Child,
     commands: Commands,
     accepted: Accepted,
+    /// Fingerprint of the key that logged in, if it was one.
+    used_key: Option<String>,
     /// Starts another `ssh` that runs a command, which has to be added.
     arguments: Vec<OsString>,
     /// Holds the socket through which other processes use the connection.
@@ -282,7 +285,11 @@ impl Login {
             let messages = TestReport::parse(code, &attempt.log).messages;
             return Err(SessionError::Login(messages));
         }
-        let commands = if used_a_key(&attempt.log) {
+        let is_by_key = used_a_key(&attempt.log);
+        let used_key = accepted_key(&attempt.log)
+            .filter(|_| is_by_key)
+            .map(str::to_owned);
+        let commands = if is_by_key {
             attempt.wait_for_options()
         } else {
             Commands::Allowed
@@ -291,6 +298,7 @@ impl Login {
             process: attempt.child,
             commands,
             accepted: Accepted::parse(&attempt.log),
+            used_key,
             arguments: later,
             directory,
         })
@@ -308,6 +316,11 @@ impl Login {
     #[must_use]
     pub const fn accepted(&self) -> &Accepted {
         &self.accepted
+    }
+
+    /// Fingerprint of the key that logged in, if it was one.
+    pub(crate) fn used_key(&self) -> Option<&str> {
+        self.used_key.as_deref()
     }
 
     /// Runs a script for the shell `sh`, which gets this input.

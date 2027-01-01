@@ -115,6 +115,9 @@ there `me`.
     `testserver`. The terminal asks before it does anything. Afterwards, `ssh` on the server logs in
     to this computer without a password. For this step, leave out the variables of
     [Prepare](#prepare), as the SSH server of the system does not know them.
+11. Choose *Manage keys* for `testserver`. Your key and the one of the server are listed. Select the
+    one of the server, leave *Also delete* off, and remove it. The server can no longer log in to this
+    computer, and still has its key.
 
 ## OpenPGP keys
 

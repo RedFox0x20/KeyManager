@@ -34,6 +34,7 @@ and has the options for NixOS and home-manager.
     keymanager ssh host test server                   # login and key exchange
     keymanager ssh host deploy-key server --key id_work   # lets the key log in there
     keymanager ssh host deploy-key server --key id_work --both-ways   # and the server log in here
+    keymanager ssh host remove-key server             # choose which keys may no longer log in
     keymanager ssh tailscale list                     # devices in your Tailscale network
     keymanager ssh config set server User me          # only shows the change
     keymanager ssh config set server User me --save   # makes a backup, then saves

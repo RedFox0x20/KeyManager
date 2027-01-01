@@ -256,6 +256,27 @@ impl Account {
         };
         text
     }
+
+    /// Tells how to remove a key where we cannot do it. `place` names the computer.
+    #[must_use]
+    pub fn how_to_remove(&self, place: &str) -> String {
+        if self.is_nixos {
+            format!("Remove the key from the NixOS configuration of {place}, and rebuild it.")
+        } else if self.reads_own_list {
+            format!(
+                "Remove the key from the configuration that creates ~/{OWN_LIST} on {place}, for \
+                 example of home-manager."
+            )
+        } else if self.lists.is_empty() {
+            format!("The SSH server of {place} reads no files with keys. Ask its administrator.")
+        } else {
+            format!(
+                "The SSH server of {place} reads keys only from {}. Its administrator has to \
+                 remove the key there.",
+                self.lists.join(" and ")
+            )
+        }
+    }
 }
 
 /// Understands what [`EXAMINE`] printed. Greetings of the shell may precede it.

@@ -37,6 +37,9 @@ All changes that users can notice. The format is that of
 - Window: git signing can be set up for one repository, and ended.
 - Window: the page Hosts tells a new, a changed and a revoked server key apart, shows the
   fingerprint, and can forget the old key.
+- *Manage keys* on the page Hosts, `keymanager ssh host keys` and `ssh host remove-key` show
+  which keys can log in to a host, and remove them, also keys from other computers. They can also
+  stop the host from logging in to this computer, and delete its key there if you want that.
 - Hosts whose key file no longer exists are marked on the page Hosts and in
   `keymanager ssh host list`. Deleting a key tells where the SSH configuration still names it.
 - Window: the page Hosts can remove a host from the SSH configuration.

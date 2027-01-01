@@ -561,7 +561,7 @@ pub struct KeyTest {
 
 /// Fingerprint of the last key that a server agreed to. Servers on the way
 /// come first.
-fn accepted_key(log: &str) -> Option<&str> {
+pub(crate) fn accepted_key(log: &str) -> Option<&str> {
     log.lines()
         .filter_map(|line| line.strip_prefix("debug1: Server accepts key: "))
         .next_back()?

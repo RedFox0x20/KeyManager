@@ -18,6 +18,7 @@ mod gnupg_setup;
 #[cfg(feature = "gui")]
 mod gui;
 mod health;
+mod host_access;
 mod messages;
 mod new_keys;
 mod outdated_pgp;

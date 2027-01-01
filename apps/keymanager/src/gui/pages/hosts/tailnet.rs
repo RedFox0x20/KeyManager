@@ -205,6 +205,9 @@ impl Hosts {
         }
         ui.horizontal_wrapped(|ui| {
             self.device_buttons(ui, row, shared);
+            if row.takes_keys() {
+                self.manage_button(ui, row.target(), row.can_connect(), shared);
+            }
         });
         self.test_result(ui, row.target(), Place::Details, shared);
         if row.takes_keys() {
@@ -223,6 +226,7 @@ impl Hosts {
             self.device_buttons(ui, row, shared);
             if row.takes_keys() {
                 self.key_menus(ui, row.target(), shared);
+                self.manage_button(ui, row.target(), row.can_connect(), shared);
             }
         });
         self.test_result(ui, row.target(), Place::Card, shared);

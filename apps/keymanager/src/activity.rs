@@ -10,6 +10,8 @@ pub const BACKED_UP: &str = "Created a backup";
 pub const INSTALLED_SSH_KEY: &str = "Installed an SSH key";
 /// The action that stands for a host that may log in to this computer.
 pub const LET_HOST_IN: &str = "Let a host log in here";
+/// The action that stands for a host that may no longer log in to this computer.
+pub const SHUT_HOST_OUT: &str = "Stopped a host from logging in here";
 
 /// Notes an action, such as `Created an SSH key`, and what it was done to.
 ///

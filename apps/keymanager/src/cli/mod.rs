@@ -2,6 +2,7 @@
 //!
 //! Results go to standard output, messages to standard error.
 
+mod access;
 mod age;
 mod agent;
 mod backup;

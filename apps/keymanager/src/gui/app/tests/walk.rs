@@ -93,6 +93,7 @@ fn is_safe(label: &str, has_card: bool) -> bool {
     ![
         "Connect",
         "Test",
+        "Manage keys",
         "Start the agent",
         "Stop the agent",
         "Forget",

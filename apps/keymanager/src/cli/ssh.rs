@@ -5,9 +5,10 @@ use super::message::Target;
 use super::output::{Output, lines};
 use super::passphrase::{self, Source};
 use super::rows::{OldRow, known, outdated};
-use super::{Context, Exit, tailscale};
+use super::{Context, Exit, access, tailscale};
 use crate::activity::{INSTALLED_SSH_KEY, LET_HOST_IN, record};
 use crate::agent_keys;
+use crate::host_access::account_here;
 use crate::messages::{ask, printable};
 use crate::new_keys;
 use crate::own;
@@ -25,7 +26,6 @@ use km_ssh::config::{Document, Scope, to_home_manager};
 use km_ssh::config_file::{self, ConfigFile};
 use km_ssh::health::{Unlisted, unlisted_keys};
 use km_ssh::login::Login;
-use km_ssh::server::Account;
 use km_ssh::session::{Client, HostKeyIssue, Outcome, SessionError, TestReport};
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart};
 use km_ssh::way_back::{self, HostKey, Wanted};
@@ -161,6 +161,22 @@ pub enum Host {
     /// from the administrator. Otherwise somebody may be between you and the server.
     /// The files are copied to ~/.ssh/backups first.
     ForgetKey { host: String },
+    /// Show which keys can log in to your account on the host
+    ///
+    /// Also shows the host's own keys that can log in to this computer.
+    Keys { host: String },
+    /// Remove keys from your account on the host
+    ///
+    /// In a terminal, you can choose from a list. Keys that are not on this computer can
+    /// be removed too. To stop the host from logging in here, use `--both-ways`.
+    RemoveKey {
+        host: String,
+        #[command(flatten)]
+        choice: access::Choice,
+        /// Wait for a key press before closing
+        #[arg(long, hide = true)]
+        wait: bool,
+    },
     /// Add a public key to your account on the host
     DeployKey {
         host: String,
@@ -771,6 +787,11 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
         Host::Test { host } => return test_host(&client, host, cx),
         Host::KnownKeys { host } => return host_keys::show(&client, host, cx),
         Host::ForgetKey { host } => return host_keys::forget(&client, host, cx),
+        Host::Keys { host } => access::show(&client, host, cx)?,
+        Host::RemoveKey { host, choice, wait } => {
+            let result = access::remove(&client, host, choice, cx);
+            return end_of(result, *wait, cx);
+        }
         Host::DeployKey {
             host,
             key,
@@ -783,21 +804,27 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
             let key = keys.get(key)?;
             warn_about(&key.name, ssh_keys::warnings(&key), cx);
             let result = deploy(&client, host, &key, both_ways.then_some(remote), cx);
-            if let Err(error) = &result
-                && *wait
-            {
-                cx.out
-                    .error(&format!("{error:#}"), super::exit::code(error));
-            }
-            if *wait {
-                wait_for_enter();
-            }
-            if !result? {
-                return Ok(Exit::Failure);
-            }
+            return end_of(result, *wait, cx);
         }
     }
     Ok(Exit::Success)
+}
+
+/// Ends a command that may have a window of its own. It closes only after the user has
+/// read what happened. `result` tells whether everything was done.
+fn end_of(result: Result<bool>, wait: bool, cx: &Context) -> Result<Exit> {
+    if wait {
+        if let Err(error) = &result {
+            cx.out
+                .error(&format!("{error:#}"), super::exit::code(error));
+        }
+        wait_for_enter();
+    }
+    Ok(if result? {
+        Exit::Success
+    } else {
+        Exit::Failure
+    })
 }
 
 /// Adds a key to the account on a host, and the key of that account here if the
@@ -860,16 +887,6 @@ fn install(login: &Login, host: &str, key: &KeyEntry, cx: &Context) -> Result<bo
         format!("{name} can now log in to {host}.")
     });
     Ok(true)
-}
-
-/// Name of the user on this computer.
-fn user_name(cx: &Context) -> String {
-    let variables = ["USER", "LOGNAME", "USERNAME"];
-    let name = variables.iter().find_map(|name| std::env::var(name).ok());
-    name.filter(|name| !name.is_empty()).unwrap_or_else(|| {
-        let folder = cx.paths.home().file_name().unwrap_or_default();
-        folder.to_string_lossy().into_owned()
-    })
 }
 
 impl RemoteKey {
@@ -975,12 +992,7 @@ fn ask_remote_name(
 fn let_in(key: &HostKey, host: &str, cx: &Context) -> Result<bool> {
     let fingerprint = &key.fingerprint;
     let list = cx.paths.ssh_authorized_keys();
-    let account = Account::here(
-        cx.paths.system_root(),
-        cx.paths.home(),
-        &list,
-        &user_name(cx),
-    );
+    let account = account_here(&cx.paths);
     if !account.takes_keys() {
         if account.knows_here(&key.public_key) {
             cx.message(&format!(

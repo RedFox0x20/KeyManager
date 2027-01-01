@@ -64,6 +64,36 @@ hosts*, or use *Remove host*. It shows the lines that go, and copies the file to
     keymanager ssh config remove-host server          # only shows the change
     keymanager ssh config remove-host server --save
 
+### Removing keys from a host
+
+*Manage keys* in *Hosts* logs in and lists every key in `~/.ssh/authorized_keys` of your account
+there. Keys of this computer have their name, and the others are marked as not from this
+computer. You can remove both, also a key whose file you have already deleted here. On the
+command line, name the keys, or leave `--key` out to choose from the list:
+
+    keymanager ssh host keys server
+    keymanager ssh host remove-key server --key id_work
+    keymanager ssh host remove-key server --key SHA256:…
+    keymanager ssh host remove-key server
+
+- You are warned if the key is the one that logs in now, or if no key would be left.
+- The command line prints the lines that it removed, so that you can add them again.
+- Lines for certificate authorities, and those that are not understood, stay.
+- Only this list is shown and changed. If the server reads other lists, and one of them still has
+  the key, you are told where.
+- If the login needs a passphrase or a password, the window offers to go on in the terminal.
+
+The list also has the host's own keys that can log in to this computer, see
+[Both ways](#both-ways). Removing one changes only `~/.ssh/authorized_keys` here. If you also
+want the key to be deleted on the host, select that too. It cannot be undone, and the host may use
+the key for other servers.
+
+    keymanager ssh host remove-key server --both-ways
+    keymanager ssh host remove-key server --both-ways --delete-remote
+
+The first command works even if the host is gone, for keys that Key Manager let in. It finds
+them with the [activity log](key-care.md#activity), so not if that was off or cleared.
+
 ### If the key of a server is new or changed
 
 A server has a key too. OpenSSH remembers it, and so notices if somebody else answers in its place.
@@ -112,7 +142,7 @@ also log in to this computer. For a new host, choose it in the form of *Add host
 - The public key goes into `~/.ssh/authorized_keys` here, if the SSH server reads that file.
   Otherwise, see [below](#keys-managed-by-nixos-or-an-administrator).
 - Whoever controls your account on the host can then log in here as you, so the program asks
-  before it does anything. To undo it, remove the line from that file.
+  before it does anything. To undo it, use [*Manage keys*](#removing-keys-from-a-host).
 - This computer needs a running SSH server that accepts the type of key. The program does not
   check that, and does not test the way back. On Windows, the server reads another file for
   administrators, so add the line there.
