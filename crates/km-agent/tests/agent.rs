@@ -178,7 +178,8 @@ impl Agent {
             };
             server::run(setup, ready).unwrap();
         });
-        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        // It waits for the disk, which can take long while that is busy.
+        ready.recv_timeout(Duration::from_secs(60)).unwrap();
         Self {
             sandbox,
             user,
