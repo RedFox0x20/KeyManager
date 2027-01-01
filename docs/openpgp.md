@@ -64,6 +64,8 @@ signature by anyone else ends with 4 too.
     keymanager decrypt report.pdf.pgp
 
 You can always choose several recipients. Add yourself if you want to read the file later.
+If you combine recipients with a password, either of them opens the file: the recipients need
+only their keys. Choose no recipients if the password shall always be needed.
 The result is post-quantum if the keys of all recipients are; otherwise the program warns.
 
 Decrypted contents appear only after the whole message was checked, so a damaged or forged
