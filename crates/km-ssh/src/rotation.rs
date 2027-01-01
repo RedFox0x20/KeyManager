@@ -37,26 +37,7 @@ const NEW_KEY_MISSING: i32 = 3;
 const OLD_KEY_IS_AUTHORITY: i32 = 6;
 /// Removes the key on the first line of standard input from the account's
 /// authorized keys, if the one on the second line is there.
-///
-/// In other languages than C, `grep` leaves out lines with letters that are not
-/// UTF-8. The number of lines is compared too, so that no other key gets lost.
-///
-/// A line with `cert-authority` lets the holders of certificates log in, not the
-/// key itself. For the new key it does not count, and with one for the old key
-/// nothing is changed, because others may need it.
-///
-/// Contains no single quotes, because the remote shell gets it as `sh -c '…'`.
-const REMOVE_KEY: &str = "umask 077; LC_ALL=C; export LC_ALL; f=~/.ssh/authorized_keys; \
-    if [ -L \"$f\" ]; then f=$(readlink -f \"$f\"); fi; \
-    read -r old && read -r new && [ -n \"$old\" ] && [ -n \"$new\" ] || exit 4; \
-    find() { grep -F -- \"$1\" \"$2\" | grep -v \"^[[:space:]]*#\"; }; \
-    works() { find \"$new\" \"$1\" | grep -qvi cert-authority; }; \
-    works \"$f\" || exit 3; \
-    if find \"$old\" \"$f\" | grep -qi cert-authority; then echo keymanager-authority; exit 6; fi; \
-    t=$(mktemp \"$f.XXXXXX\") || exit 5; \
-    cp -p \"$f\" \"$t\" && { grep -vF -- \"$old\" \"$f\" > \"$t\"; [ $? -le 1 ]; } && \
-    [ \"$(grep -cvF -- \"$old\" \"$f\")\" -eq \"$(wc -l < \"$t\")\" ] && \
-    works \"$t\" && mv -f \"$t\" \"$f\" || { rm -f \"$t\"; exit 5; }; echo keymanager-end";
+const REMOVE_KEY: &str = include_str!("scripts/remove-key.sh");
 
 /// A step of a rotation failed.
 #[derive(Debug, thiserror::Error)]
@@ -1073,7 +1054,6 @@ mod tests {
 
     #[cfg(unix)]
     fn remove(home: &Path, input: &str) -> Option<i32> {
-        assert!(!REMOVE_KEY.contains('\''));
         let mut child = Command::new("sh")
             .args(["-c", REMOVE_KEY])
             .env("HOME", home)

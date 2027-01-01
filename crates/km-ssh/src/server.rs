@@ -19,29 +19,12 @@ const USUAL_LISTS: [&str; 2] = [OWN_LIST, ".ssh/authorized_keys2"];
 /// Files there cannot be changed, and a new configuration replaces them.
 const NIX_STORE: &str = "/nix/store/";
 
-/// Prints what is needed to know about the account and the server. Files of
-/// settings come in the order in which they are usually included, each after
-/// `Match all`, which ends a section of the file before it.
-///
-/// Contains no single quotes, because the remote shell gets it as `sh -c '…'`.
-const EXAMINE: &str = "echo keymanager-user; id -un; echo keymanager-home; echo \"$HOME\"; \
-    if [ -e /etc/NIXOS ]; then echo keymanager-nixos; fi; \
-    echo keymanager-link; readlink -f ~/.ssh/authorized_keys; echo keymanager-settings; \
-    for f in /etc/ssh/sshd_config.d/*.conf /etc/ssh/sshd_config; do \
-    if [ -r \"$f\" ]; then cat \"$f\"; echo; echo Match all; fi; done; \
-    echo keymanager-end";
+/// Prints what is needed to know about the account and the server.
+const EXAMINE: &str = include_str!("scripts/examine-server.sh");
 
 /// Prints the lines with a key from the files whose names follow the encoded
-/// key on standard input, each file after its name.
-///
-/// Files that exist but cannot be read are named too. If a folder on the way is
-/// closed to us, nobody can tell whether the file exists, so that counts as well.
-const SEARCH: &str = "LC_ALL=C; export LC_ALL; read -r key && [ -n \"$key\" ] || exit 4; \
-    while IFS= read -r f; do if [ -r \"$f\" ]; then echo \"keymanager-list $f\"; \
-    grep -hF -- \"$key\" \"$f\"; [ $? -le 1 ] || echo \"keymanager-unreadable $f\"; else \
-    d=$f; while [ ! -e \"$d\" ] && [ ! -L \"$d\" ]; do d=$(dirname -- \"$d\"); done; \
-    if [ \"$d\" = \"$f\" ] || [ ! -x \"$d\" ]; then echo \"keymanager-unreadable $f\"; fi; \
-    fi; done; echo keymanager-end";
+/// key on standard input.
+const SEARCH: &str = include_str!("scripts/search-key.sh");
 
 /// Whether the lists of a server have a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -387,11 +370,6 @@ mod tests {
 
     fn account(settings: &str) -> Account {
         Account::new(settings, "/home/me", "me", "/home/me/.ssh/x", false)
-    }
-
-    #[test]
-    fn scripts_can_be_quoted_for_the_remote_shell() {
-        assert!(!EXAMINE.contains('\'') && !SEARCH.contains('\''));
     }
 
     #[cfg(unix)]

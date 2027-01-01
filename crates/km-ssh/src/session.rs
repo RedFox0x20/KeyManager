@@ -9,13 +9,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 /// Adds the key on standard input to the account's authorized keys once.
-///
-/// Contains no single quotes, because the remote shell gets it as `sh -c '…'`.
-const INSTALL_KEY: &str = "umask 077; mkdir -p ~/.ssh && f=~/.ssh/authorized_keys && touch \"$f\" && \
-    IFS= read -r k && if ! grep -qxF -- \"$k\" \"$f\"; then \
-    if [ -n \"$(tail -c1 \"$f\")\" ]; then echo >> \"$f\"; fi; \
-    printf \"%s\\n\" \"$k\" >> \"$f\"; fi && \
-    echo keymanager-end";
+const INSTALL_KEY: &str = include_str!("scripts/install-key.sh");
 
 /// Whether one of our scripts came to its end. A server that runs something else
 /// can end without an error, but does not print this.
@@ -355,11 +349,6 @@ mod tests {
                 .connect("-oProxyCommand=touch /tmp/x")
                 .is_err()
         );
-    }
-
-    #[test]
-    fn install_script_can_be_quoted_for_the_remote_shell() {
-        assert!(!INSTALL_KEY.contains('\''));
     }
 
     #[cfg(unix)]
