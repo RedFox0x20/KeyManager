@@ -26,9 +26,10 @@ use km_ssh::config_file::{self, ConfigFile};
 use km_ssh::health::{Unlisted, unlisted_keys};
 use km_ssh::login::Login;
 use km_ssh::server::Account;
-use km_ssh::session::{Client, HostKeyIssue, Outcome, TestReport};
+use km_ssh::session::{Client, HostKeyIssue, Outcome, SessionError, TestReport};
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart};
-use km_ssh::{agent_client, store, way_back};
+use km_ssh::way_back::{self, HostKey, Wanted};
+use km_ssh::{agent_client, store};
 use secrecy::SecretString;
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -168,10 +169,12 @@ pub enum Host {
         key: String,
         /// Also let your account on the host log in to this computer
         ///
-        /// The host uses its own key, which is created there if it has none. A
-        /// new key has no passphrase.
+        /// The host uses its own key, which is created there if it has none. In a
+        /// terminal, you are asked for the file name and the passphrase of a new key.
         #[arg(long)]
         both_ways: bool,
+        #[command(flatten)]
+        remote: RemoteKey,
         /// Port of the server, if not the one in the configuration
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         port: Option<u16>,
@@ -179,6 +182,35 @@ pub enum Host {
         #[arg(long, hide = true)]
         wait: bool,
     },
+}
+
+/// The key of a host that may log in here.
+#[derive(Debug, Args)]
+pub struct RemoteKey {
+    /// File name of the key on the host, in ~/.ssh there
+    ///
+    /// If there is no such key, it is created. Without this option, a key that the
+    /// host has already is used.
+    #[arg(long = "remote-name", value_name = "NAME", requires = "both_ways", value_parser = new_name)]
+    name: Option<String>,
+    /// Read the passphrase for a new key on the host from the first line of a file
+    #[arg(
+        long = "remote-passphrase-file",
+        value_name = "FILE",
+        requires = "both_ways"
+    )]
+    passphrase_file: Option<PathBuf>,
+    /// Create the key on the host without a passphrase
+    #[arg(
+        long = "remote-no-passphrase",
+        requires = "both_ways",
+        conflicts_with = "passphrase_file"
+    )]
+    no_passphrase: bool,
+}
+
+fn new_name(text: &str) -> Result<String, store::StoreError> {
+    store::check_new_name(text).map(|()| text.to_owned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -740,13 +772,14 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
             host,
             key,
             both_ways,
+            remote,
             port,
             wait,
         } => {
             let client = client.with_port(*port);
             let key = keys.get(key)?;
             warn_about(&key.name, ssh_keys::warnings(&key), cx);
-            let result = deploy(&client, host, &key, *both_ways, cx);
+            let result = deploy(&client, host, &key, both_ways.then_some(remote), cx);
             if let Err(error) = &result
                 && *wait
             {
@@ -770,10 +803,11 @@ fn deploy(
     client: &Client,
     host: &str,
     key: &KeyEntry,
-    both_ways: bool,
+    both_ways: Option<&RemoteKey>,
     cx: &Context,
 ) -> Result<bool> {
-    if both_ways {
+    let passphrase = both_ways.map(RemoteKey::passphrase).transpose()?.flatten();
+    if both_ways.is_some() {
         // Asked first, so that nothing has changed anywhere if the answer is no.
         cx.confirm(&format!(
             "Whoever controls your account on {host} will be able to log in to this computer as \
@@ -787,9 +821,10 @@ fn deploy(
     }
     cx.message("Logged in. Installing the key…");
     let mut is_complete = install(&login, host, key, cx)?;
-    if both_ways {
+    if let Some(remote) = both_ways {
         cx.message(&format!("Looking for the key of {}…", printable(host)));
-        is_complete &= let_in(&login, host, cx)?;
+        let key = key_of_host(&login, host, remote, passphrase, cx)?;
+        is_complete &= let_in(&key, host, cx)?;
     }
     Ok(is_complete)
 }
@@ -834,15 +869,107 @@ fn user_name(cx: &Context) -> String {
     })
 }
 
-/// Allows the account on a host to log in to this computer. Returns false if the
-/// user has to do it instead.
-fn let_in(login: &Login, host: &str, cx: &Context) -> Result<bool> {
-    let algorithm = new_keys::ssh(&Settings::load(&cx.paths)?.defaults).algorithm;
-    let ours = KeyStore::new(cx.paths.ssh()).list()?;
-    let key = login.offered_key(algorithm, &ours)?;
-    if key.is_new {
-        cx.message(&format!("Created a key without a passphrase on {host}."));
+impl RemoteKey {
+    /// The passphrase from the file, if the user named one.
+    fn passphrase(&self) -> Result<Option<SecretString>> {
+        let Some(file) = &self.passphrase_file else {
+            return Ok(None);
+        };
+        let without = "; use --remote-no-passphrase for an unprotected key";
+        passphrase::not_empty(passphrase::read_file(file)?, without).map(Some)
     }
+}
+
+/// Finds the key of the account on a host, or creates one. In a terminal, the user is
+/// asked for what the options do not say.
+fn key_of_host(
+    login: &Login,
+    host: &str,
+    remote: &RemoteKey,
+    mut passphrase: Option<SecretString>,
+    cx: &Context,
+) -> Result<HostKey> {
+    let can_ask = !cx.batch && std::io::stdin().is_terminal();
+    let host = &printable(host);
+    let ours = KeyStore::new(cx.paths.ssh()).list()?;
+    let mut wanted = Wanted {
+        name: remote.name.as_deref(),
+        algorithm: new_keys::ssh(&Settings::load(&cx.paths)?.defaults).algorithm,
+        our_keys: &ours,
+    };
+    let mut found = login.find_key(&wanted)?;
+    let chosen;
+    if found.is_none() && wanted.name.is_none() && can_ask {
+        cx.message(&format!("{host} has no key yet, so one is created there."));
+        (chosen, found) = ask_remote_name(login, host, &wanted, cx)?;
+        wanted.name = chosen.as_deref();
+    }
+    if let Some(key) = found {
+        cx.message(&format!(
+            "{host} has the key ~/.ssh/{} already. It is used as it is, with the passphrase \
+             that it has. For another one, use --both-ways with --remote-name.",
+            key.name
+        ));
+        return Ok(key);
+    }
+    if passphrase.is_none() && !remote.no_passphrase && can_ask {
+        passphrase = passphrase::ask_optional(&format!("the new key on {host}"))?;
+    }
+    cx.message(&format!("Creating a key on {host}…"));
+    let key = login.create_key(&wanted, passphrase.as_ref())?;
+    let protection = if passphrase.is_some() {
+        "with the passphrase"
+    } else {
+        "without a passphrase"
+    };
+    cx.message(&format!(
+        "Created the key ~/.ssh/{} on {host}, {protection}.",
+        key.name
+    ));
+    if !key.has_usual_name() {
+        cx.message(&format!(
+            "OpenSSH on {host} does not try this key by itself. Use it there with ssh -i \
+             '~/.ssh/{0}', or add this line to ~/.ssh/config there: IdentityFile \"~/.ssh/{0}\"",
+            key.name
+        ));
+    }
+    Ok(key)
+}
+
+/// Asks for the file name of a new key on a host. Returns none for the usual one, and
+/// the key if there is one with that name.
+fn ask_remote_name(
+    login: &Login,
+    host: &str,
+    wanted: &Wanted<'_>,
+    cx: &Context,
+) -> Result<(Option<String>, Option<HostKey>)> {
+    let usual = way_back::usual_name(wanted.algorithm);
+    loop {
+        let text = super::answer(&format!("File name of the key on {host} [{usual}]: "))?;
+        let name = text.trim();
+        if name.is_empty() || name == usual {
+            return Ok((None, None));
+        }
+        if let Err(error) = store::check_new_name(name) {
+            cx.message(&format!("{error}. Try again."));
+            continue;
+        }
+        let wanted = Wanted {
+            name: Some(name),
+            ..*wanted
+        };
+        match login.find_key(&wanted) {
+            Ok(found) => return Ok((Some(name.to_owned()), found)),
+            Err(error @ SessionError::Taken(_)) => cx.message(&format!("{error}.")),
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Allows a host to log in to this computer with its key. Returns false if the user has
+/// to do it instead.
+fn let_in(key: &HostKey, host: &str, cx: &Context) -> Result<bool> {
     let fingerprint = &key.fingerprint;
     let list = cx.paths.ssh_authorized_keys();
     let account = Account::here(

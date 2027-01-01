@@ -10,6 +10,7 @@ All changes that users can notice. The format is that of
 
 - `keymanager pgp revoke KEY --prepared` revokes an OpenPGP key without its passphrase,
   with the revocation that was made together with the key.
+- Setting up both ways lets you choose the file name and the passphrase of the key on the host.
 - A note if somebody whom the owner allowed seems to have revoked an OpenPGP key.
 - Packages contain the licences of all libraries and fonts.
 - `keymanager git setup --undo` ends signing in git.
