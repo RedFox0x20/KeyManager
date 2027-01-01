@@ -1,0 +1,38 @@
+name: Own tools
+description: >-
+  Keeps the tools for the tests that the cache of Nix does not have, because compiling
+  them takes minutes. Needs Nix.
+
+runs:
+  using: composite
+  steps:
+    # The name of the folder in the store changes with everything that the tools are made
+    # from, so a kept one is never outdated.
+    - id: tools
+      shell: bash
+      run: |
+        attribute=".#devShells.$(nix eval --raw --impure --expr builtins.currentSystem).default.ownTools"
+        path=$(nix eval --raw "$attribute")
+        {
+          echo "attribute=$attribute"
+          echo "path=$path"
+          echo "name=$(basename "$path")"
+        } >>"$GITHUB_OUTPUT"
+    - id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/own-tools
+        key: ${{ steps.tools.outputs.name }}
+    - shell: bash
+      env:
+        ATTRIBUTE: ${{ steps.tools.outputs.attribute }}
+        TOOLS: ${{ steps.tools.outputs.path }}
+        IS_KEPT: ${{ steps.cache.outputs.cache-hit }}
+      run: |
+        if [ "$IS_KEPT" = true ]; then
+          # Nobody signed them, but only our own runs can write to this cache.
+          nix copy --no-check-sigs --from "file://$HOME/own-tools" "$TOOLS"
+        else
+          nix build --no-link --print-build-logs "$ATTRIBUTE"
+          nix copy --to "file://$HOME/own-tools?compression=zstd" "$TOOLS"
+        fi
