@@ -1,6 +1,7 @@
 //! Warnings about OpenPGP keys with old algorithms.
 
 use crate::messages::{printable, shell_quote};
+use km_core::algorithm::PgpProfile;
 use km_core::outdated::Outdated;
 use km_pgp::info::now;
 use km_pgp::store::KeyEntry;
@@ -9,6 +10,12 @@ use km_pgp::store::KeyEntry;
 pub fn new_key(name: &str) -> String {
     let name = printable(name);
     format!("keymanager pgp generate {}", shell_quote(&name))
+}
+
+/// The same for a key that is post-quantum, whatever new keys usually are.
+pub fn new_post_quantum_key(name: &str) -> String {
+    let algorithm = PgpProfile::default().id();
+    format!("{} --algorithm {algorithm}", new_key(name))
 }
 
 /// Adds the command that replaces the old part.
