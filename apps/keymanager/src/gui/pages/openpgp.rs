@@ -13,10 +13,10 @@ use crate::gui::commands::Intent;
 use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    NewPassphrase, SecretInput, algorithm_label, algorithm_warning, badge, buttons, callout, card,
-    columns, delete_buttons, description, field_width, item_title, labelled, loaded, page_header,
-    primary_button, search_field, secret_text, section_gap, strength_badge, symbol_button,
-    text_field, working,
+    NewPassphrase, SecretInput, algorithm_badges, algorithm_label, algorithm_warning, badge,
+    buttons, callout, card, columns, delete_buttons, description, field_width, item_title,
+    labelled, loaded, page_header, primary_button, search_field, secret_text, section_gap,
+    symbol_button, text_field, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::{other_revocation, printable};
@@ -828,11 +828,9 @@ fn create(ui: &mut Ui, form: &mut CreateForm, places: &Places) -> Action {
         });
         field.response
     });
-    ui.horizontal_wrapped(|ui| {
-        strength_badge(ui, form.profile.strength());
-        description(ui, form.profile.note());
-    });
-    // The note above already says what a post-quantum key needs.
+    let chosen = form.profile;
+    algorithm_badges(ui, chosen.strength(), chosen.brief(), chosen.note());
+    // This already says what a post-quantum key needs.
     let classical = !form.profile.strength().is_quantum_safe();
     if let Some(why) = form.suggested.why(&form.profile).filter(|_| classical) {
         description(ui, why);

@@ -69,6 +69,15 @@ impl Algorithm {
         }
     }
 
+    /// The most important part of [`Self::note`], in a few words.
+    #[must_use]
+    pub const fn brief(self) -> &'static str {
+        match self {
+            Self::Ed25519 => "Works with minisign 0.12 and older",
+            Self::SlhDsa => "Needs minisign 2",
+        }
+    }
+
     /// One sentence that helps the user choose.
     #[must_use]
     pub const fn note(self) -> &'static str {

@@ -14,6 +14,8 @@ All changes that users can notice. The format is that of
 - Window: *Add host* sets up both directions, with the keys for both beside each other.
   The keys are named after the other computer, and you see which lines both computers get. The host
   also gets an entry for this computer in its SSH configuration.
+- Window: where you choose an algorithm, its most important property is in a few words beside its
+  strength.
 - Window: keys are installed on a host without a terminal. The window itself asks for the password
   of the server. On Windows, questions appear in small windows.
 - A note if somebody whom the owner allowed seems to have revoked an OpenPGP key.

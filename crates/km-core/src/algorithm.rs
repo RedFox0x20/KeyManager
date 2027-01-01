@@ -58,7 +58,7 @@ pub struct UnknownAlgorithm {
 macro_rules! catalogue {
     (
         $(#[$meta:meta])* $name:ident {
-            $( $(#[$default:ident])? $variant:ident => $id:literal, $label:literal, $strength:ident, $note:literal; )+
+            $( $(#[$default:ident])? $variant:ident => $id:literal, $label:literal, $strength:ident, $brief:literal, $note:literal; )+
         }
     ) => {
         $(#[$meta])*
@@ -84,6 +84,11 @@ macro_rules! catalogue {
             /// Resistance to quantum computers.
             pub const fn strength(self) -> Strength {
                 match self { $( Self::$variant => Strength::$strength, )+ }
+            }
+
+            /// The most important part of [`Self::note`], in a few words.
+            pub const fn brief(self) -> &'static str {
+                match self { $( Self::$variant => $brief, )+ }
             }
 
             /// One sentence that helps the user choose.
@@ -114,15 +119,15 @@ macro_rules! catalogue {
 catalogue! {
     /// Algorithms for SSH keys.
     SshAlgorithm {
-        #[default] MlDsa44Ed25519 => "mldsa44-ed25519", "ML-DSA-44 + Ed25519", Hybrid,
+        #[default] MlDsa44Ed25519 => "mldsa44-ed25519", "ML-DSA-44 + Ed25519", Hybrid, "Needs OpenSSH 10.6 or newer",
             "Needs OpenSSH 10.6 or a compatible implementation on both ends.";
-        Ed25519 => "ed25519", "Ed25519", Classical,
+        Ed25519 => "ed25519", "Ed25519", Classical, "Accepted almost everywhere",
             "Small, fast and accepted almost everywhere.";
-        EcdsaP256 => "ecdsa-p256", "ECDSA P-256", Classical,
+        EcdsaP256 => "ecdsa-p256", "ECDSA P-256", Classical, "NIST curve",
             "For systems that require NIST curves.";
-        EcdsaP384 => "ecdsa-p384", "ECDSA P-384", Classical,
+        EcdsaP384 => "ecdsa-p384", "ECDSA P-384", Classical, "NIST curve, higher security",
             "For systems that require NIST curves at a higher security level.";
-        Rsa4096 => "rsa4096", "RSA 4096", Classical,
+        Rsa4096 => "rsa4096", "RSA 4096", Classical, "For old systems",
             "For old systems that accept nothing else.";
     }
 }
@@ -130,13 +135,13 @@ catalogue! {
 catalogue! {
     /// Sets of algorithms for OpenPGP keys.
     PgpProfile {
-        #[default] MlDsa65MlKem768 => "mldsa65-mlkem768", "ML-DSA-65 + Ed25519, ML-KEM-768 + X25519", Hybrid,
+        #[default] MlDsa65MlKem768 => "mldsa65-mlkem768", "ML-DSA-65 + Ed25519, ML-KEM-768 + X25519", Hybrid, "Not for GnuPG 2.4",
             "RFC 9980 key. GnuPG 2.4 cannot use it.";
-        MlDsa87MlKem1024 => "mldsa87-mlkem1024", "ML-DSA-87 + Ed448, ML-KEM-1024 + X448", Hybrid,
+        MlDsa87MlKem1024 => "mldsa87-mlkem1024", "ML-DSA-87 + Ed448, ML-KEM-1024 + X448", Hybrid, "Higher security, not for GnuPG 2.4",
             "RFC 9980 key at a higher security level, with larger signatures. GnuPG 2.4 cannot use it.";
-        SlhDsa128MlKem768 => "slhdsa128-mlkem768", "SLH-DSA-128s, ML-KEM-768 + X25519", Hybrid,
+        SlhDsa128MlKem768 => "slhdsa128-mlkem768", "SLH-DSA-128s, ML-KEM-768 + X25519", Hybrid, "Slow and large, not for GnuPG 2.4",
             "Signatures rely only on hash functions. Signing is slow and signatures are large. GnuPG 2.4 cannot use it.";
-        GnupgCompatible => "gnupg-compatible", "Ed25519 + X25519 (GnuPG compatible)", Classical,
+        GnupgCompatible => "gnupg-compatible", "Ed25519 + X25519 (GnuPG compatible)", Classical, "Works with GnuPG",
             "Works with GnuPG and other existing OpenPGP software.";
     }
 }
@@ -144,19 +149,19 @@ catalogue! {
 catalogue! {
     /// Algorithms for X.509 certificate keys.
     CertAlgorithm {
-        #[default] MlDsa65 => "mldsa65", "ML-DSA-65", PostQuantum,
+        #[default] MlDsa65 => "mldsa65", "ML-DSA-65", PostQuantum, "For private authorities",
             "For private certificate authorities. Software needs ML-DSA support to verify it.";
-        MlDsa44 => "mldsa44", "ML-DSA-44", PostQuantum,
+        MlDsa44 => "mldsa44", "ML-DSA-44", PostQuantum, "Smaller, lower security",
             "Smaller than ML-DSA-65, at a lower security level.";
-        MlDsa87 => "mldsa87", "ML-DSA-87", PostQuantum,
+        MlDsa87 => "mldsa87", "ML-DSA-87", PostQuantum, "Highest security, largest",
             "Highest security level, with the largest certificates.";
-        EcdsaP256 => "ecdsa-p256", "ECDSA P-256", Classical,
+        EcdsaP256 => "ecdsa-p256", "ECDSA P-256", Classical, "Accepted by all browsers",
             "Accepted by all browsers and public certificate authorities.";
-        EcdsaP384 => "ecdsa-p384", "ECDSA P-384", Classical,
+        EcdsaP384 => "ecdsa-p384", "ECDSA P-384", Classical, "Widely accepted, higher security",
             "Widely accepted, at a higher security level than P-256.";
-        MlKem768 => "ml-kem-768", "ML-KEM-768", PostQuantum,
+        MlKem768 => "ml-kem-768", "ML-KEM-768", PostQuantum, "Only for encryption",
             "Only for receiving encrypted email and files, with a certificate from your own authority.";
-        MlKem1024 => "ml-kem-1024", "ML-KEM-1024", PostQuantum,
+        MlKem1024 => "ml-kem-1024", "ML-KEM-1024", PostQuantum, "Only for encryption, highest security",
             "Like ML-KEM-768, at the highest security level.";
     }
 }

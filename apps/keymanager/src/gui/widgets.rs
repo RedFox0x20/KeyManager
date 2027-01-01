@@ -339,6 +339,15 @@ pub fn strength_badge(ui: &mut Ui, strength: Strength) -> Response {
     badge(ui, strength.into(), strength.label()).on_hover_text(explain_strength(strength))
 }
 
+/// Shows the same, and in a few words what else matters about an algorithm.
+/// The pointer shows the whole `note`.
+pub fn algorithm_badges(ui: &mut Ui, strength: Strength, brief: &str, note: &str) {
+    ui.horizontal_wrapped(|ui| {
+        strength_badge(ui, strength);
+        badge(ui, Tone::Neutral, brief).on_hover_text(note);
+    });
+}
+
 /// What is typed in the field for a secret.
 type Secret = Mutex<Zeroizing<String>>;
 

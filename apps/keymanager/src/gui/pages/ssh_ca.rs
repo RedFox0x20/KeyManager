@@ -12,10 +12,10 @@ use crate::gui::commands::{Intent, Request as Started};
 use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    NewPassphrase, SecretInput, algorithm_label, algorithm_warning, buttons, callout, card,
-    columns, delete_buttons, description, field_width, form_dialog, item_title, labelled, loaded,
-    page_header, primary_button, search_field, section_gap, strength_badge, symbol_button,
-    text_field, working,
+    NewPassphrase, SecretInput, algorithm_badges, algorithm_label, algorithm_warning, buttons,
+    callout, card, columns, delete_buttons, description, field_width, form_dialog, item_title,
+    labelled, loaded, page_header, primary_button, search_field, section_gap, strength_badge,
+    symbol_button, text_field, working,
 };
 use crate::gui::worker::Task;
 use crate::health::ends_soon;
@@ -927,15 +927,17 @@ fn create(
             })
             .response
     });
-    ui.horizontal_wrapped(|ui| {
-        strength_badge(ui, algorithm.strength());
-        description(ui, algorithm.note());
-        if algorithm.strength().is_quantum_safe() {
-            description(ui, new_keys::POST_QUANTUM_AUTHORITY);
-        } else if let Some(why) = suggested.why(algorithm) {
-            description(ui, why);
-        }
-    });
+    algorithm_badges(
+        ui,
+        algorithm.strength(),
+        algorithm.brief(),
+        algorithm.note(),
+    );
+    if algorithm.strength().is_quantum_safe() {
+        description(ui, new_keys::POST_QUANTUM_AUTHORITY);
+    } else if let Some(why) = suggested.why(algorithm) {
+        description(ui, why);
+    }
     algorithm_warning(ui, new_keys::ssh_authority_warning(*algorithm));
     passphrase.show(ui);
     let problem = if name.is_empty() {

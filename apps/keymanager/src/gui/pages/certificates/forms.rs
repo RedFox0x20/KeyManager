@@ -10,8 +10,8 @@ use crate::gui::dialogs::Action;
 use crate::gui::pages::{Shared, parts};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    NewPassphrase, SecretInput, buttons, callout, columns, delete_buttons, description,
-    field_width, item_title, labelled, section_gap, strength_badge, text_field, working,
+    NewPassphrase, SecretInput, algorithm_badges, buttons, callout, columns, delete_buttons,
+    description, field_width, item_title, labelled, section_gap, text_field, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::{printable, write_file};
@@ -460,10 +460,7 @@ pub fn choose_algorithm(ui: &mut Ui, chosen: &mut CertAlgorithm, choices: &[Cert
             })
             .response
     });
-    ui.horizontal_wrapped(|ui| {
-        strength_badge(ui, chosen.strength());
-        description(ui, chosen.note());
-    });
+    algorithm_badges(ui, chosen.strength(), chosen.brief(), chosen.note());
 }
 
 /// The kinds of keys that are possible. `issued_for` tells what a certificate from an

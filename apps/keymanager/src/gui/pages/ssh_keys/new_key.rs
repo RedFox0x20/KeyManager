@@ -2,7 +2,7 @@
 
 use crate::activity::record;
 use crate::gui::widgets::{
-    NewPassphrase, algorithm_label, algorithm_warning, description, labelled, strength_badge,
+    NewPassphrase, algorithm_badges, algorithm_label, algorithm_warning, description, labelled,
     text_field,
 };
 use crate::new_keys::{self, Choice};
@@ -110,27 +110,22 @@ impl NewKey {
     }
 
     fn algorithm_field(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            labelled(ui, "Algorithm", |ui| {
-                ui.horizontal(|ui| {
-                    let choice = ComboBox::from_id_salt("ssh-algorithm")
-                        .selected_text(self.algorithm.label())
-                        .width(220.0)
-                        .show_ui(ui, |ui| {
-                            for algorithm in SshAlgorithm::ALL {
-                                let warning = new_keys::ssh_warning(*algorithm);
-                                let label = algorithm_label(algorithm.label(), warning);
-                                ui.selectable_value(&mut self.algorithm, *algorithm, label);
-                            }
-                        });
-                    strength_badge(ui, self.algorithm.strength());
-                    choice.response
+        labelled(ui, "Algorithm", |ui| {
+            ComboBox::from_id_salt("ssh-algorithm")
+                .selected_text(self.algorithm.label())
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    for algorithm in SshAlgorithm::ALL {
+                        let warning = new_keys::ssh_warning(*algorithm);
+                        let label = algorithm_label(algorithm.label(), warning);
+                        ui.selectable_value(&mut self.algorithm, *algorithm, label);
+                    }
                 })
-                .inner
-            });
+                .response
         });
-        description(ui, self.algorithm.note());
-        // The note above already says what a post-quantum key needs.
+        let chosen = self.algorithm;
+        algorithm_badges(ui, chosen.strength(), chosen.brief(), chosen.note());
+        // This already says what a post-quantum key needs.
         let classical = !self.algorithm.strength().is_quantum_safe();
         if let Some(why) = self.suggested.why(&self.algorithm).filter(|_| classical) {
             description(ui, why);

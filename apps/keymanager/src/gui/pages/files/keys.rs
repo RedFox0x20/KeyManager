@@ -10,8 +10,8 @@ use crate::gui::pages::parts::{
 };
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    NewPassphrase, SecretInput, badge, buttons, callout, card, delete_buttons, description,
-    item_title, labelled, strength_badge, symbol_button, text_field, working,
+    NewPassphrase, SecretInput, algorithm_badges, badge, buttons, callout, card, delete_buttons,
+    description, item_title, labelled, strength_badge, symbol_button, text_field, working,
 };
 use crate::gui::worker::Task;
 use anyhow::{Context as _, Result, ensure};
@@ -211,6 +211,13 @@ impl Algorithm {
         match self {
             Self::Age(algorithm) => algorithm.strength(),
             Self::Minisign(algorithm) => algorithm.strength(),
+        }
+    }
+
+    const fn brief(self) -> &'static str {
+        match self {
+            Self::Age(algorithm) => algorithm.brief(),
+            Self::Minisign(algorithm) => algorithm.brief(),
         }
     }
 
@@ -472,20 +479,21 @@ fn create(
     ui.heading(format!("New {} key", kind.label()));
     text_field(ui, "Name", name, "For example work");
     labelled(ui, "Algorithm", |ui| {
-        let row = ui.horizontal(|ui| {
-            let field = ComboBox::from_id_salt("algorithm");
-            let field = field.selected_text(algorithm.label()).width(220.0);
-            let field = field.show_ui(ui, |ui| {
-                for choice in kind.algorithms() {
-                    ui.selectable_value(algorithm, choice, choice.label());
-                }
-            });
-            strength_badge(ui, algorithm.strength());
-            field.response
+        let field = ComboBox::from_id_salt("algorithm");
+        let field = field.selected_text(algorithm.label()).width(220.0);
+        let field = field.show_ui(ui, |ui| {
+            for choice in kind.algorithms() {
+                ui.selectable_value(algorithm, choice, choice.label());
+            }
         });
-        row.inner
+        field.response
     });
-    description(ui, algorithm.note());
+    algorithm_badges(
+        ui,
+        algorithm.strength(),
+        algorithm.brief(),
+        algorithm.note(),
+    );
     passphrase.show(ui);
     let problem = match check_name(name) {
         Err(_) if name.is_empty() => Some("Enter a name.".to_owned()),

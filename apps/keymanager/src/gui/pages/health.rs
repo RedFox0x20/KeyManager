@@ -7,9 +7,9 @@ use crate::gui::commands::Intent;
 use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::{Tone, tone_colors};
 use crate::gui::widgets::{
-    NewPassphrase, algorithm_label, algorithm_warning, buttons, callout, came_back, card,
-    description, field_width, item_title, labelled, loaded, page_header, primary_button,
-    section_gap, strength_badge, text_field, working,
+    NewPassphrase, algorithm_badges, algorithm_label, algorithm_warning, buttons, callout,
+    came_back, card, description, field_width, item_title, labelled, loaded, page_header,
+    primary_button, section_gap, text_field, working,
 };
 use crate::gui::worker::{Latest, Task, Work};
 use crate::health::{ALL_GOOD, Area, Finding, Severity, check};
@@ -537,27 +537,24 @@ impl Form {
         text_field(ui, "Name of the new key", &mut self.name, "");
         let before = self.algorithm;
         labelled(ui, "Algorithm", |ui| {
-            ui.horizontal(|ui| {
-                let shown = ComboBox::from_id_salt("rotate-algorithm")
-                    .selected_text(self.algorithm.label())
-                    .width(220.0)
-                    .show_ui(ui, |ui| {
-                        for algorithm in SshAlgorithm::ALL {
-                            let warning = new_keys::ssh_warning(*algorithm);
-                            let label = algorithm_label(algorithm.label(), warning);
-                            ui.selectable_value(&mut self.algorithm, *algorithm, label);
-                        }
-                    });
-                strength_badge(ui, self.algorithm.strength());
-                shown.response
-            })
-            .inner
+            ComboBox::from_id_salt("rotate-algorithm")
+                .selected_text(self.algorithm.label())
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    for algorithm in SshAlgorithm::ALL {
+                        let warning = new_keys::ssh_warning(*algorithm);
+                        let label = algorithm_label(algorithm.label(), warning);
+                        ui.selectable_value(&mut self.algorithm, *algorithm, label);
+                    }
+                })
+                .response
         });
         // The name follows, unless the user chose another one.
         if before != self.algorithm && self.name == free_name(before, &state.keys) {
             self.name = free_name(self.algorithm, &state.keys);
         }
-        description(ui, self.algorithm.note());
+        let chosen = self.algorithm;
+        algorithm_badges(ui, chosen.strength(), chosen.brief(), chosen.note());
         algorithm_warning(ui, new_keys::ssh_warning(self.algorithm));
         self.passphrase.show(ui);
     }
