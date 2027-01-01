@@ -787,7 +787,7 @@ impl Backup {
             self.printing = Some(Task::action(ui.ctx(), move || {
                 let note = print_key(&paths, &key, &file, replace)
                     .with_context(|| format!("cannot make {}", file.display()))?;
-                let note = note.map(|note| format!(" {note}")).unwrap_or_default();
+                let note = note.map_or_default(|note| format!(" {note}"));
                 Ok(format!("Wrote {}. {PAPER_HINT}{note}", file.display()))
             }));
         }

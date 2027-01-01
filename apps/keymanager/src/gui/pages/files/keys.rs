@@ -280,9 +280,7 @@ impl Keys {
     /// Asks for the name of a key to import.
     pub fn import(&mut self, path: Option<&Path>) {
         let mut file = FileField::default();
-        file.path = path
-            .map(|path| path.display().to_string())
-            .unwrap_or_default();
+        file.path = path.map_or_default(|path| path.display().to_string());
         self.dialogs.open(Dialog::Import {
             name: String::new(),
             file,

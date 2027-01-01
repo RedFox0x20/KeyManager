@@ -231,7 +231,7 @@ impl Merge {
     /// Leaves out what the user distrusts, here or in the backup.
     fn trusted(&self, sides: &Sides<'_>) -> Result<Decision, BackupError> {
         let read = |data: &[u8]| read_authorities(data).unwrap_or_default();
-        let mut refused = sides.saved(DISTRUSTED).map(read).unwrap_or_default();
+        let mut refused = sides.saved(DISTRUSTED).map_or_default(read);
         if let Some(here) = sides.here(DISTRUSTED)? {
             refused.extend(read(&here));
         }

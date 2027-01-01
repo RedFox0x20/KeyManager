@@ -29,7 +29,7 @@ fn login(session: &[u8], user: &str, host_key: Option<&[u8]>) -> Vec<u8> {
         encode(&[user.as_bytes(), b"ssh-connection", method.as_bytes()]),
         vec![1],
         encode(&[b"ssh-ed25519", b"key"]),
-        host_key.map(|key| encode(&[key])).unwrap_or_default(),
+        host_key.map_or_default(|key| encode(&[key])),
     ]
     .concat()
 }

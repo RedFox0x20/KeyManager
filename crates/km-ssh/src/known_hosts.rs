@@ -127,7 +127,7 @@ fn parse_settings(settings: &str) -> Option<KnownHost> {
         let mut lines = settings.lines();
         lines.find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
     };
-    let files = |name| get(name).map(existing_files).unwrap_or_default();
+    let files = |name| get(name).map_or_default(existing_files);
     let name = match (get("hostkeyalias"), get("port")?) {
         (Some(alias), _) => alias.to_owned(),
         (None, USUAL_PORT) => get("hostname")?.to_owned(),

@@ -602,8 +602,7 @@ fn history(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) {
 
 fn file_name(path: &Path) -> String {
     path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
+        .map_or_default(|name| name.to_string_lossy().into_owned())
 }
 
 /// Shows what would change, and saves on confirmation.

@@ -500,8 +500,7 @@ impl Certificates {
                 .checked
                 .as_mut()
                 .filter(|checked| checked.name == stored.entry.name)
-                .map(|checked| checked.weak.take())
-                .unwrap_or_default();
+                .map_or_default(|checked| checked.weak.take());
             self.checked = Some(Checked::start(&ctx, stored, places, accepted));
             // The result is too long for a card.
             self.to_open = (place == Place::Card).then(|| stored.entry.name.clone());

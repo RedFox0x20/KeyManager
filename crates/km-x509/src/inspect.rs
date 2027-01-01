@@ -473,8 +473,7 @@ pub fn request(der: &[u8]) -> Result<RequestInfo, CertError> {
     let info = &request.certification_request_info;
     let found = request
         .requested_extensions()
-        .map(Extensions::read)
-        .unwrap_or_default();
+        .map_or_default(Extensions::read);
     Ok(RequestInfo {
         subject: info.subject.to_string(),
         common_name: common_name(&info.subject),

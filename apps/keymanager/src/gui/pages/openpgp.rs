@@ -587,8 +587,7 @@ fn subkeys(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
         let mut parts = key.on_card.iter();
         let place = parts
             .find(|part| part.fingerprint == subkey.fingerprint)
-            .map(|part| format!(", on the card {}", part.card_name()))
-            .unwrap_or_default();
+            .map_or_default(|part| format!(", on the card {}", part.card_name()));
         let text = format!("{}, created {created}{state}{place}", subkey.algorithm);
         (title, text)
     });

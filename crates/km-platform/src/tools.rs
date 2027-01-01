@@ -183,8 +183,7 @@ fn key_types(output: &str) -> Vec<String> {
 fn authority_algorithms(output: &str) -> Vec<String> {
     let mut lines = output.lines();
     let list = lines.find_map(|line| line.trim().strip_prefix("casignaturealgorithms "));
-    list.map(|list| list.split(',').map(str::to_owned).collect())
-        .unwrap_or_default()
+    list.map_or_default(|list| list.split(',').map(str::to_owned).collect())
 }
 
 /// What the installed GnuPG can do.

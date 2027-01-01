@@ -316,7 +316,7 @@ fn details(card: &CardInfo, stored: &[KeyEntry]) -> String {
             let _ = writeln!(text, "{title:<15}empty");
             continue;
         };
-        let created = slot.created.map(dates::format).unwrap_or_default();
+        let created = slot.created.map_or_default(dates::format);
         let _ = writeln!(text, "{title:<15}{part}");
         let _ = writeln!(text, "               {}, created {created}", slot.algorithm);
         if let Some(touch) = slot.touch {

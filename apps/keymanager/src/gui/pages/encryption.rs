@@ -359,7 +359,7 @@ fn choose_key(ui: &mut Ui, entries: &[Candidate], chosen: &mut usize) {
     };
     labelled(ui, "Decrypt with", |ui| {
         let field = egui::ComboBox::from_id_salt("decryption-key")
-            .selected_text(entries.get(*chosen).map(label).unwrap_or_default());
+            .selected_text(entries.get(*chosen).map_or_default(label));
         let field = field.width(field_width(ui)).truncate();
         let field = field.show_ui(ui, |ui| {
             for (index, entry) in entries.iter().enumerate() {

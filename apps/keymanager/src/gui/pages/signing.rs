@@ -213,7 +213,7 @@ fn outdated(keys: &Keys, signer: &SignerField) -> Vec<Outdated> {
         return Vec::new();
     };
     let key = keys.pgp.iter().find(|key| key.info.fingerprint == *id);
-    key.map(outdated_pgp::of_key).unwrap_or_default()
+    key.map_or_default(outdated_pgp::of_key)
 }
 
 impl Signing {

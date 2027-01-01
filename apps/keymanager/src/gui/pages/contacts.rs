@@ -300,9 +300,7 @@ impl Dialog {
     /// Asks for keys, of the person with this name if there is one.
     fn import(name: Option<String>, path: Option<&Path>) -> Self {
         let mut file = FileField::default();
-        file.path = path
-            .map(|path| path.display().to_string())
-            .unwrap_or_default();
+        file.path = path.map_or_default(|path| path.display().to_string());
         Self::Import {
             name,
             file,

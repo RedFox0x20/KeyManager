@@ -247,10 +247,7 @@ pub fn list_parts(info: &RevocationListInfo) -> Vec<(&'static str, String)> {
         ("Issuer", info.issuer.clone()),
         ("Number", info.number.clone().unwrap_or_default()),
         ("Made on", dates::format(info.this_update)),
-        (
-            "Next one",
-            info.next_update.map(dates::format).unwrap_or_default(),
-        ),
+        ("Next one", info.next_update.map_or_default(dates::format)),
         ("Signature", algorithm(&info.signature)),
         ("Revoked", info.revoked.len().to_string()),
     ]

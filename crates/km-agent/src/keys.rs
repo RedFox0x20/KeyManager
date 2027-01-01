@@ -382,7 +382,7 @@ impl Held {
             held.opens = opens.filter(|part| on_card.contains(part)).collect();
             keys.push(held);
         }
-        let here = secret.as_ref().map(usable_login_keys).unwrap_or_default();
+        let here = secret.as_ref().map_or_default(usable_login_keys);
         for login in login_keys(&public) {
             let source = match card_of(&login.part) {
                 Some(card) if has_cards => Source::Card(card),

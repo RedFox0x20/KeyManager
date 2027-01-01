@@ -667,12 +667,8 @@ fn list_hosts(cx: &Context) -> Result<()> {
     }
     let text = lines(&rows, |text, row| {
         let name = row.host_name.as_deref().unwrap_or(&row.host);
-        let user = row
-            .user
-            .as_deref()
-            .map(|u| format!("{u}@"))
-            .unwrap_or_default();
-        let port = row.port.map(|p| format!(":{p}")).unwrap_or_default();
+        let user = row.user.as_deref().map_or_default(|u| format!("{u}@"));
+        let port = row.port.map_or_default(|p| format!(":{p}"));
         writeln!(text, "{:<24} {user}{name}{port}", row.host)
     });
     cx.out.print(&rows, &text)

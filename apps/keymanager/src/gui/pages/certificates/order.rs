@@ -617,7 +617,7 @@ impl Order {
             if ui.button("Cancel").clicked() {
                 progress = Progress::Closed;
             }
-            let host = host.as_ref().map(Server::host).unwrap_or_default();
+            let host = host.as_ref().map_or_default(Server::host);
             let label = match &self.purpose {
                 Purpose::New(_) if host.is_empty() => "Contact the server".to_owned(),
                 Purpose::New(_) => format!("Contact {}", printable(host)),

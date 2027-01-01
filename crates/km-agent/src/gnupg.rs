@@ -1043,7 +1043,7 @@ impl Service {
             Err(Broken { passed, problem }) => {
                 let address = passed[0].as_ref().and_then(|main| main.local_addr().ok());
                 let path = address.as_ref().and_then(|address| address.as_pathname());
-                status.socket = path.map(Path::to_owned).unwrap_or_default();
+                status.socket = path.map_or_default(Path::to_owned);
                 let [main, extra] = passed;
                 service.refusing = [refuse(main, &problem), refuse(extra, NO_SERVICE)];
                 status.problem = Some(problem);

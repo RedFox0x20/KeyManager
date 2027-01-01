@@ -102,9 +102,7 @@ impl Timestamps {
             return;
         }
         self.timestamp.path = path.display().to_string();
-        self.file.path = without_extension(path)
-            .map(|file| file.display().to_string())
-            .unwrap_or_default();
+        self.file.path = without_extension(path).map_or_default(|file| file.display().to_string());
     }
 
     /// Whether the fields are still as for the last result.

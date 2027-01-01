@@ -1570,7 +1570,7 @@ impl Session<'_> {
             });
         }
         let text = lines(&rows, |text, row| {
-            let error = row.error.as_deref().map(printable).unwrap_or_default();
+            let error = row.error.as_deref().map_or_default(printable);
             writeln!(text, "{:<24} {:<8} {error}", row.name, row.outcome)
         });
         self.cx.out.print(&rows, &text)?;
