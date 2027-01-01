@@ -166,7 +166,8 @@ impl Agent {
         let thread = std::thread::spawn(move || {
             server::run(setup, || sender.send(()).unwrap()).unwrap();
         });
-        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        // It waits for the disk, which can take long while that is busy.
+        ready.recv_timeout(Duration::from_secs(60)).unwrap();
         Self {
             sandbox,
             user,
@@ -699,7 +700,8 @@ fn agent_of_gnupg_is_not_pushed_aside() {
     let thread = std::thread::spawn(move || {
         server::run(setup, || sender.send(()).unwrap()).unwrap();
     });
-    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    // It waits for the disk, which can take long while that is busy.
+    ready.recv_timeout(Duration::from_secs(60)).unwrap();
     let mut second = Client::connect(&socket).unwrap();
     let status = second.status().unwrap().gnupg.unwrap();
     assert!(status.problem.is_some(), "{status:?}");
