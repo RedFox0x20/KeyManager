@@ -52,6 +52,7 @@ All changes that users can notice. The format is that of
 
 ### Changed
 
+- Building the program needs Rust 1.100 or newer.
 - **Breaking:** commands and options have the same form everywhere:
 
   | Before | Now |

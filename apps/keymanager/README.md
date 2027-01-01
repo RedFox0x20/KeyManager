@@ -14,7 +14,7 @@ already have. New keys use post-quantum algorithms if your other programs suppor
     cargo install --locked keymanager
     cargo install --locked keymanager --no-default-features   # only the command line
 
-This needs Rust 1.95 or newer, a C compiler and, on Linux, `pkg-config` and the header files of
+This needs Rust 1.100 or newer, a C compiler and, on Linux, `pkg-config` and the header files of
 PC/SC, for example `libpcsclite-dev`. It also installs `km-gpg` and `km-gpgsm`, which git uses to
 sign.
 

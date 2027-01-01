@@ -18,7 +18,7 @@ and what was not.
     nix run .              # graphical interface
     nix run . -- --help    # command line
 
-Without Nix, use `cargo run --release`. This needs Rust 1.95 or newer, a C compiler and, on
+Without Nix, use `cargo run --release`. This needs Rust 1.100 or newer, a C compiler and, on
 Linux, `pkg-config` and the header files of PC/SC, for example `libpcsclite-dev`. On a server,
 build with `--no-default-features` for a program without the graphical interface. The Nix flake does
 not support Macs with an Intel processor.
