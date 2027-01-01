@@ -95,6 +95,8 @@ All changes that users can notice. The format is that of
 
 ### Fixed
 
+- For keys that are not post-quantum, `keymanager keys health` names commands that create a
+  post-quantum key, also if new keys are usually classical here.
 - Messages for several people open with a key in GnuPG, also if it is not the first one.
 - Archives made by `git archive` unpack.
 - An OpenPGP primary key that only certifies no longer counts as a signing key.

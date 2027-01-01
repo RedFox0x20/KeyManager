@@ -10,6 +10,9 @@ about to expire. It looks at your SSH keys and authorities, OpenPGP keys, also t
 certificates, and keys for age and minisign. For most problems, it names the command that solves
 them. `--fix` corrects file permissions and missing public key files, nothing else.
 
+If a key is not post-quantum, the command creates one that is. Older programs cannot use the new
+key, so read what it needs before you replace the old one.
+
 It also mentions files that were left behind when a program was stopped. Such a file can be the
 only copy of a key, so it is never deleted by itself. Delete it if all your keys are here and work.
 

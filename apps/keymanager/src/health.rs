@@ -5,10 +5,10 @@ use crate::dates;
 use crate::files::{age_keys, minisign_keys};
 use crate::messages::printable;
 use crate::ssh_keys::{convert_command, word};
-use crate::{outdated_pgp, through_gnupg};
+use crate::{new_keys, outdated_pgp, through_gnupg};
 use anyhow::Result;
 use km_core::activity::Log;
-use km_core::algorithm::Strength;
+use km_core::algorithm::{SshAlgorithm, Strength};
 use km_core::outdated::{Outdated, Urgency};
 use km_files::minisign::Algorithm;
 use km_files::{Damaged, PrivatePart as FileKey};
@@ -174,6 +174,27 @@ impl From<&str> for Solution {
     }
 }
 
+/// How to replace an SSH key or an authority.
+struct Replace {
+    /// Any current algorithm will do.
+    weak: Solution,
+    /// Names the algorithm, since the usual one can be classical as well.
+    classical: Solution,
+}
+
+impl Replace {
+    fn new(text: &str, needs: &str, command: &str) -> Self {
+        let algorithm = SshAlgorithm::default().id();
+        Self {
+            weak: Solution::command(text, command),
+            classical: Solution::command(
+                &format!("{text} {needs}"),
+                format!("{command} --algorithm {algorithm}"),
+            ),
+        }
+    }
+}
+
 /// Restores files from a backup. Only the user knows where that is.
 fn restore(text: &str, items: &[String]) -> Solution {
     let mut command = "keymanager backup restore BACKUP --in-place --force".to_owned();
@@ -315,9 +336,10 @@ fn ssh_keys(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> {
             area: Area::Ssh,
             subject: key.name.clone(),
         };
-        let replace = Solution::command(
+        let replace = Replace::new(
             "Replace it.",
-            format!("keymanager keys rotate {}", word(&key.name)),
+            "This computer and your servers need OpenSSH 10.6 or newer for the new key.",
+            &format!("keymanager keys rotate {}", word(&key.name)),
         );
         let files = examine(&key);
         let convert = convert_command(&key.name);
@@ -364,7 +386,7 @@ fn ssh_keys(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> {
 fn ssh_key(
     key: &SshKey,
     files: &Files,
-    replace: &Solution,
+    replace: &Replace,
     convert: String,
     findings: &mut Findings<'_>,
 ) {
@@ -374,7 +396,8 @@ fn ssh_key(
     let old = old_algorithm(key);
     if let Some(old) = &old {
         // How to replace it depends on what it is used for.
-        findings.add(severity(old), "weak-algorithm", &old.what, replace.clone());
+        let solution = replace.weak.clone();
+        findings.add(severity(old), "weak-algorithm", &old.what, solution);
     }
     // Whoever has to replace the key today needs no word about the future.
     let is_broken = old.is_some_and(|old| old.urgency == Urgency::Insecure);
@@ -385,7 +408,7 @@ fn ssh_key(
             Severity::Notice,
             "not-post-quantum",
             problem,
-            replace.clone(),
+            replace.classical.clone(),
         );
     }
     if key.private.is_old() {
@@ -440,9 +463,10 @@ fn ssh_authorities(paths: &Paths, list: &mut Vec<Finding>) -> Result<()> {
             area: Area::SshAuthority,
             subject: authority.name.clone(),
         };
-        let replace = Solution::command(
+        let replace = Replace::new(
             "Create a new authority, and let your servers trust both for a while.",
-            format!("keymanager ssh-ca generate {}-new", word(&authority.name)),
+            new_keys::POST_QUANTUM_AUTHORITY,
+            &format!("keymanager ssh-ca generate {}-new", word(&authority.name)),
         );
         ssh_key(
             &authority.key,
@@ -536,6 +560,13 @@ fn openpgp_key(key: &PgpKey, now: u64, findings: &mut Findings<'_>) {
         "Create a new key, then revoke this one.",
         outdated_pgp::new_key(info.name()),
     );
+    let replace_classical = || {
+        Solution::command(
+            "Create a new key, then revoke this one. GnuPG and older programs may be unable to use \
+             the new key, so keep this one if you need them.",
+            outdated_pgp::new_post_quantum_key(info.name()),
+        )
+    };
     // Only the primary key can extend it or add a subkey.
     let has_primary = key.has_primary();
     let extend = if has_primary {
@@ -564,7 +595,7 @@ fn openpgp_key(key: &PgpKey, now: u64, findings: &mut Findings<'_>) {
                 format!("keymanager pgp rotate-encryption {id}"),
             )
         } else {
-            replace.clone()
+            replace
         };
         findings.add(Severity::Serious, "expired", problem, solution);
     }
@@ -580,10 +611,12 @@ fn openpgp_key(key: &PgpKey, now: u64, findings: &mut Findings<'_>) {
     if used().any(|s| s.encrypts && s.strength == classical) {
         let problem = "Encryption is not post-quantum. Someone who records your messages now could \
                        read them with a future quantum computer.";
-        findings.add(Severity::Warning, "not-post-quantum", problem, replace);
+        let solution = replace_classical();
+        findings.add(Severity::Warning, "not-post-quantum", problem, solution);
     } else if info.strength == classical {
         let problem = "Not post-quantum. A future quantum computer could forge your signature.";
-        findings.add(Severity::Notice, "not-post-quantum", problem, replace);
+        let solution = replace_classical();
+        findings.add(Severity::Notice, "not-post-quantum", problem, solution);
     }
     if key.secret == SecretPart::Unencrypted || key.partly_open {
         let problem = if key.partly_open {
@@ -910,7 +943,7 @@ fn find_leftovers(folder: &Path, depth: u8, found: &mut BTreeSet<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm};
+    use km_core::algorithm::{CertAlgorithm, PgpProfile};
     use km_pgp::info::now;
     use secrecy::SecretString;
 
@@ -1046,6 +1079,54 @@ mod tests {
             (Severity::Notice, "not-post-quantum"),
         ];
         assert_eq!(home.found(), expected);
+    }
+
+    /// The usual algorithm can be a classical one, because of the installed programs or
+    /// the settings. The new key would have the same problem then.
+    #[test]
+    fn advice_for_classical_keys_leads_to_post_quantum_ones() {
+        let home = home();
+        home.ssh(SshAlgorithm::Ed25519, true);
+        Authorities::new(home.paths.ssh_authorities())
+            .create("ca", SshAlgorithm::Ed25519, Some(&home.secret))
+            .unwrap();
+        let end = Some(now() + 365 * DAY);
+        PgpStore::new(home.paths.openpgp())
+            .generate(PgpProfile::GnupgCompatible, "Me", end, Some(&home.secret))
+            .unwrap();
+        // Also makes sure that the commands are understood.
+        assert_eq!(home.found().len(), 3);
+        let commands = check(&home.paths).unwrap().into_iter().map(|finding| {
+            assert_eq!(finding.check, "not-post-quantum");
+            finding.command.unwrap()
+        });
+        let expected = [
+            "keymanager pgp generate 'Me' --algorithm mldsa65-mlkem768",
+            "keymanager keys rotate id --algorithm mldsa44-ed25519",
+            "keymanager ssh-ca generate ca-new --algorithm mldsa44-ed25519",
+        ];
+        assert_eq!(commands.collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn weak_key_can_be_replaced_by_any_current_one() {
+        let home = home();
+        let mut key = PgpStore::new(home.paths.openpgp())
+            .generate(PgpProfile::default(), "Me", None, Some(&home.secret))
+            .unwrap();
+        (key.info.algorithm_number, key.info.bits) = (1, Some(1024));
+        let mut list = Vec::new();
+        let mut findings = Findings {
+            list: &mut list,
+            area: Area::Openpgp,
+            subject: String::new(),
+        };
+        openpgp_key(&key, now(), &mut findings);
+        let weak = list.iter().find(|f| f.check == "weak-algorithm").unwrap();
+        assert_eq!(
+            weak.command.as_deref(),
+            Some("keymanager pgp generate 'Me'")
+        );
     }
 
     #[cfg(unix)]
