@@ -5,7 +5,7 @@
 use assert_cmd::Command;
 use km_testkit::isolated;
 #[cfg(unix)]
-use km_testkit::{have_tools, run_in_terminal};
+use km_testkit::{have_tools, run_in_terminal, type_in_terminal};
 use serde_json::Value;
 use std::process::Output;
 
@@ -547,23 +547,16 @@ fn a_password_is_typed_while_the_data_comes_from_a_pipe() {
     let home = Home::new("Me");
     let encrypt = |options: &str| {
         let line = format!("printf data | $PROGRAM {options} encrypt - --password > out.asc");
-        Command::from_std(isolated("script", home.0.path()))
-            .args(["-qec", &line, "/dev/null"])
-            .env("SHELL", "/bin/sh")
-            .env("PROGRAM", env!("CARGO_BIN_EXE_keymanager"))
-            .env_remove("KEYMANAGER_NO_TERMINAL")
-            .write_stdin("typed\ntyped\n")
-            .output()
-            .unwrap()
+        let program = env!("CARGO_BIN_EXE_keymanager");
+        type_in_terminal(program, home.0.path(), &line, "typed\ntyped\n")
     };
-    let output = encrypt("");
-    assert!(output.status.success(), "{output:?}");
+    let (code, shown) = encrypt("");
+    assert_eq!(code, Some(0), "{shown}");
     home.write("typed", "typed");
     let decrypt = ["decrypt", "out.asc", "-o", "-", "--password-file", "typed"];
     assert_eq!(home.ok(&decrypt), b"data");
-    let output = encrypt("--batch");
-    let shown = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(output.status.code(), Some(5));
+    let (code, shown) = encrypt("--batch");
+    assert_eq!(code, Some(5), "{shown}");
     assert!(shown.contains("use --password-file"), "{shown}");
 }
 

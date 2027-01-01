@@ -273,25 +273,60 @@ pub fn isolated(program: impl AsRef<OsStr>, home: &Path) -> Command {
     command
 }
 
-/// Runs a program in a terminal of its own, which nobody sees, with arguments that
-/// contain no spaces. Returns the exit code and all that the terminal got, where
-/// lines end with `\r\n`.
+/// Prepares a line of shell that runs in a terminal of its own.
+fn in_terminal(home: &Path, line: &str) -> Command {
+    if cfg!(target_os = "macos") {
+        // The one of the system, which takes other arguments than that of Linux. `PATH`
+        // can lead to either.
+        let mut command = isolated("/usr/bin/script", home);
+        command.args(["-q", "/dev/null", "/bin/sh", "-c", line]);
+        return command;
+    }
+    let script = find_tool("script").expect("script not found");
+    let mut command = isolated(script, home);
+    command.args(["-qec", line, "/dev/null"]);
+    command
+}
+
+/// Runs a line of shell, where `$PROGRAM` is the program, in a terminal of its own,
+/// which nobody sees, and types a text there. Returns the exit code and all that the
+/// terminal got, where lines end with `\r\n`.
+///
+/// # Panics
+/// Panics when the tool `script` is missing or fails.
+#[must_use]
+pub fn type_in_terminal(
+    program: &str,
+    home: &Path,
+    line: &str,
+    typed: &str,
+) -> (Option<i32>, String) {
+    let mut child = in_terminal(home, line)
+        .env("SHELL", "/bin/sh")
+        .env("PROGRAM", program)
+        .env_remove("KEYMANAGER_NO_TERMINAL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("script starts");
+    // Open until the end: otherwise `script` of macOS types an end of file, which can
+    // arrive before the program reads the text.
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(typed.as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    drop(input);
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    (output.status.code(), shown)
+}
+
+/// Runs a program like [`type_in_terminal`], with arguments that contain no spaces, and
+/// types nothing.
 ///
 /// # Panics
 /// Panics when the tool `script` is missing or fails.
 #[must_use]
 pub fn run_in_terminal(program: &str, home: &Path, arguments: &str) -> (Option<i32>, String) {
-    let script = find_tool("script").expect("script not found");
-    let output = isolated(script, home)
-        .args(["-qec", &format!("\"$PROGRAM\" {arguments}"), "/dev/null"])
-        .env("SHELL", "/bin/sh")
-        .env("PROGRAM", program)
-        .env_remove("KEYMANAGER_NO_TERMINAL")
-        .stdin(Stdio::null())
-        .output()
-        .expect("script starts");
-    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
-    (output.status.code(), shown)
+    type_in_terminal(program, home, &format!("\"$PROGRAM\" {arguments}"), "")
 }
 
 /// A temporary home directory in which reference tools run.
