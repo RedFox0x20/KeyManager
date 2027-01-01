@@ -2,8 +2,8 @@
 
 use crate::activity::record;
 use crate::gui::widgets::{
-    NewPassphrase, algorithm_badges, algorithm_label, algorithm_warning, description, labelled,
-    text_field,
+    Caption, NewPassphrase, algorithm_badges, algorithm_label, algorithm_warning, description,
+    labelled, text_field,
 };
 use crate::new_keys::{self, Choice};
 use crate::rotation::{free_name, numbered};
@@ -36,6 +36,29 @@ pub fn name_for(computer: &str) -> String {
         "id_{}",
         computer.trim().chars().map(letter).collect::<String>()
     )
+}
+
+/// Lets the user choose the kind of a key. `warning` tells what speaks against one.
+pub fn algorithm_choice(
+    ui: &mut Ui,
+    caption: Caption<'_>,
+    chosen: &mut SshAlgorithm,
+    warning: impl Fn(SshAlgorithm) -> Option<&'static str>,
+) {
+    labelled(ui, caption, |ui| {
+        // Two of them can be beside each other.
+        ComboBox::from_id_salt(caption.said)
+            .selected_text(chosen.label())
+            .width(220.0)
+            .show_ui(ui, |ui| {
+                for algorithm in SshAlgorithm::ALL {
+                    let label = algorithm_label(algorithm.label(), warning(*algorithm));
+                    ui.selectable_value(chosen, *algorithm, label);
+                }
+            })
+            .response
+    });
+    algorithm_badges(ui, chosen.strength(), chosen.brief(), chosen.note());
 }
 
 impl NewKey {
@@ -101,7 +124,7 @@ impl NewKey {
     /// Draws what matters for a single host, except for the name.
     pub fn show_short(&mut self, ui: &mut Ui) {
         self.algorithm_field(ui);
-        let fields = ("Password", "Repeat password");
+        let fields = ("Password".into(), "Repeat password".into());
         self.passphrase.show_fields(ui, fields);
     }
 
@@ -110,21 +133,8 @@ impl NewKey {
     }
 
     fn algorithm_field(&mut self, ui: &mut Ui) {
-        labelled(ui, "Algorithm", |ui| {
-            ComboBox::from_id_salt("ssh-algorithm")
-                .selected_text(self.algorithm.label())
-                .width(220.0)
-                .show_ui(ui, |ui| {
-                    for algorithm in SshAlgorithm::ALL {
-                        let warning = new_keys::ssh_warning(*algorithm);
-                        let label = algorithm_label(algorithm.label(), warning);
-                        ui.selectable_value(&mut self.algorithm, *algorithm, label);
-                    }
-                })
-                .response
-        });
-        let chosen = self.algorithm;
-        algorithm_badges(ui, chosen.strength(), chosen.brief(), chosen.note());
+        let caption = "Algorithm".into();
+        algorithm_choice(ui, caption, &mut self.algorithm, new_keys::ssh_warning);
         // This already says what a post-quantum key needs.
         let classical = !self.algorithm.strength().is_quantum_safe();
         if let Some(why) = self.suggested.why(&self.algorithm).filter(|_| classical) {

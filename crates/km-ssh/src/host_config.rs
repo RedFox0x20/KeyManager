@@ -24,6 +24,8 @@ pub struct Here {
     pub address: String,
     /// The user's account on this computer.
     pub user: String,
+    /// The port of the SSH server here, if it is not the usual one.
+    pub port: Option<u16>,
 }
 
 /// What became of the entry on a host.
@@ -64,9 +66,11 @@ impl Here {
     fn add_to(&self, document: &mut Document, key: &str) -> Result<(), EditError> {
         self.check()?;
         let name = &self.name;
+        let port = self.port.map(|port| port.to_string());
         let options = [
             ("HostName", Some(self.address.as_str())),
             ("User", Some(self.user.as_str())),
+            ("Port", port.as_deref()),
             ("IdentityFile", Some(&format!("~/.ssh/{key}"))),
         ];
         document.put_host(name, &options)
@@ -193,6 +197,7 @@ mod tests {
             name: "desk".to_owned(),
             address: "desk.example.org".to_owned(),
             user: "me".to_owned(),
+            port: None,
         }
     }
 
@@ -202,6 +207,12 @@ mod tests {
     #[test]
     fn entry_names_the_key_of_the_host() {
         assert_eq!(here().lines("id_desk").unwrap(), LINES);
+        let other_port = Here {
+            port: Some(2222),
+            ..here()
+        };
+        let lines = LINES.replace("me\n", "me\n  Port 2222\n");
+        assert_eq!(other_port.lines("id_desk").unwrap(), lines);
         for address in ["", "a b", "-x", "a\nHost *", "me@desk"] {
             let address = address.to_owned();
             assert!(Here { address, ..here() }.lines("id_desk").is_err());

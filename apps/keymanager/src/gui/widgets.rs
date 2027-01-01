@@ -148,11 +148,40 @@ pub fn field_width(ui: &Ui) -> f32 {
     ui.available_width().min(WIDEST_FIELD)
 }
 
+/// The label of a control. If several controls have the same one, and only their place tells
+/// them apart, screen readers say more than is shown.
+#[derive(Clone, Copy)]
+pub struct Caption<'a> {
+    shown: &'a str,
+    pub said: &'a str,
+}
+
+impl<'a> Caption<'a> {
+    pub const fn said(shown: &'a str, said: &'a str) -> Self {
+        Self { shown, said }
+    }
+}
+
+impl<'a> From<&'a str> for Caption<'a> {
+    fn from(text: &'a str) -> Self {
+        Self::said(text, text)
+    }
+}
+
 /// A control below its label, close enough to belong together.
-pub fn labelled(ui: &mut Ui, label: &str, control: impl FnOnce(&mut Ui) -> Response) -> Response {
+pub fn labelled<'a>(
+    ui: &mut Ui,
+    label: impl Into<Caption<'a>>,
+    control: impl FnOnce(&mut Ui) -> Response,
+) -> Response {
+    let Caption { shown, said } = label.into();
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y /= 3.0;
-        let caption = ui.label(label);
+        let caption = ui.label(shown);
+        if said != shown {
+            ui.ctx()
+                .accesskit_node_builder(caption.id, |node| node.set_value(said));
+        }
         control(ui).labelled_by(caption.id)
     })
     .inner
@@ -422,10 +451,10 @@ impl SecretInput {
     }
 
     /// `hint` is what an empty field says.
-    pub fn show_with(
+    pub fn show_with<'a>(
         &mut self,
         ui: &mut Ui,
-        label: &str,
+        label: impl Into<Caption<'a>>,
         width: f32,
         hint: &'static str,
     ) -> Response {
@@ -487,7 +516,12 @@ pub fn secret_text(ui: &mut Ui, field: egui::TextEdit<'_>) -> Response {
 }
 
 /// Text field with a label that assistive technology can read.
-pub fn text_field(ui: &mut Ui, label: &str, text: &mut String, hint: &'static str) -> Response {
+pub fn text_field<'a>(
+    ui: &mut Ui,
+    label: impl Into<Caption<'a>>,
+    text: &mut String,
+    hint: &'static str,
+) -> Response {
     let width = field_width(ui);
     let field = egui::TextEdit::singleline(text)
         .hint_text(hint)
@@ -837,7 +871,7 @@ impl NewPassphrase {
     }
 
     /// Only the fields, beside each other if there is space. For [`Self::optional`].
-    pub fn show_fields(&mut self, ui: &mut Ui, (first, second): (&str, &str)) {
+    pub fn show_fields(&mut self, ui: &mut Ui, (first, second): (Caption<'_>, Caption<'_>)) {
         columns(ui, 2, 160.0, |ui, index| {
             let (field, label) = if index == 0 {
                 (&mut self.passphrase, first)

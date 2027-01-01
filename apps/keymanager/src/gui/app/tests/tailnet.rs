@@ -48,8 +48,27 @@ fn choose_key(harness: &mut Harness<'static, App>, name: &str) {
     harness.run_steps(3);
 }
 
+/// Chooses who may log in to whom: 0 stands for the host, 1 for both, and 2 for this computer.
+fn choose_direction(harness: &mut Harness<'static, App>, index: usize) {
+    if index == 1 {
+        harness.get_by_label("Both").click();
+    } else {
+        let names = harness.query_all_by_label_contains(" to ");
+        // Those of the keys have another end, and are no buttons.
+        let is_direction =
+            |name: String| !name.ends_with(" key") && !name.starts_with("Connect to ");
+        let buttons: Vec<_> = names
+            .filter(|node| node.accesskit_node().role() == egui::Role::Button)
+            .filter(|node| node.accesskit_node().label().is_some_and(is_direction))
+            .collect();
+        buttons[index / 2].click();
+    }
+    harness.run_steps(3);
+}
+
 /// Adds the host only to the configuration.
 fn leave_out_the_key(harness: &mut Harness<'static, App>) {
+    choose_direction(harness, 0);
     choose_key(harness, "No key");
 }
 
@@ -104,7 +123,7 @@ fn device_is_added_to_the_configuration() {
         chosen_key(h).as_deref() == Some("New key")
     });
     type_into(&mut harness, "User name there", "me");
-    assert!(shows(&harness, "Let web log in to this computer"));
+    assert!(shows(&harness, "web to "));
     assert_eq!(unnamed_controls(&harness), Vec::<String>::new());
     assert!(!paths.ssh_hosts().exists());
     leave_out_the_key(&mut harness);
@@ -193,7 +212,7 @@ fn both_keys_are_named_after_the_other_computer() {
         "Web to ",
         "Changes on this computer",
         "Changes on Web",
-        "Let Web log in to this computer",
+        "Direction",
         "+ the public key of id_web",
         "+ the public key of Web",
     ] {
@@ -343,4 +362,74 @@ fn configured_hosts_and_devices_are_in_two_groups() {
     let about = device.accesskit_node().description().unwrap();
     assert!(about.contains("web.example.ts.net"), "{about}");
     assert!(about.contains("Online, Linux"), "{about}");
+}
+
+/// The place of a field in the form.
+fn place(harness: &Harness<'static, App>, label: &str) -> egui::Rect {
+    harness.get_by_label(label).rect()
+}
+
+#[test]
+fn both_sides_have_the_same_fields_at_the_same_height() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = add_host(&dir);
+    choose_key(&mut harness, "New key");
+    harness.set_size(egui::vec2(1400.0, 1000.0));
+    harness.run_steps(5);
+    let mut distance = None;
+    for (ours, theirs) in [
+        ("Address", "Address of this computer"),
+        ("User name there", "User name on this computer"),
+        ("Port", "Port of this computer"),
+        (
+            "Name in the configuration",
+            "Name of this computer in the configuration there",
+        ),
+        ("Key", "Key there"),
+        ("File name", "File name there"),
+        ("Algorithm", "Algorithm there"),
+        ("Password", "Password there"),
+        ("Repeat password", "Repeat password there"),
+    ] {
+        let (ours, theirs) = (place(&harness, ours), place(&harness, theirs));
+        assert!((ours.top() - theirs.top()).abs() < 1.0, "{ours} {theirs}");
+        let between = theirs.left() - ours.left();
+        let expected = *distance.get_or_insert(between);
+        assert!((between - expected).abs() < 1.0, "{ours} {theirs}");
+    }
+}
+
+#[test]
+fn each_direction_shows_only_the_key_that_it_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = add_host(&dir);
+    type_into(&mut harness, "Address", "web.example.org");
+    let has = |h: &Harness<'static, App>, label| h.query_by_label(label).is_some();
+    for (direction, ours, theirs) in [(0, true, false), (1, true, true), (2, false, true)] {
+        choose_direction(&mut harness, direction);
+        assert_eq!(has(&harness, "Key"), ours, "{direction}");
+        assert_eq!(has(&harness, "Key there"), theirs, "{direction}");
+        assert!(has(&harness, "Address") && can_press(&harness, "Set up"));
+        assert_eq!(shows(&harness, "+ the public key of id"), ours);
+        assert_eq!(shows(&harness, "+ the public key of web"), theirs);
+    }
+    assert!(!shows(&harness, "IdentityFile /"));
+}
+
+#[test]
+fn known_host_stays_as_it_is_if_only_it_logs_in_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = add_host(&dir);
+    let paths = Paths::below(dir.path());
+    std::fs::write(
+        paths.ssh_config(),
+        format!("{UNREACHABLE}Host web\n  User me\n"),
+    )
+    .unwrap();
+    type_into(&mut harness, "Address", "web");
+    assert!(shows(&harness, "host named web already"));
+    assert!(!can_press(&harness, "Set up"));
+    choose_direction(&mut harness, 2);
+    assert!(shows(&harness, "web stays as it is"));
+    assert!(can_press(&harness, "Set up"));
 }

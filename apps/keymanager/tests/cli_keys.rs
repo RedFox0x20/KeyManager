@@ -1687,3 +1687,57 @@ fn session_without_a_password_from_the_window_leaves_all_questions_to_openssh() 
     let shown = String::from_utf8(output.stdout).unwrap();
     assert_eq!(shown.trim(), "arguments: -F none -l me -- web");
 }
+
+/// Nobody here has a key for the host, which stands for a login with a password: another key
+/// logs in, and none of ours is installed.
+#[cfg(feature = "offscreen")]
+#[test]
+fn window_lets_only_the_host_log_in_here() {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let (home, server) = world("", &["id"]);
+    forget_host(&home);
+    home.write("remote/.ssh/back", "");
+    let before = home.read(LIST);
+    let own = km_platform::process::computer_name().unwrap();
+    let own = own.split('.').next().unwrap().to_lowercase();
+    let port = format!("type:{}", server.port);
+    let direction = format!("click:127.0.0.1 to {own}");
+    let start = [
+        "click:Add host",
+        "click:Address",
+        "type:127.0.0.1",
+        "click:Port",
+        &port,
+        &direction,
+        "click:File name there",
+        "key:Ctrl+A",
+        "type:back",
+    ];
+    // There is no usable key with this name.
+    let existing = ["click:Key there", "click:Existing key", "click:Set up"];
+    on_page_of_hosts(&home, &[&start[..], &existing].concat());
+    assert!(!home.file("ssh/keymanager.conf").exists());
+    assert!(!home.file("ssh/authorized_keys").exists());
+
+    std::fs::remove_file(home.file("remote/.ssh/back")).unwrap();
+    let options = [
+        "click:Port of this computer",
+        "type:2222",
+        "click:Algorithm there",
+        "click:ECDSA P-256",
+        "click:Set up",
+        "click:Close",
+    ];
+    on_page_of_hosts(&home, &[&start[..], &options].concat());
+    let theirs = home.read("remote/.ssh/back.pub");
+    assert!(theirs.starts_with("ecdsa-sha2-nistp256 "), "{theirs}");
+    assert_eq!(home.read("ssh/authorized_keys"), theirs);
+    assert_eq!(home.read(LIST), before);
+    let there = home.read("remote/.ssh/keymanager.conf");
+    assert!(there.contains("\n  Port 2222\n"), "{there}");
+    let here = home.read("ssh/keymanager.conf");
+    assert!(here.contains("HostName 127.0.0.1\n"), "{here}");
+    assert!(!here.contains("IdentityFile"), "{here}");
+}

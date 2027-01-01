@@ -11,7 +11,9 @@ All changes that users can notice. The format is that of
 - `keymanager pgp revoke KEY --prepared` revokes an OpenPGP key without its password,
   with the revocation that was made together with the key.
 - Setting up both ways lets you choose the file name and the password of the key on the host.
-- Window: *Add host* sets up both directions, with the keys for both beside each other.
+- Window: *Add host* sets up one direction or both, with the same fields for each beside each other.
+  For the key of the host, you can also choose the algorithm, or one that exists there. To let only
+  the host log in here, a login with a password is enough.
   The keys are named after the other computer, and you see which lines both computers get. The host
   also gets an entry for this computer in its SSH configuration.
 - Window: where you choose an algorithm, its most important property is in a few words beside its

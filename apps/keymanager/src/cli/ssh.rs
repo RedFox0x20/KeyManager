@@ -8,7 +8,7 @@ use super::rows::{OldRow, known, outdated};
 use super::{Context, Exit, access, tailscale};
 use crate::activity::record;
 use crate::agent_keys;
-use crate::deploy::{Deployment, Guide, Named};
+use crate::deploy::{Back, Deployment, Guide, Named};
 use crate::messages::{ask, printable};
 use crate::new_keys;
 use crate::own;
@@ -954,10 +954,13 @@ fn deploy(
         paths: &cx.paths,
         client,
         host,
-        key,
-        both_ways,
-        remote_name: remote.name.as_deref(),
-        here: None,
+        key: Some(key),
+        back: both_ways.then_some(Back {
+            name: remote.name.as_deref(),
+            algorithm: None,
+            must_exist: false,
+            here: None,
+        }),
     };
     Ok(deployment.run(&login, &guide)?.is_complete)
 }

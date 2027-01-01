@@ -3,7 +3,10 @@
 //!
 //! The host is added last, so that the configuration has only hosts that are ready.
 
-use super::install::{BothWays, Installing, Wish, access_here, called, changed_lines, short_name};
+use super::install::{
+    BothWays, Direction, Installing, LOGS_IN_ONCE, Wish, above_the_end, access_here, called,
+    called_in_title, changed_lines, form_width, parse_port, short_name,
+};
 use super::{Hosts, host_id};
 use crate::activity::record;
 use crate::gui::pages::Shared;
@@ -11,14 +14,14 @@ use crate::gui::pages::ssh_keys::SshKeys;
 use crate::gui::pages::ssh_keys::new_key::{NewKey, Request};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    callout, card, columns, description, follow_focus, form_dialog, item_title, labelled, sentence,
+    Caption, callout, card, columns, description, form_dialog, item_title, labelled, sentence,
     step_buttons, text_field, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
 use crate::ssh_include;
 use crate::tailnet::{self, Entry, Key, Plan, TAILSCALE_SSH, check_login};
-use egui::{ComboBox, ScrollArea, Ui};
+use egui::{ComboBox, Ui};
 use km_platform::paths::Paths;
 use km_ssh::config::Document;
 use km_ssh::store::KeyEntry;
@@ -27,14 +30,6 @@ use km_ssh::tailscale::Device;
 /// Why a change is not saved that differs from the one in the form.
 const CHANGED: &str = "Your SSH configuration has changed in the meantime. Check the new preview, \
     then save again.";
-/// What to do if the key could not be installed.
-const NOT_ADDED: &str = "The host was not added. Try again, or choose \u{201c}No key\u{201d} to add \
-    only the host.";
-
-/// Width of the form with two columns, and with one, which is as wide as the
-/// widest field.
-const WIDE: f32 = 860.0;
-const NARROW: f32 = 480.0;
 
 /// The two halves of the form. In a narrow window, each has a tab of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,16 +65,6 @@ struct Input {
 }
 
 impl Input {
-    fn port(&self) -> Result<Option<u16>, String> {
-        match self.port.trim() {
-            "" => Ok(None),
-            text => match text.parse() {
-                Ok(port) if port > 0 => Ok(Some(port)),
-                _ => Err("The port must be a number from 1 to 65535.".to_owned()),
-            },
-        }
-    }
-
     fn entry<'a>(&'a self, key: Option<Key<'a>>) -> Result<Entry<'a>, String> {
         let given = |text: &&str| !text.is_empty();
         let address = self.address.trim();
@@ -87,7 +72,7 @@ impl Input {
             name: Some(self.name.trim()).filter(given).unwrap_or(address),
             address,
             user: Some(self.user.trim()).filter(given),
-            port: self.port()?,
+            port: parse_port(&self.port)?,
             key,
         })
     }
@@ -144,11 +129,17 @@ impl Setup {
     pub(super) fn new(
         device: Option<(Device, Option<&str>)>,
         brought: Option<String>,
-        paths: &Paths,
+        shared: &Shared,
     ) -> Self {
         let (device, here) = device.unzip();
         let has_tailscale_ssh = device.as_ref().is_some_and(|d| d.has_tailscale_ssh);
         let of_device = |get: fn(&Device) -> &String| device.as_ref().map(get).cloned();
+        let direction = if has_tailscale_ssh {
+            // No key makes a difference there.
+            Direction::ToHost
+        } else {
+            Direction::Both
+        };
         let mut setup = Self {
             input: Input {
                 address: of_device(|d| &d.address).unwrap_or_default(),
@@ -161,7 +152,7 @@ impl Setup {
             brought,
             side: Side::Ours,
             end_height: 60.0,
-            both_ways: BothWays::new(true, here.flatten(), paths),
+            both_ways: BothWays::new(direction, here.flatten(), shared),
             advice: None,
             is_installed: false,
             device,
@@ -172,8 +163,21 @@ impl Setup {
             messages: Vec::new(),
             error: None,
         };
-        setup.update(paths);
+        setup.update(&shared.paths);
         setup
+    }
+
+    const fn direction(&self) -> Direction {
+        self.both_ways.direction
+    }
+
+    /// The key with which we log in there, if that is set up.
+    fn our_key(&self) -> &KeyChoice {
+        if self.direction().goes_there() {
+            &self.key
+        } else {
+            &KeyChoice::Any
+        }
     }
 
     fn has_tailscale_ssh(&self) -> bool {
@@ -181,7 +185,7 @@ impl Setup {
     }
 
     fn entry(&self) -> Result<Entry<'_>, String> {
-        self.input.entry(match &self.key {
+        self.input.entry(match self.our_key() {
             KeyChoice::Any => None,
             KeyChoice::New => self.new_key.as_ref().map(|key| Key::New(key.name())),
             KeyChoice::Existing(name) => Some(Key::Existing(name)),
@@ -193,7 +197,7 @@ impl Setup {
             Err(problem) => (Err(problem.clone()), Err(problem)),
             Ok(entry) => (
                 check_login(&entry).map_err(|e| describe(&e)),
-                tailnet::plan(paths, &entry).map_err(|e| describe(&e)),
+                make_plan(paths, &entry, self.direction()),
             ),
         };
         self.login = login;
@@ -208,8 +212,10 @@ impl Setup {
         self.key = known.map_or(KeyChoice::New, KeyChoice::Existing);
     }
 
+    /// Whether a key is installed on either side.
     fn installs(&self) -> bool {
-        self.key != KeyChoice::Any && !self.has_tailscale_ssh()
+        let has_keys = *self.our_key() != KeyChoice::Any || self.direction().comes_here();
+        has_keys && !self.has_tailscale_ssh()
     }
 
     /// The name of the host, as far as the user has entered it.
@@ -224,15 +230,26 @@ impl Setup {
 
     /// What the two halves are called: from which computer to which one the key leads.
     fn titles(&self) -> (String, String) {
-        let here = printable(self.both_ways.own_name());
-        let there = match self.host() {
-            "" => "host".to_owned(),
-            host => called(host),
+        let (there, back) = self.directions();
+        let goes_there = if *self.our_key() == KeyChoice::Any {
+            ""
+        } else {
+            " key"
         };
-        (
-            format!("{here} to {there} key"),
-            format!("{there} to {here} key"),
-        )
+        let theirs = if self.direction().comes_here() {
+            format!("{back} key")
+        } else {
+            // Only our key is added there.
+            called_in_title(self.host())
+        };
+        (format!("{there}{goes_there}"), theirs)
+    }
+
+    /// The names of the two directions, as they are offered.
+    fn directions(&self) -> (String, String) {
+        let here = printable(self.both_ways.own_name());
+        let there = called_in_title(self.host());
+        (format!("{here} to {there}"), format!("{there} to {here}"))
     }
 
     /// Names a new key after the host.
@@ -245,7 +262,7 @@ impl Setup {
 
     /// Name of the key that is installed there.
     fn key_name(&self) -> &str {
-        match &self.key {
+        match self.our_key() {
             KeyChoice::Any => "",
             KeyChoice::New => self.new_key.as_ref().map_or("", NewKey::name),
             KeyChoice::Existing(name) => name,
@@ -260,7 +277,7 @@ impl Setup {
     /// Why a new key cannot be created here yet.
     fn our_problem(&self) -> Option<String> {
         let key = self.new_key.as_ref();
-        key.filter(|_| self.key == KeyChoice::New)
+        key.filter(|_| *self.our_key() == KeyChoice::New)
             .and_then(NewKey::problem)
     }
 
@@ -286,13 +303,20 @@ impl Setup {
                 Err(_) => return,
             }
         };
-        let (request, existing) = match &self.key {
+        let (request, existing) = match self.our_key().clone() {
             KeyChoice::Any => (None, None),
             KeyChoice::New => (self.new_key.as_mut().map(NewKey::take), None),
-            KeyChoice::Existing(name) => (None, Some(name.clone())),
+            KeyChoice::Existing(name) => (None, Some(name)),
         };
+        let direction = self.direction();
         self.work = Some(Task::action(ui.ctx(), move || {
-            carry_out(&paths, &input, request.as_ref(), existing, approved)
+            carry_out(
+                &paths,
+                &input,
+                direction,
+                (request.as_ref(), existing),
+                approved,
+            )
         }));
     }
 
@@ -314,12 +338,24 @@ impl Setup {
     }
 }
 
+/// What saving would do. If only the host logs in here, one that is known already needs no
+/// change.
+fn make_plan(paths: &Paths, entry: &Entry<'_>, direction: Direction) -> Result<Plan, String> {
+    let plan = || {
+        if !direction.goes_there() && tailnet::is_known(paths, entry.name)? {
+            return tailnet::no_change(paths);
+        }
+        tailnet::plan(paths, entry)
+    };
+    plan().map_err(|error| describe(&error))
+}
+
 /// Creates the key, and makes the change that the user has seen.
 fn carry_out(
     paths: &Paths,
     input: &Input,
-    request: Option<&Request>,
-    existing: Option<String>,
+    direction: Direction,
+    (request, existing): (Option<&Request>, Option<String>),
     approved: Option<Plan>,
 ) -> Finished {
     if let Some(Err(error)) = request.map(|request| request.run(paths)) {
@@ -330,7 +366,7 @@ fn carry_out(
     }
     let created = request.map(|request| request.name.clone());
     let key = created.clone().or(existing);
-    let result = approved.map(|plan| save(paths, input, key.as_deref(), &plan));
+    let result = approved.map(|plan| save(paths, input, direction, key.as_deref(), &plan));
     Finished {
         created,
         result: result.transpose(),
@@ -341,16 +377,23 @@ fn carry_out(
 fn save(
     paths: &Paths,
     input: &Input,
+    direction: Direction,
     key: Option<&str>,
     approved: &Plan,
 ) -> Result<String, String> {
     let entry = input.entry(key.map(Key::Existing))?;
-    let mut plan = tailnet::plan(paths, &entry).map_err(|e| describe(&e))?;
+    let mut plan = make_plan(paths, &entry, direction)?;
     let is_same = plan.file.path() == approved.file.path()
         && plan.file.text() == approved.file.text()
         && plan.text == approved.text;
     if !is_same {
         return Err(CHANGED.to_owned());
+    }
+    if plan.text == plan.file.text() {
+        return Ok(format!(
+            "{} was in your SSH configuration before.",
+            entry.name
+        ));
     }
     let saved = plan.file.save(&plan.text);
     saved.map_err(|error| sentence(&error.to_string()))?;
@@ -386,12 +429,8 @@ impl Hosts {
         }
         let is_working = setup.work.is_some();
         // In one column, the buttons would be below the end of most windows.
-        let is_wide = ui.ctx().content_rect().width() >= WIDE + 80.0;
-        let width = if is_wide && setup.installing.is_none() {
-            WIDE
-        } else {
-            NARROW
-        };
+        let has_two = setup.installs() && setup.installing.is_none();
+        let (is_wide, width) = form_width(ui.ctx(), has_two);
         let (dismissed, pressed) = form_dialog(ui.ctx(), "host-setup", width, |ui| {
             if let Some(installing) = &mut setup.installing {
                 let cancel = installing.show(ui);
@@ -487,7 +526,18 @@ impl Hosts {
             Err(problem) => {
                 let problem = problem.trim_end();
                 let end = if problem.ends_with('.') { "" } else { "." };
-                setup.error = Some(format!("{problem}{end}\n\n{NOT_ADDED}"));
+                let advice = if setup.direction().goes_there() {
+                    let (only_there, _) = setup.directions();
+                    format!(
+                        " To add only the host, choose \u{201c}{only_there}\u{201d} and \
+                         \u{201c}No key\u{201d}."
+                    )
+                } else {
+                    String::new()
+                };
+                setup.error = Some(format!(
+                    "{problem}{end}\n\nThe host was not added. Try again.{advice}"
+                ));
                 setup.update(&shared.paths);
             }
             Ok(messages) => {
@@ -502,8 +552,11 @@ impl Hosts {
 impl Setup {
     /// Starts to install the key.
     fn install(&mut self, ui: &Ui, shared: &Shared) {
-        let KeyChoice::Existing(key) = self.key.clone() else {
-            return;
+        let key = match self.our_key().clone() {
+            KeyChoice::Any => None,
+            KeyChoice::Existing(key) => Some(key),
+            // It is created first, and then exists.
+            KeyChoice::New => return,
         };
         let both_ways = self.both_ways.take();
         let started = self.entry().and_then(|entry| {
@@ -544,12 +597,18 @@ fn form(
 ) -> Pressed {
     if let Some(device) = &setup.device {
         ui.heading(format!("Set up {}", printable(&device.name)));
-        description(ui, &device.address);
         if device.has_tailscale_ssh {
             callout(ui, Tone::Info, TAILSCALE_SSH);
         }
     } else {
         ui.heading("Add a host");
+    }
+    let mut changed = false;
+    if !setup.has_tailscale_ssh() {
+        let host = setup.host().to_owned();
+        let can_choose = !setup.is_installed;
+        let choose = |ui: &mut Ui| setup.both_ways.choose_direction(ui, &host);
+        changed |= ui.add_enabled_ui(can_choose, choose).inner;
     }
     let has_tabs = !is_wide && setup.installs();
     if !has_tabs {
@@ -560,22 +619,9 @@ fn form(
     } else {
         tabs(ui, setup);
     }
-    let known = keys.and_then(Result::ok).unwrap_or_default();
     let is_open = !setup.is_installed;
-    let mut changed = false;
-    if !has_tabs || setup.side == Side::Ours {
-        // After the installation, the key would be on another host than the one in the form.
-        changed |= login_fields(ui, setup, is_open);
-        if changed {
-            setup.suggest_name(known);
-        }
-    }
     let count = if is_wide && setup.installs() { 2 } else { 1 };
-    // The buttons stay in sight, however low the window is.
-    let used = ui.cursor().top() - ui.min_rect().top();
-    let space = ui.ctx().content_rect().height() - used - setup.end_height - 44.0;
-    let area = ScrollArea::vertical().max_height(space.max(160.0));
-    area.min_scrolled_height(160.0).show(ui, |ui| {
+    above_the_end(ui, setup.end_height, |ui| {
         columns(ui, count, 380.0, |ui, index| {
             if index == 1 || (has_tabs && setup.side == Side::Theirs) {
                 their_side(ui, setup, is_open);
@@ -583,7 +629,6 @@ fn form(
                 changed |= our_side(ui, setup, shared, keys, is_open);
             }
         });
-        follow_focus(ui);
     });
     let start = ui.cursor().top();
     let pressed = end(ui, setup, has_tabs, changed, &shared.paths);
@@ -644,23 +689,40 @@ fn our_side(
 ) -> bool {
     let (title, _) = setup.titles();
     card(ui, &title, |ui| {
+        // After the installation, the key would be on another host than the one in the form.
+        let mut changed = login_fields(ui, setup, is_open);
+        if changed {
+            setup.suggest_name(keys.and_then(Result::ok).unwrap_or_default());
+        }
+        if setup.direction().goes_there() {
+            let fields = |ui: &mut Ui| key_fields(ui, setup, shared, keys);
+            changed |= ui.add_enabled_ui(is_open, fields).inner;
+        } else {
+            description(ui, LOGS_IN_ONCE);
+        }
         let host = called(setup.host());
-        let fields = ui.add_enabled_ui(is_open, |ui| key_fields(ui, setup, shared, keys));
         ui.add_space(8.0);
         item_title(ui, "Changes on this computer");
         if let Ok(plan) = &setup.plan {
             let diff = similar::TextDiff::from_lines(plan.file.text(), &plan.text);
-            let changes = diff.iter_all_changes().filter_map(|change| {
+            let lines = diff.iter_all_changes().filter_map(|change| {
                 let line = change.value().trim_end();
                 let is_change = change.tag() != similar::ChangeTag::Equal && !line.is_empty();
                 is_change.then_some((change.tag() == similar::ChangeTag::Insert, line))
             });
-            changed_lines(ui, "~/.ssh/keymanager.conf", changes);
+            if plan.text == plan.file.text() {
+                description(
+                    ui,
+                    format!("{host} stays as it is in your SSH configuration."),
+                );
+            } else {
+                changed_lines(ui, "~/.ssh/keymanager.conf", lines);
+            }
         }
-        if setup.has_to_install() && setup.both_ways.is_on {
+        if setup.has_to_install() && setup.direction().comes_here() {
             access_here(ui, &host);
         }
-        fields.inner
+        changed
     })
 }
 
@@ -669,32 +731,40 @@ fn their_side(ui: &mut Ui, setup: &mut Setup, is_open: bool) {
     let host = setup.host().to_owned();
     let (_, title) = setup.titles();
     card(ui, &title, |ui| {
-        ui.add_enabled_ui(is_open, |ui| setup.both_ways.show(ui, &host));
-        ui.add_space(8.0);
-        setup.both_ways.changes(ui, &host, setup.key_name());
+        if setup.direction().comes_here() {
+            ui.add_enabled_ui(is_open, |ui| setup.both_ways.show(ui, &host));
+            ui.add_space(8.0);
+        }
+        let key = Some(setup.key_name()).filter(|name| !name.is_empty());
+        setup.both_ways.changes(ui, &host, key);
     });
 }
 
-/// Returns whether something changed.
+/// How this computer reaches the host. Returns whether something changed.
 fn login_fields(ui: &mut Ui, setup: &mut Setup, is_open: bool) -> bool {
-    let is_typed = setup.device.is_none();
     let input = &mut setup.input;
     let mut changed = false;
-    columns(ui, 3 + usize::from(is_typed), 160.0, |ui, index| {
-        // The name matters only here, so it can change until the end.
-        let index = index + usize::from(!is_typed);
-        let (label, text, hint) = match index {
-            0 => ("Address", &mut input.address, "server.example.org"),
-            1 => ("User name there", &mut input.user, "same as here"),
-            2 => ("Port", &mut input.port, "22"),
-            _ => (
-                "Name in the configuration",
-                &mut input.name,
-                "same as the address",
-            ),
-        };
+    let mut field = |ui: &mut Ui, is_open, label: Caption<'_>, text: &mut String, hint| {
         let field = |ui: &mut Ui| text_field(ui, label, text, hint).changed();
-        changed |= ui.add_enabled_ui(is_open || index == 3, field).inner;
+        changed |= ui.add_enabled_ui(is_open, field).inner;
+    };
+    columns(ui, 2, 160.0, |ui, index| {
+        if index == 0 {
+            let label = "Address".into();
+            field(ui, is_open, label, &mut input.address, "server.example.org");
+        } else {
+            let label = Caption::said("User name", "User name there");
+            field(ui, is_open, label, &mut input.user, "same as here");
+        }
+    });
+    columns(ui, 2, 160.0, |ui, index| {
+        if index == 0 {
+            field(ui, is_open, "Port".into(), &mut input.port, "22");
+        } else {
+            // The name matters only here, so it can change until the end.
+            let label = "Name in the configuration".into();
+            field(ui, true, label, &mut input.name, "same as the address");
+        }
     });
     changed
 }

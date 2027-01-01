@@ -40,15 +40,21 @@ only once. On Windows, only the terminal asks for the password. On the command l
 
     keymanager ssh host connect server --user admin
 
-*Add host* sets up a server for the first time, usually in both directions. Enter its address. Below
-are two keys, side by side or, in a narrow window, one after the other:
+*Add host* sets up a server for the first time. *Direction* at the top says who can log in to whom
+with a key: this computer to the server, both, or only the server to this computer. Below are the two
+directions, side by side or, in a narrow window, one after the other. Each has its own address, user
+name, port, name in the configuration and key:
 
 - **The key from this computer to the server** logs you in there. A new one is offered, named after
   the server, such as `id_web`. You can also choose one that you have. *No key* only adds the server
   to your SSH configuration.
 - **The key from the server to this computer** logs it in here, see [Both ways](#both-ways). It is
-  created on the server, never leaves it, and is named after this computer. Turn off *Let … log in to
-  this computer* if you do not want that.
+  created on the server, never leaves it, and is named after this computer. *Existing key* uses one
+  that the server has. The user name is that of your account here, as this account gets the key.
+
+If only the server shall log in here, no key from this computer is installed. Key Manager logs in once
+with what works, such as a key that you have set up before, or your password. A server that is in your
+SSH configuration already stays as it is there.
 
 If you leave the password of a key empty, the key has none, and whoever gets its file can use it.
 Below each key, you see which lines change in which files, here and on the server.
@@ -66,7 +72,7 @@ OpenSSH gets the password for this one login, and it is not stored. The server i
 your SSH configuration only after the installation has worked. If it fails, or you refuse a question,
 nothing is added and you can try again. On Windows, the questions appear in small windows of their own.
 To add a server without a key, for example
-because its administrator has to install it, choose *No key*.
+because its administrator has to install it, choose the direction to the server and *No key*.
 
     keymanager ssh host list
     keymanager ssh host deploy-key server --key id_work
@@ -170,7 +176,7 @@ also log in to this computer. For a new host, choose it in the form of *Add host
   with `--batch`, nobody is asked, and a new key has no password unless you name such a file.
 - A key that exists on the host keeps its password. To change it, run `ssh-keygen -p` there.
 - The window also adds this computer to `~/.ssh/keymanager.conf` on the host, so that `ssh NAME` is
-  enough there. Check *Address of this computer*: it is the name of this computer, or its address in your
+  enough there. Check its *Address* there: it is the name of this computer, or its address in your
   Tailscale network, and the host has to reach it. Empty means that nothing is added. If `~/.ssh/config`
   there does not include this file yet, it gets the line `Include ~/.ssh/keymanager.conf`. If it is
   read-only, you are asked to add the line yourself. An entry of the same name in `~/.ssh/config`

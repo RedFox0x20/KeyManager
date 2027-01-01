@@ -8,6 +8,7 @@ mod remove;
 mod setup;
 mod tailnet;
 
+use self::install::Direction;
 use super::parts::facts;
 use super::ssh_keys::SshKeys;
 use super::{Page, Shared};
@@ -209,7 +210,7 @@ impl Hosts {
         let request = shared.take_request(Page::Hosts);
         let is_requested = request.is_some_and(|request| {
             if request.intent == Intent::AddHost {
-                self.setup = Some(setup::Setup::new(None, self.brought_key(), &shared.paths));
+                self.setup = Some(setup::Setup::new(None, self.brought_key(), shared));
                 return false;
             }
             true
@@ -260,7 +261,7 @@ impl Hosts {
     fn toolbar(&mut self, ui: &mut Ui, shared: &mut Shared) {
         ui.horizontal_wrapped(|ui| {
             if primary_button(ui, format!("{}  Add host", icon::PLUS), true) {
-                self.setup = Some(setup::Setup::new(None, self.brought_key(), &shared.paths));
+                self.setup = Some(setup::Setup::new(None, self.brought_key(), shared));
             }
             if ui
                 .button(format!("{}  Edit hosts", icon::PENCIL_SIMPLE))
@@ -413,7 +414,7 @@ impl Hosts {
         }
         card_actions(ui, |ui| {
             self.connect_buttons(ui, &row.name, true, shared);
-            self.key_buttons(ui, &row.name, &shared.paths);
+            self.key_buttons(ui, &row.name, shared);
             self.manage_button(ui, &row.name, true, shared);
             if !row.missing_keys.is_empty() {
                 self.remove_button(ui, row);
@@ -448,7 +449,7 @@ impl Hosts {
     }
 
     /// Buttons that open the dialog to install a key on a host.
-    fn key_buttons(&mut self, ui: &mut Ui, host: &str, paths: &Paths) {
+    fn key_buttons(&mut self, ui: &mut Ui, host: &str, shared: &Shared) {
         if !matches!(&self.keys, Some(Ok(names)) if !names.is_empty()) {
             return;
         }
@@ -464,8 +465,13 @@ impl Hosts {
             .clicked();
         if install || both_ways {
             self.wants_host = false;
+            let direction = if both_ways {
+                Direction::Both
+            } else {
+                Direction::ToHost
+            };
             // The user may have come here with a key.
-            self.install = Some(install::Install::new(host, &self.key, both_ways, paths));
+            self.install = Some(install::Install::new(host, &self.key, direction, shared));
         }
     }
 
@@ -505,7 +511,7 @@ impl Hosts {
             }
             return;
         }
-        ui.horizontal_wrapped(|ui| self.key_buttons(ui, host, &shared.paths));
+        ui.horizontal_wrapped(|ui| self.key_buttons(ui, host, shared));
     }
 
     fn start_test(&mut self, ui: &Ui, shared: &Shared, host: String) {

@@ -105,6 +105,23 @@ pub fn check_login(entry: &Entry) -> Result<()> {
     Ok(())
 }
 
+/// The name that the user has given to this host already, in any file of the configuration.
+#[cfg(feature = "gui")]
+pub fn is_known(paths: &Paths, name: &str) -> Result<bool> {
+    let files = user_files(paths)?;
+    Ok(files.iter().any(|file| file.document.names_host(name)))
+}
+
+/// Leaves the hosts as they are.
+#[cfg(feature = "gui")]
+pub fn no_change(paths: &Paths) -> Result<Plan> {
+    let file = ConfigFile::open(paths.ssh_hosts())?;
+    Ok(Plan {
+        text: file.text().to_owned(),
+        file,
+    })
+}
+
 /// Adds a section to the file where this program keeps hosts, or changes the one that is
 /// there. The main file stays as it is. Writes nothing.
 pub fn plan(paths: &Paths, entry: &Entry) -> Result<Plan> {

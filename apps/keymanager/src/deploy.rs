@@ -6,6 +6,7 @@ use crate::host_access::account_here;
 use crate::messages::printable;
 use crate::new_keys;
 use anyhow::{Context as _, Result, bail};
+use km_core::algorithm::SshAlgorithm;
 use km_core::settings::Settings;
 use km_platform::paths::Paths;
 use km_platform::tools::POST_QUANTUM_SSH_KEY;
@@ -40,10 +41,16 @@ pub trait Guide {
 }
 
 /// What became of installing a key.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Deployed {
     /// Whether nothing is left to do for the user.
     pub is_complete: bool,
+}
+
+/// The same for our key alone.
+#[derive(Debug, Default)]
+struct Installed {
+    is_complete: bool,
     /// Whether the server accepts the key, as far as it tells.
     works: bool,
 }
@@ -53,13 +60,21 @@ pub struct Deployment<'a> {
     pub paths: &'a Paths,
     pub client: &'a Client,
     pub host: &'a str,
-    pub key: &'a KeyEntry,
-    /// Whether the account on the host may log in here too.
-    pub both_ways: bool,
-    /// File name of the key on the host for that, if the user chose one.
-    pub remote_name: Option<&'a str>,
-    /// What to add to the SSH configuration on the host for logging in here, if the user
-    /// wants that.
+    /// The key to install there, unless only the host shall log in here.
+    pub key: Option<&'a KeyEntry>,
+    /// How the account on the host may log in here, if it may.
+    pub back: Option<Back<'a>>,
+}
+
+/// How the account on a host logs in to this computer.
+pub struct Back<'a> {
+    /// File name of its key there, if the user chose one.
+    pub name: Option<&'a str>,
+    /// How a new key is made, if not as the settings say.
+    pub algorithm: Option<SshAlgorithm>,
+    /// Whether the key has to be there already.
+    pub must_exist: bool,
+    /// What to add to the SSH configuration there, if the user wants that.
     pub here: Option<&'a Here>,
 }
 
@@ -81,38 +96,48 @@ impl Deployment<'_> {
     /// Adds the key to the account on the host, and the key of that account here if both
     /// ways are wanted.
     pub fn run(&self, login: &Login, guide: &dyn Guide) -> Result<Deployed> {
-        let (host, key) = (&printable(self.host), self.key);
+        let host = &printable(self.host);
         if !guide.may_run(login)? {
             bail!("nothing was sent to {host}; add the key there in another way");
         }
-        guide.step("Logged in. Installing the key");
-        let mut deployed = self.install(login, guide)?;
-        if !deployed.works {
+        let mut is_complete = true;
+        if let Some(key) = self.key {
+            guide.step("Logged in. Installing the key");
+            is_complete = self.let_us_in(login, key, guide)?;
+        }
+        if let Some(back) = &self.back {
+            guide.step(&format!("Looking for the key of {host}"));
+            let key = self.key_of_host(login, back, guide)?;
+            is_complete &= self.let_in(&key, guide)?;
+            self.configure(login, &key, back, guide);
+        }
+        Ok(Deployed { is_complete })
+    }
+
+    /// Installs our key, and asks the server whether it accepts it. Returns false if
+    /// something is left for the user to do.
+    fn let_us_in(&self, login: &Login, key: &KeyEntry, guide: &dyn Guide) -> Result<bool> {
+        let host = &printable(self.host);
+        let installed = self.install(login, key, guide)?;
+        if !installed.works {
             // The user knows why by now.
-        } else if km_ssh::rotation::refuses(self.client, self.host, &key.public_key)
-            .unwrap_or(false)
-        {
+            return Ok(installed.is_complete);
+        }
+        if km_ssh::rotation::refuses(self.client, self.host, &key.public_key).unwrap_or(false) {
             // For example because others may write to the home directory there.
             guide.tell(&format!(
                 "warning: {host} has {} in its list, but does not accept it. Check the settings \
                  of its SSH server, and the permissions of ~ and ~/.ssh there.",
                 key.name
             ));
-            deployed = Deployed::default();
-        } else {
-            guide.tell(&format!("{} can now log in to {host}.", key.name));
+            return Ok(false);
         }
-        if self.both_ways {
-            guide.step(&format!("Looking for the key of {host}"));
-            let key = self.key_of_host(login, guide)?;
-            deployed.is_complete &= self.let_in(&key, guide)?;
-            self.configure(login, &key, guide);
-        }
-        Ok(deployed)
+        guide.tell(&format!("{} can now log in to {host}.", key.name));
+        Ok(installed.is_complete)
     }
 
-    fn install(&self, login: &Login, guide: &dyn Guide) -> Result<Deployed> {
-        let (host, key, name) = (&printable(self.host), self.key, &self.key.name);
+    fn install(&self, login: &Login, key: &KeyEntry, guide: &dyn Guide) -> Result<Installed> {
+        let (host, name) = (&printable(self.host), &key.name);
         let is_refused = login.accepted().accepts(&key.public_key) == Some(false);
         if is_refused {
             guide.tell(&refused_kind(host, name, &key.public_key));
@@ -120,7 +145,7 @@ impl Deployment<'_> {
         let account = login.account()?;
         if let Some(account) = account.filter(|account| !account.takes_keys()) {
             if login.knows(&account, &key.public_key)? {
-                return Ok(Deployed {
+                return Ok(Installed {
                     is_complete: true,
                     works: !is_refused,
                 });
@@ -130,7 +155,7 @@ impl Deployment<'_> {
                  in there yet. {}",
                 account.instructions(host, &key.public_key)
             ));
-            return Ok(Deployed::default());
+            return Ok(Installed::default());
         }
         login.install_key(&key.public_key)?;
         let subject = format!("{name} on {}", self.host);
@@ -138,19 +163,23 @@ impl Deployment<'_> {
         if is_refused {
             guide.tell(&format!("{name} is now in the list of keys on {host}."));
         }
-        Ok(Deployed {
+        Ok(Installed {
             is_complete: true,
             works: !is_refused,
         })
     }
 
     /// Finds the key of the account on the host, or creates one.
-    fn key_of_host(&self, login: &Login, guide: &dyn Guide) -> Result<HostKey> {
+    fn key_of_host(&self, login: &Login, back: &Back<'_>, guide: &dyn Guide) -> Result<HostKey> {
         let host = &printable(self.host);
         let ours = KeyStore::new(self.paths.ssh()).list()?;
+        let algorithm = match back.algorithm {
+            Some(algorithm) => algorithm,
+            None => new_keys::ssh(&Settings::load(self.paths)?.defaults).algorithm,
+        };
         let mut wanted = Wanted {
-            name: self.remote_name,
-            algorithm: new_keys::ssh(&Settings::load(self.paths)?.defaults).algorithm,
+            name: back.name,
+            algorithm,
             our_keys: &ours,
         };
         let mut found = login.find_key(&wanted)?;
@@ -166,6 +195,12 @@ impl Deployment<'_> {
                 key.name
             ));
             return Ok(key);
+        }
+        if back.must_exist {
+            let name = wanted.name.unwrap_or_default();
+            bail!(
+                "{host} has no key ~/.ssh/{name} of its own; enter another name, or choose a new key"
+            );
         }
         let passphrase = guide.passphrase()?;
         guide.step(&format!("Creating a key on {host}"));
@@ -184,9 +219,9 @@ impl Deployment<'_> {
 
     /// Makes the host use its key for this computer. If that is not possible, the user
     /// hears what to do there, as both keys work without it.
-    fn configure(&self, login: &Login, key: &HostKey, guide: &dyn Guide) {
+    fn configure(&self, login: &Login, key: &HostKey, back: &Back<'_>, guide: &dyn Guide) {
         let host = &printable(self.host);
-        if let Some(here) = self.here {
+        if let Some(here) = back.here {
             guide.step(&format!(
                 "Adding this computer to the configuration on {host}"
             ));

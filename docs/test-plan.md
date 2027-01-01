@@ -101,8 +101,8 @@ there `me`.
 3. Create a key with other software, `ssh-keygen -t ed25519 -f other -N ""`, and import it with
    *Browse*, as `id_other`. It is in the list, with the note *No password*.
 4. On the page *Hosts*, choose *Add host*. Enter the address of the server, your user name there and
-   the key `id_test`. As *Name in the configuration*, enter `testserver`. Turn off *Let testserver log in
-   to this computer*, and press *Set up*. The
+   the key `id_test`. As *Name in the configuration*, enter `testserver`. As *Direction*, choose
+   the one that ends with `to testserver`, and press *Set up*. The
    window asks whether this is the right server. No terminal opens. On Windows, a small window asks
    instead. Press *Refuse*. The form is back, and `testserver` is not in the list. Press *Set up* again.
 5. Compare the fingerprint with the one that `ssh-keygen -lf` shows on the server for its key in
@@ -118,11 +118,13 @@ there `me`.
    `km-test/ssh/keymanager.conf`, and the first line of `km-test/ssh/config` includes this file.
 9. Look into your own `~/.ssh/known_hosts`. The server is not in it.
 10. **Test account:** turn on the SSH server of this computer, and choose *Both ways* for
-    `testserver`. The form shows which lines both computers get. As *Address of this
-    computer*, enter one that the server reaches. Leave the passwords empty, and press *Set up both
+    `testserver`. The form shows which lines both computers get. As *Address* of this
+    computer, on the right, enter one that the server reaches. Leave the passwords empty, and press *Set up both
     ways*. Afterwards, `ssh` on the server, with the name from the form, logs in to this computer
     without a password. For this step, leave out the variables of
     [Prepare](#prepare), as the SSH server of the system does not know them.
+    Do it once more with the direction from `testserver`, another file name and another algorithm.
+    Nothing new is in the list of keys on the server.
 11. Choose *Manage keys* for `testserver`. Your key and the one of the server are listed. Select the
     one of the server, leave *Also delete* off, and remove it. The server can no longer log in to this
     computer, and still has its key.

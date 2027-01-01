@@ -1101,7 +1101,7 @@ fn verify(
     let mut new_address = Vec::new();
     if *sign && let Some(address) = address {
         let label = format!("Mail address of {shown}, as in the commits");
-        text_field(ui, &label, address, "anna@example.org");
+        text_field(ui, label.as_str(), address, "anna@example.org");
         description(ui, "Git finds the key by this address.");
         new_address.push(address.trim().to_owned());
     }

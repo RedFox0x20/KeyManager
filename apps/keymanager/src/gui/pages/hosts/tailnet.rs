@@ -228,7 +228,7 @@ impl Hosts {
         card_actions(ui, |ui| {
             self.device_buttons(ui, row, shared);
             if row.takes_keys() {
-                self.key_buttons(ui, row.target(), &shared.paths);
+                self.key_buttons(ui, row.target(), shared);
                 self.manage_button(ui, row.target(), row.can_connect(), shared);
             }
         });
@@ -251,7 +251,7 @@ impl Hosts {
                 .and_then(|list| list.as_ref().ok());
             let here = listed.and_then(|listed| listed.own_address.as_deref());
             let device = Some((row.device.clone(), here));
-            self.setup = Some(Setup::new(device, None, &shared.paths));
+            self.setup = Some(Setup::new(device, None, shared));
         }
     }
 }
