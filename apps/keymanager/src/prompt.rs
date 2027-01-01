@@ -280,6 +280,10 @@ fn can_open_window() -> bool {
 fn open_window(prompt: &Prompt) -> Result<Child> {
     let mut child = crate::program::again()?
         .args(["agent", "ask"])
+        // OpenSSH may have started this process to get an answer. With these, the new one
+        // would answer too, instead of opening the window.
+        .env_remove(ASKPASS_MARKER)
+        .env_remove(ASKPASS_HOST)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

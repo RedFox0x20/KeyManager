@@ -1436,3 +1436,21 @@ fn test_of_a_host_asks_for_the_passphrase_in_a_window() {
         assert_eq!(log.matches("Accepted publickey").count(), logins, "{log}");
     }
 }
+
+#[test]
+fn question_during_a_test_goes_to_a_window() {
+    let home = Home::new();
+    let mut command = isolated(env!("CARGO_BIN_EXE_keymanager"), home.0.path());
+    command.env("KEYMANAGER_ASKPASS", "1");
+    command.env("KEYMANAGER_ASKPASS_HOST", "github.com");
+    let output = command.arg("Enter passphrase for key '/no/key': ").output();
+    let output = output.unwrap();
+    assert!(!output.status.success() && output.stdout.is_empty());
+    // No window can open here. Without this message, the program that should have opened it
+    // did something else, and that would count as the refusal of the user.
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        messages.contains("the window with the question failed"),
+        "{messages}"
+    );
+}
