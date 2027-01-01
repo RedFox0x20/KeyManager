@@ -9,7 +9,7 @@ use crate::gui::theme::{Tone, tone_colors};
 use crate::gui::widgets::{
     NewPassphrase, algorithm_label, algorithm_warning, buttons, callout, came_back, card,
     description, field_width, item_title, labelled, loaded, page_header, primary_button,
-    section_gap, strength_badge, text_field,
+    section_gap, strength_badge, text_field, working,
 };
 use crate::gui::worker::{Latest, Task, Work};
 use crate::health::{ALL_GOOD, Area, Finding, Severity, check};
@@ -138,7 +138,7 @@ impl Health {
                 let button = format!("{}  Check again", icon::ARROWS_CLOCKWISE);
                 reload = ui.button(button).clicked();
                 if !is_fresh {
-                    ui.spinner();
+                    working(ui, "Checking your keys");
                 }
             });
             self.findings(ui, state, shared);
@@ -260,7 +260,7 @@ impl Health {
             }
         }
         if self.dialogs.is_working() {
-            ui.spinner();
+            working(ui, "Working");
         }
     }
 

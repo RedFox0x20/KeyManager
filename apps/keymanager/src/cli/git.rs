@@ -202,6 +202,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             setup(&plan, &scope, *save, *nix, cx)?;
         }
         Command::Test(place) => {
+            cx.message("Signing a test commit…");
             let answer = git(&cx.paths).test(&place.scope(), !cx.batch)?;
             cx.out.text(&format!("{answer}\n"))?;
             cx.message("Git signed a test commit and accepts the signature.");

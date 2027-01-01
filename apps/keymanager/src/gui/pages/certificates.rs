@@ -16,7 +16,7 @@ use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     announced_callout, callout, card, description, description_text, follow_focus, item_title,
-    page_header, primary_button, search_field, section_gap, strength_badge, symbol_button,
+    page_header, primary_button, search_field, section_gap, strength_badge, symbol_button, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::{printable, printable_lines};
@@ -304,7 +304,7 @@ impl Certificates {
             search_field(ui, &mut self.search);
             view_switch(ui, &mut shared.settings.lists.view);
             if self.dialogs.is_working() {
-                ui.spinner();
+                working(ui, "Working");
             }
         });
     }
@@ -432,7 +432,7 @@ impl Certificates {
             checked.report = Some(report);
         }
         if checked.work.is_some() {
-            ui.spinner();
+            working(ui, "Checking the certificate");
         }
         if let Some((report, problem)) = &checked.report {
             if let Some(problem) = problem {

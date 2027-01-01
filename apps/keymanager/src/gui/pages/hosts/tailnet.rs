@@ -6,7 +6,7 @@ use super::{Hosts, connect_action};
 use crate::gui::browser::{Badge, Entry, Place, card_actions, line};
 use crate::gui::pages::Shared;
 use crate::gui::theme::Tone;
-use crate::gui::widgets::{badge, callout, description, description_text, sentence};
+use crate::gui::widgets::{badge, callout, description, description_text, sentence, working};
 use crate::gui::worker::Task;
 use crate::messages::printable;
 use crate::rotation::user_files;
@@ -152,8 +152,7 @@ impl Tailnet {
     /// Shows progress, and the choice to see all devices if some are hidden.
     pub(super) fn toolbar(&mut self, ui: &mut Ui) {
         if self.loading.is_some() && self.listed.is_none() {
-            ui.spinner();
-            ui.label("Looking for devices");
+            working(ui, "Looking for devices");
         }
         if let Some(Ok(listed)) = &self.listed
             && listed.rows.iter().any(|row| !row.device.is_candidate())

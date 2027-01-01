@@ -50,6 +50,10 @@ A server that is not added to the configuration does not appear in the list late
 Most servers tell which kinds of keys they accept. If yours does not accept the kind of this key,
 a warning says so. The key is installed anyway, and works once the server is upgraded.
 
+If a server does not answer, nothing was sent to it. Check that it is on, that its SSH server
+runs, and that its firewall allows SSH. On a Mac, these are *Remote Login* under General > Sharing,
+and *Block all incoming connections* in the options of the firewall.
+
 The test also tells whether the connection uses a post-quantum key exchange.
 
 ### If the key of a server is new or changed

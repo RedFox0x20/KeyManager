@@ -11,6 +11,7 @@ use egui_phosphor::regular as icon;
 use km_core::algorithm::Strength;
 use secrecy::SecretString;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// Title and introduction at the top of a page.
@@ -169,6 +170,47 @@ pub fn card<R>(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui) -> R) ->
     shown.inner
 }
 
+/// How long something takes before the user is told for how long it already runs.
+const SHORT_WAIT: Duration = Duration::from_secs(3);
+
+/// Since when, and in which frame, a [`working`] was shown.
+#[derive(Clone, Copy)]
+struct Shown {
+    since: Instant,
+    frame: u64,
+}
+
+/// For how long this work has been shown without a break.
+pub fn waited(ctx: &egui::Context, what: &str) -> Duration {
+    let id = egui::Id::unique(("working", what));
+    let frame = ctx.cumulative_pass_nr();
+    let before = ctx.data(|data| data.get_temp::<Shown>(id));
+    // A frame can be missing when the page changes. Hidden windows draw none at all.
+    let before = before.filter(|shown| frame.saturating_sub(shown.frame) <= 2);
+    let since = before.map_or_else(Instant::now, |shown| shown.since);
+    ctx.data_mut(|data| data.insert_temp(id, Shown { since, frame }));
+    since.elapsed()
+}
+
+/// What is being done, and for how long already, if that is worth telling.
+fn working_text(what: &str, time: Duration) -> String {
+    if time < SHORT_WAIT {
+        format!("{what}…")
+    } else {
+        format!("{what}… {} s", time.as_secs())
+    }
+}
+
+/// Shows that something runs in the background, and what it is. The time that goes on
+/// tells the user that the program is not stuck.
+pub fn working(ui: &mut Ui, what: &str) {
+    let text = working_text(what, waited(ui.ctx(), what));
+    ui.horizontal(|ui| {
+        ui.spinner();
+        ui.label(text);
+    });
+}
+
 /// Returns what is read in the background once it is there. Until then it shows
 /// progress, and afterwards the error, or `failed` if the work broke off.
 pub fn loaded<'a, T: Send + 'static>(
@@ -179,7 +221,7 @@ pub fn loaded<'a, T: Send + 'static>(
     task.poll();
     let error = match task {
         Task::Running(_) => {
-            ui.spinner();
+            working(ui, "Loading");
             return None;
         }
         Task::Done(Ok(value)) => return Some(value),
@@ -795,6 +837,33 @@ mod tests {
         harness.state().0.0.lock().unwrap().push_str("another");
         forget_secrets(&harness.ctx);
         assert!(harness.state().0.is_empty());
+    }
+
+    #[test]
+    fn long_work_tells_for_how_long_it_runs() {
+        let text = |millis| working_text("Signing", Duration::from_millis(millis));
+        assert_eq!(text(2_900), "Signing…");
+        assert_eq!(text(75_400), "Signing… 75 s");
+    }
+
+    #[test]
+    fn time_starts_again_with_other_work() {
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui, (is_shown, time): &mut (bool, Duration)| {
+                if *is_shown {
+                    *time = waited(ui.ctx(), "Signing");
+                }
+            },
+            (true, Duration::ZERO),
+        );
+        std::thread::sleep(Duration::from_millis(60));
+        harness.run_steps(1);
+        assert!(harness.state().1 >= Duration::from_millis(60));
+        harness.state_mut().0 = false;
+        harness.run_steps(4);
+        harness.state_mut().0 = true;
+        harness.run_steps(1);
+        assert!(harness.state().1 < Duration::from_millis(60));
     }
 
     #[test]

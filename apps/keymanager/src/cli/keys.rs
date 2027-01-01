@@ -293,6 +293,8 @@ impl Work<'_> {
     /// Logs in on a host, and makes sure that no command runs there that is not
     /// ours. Returns `None` if the user or we decide against going on.
     fn log_in(&mut self, host: &str, identity: Option<&Identity>) -> Result<Option<Login>> {
+        self.cx
+            .message(&format!("Connecting to {}…", printable(host)));
         let login = match identity {
             Some(identity) => identity.log_in(&self.client, host),
             None => Login::open(&self.client, host).map_err(RotationError::from),
@@ -310,6 +312,12 @@ impl Work<'_> {
         let reason = "its login may run something else than what we send, so nothing was sent.";
         self.fail(host, reason);
         Ok(None)
+    }
+
+    /// Tries whether the new key can log in.
+    fn test(&self, identity: &Identity, host: &str) -> Result<KeyTest> {
+        let what = format!("Testing the new key on {}", printable(host));
+        Ok(self.cx.wait(&what, || identity.test(&self.client, host))?)
     }
 
     fn hosts(&self, wanted: impl Fn(Step) -> bool) -> Vec<String> {
@@ -354,7 +362,7 @@ impl Work<'_> {
     }
 
     fn install(&mut self, host: &str, identity: &Identity) -> Result<()> {
-        let test = identity.test(&self.client, host)?;
+        let test = self.test(identity, host)?;
         if !test.works
             && matches!(
                 test.report.outcome,
@@ -391,7 +399,7 @@ impl Work<'_> {
             self.failed = failed;
         }
         if !test.works {
-            let test = identity.test(&self.client, host)?;
+            let test = self.test(identity, host)?;
             if !test.works {
                 self.explain(host, &test);
                 return Ok(());
@@ -553,7 +561,7 @@ impl Work<'_> {
                 continue;
             }
             // Things may have changed since the first test.
-            let test = identity.test(&self.client, &host)?;
+            let test = self.test(identity, &host)?;
             if !test.works {
                 self.save(&host, Step::Installed)?;
                 self.explain(&host, &test);

@@ -2,7 +2,7 @@
 //!
 //! A card is asked only after a click, never while the window is drawn.
 
-use super::widgets::SecretInput;
+use super::widgets::{SecretInput, working};
 use super::worker::Task;
 use crate::agent_keys::{self, Asking};
 use crate::cards::{self, OnCard};
@@ -104,7 +104,7 @@ impl CardPin {
             task.poll();
             match task {
                 Task::Running(_) => {
-                    ui.spinner();
+                    working(ui, "Looking for the card");
                     return false;
                 }
                 Task::Done(Ok(info)) => return self.pin.show(ui, info, PinKind::User),

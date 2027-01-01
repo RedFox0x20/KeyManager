@@ -16,7 +16,7 @@ use crate::gui::widgets::{
     NewPassphrase, SecretInput, algorithm_label, algorithm_warning, badge, buttons, callout, card,
     columns, delete_buttons, description, field_width, item_title, labelled, loaded, page_header,
     primary_button, search_field, secret_text, section_gap, strength_badge, symbol_button,
-    text_field,
+    text_field, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::{other_revocation, printable};
@@ -242,7 +242,7 @@ impl OpenPgp {
             search_field(ui, &mut self.search);
             view_switch(ui, &mut shared.settings.lists.view);
             if self.dialogs.is_working() {
-                ui.spinner();
+                working(ui, "Working");
             }
         });
     }

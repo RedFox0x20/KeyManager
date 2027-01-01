@@ -10,7 +10,7 @@ use crate::gui::pages::ssh_keys::new_key::{NewKey, Request};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     buttons, callout, columns, description, diff_lines, form_dialog, item_title, labelled,
-    section_gap, sentence, text_field,
+    section_gap, sentence, text_field, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
@@ -445,10 +445,7 @@ fn form(
         }
         section_gap(ui);
         if setup.work.is_some() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Setting up the host");
-            });
+            working(ui, "Setting up the host");
         } else {
             show_outcome(ui, setup);
         }

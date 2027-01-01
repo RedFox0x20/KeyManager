@@ -127,7 +127,9 @@ fn get(args: &Get, cx: &Context) -> Result<Exit> {
         answer,
         timestamp,
         report,
-    } = obtain_timestamp(&args.server, &data, args.hash.into(), &trusted)?;
+    } = cx.wait("Waiting for an answer", || {
+        obtain_timestamp(&args.server, &data, args.hash.into(), &trusted)
+    })?;
     let file = target.as_deref();
     args.target.write(file, Access::Default, cx, |output| {
         Ok(output.write_all(&answer)?)

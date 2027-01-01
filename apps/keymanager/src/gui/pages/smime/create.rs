@@ -3,7 +3,7 @@
 use super::fields::{CertificateField, label, warning};
 use crate::gui::pages::Shared;
 use crate::gui::pages::parts::{FileField, Input, Source, Subject, collect, output_box};
-use crate::gui::widgets::{item_title, primary_button};
+use crate::gui::widgets::{item_title, primary_button, working};
 use crate::gui::worker::Task;
 use crate::messages::{printable_lines, with_extension, write_file};
 use crate::smime::{
@@ -187,7 +187,7 @@ impl Create {
                 self.start(ui, shared);
             }
             if self.work.is_some() {
-                ui.spinner();
+                working(ui, "Creating the message");
             }
         });
         if self.text.is_some()
@@ -240,7 +240,7 @@ impl Create {
             check.poll();
             match check {
                 Task::Running(_) => {
-                    ui.spinner();
+                    working(ui, "Checking the certificates");
                 }
                 Task::Done(Ok(warnings)) => warnings.iter().for_each(|text| warning(ui, text)),
                 Task::Done(Err(error)) => warning(ui, &printable_lines(error)),

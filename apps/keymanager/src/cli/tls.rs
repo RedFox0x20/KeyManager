@@ -149,7 +149,9 @@ fn check(args: &Check, cx: &Context) -> Result<Exit> {
     };
     cx.message(&format!("Connecting to {target} ..."));
     let authority = args.trust_only.as_deref();
-    let report = check_server(&cx.paths, &target, authority, &args.crl, args.warn_days)?;
+    let report = cx.wait("Waiting for an answer", || {
+        check_server(&cx.paths, &target, authority, &args.crl, args.warn_days)
+    })?;
     let verified = report.problems.is_empty();
     let row = Row {
         outcome: if verified { "valid" } else { "invalid" },

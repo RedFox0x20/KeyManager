@@ -4,13 +4,18 @@ use super::App;
 use crate::gui::logo;
 use crate::gui::pages::{Group, Page, move_page};
 use crate::gui::theme;
-use crate::gui::widgets::follow_focus;
+use crate::gui::widgets::{follow_focus, waited, working};
+use crate::gui::worker;
 use egui::containers::menu::menu_style;
 use egui::{
     Align, Button, CollapsingHeader, CursorIcon, FontId, Id, Key, Layout, Modifiers, PointerButton,
     Popup, Rect, Response, RichText, Sense, SetOpenCommand, Stroke, Ui, UiBuilder,
 };
 use km_core::settings::{Appearance, Sidebar};
+use std::time::Duration;
+
+/// Work that ends sooner is not worth a line in the sidebar, which would only flicker.
+const BRIEF: Duration = Duration::from_secs(1);
 
 /// The sections of the sidebar from top to bottom.
 pub(super) fn visible_pages(sidebar: &Sidebar) -> Vec<Page> {
@@ -158,6 +163,14 @@ impl App {
         ui.add_space(16.0);
         title(ui, &self.content.shared.settings.appearance);
         ui.add_space(16.0);
+
+        // On every page, because the user can go to another one while something runs.
+        if worker::is_acting(ui.ctx()) {
+            if waited(ui.ctx(), "in the background") >= BRIEF {
+                egui::Panel::bottom("in-background").show(ui, |ui| working(ui, "Working"));
+            }
+            ui.ctx().request_repaint_after(BRIEF);
+        }
 
         let mut request = None;
         egui::ScrollArea::vertical()

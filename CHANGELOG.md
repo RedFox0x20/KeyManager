@@ -13,6 +13,7 @@ All changes that users can notice. The format is that of
 - A note if somebody whom the owner allowed seems to have revoked an OpenPGP key.
 - Packages contain the licences of all libraries and fonts.
 - `keymanager git setup --undo` ends signing in git.
+- The window and the command line tell what runs in the background, and for how long already.
 - If you sign with SSH, git also checks commits that others signed with OpenPGP.
 - `keymanager agent gnupg setup` brings changed keys to GnuPG, for example with a new end date.
 - `keymanager keys rotate` warns if git signs with the old key, and names the command to change it.
@@ -102,6 +103,7 @@ All changes that users can notice. The format is that of
 - An OpenPGP primary key that only certifies no longer counts as a signing key.
 - `keymanager encrypt - --password` asks for the password although the data comes from a pipe.
 - Commands go on if nobody reads their messages any more.
+- Installing a key on a server that does not answer says so, instead of waiting in silence.
 - Error messages name the option that helps.
 - `keymanager agent run &` no longer stops at a question.
 - `--passphrase-fd` works with sockets.

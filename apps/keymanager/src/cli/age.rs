@@ -305,7 +305,10 @@ fn encrypt_file(args: &Encrypt, keys: &Identities, cx: &Context) -> Result<()> {
         if is_stream(&args.file) {
             return Ok(encrypt(&audience, armor, open(&args.file)?, &mut output)?);
         }
-        encrypt_path(&args.file, &audience, armor, output, &Progress::default())
+        let progress = Progress::default();
+        cx.wait_with("Encrypting", &progress, || {
+            encrypt_path(&args.file, &audience, armor, output, &progress)
+        })
     })?;
     record(&cx.paths, "Encrypted with age", &args.file);
     file.map_or(Ok(()), |file| cx.out.file(file))

@@ -8,7 +8,7 @@ use crate::gui::pages::smime::{MoreFiles, WeakChoice, warning};
 use crate::gui::pages::{Shared, parts, parts::danger_button};
 use crate::gui::widgets::{
     columns, description, dialog, field_width, item_title, labelled, primary_button, section_gap,
-    strength_badge, text_field,
+    strength_badge, text_field, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
@@ -149,7 +149,7 @@ impl Examine {
                 self.start(ui, wanted.ok().flatten(), places);
             }
             if self.work.is_some() {
-                ui.spinner();
+                working(ui, "Reading the certificate");
             }
         });
         if let Some(findings) = parts::collect(&mut self.work, shared) {

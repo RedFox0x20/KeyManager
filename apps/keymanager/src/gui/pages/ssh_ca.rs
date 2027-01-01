@@ -15,7 +15,7 @@ use crate::gui::widgets::{
     NewPassphrase, SecretInput, algorithm_label, algorithm_warning, buttons, callout, card,
     columns, delete_buttons, description, field_width, form_dialog, item_title, labelled, loaded,
     page_header, primary_button, search_field, section_gap, strength_badge, symbol_button,
-    text_field,
+    text_field, working,
 };
 use crate::gui::worker::Task;
 use crate::health::ends_soon;
@@ -343,7 +343,7 @@ impl SshCa {
             search_field(ui, &mut self.search);
             view_switch(ui, &mut shared.settings.lists.view);
             if self.dialogs.is_working() {
-                ui.spinner();
+                working(ui, "Working");
             }
         });
     }
@@ -583,7 +583,7 @@ impl SshCa {
         task.poll();
         match task {
             Task::Running(_) => {
-                ui.spinner();
+                working(ui, "Making the list");
             }
             Task::Failed => {
                 callout(ui, Tone::Error, "The revocation list could not be made.");
@@ -658,7 +658,7 @@ impl SshCa {
         task.poll();
         match task {
             Task::Running(_) => {
-                ui.spinner();
+                working(ui, "Reading the certificate");
             }
             Task::Failed => {
                 callout(ui, Tone::Error, "The certificate could not be read.");

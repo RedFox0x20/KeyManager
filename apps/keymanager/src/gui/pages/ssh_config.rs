@@ -7,6 +7,7 @@ use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     buttons, callout, came_back, card, columns, description, diff_lines, field_width, icon_button,
     labelled, name_for_screen_readers, page_header, primary_button, section_gap, text_field,
+    working,
 };
 use crate::gui::worker::{Latest, Task};
 use crate::messages::printable_lines;
@@ -472,7 +473,7 @@ fn toolbar(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) -> bool {
             ui.label(RichText::new("Unsaved changes").color(color));
         }
         if !idle {
-            ui.spinner();
+            working(ui, "Working");
         }
     });
     reload
@@ -570,7 +571,7 @@ fn history(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) {
             Task::Done(backups) => backups.clone(),
             Task::Failed => Vec::new(),
             Task::Running(_) => {
-                ui.spinner();
+                working(ui, "Looking for earlier versions");
                 return;
             }
         };

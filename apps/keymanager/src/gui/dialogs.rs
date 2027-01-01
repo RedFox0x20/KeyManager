@@ -2,7 +2,7 @@
 
 use super::notice::Notices;
 use super::theme::Tone;
-use super::widgets::{announced_callout, form_dialog, start_again};
+use super::widgets::{announced_callout, form_dialog, start_again, working};
 use super::worker::{Task, Work};
 use crate::messages::printable_lines;
 use egui::{Context, Ui};
@@ -209,7 +209,7 @@ impl<D> Dialogs<D> {
             let goes_on = is_working && {
                 progress(ui);
                 let row = ui.horizontal(|ui| {
-                    ui.spinner();
+                    working(ui, "Working");
                     ui.button("Continue in the background").clicked()
                 });
                 row.inner

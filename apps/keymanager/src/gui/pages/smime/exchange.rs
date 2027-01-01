@@ -4,7 +4,9 @@ use super::fields::CertificateField;
 use crate::activity;
 use crate::gui::pages::parts::FileField;
 use crate::gui::pages::{Shared, finish_work};
-use crate::gui::widgets::{NewPassphrase, SecretInput, description, primary_button, text_field};
+use crate::gui::widgets::{
+    NewPassphrase, SecretInput, description, primary_button, text_field, working,
+};
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable, write_file};
 use crate::smime::{Stored, store};
@@ -104,7 +106,7 @@ impl Exchange {
             self.work = Some(Task::action(ui.ctx(), work));
         }
         if self.work.is_some() {
-            ui.spinner();
+            working(ui, "Working");
         }
     }
 
