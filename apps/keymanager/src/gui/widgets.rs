@@ -413,16 +413,22 @@ impl Default for SecretInput {
 impl SecretInput {
     pub fn show(&mut self, ui: &mut Ui, label: &str) -> Response {
         let width = field_width(ui);
-        self.show_sized(ui, label, width)
+        self.show_with(ui, label, width, "")
     }
 
     /// The same with a field of this width, or as wide as there is space.
     pub fn show_sized(&mut self, ui: &mut Ui, label: &str, width: f32) -> Response {
+        self.show_with(ui, label, width, "")
+    }
+
+    /// `hint` is what an empty field says.
+    fn show_with(&mut self, ui: &mut Ui, label: &str, width: f32, hint: &'static str) -> Response {
         SecretFields::of(ui.ctx()).add(&self.0);
         let mut secret = lock(&self.0);
         labelled(ui, label, |ui| {
             let field = egui::TextEdit::singleline(&mut **secret)
                 .password(true)
+                .hint_text(hint)
                 .desired_width(width);
             secret_text(ui, field)
         })
@@ -827,13 +833,14 @@ impl NewPassphrase {
     /// Only the fields, beside each other if there is space. For [`Self::optional`].
     pub fn show_fields(&mut self, ui: &mut Ui, (first, second): (&str, &str)) {
         columns(ui, 2, 160.0, |ui, index| {
-            if index == 0 {
-                self.passphrase.show(ui, first);
+            let (field, label) = if index == 0 {
+                (&mut self.passphrase, first)
             } else {
-                self.repeat.show(ui, second);
-            }
+                (&mut self.repeat, second)
+            };
+            let width = field_width(ui);
+            field.show_with(ui, label, width, "No password");
         });
-        description(ui, "Leave both empty for a key without a passphrase.");
     }
 
     /// Explains why the passphrase cannot be used yet.
@@ -843,7 +850,12 @@ impl NewPassphrase {
         } else if self.passphrase.is_empty() && !self.is_optional {
             Some("Enter a passphrase, or choose to store the key without one.")
         } else if !self.passphrase.matches(&self.repeat) {
-            Some("The passphrases do not match.")
+            // As the fields are called.
+            Some(if self.is_optional {
+                "The passwords do not match."
+            } else {
+                "The passphrases do not match."
+            })
         } else {
             None
         }

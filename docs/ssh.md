@@ -43,7 +43,7 @@ are two keys, side by side or, in a narrow window, one after the other:
   created on the server, never leaves it, and is named after this computer. Turn off *Let … log in to
   this computer* if you do not want that.
 
-If you leave the passphrase of a key empty, the key has none, and whoever gets its file can use it.
+If you leave the password of a key empty, the key has none, and whoever gets its file can use it.
 Below each key, you see which lines are added to which files, here and on the server.
 
 The server needs no entry in the configuration beforehand. On the
@@ -153,7 +153,7 @@ also log in to this computer. For a new host, choose it in the form of *Add host
 - Each direction has its own key. The host uses its key in `~/.ssh`. If it has none, or only a
   copy of a key from this computer, one is created there, with your default algorithm if the
   host knows it, and otherwise with Ed25519. The private key never leaves the host.
-- If a key has to be created on the host, it gets the file name and the passphrase from the form in
+- If a key has to be created on the host, it gets the file name and the password from the form in
   the window. On the command line, you are asked for them. Leave them empty there for the usual name
   and for no passphrase. This passphrase is independent of the one of your key here. If you choose a
   name, in the window or with `--remote-name`, only a key with this name is used, even if the host

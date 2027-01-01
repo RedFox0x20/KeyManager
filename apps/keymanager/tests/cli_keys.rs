@@ -836,7 +836,7 @@ fn terminal_asks_for_the_name_and_the_passphrase_of_the_key_on_the_host() {
 
     // Nothing but Enter: the usual name, and no passphrase.
     let shown = type_in("y\n\n\n");
-    assert!(shown.contains("without a passphrase"), "{shown}");
+    assert!(shown.contains("It is not encrypted."), "{shown}");
     assert!(opens(&home, "remote/.ssh/id_mldsa44_ed25519", None));
 }
 
@@ -1397,9 +1397,9 @@ fn window_sets_up_both_ways_without_a_terminal() {
             "click:File name there",
             "key:Ctrl+A",
             "type:back",
-            "click:Passphrase there",
+            "click:Password there",
             "type:battery staple",
-            "click:Repeat passphrase there",
+            "click:Repeat password there",
             "type:battery staple",
             "click:Set up both ways",
             "click:Close",

@@ -116,7 +116,7 @@ there `me`.
 9. Look into your own `~/.ssh/known_hosts`. The server is not in it.
 10. **Test account:** turn on the SSH server of this computer, and choose *Both ways* for
     `testserver`. The form shows which lines both computers get. As *Address of this
-    computer*, enter one that the server reaches. Leave the passphrases empty, and press *Set up both
+    computer*, enter one that the server reaches. Leave the passwords empty, and press *Set up both
     ways*. Afterwards, `ssh` on the server, with the name from the form, logs in to this computer
     without a password. For this step, leave out the variables of
     [Prepare](#prepare), as the SSH server of the system does not know them.

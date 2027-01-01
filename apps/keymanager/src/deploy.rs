@@ -161,8 +161,8 @@ impl Deployment<'_> {
         }
         if let Some(key) = found {
             guide.tell(&format!(
-                "{host} has the key ~/.ssh/{} already. It is used as it is, with the passphrase \
-                 that it has. For another one, choose another file name.",
+                "{host} has the key ~/.ssh/{} already. It is used as it is. For \
+                 another one, choose another file name.",
                 key.name
             ));
             return Ok(key);
@@ -171,12 +171,12 @@ impl Deployment<'_> {
         guide.step(&format!("Creating a key on {host}"));
         let key = login.create_key(&wanted, passphrase.as_ref())?;
         let protection = if passphrase.is_some() {
-            "with the passphrase"
+            "It is encrypted."
         } else {
-            "without a passphrase"
+            "It is not encrypted."
         };
         guide.tell(&format!(
-            "Created the key ~/.ssh/{} on {host}, {protection}.",
+            "Created the key ~/.ssh/{} on {host}. {protection}",
             key.name
         ));
         Ok(key)

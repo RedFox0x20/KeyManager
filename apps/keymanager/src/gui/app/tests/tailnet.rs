@@ -204,11 +204,11 @@ fn both_keys_are_named_after_the_other_computer() {
     }
     assert_eq!(unnamed_controls(&harness), Vec::<String>::new());
 
-    // Empty passphrases mean none, but both have to be the same.
+    // Empty passwords mean none, but both have to be the same.
     assert!(can_press(&harness, "Set up"));
     for (first, second) in [
-        ("Passphrase", "Repeat the passphrase"),
-        ("Passphrase there", "Repeat passphrase there"),
+        ("Password", "Repeat password"),
+        ("Password there", "Repeat password there"),
     ] {
         type_into(&mut harness, first, "battery staple");
         assert!(!can_press(&harness, "Set up"));
@@ -258,8 +258,8 @@ fn add_host_with_new_key(dir: &tempfile::TempDir) -> Harness<'static, App> {
     });
     assert_eq!(unnamed_controls(&harness), Vec::<String>::new());
     type_into(&mut harness, "Address", "new.example.org");
-    type_into(&mut harness, "Passphrase", "correct horse");
-    type_into(&mut harness, "Repeat the passphrase", "correct horse");
+    type_into(&mut harness, "Password", "correct horse");
+    type_into(&mut harness, "Repeat password", "correct horse");
     harness
 }
 

@@ -127,7 +127,7 @@ impl BothWays {
                     .on_hover_text("As the host reaches it. It goes into the configuration there.");
             }
         });
-        let fields = ("Passphrase there", "Repeat passphrase there");
+        let fields = ("Password there", "Repeat password there");
         self.passphrase.show_fields(ui, fields);
         if let Some(problem) = self.problem() {
             callout(ui, Tone::Warning, &problem);

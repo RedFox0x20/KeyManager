@@ -101,7 +101,7 @@ impl NewKey {
     /// Draws what matters for a single host, except for the name.
     pub fn show_short(&mut self, ui: &mut Ui) {
         self.algorithm_field(ui);
-        let fields = ("Passphrase", "Repeat the passphrase");
+        let fields = ("Password", "Repeat password");
         self.passphrase.show_fields(ui, fields);
     }
 
