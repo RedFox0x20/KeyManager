@@ -9,7 +9,7 @@ mod tailnet;
 use super::parts::facts;
 use super::ssh_keys::SshKeys;
 use super::{Page, Shared};
-use crate::cli::ssh::client;
+use crate::cli::ssh::{client, explain};
 use crate::gui::browser::{
     Action, Badge, Browser, Entry, Group, Place, card_actions, line, view_switch,
 };
@@ -614,6 +614,7 @@ fn show_report(ui: &mut Ui, report: &TestReport, place: Place) -> bool {
     let mut forget = false;
     match report.outcome {
         Outcome::Success => callout(ui, Tone::Good, "Logging in works."),
+        Outcome::NeedsAnswer => callout(ui, Tone::Info, explain(report.outcome)),
         Outcome::AuthenticationFailed => {
             callout(ui, Tone::Warning, "The server accepts none of your keys.");
         }
@@ -770,6 +771,25 @@ mod tests {
             assert!(shows(&harness, NEW_KEY), "{issue:?}");
             assert_eq!(shows(&harness, "Forget the old key"), can_forget);
         }
+    }
+
+    #[test]
+    fn locked_key_is_not_called_rejected() {
+        let (_dir, paths, _) = home();
+        let mut harness = page(&paths, HostKeyIssue::New);
+        let report = TestReport {
+            outcome: Outcome::NeedsAnswer,
+            key_exchange: None,
+            messages: "Permission denied (publickey).".to_owned(),
+            accepted: km_ssh::session::Accepted::default(),
+            host_key_issue: None,
+            host_key: None,
+        };
+        let tests = &mut harness.state_mut().hosts.tests;
+        tests.insert("web".to_owned(), Task::Done(Ok(report)));
+        harness.run_steps(3);
+        assert!(shows(&harness, "The server accepts your key"));
+        assert!(!shows(&harness, "none of your keys"));
     }
 
     #[test]

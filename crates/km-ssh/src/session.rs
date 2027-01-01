@@ -185,6 +185,9 @@ pub enum Outcome {
     Success,
     /// The server's key has not been accepted yet, or has changed.
     HostKeyProblem,
+    /// The server accepts a key, but the login did not go on without a question, such as
+    /// the one for the passphrase of the key.
+    NeedsAnswer,
     /// The server accepts none of the available keys.
     AuthenticationFailed,
     /// The server could not be reached.
@@ -275,6 +278,16 @@ impl Accepted {
     }
 }
 
+/// Whether the last server in the messages of `ssh -v` agreed to a key. It says so before
+/// the key has to sign anything.
+fn accepts_a_key(log: &str) -> bool {
+    // Servers on the way come first.
+    let start = log.rfind("debug1: Remote protocol version ");
+    log[start.unwrap_or_default()..]
+        .lines()
+        .any(|line| line.starts_with("debug1: Server accepts key: "))
+}
+
 impl TestReport {
     /// Whether the connection is protected against quantum computers.
     #[must_use]
@@ -309,7 +322,11 @@ impl TestReport {
         } else if find("Host key verification failed") {
             Outcome::HostKeyProblem
         } else if find("Permission denied") || find("Too many authentication failures") {
-            Outcome::AuthenticationFailed
+            if accepts_a_key(log) {
+                Outcome::NeedsAnswer
+            } else {
+                Outcome::AuthenticationFailed
+            }
         } else {
             Outcome::Unreachable
         };
@@ -425,6 +442,27 @@ mod tests {
         assert_eq!(outcome(1, login), Outcome::Success);
         assert_eq!(outcome(255, login), Outcome::Success);
         assert_eq!(outcome(255, ""), Outcome::Unreachable);
+    }
+
+    #[test]
+    fn report_tells_a_locked_key_from_one_that_is_not_accepted() {
+        let outcome = |log: &str| TestReport::parse(Some(255), log).outcome;
+        let server = "debug1: Remote protocol version 2.0, remote software version x\n";
+        let accepted = "debug1: Server accepts key: /k/id ED25519 SHA256:aaa explicit\n";
+        let denied = "git@example.org: Permission denied (publickey).\n";
+        assert_eq!(
+            outcome(&[server, accepted, denied].concat()),
+            Outcome::NeedsAnswer
+        );
+        assert_eq!(
+            outcome(&[server, denied].concat()),
+            Outcome::AuthenticationFailed
+        );
+        // Only a server on the way accepted a key.
+        assert_eq!(
+            outcome(&[server, accepted, server, denied].concat()),
+            Outcome::AuthenticationFailed
+        );
     }
 
     #[test]

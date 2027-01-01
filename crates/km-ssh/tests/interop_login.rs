@@ -104,6 +104,29 @@ fn our_default_key_logs_in_over_a_post_quantum_connection() {
 }
 
 #[test]
+fn a_locked_key_is_not_called_rejected() {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let source = Sandbox::new();
+    let key = KeyStore::new(source.path())
+        .generate(
+            "id",
+            SshAlgorithm::default(),
+            "",
+            Some(&"correct horse".into()),
+        )
+        .unwrap();
+    let server = Server::start(&key.public_key, "true");
+    let keys = server.sandbox.path().join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    std::fs::copy(&key.path, keys.join("id")).unwrap();
+    std::fs::write(keys.join("id.pub"), &key.public_key).unwrap();
+    let report = server.client().test("test").unwrap();
+    assert_eq!(report.outcome, Outcome::NeedsAnswer, "{report:?}");
+}
+
+#[test]
 fn a_key_the_server_does_not_know_is_rejected() {
     if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
         return;

@@ -104,6 +104,8 @@ All changes that users can notice. The format is that of
 
 ### Fixed
 
+- *Test* and `ssh host test` say when a server accepts a key that is still locked. Before, they said
+  that the server accepts none of your keys.
 - *Add host* adds a host to your SSH configuration only after its key was installed. Before, it was
   added even if that failed or the terminal was closed.
 - After a key was installed on a host, the program checks that the server accepts it.

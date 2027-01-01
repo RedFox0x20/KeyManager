@@ -61,7 +61,9 @@ If a server does not answer, nothing was sent to it. Check that it is on, that i
 runs, and that its firewall allows SSH. On a Mac, these are *Remote Login* under General > Sharing,
 and *Block all incoming connections* in the options of the firewall.
 
-The test also tells whether the connection uses a post-quantum key exchange.
+The test also tells whether the connection uses a post-quantum key exchange. It never asks for a
+passphrase. If the server accepts a key that is locked, the test says so; connect to enter the
+passphrase, or add the key to the agent first.
 
 A host stays in your SSH configuration when you delete its key. *Hosts* then marks it with
 *Key missing*, and `keymanager ssh host list` names the file. Choose another key with *Edit

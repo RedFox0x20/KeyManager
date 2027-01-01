@@ -706,6 +706,7 @@ const fn test_result(report: &TestReport) -> (&'static str, Exit) {
     match (report.outcome, report.host_key_issue) {
         (Outcome::Success, _) => ("success", Exit::Success),
         (Outcome::Unreachable, _) => ("unreachable", Exit::Unreachable),
+        (Outcome::NeedsAnswer, _) => ("needs-answer", Exit::Failure),
         (Outcome::AuthenticationFailed, _) => ("authentication-failed", Exit::Failure),
         (Outcome::HostKeyProblem, Some(HostKeyIssue::Changed)) => ("changed-host-key", Exit::Wrong),
         (Outcome::HostKeyProblem, Some(HostKeyIssue::Revoked)) => ("revoked-host-key", Exit::Wrong),
@@ -1119,6 +1120,10 @@ pub const fn explain(outcome: Outcome) -> &'static str {
         Outcome::Success => "Logging in works.",
         Outcome::HostKeyProblem => {
             "The server's key is unknown or has changed. Connect once in a terminal to check it."
+        }
+        Outcome::NeedsAnswer => {
+            "The server accepts your key, but the test cannot ask for a passphrase or password. \
+             Connect to enter it, or add the key to the agent first."
         }
         Outcome::AuthenticationFailed => "The server accepts none of your keys.",
         Outcome::Unreachable => "The server cannot be reached.",
