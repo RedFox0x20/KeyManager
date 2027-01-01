@@ -1,6 +1,7 @@
 //! Hosts from the configuration: connect, test and install keys.
 
 mod access;
+mod connect;
 mod host_key;
 mod install;
 mod remove;
@@ -31,7 +32,7 @@ use km_platform::paths::Paths;
 use km_ssh::config::{Scope, check_host_name};
 use km_ssh::session::{Outcome, SessionError, TestReport};
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 /// A host from the configuration.
@@ -78,6 +79,7 @@ pub struct Hosts {
     tailnet: tailnet::Tailnet,
     dialogs: Dialogs<host_key::Forget>,
     removals: Dialogs<remove::Remove>,
+    sessions: connect::Sessions,
     access: Dialogs<access::Manage>,
     /// The form for a host that is set up for the first time.
     setup: Option<setup::Setup>,
@@ -133,7 +135,7 @@ pub(super) fn in_terminal(shared: &mut Shared, arguments: &[&str]) {
     }
 }
 
-fn open_terminal(shared: &Shared, arguments: &[&str]) -> Result<(), String> {
+fn open_terminal(shared: &Shared, arguments: &[impl AsRef<OsStr>]) -> Result<(), String> {
     if !shared.may_open_windows {
         return Err("Opening a terminal is turned off here.".to_owned());
     }
@@ -173,6 +175,7 @@ impl Hosts {
             self.forget_tests();
         }
         self.access.collect(&mut shared.notices);
+        self.sessions.collect(&mut shared.notices);
         if self.removals.collect(&mut shared.notices) {
             self.is_outdated = true;
         }
@@ -227,6 +230,7 @@ impl Hosts {
         host_key::dialog(ui, &mut self.dialogs, shared);
         remove::dialog(ui, &mut self.removals, shared);
         access::dialog(ui, &mut self.access, shared);
+        self.sessions.dialog(ui, shared);
     }
 
     /// The key with which the user came here to install it.
@@ -297,7 +301,7 @@ impl Hosts {
                 .add_enabled(ready, egui::Button::new("Connect"))
                 .clicked()
             {
-                connect(shared, &host);
+                self.sessions.ask(ui, &host, &shared.paths);
             }
             if ui.add_enabled(ready, egui::Button::new("Test")).clicked() {
                 self.start_test(ui, shared, host);
@@ -358,7 +362,7 @@ impl Hosts {
             let device = devices.clone().find(|row| row.id == id);
             let target = host.map(|row| row.name.as_str());
             if let Some(target) = target.or_else(|| device.map(tailnet::Row::target)) {
-                connect(shared, target);
+                self.sessions.ask(ui, target, &shared.paths);
             }
         }
         self.browser = browser;
@@ -467,7 +471,7 @@ impl Hosts {
 
     fn connect_buttons(&mut self, ui: &mut Ui, host: &str, ready: bool, shared: &mut Shared) {
         if primary_button(ui, format!("{}  Connect", icon::TERMINAL_WINDOW), ready) {
-            connect(shared, host);
+            self.sessions.ask(ui, host, &shared.paths);
         }
         let test = egui::Button::new(format!("{}  Test", icon::PULSE));
         if ui
@@ -591,10 +595,6 @@ fn show_report(ui: &mut Ui, report: &TestReport, place: Place) -> bool {
             });
     }
     forget
-}
-
-fn connect(shared: &mut Shared, host: &str) {
-    in_terminal(shared, &["ssh", "host", "connect", "--wait-on-error", host]);
 }
 
 #[cfg(test)]

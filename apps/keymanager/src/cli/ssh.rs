@@ -144,9 +144,16 @@ pub enum Host {
     /// Open a session in this terminal
     Connect {
         host: String,
+        /// Log in as this user instead of the one in the configuration
+        #[arg(long)]
+        user: Option<String>,
         /// Wait for a key press if the connection fails
         #[arg(long, hide = true)]
         wait_on_error: bool,
+        /// Socket of the window that has the password of the server
+        #[cfg(unix)]
+        #[arg(long, hide = true, value_name = "SOCKET")]
+        password_from: Option<std::path::PathBuf>,
     },
     /// Check whether logging in with a key works
     ///
@@ -780,19 +787,48 @@ fn test_host(client: &Client, host: &str, cx: &Context) -> Result<Exit> {
     Ok(exit)
 }
 
+/// Prepares a session that gets the password from the window. If that is not possible,
+/// OpenSSH has to ask for it, and says itself what is wrong with its configuration.
+#[cfg(unix)]
+fn session_with_password(
+    client: &Client,
+    host: &str,
+    socket: &std::path::Path,
+) -> Option<std::process::Command> {
+    let login = client.login_name(host).ok()?;
+    let place = crate::prompt::asking_for_session(&login, socket)?;
+    client.connect_with_password(host, &place).ok()
+}
+
 fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
     let client = client(&cx.paths);
     match command {
         Host::List => list_hosts(cx)?,
         Host::Connect {
             host,
+            user,
             wait_on_error,
+            #[cfg(unix)]
+            password_from,
         } => {
             if *wait_on_error {
                 // In a window of its own, where nobody saw the command.
-                cx.message(&format!("Connecting to {}…", printable(host)));
+                let user = user.as_ref().map(|user| format!(" as {}", printable(user)));
+                let user = user.unwrap_or_default();
+                cx.message(&format!("Connecting to {}{user}…", printable(host)));
             }
-            let status = client.connect(host)?.status()?;
+            let client = client.with_user(user.clone());
+            #[cfg(unix)]
+            let with_password = password_from
+                .as_deref()
+                .and_then(|socket| session_with_password(&client, host, socket));
+            #[cfg(not(unix))]
+            let with_password = None;
+            let mut session = match with_password {
+                Some(session) => session,
+                None => client.connect(host)?,
+            };
+            let status = session.status()?;
             // OpenSSH uses 255 for its own errors, otherwise the exit code of
             // the last command, which is no reason to keep a window open.
             if status.code() == Some(255) {

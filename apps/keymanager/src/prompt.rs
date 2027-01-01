@@ -3,6 +3,8 @@
 
 #[cfg(feature = "gui")]
 use crate::gui::can_open_window;
+#[cfg(unix)]
+use crate::messages::printable_lines;
 use crate::messages::{printable, write_stdout};
 #[cfg(unix)]
 use anyhow::ensure;
@@ -16,7 +18,9 @@ use km_platform::paths::Paths;
 #[cfg(unix)]
 use km_platform::tty::{Chosen, Tty};
 use km_ssh::key::KeyError;
-#[cfg(feature = "gui")]
+#[cfg(unix)]
+use km_ssh::login_name::LoginName;
+#[cfg(any(unix, feature = "gui"))]
 use km_ssh::session::Asking;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -174,6 +178,15 @@ const ASKPASS_HOST: &str = "KEYMANAGER_ASKPASS_HOST";
 const ASKPASS_SETUP: &str = "KEYMANAGER_ASKPASS_SETUP";
 /// Names the socket of the window that shows the questions itself.
 const ASKPASS_WINDOW: &str = "KEYMANAGER_ASKPASS_WINDOW";
+/// Names the socket of the window that has the password for a session in a terminal.
+#[cfg(unix)]
+const ASKPASS_PASSWORD: &str = "KEYMANAGER_ASKPASS_PASSWORD";
+/// The user for whom that password is.
+#[cfg(unix)]
+const ASKPASS_USER: &str = "KEYMANAGER_ASKPASS_USER";
+/// The server for which that password is.
+#[cfg(unix)]
+const ASKPASS_SERVER: &str = "KEYMANAGER_ASKPASS_SERVER";
 /// What to say after a wrong passphrase.
 const WRONG_PASSPHRASE: &str = "That was not the right password.";
 /// How often a passphrase may be wrong.
@@ -214,6 +227,67 @@ pub fn asking_for_setup(host: &str, window: Option<&Path>) -> Option<Asking> {
     })
 }
 
+/// How OpenSSH gets the password of a server that the user typed in the window behind this
+/// socket, for a session in the terminal of this process. Everything else is asked in the
+/// terminal. Nothing if that is not possible.
+#[cfg(unix)]
+pub fn asking_for_session(login: &LoginName, password: &Path) -> Option<Asking> {
+    let terminal = km_platform::tty::current()?;
+    // Otherwise no question could be answered.
+    Tty::open(&terminal).ok()?;
+    Some(Asking::Program {
+        program: crate::program::path().ok()?.to_owned(),
+        variables: vec![
+            (ASKPASS_MARKER.into(), "1".into()),
+            (ASKPASS_TERMINAL.into(), terminal.into()),
+            (ASKPASS_PASSWORD.into(), password.into()),
+            (ASKPASS_USER.into(), login.user.as_str().into()),
+            (ASKPASS_SERVER.into(), login.host.as_str().into()),
+        ],
+    })
+}
+
+/// Answers OpenSSH for a session in a terminal: with the password from the window behind this
+/// socket if it asks for exactly that one, and otherwise with what the user types.
+#[cfg(unix)]
+fn ask_for_session(
+    question: &str,
+    only_informs: bool,
+    password: &Path,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let login = LoginName {
+        user: std::env::var(ASKPASS_USER)?,
+        host: std::env::var(ASKPASS_SERVER)?,
+    };
+    if !only_informs && login.is_asked_for_password(question) {
+        let prompt = Prompt::Server(ServerQuestion {
+            question: question.trim().to_owned(),
+            again: false,
+        });
+        // The window hands it out once, and may be closed. Then the user has to type it.
+        if let Ok(Some(answer)) = window::ask(password, &prompt) {
+            return Ok(Some(answer));
+        }
+    }
+    let terminal = std::env::var_os(ASKPASS_TERMINAL).context("there is nowhere to ask")?;
+    let mut terminal = Tty::open(terminal.as_ref())?;
+    // The server can choose the words.
+    let question = printable_lines(question.trim());
+    if only_informs {
+        terminal.show(&format!("{question}\n"))?;
+        return Ok(Some(Zeroizing::default()));
+    }
+    let is_hidden = !is_yes_or_no(&question);
+    let withdrawn = AtomicBool::new(false);
+    let answer = terminal.ask(&format!("{question} "), is_hidden, PATIENCE, &withdrawn)?;
+    Ok(answer.map(|text| Zeroizing::new(text.as_bytes().to_vec())))
+}
+
+/// Whether OpenSSH wants to know if it may go on, which is no secret.
+fn is_yes_or_no(question: &str) -> bool {
+    question.contains("(yes/no") || question.contains("type 'yes'")
+}
+
 /// Understands the question of OpenSSH about a server that it does not know.
 fn server_key_in(question: &str) -> Option<ServerKey> {
     let (_, text) = question.split_once("The authenticity of host '")?;
@@ -236,7 +310,7 @@ fn server_key_in(question: &str) -> Option<ServerKey> {
 /// Asks what OpenSSH or the server wants to know when a host is set up, apart from keys.
 fn ask_for_setup(question: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
     let withdrawn = AtomicBool::new(false);
-    if question.contains("(yes/no") || question.contains("type 'yes'") {
+    if is_yes_or_no(question) {
         // Nobody may agree to something that we do not understand.
         let Some(key) = server_key_in(question) else {
             return Ok(None);
@@ -295,6 +369,10 @@ fn ask_for_login(host: String, file: &str, sets_up: bool) -> Result<Option<Zeroi
 /// program again to ask for the PIN of a security key, or for a touch.
 pub fn answer_openssh(question: &str) -> Result<bool> {
     let only_informs = std::env::var_os("SSH_ASKPASS_PROMPT").is_some_and(|kind| kind == "none");
+    #[cfg(unix)]
+    if let Some(password) = std::env::var_os(ASKPASS_PASSWORD) {
+        return give(ask_for_session(question, only_informs, password.as_ref())?);
+    }
     let answer = match std::env::var(ASKPASS_HOST) {
         Ok(host) if !only_informs && !question.starts_with("Enter PIN for ") => {
             let sets_up = std::env::var_os(ASKPASS_SETUP).is_some();
@@ -308,6 +386,11 @@ pub fn answer_openssh(question: &str) -> Result<bool> {
         }
         _ => ask_for_openssh(short(question.trim()), only_informs)?,
     };
+    give(answer)
+}
+
+/// Hands the answer over to OpenSSH. Returns whether there is one.
+fn give(answer: Option<Zeroizing<Vec<u8>>>) -> Result<bool> {
     let Some(answer) = answer else {
         return Ok(false);
     };

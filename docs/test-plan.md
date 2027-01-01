@@ -111,7 +111,9 @@ there `me`.
    `testserver` appears in the list.
 6. Start the [agent](#questions-of-the-agent) and add the key, as in the first two steps there. Press
    *Test* for `testserver`. It says *Logging in works.*
-7. Press *Connect*. A terminal opens, and you are logged in without the password of the server.
+7. Press *Connect*. The window asks for the user name, which is filled in. Press *Connect* there. A
+   terminal opens, and you are logged in without the password of the server. Do it again with the
+   password of the server: you are logged in, and the terminal does not ask for it.
 8. `ssh -F ssh/config testserver` in your terminal logs in too. `testserver` is in
    `km-test/ssh/keymanager.conf`, and the first line of `km-test/ssh/config` includes this file.
 9. Look into your own `~/.ssh/known_hosts`. The server is not in it.

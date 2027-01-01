@@ -37,7 +37,7 @@ Now do the [test plan](test-plan.md). On this system, also look at these points:
 1. The shortcuts use Command instead of Ctrl, such as Command+K. Command+C, Command+V and Command+A work
    in every field, and Command+Q ends the program.
 2. When you close the window with Command+Q while a new backup is shown, it asks first.
-3. *Connect* on the page *Hosts* opens *Terminal*. The first time, macOS asks whether Key Manager may
+3. *Connect* on the page *Hosts* asks for the user name and then opens *Terminal*. The first time, macOS asks whether Key Manager may
    control it. After *Don't Allow*, the window goes on working.
 4. *Browse* can open files in *Documents*, *Desktop* and *Downloads*. macOS asks once for each.
 5. The question windows of the agent are in front of all others, also over a program that fills the

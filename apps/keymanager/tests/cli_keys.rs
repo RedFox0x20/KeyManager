@@ -1597,3 +1597,93 @@ fn question_during_a_test_goes_to_a_window() {
         "{messages}"
     );
 }
+
+/// A program in place of `ssh` that asks these questions like OpenSSH, and shows the answers.
+fn fake_ssh(home: &Home, questions: &[&str]) {
+    let mut script = "#!/bin/sh\n\
+        if [ \"$1\" = -G ]; then printf 'user me\\nhostname web.example.org\\n'; exit; fi\n\
+        echo \"arguments: $*\"\n"
+        .to_owned();
+    for question in questions {
+        let line = format!("echo \"got <$(\"$SSH_ASKPASS\" \"{question}\")>\"");
+        writeln!(script, "{line}").unwrap();
+    }
+    std::fs::create_dir(home.file("bin")).unwrap();
+    home.write("script", &script);
+    // Written by another process, as otherwise it could be busy when it is started.
+    let copy = "cat script > bin/ssh && chmod 700 bin/ssh";
+    let status = std::process::Command::new("sh")
+        .args(["-c", copy])
+        .current_dir(home.0.path())
+        .status();
+    assert!(status.unwrap().success());
+}
+
+#[test]
+fn password_from_the_window_goes_only_to_the_right_server() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    if !have_tools(&["script"]) {
+        return;
+    }
+    let home = Home::new();
+    let password = "me@web.example.org's password: ";
+    fake_ssh(
+        &home,
+        &[
+            "The host is web.example.org. Are you sure you want to continue connecting (yes/no/[fingerprint])? ",
+            "me@jump.example.org's password: ",
+            password,
+            // The window hands it out once only.
+            password,
+        ],
+    );
+    let listener = std::os::unix::net::UnixListener::bind(home.file("s")).unwrap();
+    let window = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut question = String::new();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        reader.read_line(&mut question).unwrap();
+        stream.write_all(b"+from-window").unwrap();
+        question
+    });
+    let line = format!(
+        "PATH=\"{}:$PATH\" \"$PROGRAM\" ssh host connect web --user me --password-from \"{}\"",
+        home.file("bin").display(),
+        home.file("s").display(),
+    );
+    let program = env!("CARGO_BIN_EXE_keymanager");
+    // In each question once.
+    let (place, answers) = ("example.org", ["yes", "for-jump", "typed"]);
+    let (code, shown) =
+        km_testkit::answer_in_terminal(program, home.0.path(), &line, place, &answers);
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(window.join().unwrap().contains(password.trim()));
+    let got: Vec<_> = shown
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("got <")?.strip_suffix('>'))
+        .collect();
+    assert_eq!(got, ["yes", "for-jump", "from-window", "typed"], "{shown}");
+    // Passwords are not shown while somebody types them. The other time is from our `ssh`.
+    for secret in ["for-jump", "typed"] {
+        assert_eq!(shown.matches(secret).count(), 1, "{shown}");
+    }
+    assert!(
+        shown.contains("PreferredAuthentications=password,"),
+        "{shown}"
+    );
+    assert!(shown.contains("-l me -- web"), "{shown}");
+}
+
+#[test]
+fn session_without_a_password_from_the_window_leaves_all_questions_to_openssh() {
+    let home = Home::new();
+    fake_ssh(&home, &[]);
+    let mut command = isolated(env!("CARGO_BIN_EXE_keymanager"), home.0.path());
+    let output = command
+        .env("PATH", home.file("bin"))
+        .args(["ssh", "host", "connect", "web", "--user", "me"])
+        .output()
+        .unwrap();
+    let shown = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(shown.trim(), "arguments: -F none -l me -- web");
+}

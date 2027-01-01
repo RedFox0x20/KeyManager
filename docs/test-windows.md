@@ -28,7 +28,7 @@ most. Do this page on Windows 10 and on Windows 11. All commands are for PowerSh
 
 Now do the [test plan](test-plan.md). On this system, also look at these points:
 
-1. *Connect* on the page *Hosts* opens a console, in which you can type.
+1. *Connect* on the page *Hosts* asks for the user name and then opens a console, in which you can type.
 2. While the window works, for example during a health check, no console flashes up.
 3. A password with `ä`, `é` and `ß`, typed in the window, is accepted in the console, and the other way
    round.

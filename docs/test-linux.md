@@ -99,7 +99,7 @@ through X11.
    `scripts/test-prompts.sh login` opens only one.
 2. In a tiling window manager, these windows float above the others, and are not stretched.
 3. Open a question while another program fills the screen. Write down whether you see it.
-4. Press *Connect* on the page *Hosts*. The terminal of your desktop opens. If the message says that no
+4. Press *Connect* on the page *Hosts*, and again in the question for the user name. The terminal of your desktop opens. If the message says that no
    terminal was found, enter yours in *Settings* as *Terminal command*, and try again.
 5. *Browse* opens the file dialog of your desktop. In a window manager without one, it opens none, and
    the window still works.

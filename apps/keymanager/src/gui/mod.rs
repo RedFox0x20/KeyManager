@@ -9,6 +9,8 @@ mod commands;
 mod detect;
 mod dialogs;
 mod dropped;
+#[cfg(unix)]
+mod handoff;
 mod logo;
 mod notice;
 #[cfg(feature = "offscreen")]

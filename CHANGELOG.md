@@ -21,6 +21,8 @@ All changes that users can notice. The format is that of
   see the line to add.
 - Window: keys are installed on a host without a terminal. The window itself asks for the password
   of the server. On Windows, questions appear in small windows.
+- Window: *Connect* asks for the user name, and for a password if you want to log in with one.
+  `keymanager ssh host connect` has the option `--user`.
 - A note if somebody whom the owner allowed seems to have revoked an OpenPGP key.
 - Packages contain the licences of all libraries and fonts.
 - `keymanager git setup --undo` ends signing in git.

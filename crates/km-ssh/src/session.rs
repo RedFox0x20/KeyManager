@@ -1,6 +1,6 @@
 //! Connects to hosts with the system's OpenSSH.
 
-use crate::config::{InvalidHost, check_host_name};
+use crate::config::{InvalidHost, InvalidUser, check_host_name, check_user_name};
 use crate::login::{Login, try_login};
 use km_platform::tools::background_command;
 use std::ffi::OsString;
@@ -23,6 +23,12 @@ pub enum SessionError {
     /// The host name is not usable.
     #[error(transparent)]
     Host(#[from] InvalidHost),
+    /// The user name is not usable.
+    #[error(transparent)]
+    User(#[from] InvalidUser),
+    /// OpenSSH refuses its configuration.
+    #[error("OpenSSH cannot use its configuration: {0}")]
+    Settings(String),
     /// OpenSSH could not be started.
     #[error("cannot run ssh: {0}")]
     Start(#[from] io::Error),
@@ -81,14 +87,21 @@ impl Asking {
         match self {
             // Not a background command, since it may need the terminal.
             Self::Terminal => Command::new("ssh"),
-            Self::Program { program, variables } => {
+            Self::Program { .. } => {
                 let mut command = background_command("ssh");
-                command
-                    .env("SSH_ASKPASS", program)
-                    .env("SSH_ASKPASS_REQUIRE", "force")
-                    .envs(variables.iter().map(|(name, value)| (name, value)));
+                self.prepare(&mut command);
                 command
             }
+        }
+    }
+
+    /// Lets OpenSSH ask through the program, if there is one.
+    fn prepare(&self, command: &mut Command) {
+        if let Self::Program { program, variables } = self {
+            command
+                .env("SSH_ASKPASS", program)
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .envs(variables.iter().map(|(name, value)| (name, value)));
         }
     }
 }
@@ -98,6 +111,7 @@ impl Asking {
 pub struct Client {
     config: Option<PathBuf>,
     port: Option<u16>,
+    user: Option<String>,
 }
 
 /// Asks OpenSSH which settings it would use, with the arguments for a connection. The
@@ -136,7 +150,7 @@ impl Client {
     pub fn with_config(path: impl Into<PathBuf>) -> Self {
         Self {
             config: Some(path.into()),
-            port: None,
+            ..Self::default()
         }
     }
 
@@ -144,6 +158,13 @@ impl Client {
     #[must_use]
     pub const fn with_port(mut self, port: Option<u16>) -> Self {
         self.port = port;
+        self
+    }
+
+    /// Logs in as this user instead of the one in the configuration or before the `@`.
+    #[must_use]
+    pub fn with_user(mut self, user: Option<String>) -> Self {
+        self.user = user;
         self
     }
 
@@ -156,6 +177,10 @@ impl Client {
         if let Some(port) = self.port {
             arguments.extend(["-p".into(), port.to_string().into()]);
         }
+        if let Some(user) = &self.user {
+            check_user_name(user)?;
+            arguments.extend(["-l".into(), user.into()]);
+        }
         arguments.extend(["--".into(), host.into()]);
         Ok(arguments)
     }
@@ -163,9 +188,28 @@ impl Client {
     /// Prepares an interactive session.
     ///
     /// # Errors
-    /// Fails when the host name is not usable.
+    /// Fails when the host name or the user name is not usable.
     pub fn connect(&self, host: &str) -> Result<Command, SessionError> {
         let mut command = Command::new("ssh");
+        command.args(self.arguments(host)?);
+        Ok(command)
+    }
+
+    /// Prepares an interactive session for a user who wants to log in with a password. It
+    /// is tried before the keys, since a server ends the login after too many of them.
+    ///
+    /// # Errors
+    /// As for [`Self::connect`].
+    pub fn connect_with_password(
+        &self,
+        host: &str,
+        place: &Asking,
+    ) -> Result<Command, SessionError> {
+        let mut command = Command::new("ssh");
+        place.prepare(&mut command);
+        let order = "PreferredAuthentications=password,keyboard-interactive,publickey,\
+                     hostbased,gssapi-with-mic";
+        command.args(["-o", order, "-o", "PasswordAuthentication=yes"]);
         command.args(self.arguments(host)?);
         Ok(command)
     }

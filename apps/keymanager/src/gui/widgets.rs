@@ -422,7 +422,13 @@ impl SecretInput {
     }
 
     /// `hint` is what an empty field says.
-    fn show_with(&mut self, ui: &mut Ui, label: &str, width: f32, hint: &'static str) -> Response {
+    pub fn show_with(
+        &mut self,
+        ui: &mut Ui,
+        label: &str,
+        width: f32,
+        hint: &'static str,
+    ) -> Response {
         SecretFields::of(ui.ctx()).add(&self.0);
         let mut secret = lock(&self.0);
         labelled(ui, label, |ui| {

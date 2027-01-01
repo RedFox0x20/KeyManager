@@ -87,11 +87,7 @@ fn is_safe(label: &str, has_card: bool) -> bool {
     if label.ends_with("Look for cards") {
         return has_card;
     }
-    if label.starts_with("Connect to ") {
-        return false;
-    }
     ![
-        "Connect",
         "Test",
         "Manage keys",
         "Start the agent",

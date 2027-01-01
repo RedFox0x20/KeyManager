@@ -17,6 +17,7 @@ pub mod host_config;
 pub mod key;
 pub mod known_hosts;
 pub mod login;
+pub mod login_name;
 pub mod rotation;
 pub mod server;
 pub mod session;

@@ -17,6 +17,8 @@
 - Passwords are never arguments of a command, because other programs could see them.
 - The password of a server goes only to OpenSSH, for one login. Between the window and OpenSSH, it
   passes through a private folder that other users cannot open, and it is never written to a file.
+  A password for *Connect* waits there until the terminal fetches it, once and for two minutes at most.
+  It goes only to the account that you chose, not to servers on the way.
 - Other programs are started with separate arguments. A shell only runs a few fixed scripts, which
   are [for servers](https://github.com/RedFox0x20/KeyManager/tree/master/crates/km-ssh/src/scripts)
   and [for the agent](https://github.com/RedFox0x20/KeyManager/tree/master/crates/km-agent/src/scripts).

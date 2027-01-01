@@ -33,6 +33,13 @@ Keys in an older format, such as `BEGIN RSA PRIVATE KEY`, work with a warning.
 *Hosts* lists the servers in your SSH configuration. You can open a session in your
 terminal, test the login, and install a key.
 
+*Connect* asks as which user you want to log in, and suggests the one from your configuration. The
+password is optional. Leave it empty to log in with a key or a certificate; if the server wants a
+password after all, the terminal asks for it. If you enter one, it is tried before your keys, and
+only once. On Windows, only the terminal asks for the password. On the command line:
+
+    keymanager ssh host connect server --user admin
+
 *Add host* sets up a server for the first time, usually in both directions. Enter its address. Below
 are two keys, side by side or, in a narrow window, one after the other:
 

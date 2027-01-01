@@ -733,6 +733,24 @@ pub fn check_host_name(name: &str) -> Result<(), InvalidHost> {
     }
 }
 
+/// The user name is not usable.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{0}` is not a valid user name")]
+pub struct InvalidUser(String);
+
+/// Checks the name of a user on a server. Servers have their own rules, so only names that
+/// `ssh` could take for an option, and control characters, are rejected.
+///
+/// # Errors
+/// Fails when the name is not usable.
+pub fn check_user_name(name: &str) -> Result<(), InvalidUser> {
+    if name.is_empty() || name.starts_with('-') || name.contains(char::is_control) {
+        Err(InvalidUser(name.to_owned()))
+    } else {
+        Ok(())
+    }
+}
+
 /// Writes text as a Nix string.
 pub(crate) fn nix_string(text: &str) -> String {
     let escaped = text
