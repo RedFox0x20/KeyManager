@@ -721,7 +721,7 @@ impl Identity {
             command.arg("-o").arg(option);
         }
         command.args(client.arguments(host)?);
-        Ok(try_login(&mut command).map_err(SessionError::Start)?)
+        Ok(try_login(&mut command, |_| {}).map_err(SessionError::Start)?)
     }
 
     /// Opens a connection with this key. The configuration may name more keys,

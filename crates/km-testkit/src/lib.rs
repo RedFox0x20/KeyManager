@@ -14,7 +14,7 @@ pub mod pebble;
 use km_platform::tools::{POST_QUANTUM_SSH_KEY, SshSupport, Support};
 use serde_json::Value;
 use std::ffi::OsStr;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::LazyLock;
@@ -317,6 +317,52 @@ pub fn type_in_terminal(
     drop(input);
     let shown = String::from_utf8_lossy(&output.stdout).into_owned();
     (output.status.code(), shown)
+}
+
+/// Runs a line of shell like [`type_in_terminal`], and types one answer each time that
+/// this question appears. Programs such as `ssh` throw away what was typed before.
+///
+/// # Panics
+/// Panics when the tool `script` is missing or fails.
+#[must_use]
+pub fn answer_in_terminal(
+    program: &str,
+    home: &Path,
+    line: &str,
+    question: &str,
+    answers: &[&str],
+) -> (Option<i32>, String) {
+    let mut child = in_terminal(home, line)
+        .env("SHELL", "/bin/sh")
+        .env("PROGRAM", program)
+        .env_remove("KEYMANAGER_NO_TERMINAL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("script starts");
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    let mut answers = answers.iter();
+    let mut shown = Vec::new();
+    let mut seen = 0;
+    let mut part = [0; 1024];
+    loop {
+        // Linux reports the end of a terminal as an error.
+        let length = output.read(&mut part).unwrap_or_default();
+        if length == 0 {
+            break;
+        }
+        shown.extend_from_slice(&part[..length]);
+        let questions = String::from_utf8_lossy(&shown).matches(question).count();
+        for _ in seen..questions {
+            let answer = answers.next().copied().unwrap_or_default();
+            writeln!(input, "{answer}").unwrap();
+        }
+        seen = questions;
+    }
+    let status = child.wait().unwrap();
+    drop(input);
+    (status.code(), String::from_utf8_lossy(&shown).into_owned())
 }
 
 /// Runs a program like [`type_in_terminal`], with arguments that contain no spaces, and

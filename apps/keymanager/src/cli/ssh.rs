@@ -27,7 +27,7 @@ use km_ssh::config::{Document, Scope, to_home_manager};
 use km_ssh::config_file::{self, ConfigFile};
 use km_ssh::health::{Unlisted, unlisted_keys};
 use km_ssh::login::Login;
-use km_ssh::session::{Client, HostKeyIssue, Outcome, SessionError, TestReport};
+use km_ssh::session::{Asking, Client, HostKeyIssue, Outcome, SessionError, TestReport};
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart};
 use km_ssh::way_back::{self, HostKey, Wanted};
 use km_ssh::{agent_client, store};
@@ -150,6 +150,9 @@ pub enum Host {
         wait_on_error: bool,
     },
     /// Check whether logging in with a key works
+    ///
+    /// In a terminal, you are asked for the passphrase of the key if it is needed. No
+    /// command runs on the server.
     ///
     /// Ends with 3 if the server has another key than before or a revoked one, 4 if
     /// OpenSSH does not know its key yet, and 6 if it cannot be reached.
@@ -736,6 +739,13 @@ fn test_host(client: &Client, host: &str, cx: &Context) -> Result<Exit> {
     let report = cx.wait(&format!("Connecting to {}", printable(host)), || {
         client.test(host)
     })?;
+    let asks = report.outcome == Outcome::NeedsAnswer && super::keys::is_interactive(cx);
+    let report = if asks {
+        cx.message("The server accepts your key. Logging in with it…");
+        client.test_asking(host, &Asking::Terminal)?
+    } else {
+        report
+    };
     let (outcome, exit) = test_result(&report);
     let known_keys = host_keys::known(client, host, &report);
     let mut text = host_keys::explain(host, &report, &known_keys)
@@ -749,7 +759,8 @@ fn test_host(client: &Client, host: &str, cx: &Context) -> Result<Exit> {
         // Writing to a string cannot fail.
         let _ = writeln!(text, "Key exchange: {kex} ({kind})");
     }
-    if report.outcome != Outcome::Success && !report.messages.is_empty() {
+    // In the terminal, they were shown as they came.
+    if report.outcome != Outcome::Success && !report.messages.is_empty() && !asks {
         // The server can put text of its own in here.
         for line in report.messages.lines() {
             let _ = writeln!(text, "{}", printable(line));
@@ -1122,8 +1133,8 @@ pub const fn explain(outcome: Outcome) -> &'static str {
             "The server's key is unknown or has changed. Connect once in a terminal to check it."
         }
         Outcome::NeedsAnswer => {
-            "The server accepts your key, but the test cannot ask for a passphrase or password. \
-             Connect to enter it, or add the key to the agent first."
+            "The server accepts your key, but the login was not completed. Either the key was not \
+             unlocked, or the server asks for more than a key."
         }
         Outcome::AuthenticationFailed => "The server accepts none of your keys.",
         Outcome::Unreachable => "The server cannot be reached.",

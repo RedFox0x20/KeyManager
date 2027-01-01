@@ -4,7 +4,7 @@ use crate::config::{InvalidHost, check_host_name};
 use crate::login::{Login, try_login};
 use km_platform::tools::background_command;
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -53,6 +53,20 @@ fn explanation(messages: &str) -> String {
     } else {
         format!(": {messages}")
     }
+}
+
+/// Where OpenSSH asks the user.
+#[derive(Debug, Clone)]
+pub enum Asking {
+    /// In the terminal of this process.
+    Terminal,
+    /// Through a program, which gets the question as its argument and prints the answer.
+    Program {
+        /// The program to start.
+        program: PathBuf,
+        /// More variables for its environment.
+        variables: Vec<(OsString, OsString)>,
+    },
 }
 
 /// Starts OpenSSH with the right configuration.
@@ -141,21 +155,55 @@ impl Client {
     /// # Errors
     /// Fails when the host name is not usable or OpenSSH cannot be started.
     pub fn test(&self, host: &str) -> Result<TestReport, SessionError> {
-        let mut command = background_command("ssh");
+        let command = background_command("ssh");
+        self.test_with(command, host, &["BatchMode=yes"], |_| {})
+    }
+
+    /// Tries to log in once more after [`Self::test`] found that the server accepts a key
+    /// that is locked. Now the user is asked for its passphrase, and may have to touch a
+    /// security key.
+    ///
+    /// Only keys count, so nobody is asked for a password of the server.
+    ///
+    /// # Errors
+    /// As for [`Self::test`].
+    pub fn test_asking(&self, host: &str, place: &Asking) -> Result<TestReport, SessionError> {
+        let only_keys = ["BatchMode=no", "PreferredAuthentications=publickey"];
+        match place {
+            Asking::Terminal => self.test_with(Command::new("ssh"), host, &only_keys, |text| {
+                let _ = io::stderr().write_all(text.as_bytes());
+            }),
+            Asking::Program { program, variables } => {
+                let mut command = background_command("ssh");
+                command
+                    .env("SSH_ASKPASS", program)
+                    .env("SSH_ASKPASS_REQUIRE", "force")
+                    .envs(variables.iter().map(|(name, value)| (name, value)));
+                self.test_with(command, host, &only_keys, |_| {})
+            }
+        }
+    }
+
+    fn test_with(
+        &self,
+        mut command: Command,
+        host: &str,
+        options: &[&str],
+        show: impl FnMut(&str),
+    ) -> Result<TestReport, SessionError> {
         command.args(["-v", "-T", "-N"]);
-        for option in [
-            "BatchMode=yes",
+        for option in options.iter().copied().chain([
             "ConnectTimeout=10",
             // An open connection would make every test succeed.
             "ControlMaster=no",
             "ControlPath=none",
             "ClearAllForwardings=yes",
             "RemoteCommand=none",
-        ] {
+        ]) {
             command.args(["-o", option]);
         }
         command.args(self.arguments(host)?);
-        let (code, log) = try_login(&mut command)?;
+        let (code, log) = try_login(&mut command, show)?;
         Ok(TestReport::parse(code, &log))
     }
 }
@@ -278,14 +326,14 @@ impl Accepted {
     }
 }
 
-/// Whether the last server in the messages of `ssh -v` agreed to a key. It says so before
-/// the key has to sign anything.
+/// Whether the last server in the messages of `ssh -v` agreed to a key, and then did not
+/// let us in. It agrees before the key has to sign anything.
 fn accepts_a_key(log: &str) -> bool {
     // Servers on the way come first.
     let start = log.rfind("debug1: Remote protocol version ");
-    log[start.unwrap_or_default()..]
-        .lines()
-        .any(|line| line.starts_with("debug1: Server accepts key: "))
+    let lines = log[start.unwrap_or_default()..].lines();
+    let has = |text: &str| lines.clone().any(|line| line.starts_with(text));
+    has("debug1: Server accepts key: ") && !has("Authenticated to ")
 }
 
 impl TestReport {
@@ -321,12 +369,11 @@ impl TestReport {
             Outcome::Success
         } else if find("Host key verification failed") {
             Outcome::HostKeyProblem
+        } else if accepts_a_key(log) {
+            // Some servers hang up if an answer takes too long.
+            Outcome::NeedsAnswer
         } else if find("Permission denied") || find("Too many authentication failures") {
-            if accepts_a_key(log) {
-                Outcome::NeedsAnswer
-            } else {
-                Outcome::AuthenticationFailed
-            }
+            Outcome::AuthenticationFailed
         } else {
             Outcome::Unreachable
         };
@@ -356,8 +403,6 @@ impl TestReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use std::io::Write as _;
 
     #[test]
     fn connect_rejects_a_host_that_looks_like_an_option() {
@@ -462,6 +507,17 @@ mod tests {
         assert_eq!(
             outcome(&[server, accepted, server, denied].concat()),
             Outcome::AuthenticationFailed
+        );
+        assert_eq!(
+            outcome(&[server, accepted, "Connection closed.\n"].concat()),
+            Outcome::NeedsAnswer
+        );
+        // The server on the way let us in, and the target cannot be reached.
+        let way = "debug1: Executing proxy command: exec ssh -v -W '[target]:22' jump\n";
+        let jump = "Authenticated to jump ([192.0.2.1]:22) using \"publickey\".\n";
+        assert_eq!(
+            outcome(&[way, server, accepted, jump].concat()),
+            Outcome::Unreachable
         );
     }
 

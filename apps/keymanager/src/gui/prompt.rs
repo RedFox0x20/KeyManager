@@ -258,6 +258,7 @@ impl Dialog {
             Prompt::Passphrase(_)
             | Prompt::CardPin { .. }
             | Prompt::Unlock { .. }
+            | Prompt::LoginTest(_)
             | Prompt::Pin(_) => ask_secret(ui, &mut self.passphrase, &words),
         }
     }
@@ -373,7 +374,7 @@ mod tests {
         Prompt::Approve(request(key))
     }
 
-    fn prompts() -> [Prompt; 8] {
+    fn prompts() -> [Prompt; 9] {
         let question = "Confirm user presence for key ED25519-SK SHA256:".to_owned();
         let key = "somebody@example.org".to_owned();
         let card = CardPin {
@@ -406,6 +407,11 @@ mod tests {
                 request: request("somebody@example.org"),
                 wrong: true,
             },
+            Prompt::LoginTest(crate::prompt::LoginTest {
+                host: key.clone(),
+                file: key.clone(),
+                wrong: true,
+            }),
             Prompt::Pin(question.clone()),
             Prompt::Touch(question),
         ]

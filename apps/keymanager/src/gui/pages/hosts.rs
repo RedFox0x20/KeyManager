@@ -22,12 +22,13 @@ use crate::gui::widgets::{
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
+use crate::prompt::asking_for_test;
 use crate::rotation::user_files;
 use egui::{ComboBox, RichText, ScrollArea, TextEdit, Ui};
 use egui_phosphor::regular as icon;
 use km_platform::paths::Paths;
 use km_ssh::config::{Scope, check_host_name};
-use km_ssh::session::{Outcome, TestReport};
+use km_ssh::session::{Outcome, SessionError, TestReport};
 use km_ssh::store::check_new_name;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -553,8 +554,16 @@ impl Hosts {
     fn start_test(&mut self, ui: &Ui, shared: &Shared, host: String) {
         let client = client(&shared.paths);
         let name = host.clone();
+        let test = move || {
+            let report = client.test(&host)?;
+            // A key that is locked needs its passphrase, or else this is no test.
+            match asking_for_test(&host).filter(|_| report.outcome == Outcome::NeedsAnswer) {
+                Some(place) => client.test_asking(&host, &place),
+                None => Ok(report),
+            }
+        };
         let task = Task::spawn(ui.ctx(), move || {
-            client.test(&host).map_err(|e| e.to_string())
+            test().map_err(|error: SessionError| error.to_string())
         });
         self.tests.insert(name, task);
     }

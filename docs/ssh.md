@@ -61,9 +61,11 @@ If a server does not answer, nothing was sent to it. Check that it is on, that i
 runs, and that its firewall allows SSH. On a Mac, these are *Remote Login* under General > Sharing,
 and *Block all incoming connections* in the options of the firewall.
 
-The test also tells whether the connection uses a post-quantum key exchange. It never asks for a
-passphrase. If the server accepts a key that is locked, the test says so; connect to enter the
-passphrase, or add the key to the agent first.
+The test also tells whether the connection uses a post-quantum key exchange. It passes
+as soon as the login with a key succeeds, also on servers without a shell, such as github.com. If
+the server accepts a key that is locked, you are asked for its passphrase: in a small window, or in
+the terminal if you use `ssh host test`. With `--batch`, nobody is asked, and the result is that the
+login was not completed.
 
 A host stays in your SSH configuration when you delete its key. *Hosts* then marks it with
 *Key missing*, and `keymanager ssh host list` names the file. Choose another key with *Edit

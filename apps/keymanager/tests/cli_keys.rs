@@ -1384,3 +1384,55 @@ fn key_that_the_server_ignores_is_not_called_installed() {
     assert!(home.read("report/result").contains("cannot log in there"));
     assert!(home.read(LIST).ends_with(&home.ok("ssh export next")));
 }
+
+/// A server that accepts only the key `locked`, which has a passphrase, and that ends
+/// every session like a git host.
+fn world_with_a_locked_key() -> (Home, Server) {
+    let (home, server) = world("", &["locked"]);
+    home.ok("ssh generate locked --algorithm ed25519 --passphrase-file pass");
+    home.write(LIST, &home.ok("ssh export locked"));
+    home.write("session", "exit 1\n");
+    (home, server)
+}
+
+#[test]
+fn test_of_a_host_asks_for_the_passphrase_in_a_terminal() {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen", "script"]) {
+        return;
+    }
+    let (home, _server) = world_with_a_locked_key();
+    let (code, messages) = home.fail("--batch ssh host test test");
+    assert_eq!(code, 1, "{messages}");
+    let program = env!("CARGO_BIN_EXE_keymanager");
+    let line = "\"$PROGRAM\" ssh host test test";
+    let question = "Enter passphrase for key";
+    let test = |answers: &[&str]| {
+        km_testkit::answer_in_terminal(program, home.0.path(), line, question, answers)
+    };
+    let (code, shown) = test(&["wrong", "correct horse"]);
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.contains("Logging in works"), "{shown}");
+    let (code, shown) = test(&[]);
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(shown.contains("was not completed"), "{shown}");
+}
+
+#[cfg(feature = "offscreen")]
+#[test]
+fn test_of_a_host_asks_for_the_passphrase_in_a_window() {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let (home, _server) = world_with_a_locked_key();
+    // An empty answer stands for a window that somebody closes.
+    for (answer, logins) in [("", 0), ("wrong", 0), ("correct horse", 1)] {
+        let mut command = isolated(env!("CARGO_BIN_EXE_keymanager"), home.0.path());
+        command.args(["gui", "--only-steps", "--step", "click:Hosts"]);
+        command.args(["--step", "click:Test"]);
+        let output = command.env("KEYMANAGER_TEST_ANSWER", answer).output();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{answer}: {output:?}");
+        let log = home.read("log");
+        assert_eq!(log.matches("Accepted publickey").count(), logins, "{log}");
+    }
+}

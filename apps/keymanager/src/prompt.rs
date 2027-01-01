@@ -15,6 +15,9 @@ use km_hardware::fido::ASKPASS_MARKER;
 use km_platform::paths::Paths;
 #[cfg(unix)]
 use km_platform::tty::{Chosen, Tty};
+use km_ssh::key::KeyError;
+#[cfg(feature = "gui")]
+use km_ssh::session::Asking;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -43,6 +46,8 @@ pub enum Prompt {
         /// Whether the answer before was wrong.
         wrong: bool,
     },
+    /// The passphrase of a key with which OpenSSH logs in, to test a host.
+    LoginTest(LoginTest),
     /// The PIN of a security key, with the words of OpenSSH.
     Pin(String),
     /// Tells the user to touch the security key. OpenSSH closes the window.
@@ -60,6 +65,16 @@ pub struct KeyUse {
     pub name: String,
     pub fingerprint: String,
     pub purpose: Purpose,
+}
+
+/// A key that a host accepts and that is locked.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginTest {
+    pub host: String,
+    /// The file of the key.
+    pub file: String,
+    /// Whether the answer before was wrong.
+    pub wrong: bool,
 }
 
 /// How much of a long name is shown, from its start and from its end.
@@ -98,6 +113,7 @@ impl Prompt {
             Self::Unlock { request, wrong } => Wording::unlocking(request, *wrong),
             Self::Passphrase(key) => Wording::passphrase(key),
             Self::CardPin { key, card } => Wording::card_pin(key, card),
+            Self::LoginTest(test) => Wording::login_test(test),
             Self::Pin(question) => Wording::security_key_pin(question),
             Self::Touch(question) => Wording::touch(
                 Subject::SecurityKey,
@@ -117,12 +133,82 @@ impl Prompt {
 #[cfg(unix)]
 const ASKPASS_TERMINAL: &str = "KEYMANAGER_ASKPASS_TERMINAL";
 
+/// Names the host whose login is tested, if OpenSSH asks for that.
+const ASKPASS_HOST: &str = "KEYMANAGER_ASKPASS_HOST";
+/// What to say after a wrong passphrase.
+const WRONG_PASSPHRASE: &str = "That was not the right passphrase.";
+/// How often a passphrase may be wrong.
+const TRIES: usize = 3;
+
+/// How OpenSSH can ask for a passphrase while it tests a host, or nothing if no window
+/// can be opened.
+#[cfg(feature = "gui")]
+pub fn asking_for_test(host: &str) -> Option<Asking> {
+    let program = crate::program::path().ok().filter(|_| has_window())?;
+    Some(Asking::Program {
+        program: program.to_owned(),
+        variables: vec![
+            (ASKPASS_MARKER.into(), "1".into()),
+            (ASKPASS_HOST.into(), host.into()),
+        ],
+    })
+}
+
+/// The file of the key for which OpenSSH wants the passphrase.
+fn key_in_question(question: &str) -> Option<&str> {
+    question
+        .trim()
+        .strip_prefix("Enter passphrase for key '")?
+        .strip_suffix("':")
+}
+
+/// Asks for the passphrase of a key. OpenSSH would ask again after a wrong one, without
+/// telling why, so it is checked here.
+fn ask_for_test(host: String, file: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    // OpenSSH shortens long names. Then it has to check the passphrase.
+    let key = std::fs::read(file).ok().map(Zeroizing::new);
+    let mut prompt = LoginTest {
+        host,
+        file: file.to_owned(),
+        wrong: false,
+    };
+    let withdrawn = AtomicBool::new(false);
+    for left in (0..TRIES).rev() {
+        let question = Prompt::LoginTest(prompt.clone());
+        let Some(answer) = ask_in_window(&question, &withdrawn)? else {
+            return Ok(None);
+        };
+        let is_wrong = key.as_ref().is_some_and(|key| {
+            let passphrase = std::str::from_utf8(&answer).map(SecretString::from);
+            passphrase.is_ok_and(|passphrase| {
+                let unlocked = km_ssh::key::unlock(key, Some(&passphrase));
+                matches!(unlocked, Err(KeyError::WrongPassphrase))
+            })
+        });
+        if !is_wrong || left == 0 {
+            return Ok(Some(answer));
+        }
+        prompt.wrong = true;
+    }
+    Ok(None)
+}
+
 /// Answers `ssh-keygen` or the `ssh-agent` behind our agent, which start this
 /// program again to ask for the PIN of a security key, or for a touch.
 pub fn answer_openssh(question: &str) -> Result<bool> {
-    let question = short(question.trim());
     let only_informs = std::env::var_os("SSH_ASKPASS_PROMPT").is_some_and(|kind| kind == "none");
-    let Some(answer) = ask_for_openssh(question, only_informs)? else {
+    let answer = match std::env::var(ASKPASS_HOST) {
+        Ok(host) if !only_informs && !question.starts_with("Enter PIN for ") => {
+            // Anything else would be about the server, such as its key or a password. A
+            // test does not ask for that, and the server may have chosen the words.
+            let Some(file) = key_in_question(question) else {
+                return Ok(false);
+            };
+            ask_for_test(host, file)?
+        }
+        _ => ask_for_openssh(short(question.trim()), only_informs)?,
+    };
+    let Some(answer) = answer else {
         return Ok(false);
     };
     write_stdout(&answer)?;
@@ -446,7 +532,7 @@ impl Wording {
         words.warning = Self::warning(request);
         words.mistake = wrong.then_some(match request.card {
             Some(_) => "That was not the right PIN.",
-            None => "That was not the right passphrase.",
+            None => WRONG_PASSPHRASE,
         });
         words
     }
@@ -456,6 +542,17 @@ impl Wording {
     fn passphrase(key: &KeyUse) -> Self {
         let action = describe_action(key.subject, &key.purpose, None);
         Self::secret(key.subject, action, key.facts(), &key.purpose)
+    }
+
+    /// Asks for the passphrase of a key that shall log in to a host.
+    #[cfg(feature = "gui")]
+    fn login_test(test: &LoginTest) -> Self {
+        let action = format!("Test the login to {}", short(&test.host));
+        let facts = vec![("Key", short_path(&test.file))];
+        let purpose = Purpose::Login(String::new());
+        let mut words = Self::secret(Subject::Ssh, action, facts, &purpose);
+        words.mistake = test.wrong.then_some(WRONG_PASSPHRASE);
+        words
     }
 
     /// Asks for the PIN of the card that has a key which one of our programs needs.
@@ -965,6 +1062,19 @@ pub fn notice(text: &str) {
 mod wording_tests {
     use super::*;
 
+    #[test]
+    fn only_a_passphrase_is_asked_for_during_a_test() {
+        let question = "Enter passphrase for key '/home/me/.ssh/it's mine': ";
+        assert_eq!(key_in_question(question), Some("/home/me/.ssh/it's mine"));
+        for question in [
+            "Are you sure you want to continue connecting (yes/no/[fingerprint])? ",
+            "me@server's password: ",
+            "(me@server) Enter passphrase for key '/home/me/.ssh/id': ",
+        ] {
+            assert_eq!(key_in_question(question), None, "{question}");
+        }
+    }
+
     fn request(purpose: Purpose) -> Request {
         Request {
             key: "me@laptop".to_owned(),
@@ -1189,9 +1299,10 @@ mod tests {
                 Prompt::Pin(_) => 4,
                 Prompt::Touch(_) => 5,
                 Prompt::TouchCard(_) => 6,
+                Prompt::LoginTest(_) => 7,
             });
         }
-        assert_eq!(kinds.len(), 7);
+        assert_eq!(kinds.len(), 8);
     }
 
     #[test]

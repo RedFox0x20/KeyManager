@@ -167,9 +167,12 @@ fn attempt(
 }
 
 /// Logs in and out again, without running anything there. Returns the exit code,
-/// if `ssh` gave up, and all messages.
-pub(crate) fn try_login(command: &mut Command) -> io::Result<(Option<i32>, String)> {
-    let mut attempt = attempt(command, PATIENCE, |_| {})?;
+/// if `ssh` gave up, and all messages. `show` gets those for the user.
+pub(crate) fn try_login(
+    command: &mut Command,
+    show: impl FnMut(&str),
+) -> io::Result<(Option<i32>, String)> {
+    let mut attempt = attempt(command, PATIENCE, show)?;
     if let Status::GaveUp(code) = attempt.status {
         return Ok((code, attempt.log));
     }
