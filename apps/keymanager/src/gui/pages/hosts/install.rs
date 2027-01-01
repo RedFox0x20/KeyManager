@@ -102,6 +102,11 @@ impl BothWays {
         }
     }
 
+    /// The name of this computer.
+    pub fn own_name(&self) -> &str {
+        &self.here.name
+    }
+
     /// Draws the fields.
     pub fn show(&mut self, ui: &mut Ui, host: &str) {
         let host = called(host);

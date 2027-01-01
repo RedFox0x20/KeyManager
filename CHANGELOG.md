@@ -11,7 +11,7 @@ All changes that users can notice. The format is that of
 - `keymanager pgp revoke KEY --prepared` revokes an OpenPGP key without its passphrase,
   with the revocation that was made together with the key.
 - Setting up both ways lets you choose the file name and the passphrase of the key on the host.
-- Window: *Add host* sets up both directions, with your key and the key of the host beside each other.
+- Window: *Add host* sets up both directions, with the keys for both beside each other.
   The keys are named after the other computer, and you see which lines both computers get. The host
   also gets an entry for this computer in its SSH configuration.
 - Window: keys are installed on a host without a terminal. The window itself asks for the password

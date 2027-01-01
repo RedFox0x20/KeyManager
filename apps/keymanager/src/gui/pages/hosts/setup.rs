@@ -223,6 +223,19 @@ impl Setup {
         }
     }
 
+    /// What the two halves are called: from which computer to which one the key leads.
+    fn titles(&self) -> (String, String) {
+        let here = printable(self.both_ways.own_name());
+        let there = match self.host() {
+            "" => "host".to_owned(),
+            host => called(host),
+        };
+        (
+            format!("{here} to {there} key"),
+            format!("{there} to {here} key"),
+        )
+    }
+
     /// Names a new key after the host.
     fn suggest_name(&mut self, keys: &[KeyEntry]) {
         let host = short_name(self.host()).to_owned();
@@ -625,9 +638,9 @@ fn end(ui: &mut Ui, setup: &mut Setup, has_tabs: bool, changed: bool, paths: &Pa
 
 /// Lets the user switch between the two halves.
 fn tabs(ui: &mut Ui, setup: &mut Setup) {
-    let theirs = format!("Key of {}", called(setup.host()));
+    let (ours, theirs) = setup.titles();
     ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(&mut setup.side, Side::Ours, "Your key");
+        ui.selectable_value(&mut setup.side, Side::Ours, ours);
         ui.selectable_value(&mut setup.side, Side::Theirs, theirs);
     });
 }
@@ -641,9 +654,9 @@ fn our_side(
     keys: Option<Result<&[KeyEntry], &str>>,
     is_open: bool,
 ) -> bool {
-    card(ui, "Your key", |ui| {
+    let (title, _) = setup.titles();
+    card(ui, &title, |ui| {
         let host = called(setup.host());
-        description(ui, format!("Logs you in to {host}."));
         let fields = ui.add_enabled_ui(is_open, |ui| key_fields(ui, setup, shared, keys));
         ui.add_space(8.0);
         item_title(ui, "Changes on this computer");
@@ -680,9 +693,8 @@ fn our_side(
 /// The key of the host, and what changes there.
 fn their_side(ui: &mut Ui, setup: &mut Setup, is_open: bool) {
     let host = setup.host().to_owned();
-    card(ui, &format!("Key of {}", called(&host)), |ui| {
-        let called = called(&host);
-        description(ui, format!("Created on {called}, and never leaves it."));
+    let (_, title) = setup.titles();
+    card(ui, &title, |ui| {
         ui.add_enabled_ui(is_open, |ui| setup.both_ways.show(ui, &host));
         ui.add_space(8.0);
         setup.both_ways.changes(ui, &host, setup.key_name());

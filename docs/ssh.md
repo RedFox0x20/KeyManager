@@ -36,10 +36,12 @@ terminal, test the login, and install a key.
 *Add host* sets up a server for the first time, usually in both directions. Enter its address. Below
 are two keys, side by side or, in a narrow window, one after the other:
 
-- **Your key** logs you in there. A new one is offered, named after the server, such as `id_web`. You
-  can also choose one that you have. *No key* only adds the server to your SSH configuration.
-- **The key of the server** logs it in to this computer, see [Both ways](#both-ways). It is named after
-  this computer. Turn off *Let … log in to this computer* if you do not want that.
+- **The key from this computer to the server** logs you in there. A new one is offered, named after
+  the server, such as `id_web`. You can also choose one that you have. *No key* only adds the server
+  to your SSH configuration.
+- **The key from the server to this computer** logs it in here, see [Both ways](#both-ways). It is
+  created on the server, never leaves it, and is named after this computer. Turn off *Let … log in to
+  this computer* if you do not want that.
 
 If you leave the passphrase of a key empty, the key has none, and whoever gets its file can use it.
 Below each key, you see which lines are added to which files, here and on the server.

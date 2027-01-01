@@ -192,6 +192,8 @@ fn both_keys_are_named_after_the_other_computer() {
     assert_eq!(name(&harness, "File name").as_deref(), Some("id_web"));
     assert!(name(&harness, "File name there").unwrap().len() > 3);
     for text in [
+        " to Web key",
+        "Web to ",
         "Changes on this computer",
         "Changes on Web",
         "Let Web log in to this computer",
