@@ -950,3 +950,39 @@ fn login_with_sha1_leaves_a_warning() {
     let log = std::fs::read_to_string(log).unwrap();
     assert!(log.contains("SHA-1"), "{log}");
 }
+
+#[test]
+fn deleted_key_is_gone_from_every_agent_at_once() {
+    if !have_tools(&["dbus-daemon", "ssh-agent", "ssh-add"]) {
+        return;
+    }
+    let home = Home::start("[agent]\noffer_keys = false\n");
+    let socket = home.sandbox.path().join("other.sock");
+    let mut agent = home.sandbox.command("ssh-agent");
+    let agent = agent.arg("-D").arg("-a").arg(&socket);
+    let _agent = Running(agent.stdout(Stdio::null()).spawn().unwrap());
+    wait_until("the other agent listens", || socket.exists());
+    let run = |arguments: &str| {
+        let mut command = home.command(arguments);
+        let output = command.env("SSH_AUTH_SOCK", &socket).output().unwrap();
+        assert!(output.status.success(), "{arguments}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for name in ["id", "other"] {
+        run(&format!("ssh generate {name} --passphrase-file pw"));
+        run(&format!("agent add {name} --passphrase-file pw"));
+        run(&format!("ssh agent add {name} --passphrase-file pw"));
+    }
+    std::fs::copy(
+        home.sandbox.path().join("ssh/other"),
+        home.sandbox.path().join("ssh/copy"),
+    )
+    .unwrap();
+    let held = || (home.keys(), run("ssh agent list").lines().count());
+    assert_eq!(held(), (2, 2));
+    run("ssh delete id --yes");
+    assert_eq!(held(), (1, 1));
+    // The same key is still here under another name.
+    run("ssh delete copy --yes");
+    assert_eq!(held(), (1, 1));
+}

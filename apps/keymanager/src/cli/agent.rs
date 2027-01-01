@@ -590,6 +590,8 @@ fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Resul
     let current = Arc::new(Current::new(cx.paths.clone(), settings.clone()));
     let (known, paths) = (Arc::clone(&current), cx.paths.clone());
     let offers = Box::new(move || agent_process::offers(&paths, &known.read()));
+    let paths = cx.paths.clone();
+    let files = Box::new(move || agent_process::ssh_files(&paths));
     #[cfg(unix)]
     let gnupg = (settings.gnupg || passed.gnupg.iter().any(Option::is_some))
         .then(|| gnupg_setup::for_agent(&cx.paths, passed.gnupg));
@@ -615,6 +617,7 @@ fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Resul
         openpgp,
         others,
         offers,
+        files,
         devices: agent_process::devices(&cx.paths),
         cards: Some(Box::new(crate::cards::source)),
         #[cfg(unix)]

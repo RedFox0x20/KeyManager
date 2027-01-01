@@ -160,6 +160,7 @@ impl Agent {
         let (sender, ready) = mpsc::channel();
         let socket = sandbox.path().join("run/agent.sock");
         let keys = sandbox.path().join("openpgp");
+        let ssh = km_ssh::store::KeyStore::new(sandbox.path().join("ssh"));
         let approver = Arc::clone(&user);
         let thread = std::thread::spawn(move || {
             let read = Box::new(move || preferences);
@@ -170,6 +171,12 @@ impl Agent {
                 openpgp: keys,
                 others,
                 offers: find.unwrap_or_else(|| Box::new(move || offers.clone())),
+                files: Box::new(move || {
+                    let keys = ssh.list().unwrap().into_iter();
+                    keys.filter(|key| key.path.exists())
+                        .map(|key| (key.fingerprint, key.path))
+                        .collect()
+                }),
                 devices,
                 cards,
                 gnupg: None,
@@ -311,6 +318,7 @@ fn setup_at(socket: PathBuf) -> Setup {
         openpgp: PathBuf::new(),
         others: Vec::new(),
         offers: Box::new(Vec::new),
+        files: Box::new(Vec::new),
         devices: None,
         cards: None,
         gnupg: None,
@@ -1849,6 +1857,51 @@ fn key_goes_with_its_file() {
         .unwrap();
     let_the_agent_look();
     assert_eq!(names(), ["no-file", "disk/away", "closed/unreadable"]);
+}
+
+#[test]
+fn key_from_another_program_goes_with_its_file() {
+    if !have_tools(&["ssh-add", "ssh-keygen"]) {
+        return;
+    }
+    let agent = Agent::start();
+    let store = km_ssh::store::KeyStore::new(agent.sandbox.path().join("ssh"));
+    let create = |name: &str| {
+        let key = store.generate(name, SshAlgorithm::Ed25519, name, None);
+        key.unwrap().path
+    };
+    let names = || -> Vec<_> {
+        let keys = agent.client().status().unwrap().keys;
+        keys.into_iter().map(|key| key.name).collect()
+    };
+    let add = |file: &str| assert!(agent.run("ssh-add", file, b"").status.success());
+    // As if an earlier program had just asked for the keys.
+    assert_eq!(names(), [""; 0]);
+    let (deleted, replaced, moved) = (create("deleted"), create("replaced"), create("moved"));
+    create("kept");
+    for name in ["deleted", "replaced", "moved", "kept"] {
+        add(&format!("ssh/{name}"));
+    }
+    // This one is nowhere that we know.
+    let elsewhere = generate(SshAlgorithm::Ed25519, "elsewhere", None).unwrap();
+    let text = elsewhere.to_openssh(LineEnding::LF).unwrap();
+    let file = agent.sandbox.write("elsewhere", text.as_bytes());
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+    std::fs::set_permissions(&file, mode).unwrap();
+    add("elsewhere");
+
+    // Nobody has asked the agent since the keys were added.
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_file(deleted).unwrap();
+    std::fs::remove_file(&replaced).unwrap();
+    std::fs::remove_file(replaced.with_extension("pub")).unwrap();
+    create("replaced");
+    std::fs::rename(&moved, moved.with_file_name("new")).unwrap();
+    let_the_agent_look();
+    assert_eq!(names(), ["moved", "kept", "elsewhere"]);
+    std::fs::remove_file(moved.with_file_name("new")).unwrap();
+    let_the_agent_look();
+    assert_eq!(lines(&agent.run("ssh-add", "-L", b"")), 2);
 }
 
 #[test]

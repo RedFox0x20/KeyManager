@@ -10,7 +10,7 @@ use crate::policy::{
     Approval, Approver, CannotAsk, KeyKind, Policy, Purpose, Request, is_until_forgotten,
 };
 use crate::protocol::GnupgStatus;
-use crate::server::{ReadOffers, ReadPreferences};
+use crate::server::{ReadFiles, ReadOffers, ReadPreferences};
 use km_pgp::store::{KeyEntry, KeyStore};
 #[cfg(unix)]
 use secrecy::SecretString;
@@ -61,7 +61,9 @@ pub struct Shared {
     pub preferences: ReadPreferences,
     /// Finds the keys that are offered although they are still locked.
     pub offers: ReadOffers,
-    /// When that was done the last time.
+    /// Finds the files of SSH keys.
+    pub files: ReadFiles,
+    /// When the offers were read the last time.
     pub offered: Mutex<Option<Instant>>,
     /// Whether we stand in for the agent of `GnuPG`, and with what success.
     pub gnupg: Mutex<Option<GnupgStatus>>,
@@ -222,8 +224,25 @@ impl Shared {
                 self.state().update(key);
             }
         }
+        self.find_files();
         self.drop_deleted(&store);
         *last = Some(Instant::now());
+    }
+
+    /// Finds the files of keys that other programs have added, such as `ssh` with
+    /// `AddKeysToAgent`. Otherwise nobody would notice when the user deletes them.
+    pub fn find_files(&self) {
+        if !self.state().keys.iter().any(Held::may_have_a_file) {
+            return;
+        }
+        let files = (self.files)();
+        let mut state = self.state();
+        for key in state.keys.iter_mut().filter(|key| key.may_have_a_file()) {
+            let found = files.iter().find(|(id, _)| *id == key.fingerprint);
+            if let Some((_, file)) = found {
+                key.file = Some(file.clone());
+            }
+        }
     }
 
     /// Lets go of the keys whose files the user has deleted.
@@ -232,8 +251,14 @@ impl Shared {
             let mut sources = self.state().sources();
             // Read once for all of them, and only if there are any.
             let stored = std::cell::OnceCell::new();
+            let files = std::cell::OnceCell::new();
+            // A new key can have the name of the deleted one.
+            let is_replaced = |id: &str, file: &Path| {
+                let files: &Vec<_> = files.get_or_init(|| (self.files)());
+                files.iter().any(|(other, at)| at == file && other != id)
+            };
             sources.retain(|(id, source)| match source {
-                Source::File(file) => is_deleted(file),
+                Source::File(file) => is_deleted(file) || is_replaced(id, file),
                 Source::Store | Source::Card(_) => stored
                     .get_or_init(|| self.stored(store))
                     .as_ref()

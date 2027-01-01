@@ -104,6 +104,9 @@ All changes that users can notice. The format is that of
 
 ### Fixed
 
+- The agent forgets a key once its file in `~/.ssh` is deleted, also if `ssh` or `ssh-add` added
+  the key. Before, you could still log in with it. `ssh delete` and *Delete* also remove the key
+  from another agent that SSH uses.
 - *Test* and `ssh host test` ask for the passphrase of a key that is still locked. Before, they said
   that the server accepts none of your keys.
 - *Add host* adds a host to your SSH configuration only after its key was installed. Before, it was

@@ -73,13 +73,14 @@ You type a passphrase once, and the key is then ready until one of these happens
   the key. It applies to keys from `ssh-add` and from `AddKeysToAgent yes` in
   `~/.ssh/config` too.
 - **You leave.** The agent forgets all keys when the screen is locked or the computer sleeps.
-- **You delete its file.** The agent then does not know the key any more. This does not apply
-  to keys from `ssh-add`.
+- **You delete its file.** The agent then does not know the key any more, whichever program
+  added it. It notices this only for files in `~/.ssh`. If you delete a key with Key Manager, the
+  agent that SSH uses now forgets it too, also if that is another one.
 - The agent stops.
 
 In the first two cases, the agent still knows which key it was and with which limits. It asks
 for the passphrase when a program needs the key again. Your approvals are forgotten too. Only
-keys from `ssh-add` have to be added again, because the agent does not know their file.
+keys from `ssh-add` have to be added again, because the agent does not read their files.
 
 The question for a passphrase names the program and the purpose. So with `--approval first`,
 typing it counts as your approval for them. A key without a passphrase would return by itself, so

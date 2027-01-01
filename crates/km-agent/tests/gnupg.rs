@@ -148,6 +148,7 @@ impl Agent {
             openpgp: keys.clone(),
             others: vec![place(&sandbox, "agent-ssh-socket")],
             offers: Box::new(move || offers(&keys)),
+            files: Box::new(Vec::new),
             devices: None,
             cards,
             gnupg: Some(change(gnupg::Setup {
@@ -681,6 +682,7 @@ fn agent_of_gnupg_is_not_pushed_aside() {
         openpgp: PathBuf::new(),
         others: Vec::new(),
         offers: Box::new(Vec::new),
+        files: Box::new(Vec::new),
         devices: None,
         cards: None,
         gnupg: Some(Ok(gnupg::Setup {

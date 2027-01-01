@@ -122,6 +122,9 @@ pub struct Setup {
     /// Finds the keys that are offered although they are still locked. Called
     /// again when a program looks for keys.
     pub offers: ReadOffers,
+    /// Finds the files of SSH keys, so that a key from another program goes when its file
+    /// is deleted.
+    pub files: ReadFiles,
     /// Where to stand in for the agent of `GnuPG`, if at all.
     #[cfg(unix)]
     pub gnupg: Option<Result<crate::gnupg::Setup, crate::gnupg::Broken>>,
@@ -144,6 +147,9 @@ pub type ReadPreferences = Box<dyn Fn() -> Preferences + Send + Sync>;
 
 /// Finds the keys to offer.
 pub type ReadOffers = Box<dyn Fn() -> Vec<Offer> + Send + Sync>;
+
+/// Finds the files of private SSH keys, each with the SHA-256 fingerprint of its key.
+pub type ReadFiles = Box<dyn Fn() -> Vec<(String, PathBuf)> + Send + Sync>;
 
 /// What is known about the other end of a connection.
 #[derive(Debug, Clone, Default)]
@@ -689,6 +695,10 @@ impl Connection {
         }
         held.own = false;
         self.shared.state().add_foreign(held);
+        // Now, since the file may be gone when the next program asks for keys. Without an
+        // answer, the key only stays as long as it would have before.
+        let shared = Arc::clone(&self.shared);
+        let _ = tokio::task::spawn_blocking(move || shared.find_files()).await;
         Ok(())
     }
 
@@ -1350,6 +1360,7 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
         openpgp,
         others,
         offers,
+        files,
         devices,
         cards,
         approver,
@@ -1386,6 +1397,7 @@ pub fn run(setup: Setup, ready: impl FnOnce()) -> Result<(), ServeError> {
             devices: devices.map(Devices::new),
             preferences,
             offers,
+            files,
             offered: Mutex::default(),
             gnupg: Mutex::default(),
             behind: OnceLock::new(),
@@ -1486,6 +1498,7 @@ mod tests {
             cards: None,
             preferences: Box::new(Preferences::default),
             offers: Box::new(Vec::new),
+            files: Box::new(Vec::new),
             offered: Mutex::default(),
             gnupg: Mutex::default(),
             behind: OnceLock::new(),

@@ -1101,8 +1101,14 @@ pub fn delete_key(paths: &Paths, key: &KeyEntry) -> Result<String> {
     let Some(target) = store.delete(name)? else {
         // First, so that it is noted even if the rest fails.
         record(paths, "Deleted an SSH key", name);
+        // Before anything that can fail.
+        let in_agent = agent_keys::forget_deleted(paths, key);
         own::forget_ssh(paths, &key.fingerprint)?;
         let mut text = format!("Deleted {name}.");
+        if let Some(note) = in_agent {
+            // Writing to a string cannot fail.
+            let _ = write!(text, " {note}");
+        }
         for original in store.originals(name) {
             // Writing to a string cannot fail.
             let _ = write!(

@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{Read as _, Seek as _};
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -167,6 +167,16 @@ pub fn offers(paths: &Paths, settings: &AgentSettings) -> Vec<Offer> {
         offers.extend(openpgp_offers(paths));
     }
     offers
+}
+
+/// The files of the SSH keys, with their fingerprints.
+pub fn ssh_files(paths: &Paths) -> Vec<(String, PathBuf)> {
+    let keys = km_ssh::store::KeyStore::new(paths.ssh());
+    let keys = keys.list().unwrap_or_default().into_iter();
+    // Of some keys, only the public part is here.
+    keys.filter(|key| key.path.exists())
+        .map(|key| (key.fingerprint, key.path))
+        .collect()
 }
 
 /// How to reach security keys and tokens, if OpenSSH is installed.

@@ -307,6 +307,9 @@ pub struct Held {
     pub secret: Option<Secret>,
     /// Without one, the whole key is forgotten when its time is over.
     pub source: Option<Source>,
+    /// Where a key from another program is stored, which does not say so itself. The key
+    /// goes together with this file, but is not read from it again.
+    pub file: Option<PathBuf>,
     pub policy: Policy,
     pub expires: Option<Deadline>,
     pub approved: Vec<Approved>,
@@ -444,6 +447,18 @@ impl Held {
         }
     }
 
+    /// Whether there can be a file with this key that nobody has told us about.
+    pub fn may_have_a_file(&self) -> bool {
+        self.source.is_none()
+            && matches!(self.secret, Some(Secret::Ssh(_) | Secret::SecurityKey(_)))
+    }
+
+    /// The place with which the key goes.
+    fn stored_in(&self) -> Option<Source> {
+        let file = || self.file.clone().map(Source::File);
+        self.source.clone().or_else(file)
+    }
+
     /// Whether it is on a security key.
     pub fn needs_security_key(&self) -> bool {
         self.algorithm.starts_with("sk-")
@@ -540,6 +555,7 @@ impl Held {
             offered: self.offered,
             secret: self.secret.clone(),
             source: self.source.clone(),
+            file: self.file.clone(),
             policy: self.policy.clone(),
             expires: self.expires,
             approved: Vec::new(),
@@ -572,6 +588,7 @@ impl Held {
             offered: false,
             secret,
             source: None,
+            file: None,
             expires: policy.lifetime.and_then(Deadline::after),
             policy,
             approved: Vec::new(),
@@ -858,11 +875,11 @@ impl State {
         found
     }
 
-    /// Where the keys can be read again that the user added or has used.
+    /// Where the keys are stored that the user added or has used.
     pub fn sources(&self) -> Vec<(String, Source)> {
         let keys = self.keys.iter().filter(|key| !key.offered);
         let mut sources: Vec<_> = keys
-            .filter_map(|key| Some((key.fingerprint.clone(), key.source.clone()?)))
+            .filter_map(|key| Some((key.fingerprint.clone(), key.stored_in()?)))
             .collect();
         sources.dedup();
         sources
@@ -872,7 +889,7 @@ impl State {
     /// [`Self::remove`], it is offered again if it comes back.
     pub fn drop_deleted(&mut self, fingerprint: &str, source: &Source) {
         let is_gone =
-            |key: &Held| key.fingerprint == fingerprint && key.source.as_ref() == Some(source);
+            |key: &Held| key.fingerprint == fingerprint && key.stored_in().as_ref() == Some(source);
         self.keys.retain(|key| !is_gone(key));
     }
 
