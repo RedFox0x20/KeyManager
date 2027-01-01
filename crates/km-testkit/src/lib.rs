@@ -452,6 +452,23 @@ impl Drop for Sandbox {
         if self.path().join("private-keys-v1.d").exists() && find_tool("gpgconf").is_some() {
             let _ = self.command("gpgconf").args(["--kill", "all"]).output();
         }
+        #[cfg(unix)]
+        open_folders(self.path());
+    }
+}
+
+/// Lets the owner change all folders below this one. Otherwise, a folder that a test
+/// protected would stay behind with what is in it.
+#[cfg(unix)]
+fn open_folders(folder: &Path) {
+    let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    // What fails here stays behind, which changes no result of a test.
+    let _ = std::fs::set_permissions(folder, private);
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        // Not for links, which can lead out of the sandbox.
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            open_folders(&entry.path());
+        }
     }
 }
 
@@ -509,6 +526,28 @@ mod tests {
                     .any(|(found, value)| found == name && value.is_none())
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_folders_do_not_stay_behind() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (sandbox, other) = (Sandbox::new(), Sandbox::new());
+        let path = sandbox.path().to_owned();
+        std::fs::create_dir_all(path.join("a/b")).unwrap();
+        sandbox.write("a/b/file", "");
+        std::os::unix::fs::symlink(other.path(), path.join("a/link")).unwrap();
+        let close = |path: &Path| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        };
+        for folder in ["a/b", "a"] {
+            close(&path.join(folder));
+        }
+        close(other.path());
+        drop(sandbox);
+        assert!(!path.exists());
+        let mode = other.path().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o500);
     }
 
     #[test]
