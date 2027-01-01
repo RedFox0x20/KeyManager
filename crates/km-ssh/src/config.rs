@@ -3,8 +3,10 @@
 //! The document keeps every line exactly as written. An edit changes only the
 //! lines it has to, so comments, order and unknown options survive.
 
+use crate::rotation::missing_key;
 use std::fmt::{self, Write as _};
 use std::ops::Range;
+use std::path::PathBuf;
 
 /// Options that may appear several times, each adding a value.
 const REPEATABLE: [&str; 7] = [
@@ -117,6 +119,16 @@ impl Section {
             .iter()
             .find(|s| s.option.eq_ignore_ascii_case(option))
             .map(|s| s.value.as_str())
+    }
+
+    /// The key files that the section names and that do not exist any more.
+    #[must_use]
+    pub fn missing_keys(&self) -> Vec<PathBuf> {
+        self.settings
+            .iter()
+            .filter(|setting| setting.option.eq_ignore_ascii_case("IdentityFile"))
+            .filter_map(|setting| missing_key(&setting.value))
+            .collect()
     }
 }
 
@@ -510,19 +522,19 @@ impl Document {
         Ok(())
     }
 
-    /// Removes the section of a host together with the comment above it.
+    /// Removes the section of a host together with the comment above it. Returns the
+    /// lines that were removed.
     ///
     /// # Errors
     /// Fails when there is no such host.
-    pub fn remove_host(&mut self, name: &str) -> Result<(), EditError> {
+    pub fn remove_host(&mut self, name: &str) -> Result<String, EditError> {
         let section = self.require_host(name)?;
         let start = self.leading_comments(section.lines.start);
         let mut end = section.lines.end;
         while self.lines.get(end).is_some_and(|l| l.trim().is_empty()) {
             end += 1;
         }
-        self.lines.drain(start..end);
-        Ok(())
+        Ok(self.lines.drain(start..end).collect())
     }
 
     /// First line of the comment block directly above a header. Comments that are
@@ -1082,7 +1094,9 @@ Match host x exec \"test -f /tmp/x\"
 
     #[test]
     fn remove_host_takes_its_comment_along_and_nothing_else() {
-        let text = edited(|d| d.remove_host("build").unwrap());
+        let text = edited(|d| {
+            d.remove_host("build").unwrap();
+        });
         let start = SAMPLE.find("# The build server").unwrap();
         let end = SAMPLE.find("Host *.example.org").unwrap();
         assert_eq!(text, format!("{}{}", &SAMPLE[..start], &SAMPLE[end..]));

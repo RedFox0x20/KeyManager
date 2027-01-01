@@ -537,7 +537,8 @@ fn host_form(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) {
         if ui
             .button(format!("{}  Remove {host}", icon::TRASH))
             .clicked()
-            && let Err(error) = editor.edit(|d| d.remove_host(&host).map_err(|e| e.to_string()))
+            && let Err(error) =
+                editor.edit(|d| d.remove_host(&host).map(drop).map_err(|e| e.to_string()))
         {
             shared.notices.error(error);
         }

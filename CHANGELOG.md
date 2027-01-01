@@ -37,6 +37,9 @@ All changes that users can notice. The format is that of
 - Window: git signing can be set up for one repository, and ended.
 - Window: the page Hosts tells a new, a changed and a revoked server key apart, shows the
   fingerprint, and can forget the old key.
+- Hosts whose key file no longer exists are marked on the page Hosts and in
+  `keymanager ssh host list`. Deleting a key tells where the SSH configuration still names it.
+- Window: the page Hosts can remove a host from the SSH configuration.
 - Window: contacts can be refreshed, and verifying a key asks for an address if git needs one.
 - Window: Browse when you import an SSH key or an OpenPGP key.
 - Window: an OpenPGP key can be revoked without its passphrase, with the prepared revocation.

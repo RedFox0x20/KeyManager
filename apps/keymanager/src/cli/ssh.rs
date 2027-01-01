@@ -12,7 +12,7 @@ use crate::messages::{ask, printable};
 use crate::new_keys;
 use crate::own;
 use crate::prompt::Subject;
-use crate::rotation::user_files;
+use crate::rotation::{mentions, user_files};
 use crate::ssh_keys;
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
@@ -645,6 +645,8 @@ fn list_hosts(cx: &Context) -> Result<()> {
         user: Option<String>,
         port: Option<u16>,
         file: PathBuf,
+        /// Key files that the section names and that do not exist any more.
+        missing_keys: Vec<PathBuf>,
     }
     let mut rows = Vec::new();
     for file in user_files(&cx.paths)? {
@@ -662,6 +664,7 @@ fn list_hosts(cx: &Context) -> Result<()> {
                 user: get("User"),
                 port: get("Port").and_then(|port| port.parse().ok()),
                 file: file.path.clone(),
+                missing_keys: section.missing_keys(),
             }));
         }
     }
@@ -669,7 +672,11 @@ fn list_hosts(cx: &Context) -> Result<()> {
         let name = row.host_name.as_deref().unwrap_or(&row.host);
         let user = row.user.as_deref().map_or_default(|u| format!("{u}@"));
         let port = row.port.map_or_default(|p| format!(":{p}"));
-        writeln!(text, "{:<24} {user}{name}{port}", row.host)
+        write!(text, "{:<24} {user}{name}{port}", row.host)?;
+        for key in &row.missing_keys {
+            write!(text, "  (key missing: {})", key.display())?;
+        }
+        writeln!(text)
     });
     cx.out.print(&rows, &text)
 }
@@ -1010,6 +1017,7 @@ fn let_in(key: &HostKey, host: &str, cx: &Context) -> Result<bool> {
 pub fn delete_key(paths: &Paths, key: &KeyEntry) -> Result<String> {
     let name = &key.name;
     let store = KeyStore::new(paths.ssh());
+    let named_in = mentions(paths, key);
     let Some(target) = store.delete(name)? else {
         // First, so that it is noted even if the rest fails.
         record(paths, "Deleted an SSH key", name);
@@ -1022,6 +1030,10 @@ pub fn delete_key(paths: &Paths, key: &KeyEntry) -> Result<String> {
                 " A copy from before its conversion is still in {}.",
                 original.display()
             );
+        }
+        if !named_in.is_empty() {
+            let places = named_in.join(", ");
+            let _ = write!(text, " Your SSH configuration still names it: {places}.");
         }
         return Ok(text);
     };

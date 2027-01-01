@@ -85,7 +85,7 @@ ssh config nix
 ssh config backups
     an empty list
 ssh host list
-    [{file host host_name port user}]
+    [{file host host_name missing_keys port user}]
 pgp generate Me_<me@example.org> --algorithm gnupg-compatible --no-passphrase
     PGP_KEY
 pgp list

@@ -386,6 +386,26 @@ fn escape(text: &str) -> String {
     text.replace('%', "%%")
 }
 
+/// The file that a value of `IdentityFile` names, if it does not exist any more.
+///
+/// Values that depend on the connection are left out. So are keys of which the public
+/// file is still there, because an agent or a card can have the private part.
+#[must_use]
+pub fn missing_key(value: &str) -> Option<PathBuf> {
+    let literal = value.replace("%%", "");
+    let literal = literal.strip_prefix("%d/").unwrap_or(&literal);
+    if value.eq_ignore_ascii_case("none") || literal.contains('%') || literal.contains("${") {
+        return None;
+    }
+    let file = expand(value);
+    let mut public = file.clone().into_os_string();
+    public.push(".pub");
+    // Without permission to look, nobody knows.
+    let is_gone = |path: &Path| matches!(path.try_exists(), Ok(false));
+    // OpenSSH looks for a relative path in the folder where it is started.
+    (file.is_absolute() && is_gone(&file) && is_gone(Path::new(&public))).then_some(file)
+}
+
 /// Whether the value of `IdentityFile` stands for this key. It may also name
 /// the public file, when an agent has the private key.
 pub(crate) fn means_key(value: &str, key: &Path) -> bool {
@@ -946,6 +966,30 @@ mod tests {
         assert_eq!(replace(&mut document).unwrap(), 2);
         assert_eq!(document.to_string(), expected);
         assert_eq!(replace(&mut document).unwrap(), 0);
+    }
+
+    #[test]
+    fn missing_key_files_are_found_and_unclear_ones_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        for name in ["key", "50% key", "card.pub"] {
+            std::fs::write(file(name), "").unwrap();
+        }
+        let value = |name| identity_value(&file(name));
+        for name in ["gone", "gone.pub", "100% gone"] {
+            assert_eq!(missing_key(&value(name)), Some(file(name)), "{name}");
+        }
+        // The private part of `card` can be in an agent.
+        for name in ["key", "50% key", "card", "card.pub"] {
+            assert_eq!(missing_key(&value(name)), None, "{name}");
+        }
+        let folder = dir.path().display();
+        for value in ["none", "gone", "~other/gone"] {
+            assert_eq!(missing_key(value), None, "{value}");
+        }
+        for end in ["%r", "%h/gone", "${NAME}", "%%%r"] {
+            assert_eq!(missing_key(&format!("{folder}/{end}")), None, "{end}");
+        }
     }
 
     #[cfg(unix)]

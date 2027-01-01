@@ -56,6 +56,14 @@ and *Block all incoming connections* in the options of the firewall.
 
 The test also tells whether the connection uses a post-quantum key exchange.
 
+A host stays in your SSH configuration when you delete its key. *Hosts* then marks it with
+*Key missing*, and `keymanager ssh host list` names the file. Choose another key with *Edit
+hosts*, or use *Remove host*. It shows the lines that go, and copies the file to
+`~/.ssh/backups` first. On the command line:
+
+    keymanager ssh config remove-host server          # only shows the change
+    keymanager ssh config remove-host server --save
+
 ### If the key of a server is new or changed
 
 A server has a key too. OpenSSH remembers it, and so notices if somebody else answers in its place.

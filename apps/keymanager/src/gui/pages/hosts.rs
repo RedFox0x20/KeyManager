@@ -1,6 +1,7 @@
 //! Hosts from the configuration: connect, test and install keys.
 
 mod host_key;
+mod remove;
 mod setup;
 mod tailnet;
 
@@ -8,7 +9,9 @@ use super::parts::facts;
 use super::ssh_keys::SshKeys;
 use super::{Page, Shared};
 use crate::cli::ssh::client;
-use crate::gui::browser::{Action, Browser, Entry, Group, Place, card_actions, line, view_switch};
+use crate::gui::browser::{
+    Action, Badge, Browser, Entry, Group, Place, card_actions, line, view_switch,
+};
 use crate::gui::commands::Intent;
 use crate::gui::dialogs::Dialogs;
 use crate::gui::theme::Tone;
@@ -27,6 +30,7 @@ use km_ssh::session::{Outcome, TestReport};
 use km_ssh::store::check_new_name;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 /// A host from the configuration.
 struct HostRow {
@@ -35,6 +39,12 @@ struct HostRow {
     target: String,
     /// What else the configuration says, with a name for it.
     about: Vec<(&'static str, String)>,
+    /// Key files that the configuration names and that do not exist any more.
+    missing_keys: Vec<PathBuf>,
+    /// The file with its section.
+    file: PathBuf,
+    /// Whether that section can be removed without changing another host.
+    can_remove: bool,
 }
 
 /// Identifies a host in the list. `earlier` counts those before it that have the
@@ -67,6 +77,7 @@ pub struct Hosts {
     tests: BTreeMap<String, Task<Result<TestReport, String>>>,
     tailnet: tailnet::Tailnet,
     dialogs: Dialogs<host_key::Forget>,
+    removals: Dialogs<remove::Remove>,
     /// The form for a host that is set up for the first time.
     setup: Option<setup::Setup>,
 }
@@ -85,6 +96,7 @@ fn load(paths: &Paths) -> Result<Vec<HostRow>, String> {
             if section.scope.is_general() {
                 continue;
             }
+            let missing_keys = section.missing_keys();
             for name in names {
                 let user = section.get("User").map(|u| format!("{u}@"));
                 let port = section.get("Port").map(|p| format!(":{p}"));
@@ -97,6 +109,9 @@ fn load(paths: &Paths) -> Result<Vec<HostRow>, String> {
                 });
                 rows.push(HostRow {
                     about: about.collect(),
+                    missing_keys: missing_keys.clone(),
+                    file: file.path.clone(),
+                    can_remove: file.document.host(name).as_ref() == Some(&section),
                     id: host_id(name, earlier),
                     target: [user.as_deref(), Some(address), port.as_deref()]
                         .into_iter()
@@ -157,6 +172,9 @@ impl Hosts {
         if self.dialogs.collect(&mut shared.notices) {
             self.forget_tests();
         }
+        if self.removals.collect(&mut shared.notices) {
+            self.is_outdated = true;
+        }
     }
 
     /// Reads the configuration in the background.
@@ -204,6 +222,7 @@ impl Hosts {
         self.hosts(ui, shared);
         self.setup(ui, shared, keys);
         host_key::dialog(ui, &mut self.dialogs, shared);
+        remove::dialog(ui, &mut self.removals, shared);
     }
 
     /// Finds out which keys there are, and keeps the choice valid.
@@ -351,7 +370,10 @@ impl Hosts {
             title: row.name.clone(),
             subtitle: row.target.clone(),
             action: Some(connect_action(&row.name, true)),
-            ..Entry::default()
+            badges: missing_key_text(&row.missing_keys)
+                .map(|text| Badge::new(Tone::Warning, "Key missing", text))
+                .into_iter()
+                .collect(),
         })
         .collect()
     }
@@ -359,7 +381,14 @@ impl Hosts {
     fn host(&mut self, ui: &mut Ui, row: &HostRow, shared: &mut Shared) {
         description(ui, &row.target);
         facts(ui, row.about.iter().cloned());
-        ui.horizontal_wrapped(|ui| self.connect_buttons(ui, &row.name, true, shared));
+        if let Some(text) = missing_key_text(&row.missing_keys) {
+            let advice = "Choose another key with Edit hosts, or remove the host.";
+            callout(ui, Tone::Warning, &format!("{text} {advice}"));
+        }
+        ui.horizontal_wrapped(|ui| {
+            self.connect_buttons(ui, &row.name, true, shared);
+            self.remove_button(ui, row);
+        });
         self.test_result(ui, &row.name, Place::Details, shared);
         self.key_section(ui, &row.name, shared);
     }
@@ -371,8 +400,26 @@ impl Hosts {
         card_actions(ui, |ui| {
             self.connect_buttons(ui, &row.name, true, shared);
             self.key_menus(ui, &row.name, shared);
+            if !row.missing_keys.is_empty() {
+                self.remove_button(ui, row);
+            }
         });
         self.test_result(ui, &row.name, Place::Card, shared);
+    }
+
+    fn remove_button(&mut self, ui: &mut Ui, row: &HostRow) {
+        let button = egui::Button::new(format!("{}  Remove host", icon::TRASH));
+        if ui
+            .add_enabled(row.can_remove, button)
+            .on_hover_text("Shows first what is removed from your SSH configuration")
+            .on_disabled_hover_text(
+                "Other hosts have the same section, or the same name. Use Edit hosts instead.",
+            )
+            .clicked()
+        {
+            self.removals
+                .open(remove::Remove::new(ui, &row.name, &row.file));
+        }
     }
 
     /// Buttons of a card that install a key. There is no space to choose the key
@@ -515,6 +562,22 @@ impl Hosts {
                 }
             }
         }
+    }
+}
+
+/// Says which key files of a host do not exist any more, if any.
+fn missing_key_text(files: &[PathBuf]) -> Option<String> {
+    let names: Vec<_> = files
+        .iter()
+        .map(|file| printable(&file.display().to_string()))
+        .collect();
+    match names.as_slice() {
+        [] => None,
+        [name] => Some(format!("The key file {name} no longer exists.")),
+        names => Some(format!(
+            "These key files no longer exist: {}.",
+            names.join(", ")
+        )),
     }
 }
 
@@ -707,6 +770,58 @@ mod tests {
         assert_eq!(left, format!("other.example.org {key}\n"));
         // The result of the test was about the old key.
         assert!(!shows(&harness, "another key than before"));
+    }
+
+    #[test]
+    fn host_whose_key_is_gone_is_marked_and_can_be_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let key = paths.ssh().join("id_web");
+        let store = km_ssh::store::KeyStore::new(paths.ssh());
+        let algorithm = km_core::algorithm::SshAlgorithm::Ed25519;
+        store.generate("id_web", algorithm, "", None).unwrap();
+        let other = "Host other\n  User me\n";
+        // The first host is the one with the details.
+        let config = format!(
+            "# Old server\nHost web\n  IdentityFile \"{}\"\n\n{other}",
+            key.display()
+        );
+        std::fs::write(paths.ssh_config(), &config).unwrap();
+        let mut harness = open(Page::Hosts, paths.clone());
+        harness.state_mut().shared.tailscale = None;
+        wait(&mut harness, |h| shows(h, "web"));
+        assert!(!shows(&harness, "Key missing"));
+
+        // As with `rm`, without this program.
+        std::fs::remove_file(&key).unwrap();
+        std::fs::remove_file(key.with_extension("pub")).unwrap();
+        harness.state_mut().opened(Page::Hosts);
+        wait(&mut harness, |h| shows(h, "Key missing"));
+        harness.get_by_label_contains("  Remove host").click();
+        wait(&mut harness, |h| shows(h, "# Old server"));
+        // Nothing happens before the answer.
+        let read = || std::fs::read_to_string(paths.ssh_config()).unwrap();
+        assert_eq!(read(), config);
+        harness.get_by_label("Remove host").click();
+        wait(&mut harness, |h| shows(h, "Removed web."));
+        assert_eq!(read(), other);
+        wait(&mut harness, |h| !shows(h, "Key missing"));
+        assert!(shows(&harness, "other"));
+        assert!(paths.ssh().join("backups").is_dir());
+    }
+
+    #[test]
+    fn host_that_shares_its_section_is_not_removed_alone() {
+        let (_dir, paths, _) = home();
+        let config = "Host web\nHost a b\nHost web\n  User me\n";
+        std::fs::write(paths.ssh_config(), config).unwrap();
+        let rows = load(&paths).unwrap();
+        let removable: Vec<_> = rows
+            .iter()
+            .map(|row| (row.name.as_str(), row.can_remove))
+            .collect();
+        let expected = [("web", true), ("a", false), ("b", false), ("web", false)];
+        assert_eq!(removable, expected);
     }
 
     #[test]

@@ -438,3 +438,27 @@ fn key_names_may_have_spaces() {
     ok(&[&restore[..], &["--item", "ssh/my key"]].concat());
     assert_eq!(blob(&ok(&["ssh", "export", "my key"])), blob(&public));
 }
+
+#[test]
+fn host_whose_key_is_gone_is_named() {
+    let home = Home::new();
+    home.ok("ssh generate id --no-passphrase --algorithm ed25519");
+    let key = home.file("ssh/id");
+    let config = format!("Host web\n  IdentityFile \"{}\"\n", key.display());
+    let file = home.file("ssh/config");
+    std::fs::write(&file, &config).unwrap();
+    assert!(!home.ok("ssh host list").contains("missing"));
+    let output = home.run("ssh delete id --yes");
+    let messages = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        messages.contains("still names it: `Host web`"),
+        "{messages}"
+    );
+    let list = home.ok("ssh host list");
+    assert!(
+        list.contains(&format!("key missing: {}", key.display())),
+        "{list}"
+    );
+    // The host may still be needed, so only the user removes it.
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), config);
+}
