@@ -757,6 +757,89 @@ fn keys_are_set_up_both_ways() {
     }
 }
 
+/// Whether the private key in this file of the test folder opens with this passphrase.
+fn opens(home: &Home, file: &str, passphrase: Option<&str>) -> bool {
+    let key = std::fs::read(home.file(file)).unwrap();
+    let passphrase = passphrase.map(secrecy::SecretString::from);
+    km_ssh::key::unlock(&key, passphrase.as_ref()).is_ok()
+}
+
+#[test]
+fn key_on_the_host_gets_its_own_name_and_passphrase() {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let (home, _server) = world("", &["id"]);
+    home.ok("ssh generate next --passphrase-file pass");
+    home.write("other", "battery staple\n");
+    let deploy = "ssh host deploy-key test --key next --yes";
+    let before = home.read(LIST);
+
+    // All of this is noticed before anything is done.
+    for (options, text) in [
+        ("--remote-name back", "--both-ways"),
+        ("--both-ways --remote-name ../back", "back"),
+        ("--both-ways --remote-passphrase-file none", "none"),
+        (
+            "--both-ways --remote-passphrase-file /dev/null",
+            "--remote-no-passphrase",
+        ),
+    ] {
+        let (_, messages) = home.fail(&format!("{deploy} {options}"));
+        assert!(messages.contains(text), "{messages}");
+        assert_eq!(home.read(LIST), before, "{options}");
+    }
+
+    let named = format!("{deploy} --both-ways --remote-name back --remote-passphrase-file");
+    home.ok(&format!("{named} other"));
+    let theirs = home.read("remote/.ssh/back.pub");
+    assert_eq!(home.read("ssh/authorized_keys"), theirs);
+    assert!(opens(&home, "remote/.ssh/back", Some("battery staple")));
+    assert!(!opens(&home, "remote/.ssh/back", Some("correct horse")));
+    assert!(opens(&home, "ssh/next", Some("correct horse")));
+
+    // The next time it is found, and keeps its passphrase.
+    let output = home.run(&format!("{named} pass"));
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(messages.contains("already"), "{messages}");
+    assert_eq!(home.read("remote/.ssh/back.pub"), theirs);
+    assert!(opens(&home, "remote/.ssh/back", Some("battery staple")));
+
+    // Another file is never replaced.
+    home.write("remote/.ssh/notes", "mine");
+    let (_, messages) = home.fail(&format!("{deploy} --both-ways --remote-name notes"));
+    assert!(messages.contains("choose another name"), "{messages}");
+    assert_eq!(home.read("remote/.ssh/notes"), "mine");
+}
+
+#[test]
+fn terminal_asks_for_the_name_and_the_passphrase_of_the_key_on_the_host() {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen", "script"]) {
+        return;
+    }
+    let (home, _server) = world("", &["id"]);
+    home.write("remote/.ssh/notes", "mine");
+    let type_in = |typed: &str| {
+        let line = "\"$PROGRAM\" ssh host deploy-key test --key id --both-ways";
+        let program = env!("CARGO_BIN_EXE_keymanager");
+        let (code, shown) = km_testkit::type_in_terminal(program, home.0.path(), line, typed);
+        assert_eq!(code, Some(0), "{shown}");
+        shown
+    };
+    // Yes, two names that are not possible, one that is, and a typing error.
+    let typed = "y\n../x\nnotes\nback\nsecret one\nsecret two\nsecret one\nsecret one\n";
+    let shown = type_in(typed);
+    assert!(shown.contains("do not match"), "{shown}");
+    assert!(shown.contains("IdentityFile"), "{shown}");
+    assert!(opens(&home, "remote/.ssh/back", Some("secret one")));
+    assert_eq!(home.read("remote/.ssh/notes"), "mine");
+
+    // Nothing but Enter: the usual name, and no passphrase.
+    let shown = type_in("y\n\n\n");
+    assert!(shown.contains("without a passphrase"), "{shown}");
+    assert!(opens(&home, "remote/.ssh/id_mldsa44_ed25519", None));
+}
+
 /// Like an older server, which does not know post-quantum keys.
 const OLD_SERVER: &str = "PubkeyAcceptedAlgorithms ssh-ed25519,rsa-sha2-512";
 

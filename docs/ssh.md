@@ -87,11 +87,20 @@ also log in to this computer. For a new host, choose it in the form of *Add host
 *Set up* for a Tailscale device.
 
     keymanager ssh host deploy-key server --key id_work --both-ways
+    keymanager ssh host deploy-key server --key id_work --both-ways --remote-name id_laptop
 
 - Each direction has its own key. The host uses its key in `~/.ssh`. If it has none, or only a
   copy of a key from this computer, one is created there, with your default algorithm if the
   host knows it, and otherwise with Ed25519. The private key never leaves the host.
-- A key created this way has no passphrase. To set one, run `ssh-keygen -p` on the host.
+- If a key has to be created on the host, the terminal asks for its file name and its
+  passphrase. Leave them empty for the usual name and for no passphrase. This passphrase is
+  independent of the one of your key here. You can set the name beforehand in the window, or
+  with `--remote-name`. If you do, only a key with this name is used, even if the host has others.
+- In scripts, `--remote-passphrase-file` reads the passphrase from a file. Without a terminal or
+  with `--batch`, nobody is asked, and a new key has no passphrase unless you name such a file.
+- A key that exists on the host keeps its passphrase. To change it, run `ssh-keygen -p` there.
+- OpenSSH tries only keys with usual names by itself. With another name, log in from the host
+  with `ssh -i ~/.ssh/NAME`, or add `IdentityFile ~/.ssh/NAME` to the configuration there.
 - The public key goes into `~/.ssh/authorized_keys` here, if the SSH server reads that file.
   Otherwise, see [below](#keys-managed-by-nixos-or-an-administrator).
 - Whoever controls your account on the host can then log in here as you, so the program asks

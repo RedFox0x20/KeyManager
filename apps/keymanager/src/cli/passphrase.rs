@@ -165,7 +165,7 @@ impl New {
 /// What to do if a key shall have no passphrase.
 const NO_PASSPHRASE: &str = "; use --no-passphrase for an unprotected key";
 
-fn not_empty(passphrase: SecretString, without: &'static str) -> Result<SecretString> {
+pub(super) fn not_empty(passphrase: SecretString, without: &'static str) -> Result<SecretString> {
     if passphrase.expose_secret().is_empty() {
         return Err(PassphraseError::Empty(without).into());
     }
@@ -184,6 +184,23 @@ fn ask_twice(option: &'static str, without: &'static str, batch: bool) -> Result
         return Err(PassphraseError::Mismatch.into());
     }
     Ok(first)
+}
+
+/// Asks twice for the passphrase of a new key that need not have one. Asks again if the
+/// two differ.
+pub fn ask_optional(of: &str) -> Result<Option<SecretString>> {
+    loop {
+        let text = format!("Passphrase for {of} (empty for none): ");
+        let first = SecretString::from(rpassword::prompt_password(text)?);
+        if first.expose_secret().is_empty() {
+            return Ok(None);
+        }
+        let second = SecretString::from(rpassword::prompt_password("Repeat the passphrase: ")?);
+        if first.expose_secret() == second.expose_secret() {
+            return Ok(Some(first));
+        }
+        crate::messages::ask("The passphrases do not match. Try again.\n");
+    }
 }
 
 /// Asks for the PIN of a card. `instead` is what a script has to do.

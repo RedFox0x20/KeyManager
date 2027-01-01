@@ -2,7 +2,7 @@
 //! wants a new one, adds the host to the SSH configuration, and installs the key
 //! there.
 
-use super::{Hosts, host_id, install_key};
+use super::{Hosts, host_id, install_key, remote_name_field, remote_name_problem};
 use crate::activity::record;
 use crate::gui::pages::Shared;
 use crate::gui::pages::ssh_keys::SshKeys;
@@ -100,6 +100,8 @@ pub(super) struct Setup {
     install: bool,
     /// Whether the host may log in here too.
     both_ways: bool,
+    /// File name for the key of the host. Empty for the usual one.
+    remote_name: String,
     /// Whether to add the host to the configuration.
     save: bool,
     /// Whether the host is in the configuration by now.
@@ -132,6 +134,7 @@ impl Setup {
             awaits_key: !has_tailscale_ssh,
             install: !has_tailscale_ssh,
             both_ways: false,
+            remote_name: String::new(),
             // An entry that OpenSSH does not read yet would be of little use.
             save: !tailnet::needs_include(paths),
             is_saved: false,
@@ -183,6 +186,10 @@ impl Setup {
         self.install && self.key != KeyChoice::Any
     }
 
+    fn sets_up_both_ways(&self) -> bool {
+        self.installs() && self.both_ways
+    }
+
     /// Why a new key cannot be created yet.
     fn key_problem(&self) -> Option<String> {
         let key = self.new_key.as_ref();
@@ -190,7 +197,9 @@ impl Setup {
     }
 
     fn is_ready(&self) -> bool {
-        if self.awaits_key || self.login.is_err() || self.key_problem().is_some() {
+        let has_problem = self.key_problem().is_some()
+            || (self.sets_up_both_ways() && remote_name_problem(&self.remote_name).is_some());
+        if self.awaits_key || self.login.is_err() || has_problem {
             return false;
         }
         if self.save && !self.is_saved {
@@ -385,7 +394,8 @@ impl Hosts {
             // Not by the new name: that would offer only the new key, which the
             // host does not accept yet.
             let login = entry.login();
-            if let Err(error) = install_key(shared, key, &login, entry.port, setup.both_ways) {
+            let both_ways = setup.both_ways.then_some(setup.remote_name.as_str());
+            if let Err(error) = install_key(shared, key, &login, entry.port, both_ways) {
                 setup.error = Some(error);
                 return;
             }
@@ -471,6 +481,11 @@ fn choices(ui: &mut Ui, setup: &mut Setup) {
             ui.checkbox(&mut setup.both_ways, text)
                 .on_hover_text("The terminal asks you to confirm this");
         });
+        if setup.sets_up_both_ways() {
+            ui.indent("both-ways", |ui| {
+                remote_name_field(ui, &mut setup.remote_name);
+            });
+        }
     }
     if !setup.is_saved {
         ui.checkbox(&mut setup.save, "Add it to your SSH configuration");

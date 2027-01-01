@@ -46,6 +46,11 @@ pub enum SessionError {
     /// The host has no key of its own that could be used here.
     #[error("getting a key from the server failed{}", explanation(.0))]
     HostKey(String),
+    /// The name for a new key on the host belongs to a file that is no usable key.
+    #[error(
+        "~/.ssh/{0} exists on the server already, and is not a key of its own; choose another name"
+    )]
+    Taken(String),
 }
 
 fn explanation(messages: &str) -> String {

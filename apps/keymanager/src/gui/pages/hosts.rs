@@ -14,7 +14,7 @@ use crate::gui::dialogs::Dialogs;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     callout, card, description, description_text, item_title, labelled, name_for_screen_readers,
-    page_header, primary_button, search_field, section_gap, working,
+    page_header, primary_button, search_field, section_gap, symbol_button, text_field, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
@@ -24,6 +24,7 @@ use egui_phosphor::regular as icon;
 use km_platform::paths::Paths;
 use km_ssh::config::{Scope, check_host_name};
 use km_ssh::session::{Outcome, TestReport};
+use km_ssh::store::check_new_name;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
@@ -59,6 +60,8 @@ pub struct Hosts {
     keys: Option<Result<Vec<String>, String>>,
     /// Name of the key to install on a host.
     key: String,
+    /// File name for the key of a host, if it gets access here. Empty for the usual one.
+    remote_name: String,
     /// Whether the user came with that key, and still has to choose a host.
     wants_host: bool,
     tests: BTreeMap<String, Task<Result<TestReport, String>>>,
@@ -67,6 +70,10 @@ pub struct Hosts {
     /// The form for a host that is set up for the first time.
     setup: Option<setup::Setup>,
 }
+
+/// Where a passphrase for the key of a host is set.
+const REMOTE_PASSPHRASE: &str = "Used for both ways. If this key does not exist there yet, the \
+    terminal asks for its passphrase.";
 
 fn load(paths: &Paths) -> Result<Vec<HostRow>, String> {
     let mut rows: Vec<HostRow> = Vec::new();
@@ -401,11 +408,11 @@ impl Hosts {
             chosen = chosen.or(key.map(|key| (key, both_ways)));
         }
         if let Some((key, both_ways)) = chosen {
-            self.install(&key, host, both_ways, shared);
+            self.install(&key, host, both_ways.then_some(""), shared);
         }
     }
 
-    fn install(&mut self, key: &str, host: &str, both_ways: bool, shared: &mut Shared) {
+    fn install(&mut self, key: &str, host: &str, both_ways: Option<&str>, shared: &mut Shared) {
         self.wants_host = false;
         if let Err(error) = install_key(shared, key, host, None, both_ways) {
             shared.notices.error(error);
@@ -459,6 +466,7 @@ impl Hosts {
                 })
                 .response
         });
+        remote_name_field(ui, &mut self.remote_name);
         ui.horizontal_wrapped(|ui| self.key_buttons(ui, host, shared));
     }
 
@@ -468,13 +476,14 @@ impl Hosts {
             .button(format!("{}  Install key", icon::KEY))
             .on_hover_text(install_hint(&self.key, false))
             .clicked();
-        let both_ways = ui
-            .button(format!("{}  Set up both ways", icon::ARROWS_LEFT_RIGHT))
+        let is_usable = remote_name_problem(&self.remote_name).is_none();
+        let text = "Set up both ways";
+        let both_ways = symbol_button(ui, is_usable, icon::ARROWS_LEFT_RIGHT, text)
             .on_hover_text(install_hint(&self.key, true))
             .clicked();
         if install || both_ways {
-            let key = self.key.clone();
-            self.install(&key, host, both_ways, shared);
+            let (key, name) = (self.key.clone(), self.remote_name.clone());
+            self.install(&key, host, both_ways.then_some(&name), shared);
         }
     }
 
@@ -557,24 +566,60 @@ fn connect(shared: &mut Shared, host: &str) {
     in_terminal(shared, &["ssh", "host", "connect", "--wait-on-error", host]);
 }
 
-/// Installs a key on a host, and if wanted, lets the host log in here too.
+/// Why a key of a host cannot have this name. Empty stands for the usual name.
+fn remote_name_problem(name: &str) -> Option<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    check_new_name(name).err().map(|error| error.to_string())
+}
+
+/// Field for the file name of the key that a host uses to log in here.
+fn remote_name_field(ui: &mut Ui, name: &mut String) {
+    let label = "File name of the host's own key";
+    text_field(ui, label, name, "the usual name");
+    match remote_name_problem(name) {
+        Some(problem) => callout(ui, Tone::Warning, &problem),
+        None => {
+            description(ui, REMOTE_PASSPHRASE);
+        }
+    }
+}
+
+/// Installs a key on a host. With `both_ways`, the host may log in here too, with a key
+/// of its own. That has this file name, or the usual one if it is empty.
 fn install_key(
     shared: &Shared,
     key: &str,
     host: &str,
     port: Option<u16>,
-    both_ways: bool,
+    both_ways: Option<&str>,
 ) -> Result<(), String> {
     let port = port.map(|port| port.to_string());
+    let arguments = install_arguments(key, host, port.as_deref(), both_ways);
+    open_terminal(shared, &arguments)
+}
+
+fn install_arguments<'a>(
+    key: &'a str,
+    host: &'a str,
+    port: Option<&'a str>,
+    both_ways: Option<&'a str>,
+) -> Vec<&'a str> {
     let mut arguments = vec!["ssh", "host", "deploy-key", "--wait"];
-    if both_ways {
+    if let Some(name) = both_ways {
         arguments.push("--both-ways");
+        let name = name.trim();
+        if !name.is_empty() {
+            arguments.extend(["--remote-name", name]);
+        }
     }
-    if let Some(port) = &port {
+    if let Some(port) = port {
         arguments.extend(["--port", port]);
     }
     arguments.extend(["--key", key, host]);
-    open_terminal(shared, &arguments)
+    arguments
 }
 
 #[cfg(test)]
@@ -662,6 +707,22 @@ mod tests {
         assert_eq!(left, format!("other.example.org {key}\n"));
         // The result of the test was about the old key.
         assert!(!shows(&harness, "another key than before"));
+    }
+
+    #[test]
+    fn name_of_the_key_on_a_host_is_checked_and_passed_on() {
+        assert_eq!(remote_name_problem(" "), None);
+        assert_eq!(remote_name_problem("id_laptop"), None);
+        for name in ["../id", "-x", "config", "a$b"] {
+            assert!(remote_name_problem(name).is_some(), "{name}");
+        }
+        let arguments = |name| install_arguments("id", "web", Some("22"), name).join(" ");
+        let start = "ssh host deploy-key --wait";
+        let end = "--port 22 --key id web";
+        assert_eq!(arguments(None), format!("{start} {end}"));
+        assert_eq!(arguments(Some("")), format!("{start} --both-ways {end}"));
+        let named = format!("{start} --both-ways --remote-name my key {end}");
+        assert_eq!(arguments(Some(" my key")), named);
     }
 
     #[test]
