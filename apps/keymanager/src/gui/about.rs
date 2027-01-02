@@ -1,7 +1,7 @@
 //! Which version this is, where it comes from, and under which licence.
 
 use super::widgets::{description, description_text};
-use egui::{Hyperlink, Ui};
+use egui::{Frame, Hyperlink, Margin, TextWrapMode, Ui};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const COPYRIGHT: &str = "Copyright © 2026 RedFox0x20";
@@ -29,8 +29,12 @@ pub fn contents(ui: &mut Ui) {
 
 /// The line at the bottom of the window.
 pub fn line(ui: &mut Ui) {
-    egui::Panel::bottom("about").show(ui, |ui| {
+    // In line with the page above.
+    let frame = Frame::side_top_panel(ui.style()).inner_margin(Margin::symmetric(20, 4));
+    egui::Panel::bottom("about").frame(frame).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
+            // Only whole parts go to the next line.
+            ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
             // Nothing here is as high as a button.
             ui.spacing_mut().interact_size.y = 0.0;
             ui.spacing_mut().item_spacing.x = 14.0;
