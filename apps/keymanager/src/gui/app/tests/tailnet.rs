@@ -371,6 +371,20 @@ fn place(harness: &Harness<'static, App>, label: &str) -> egui::Rect {
 
 #[test]
 fn both_sides_have_the_same_fields_at_the_same_height() {
+    use crate::new_keys::SAMPLE;
+    use km_platform::tools::SshSupport;
+    // The second one warns about the new key, which must not move the fields below.
+    for keys in [
+        "ssh-ed25519\nssh-mldsa44-ed25519",
+        "ssh-ed25519\nssh-mldsa44-ed25519@openssh.com",
+    ] {
+        SAMPLE.set(Some(SshSupport::parse(keys, "")));
+        fields_are_beside_each_other();
+    }
+    SAMPLE.set(None);
+}
+
+fn fields_are_beside_each_other() {
     let dir = tempfile::tempdir().unwrap();
     let mut harness = add_host(&dir);
     choose_key(&mut harness, "New key");

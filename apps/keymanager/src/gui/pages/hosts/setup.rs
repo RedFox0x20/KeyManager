@@ -14,8 +14,8 @@ use crate::gui::pages::ssh_keys::SshKeys;
 use crate::gui::pages::ssh_keys::new_key::{NewKey, Request};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Caption, callout, card, columns, description, form_dialog, item_title, labelled, sentence,
-    step_buttons, text_field, working,
+    Caption, callout, card_beside, columns, description, form_dialog, item_title, labelled,
+    sentence, step_buttons, text_field, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
@@ -688,7 +688,7 @@ fn our_side(
     is_open: bool,
 ) -> bool {
     let (title, _) = setup.titles();
-    card(ui, &title, |ui| {
+    card_beside(ui, &title, |ui| {
         // After the installation, the key would be on another host than the one in the form.
         let mut changed = login_fields(ui, setup, is_open);
         if changed {
@@ -730,7 +730,7 @@ fn our_side(
 fn their_side(ui: &mut Ui, setup: &mut Setup, is_open: bool) {
     let host = setup.host().to_owned();
     let (_, title) = setup.titles();
-    card(ui, &title, |ui| {
+    card_beside(ui, &title, |ui| {
         if setup.direction().comes_here() {
             ui.add_enabled_ui(is_open, |ui| setup.both_ways.show(ui, &host));
             ui.add_space(8.0);

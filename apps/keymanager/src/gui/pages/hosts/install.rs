@@ -9,7 +9,7 @@ use crate::gui::pages::ssh_keys::new_key::{algorithm_choice, name_for};
 use crate::gui::questions::{Asker, Questions, Shown};
 use crate::gui::theme::{self, Tone};
 use crate::gui::widgets::{
-    Caption, NewPassphrase, buttons, callout, card, columns, description, follow_focus,
+    Caption, NewPassphrase, buttons, callout, card_beside, columns, description, follow_focus,
     form_dialog, item_title, labelled, primary_button, sentence, text_field, working,
 };
 use crate::gui::worker::Task;
@@ -646,14 +646,14 @@ impl Install {
         let direction = self.both_ways.direction;
         let (here, there) = (printable(self.both_ways.own_name()), called(&self.host));
         if !direction.goes_there() {
-            card(ui, &format!("{here} to {there}"), |ui| {
+            card_beside(ui, &format!("{here} to {there}"), |ui| {
                 description(ui, LOGS_IN_ONCE);
                 ui.add_space(8.0);
                 changes_here(ui, &self.host);
             });
             return;
         }
-        card(ui, &format!("{here} to {there} key"), |ui| {
+        card_beside(ui, &format!("{here} to {there} key"), |ui| {
             labelled(ui, "Key to install", |ui| {
                 ComboBox::from_id_salt("key-to-install")
                     .selected_text(&self.key)
@@ -676,7 +676,7 @@ impl Install {
 
     fn their_side(&mut self, ui: &mut Ui) {
         let (here, there) = (printable(self.both_ways.own_name()), called(&self.host));
-        card(ui, &format!("{there} to {here} key"), |ui| {
+        card_beside(ui, &format!("{there} to {here} key"), |ui| {
             self.both_ways.show(ui, &self.host);
             ui.add_space(8.0);
             let key = self.both_ways.direction.goes_there();

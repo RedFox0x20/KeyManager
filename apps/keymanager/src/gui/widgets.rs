@@ -226,6 +226,16 @@ pub fn card<R>(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui) -> R) ->
     shown.inner
 }
 
+/// Like [`card`], with a title that stays on one line, so that cards beside each other have
+/// their contents at the same height. The pointer shows the whole title.
+pub fn card_beside<R>(ui: &mut Ui, title: &str, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    card_frame(ui, |ui| {
+        let title = RichText::new(title).text_style(theme::section_style());
+        ui.add(egui::Label::new(title).truncate());
+        contents(ui)
+    })
+}
+
 /// How long something takes before the user is told for how long it already runs.
 const SHORT_WAIT: Duration = Duration::from_secs(3);
 

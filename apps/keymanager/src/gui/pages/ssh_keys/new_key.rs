@@ -123,9 +123,11 @@ impl NewKey {
 
     /// Draws what matters for a single host, except for the name.
     pub fn show_short(&mut self, ui: &mut Ui) {
-        self.algorithm_field(ui);
+        self.algorithm_choice(ui);
         let fields = ("Password".into(), "Repeat password".into());
         self.passphrase.show_fields(ui, fields);
+        // At the end, so that the fields stay beside those for the key of the host.
+        self.algorithm_notes(ui);
     }
 
     pub fn name_field(&mut self, ui: &mut Ui) {
@@ -133,8 +135,16 @@ impl NewKey {
     }
 
     fn algorithm_field(&mut self, ui: &mut Ui) {
+        self.algorithm_choice(ui);
+        self.algorithm_notes(ui);
+    }
+
+    fn algorithm_choice(&mut self, ui: &mut Ui) {
         let caption = "Algorithm".into();
         algorithm_choice(ui, caption, &mut self.algorithm, new_keys::ssh_warning);
+    }
+
+    fn algorithm_notes(&self, ui: &mut Ui) {
         // This already says what a post-quantum key needs.
         let classical = !self.algorithm.strength().is_quantum_safe();
         if let Some(why) = self.suggested.why(&self.algorithm).filter(|_| classical) {
