@@ -5,6 +5,7 @@
 use super::parts::{KeyList, Keys};
 use super::{Page, Shared};
 use crate::cards::{self, Movable, NOT_QUANTUM_SAFE, PRIMARY_MOVES, describe_security_key};
+use crate::gui::about;
 use crate::gui::card_pin::{PinField, TouchLight};
 use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::facts::facts;
@@ -184,6 +185,7 @@ impl Hardware {
             self.look_for_cards(ui);
         }
         callout(ui, Tone::Warning, NOT_QUANTUM_SAFE);
+        ui.hyperlink_to("Sources", about::HARDWARE_SOURCES);
         if self.dialogs.is_working() {
             ui.horizontal(|ui| {
                 working(ui, "Working");

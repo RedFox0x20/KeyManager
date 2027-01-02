@@ -2,8 +2,9 @@
 
 A security key or smart card keeps the secret inside of the device, where nobody can copy it.
 
-**These devices know only classical algorithms today.** Signatures and encryption with them
-are not post-quantum. For encryption that has to last, use a key on the computer.
+**The devices that Key Manager supports use classical algorithms.** Signatures and encryption with
+them are not post-quantum, see [the sources](#why-these-keys-are-not-post-quantum). For encryption
+that has to last, use a key on the computer.
 
 ## SSH keys on a security key (FIDO2)
 
@@ -68,3 +69,15 @@ and time limits as other keys. A limit is checked before the device is asked.
   [join](ssh.md#together-with-other-agents) the agent of OpenSSH.
 
 This was tested with simulated devices only.
+
+## Why these keys are not post-quantum
+
+Checked in January 2027:
+
+| Source | What it says |
+|---|---|
+| [`ssh-keygen(1)`](https://man.openbsd.org/ssh-keygen.1) | Security keys can have the types `ecdsa-sk` and `ed25519-sk`, in the newest version also `ecdsa384-sk`. `ssh -Q key` of OpenSSH 10.7 lists no post-quantum type for them. |
+| [OpenPGP card specification 3.4.1](https://gnupg.org/ftp/specs/OpenPGP-smart-card-application-3.4.1.pdf) | Cards use RSA, ECDSA and ECDH. It does not mention ML-DSA or ML-KEM. |
+| [Nitrokey opcard](https://github.com/Nitrokey/opcard-rs) | RSA, the NIST and Brainpool curves, secp256k1 and Curve25519 |
+| [YubiKey, OpenPGP](https://docs.yubico.com/hardware/yubikey/yk-tech-manual/yk5-apps-openpgp.html) | RSA and elliptic curves |
+| [Yubico's beta programme](https://www.yubico.com/pqc-beta-program/) | There are YubiKeys with ML-DSA and ML-KEM since November 2026, but only for testing and evaluation. Key Manager does not support them. |

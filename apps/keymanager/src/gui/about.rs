@@ -8,6 +8,12 @@ const COPYRIGHT: &str = "Copyright © 2026 RedFox0x20";
 const PROJECT: &str = env!("CARGO_PKG_REPOSITORY");
 const LICENSE: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/blob/master/LICENSE");
 
+/// Why we say that hardware keys are not post-quantum.
+pub const HARDWARE_SOURCES: &str = concat!(
+    env!("CARGO_PKG_REPOSITORY"),
+    "/blob/master/docs/hardware.md#why-these-keys-are-not-post-quantum"
+);
+
 /// Title of the card with [`contents`].
 pub const TITLE: &str = "About Key Manager";
 

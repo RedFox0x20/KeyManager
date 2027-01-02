@@ -26,8 +26,9 @@ use secrecy::SecretString;
 use std::io::Read;
 
 /// Says why keys on devices are not like the others here.
-pub const NOT_QUANTUM_SAFE: &str = "Smart cards and security keys know only classical \
-                                    algorithms, so these keys are not post-quantum.";
+pub const NOT_QUANTUM_SAFE: &str = "The security keys and smart cards that Key Manager \
+                                    supports use classical algorithms, so these keys are not \
+                                    post-quantum.";
 
 #[cfg(feature = "offscreen")]
 mod simulated {

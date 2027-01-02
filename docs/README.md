@@ -29,7 +29,8 @@ To try the program by hand, before a release or on your own system:
 ## Limits
 
 - GnuPG 2.4 and 2.5 cannot read the post-quantum output, nor use the post-quantum keys.
-- Certificates from public authorities (ACME) and hardware keys are classical.
+- Certificates from public authorities (ACME) and the supported
+  [hardware keys](hardware.md#why-these-keys-are-not-post-quantum) are classical.
 - Post-quantum SSH keys need OpenSSH 10.6 or compatible software on both sides.
 - A person tried earlier builds on macOS. Windows only had automatic tests and virtual machines. See
   [What was tested](security.md#what-was-tested).
