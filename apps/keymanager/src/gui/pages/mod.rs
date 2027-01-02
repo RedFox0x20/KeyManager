@@ -409,7 +409,10 @@ impl Pages {
     /// Called when the user switches to a page.
     pub fn opened(&mut self, page: Page) {
         match page {
-            Page::Dashboard => self.progress = None,
+            Page::Dashboard => {
+                self.progress = None;
+                self.hosts.reread();
+            }
             Page::SshKeys => self.ssh_keys.refresh(),
             Page::Hosts => {
                 self.hosts.refresh();

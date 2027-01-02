@@ -18,14 +18,14 @@ use crate::gui::dialogs::Dialogs;
 use crate::gui::facts::facts;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    callout, card, description, description_text, item_title, name_for_screen_readers, page_header,
-    primary_button, search_field, section_gap, symbol_button, working,
+    badge, callout, card, description, description_text, item_title, name_for_screen_readers,
+    page_header, primary_button, search_field, section_gap, symbol_button, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
 use crate::prompt::asking_for_test;
 use crate::rotation::user_files;
-use egui::{RichText, ScrollArea, TextEdit, Ui};
+use egui::{Align, Layout, RichText, ScrollArea, TextEdit, Ui};
 use egui_phosphor::regular as icon;
 use km_platform::paths::Paths;
 use km_ssh::config::{Scope, check_host_name};
@@ -33,6 +33,9 @@ use km_ssh::session::{Outcome, SessionError, TestReport};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
+
+/// Most hosts that the dashboard shows.
+const OVERVIEW: usize = 8;
 
 /// A host from the configuration.
 struct HostRow {
@@ -146,8 +149,13 @@ fn open_terminal(shared: &Shared, arguments: &[impl AsRef<OsStr>]) -> Result<(),
 }
 
 impl Hosts {
-    pub fn refresh(&mut self) {
+    /// Reads the configuration again the next time it is shown.
+    pub const fn reread(&mut self) {
         self.is_outdated = true;
+    }
+
+    pub fn refresh(&mut self) {
+        self.reread();
         self.wants_host = false;
         self.tailnet.refresh();
         self.forget_tests();
@@ -220,6 +228,55 @@ impl Hosts {
         host_key::dialog(ui, &mut self.dialogs, shared);
         remove::dialog(ui, &mut self.removals, shared);
         access::dialog(ui, &mut self.access, shared);
+        self.connect_dialog(ui, shared);
+    }
+
+    /// The card on the dashboard: the first hosts, each with a button to connect.
+    pub fn overview(&mut self, ui: &mut Ui, shared: &mut Shared) {
+        self.load_rows(ui, shared);
+        let rows = match &self.rows {
+            None => {
+                working(ui, "Reading the SSH configuration");
+                return;
+            }
+            Some(Err(error)) => {
+                callout(ui, Tone::Error, error);
+                return;
+            }
+            Some(Ok(rows)) => rows,
+        };
+        for row in rows.iter().take(OVERVIEW) {
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                let button = ui.button("Connect");
+                name_for_screen_readers(&button, &format!("Connect to {}", row.name));
+                if button.clicked() {
+                    self.sessions.ask(ui, &row.name, &shared.paths);
+                }
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal_wrapped(|ui| {
+                        item_title(ui, printable(&row.name));
+                        if let Some(text) = missing_key_text(&row.missing_keys) {
+                            badge(ui, Tone::Warning, "Key missing").on_hover_text(text);
+                        }
+                    });
+                    description(ui, printable(&row.target));
+                });
+            });
+        }
+        if rows.is_empty() {
+            description(ui, "You have not added any hosts yet.");
+            if ui.button(format!("{}  Add host", icon::PLUS)).clicked() {
+                shared.start(Intent::AddHost, None);
+            }
+        } else if rows.len() > OVERVIEW && ui.button(format!("Show all ({})", rows.len())).clicked()
+        {
+            shared.requested = Some(Page::Hosts);
+        }
+    }
+
+    /// The dialog behind *Connect*.
+    pub fn connect_dialog(&mut self, ui: &Ui, shared: &Shared) {
         self.sessions.dialog(ui, shared);
     }
 

@@ -2,6 +2,7 @@
 
 mod sidebar;
 
+use super::about;
 use super::accessible::hide_icons;
 use super::clipboard::{Clipboard, Outcome, take_copied};
 use super::commands::Command;
@@ -438,6 +439,8 @@ impl App {
             .default_size(width.max(200.0))
             .min_size(width)
             .show(ui, |ui| self.sidebar(ui));
+        // After the sidebar, which the keyboard has to reach first.
+        about::line(ui);
         self.problem_bar(ui);
         self.forget_secrets(ui);
         self.content.collect();

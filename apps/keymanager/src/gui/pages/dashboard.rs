@@ -2,6 +2,7 @@
 
 use super::{Page, Pages, Shared};
 use crate::activity::{BACKED_UP, INSTALLED_SSH_KEY, user_actions};
+use crate::gui::about;
 use crate::gui::commands::{Command, Intent};
 use crate::gui::facts::named;
 use crate::gui::theme::{self, Tone};
@@ -20,11 +21,13 @@ use km_platform::tools::{self, Tool};
 use km_ssh::store::PrivatePart;
 
 /// Cards of the dashboard: the identifier in the settings, and the title.
-const CARDS: [(&str, &str); 4] = [
+const CARDS: [(&str, &str); 6] = [
     ("first-steps", "First steps"),
+    ("hosts", "Hosts"),
     ("actions", "Often used"),
     ("defaults", "Defaults for new keys"),
     ("system", "System"),
+    ("about", about::TITLE),
 ];
 
 /// What the user has set up already.
@@ -138,6 +141,8 @@ impl Pages {
                 "first-steps" => self.first_steps(ui),
                 "actions" => self.actions(ui),
                 "defaults" => self.defaults_overview(ui),
+                "hosts" => self.hosts.overview(ui, &mut self.shared),
+                "about" => about::contents(ui),
                 _ => self.system_check(ui),
             });
             if hide {
@@ -147,6 +152,7 @@ impl Pages {
                 self.shared.notices.success(text);
             }
         });
+        self.hosts.connect_dialog(ui, &self.shared);
         if !hidden.is_empty() {
             section_gap(ui);
             let titles: Vec<_> = hidden.iter().map(|(_, title)| *title).collect();
@@ -306,7 +312,50 @@ fn tool_row(ui: &mut Ui, tool: &Tool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::pages::testing::{open, wait};
+    use egui_kittest::kittest::Queryable as _;
     use km_testkit::{Sandbox, have_tools};
+
+    #[test]
+    fn hosts_are_one_click_away() {
+        use std::fmt::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        std::fs::create_dir(paths.ssh()).unwrap();
+        let mut config =
+            "Host web\n  HostName web.example.org\n  IdentityFile /no/key\n".to_owned();
+        for number in 2..=9 {
+            writeln!(config, "Host host{number}").unwrap();
+        }
+        std::fs::write(paths.ssh_config(), config).unwrap();
+        let mut harness = open(Page::Dashboard, paths);
+        wait(&mut harness, |h| {
+            h.query_by_label("web.example.org").is_some()
+        });
+        assert!(harness.query_by_label("Key missing").is_some());
+        assert!(harness.query_by_label("Connect to host8").is_some());
+        // Eight are enough here.
+        assert!(harness.query_by_label("Connect to host9").is_none());
+        harness.get_by_label("Connect to web").click();
+        wait(&mut harness, |h| h.query_by_label("User name").is_some());
+        harness.get_by_label("Cancel").click();
+        harness.run_steps(3);
+        harness.get_by_label("Show all (9)").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().shared.requested, Some(Page::Hosts));
+    }
+
+    #[test]
+    fn first_host_can_be_added_from_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = open(Page::Dashboard, Paths::below(dir.path()));
+        wait(&mut harness, |h| {
+            h.query_by_label_contains("Add host").is_some()
+        });
+        harness.get_by_label_contains("Add host").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().shared.requested, Some(Page::Hosts));
+    }
 
     #[test]
     fn key_that_only_gnupg_has_counts_as_an_openpgp_key() {

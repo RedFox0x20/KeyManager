@@ -299,3 +299,19 @@ fn first_steps_show_what_the_activity_log_remembers() {
     open(&mut window, Page::Dashboard);
     wait_for(&mut window, |h| done(h) == 2);
 }
+
+#[test]
+fn every_page_tells_the_version_and_the_licence() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = harness(&dir);
+    for page in [Page::Encryption, Page::Hosts] {
+        open(&mut harness, page);
+        let version = format!("Key Manager {}", env!("CARGO_PKG_VERSION"));
+        harness.get_by_label(&version);
+        harness.get_by_label("Copyright © 2026 RedFox0x20");
+        for name in ["MIT License", "GitHub"] {
+            let link = harness.get_by_label(name);
+            assert_eq!(link.accesskit_node().role(), egui::Role::Link);
+        }
+    }
+}

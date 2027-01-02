@@ -1,5 +1,6 @@
 //! The graphical interface.
 
+mod about;
 mod accessible;
 mod app;
 mod browser;

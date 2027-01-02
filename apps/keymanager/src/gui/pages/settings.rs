@@ -3,6 +3,7 @@
 use super::Shared;
 use super::agent::{choice, describe_lifetime};
 use super::parts::{Browse, FileField};
+use crate::gui::about;
 use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::facts::named;
 use crate::gui::logo;
@@ -70,6 +71,8 @@ impl SettingsPage {
             card(ui, "Agent", |ui| agent(ui, &mut settings.agent));
             section_gap(ui);
             card(ui, "Other", |ui| self.is_typing = other(ui, settings));
+            section_gap(ui);
+            card(ui, about::TITLE, about::contents);
         });
     }
 
