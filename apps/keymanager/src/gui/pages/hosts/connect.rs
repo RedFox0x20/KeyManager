@@ -16,6 +16,8 @@ use crate::gui::widgets::{buttons, callout, text_field};
 use crate::gui::worker::Task;
 use crate::messages::printable;
 use egui::Ui;
+use egui::text::{CCursor, CCursorRange};
+use egui::text_edit::TextEditState;
 use km_platform::paths::Paths;
 use km_ssh::config::check_user_name;
 
@@ -51,10 +53,12 @@ impl Connect {
     }
 
     /// Fills in the usual user, unless somebody typed another one in the meantime.
-    fn update(&mut self) {
+    /// Returns whether it did.
+    fn update(&mut self) -> bool {
         let Some(mut task) = self.looking.take() else {
-            return;
+            return false;
         };
+        let was_empty = self.user.is_empty();
         task.poll();
         match task {
             Task::Running(_) => self.looking = Some(task),
@@ -69,6 +73,7 @@ impl Connect {
                 self.problem = Some("The configuration could not be read.".to_owned());
             }
         }
+        was_empty && !self.user.is_empty()
     }
 
     /// The user, if it is another one than OpenSSH would choose anyway.
@@ -88,6 +93,16 @@ fn arguments<'a>(host: &'a str, user: Option<&'a str>, socket: Option<&'a str>) 
     arguments.extend(socket.map(|socket| format!("--password-from={socket}")));
     arguments.push(host.to_owned());
     arguments
+}
+
+/// Moves the cursor of a field behind its text. The field had the focus already while it
+/// was empty, and what is typed next would come before the text otherwise.
+fn cursor_to_end(ui: &Ui, field: egui::Id, text: &str) {
+    if let Some(mut state) = TextEditState::load(ui.ctx(), field) {
+        let end = CCursor::new(text.chars().count());
+        state.cursor.set_char_range(Some(CCursorRange::one(end)));
+        state.store(ui.ctx(), field);
+    }
 }
 
 /// The sessions that the page opens.
@@ -116,9 +131,12 @@ impl Sessions {
         let passwords = &mut self.passwords;
         self.dialogs
             .show(ui.ctx(), "connect-to-host", 420.0, |ui, connect| {
-                connect.update();
+                let is_filled = connect.update();
                 ui.heading(format!("Connect to {}", printable(&connect.host)));
-                text_field(ui, "User name", &mut connect.user, "");
+                let field = text_field(ui, "User name", &mut connect.user, "");
+                if is_filled {
+                    cursor_to_end(ui, field.id, &connect.user);
+                }
                 #[cfg(unix)]
                 {
                     let width = field_width(ui);
@@ -251,6 +269,29 @@ mod tests {
         let given = connect(&mut harness, &sandbox);
         assert_eq!(given, ["ssh", "host", "connect", "--wait-on-error", "web"]);
         assert!(harness.state().hosts.sessions.passwords.is_empty());
+    }
+
+    #[test]
+    fn what_is_typed_comes_after_a_name_that_arrives_late() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = open(Page::Hosts, Paths::below(dir.path()));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let looking = Task::spawn(&harness.ctx, move || receiver.recv().unwrap());
+        harness.state_mut().hosts.sessions.dialogs.open(Connect {
+            host: "web".to_owned(),
+            user: String::new(),
+            usual: None,
+            looking: Some(looking),
+            password: SecretInput::default(),
+            problem: None,
+        });
+        harness.run_steps(2);
+        harness.get_by_label("User name").focus();
+        harness.run_steps(3);
+        sender.send(Ok("me".to_owned())).unwrap();
+        wait(&mut harness, |h| user(h).as_deref() == Some("me"));
+        type_into(&mut harness, "User name", "2");
+        assert_eq!(user(&harness).as_deref(), Some("me2"));
     }
 
     #[test]
