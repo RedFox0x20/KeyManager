@@ -322,8 +322,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::below(dir.path());
         std::fs::create_dir(paths.ssh()).unwrap();
-        let mut config =
-            "Host web\n  HostName web.example.org\n  IdentityFile /no/key\n".to_owned();
+        let gone = paths.ssh().join("gone");
+        let mut config = format!(
+            "Host web\n  HostName web.example.org\n  IdentityFile \"{}\"\n",
+            gone.display()
+        );
         for number in 2..=9 {
             writeln!(config, "Host host{number}").unwrap();
         }

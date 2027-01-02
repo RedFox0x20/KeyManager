@@ -321,6 +321,8 @@ mod tests {
             harness.get_by_label("Continue").click();
             wait(&mut harness, |_| asked.is_finished());
             assert_eq!(asked.join().unwrap().as_deref(), Some(text));
+            // Otherwise the next round could still see this question.
+            wait(&mut harness, |h| !shows(h, "me@web's password"));
         }
     }
 
