@@ -11,7 +11,7 @@ use crate::dates;
 use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, view_switch};
 use crate::gui::commands::Intent;
 use crate::gui::dialogs::{Action, Dialogs};
-use crate::gui::facts::facts;
+use crate::gui::facts::{facts, facts_in_columns};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     NewPassphrase, SecretInput, algorithm_badges, algorithm_label, algorithm_warning, badge,
@@ -24,7 +24,7 @@ use crate::messages::{other_revocation, printable};
 use crate::new_keys::{self, Choice};
 use crate::outdated_pgp;
 use crate::pgp_import::{copies_note, old_passphrase_note, replaced_note, settle, unclaimed_note};
-use egui::{ComboBox, ScrollArea, Ui};
+use egui::{ComboBox, RichText, ScrollArea, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::PgpProfile;
 use km_pgp::edit::{self, Reason};
@@ -280,6 +280,7 @@ impl OpenPgp {
                 let is_prepared = stored.prepared.contains(id);
                 match place {
                     Place::Card => self.card(ui, key, is_prepared, shared, places),
+                    Place::Row => self.row(ui, key, is_prepared, shared, places),
                     Place::Details => self.details(ui, key, is_prepared, shared, places),
                 }
             }
@@ -309,6 +310,41 @@ impl OpenPgp {
         if let Some(dialog) = next.into_iter().flatten().next() {
             self.dialogs.open(dialog);
         }
+    }
+
+    /// Everything about a key that its title and badges do not tell, with all actions.
+    fn row(
+        &mut self,
+        ui: &mut Ui,
+        key: &KeyEntry,
+        is_prepared: bool,
+        shared: &mut Shared,
+        places: &Places,
+    ) {
+        let fingerprint = RichText::new(in_groups(&key.info.fingerprint)).monospace();
+        let mut lines = vec![("Fingerprint", fingerprint)];
+        // The title is one of the names.
+        let own = name_of(key);
+        let names = name_lines(key).filter(|(_, name)| *name != own);
+        let rest = names.chain(date_lines(key)).chain(subkey_lines(key));
+        lines.extend(rest.map(|(name, value)| (name, RichText::new(value))));
+        facts_in_columns(ui, lines);
+        revocations(ui, key);
+        outdated_notes(ui, outdated_pgp::of_key(key));
+        secret_notes(ui, key);
+        card_actions(ui, |ui| {
+            let next = [
+                share_buttons(ui, key, shared, places),
+                name_buttons(ui, key),
+                expiry_button(ui, key),
+                subkey_buttons(ui, key),
+                secret_buttons(ui, key),
+                danger_buttons(ui, key, is_prepared, places),
+            ];
+            if let Some(dialog) = next.into_iter().flatten().next() {
+                self.dialogs.open(dialog);
+            }
+        });
     }
 
     /// How long a key lasts, and the actions for the whole key. Those for its
@@ -392,7 +428,6 @@ fn entry(key: &KeyEntry) -> Entry {
         title: name_of(key),
         subtitle: format!("{} · {start}", key.info.algorithm),
         badges: badges(key),
-        action: None,
     }
 }
 
@@ -516,38 +551,43 @@ const fn can_change(key: &KeyEntry) -> bool {
 fn names(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
     section_gap(ui);
     item_title(ui, "Names");
-    let lines = key.info.user_ids.iter().map(|user| {
+    facts(ui, name_lines(key));
+    ui.horizontal_wrapped(|ui| name_buttons(ui, key)).inner
+}
+
+fn name_lines(key: &KeyEntry) -> impl Iterator<Item = (&'static str, String)> {
+    key.info.user_ids.iter().map(|user| {
         let title = if user.revoked {
             "Withdrawn name"
         } else {
             "Name"
         };
         (title, printable(&user.name))
-    });
-    facts(ui, lines);
+    })
+}
+
+fn name_buttons(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
     if !can_change(key) {
         return None;
     }
     let mut next = None;
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .button(format!("{}  Add name", icon::USER_PLUS))
-            .clicked()
-        {
-            next = Some(change_dialog(key, Change::AddName(String::new())));
-        }
-        let names = key.info.user_ids.iter().filter(|user| !user.revoked);
-        if names.clone().count() > 1 {
-            let title = format!("{}  Withdraw name", icon::USER_MINUS);
-            ui.menu_button(title, |ui| {
-                for user in names {
-                    if ui.button(printable(&user.name)).clicked() {
-                        next = Some(change_dialog(key, Change::RevokeName(user.name.clone())));
-                    }
+    if ui
+        .button(format!("{}  Add name", icon::USER_PLUS))
+        .clicked()
+    {
+        next = Some(change_dialog(key, Change::AddName(String::new())));
+    }
+    let names = key.info.user_ids.iter().filter(|user| !user.revoked);
+    if names.clone().count() > 1 {
+        let title = format!("{}  Withdraw name", icon::USER_MINUS);
+        ui.menu_button(title, |ui| {
+            for user in names {
+                if ui.button(printable(&user.name)).clicked() {
+                    next = Some(change_dialog(key, Change::RevokeName(user.name.clone())));
                 }
-            });
-        }
-    });
+            }
+        });
+    }
     next
 }
 
@@ -555,13 +595,15 @@ fn names(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
 fn dates_of(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
     section_gap(ui);
     item_title(ui, "Dates");
-    let info = &key.info;
-    let lines = [
-        ("Created", dates::format(info.created)),
-        ("Expires", dates::format_expiry(info.expires)),
-    ];
-    facts(ui, lines);
+    facts(ui, date_lines(key));
     expiry_button(ui, key)
+}
+
+fn date_lines(key: &KeyEntry) -> [(&'static str, String); 2] {
+    [
+        ("Created", dates::format(key.info.created)),
+        ("Expires", dates::format_expiry(key.info.expires)),
+    ]
 }
 
 fn expiry_button(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
@@ -578,7 +620,12 @@ fn subkeys(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
     }
     section_gap(ui);
     item_title(ui, "Subkeys");
-    let lines = key.info.subkeys.iter().map(|subkey| {
+    facts(ui, subkey_lines(key));
+    ui.horizontal_wrapped(|ui| subkey_buttons(ui, key)).inner
+}
+
+fn subkey_lines(key: &KeyEntry) -> impl Iterator<Item = (&'static str, String)> {
+    key.info.subkeys.iter().map(|subkey| {
         let title = match (subkey.encrypts, subkey.signs, subkey.authenticates) {
             (true, false, false) => "Encryption",
             (false, true, false) => "Signing",
@@ -593,26 +640,26 @@ fn subkeys(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
             .map_or_default(|part| format!(", on the card {}", part.card_name()));
         let text = format!("{}, created {created}{state}{place}", subkey.algorithm);
         (title, text)
-    });
-    facts(ui, lines);
+    })
+}
+
+fn subkey_buttons(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
     if !can_change(key) {
         return None;
     }
     let mut next = None;
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .button(format!("{}  New encryption subkey", icon::ARROWS_CLOCKWISE))
-            .clicked()
-        {
-            next = Some(change_dialog(key, Change::RotateEncryption));
-        }
-        if ui
-            .button(format!("{}  Add login subkey", icon::SIGN_IN))
-            .clicked()
-        {
-            next = Some(change_dialog(key, Change::AddLogin));
-        }
-    });
+    if ui
+        .button(format!("{}  New encryption subkey", icon::ARROWS_CLOCKWISE))
+        .clicked()
+    {
+        next = Some(change_dialog(key, Change::RotateEncryption));
+    }
+    if ui
+        .button(format!("{}  Add login subkey", icon::SIGN_IN))
+        .clicked()
+    {
+        next = Some(change_dialog(key, Change::AddLogin));
+    }
     next
 }
 
@@ -623,6 +670,15 @@ fn secret_key(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
     }
     section_gap(ui);
     item_title(ui, "Secret key");
+    secret_notes(ui, key);
+    ui.horizontal_wrapped(|ui| secret_buttons(ui, key)).inner
+}
+
+/// What to know about the secret key, if it is here.
+fn secret_notes(ui: &mut Ui, key: &KeyEntry) {
+    if !key.has_secret() {
+        return;
+    }
     if !key.own {
         let text = "Its secret key is here, but nobody confirmed that it is yours.";
         callout(ui, Tone::Info, text);
@@ -638,7 +694,6 @@ fn secret_key(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
     if let Some(part) = parts.find(|part| part.fingerprint == key.info.fingerprint) {
         facts(ui, [("Card", part.card_name())]);
     }
-    ui.horizontal_wrapped(|ui| secret_buttons(ui, key)).inner
 }
 
 fn secret_buttons(ui: &mut Ui, key: &KeyEntry) -> Option<Dialog> {
@@ -756,12 +811,7 @@ fn about(ui: &mut Ui, key: &KeyEntry) {
         ui.label(&info.algorithm);
     });
     identifier(ui, in_groups(&info.fingerprint));
-    if let Some(reason) = &info.revoked {
-        callout(ui, Tone::Error, &format!("Revoked: {}", printable(reason)));
-    }
-    if let Some(note) = other_revocation(info) {
-        callout(ui, Tone::Warning, &note);
-    }
+    revocations(ui, key);
     if key.secret == SecretPart::Unencrypted {
         let text = "This key has no password. Anyone who copies the file can use it.";
         callout(ui, Tone::Warning, text);
@@ -772,6 +822,16 @@ fn about(ui: &mut Ui, key: &KeyEntry) {
         callout(ui, Tone::Warning, text);
     }
     outdated_notes(ui, outdated_pgp::of_key(key));
+}
+
+/// Who revoked a key, and why.
+fn revocations(ui: &mut Ui, key: &KeyEntry) {
+    if let Some(reason) = &key.info.revoked {
+        callout(ui, Tone::Error, &format!("Revoked: {}", printable(reason)));
+    }
+    if let Some(note) = other_revocation(&key.info) {
+        callout(ui, Tone::Warning, &note);
+    }
 }
 
 /// Runs a change of the stored keys in the background. `entry` is what the
@@ -1555,7 +1615,7 @@ mod tests {
         harness.state_mut().openpgp.refresh();
         harness.step();
         // The page does not become empty for a moment.
-        assert!(harness.query_by_label("Secret key").is_some());
+        assert!(harness.query_by_label("Fingerprint").is_some());
     }
 
     #[test]
@@ -1593,7 +1653,7 @@ mod tests {
     }
 
     #[test]
-    fn details_show_the_selected_key() {
+    fn list_shows_everything_about_every_key() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::below(dir.path());
         let store = KeyStore::new(paths.openpgp());
@@ -1607,15 +1667,19 @@ mod tests {
             h.query_by_role_and_label(button, "Ben").is_some()
         });
         for (name, id) in ["Anna", "Ben"].into_iter().zip(&ids) {
-            harness.get_by_role_and_label(button, name).click();
-            harness.run_steps(3);
-            for id_shown in &ids {
-                let is_shown = harness.query_by_label(id_shown).is_some();
-                assert_eq!(is_shown, id_shown == id, "{name}");
+            let entry = harness.get_by_role_and_label(button, name).rect();
+            assert!(entry.contains_rect(harness.get_by_label(id).rect()));
+            for text in [
+                "Created",
+                "Expires",
+                "Encryption",
+                "  Change password",
+                "  Delete",
+            ] {
+                let all = harness.query_all_by_label_contains(text);
+                let inside = all.filter(|node| entry.contains_rect(node.rect()));
+                assert!(inside.count() > 0, "{name}: {text}");
             }
-        }
-        for title in ["Names", "Dates", "Subkeys", "Secret key"] {
-            assert!(harness.query_by_label(title).is_some(), "{title}");
         }
     }
 }

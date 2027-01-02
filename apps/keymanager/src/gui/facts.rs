@@ -9,6 +9,16 @@ const VALUE: f32 = 9.0;
 /// Names never get more than this part of the width.
 const LARGEST_SHARE: f32 = 0.45;
 
+/// Most columns for an entry, and the least width of one for the usual size of text.
+const COLUMNS: usize = 3;
+const COLUMN: f32 = 26.0;
+
+// Never more than a few columns, which an `f32` holds exactly.
+#[expect(clippy::cast_precision_loss, reason = "small numbers")]
+const fn small(number: usize) -> f32 {
+    number as f32
+}
+
 /// Width of the widest name.
 fn names_width<'a>(ui: &Ui, names: impl Iterator<Item = &'a str>) -> f32 {
     let widths = names.map(|name| {
@@ -65,6 +75,30 @@ pub fn facts<'a, T: Into<WidgetText>>(ui: &mut Ui, lines: impl IntoIterator<Item
             row(ui, names, Align::Min, name, |ui, _| {
                 ui.add(egui::Label::new(value).wrap());
             });
+        }
+    });
+}
+
+/// The same for an entry that has the whole width: in columns, each from top to bottom.
+pub fn facts_in_columns<'a, T: Into<WidgetText>>(
+    ui: &mut Ui,
+    lines: impl IntoIterator<Item = (&'a str, T)>,
+) {
+    let mut lines: Vec<_> = lines.into_iter().collect();
+    let text = TextStyle::Body.resolve(ui.style()).size;
+    let mut number = COLUMNS.min(lines.len());
+    while number > 1 && ui.available_width() < text * COLUMN * small(number) {
+        number -= 1;
+    }
+    if number < 2 {
+        facts(ui, lines);
+        return;
+    }
+    let height = lines.len().div_ceil(number);
+    ui.columns(number, |columns| {
+        for column in columns {
+            let rest = lines.split_off(height.min(lines.len()));
+            facts(column, std::mem::replace(&mut lines, rest));
         }
     });
 }

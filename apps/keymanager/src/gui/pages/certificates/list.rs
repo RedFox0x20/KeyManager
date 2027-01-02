@@ -58,7 +58,6 @@ fn entry(stored: &Stored, all: &[Stored]) -> Entry {
         title: printable(&stored.entry.name),
         subtitle: printable(&about.join(" · ")),
         badges: badges(stored, all),
-        action: None,
     }
 }
 

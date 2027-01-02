@@ -1,11 +1,11 @@
-//! Entries as a list with the details of the selected one beside it, or as cards
-//! with their actions, which open all details in a dialog. Pages with keys, hosts, people or
+//! Entries as a list that shows everything about each one, or as cards with their actions,
+//! which open all details in a dialog. Pages with keys, hosts, people or
 //! certificates use it.
 
 use super::theme::{self, Tone};
 use super::widgets::{
-    badge, card_frame, description, dialog, explain_strength, follow_focus, icon_button, item_text,
-    section_title,
+    badge, description, description_text, dialog, explain_strength, follow_focus, icon_button,
+    item_text,
 };
 use egui::{
     Align, EventFilter, Frame, Key, Layout, Margin, Response, RichText, Role, ScrollArea, Sense,
@@ -16,15 +16,13 @@ use km_core::algorithm::Strength;
 use km_core::settings::ListView;
 use std::collections::HashMap;
 
-/// From this width on, the details are beside the list and not below it.
-const WIDE: f32 = 700.0;
 /// Space between cards.
 const CARD_GAP: f32 = 14.0;
 /// Width of the dialog with the details of a card, if the window has the space.
 const DIALOG: f32 = 640.0;
 
 /// From this number of entries on, only those near the visible part are drawn completely.
-const LONG: usize = 50;
+const LONG: usize = 20;
 
 /// A few words about an entry.
 #[derive(Debug, Clone)]
@@ -60,17 +58,10 @@ impl From<Strength> for Badge {
 pub enum Place {
     /// On its card, below the title. There is little space.
     Card,
-    /// Beside the list, or in the dialog that a card opens.
+    /// On its line in the list, below the title and the badges. There is the whole width.
+    Row,
+    /// In the dialog that a card opens.
     Details,
-}
-
-/// Button on an entry of the list that works without selecting it first.
-#[derive(Debug, Clone)]
-pub struct Action {
-    pub symbol: &'static str,
-    /// What it does, such as `Connect to web`.
-    pub name: String,
-    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -80,7 +71,6 @@ pub struct Entry {
     pub title: String,
     pub subtitle: String,
     pub badges: Vec<Badge>,
-    pub action: Option<Action>,
 }
 
 /// Entries that belong together.
@@ -111,8 +101,8 @@ pub struct Browser {
     moved: bool,
     /// How far an arrow key moves the selection.
     step: isize,
-    /// Whether to scroll to the details, because they are below the list.
-    find_details: bool,
+    /// Whether to scroll to the selected entry.
+    find: bool,
     /// Whether the dialog with the details of a card is open.
     is_open: bool,
     heights: Heights,
@@ -141,81 +131,43 @@ pub fn view_switch(ui: &mut Ui, view: &mut ListView) {
 }
 
 impl Browser {
-    /// Opens the details of an entry, also if they are in a dialog.
+    /// Opens the details of an entry, or scrolls to it in a list.
     pub fn open(&mut self, id: String) {
-        self.selected = Some(id);
+        self.find(id);
         self.is_open = true;
-        self.find_details = true;
     }
 
-    /// Fills the rest of the page. `draw` draws the entry with an identifier: all
-    /// about it, or what belongs on its card below the title. Returns the
-    /// identifier of the entry whose button in the list was clicked.
+    /// Scrolls to an entry, and makes it stand out in a list.
+    pub fn find(&mut self, id: String) {
+        self.selected = Some(id);
+        self.find = true;
+    }
+
+    /// Fills the rest of the page. `draw` draws the entry with an identifier: what belongs
+    /// to this place, apart from the title and the badges.
     pub fn show(
         &mut self,
         ui: &mut Ui,
         view: ListView,
         groups: &[Group],
         mut draw: impl FnMut(&mut Ui, &str, Place),
-    ) -> Option<String> {
+    ) {
         let draw: Draw<'_> = &mut draw;
-        let space = ui.available_size();
-        let is_wide = space.x >= WIDE;
         let mut entries = groups.iter().flat_map(|group| &group.entries);
-        let is_known = |entry: &Entry| Some(&entry.id) == self.selected.as_ref();
-        if !entries.clone().any(is_known) {
-            // Beside a list, there would only be an empty space.
-            let first = entries.next().filter(|_| is_wide && view == ListView::List);
-            self.selected = first.map(|entry| entry.id.clone());
+        let selected = entries.find(|entry| Some(&entry.id) == self.selected.as_ref());
+        if selected.is_none() {
+            self.selected = None;
         }
-        let selected = groups
-            .iter()
-            .flat_map(|group| &group.entries)
-            .find(|entry| Some(&entry.id) == self.selected.as_ref());
-
-        let Some(entry) = selected else {
-            return pane(ui, "entries", |ui| self.entries(ui, view, groups, draw));
-        };
-        let entry = entry.clone();
-        if view == ListView::Grid {
-            // The cards keep the whole page, also while the details are open.
-            let clicked = pane(ui, "entries", |ui| self.entries(ui, view, groups, draw));
-            if self.is_open {
-                self.open_details(ui, &entry, draw);
-            }
-            return clicked;
+        if view == ListView::List {
+            self.is_open = false;
         }
-        self.is_open = false;
-        if !is_wide {
-            return pane(ui, "entries", |ui| {
-                let clicked = self.entries(ui, view, groups, draw);
-                let top = ui.cursor().min;
-                show_details(ui, &entry, draw);
-                if std::mem::take(&mut self.find_details) {
-                    let area = egui::Rect::from_min_max(top, ui.min_rect().max);
-                    ui.scroll_to_rect(area, Some(Align::Min));
-                }
-                clicked
-            });
+        // The cards keep the whole page, also while the details are open.
+        pane(ui, |ui| self.entries(ui, view, groups, draw));
+        if let Some(entry) = selected
+            && self.is_open
+        {
+            self.open_details(ui, entry, draw);
         }
-        let gap = ui.spacing().item_spacing.x * 1.5;
-        let beside = space.x - (space.x * 0.36).clamp(260.0, 420.0);
-        let (area, _) = ui.allocate_exact_size(space, Sense::hover());
-        let (left, right) = area.split_left_right_at_x(area.right() - beside);
-        let left = left.with_max_x(left.right() - gap);
-        let mut ui_of = |area| {
-            let layout = Layout::top_down(Align::Min);
-            ui.new_child(UiBuilder::new().max_rect(area).layout(layout))
-        };
-        let clicked = pane(&mut ui_of(left), "entries", |ui| {
-            self.entries(ui, view, groups, draw)
-        });
-        self.find_details = false;
-        // Each entry keeps its own scroll position.
-        pane(&mut ui_of(right), ("details", &entry.id), |ui| {
-            show_details(ui, &entry, draw);
-        });
-        clicked
     }
 
     /// Shows the details of a card above the page.
@@ -244,14 +196,7 @@ impl Browser {
         }
     }
 
-    fn entries(
-        &mut self,
-        ui: &mut Ui,
-        view: ListView,
-        groups: &[Group],
-        draw: Draw<'_>,
-    ) -> Option<String> {
-        let mut clicked = None;
+    fn entries(&mut self, ui: &mut Ui, view: ListView, groups: &[Group], draw: Draw<'_>) {
         let mut is_first = true;
         let long_from = LONG;
         #[cfg(test)]
@@ -289,16 +234,13 @@ impl Browser {
                     }
                     for entry in row {
                         self.entry(ui, entry, view, space, |ui| {
-                            if contents(ui, entry) {
-                                clicked = Some(entry.id.clone());
-                            }
+                            row_contents(ui, entry, draw);
                         });
                     }
                 }
             });
         }
         self.move_selection(ui, groups);
-        clicked
     }
 
     /// The space for entries beside each other that are far from the visible part, if their
@@ -344,13 +286,21 @@ impl Browser {
                 let layout = Layout::top_down(Align::Min);
                 ui.allocate_ui_with_layout(egui::vec2(width, 0.0), layout, |ui| {
                     ui.spacing_mut().item_spacing = spacing;
-                    self.entry(ui, entry, ListView::Grid, space, |ui| {
-                        card_contents(ui, entry, draw);
+                    let mut texts = String::new();
+                    let card = self.entry(ui, entry, ListView::Grid, space, |ui| {
+                        texts = card_contents(ui, entry, draw);
                         let used = ui.min_rect();
                         needed = needed.max(used.height());
                         // `set_min_height` would count from the end of the contents.
                         let size = egui::vec2(used.width(), height);
                         ui.expand_to_include_rect(egui::Rect::from_min_size(used.min, size));
+                    });
+                    // A click opens the details, so the texts cannot be selected.
+                    card.context_menu(|ui| {
+                        if ui.button(format!("{}  Copy", icon::COPY)).clicked() {
+                            ui.ctx().copy_text(std::mem::take(&mut texts));
+                            ui.close();
+                        }
                     });
                 });
             }
@@ -370,7 +320,7 @@ impl Browser {
         view: ListView,
         space: Option<egui::Vec2>,
         contents: impl FnOnce(&mut Ui),
-    ) {
+    ) -> Response {
         let is_current = self.selected.as_ref() == Some(&entry.id);
         // A card only stands out while its details are open.
         let is_selected = is_current && (view == ListView::List || self.is_open);
@@ -386,7 +336,7 @@ impl Browser {
             let visuals = ui.visuals();
             let fill = if is_selected {
                 theme::selected_fill(visuals)
-            } else if response.hovered() {
+            } else if response.hovered() && view == ListView::Grid {
                 theme::hover_fill(visuals)
             } else {
                 theme::card_fill(visuals)
@@ -427,6 +377,7 @@ impl Browser {
         ui.ctx()
             .accesskit_node_builder(response.id, |node| node.set_description(about));
         self.react(ui, &response, entry, is_current);
+        response
     }
 
     /// Notes what is needed to skip the entry later.
@@ -450,8 +401,10 @@ impl Browser {
     fn react(&mut self, ui: &Ui, response: &Response, entry: &Entry, is_current: bool) {
         if response.clicked() {
             self.selected = Some(entry.id.clone());
-            self.find_details = true;
             self.is_open = true;
+        }
+        if is_current && std::mem::take(&mut self.find) {
+            response.scroll_to_me(None);
         }
         if is_current && std::mem::take(&mut self.moved) {
             response.request_focus();
@@ -492,29 +445,13 @@ impl Browser {
     }
 }
 
-/// Draws the details beside or below a list.
-fn show_details(ui: &mut Ui, entry: &Entry, draw: Draw<'_>) {
-    card_frame(ui, |ui| {
-        section_title(ui, &entry.title);
-        ui.push_id(&entry.id, |ui| draw(ui, &entry.id, Place::Details));
-    });
-}
-
 /// An area that scrolls by itself, and fills the space.
-fn pane<R>(
-    ui: &mut Ui,
-    id: impl std::hash::Hash + std::fmt::Debug,
-    contents: impl FnOnce(&mut Ui) -> R,
-) -> R {
-    ScrollArea::vertical()
-        .id_salt(id)
-        .auto_shrink(false)
-        .show(ui, |ui| {
-            let result = contents(ui);
-            follow_focus(ui);
-            result
-        })
-        .inner
+fn pane(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
+    let area = ScrollArea::vertical().id_salt("entries").auto_shrink(false);
+    area.show(ui, |ui| {
+        contents(ui);
+        follow_focus(ui);
+    });
 }
 
 /// Width of a card. It depends only on the size of the text, so that cards do not
@@ -542,6 +479,11 @@ pub fn card_actions<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
     ui.horizontal_wrapped(contents).inner
 }
 
+/// Where the texts of the card that is drawn now are collected.
+fn texts_id() -> egui::Id {
+    egui::Id::unique("texts of a card")
+}
+
 /// Text on one line, cut off where the space ends. Screen readers get it from
 /// the entry.
 pub fn line(ui: &mut Ui, text: RichText) {
@@ -550,40 +492,38 @@ pub fn line(ui: &mut Ui, text: RichText) {
     let galley = WidgetText::from(text).into_galley(ui, truncate, width, TextStyle::Body);
     let (area, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
     let color = ui.visuals().text_color();
+    ui.data_mut(|data| {
+        // Only a card collects them.
+        if let Some(mut texts) = data.remove_temp::<Vec<String>>(texts_id()) {
+            texts.push(galley.text().to_owned());
+            data.insert_temp(texts_id(), texts);
+        }
+    });
     if galley.elided {
         response.on_hover_text(galley.text());
     }
     ui.painter().galley(area.min, galley, color);
 }
 
-/// Draws what is on an entry of the list. Returns whether its button was clicked.
-fn contents(ui: &mut Ui, entry: &Entry) -> bool {
-    ui.spacing_mut().item_spacing.y = 4.0;
-    let mut was_clicked = false;
-    ui.horizontal_top(|ui| {
-        let button = entry.action.as_ref().map_or(0.0, |action| {
-            let font = TextStyle::Button.resolve(ui.style());
-            let color = ui.visuals().text_color();
-            let symbol = ui
-                .painter()
-                .layout_no_wrap(action.symbol.into(), font, color);
-            symbol.size().x + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x
+/// Draws everything about an entry of the list. The page adds the facts and the actions.
+fn row_contents(ui: &mut Ui, entry: &Entry, draw: Draw<'_>) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.horizontal_wrapped(|ui| {
+            line(ui, item_text(&entry.title));
+            badges(ui, entry);
         });
-        let width = ui.available_width() - button;
-        ui.vertical(|ui| {
-            ui.set_width(width);
-            titles(ui, entry);
-        });
-        if let Some(action) = &entry.action {
-            was_clicked = icon_button(ui, action.symbol, &action.name, action.enabled).clicked();
+        if !entry.subtitle.is_empty() {
+            ui.add(egui::Label::new(description_text(&entry.subtitle)).wrap());
         }
     });
-    badges(ui, entry);
-    was_clicked
+    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+    draw(ui, &entry.id, Place::Row);
 }
 
-/// Draws what is on a card. The page adds more facts and the actions.
-fn card_contents(ui: &mut Ui, entry: &Entry, draw: Draw<'_>) {
+/// Draws what is on a card. The page adds more facts and the actions. Returns the texts.
+fn card_contents(ui: &mut Ui, entry: &Entry, draw: Draw<'_>) -> String {
+    ui.data_mut(|data| data.insert_temp(texts_id(), Vec::<String>::new()));
     // A click on a text should open the details, and not select the text.
     ui.style_mut().interaction.selectable_labels = false;
     ui.scope(|ui| {
@@ -592,10 +532,12 @@ fn card_contents(ui: &mut Ui, entry: &Entry, draw: Draw<'_>) {
         if !entry.badges.is_empty() {
             ui.add_space(4.0);
         }
-        badges(ui, entry);
+        ui.horizontal_wrapped(|ui| badges(ui, entry));
     });
     ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
     draw(ui, &entry.id, Place::Card);
+    let texts = ui.data_mut(|data| data.remove_temp::<Vec<String>>(texts_id()));
+    texts.unwrap_or_default().join("\n")
 }
 
 fn titles(ui: &mut Ui, entry: &Entry) {
@@ -606,20 +548,13 @@ fn titles(ui: &mut Ui, entry: &Entry) {
     }
 }
 
+/// Draws the badges on the current line.
 fn badges(ui: &mut Ui, entry: &Entry) {
-    if entry.badges.is_empty() {
-        return;
+    // Only the badges decide how high their line is.
+    ui.spacing_mut().interact_size.y = TextStyle::Small.resolve(ui.style()).size + 9.0;
+    for about in &entry.badges {
+        badge(ui, about.tone, &about.text).on_hover_text(&about.explanation);
     }
-    ui.scope(|ui| {
-        // Only the badges decide how high their line is.
-        ui.spacing_mut().interact_size.y = TextStyle::Small.resolve(ui.style()).size + 9.0;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            for about in &entry.badges {
-                badge(ui, about.tone, &about.text).on_hover_text(&about.explanation);
-            }
-        });
-    });
 }
 
 #[cfg(test)]
@@ -632,7 +567,6 @@ mod tests {
     struct State {
         browser: Browser,
         view: ListView,
-        clicked: Vec<String>,
         /// Entries whose button on the card was clicked.
         acted: Vec<String>,
     }
@@ -642,11 +576,6 @@ mod tests {
             id: name.to_owned(),
             title: name.to_owned(),
             subtitle: format!("about {name}"),
-            action: Some(Action {
-                symbol: icon::PLUS,
-                name: format!("Use {name}"),
-                enabled: true,
-            }),
             ..Entry::default()
         };
         ["First", "Second"].map(|title| Group {
@@ -667,12 +596,15 @@ mod tests {
             .with_context_setup(theme::install_fonts)
             .build_ui_state(
                 |ui, state: &mut State| {
-                    let clicked = state
+                    state
                         .browser
                         .show(ui, state.view, &groups(), |ui, id, place| {
                             if place == Place::Details {
                                 ui.label(format!("Details of {id}"));
                                 return;
+                            }
+                            if place == Place::Row {
+                                ui.label(format!("Facts of {id}"));
                             }
                             // Cards that need more space than others.
                             if id.starts_with('b') {
@@ -682,7 +614,6 @@ mod tests {
                                 state.acted.push(id.to_owned());
                             }
                         });
-                    state.clicked.extend(clicked);
                 },
                 state,
             );
@@ -706,21 +637,34 @@ mod tests {
     }
 
     #[test]
-    fn details_are_beside_the_list_if_there_is_space() {
-        let harness = harness(ListView::List, 1000.0);
-        let entry = harness.get_by_role_and_label(Role::Button, "a First");
-        let entry = entry.rect();
-        assert!(details(&harness).unwrap().left() > entry.right());
+    fn list_shows_everything_about_each_entry_in_its_place() {
+        for width in [380.0, 1000.0] {
+            let harness = harness(ListView::List, width);
+            assert!(details(&harness).is_none());
+            for entry in groups().iter().flat_map(|group| &group.entries) {
+                let title = &entry.title;
+                let area = harness.get_by_role_and_label(Role::Button, title).rect();
+                assert!(area.width() > width - 30.0);
+                for text in [
+                    format!("about {title}"),
+                    format!("Facts of {title}"),
+                    format!("Act on {title}"),
+                ] {
+                    let part = harness.get_by_label(&text).rect();
+                    assert!(area.contains_rect(part), "{text}");
+                }
+            }
+        }
     }
 
     #[test]
-    fn details_are_below_the_list_in_a_narrow_window() {
-        let mut harness = harness(ListView::List, 500.0);
-        assert!(details(&harness).is_none());
-        harness.get_by_label("a First").click();
-        harness.run_steps(3);
-        let last = harness.get_by_label("c Second").rect();
-        assert!(details(&harness).unwrap().top() > last.bottom());
+    fn list_scrolls_to_an_entry_that_was_just_made() {
+        let mut harness = long(ListView::List, 100, false);
+        harness.state_mut().browser.find("id 90".to_owned());
+        harness.run_steps(60);
+        let entry = harness.get_by_role_and_label(Role::Button, "Key 90");
+        let area = entry.rect();
+        assert!(area.top() >= 0.0 && area.bottom() <= 800.0, "{area:?}");
     }
 
     #[test]
@@ -797,11 +741,30 @@ mod tests {
     }
 
     #[test]
+    fn texts_of_a_card_can_be_copied() {
+        let mut harness = harness(ListView::Grid, 1500.0);
+        let card = harness.get_by_role_and_label(Role::Button, "b First");
+        card.click_button(egui::PointerButton::Secondary);
+        harness.run_steps(3);
+        harness.get_by_label_contains("  Copy").click();
+        let text = egui::OutputCommand::CopyText("b First\nabout b First".to_owned());
+        let is_copied = (0..4).any(|_| {
+            harness.step();
+            let commands = &harness.output().platform_output.commands;
+            commands.contains(&text)
+        });
+        assert!(is_copied);
+        assert!(details(&harness).is_none());
+    }
+
+    #[test]
     fn switching_from_the_list_to_cards_opens_no_details() {
         let mut harness = harness(ListView::List, 1000.0);
-        harness.get_by_label("b First").click();
+        harness
+            .get_by_role_and_label(Role::Button, "b First")
+            .click();
         harness.run_steps(3);
-        assert!(details(&harness).is_some());
+        assert!(details(&harness).is_none());
         harness.state_mut().view = ListView::Grid;
         harness.run_steps(3);
         assert!(details(&harness).is_none());
@@ -825,11 +788,10 @@ mod tests {
     #[test]
     fn button_of_an_entry_does_not_select_it() {
         let mut harness = harness(ListView::List, 1000.0);
-        harness.get_by_label("Use b First").click();
+        harness.get_by_label("Act on b First").click();
         harness.run_steps(3);
-        assert_eq!(harness.state().clicked, ["b First"]);
-        let selected = harness.state().browser.selected.as_deref();
-        assert_eq!(selected, Some("a First"));
+        assert_eq!(harness.state().acted, ["b First"]);
+        assert_eq!(harness.state().browser.selected, None);
     }
 
     /// A window with this many entries, each with badges and buttons.
@@ -842,7 +804,6 @@ mod tests {
                 Badge::new(Tone::Good, "Post-quantum", "why"),
                 Badge::new(Tone::Warning, "No password", "why"),
             ],
-            action: None,
         };
         let groups = [Group {
             title: String::new(),
@@ -985,6 +946,13 @@ mod tests {
         for number in 0..120 {
             harness.key_press(Key::Tab);
             harness.run_steps(15);
+            if number > 0 {
+                // First the buttons of the entry before.
+                for _ in 0..3 {
+                    harness.key_press(Key::Tab);
+                    harness.run_steps(15);
+                }
+            }
             let title = format!("Key {number}");
             let entry = harness.get_by_role_and_label(Role::Button, &title);
             assert!(entry.is_focused(), "{title}");

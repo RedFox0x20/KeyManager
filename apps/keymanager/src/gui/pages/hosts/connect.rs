@@ -214,9 +214,10 @@ mod tests {
         shared.tailscale = None;
         shared.settings.terminal = Some(format!("sh {}", terminal.display()));
         wait(&mut harness, |h| {
-            h.query_all_by_label("Connect to web").next().is_some()
+            h.query_all_by_label_contains("  Connect").next().is_some()
         });
-        let button = harness.query_all_by_label("Connect to web").next();
+        // Devices of a Tailscale network on this computer come after the host.
+        let button = harness.query_all_by_label_contains("  Connect").next();
         button.unwrap().click();
         wait(&mut harness, |h| user(h).as_deref() == Some("me"));
         harness

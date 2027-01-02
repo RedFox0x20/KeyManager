@@ -25,6 +25,8 @@ All changes that users can notice. The format is that of
   of the server. On Windows, questions appear in small windows.
 - Window: *Encrypt & decrypt* has OpenPGP and age on one page, with the tabs *Encrypt*, *Decrypt* and
   *age keys*. Decrypting recognises the format. *Files & releases* is now *Signed releases*.
+- Window: lists show everything about each entry in its place, and no panel beside them. Facts can be
+  selected, and a right click on a card copies its texts.
 - Window: the groups of the sidebar can be folded. The sections are sorted by name, and *Agent*,
   *Hardware keys* and *Hosts* have the group *Devices*.
 - Window: every field for a file or folder of this computer has a button to look for it.

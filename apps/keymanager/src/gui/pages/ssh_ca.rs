@@ -10,7 +10,7 @@ use crate::cli::ssh_ca::{
 use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, view_switch};
 use crate::gui::commands::{Intent, Request as Started};
 use crate::gui::dialogs::{Action, Dialogs};
-use crate::gui::facts::facts;
+use crate::gui::facts::{facts, facts_in_columns};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     NewPassphrase, SecretInput, algorithm_badges, algorithm_label, algorithm_warning, buttons,
@@ -454,6 +454,7 @@ impl SshCa {
                             }
                             self.actions(ui, &loaded.authority, &state.keys);
                         }
+                        Place::Row => self.row(ui, loaded, &state.keys, shared),
                         Place::Details => self.details(ui, loaded, &state.keys, shared),
                     }
                     return;
@@ -471,6 +472,16 @@ impl SshCa {
                                 self.revoke_button(ui, name, issued);
                             });
                         }
+                        Place::Row => {
+                            facts_in_columns(ui, details(&issued.certificate, Some(name)));
+                            if let Some(problem) = problem(&issued.certificate, issued.revoked) {
+                                callout(ui, problem.tone, &problem.explanation);
+                            }
+                            card_actions(ui, |ui| {
+                                copy_button(ui, &issued.certificate, shared);
+                                self.revoke_button(ui, name, issued);
+                            });
+                        }
                         Place::Details => self.issued(ui, name, issued, shared),
                     }
                     return;
@@ -478,6 +489,26 @@ impl SshCa {
             }
         });
         self.browser = browser;
+    }
+
+    /// Everything about an authority that its title and badges do not tell.
+    fn row(&mut self, ui: &mut Ui, loaded: &Loaded, keys: &[String], shared: &mut Shared) {
+        let key = &loaded.authority.key;
+        let certificates = count(loaded).unwrap_or_else(|| "None yet".to_owned());
+        let lines = [
+            ("Fingerprint", RichText::new(&key.fingerprint).monospace()),
+            ("Certificates", RichText::new(certificates)),
+        ];
+        facts(ui, lines);
+        records_problem(ui, loaded);
+        self.actions(ui, &loaded.authority, keys);
+        self.setup_section(ui, &loaded.authority, shared);
+    }
+
+    fn setup_section(&mut self, ui: &mut Ui, authority: &Authority, shared: &mut Shared) {
+        egui::CollapsingHeader::new("Set up servers and users")
+            .id_salt(("ssh-ca-setup", &authority.name))
+            .show(ui, |ui| self.setup(ui, authority, shared));
     }
 
     fn details(&mut self, ui: &mut Ui, loaded: &Loaded, keys: &[String], shared: &mut Shared) {
@@ -497,23 +528,14 @@ impl SshCa {
         self.actions(ui, authority, keys);
         section_gap(ui);
         item_title(ui, "Issued certificates");
-        match &loaded.issued {
-            Ok(issued) => {
-                if let Some(problem) = describe_damaged(&issued.damaged) {
-                    callout(ui, Tone::Warning, &printable(&sentence(&problem)));
-                }
-                if let Some(text) = count(loaded) {
-                    ui.label(text);
-                } else if issued.damaged.is_empty() {
-                    ui.label("None yet.");
-                }
-            }
-            Err(error) => callout(ui, Tone::Error, &printable(error)),
+        records_problem(ui, loaded);
+        if let Some(text) = count(loaded) {
+            ui.label(text);
+        } else if matches!(&loaded.issued, Ok(issued) if issued.damaged.is_empty()) {
+            ui.label("None yet.");
         }
         section_gap(ui);
-        egui::CollapsingHeader::new("Set up servers and users")
-            .id_salt(("ssh-ca-setup", &authority.name))
-            .show(ui, |ui| self.setup(ui, authority, shared));
+        self.setup_section(ui, authority, shared);
     }
 
     fn actions(&mut self, ui: &mut Ui, authority: &Authority, keys: &[String]) {
@@ -748,6 +770,18 @@ fn copy_button(ui: &mut Ui, certificate: &Certificate, shared: &mut Shared) {
     }
 }
 
+/// Says if the records of what an authority issued cannot be read.
+fn records_problem(ui: &mut Ui, loaded: &Loaded) {
+    match &loaded.issued {
+        Ok(issued) => {
+            if let Some(problem) = describe_damaged(&issued.damaged) {
+                callout(ui, Tone::Warning, &printable(&sentence(&problem)));
+            }
+        }
+        Err(error) => callout(ui, Tone::Error, &printable(error)),
+    }
+}
+
 /// How many certificates an authority issued, if there are any.
 fn count(loaded: &Loaded) -> Option<String> {
     let all = loaded.certificates();
@@ -838,7 +872,6 @@ fn authority_entry(loaded: &Loaded) -> Entry {
         title: authority.name.clone(),
         subtitle: authority.key.algorithm.clone(),
         badges,
-        action: None,
     }
 }
 
@@ -864,7 +897,6 @@ fn issued_entry(authority: &str, issued: &Issued) -> Entry {
         title,
         subtitle: format!("{kind} · {end}"),
         badges,
-        action: None,
     }
 }
 

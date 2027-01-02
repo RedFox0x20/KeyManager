@@ -12,9 +12,7 @@ use self::install::Direction;
 use super::ssh_keys::SshKeys;
 use super::{Page, Shared};
 use crate::cli::ssh::{client, explain};
-use crate::gui::browser::{
-    Action, Badge, Browser, Entry, Group, Place, card_actions, line, view_switch,
-};
+use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, line, view_switch};
 use crate::gui::commands::Intent;
 use crate::gui::dialogs::Dialogs;
 use crate::gui::facts::facts;
@@ -147,15 +145,6 @@ fn open_terminal(shared: &Shared, arguments: &[impl AsRef<OsStr>]) -> Result<(),
         .map_err(|e| e.to_string())
 }
 
-/// Button on an entry of the list.
-fn connect_action(name: &str, enabled: bool) -> Action {
-    Action {
-        symbol: icon::TERMINAL_WINDOW,
-        name: format!("Connect to {name}"),
-        enabled,
-    }
-}
-
 impl Hosts {
     pub fn refresh(&mut self) {
         self.is_outdated = true;
@@ -201,7 +190,7 @@ impl Hosts {
             Task::Failed => Err("The configuration could not be read.".to_owned()),
         });
         if let Some(id) = self.wanted.take() {
-            self.browser.selected = Some(id);
+            self.browser.find(id);
         }
     }
 
@@ -347,25 +336,19 @@ impl Hosts {
         let (rows, listed) = (self.rows.take(), self.tailnet.listed.take());
         let hosts = rows.iter().flatten().flatten();
         let devices = listed.iter().flatten().flat_map(|listed| &listed.rows);
-        let clicked = browser.show(ui, view, &groups, |ui, id, place| {
+        browser.show(ui, view, &groups, |ui, id, place| {
             let host = hosts.clone().find(|row| row.id == id);
             let device = devices.clone().find(|row| row.id == id);
             match (place, host, device) {
                 (Place::Card, Some(row), _) => self.host_card(ui, row, shared),
                 (Place::Card, None, Some(row)) => self.device_card(ui, row, shared),
+                (Place::Row, Some(row), _) => self.host_row(ui, row, shared),
+                (Place::Row, None, Some(row)) => self.device_row(ui, row, shared),
                 (Place::Details, Some(row), _) => self.host(ui, row, shared),
                 (Place::Details, None, Some(row)) => self.device(ui, row, shared),
                 (_, None, None) => {}
             }
         });
-        if let Some(id) = clicked {
-            let host = hosts.clone().find(|row| row.id == id);
-            let device = devices.clone().find(|row| row.id == id);
-            let target = host.map(|row| row.name.as_str());
-            if let Some(target) = target.or_else(|| device.map(tailnet::Row::target)) {
-                self.sessions.ask(ui, target, &shared.paths);
-            }
-        }
         self.browser = browser;
         self.rows = rows;
         self.tailnet.listed = listed;
@@ -383,7 +366,6 @@ impl Hosts {
             id: row.id.clone(),
             title: row.name.clone(),
             subtitle: row.target.clone(),
-            action: Some(connect_action(&row.name, true)),
             badges: missing_key_text(&row.missing_keys)
                 .map(|text| Badge::new(Tone::Warning, "Key missing", text))
                 .into_iter()
@@ -392,13 +374,21 @@ impl Hosts {
         .collect()
     }
 
+    /// Everything about a host that its title and badges do not tell.
+    fn host_row(&mut self, ui: &mut Ui, row: &HostRow, shared: &mut Shared) {
+        about_host(ui, row);
+        card_actions(ui, |ui| {
+            self.connect_buttons(ui, &row.name, true, shared);
+            self.key_buttons(ui, &row.name, shared);
+            self.manage_button(ui, &row.name, true, shared);
+            self.remove_button(ui, row);
+        });
+        self.test_result(ui, &row.name, Place::Row, shared);
+    }
+
     fn host(&mut self, ui: &mut Ui, row: &HostRow, shared: &mut Shared) {
         description(ui, &row.target);
-        facts(ui, row.about.iter().cloned());
-        if let Some(text) = missing_key_text(&row.missing_keys) {
-            let advice = "Choose another key with Edit hosts, or remove the host.";
-            callout(ui, Tone::Warning, &format!("{text} {advice}"));
-        }
+        about_host(ui, row);
         ui.horizontal_wrapped(|ui| {
             self.connect_buttons(ui, &row.name, true, shared);
             self.manage_button(ui, &row.name, true, shared);
@@ -553,6 +543,14 @@ impl Hosts {
     }
 }
 
+fn about_host(ui: &mut Ui, row: &HostRow) {
+    facts(ui, row.about.iter().cloned());
+    if let Some(text) = missing_key_text(&row.missing_keys) {
+        let advice = "Choose another key with Edit hosts, or remove the host.";
+        callout(ui, Tone::Warning, &format!("{text} {advice}"));
+    }
+}
+
 /// Says which key files of a host do not exist any more, if any.
 fn missing_key_text(files: &[PathBuf]) -> Option<String> {
     let names: Vec<_> = files
@@ -591,7 +589,7 @@ fn show_report(ui: &mut Ui, report: &TestReport, place: Place) -> bool {
         description(ui, format!("Key exchange: {kex} ({kind})"));
     }
     let has_messages = report.outcome != Outcome::Success && !report.messages.is_empty();
-    if has_messages && place == Place::Details {
+    if has_messages && place != Place::Card {
         // Long messages must leave space for the list.
         ScrollArea::vertical()
             .id_salt("messages")
@@ -718,7 +716,6 @@ mod tests {
         let algorithm = km_core::algorithm::SshAlgorithm::Ed25519;
         store.generate("id_web", algorithm, "", None).unwrap();
         let other = "Host other\n  User me\n";
-        // The first host is the one with the details.
         let config = format!(
             "# Old server\nHost web\n  IdentityFile \"{}\"\n\n{other}",
             key.display()
@@ -734,7 +731,8 @@ mod tests {
         std::fs::remove_file(key.with_extension("pub")).unwrap();
         harness.state_mut().opened(Page::Hosts);
         wait(&mut harness, |h| shows(h, "Key missing"));
-        harness.get_by_label_contains("  Remove host").click();
+        let buttons = harness.query_all_by_label_contains("  Remove host");
+        buttons.into_iter().next().unwrap().click();
         wait(&mut harness, |h| shows(h, "# Old server"));
         // Nothing happens before the answer.
         let read = || std::fs::read_to_string(paths.ssh_config()).unwrap();

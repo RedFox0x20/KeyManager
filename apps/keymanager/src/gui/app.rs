@@ -997,9 +997,8 @@ mod tests {
         let mut harness = harness(&dir);
         open(&mut harness, Page::SshKeys);
         wait_for(&mut harness, |h| h.query_by_label("second").is_some());
-        harness.get_by_label("second").click();
-        harness.run_steps(3);
-        harness.get_by_label_contains("Use for a host").click();
+        let buttons = harness.query_all_by_label_contains("Use for a host");
+        buttons.last().unwrap().click();
         harness.run_steps(3);
         assert_eq!(harness.state().page, Page::Hosts);
         let chosen = |h: &Harness<'static, App>| {

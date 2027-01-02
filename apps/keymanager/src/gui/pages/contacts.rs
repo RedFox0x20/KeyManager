@@ -12,9 +12,9 @@ use crate::gui::commands::Intent;
 use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    badge, buttons, callout, card, delete_buttons, description, description_text, field_width,
-    item_text, item_title, labelled, page_header, primary_button, search_field, section_gap,
-    strength_badge, symbol_button, text_field, working,
+    badge, buttons, callout, card, columns, delete_buttons, description, description_text,
+    field_width, item_text, item_title, labelled, page_header, primary_button, search_field,
+    section_gap, strength_badge, symbol_button, text_field, working,
 };
 use crate::gui::worker::{Latest, Task, Work};
 use crate::messages::printable;
@@ -397,7 +397,6 @@ fn entry(person: &Person) -> Entry {
         title: printable(&contact.name),
         subtitle: addresses.chain(count).collect::<Vec<_>>().join(" · "),
         badges: badges(&contact.keys),
-        action: None,
     }
 }
 
@@ -533,6 +532,7 @@ impl Contacts {
             if let Some(person) = people.find(|person| person.contact.name == name) {
                 match place {
                     Place::Card => self.card(ui, person, shared),
+                    Place::Row => self.row(ui, person, shared),
                     Place::Details => self.details(ui, person, shared),
                 }
             }
@@ -554,6 +554,19 @@ impl Contacts {
             ui.push_id(&row.key.id, |ui| self.key(ui, contact, row, shared));
         }
         danger_zone(ui, |ui| self.removal(ui, contact, shared));
+    }
+
+    /// All keys beside each other, and the actions for the person.
+    fn row(&mut self, ui: &mut Ui, person: &Person, shared: &mut Shared) {
+        let contact = &person.contact;
+        columns(ui, person.keys.len(), 460.0, |ui, index| {
+            let row = &person.keys[index];
+            ui.push_id(&row.key.id, |ui| self.key(ui, contact, row, shared));
+        });
+        card_actions(ui, |ui| {
+            self.buttons(ui, contact, shared);
+            self.removal(ui, contact, shared);
+        });
     }
 
     /// The first keys with their actions, and those for the person.
@@ -1483,7 +1496,7 @@ mod tests {
     }
 
     #[test]
-    fn details_show_the_keys_of_the_selected_person() {
+    fn list_shows_the_keys_of_every_person() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::below(dir.path());
         let anna = meet(&paths, "Anna", "anna@example.org");
@@ -1494,15 +1507,14 @@ mod tests {
         wait(&mut harness, |h| {
             h.query_by_role_and_label(button, "Ben").is_some()
         });
-        harness.get_by_role_and_label(button, "Anna").click();
-        harness.run_steps(3);
-        assert!(harness.query_by_label(&anna).is_some());
-        assert!(harness.query_by_label(&ben).is_none());
-        assert!(harness.query_by_label_contains("  Verify").is_some());
-        harness.get_by_role_and_label(button, "Ben").click();
-        harness.run_steps(3);
-        assert!(harness.query_by_label(&anna).is_none());
-        assert!(harness.query_by_label(&ben).is_some());
-        assert!(harness.query_by_label_contains("  Verify").is_none());
+        for (name, id) in [("Anna", &anna), ("Ben", &ben)] {
+            let entry = harness.get_by_role_and_label(button, name).rect();
+            let key = harness.get_by_label(id).rect();
+            assert!(entry.contains_rect(key), "{name}");
+        }
+        // Only the key of Anna is not verified yet.
+        let entry = harness.get_by_role_and_label(button, "Anna").rect();
+        let verify = harness.get_by_label_contains("  Verify").rect();
+        assert!(entry.contains_rect(verify));
     }
 }

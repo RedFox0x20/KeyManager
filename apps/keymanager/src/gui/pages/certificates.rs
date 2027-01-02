@@ -13,7 +13,7 @@ use crate::certificates::{certificate_parts, is_due, report_lines, request_parts
 use crate::gui::browser::{Browser, Place, card_actions, line, view_switch};
 use crate::gui::commands::{Intent, Request};
 use crate::gui::dialogs::{Action, Dialogs};
-use crate::gui::facts::facts;
+use crate::gui::facts::{facts, facts_in_columns};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     announced_callout, callout, card, description, description_text, follow_focus, item_title,
@@ -170,7 +170,7 @@ impl Certificates {
             Some(Progress::Finished(name)) => {
                 shared.notices.success(format!("{name} is ready."));
                 self.order = None;
-                self.browser.selected = Some(name);
+                self.browser.find(name);
                 self.refresh();
             }
             // A failed order can still leave a certificate.
@@ -352,6 +352,7 @@ impl Certificates {
             if let Some(stored) = all.iter().find(|stored| stored.entry.name == name) {
                 match place {
                     Place::Card => self.card(ui, stored, all, shared, places),
+                    Place::Row => self.row(ui, stored, listing, shared, places),
                     Place::Details => self.details(ui, stored, listing, shared, places),
                 }
             }
@@ -382,6 +383,32 @@ impl Certificates {
         });
     }
 
+    /// Everything about a certificate that its title and badges do not tell.
+    fn row(
+        &mut self,
+        ui: &mut Ui,
+        stored: &Stored,
+        listing: &Listing,
+        shared: &mut Shared,
+        places: &Places,
+    ) {
+        let all = &listing.all;
+        let parts = match (&stored.certificate, &stored.request) {
+            (Some(info), _) => certificate_parts(info),
+            (None, Some(info)) => request_parts(info),
+            (None, None) => Vec::new(),
+        };
+        facts_in_columns(ui, part_lines(&parts));
+        show_problems(ui, stored, all);
+        show_order(ui, stored);
+        self.show_trust(ui, stored, listing, places);
+        card_actions(ui, |ui| {
+            self.actions(ui, stored, all, shared, places, Place::Row);
+            self.removal(ui, stored, all, shared, places);
+        });
+        self.show_check(ui, &stored.entry.name, shared);
+    }
+
     fn details(
         &mut self,
         ui: &mut Ui,
@@ -400,6 +427,10 @@ impl Certificates {
             });
         }
         show_problems(ui, stored, all);
+        if stored.entry.private == PrivatePart::Unencrypted {
+            let text = "The key has no password. Anyone who copies the file can use it.";
+            callout(ui, Tone::Warning, text);
+        }
         ui.horizontal_wrapped(|ui| self.actions(ui, stored, all, shared, places, Place::Details));
         self.show_check(ui, &stored.entry.name, shared);
         if let Some(info) = &stored.certificate {
@@ -534,7 +565,7 @@ impl Certificates {
             next = Some(Dialog::export(stored));
         }
         // Rarely needed, so the cards stay small without it.
-        if place == Place::Details
+        if place != Place::Card
             && stored.kind != Kind::Unreadable
             && stored.entry.private != PrivatePart::Missing
             && symbol_button(ui, true, icon::PASSWORD, "Change password").clicked()
@@ -669,10 +700,6 @@ fn show_problems(ui: &mut Ui, stored: &Stored, all: &[Stored]) {
     if let Some(info) = &stored.certificate {
         parts::warnings(ui, &info.outdated);
     }
-    if stored.entry.private == PrivatePart::Unencrypted {
-        let text = "The key has no password. Anyone who copies the file can use it.";
-        callout(ui, Tone::Warning, text);
-    }
 }
 
 /// Where a certificate was ordered, and whether it can be renewed by itself.
@@ -716,13 +743,17 @@ fn scrolling(ui: &mut Ui, contents: impl FnOnce(&mut Ui)) {
 
 /// Shows labels and values, without the empty ones.
 fn show_parts(ui: &mut Ui, parts: &[(&str, String)]) {
+    facts(ui, part_lines(parts));
+}
+
+/// The facts that there are, as texts.
+fn part_lines<'a>(parts: &[(&'a str, String)]) -> impl Iterator<Item = (&'a str, RichText)> {
     let parts = parts.iter().filter(|(_, value)| !value.is_empty());
-    let lines = parts.map(|(label, value)| {
+    parts.map(|(label, value)| {
         let text = RichText::new(printable(value));
         let is_code = matches!(*label, "Serial" | "SHA-256");
         (*label, if is_code { text.monospace() } else { text })
-    });
-    facts(ui, lines);
+    })
 }
 
 /// Shows the result of a check, and every certificate on the way. Returns the

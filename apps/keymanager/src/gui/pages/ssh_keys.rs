@@ -11,6 +11,7 @@ use crate::cli::ssh::delete_key;
 use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, line, view_switch};
 use crate::gui::commands::Intent;
 use crate::gui::dialogs::{Action, Dialogs};
+use crate::gui::facts::facts;
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
     SecretInput, buttons, callout, card, delete_buttons, description, loaded, page_header,
@@ -261,11 +262,13 @@ impl SshKeys {
         let mut browser = std::mem::take(&mut self.browser);
         browser.show(ui, view, &groups, |ui, name, place| {
             if let Some(key) = list.keys.iter().find(|key| key.name == name) {
-                if place == Place::Card {
-                    line(ui, RichText::new(&key.fingerprint).monospace());
-                    self.actions(ui, key, list, shared);
-                } else {
-                    self.details(ui, key, list, shared);
+                match place {
+                    Place::Card => {
+                        line(ui, RichText::new(&key.fingerprint).monospace());
+                        self.actions(ui, key, list, shared);
+                    }
+                    Place::Row => self.row(ui, key, list, shared),
+                    Place::Details => self.details(ui, key, list, shared),
                 }
             } else if let Some(key) = list.unlisted.iter().find(|key| key.name == name) {
                 self.unlisted(ui, key, place);
@@ -280,7 +283,7 @@ impl SshKeys {
             callout(ui, Tone::Error, problem);
             return;
         }
-        if place == Place::Details {
+        if place != Place::Card {
             ui.label(
                 "This key is encrypted in an old format, and its public key file is missing. \
                  Convert it to use it here.",
@@ -290,6 +293,17 @@ impl SshKeys {
         if convert_button(ui, &key.name) {
             self.dialogs.open(convert_dialog(&key.name, true));
         }
+    }
+
+    /// Everything about a key that its title and badges do not tell.
+    fn row(&mut self, ui: &mut Ui, key: &KeyEntry, list: &Listing, shared: &mut Shared) {
+        let fingerprint = RichText::new(&key.fingerprint).monospace();
+        facts(ui, [("Fingerprint", fingerprint)]);
+        if let Some(device) = &key.security_key {
+            ui.label(describe_security_key(device));
+        }
+        warnings(ui, list.warnings.get(&key.name).into_iter().flatten());
+        self.actions(ui, key, list, shared);
     }
 
     fn details(&mut self, ui: &mut Ui, key: &KeyEntry, list: &Listing, shared: &mut Shared) {
@@ -434,7 +448,6 @@ fn groups(list: &Listing, search: &str) -> [Group; 2] {
             title: key.name.clone(),
             subtitle: subtitle.cloned().collect::<Vec<_>>().join(" · "),
             badges: badges(key, old),
-            action: None,
         }
     };
     let unlisted = list.unlisted.iter().filter(|key| matches(key.name.clone()));
