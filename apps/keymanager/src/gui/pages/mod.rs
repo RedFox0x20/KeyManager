@@ -1,6 +1,7 @@
 //! The pages of the main window.
 
 mod activity;
+mod advisories;
 mod agent;
 mod algorithms;
 mod backup;
@@ -148,6 +149,7 @@ pub enum Page {
     Backup,
     Hardware,
     Activity,
+    Advisories,
     Algorithms,
     Settings,
 }
@@ -172,6 +174,7 @@ impl Page {
         Self::Signing,
         Self::Files,
         Self::Activity,
+        Self::Advisories,
         Self::Backup,
         Self::Health,
         Self::Algorithms,
@@ -199,6 +202,7 @@ impl Page {
             Self::Backup => "Backup",
             Self::Hardware => "Hardware keys",
             Self::Activity => "Activity",
+            Self::Advisories => "Advisories",
             Self::Algorithms => "Algorithms",
             Self::Settings => "Settings",
         }
@@ -226,6 +230,7 @@ impl Page {
             Self::Backup => "backup",
             Self::Hardware => "hardware-keys",
             Self::Activity => "activity",
+            Self::Advisories => "advisories",
             Self::Algorithms => "algorithms",
             Self::Settings => "settings",
         }
@@ -239,7 +244,7 @@ impl Page {
             Self::OpenPgp | Self::Contacts => Group::OpenPgp,
             Self::Certificates | Self::Smime | Self::Tls => Group::Certificates,
             Self::Signing | Self::Encryption | Self::Files => Group::Files,
-            Self::Activity | Self::Backup | Self::Health => Group::Care,
+            Self::Activity | Self::Advisories | Self::Backup | Self::Health => Group::Care,
             Self::Algorithms | Self::Settings => Group::System,
         }
     }
@@ -284,6 +289,7 @@ impl Page {
             Self::Backup => icon::ARCHIVE,
             Self::Hardware => icon::USB,
             Self::Activity => icon::CLOCK_COUNTER_CLOCKWISE,
+            Self::Advisories => icon::MEGAPHONE,
             Self::Algorithms => icon::FUNCTION,
             Self::Settings => icon::GEAR,
         }
@@ -502,6 +508,7 @@ impl Pages {
             Page::Backup => self.backup.show(ui, shared),
             Page::Hardware => self.hardware.show(ui, shared),
             Page::Activity => self.activity.show(ui, shared),
+            Page::Advisories => advisories::show(ui, shared),
             Page::Algorithms => algorithms::show(ui, &shared.settings.defaults),
             Page::Settings => self.settings.show(ui, shared),
         }
@@ -552,6 +559,6 @@ mod tests {
         };
         let pages = Group::Care.pages(&order);
         assert_eq!(pages[0], Page::Backup);
-        assert_eq!(pages.len(), 3);
+        assert_eq!(pages.len(), 4);
     }
 }

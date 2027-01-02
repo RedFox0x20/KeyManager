@@ -9,7 +9,7 @@
 - [Certificates](certificates.md): own authority, S/MIME, server check
 - [Files and releases](files.md): age, minisign, signed downloads
 - [Hardware keys](hardware.md): security keys and smart cards
-- [Key care](key-care.md): health check, replacing keys, activity
+- [Key care](key-care.md): health check, advisories, replacing keys, activity
 - [Backup and recovery](backup.md): backup, shares, paper, restoring
 - [Loss and theft](loss.md): a new computer, a stolen laptop, a forgotten password
 - [Security](security.md): how secrets are kept, and what the program cannot do

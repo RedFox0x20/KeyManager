@@ -8,6 +8,8 @@ All changes that users can notice. The format is that of
 
 ### Added
 
+- Window: the page *Advisories* lists what authorities say about algorithms that are unsafe or may
+  soon be. The first entry is the statement of US agencies of 30 December 2026.
 - The activity log also has every program that Key Manager starts, with its arguments but without
   secrets. `keymanager log show --type` chooses what you see, and so do the switches on the page
   *Activity*.
