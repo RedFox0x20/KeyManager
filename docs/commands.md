@@ -16,7 +16,7 @@ Each has `--help` and a manual page, such as `man keymanager-ssh-generate`.
 | `smime`, `timestamp`, `tls` | S/MIME, time servers, server check | [Certificates](certificates.md) |
 | `age`, `minisign`, `release` | encrypted folders, signed downloads | [Files](files.md) |
 | `keys` | health of all keys, replacing SSH keys | [Key care](key-care.md) |
-| `log` | what the program did | [Key care](key-care.md#activity) |
+| `log` | what you did, and which programs were started for it | [Key care](key-care.md#activity) |
 | `backup` | encrypted backup, shares, paper | [Backup](backup.md) |
 | `hardware` | security keys and smart cards | [Hardware keys](hardware.md) |
 | `algorithms` | available algorithms and the defaults | |

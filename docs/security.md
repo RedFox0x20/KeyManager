@@ -30,6 +30,24 @@
 - Passwords that you typed in the window are erased when you open another page. Before the window
   closes, it asks if work is running or if the secrets of a new backup are still shown.
 
+## What the activity log contains
+
+The [activity log](key-care.md#activity) has the whole command of each program that Key Manager starts.
+Only you can read the file, and it is not in backups. So that it can be shown to others, `[hidden]`
+stands for:
+
+- values of options whose name sounds like a secret, such as `--passphrase`. Key Manager never
+  uses these itself, but other programs can give them to `km-gpg`.
+- passwords in addresses such as `https://user:password@host`
+- all arguments that you configured for a program of yours: for the terminal, and for the program that
+  changes the DNS for a certificate
+- comments and other text for a message, and arguments with several lines, that others give to `km-gpg`
+- variables, except for a few harmless ones such as `GNUPGHOME`
+
+What a program got as its input, and what it answered, is never in the log. Names of files, hosts, users
+and keys are. A program that is started by another one, such as `ssh` by `git`, is not in the log. On macOS and
+Windows, the agent looks every 10 seconds whether the screen is locked; that is there only once.
+
 ## The network
 
 The program connects only when you ask for it, and names the server first. It has no

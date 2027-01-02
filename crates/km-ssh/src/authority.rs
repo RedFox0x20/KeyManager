@@ -20,6 +20,7 @@
 use crate::key::KeyError;
 use crate::store::{KeyEntry, KeyStore, StoreError, algorithm_name, check_name, strength};
 use km_core::algorithm::{SshAlgorithm, Strength};
+use km_platform::command::Logged as _;
 use km_platform::fs::{
     Existing, TEMPORARY, WriteError, create_private_dir, private_temp_dir_in, write_private,
 };
@@ -927,6 +928,7 @@ fn make_list(directory: &Path, public_key: &str, records: &str) -> Result<Vec<u8
         .arg(&key)
         .arg(&list)
         .stdin(Stdio::null())
+        .logged()
         .output()
         .map_err(|error| AuthorityError::RevocationList(error.to_string()))?;
     if !result.status.success() {

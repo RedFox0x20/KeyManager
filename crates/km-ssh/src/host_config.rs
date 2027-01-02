@@ -7,13 +7,14 @@
 use crate::config::{Document, EditError, OUR_HOSTS, check_host_name};
 use crate::login::Login;
 use crate::session::{SessionError, is_complete};
+use km_platform::command::Script;
 
 /// The line that the main file on the host needs.
 pub const INCLUDE: &str = "Include ~/.ssh/keymanager.conf";
 /// Prints a file of the configuration on the host.
-const READ_CONFIG: &str = include_str!("scripts/read-config.sh");
+const READ_CONFIG: Script = km_platform::script!("read-config.sh");
 /// Replaces it, if it is still the same.
-const WRITE_CONFIG: &str = include_str!("scripts/write-config.sh");
+const WRITE_CONFIG: Script = km_platform::script!("write-config.sh");
 
 /// How a host can reach this computer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,7 +127,7 @@ fn failed(text: impl Into<String>) -> SessionError {
 
 impl Login {
     fn read_config(&self, name: &'static str) -> Result<Remote, SessionError> {
-        let result = self.run(READ_CONFIG, &format!("{name}\n"))?;
+        let result = self.look(READ_CONFIG, &format!("{name}\n"))?;
         let Some((state, text)) = parse(&result.output).filter(|_| result.code == Some(0)) else {
             return Err(failed(result.messages));
         };
@@ -258,7 +259,7 @@ mod tests {
             let folder = home.path().join(".ssh");
             let config = folder.join("config");
             let read = || {
-                let (code, output) = run(home.path(), READ_CONFIG, "config\n");
+                let (code, output) = run(home.path(), READ_CONFIG.text, "config\n");
                 assert_eq!(code, Some(0));
                 let (state, text) = parse(&output).unwrap();
                 (state.to_owned(), text.to_owned())
@@ -266,7 +267,7 @@ mod tests {
             let write = |state: &str, size: usize, text: &str| {
                 run(
                     home.path(),
-                    WRITE_CONFIG,
+                    WRITE_CONFIG.text,
                     &format!("config\n{state}\n{size}\n{text}"),
                 )
                 .0

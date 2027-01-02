@@ -143,7 +143,7 @@ impl Setting {
         },
         Self {
             name: "activity.enabled",
-            description: "Whether the program notes what it did.",
+            description: "Whether the program notes what you did and what it started.",
             kind: Kind::Choice,
             values: true_or_false,
         },

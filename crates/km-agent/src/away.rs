@@ -161,6 +161,7 @@ mod linux {
 #[cfg(not(target_os = "linux"))]
 mod other {
     use super::state::{self, Screen};
+    use km_platform::command::Logged as _;
     use km_platform::tools::background_command;
     use std::process::Stdio;
     use std::time::{Duration, SystemTime};
@@ -210,7 +211,7 @@ mod other {
         let run = move || {
             let mut command = background_command(program);
             command.args(arguments).stdin(Stdio::null());
-            command.output()
+            command.logged().discovery().repeated().output()
         };
         let output = tokio::task::spawn_blocking(run).await.ok()?.ok()?;
         let text = String::from_utf8_lossy(&output.stdout).into_owned();

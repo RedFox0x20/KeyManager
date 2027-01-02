@@ -8,6 +8,7 @@ use crate::login::Login;
 use crate::session::{SessionError, is_complete};
 use crate::store::{KeyEntry, check_new_name, strength};
 use km_core::algorithm::SshAlgorithm;
+use km_platform::command::Script;
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
 use secrecy::{ExposeSecret, SecretString};
 use ssh_key::{HashAlg, PublicKey};
@@ -17,7 +18,7 @@ use zeroize::Zeroizing;
 
 /// Prints the public key of the account, and creates a key if that is wanted.
 /// [`request`] makes its input.
-const OFFER_KEY: &str = include_str!("scripts/offer-key.sh");
+const OFFER_KEY: Script = km_platform::script!("offer-key.sh");
 /// The exit code if another file has the name that the user chose.
 const TAKEN: i32 = 6;
 
@@ -393,7 +394,7 @@ mod tests {
         use std::{io::Write as _, process::Stdio};
         let usual = std::env::var_os("PATH").unwrap();
         let mut child = std::process::Command::new("sh")
-            .args(["-c", OFFER_KEY])
+            .args(["-c", OFFER_KEY.text])
             .env("HOME", home)
             .env("PATH", path.unwrap_or(&usual))
             .stdin(Stdio::piped())

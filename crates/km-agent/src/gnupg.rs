@@ -19,6 +19,7 @@ use crate::socket::Socket;
 use km_pgp::message::{SHA1, broken_hash};
 use km_pgp::raw::{Encrypted, Numbers, Part, with_sign};
 use km_pgp::remote::RawSignature;
+use km_platform::command::{Logged as _, Script};
 use km_platform::tools::background_command;
 use secrecy::SecretString;
 use std::collections::HashSet;
@@ -40,7 +41,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const BREAK: Duration = Duration::from_millis(200);
 
 /// Becomes the agent of `GnuPG`, and hands the sockets over to it.
-const START: &str = include_str!("scripts/start-gpg-agent.sh");
+const START: Script = km_platform::script!("start-gpg-agent.sh");
 
 /// Where to stand in for the agent of `GnuPG`.
 #[derive(Debug)]
@@ -125,11 +126,13 @@ impl Real {
             command.env("GNUPGHOME", home);
         }
         command
-            .args(["-c", START])
+            .args(["-c", START.text])
             .arg(&self.setup.program)
             .stdin(listen(Door::Main)?)
             .stdout(listen(Door::Extra)?)
             .stderr(listen(Door::Ssh)?)
+            .logged()
+            .script(START)
             .spawn()
     }
 

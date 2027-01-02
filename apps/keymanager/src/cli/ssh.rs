@@ -20,6 +20,7 @@ use anyhow::{Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use km_core::algorithm::SshAlgorithm;
 use km_core::outdated::Outdated;
+use km_platform::command::Logged as _;
 use km_platform::fs::Access;
 use km_platform::paths::Paths;
 use km_ssh::config::{Document, Scope, to_home_manager};
@@ -828,7 +829,7 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
                 Some(session) => session,
                 None => client.connect(host)?,
             };
-            let status = session.status()?;
+            let status = session.logged().status()?;
             // OpenSSH uses 255 for its own errors, otherwise the exit code of
             // the last command, which is no reason to keep a window open.
             if status.code() == Some(255) {

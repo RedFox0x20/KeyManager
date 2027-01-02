@@ -4,6 +4,7 @@
 
 use crate::config_file::{back_up, is_managed};
 use crate::session::{Client, SessionError, effective_settings};
+use km_platform::command::{Logged as _, Purpose};
 use km_platform::fs::{Existing, WriteError, private_temp_dir, write_private};
 use km_platform::tools::background_command;
 use std::io;
@@ -141,13 +142,20 @@ fn parse_settings(settings: &str) -> Option<KnownHost> {
 }
 
 /// Runs `ssh-keygen` on a file. The result has its exit code.
-fn keygen(arguments: &[&str], name: &str, file: &Path) -> io::Result<std::process::Output> {
+fn keygen(
+    purpose: Purpose,
+    arguments: &[&str],
+    name: &str,
+    file: &Path,
+) -> io::Result<std::process::Output> {
     background_command("ssh-keygen")
         .args(arguments)
         .arg(name)
         .arg("-f")
         .arg(file)
         .stdin(Stdio::null())
+        .logged()
+        .purpose(purpose)
         .output()
 }
 
@@ -214,10 +222,11 @@ impl KnownHost {
     }
 
     fn keys_in(&self, file: &Path) -> Result<Vec<KnownKey>, KnownHostsError> {
-        let output = keygen(&["-l", "-F"], &self.name, file).map_err(|source| {
-            let path = "ssh-keygen".into();
-            KnownHostsError::Io { path, source }
-        })?;
+        let output =
+            keygen(Purpose::Discovery, &["-l", "-F"], &self.name, file).map_err(|source| {
+                let path = "ssh-keygen".into();
+                KnownHostsError::Io { path, source }
+            })?;
         // It ends with 1 if there is nothing.
         if !matches!(output.status.code(), Some(0 | 1)) {
             return Err(refused(file, &output.stderr));
@@ -262,7 +271,8 @@ impl KnownHost {
         let folder = private_temp_dir("km-").map_err(failed(&std::env::temp_dir()))?;
         let copy = folder.path().join("known_hosts");
         write_private(&copy, &before, Existing::Keep)?;
-        let output = keygen(&["-R"], &self.name, &copy).map_err(failed("ssh-keygen".as_ref()))?;
+        let output = keygen(Purpose::Action, &["-R"], &self.name, &copy)
+            .map_err(failed("ssh-keygen".as_ref()))?;
         if !output.status.success() {
             let message = String::from_utf8_lossy(&output.stderr);
             let message = message.replace(&copy.display().to_string(), "the file");

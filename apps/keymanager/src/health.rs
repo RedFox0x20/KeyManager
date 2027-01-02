@@ -1,13 +1,12 @@
 //! Looks for keys that are weak, badly protected or about to expire.
 
-use crate::activity::BACKED_UP;
+use crate::activity::{BACKED_UP, user_actions};
 use crate::dates;
 use crate::files::{age_keys, minisign_keys};
 use crate::messages::printable;
 use crate::ssh_keys::{convert_command, word};
 use crate::{new_keys, outdated_pgp, through_gnupg};
 use anyhow::Result;
-use km_core::activity::Log;
 use km_core::algorithm::{SshAlgorithm, Strength};
 use km_core::outdated::{Outdated, Urgency};
 use km_files::minisign::Algorithm;
@@ -874,7 +873,7 @@ fn damaged(
 
 /// The activity log is the only place that may know about backups.
 fn backup(paths: &Paths, list: &mut Vec<Finding>) {
-    let entries = Log::new(paths.activity_log()).entries().unwrap_or_default();
+    let entries = user_actions(paths);
     if entries.is_empty() || entries.iter().any(|entry| entry.action == BACKED_UP) {
         return;
     }

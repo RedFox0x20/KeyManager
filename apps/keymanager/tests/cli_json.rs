@@ -2,6 +2,11 @@
 //!
 //! What needs a card, a server or an agent is in the tests for these. The rules for
 //! all commands are in `src/cli/rows.rs`.
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
@@ -219,7 +224,7 @@ backup explain
 agent env
     {socket}
 log show
-    [{action subject time}]
+    [{action subject time type}]
 pgp revoke me@ --yes
     PGP_KEY
 ";

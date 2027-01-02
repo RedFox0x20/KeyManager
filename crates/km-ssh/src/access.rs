@@ -10,15 +10,16 @@ use crate::server::Listed;
 use crate::session::{Asking, Client, SessionError, is_complete};
 use crate::store::check_existing_name;
 use crate::way_back::{HostKey, has_key};
+use km_platform::command::Script;
 use km_platform::fs::{Existing, WriteError, write_private};
 use ssh_key::{HashAlg, PublicKey};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-const LIST_KEYS: &str = include_str!("scripts/list-keys.sh");
-const REMOVE_LINES: &str = include_str!("scripts/remove-lines.sh");
-const DELETE_KEY: &str = include_str!("scripts/delete-key.sh");
+const LIST_KEYS: Script = km_platform::script!("list-keys.sh");
+const REMOVE_LINES: Script = km_platform::script!("remove-lines.sh");
+const DELETE_KEY: Script = km_platform::script!("delete-key.sh");
 
 /// Exit codes of the scripts.
 const NOT_THERE: i32 = 3;
@@ -242,7 +243,7 @@ impl Login {
     /// Fails when the list there cannot be read.
     pub fn access(&self) -> Result<Access, AccessError> {
         let account = self.account()?.filter(|account| !account.takes_keys());
-        let result = self.run(LIST_KEYS, "")?;
+        let result = self.look(LIST_KEYS, "")?;
         if result.code == Some(UNUSABLE) {
             return Err(AccessError::Unusable(result.messages));
         }
@@ -296,7 +297,7 @@ impl Login {
         self.change(DELETE_KEY, &input)
     }
 
-    fn change(&self, script: &str, input: &str) -> Result<(), AccessError> {
+    fn change(&self, script: Script, input: &str) -> Result<(), AccessError> {
         let result = self.run(script, input)?;
         match result.code {
             Some(0) if is_complete(&result.output) => Ok(()),
@@ -450,13 +451,17 @@ mod tests {
             ("keymanager-end\n", 4),
         ] {
             assert_eq!(
-                run(REMOVE_LINES, dir.path(), input).0,
+                run(REMOVE_LINES.text, dir.path(), input).0,
                 Some(code),
                 "{input}"
             );
             assert_eq!(std::fs::read_to_string(&list).unwrap(), text, "{input}");
         }
-        let (code, output) = run(REMOVE_LINES, dir.path(), "  a b\n*\nlast\nkeymanager-end\n");
+        let (code, output) = run(
+            REMOVE_LINES.text,
+            dir.path(),
+            "  a b\n*\nlast\nkeymanager-end\n",
+        );
         assert_eq!((code, output.as_str()), (Some(0), "keymanager-end\n"));
         let left = std::fs::read_to_string(&list).unwrap();
         assert_eq!(left, "# note\n\na b -x\na b c\n");
@@ -472,7 +477,7 @@ mod tests {
         let folder = dir.path().join(".ssh");
         std::fs::create_dir(&folder).unwrap();
         let (one, two) = (public_key(), public_key());
-        let (code, output) = run(LIST_KEYS, dir.path(), "");
+        let (code, output) = run(LIST_KEYS.text, dir.path(), "");
         assert_eq!(code, Some(0));
         assert_eq!(parse(&output).unwrap(), (KeyList::default(), Vec::new()));
 
@@ -485,7 +490,7 @@ mod tests {
         ] {
             std::fs::write(folder.join(name), text).unwrap();
         }
-        let (_, output) = run(LIST_KEYS, dir.path(), "");
+        let (_, output) = run(LIST_KEYS.text, dir.path(), "");
         assert!(!output.contains("private"), "{output}");
         let (list, own) = parse(&output).unwrap();
         assert_eq!(list.keys[0].public_key, one);
@@ -493,9 +498,9 @@ mod tests {
         assert_eq!(names, ["id", "other"]);
 
         let input = |key: &str| format!("id\n{}\n", blob(key));
-        assert_eq!(run(DELETE_KEY, dir.path(), &input(&one)).0, Some(3));
+        assert_eq!(run(DELETE_KEY.text, dir.path(), &input(&one)).0, Some(3));
         assert!(folder.join("id").exists());
-        assert_eq!(run(DELETE_KEY, dir.path(), &input(&two)).0, Some(0));
+        assert_eq!(run(DELETE_KEY.text, dir.path(), &input(&two)).0, Some(0));
         let mut left: Vec<_> = std::fs::read_dir(&folder)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())

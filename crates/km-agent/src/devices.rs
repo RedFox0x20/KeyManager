@@ -6,6 +6,8 @@
 //! without our limits.
 
 use crate::wire::{self, Identity, Message};
+#[cfg(unix)]
+use km_platform::command::{Input, Logged as _, Script};
 use ssh_agent_lib::proto::{
     AddIdentity, AddIdentityConstrained, Extension, KeyConstraint, PrivateCredential, SignRequest,
     SmartcardKey,
@@ -29,7 +31,7 @@ const LIBRARIES: &str = "/usr/lib*/*,/usr/local/*,/opt/*,/nix/store/*,/Library/O
 /// Runs beside the agent and ends it when we close the pipe, which also happens
 /// if we crash. The first line says that its socket is there.
 #[cfg(unix)]
-const GUARD: &str = include_str!("scripts/guard-ssh-agent.sh");
+const GUARD: Script = km_platform::script!("guard-ssh-agent.sh");
 
 /// The constraint with which `ssh-add` names the library for a security key.
 pub(crate) const PROVIDER: &str = "sk-provider@openssh.com";
@@ -180,11 +182,14 @@ fn start(setup: &Setup, prompts: Prompts) -> io::Result<(Child, std::os::unix::n
     let mut process = km_platform::tools::background_command(&setup.program)
         .args(["-P", LIBRARIES, "-a"])
         .arg(&socket)
-        .args(["/bin/sh", "-c", GUARD])
+        .args(["/bin/sh", "-c", GUARD.text])
         .envs(prompts)
-        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .logged()
+        .script(GUARD)
+        // Nothing is ever written to it. It ends the agent together with us.
+        .input(Input::Nothing)
         .spawn()?;
     let mut connect = || {
         let output = process.stdout.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;

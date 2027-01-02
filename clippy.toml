@@ -6,4 +6,11 @@ doc-valid-idents = ["GnuPG", "OpenPGP", "KeePassXC", "AppImage", "YubiKey", "Sof
 disallowed-methods = [
     { path = "egui::RichText::strong", reason = "use `item_text` from `gui::widgets`" },
     { path = "egui::Ui::strong", reason = "use `item_title` from `gui::widgets`" },
+    # Every program that we start has to be in the activity log. Tests may do it, see the
+    # attributes on top of the crates.
+    { path = "std::process::Command::spawn", reason = "use `logged` from `km_platform::command`" },
+    { path = "std::process::Command::output", reason = "use `logged` from `km_platform::command`" },
+    { path = "std::process::Command::status", reason = "use `logged` from `km_platform::command`" },
+    # Only on Unix.
+    { path = "std::os::unix::process::CommandExt::exec", reason = "use `logged` from `km_platform::command`", allow-invalid = true },
 ]

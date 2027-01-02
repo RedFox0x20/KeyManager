@@ -7,6 +7,7 @@ use super::{Gnupg, GnupgError, unescape, unescape_percent};
 use crate::info::Seconds;
 use crate::key::KeyError;
 use crate::message::{MessageError, Verdict, broken_hash};
+use km_platform::command::{Input, Logged as _, Purpose};
 use km_platform::fs::private_temp_dir;
 use pgp::composed::SignedPublicKey;
 use pgp::ser::Serialize as _;
@@ -303,7 +304,7 @@ impl Gnupg {
                 continue;
             }
             let arguments = ["--with-colons", "--list-keys", "--", &judged.key];
-            let listing = self.gpg(|| self.command(&arguments), b"")?;
+            let listing = self.gpg(Purpose::Discovery, || self.command(&arguments), b"")?;
             match confirmed_name(&String::from_utf8_lossy(&listing), &judged.name) {
                 Some(name) => judged.name = name,
                 None => judged.belief = Belief::Unconfirmed,
@@ -363,9 +364,10 @@ impl Gnupg {
         }
         command.args(arguments).arg("--").args(operands);
         let mut child = command
-            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .logged()
+            .input(Input::Data)
             .spawn()
             .map_err(GnupgError::from_start)?;
         let problem = converse(&mut child, &first, input, output);

@@ -5,6 +5,11 @@
 //! and PKCS#11 tokens, and passes on the keys of other agents. The setup of git to
 //! sign with these keys is here too.
 #![deny(missing_docs)]
+// Programs that tests start belong in no log. The code itself is checked without `test`.
+#![cfg_attr(
+    test,
+    allow(clippy::disallowed_methods, reason = "only tests are exempt")
+)]
 
 mod access;
 #[cfg(unix)]

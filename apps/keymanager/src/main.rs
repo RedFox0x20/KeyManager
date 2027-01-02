@@ -2,6 +2,11 @@
 
 // These end the program if nobody reads the output. `messages` has functions for it.
 #![warn(clippy::print_stderr, clippy::print_stdout)]
+// Programs that tests start belong in no log. The code itself is checked without `test`.
+#![cfg_attr(
+    test,
+    allow(clippy::disallowed_methods, reason = "only tests are exempt")
+)]
 
 mod activity;
 mod agent_keys;
@@ -40,5 +45,9 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     program::remember();
     km_platform::temporary::remove_at_signals();
+    // Without a home, the command itself says what is wrong.
+    if let Ok(paths) = km_platform::paths::Paths::for_user() {
+        km_core::activity::record_commands(paths);
+    }
     cli::run()
 }

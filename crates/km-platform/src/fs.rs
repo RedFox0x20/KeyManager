@@ -4,6 +4,7 @@
 use crate::temporary;
 #[cfg(windows)]
 use crate::windows::restrict_to_owner;
+use std::fs::TryLockError;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -292,6 +293,31 @@ impl Write for Staged {
 /// # Errors
 /// Fails when the file cannot be created or locked.
 pub fn lock(path: &Path) -> io::Result<std::fs::File> {
+    let file = open_lock(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Like [`lock`], but gives up after this time.
+///
+/// # Errors
+/// As for [`lock`], and with [`io::ErrorKind::TimedOut`] if others still have it.
+pub fn lock_within(path: &Path, limit: Duration) -> io::Result<std::fs::File> {
+    let file = open_lock(path)?;
+    let end = Instant::now() + limit;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::Error(error)) => return Err(error),
+            Err(TryLockError::WouldBlock) if Instant::now() >= end => {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+fn open_lock(path: &Path) -> io::Result<std::fs::File> {
     if let Some(parent) = path.parent() {
         create_private_dir(parent)?;
     }
@@ -299,9 +325,7 @@ pub fn lock(path: &Path) -> io::Result<std::fs::File> {
     options.create(true).truncate(false).write(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let file = options.open(path)?;
-    file.lock()?;
-    Ok(file)
+    options.open(path)
 }
 
 /// Whether two paths name the same file, also through links and other

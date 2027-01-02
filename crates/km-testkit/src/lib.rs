@@ -3,7 +3,9 @@
 //! Every external tool runs with a temporary home directory, so tests can
 //! never read or change the developer's own keys.
 // Only tests use this crate. A panic there is a failed test and harms nothing.
+// What it starts belongs in no log either.
 #![expect(
+    clippy::disallowed_methods,
     clippy::expect_used,
     clippy::unwrap_used,
     reason = "test support should fail loudly"

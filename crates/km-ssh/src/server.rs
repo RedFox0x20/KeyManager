@@ -8,6 +8,7 @@ use crate::config::nix_string;
 use crate::login::Login;
 use crate::session::{SessionError, is_complete};
 use crate::way_back::{has_key, options_for};
+use km_platform::command::Script;
 use ssh_key::PublicKey;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -20,11 +21,11 @@ const USUAL_LISTS: [&str; 2] = [OWN_LIST, ".ssh/authorized_keys2"];
 const NIX_STORE: &str = "/nix/store/";
 
 /// Prints what is needed to know about the account and the server.
-const EXAMINE: &str = include_str!("scripts/examine-server.sh");
+const EXAMINE: Script = km_platform::script!("examine-server.sh");
 
 /// Prints the lines with a key from the files whose names follow the encoded
 /// key on standard input.
-const SEARCH: &str = include_str!("scripts/search-key.sh");
+const SEARCH: Script = km_platform::script!("search-key.sh");
 
 /// Whether the lists of a server have a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,7 +303,7 @@ impl Login {
     /// Fails when the connection does not work, or the key that logged in may
     /// run only one command.
     pub fn account(&self) -> Result<Option<Account>, SessionError> {
-        Ok(parse(&self.run(EXAMINE, "")?.output))
+        Ok(parse(&self.look(EXAMINE, "")?.output))
     }
 
     /// Whether one of the lists that the server reads has the key already. This is
@@ -340,7 +341,7 @@ impl Login {
             input.push_str(file);
             input.push('\n');
         }
-        Ok(self.run(SEARCH, &input)?.output)
+        Ok(self.look(SEARCH, &input)?.output)
     }
 }
 
@@ -407,7 +408,7 @@ mod tests {
             let contents = [before.as_bytes(), line.as_bytes(), b" caf\xe9\n"].concat();
             std::fs::write(&list, contents).unwrap();
             let mut child = Command::new("sh")
-                .args(["-c", SEARCH])
+                .args(["-c", SEARCH.text])
                 .env("LC_ALL", "C.UTF-8")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -445,7 +446,7 @@ mod tests {
             let account = account(settings);
             let files = [account.lists.as_slice(), &account.possible].concat();
             let mut child = std::process::Command::new("sh")
-                .args(["-c", SEARCH])
+                .args(["-c", SEARCH.text])
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .spawn()
@@ -566,7 +567,7 @@ mod tests {
     #[test]
     fn output_of_the_script_is_read_after_greetings() {
         let output = std::process::Command::new("sh")
-            .args(["-c", &format!("echo Welcome; {EXAMINE}")])
+            .args(["-c", &format!("echo Welcome; {}", EXAMINE.text)])
             .env("HOME", "/no/such/home")
             .output()
             .unwrap();

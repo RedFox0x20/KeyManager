@@ -1,5 +1,10 @@
 //! Runs the agent with the programs of OpenSSH and git as its clients.
 #![cfg(unix)]
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Clippy allows this by itself only in test functions and modules, and this
 // whole file is for tests. A panic there is a failed test and harms nothing.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]

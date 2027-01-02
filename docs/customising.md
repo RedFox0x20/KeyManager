@@ -85,7 +85,7 @@ ssh = "ed25519"            # or "auto", see below
 certificate = "ecdsa-p256" # for new certificates and authorities
 
 [activity]
-enabled = true             # false: do not note what the program did
+enabled = true             # false: do not note what you and the program did
 
 [certificates]
 trust_system = true        # false: only authorities that you chose

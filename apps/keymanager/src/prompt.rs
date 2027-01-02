@@ -14,6 +14,7 @@ use km_agent::policy::{
 };
 use km_core::outdated::Outdated;
 use km_hardware::fido::ASKPASS_MARKER;
+use km_platform::command::{Input, Logged as _};
 use km_platform::paths::Paths;
 #[cfg(unix)]
 use km_platform::tty::{Chosen, Tty};
@@ -474,8 +475,9 @@ fn open_window(prompt: &Prompt) -> Result<Child> {
         .env_remove(ASKPASS_HOST)
         .env_remove(ASKPASS_SETUP)
         .env_remove(ASKPASS_WINDOW)
-        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .logged()
+        .input(Input::Data)
         .spawn()
         .context("cannot open a window")?;
     if let Some(mut stdin) = child.stdin.take() {

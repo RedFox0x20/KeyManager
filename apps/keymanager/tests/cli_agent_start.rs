@@ -1,5 +1,10 @@
 //! The agent runs in the background, apart from the program that started it.
 #![cfg(target_os = "linux")]
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 

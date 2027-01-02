@@ -10,6 +10,7 @@ use anyhow::{Result, anyhow};
 use km_discovery::contacts::Book;
 use km_pgp::info::{KeyInfo, Status, key_id, now};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
+use km_platform::command::Logged as _;
 use km_platform::paths::Paths;
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -250,6 +251,9 @@ pub(super) fn list(
             .collect();
         let output = real_command("gpg", &rest, paths)?
             .stderr(Stdio::inherit())
+            .logged()
+            .foreign()
+            .discovery()
             .output()?;
         text += &without(&String::from_utf8_lossy(&output.stdout), &keys);
         // The real one fails if it has none of the keys that are listed here.

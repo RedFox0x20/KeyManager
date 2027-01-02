@@ -72,6 +72,24 @@ the file, such as those in a backup, still open with the old password.
     keymanager log show --last 20
     keymanager log show --filter backup
 
-The program notes what it did, on this computer only, without secrets or contents. The
-settings turn this off, also with `keymanager settings set activity.enabled false`, and
+The program notes what you did, and every program that it started for that, such as `ssh`, `gpg`
+or `git`. Each entry has a type:
+
+| Type | What it is |
+|---|---|
+| `user-action` | what you did, such as creating a key |
+| `command` | a program that carried something out, with all its arguments |
+| `discovery` | a program that only looked something up, such as `ssh -G` |
+
+Without `--type`, lookups are left out:
+
+    keymanager log show --type discovery
+    keymanager log show --type command --filter ssh
+
+You can paste a command into a shell. Passwords, and arguments that could contain one, are replaced by
+`[hidden]`. If the program got data as its input, a comment at the end says so, but not what it was.
+[Security](security.md#what-the-activity-log-contains) has the details.
+
+The list stays on this computer. When it is full, old lookups are deleted first, then old commands, and
+what you did last. The settings turn this off, also with `keymanager settings set activity.enabled false`, and
 `keymanager log clear` deletes the entries.

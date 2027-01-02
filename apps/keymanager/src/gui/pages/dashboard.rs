@@ -1,7 +1,7 @@
 //! First steps, often used actions, and an overview of the system.
 
 use super::{Page, Pages, Shared};
-use crate::activity::{BACKED_UP, INSTALLED_SSH_KEY};
+use crate::activity::{BACKED_UP, INSTALLED_SSH_KEY, user_actions};
 use crate::gui::commands::{Command, Intent};
 use crate::gui::facts::named;
 use crate::gui::theme::{self, Tone};
@@ -14,7 +14,6 @@ use crate::through_gnupg;
 use egui::{Align, Layout, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_agent::git::Scope;
-use km_core::activity::Log;
 use km_core::algorithm::Strength;
 use km_platform::paths::Paths;
 use km_platform::tools::{self, Tool};
@@ -52,7 +51,7 @@ impl Progress {
         let pgp = km_pgp::store::KeyStore::new(paths.openpgp()).list();
         let git = crate::signing_setup::git(paths).current(&Scope::Global);
         // The log is the only place that may know about these. It can be off.
-        let log = Log::new(paths.activity_log()).entries().unwrap_or_default();
+        let log = user_actions(paths);
         let happened = |action: &str| log.iter().any(|entry| entry.action == action);
         Self {
             installed: happened(INSTALLED_SSH_KEY),

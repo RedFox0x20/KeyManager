@@ -1,5 +1,6 @@
 //! External programs the application works with.
 
+use crate::command::Logged as _;
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -24,7 +25,8 @@ pub struct Tool {
     pub post_quantum: Option<bool>,
 }
 
-/// Prepares a program that runs in the background without opening a window.
+/// Prepares a program that runs in the background without opening a window. It starts
+/// with [`logged`](crate::command::Logged::logged).
 pub fn background_command(program: impl AsRef<OsStr>) -> Command {
     #[cfg_attr(not(windows), expect(unused_mut, reason = "changed on Windows only"))]
     let mut command = Command::new(program);
@@ -52,6 +54,8 @@ fn first_line(program: &str, argument: &str) -> Option<String> {
     let output = background_command(program)
         .arg(argument)
         .stdin(Stdio::null())
+        .logged()
+        .discovery()
         .output()
         .ok()?;
     [output.stdout, output.stderr].iter().find_map(|stream| {
@@ -102,6 +106,8 @@ impl Answer {
         let output = background_command(program)
             .args(arguments)
             .stdin(Stdio::null())
+            .logged()
+            .discovery()
             .output();
         match output {
             Ok(output) => Self::Names(read(&String::from_utf8_lossy(&output.stdout))),

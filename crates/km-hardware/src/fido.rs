@@ -3,6 +3,7 @@
 //! OpenSSH does all the work with the device. This module only starts
 //! `ssh-keygen` and stores what it makes. Such keys are not post-quantum.
 
+use km_platform::command::{Input, Logged as _};
 use km_platform::fs::{Existing, WriteError, write_private};
 use km_platform::tools::{background_command, find_program};
 use km_ssh::signature::is_signature;
@@ -282,7 +283,7 @@ impl SecurityKeys {
             Prompts::Terminal => command.stdin(Stdio::inherit()).stdout(io::stderr()),
             Prompts::Window(_) => command.stdin(Stdio::null()).stdout(Stdio::piped()),
         };
-        self.finish(command.spawn()?).map(drop)
+        self.finish(command.logged().spawn()?).map(drop)
     }
 
     fn finish(&self, child: Child) -> Result<Output, FidoError> {
@@ -367,8 +368,9 @@ impl SecurityKeys {
             .command(directory.path())
             .args(["-Y", "sign", "-n", namespace, "-f"])
             .arg(&file)
-            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .logged()
+            .input(Input::Data)
             .spawn()?;
         // It reads everything before it writes anything.
         let copied = match child.stdin.take() {

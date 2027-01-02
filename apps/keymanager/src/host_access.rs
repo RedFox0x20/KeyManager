@@ -1,9 +1,8 @@
 //! Which keys can log in to a host, which of its keys can log in here, and how both end.
 
-use crate::activity::{LET_HOST_IN, SHUT_HOST_OUT, record};
+use crate::activity::{LET_HOST_IN, SHUT_HOST_OUT, record, user_actions};
 use crate::messages::printable;
 use anyhow::{Result, anyhow, bail};
-use km_core::activity::Log;
 use km_platform::paths::Paths;
 use km_ssh::access::{KeyList, ListedKey, withdraw};
 use km_ssh::login::Login;
@@ -131,7 +130,7 @@ fn keys_of_host(host: &str, theirs: Vec<HostKey>, paths: &Paths) -> Result<Vec<K
     let list = KeyList::read(&paths.ssh_authorized_keys())?;
     let account = account_here(paths);
     // Only a help, so it does not matter if it cannot be read.
-    let log = Log::new(paths.activity_log()).entries().unwrap_or_default();
+    let log = user_actions(paths);
     let was_let_in = |key: &ListedKey| {
         let subject = format!("{host} ({})", key.fingerprint);
         log.iter()

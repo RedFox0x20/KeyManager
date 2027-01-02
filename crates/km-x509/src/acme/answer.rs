@@ -2,6 +2,7 @@
 
 use super::{AcmeError, DnsRecord, Method, Observer};
 use crate::text::one_line;
+use km_platform::command::{Launch, Logged as _};
 use km_platform::fs::{Access, Existing, Staged};
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write as _};
@@ -182,6 +183,24 @@ impl Published {
     }
 }
 
+/// Adds the arguments of a program that changes the DNS. Only the user knows what those
+/// from the settings are, so they stay out of the log. The others will be public anyway.
+fn prepare_hook<'a>(
+    command: &'a mut Command,
+    arguments: &[String],
+    action: &str,
+    record: &DnsRecord,
+) -> Launch<'a> {
+    command
+        .args(arguments)
+        .args([action, &record.name, &record.value])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .logged()
+        .hide(0..arguments.len())
+}
+
 /// Runs `PROGRAM ARGUMENTS add|remove NAME VALUE`. The value can start with `-`. A
 /// program that takes longer than `limit` is stopped.
 fn run_hook(
@@ -194,12 +213,8 @@ fn run_hook(
         .split_first()
         .ok_or_else(|| AcmeError::Hook("there is no program".to_owned()))?;
     let failed = |error: io::Error| AcmeError::Hook(format!("cannot start {program}: {error}"));
-    let mut child = Command::new(program)
-        .args(arguments)
-        .args([action, &record.name, &record.value])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+    let mut command = Command::new(program);
+    let mut child = prepare_hook(&mut command, arguments, action, record)
         .spawn()
         .map_err(failed)?;
     let (sender, messages) = mpsc::channel();
@@ -393,6 +408,18 @@ mod tests {
         let expected = "add _acme-challenge.example.org value\n\
                         remove _acme-challenge.example.org value\n";
         assert_eq!(log, expected);
+    }
+
+    #[test]
+    fn what_the_user_configured_for_a_hook_stays_out_of_the_log() {
+        let record = answer("abc").unwrap().record;
+        let arguments = ["--key", "s3cret"].map(str::to_owned);
+        let mut command = Command::new("hook");
+        let shown = prepare_hook(&mut command, &arguments, "add", &record).line();
+        assert_eq!(
+            shown,
+            "hook [hidden] [hidden] add _acme-challenge.example.org value"
+        );
     }
 
     #[cfg(unix)]
