@@ -13,7 +13,7 @@ use crate::gui::widgets::{
 use crate::gui::worker::{Latest, Task};
 use crate::messages::printable_lines;
 use crate::ssh_include;
-use egui::{RichText, TextEdit, Ui};
+use egui::{ComboBox, Response, RichText, TextEdit, Ui};
 use egui_phosphor::regular as icon;
 use km_platform::paths::Paths;
 use km_ssh::config::{Document, Scope, to_home_manager};
@@ -22,12 +22,26 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 
 /// Options offered as form fields, with an example for each.
-const FIELDS: [(&str, &str, &str); 5] = [
+const FIELDS: [(&str, &str, &str); 6] = [
     ("HostName", "Address", "server.example.org"),
     ("User", "User name", "me"),
     ("Port", "Port", "22"),
     ("IdentityFile", "Key file", "~/.ssh/id_mldsa44_ed25519"),
     ("ProxyJump", "Jump host", "gateway.example.org"),
+    (KEEP, "Keep key in the agent", "30m"),
+];
+
+/// The option that gives a key to the agent at its first use.
+const KEEP: &str = "AddKeysToAgent";
+
+/// Common values of [`KEEP`]. Without one, OpenSSH does not give keys to the agent.
+const KEEP_FOR: [(&str, &str); 6] = [
+    ("", "Not set"),
+    ("yes", "Usual time"),
+    ("1h", "1 hour"),
+    ("4h", "4 hours"),
+    ("8h", "8 hours"),
+    ("24h", "24 hours"),
 ];
 
 /// Number of changes that can be undone.
@@ -43,6 +57,8 @@ pub struct Editor {
     fields: [String; FIELDS.len()],
     /// Looks for the key file.
     picker: Picker,
+    /// Whether the user types how long the agent keeps the key.
+    has_own_time: bool,
     /// The form field that had the focus when it was last drawn.
     typing: Option<usize>,
     new_host: String,
@@ -73,6 +89,7 @@ impl Editor {
             host: None,
             fields: Default::default(),
             picker: Picker::default(),
+            has_own_time: false,
             typing: None,
             new_host: String::new(),
             dialogs: Dialogs::new(),
@@ -223,6 +240,7 @@ impl Editor {
 
     fn select(&mut self, host: Option<String>) {
         self.host = host;
+        self.has_own_time = false;
         self.load_fields();
     }
 
@@ -533,16 +551,24 @@ fn host_form(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) {
         columns(ui, FIELDS.len(), 250.0, |ui, index| {
             let (option, label, hint) = FIELDS[index];
             let field = &mut editor.fields[index];
-            let response = if option == "IdentityFile" {
-                let picker = &mut editor.picker;
-                picker.show(ui, label, field, hint, Browse::File, shared)
-            } else {
-                text_field(ui, label, field, hint)
+            let mut is_chosen = false;
+            let response = match option {
+                "IdentityFile" => {
+                    let picker = &mut editor.picker;
+                    picker.show(ui, label, field, hint, Browse::File, shared)
+                }
+                KEEP => {
+                    let response;
+                    (response, is_chosen) =
+                        keep_field(ui, (label, hint), field, &mut editor.has_own_time);
+                    response
+                }
+                _ => text_field(ui, label, field, hint),
             };
             // `lost_focus` would miss that the user left the page or the file.
-            if response.has_focus() {
+            if response.has_focus() && !is_chosen {
                 editor.typing = Some(index);
-            } else if editor.typing == Some(index) || response.changed() {
+            } else if editor.typing == Some(index) || response.changed() || is_chosen {
                 editor.typing = None;
                 if let Err(error) = editor.apply_field(index) {
                     shared.notices.error(error);
@@ -558,6 +584,56 @@ fn host_form(ui: &mut Ui, editor: &mut Editor, shared: &mut Shared) {
             shared.notices.error(error);
         }
     });
+}
+
+/// Lets the user choose how long the agent keeps the key, or type a value. Returns what
+/// has the focus if it is typed, and whether another value was chosen.
+fn keep_field(
+    ui: &mut Ui,
+    (label, hint): (&str, &str),
+    value: &mut String,
+    has_own: &mut bool,
+) -> (Response, bool) {
+    let known = KEEP_FOR
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(value.trim()));
+    *has_own |= known.is_none();
+    let current = match known {
+        Some((_, text)) if !*has_own => text,
+        _ => "Another value",
+    };
+    let mut is_chosen = false;
+    let mut response = labelled(ui, label, |ui| {
+        ComboBox::from_id_salt(label)
+            .selected_text(current)
+            .width(field_width(ui))
+            // All of them without scrolling.
+            .height(f32::INFINITY)
+            .show_ui(ui, |ui| {
+                for (known, text) in KEEP_FOR {
+                    if ui.selectable_label(current == text, text).clicked() {
+                        known.clone_into(value);
+                        *has_own = false;
+                        is_chosen = true;
+                    }
+                }
+                *has_own |= ui
+                    .selectable_label(*has_own, "Another value")
+                    .on_hover_text("A time such as 30m, or ask, confirm or no")
+                    .clicked();
+            })
+            .response
+    });
+    if *has_own {
+        let field = TextEdit::singleline(value).hint_text(hint);
+        response = ui.add(field.desired_width(field_width(ui)));
+        name_for_screen_readers(&response, "Time in the agent");
+    }
+    description(
+        ui,
+        "The usual time of Key Manager's agent is in Settings > Agent > Keep keys for.",
+    );
+    (response, is_chosen)
 }
 
 /// Field for the name of a new host. Returns whether its button was clicked.
@@ -704,6 +780,54 @@ mod tests {
         editor.apply_field(1).unwrap();
         assert_eq!(editor.text, "Host a\n  User new\n");
         assert_eq!(std::fs::read_to_string(editor.file.path()).unwrap(), TEXT);
+    }
+
+    #[test]
+    fn time_in_the_agent_is_chosen_or_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        std::fs::create_dir(paths.ssh()).unwrap();
+        let unusual = "Host a\n  AddKeysToAgent confirm 1h\nHost b\n";
+        std::fs::write(paths.ssh_config(), unusual).unwrap();
+        let mut harness = open(Page::SshConfig, paths);
+        harness.run_steps(3);
+        let text = |h: &Harness<'_, Pages>| {
+            let Some(Ok(editor)) = &h.state().ssh_config.main else {
+                panic!("the file was not opened");
+            };
+            editor.text.clone()
+        };
+        let click = |h: &mut Harness<'_, Pages>, label: &str| {
+            h.get_by_label(label).click();
+            h.run_steps(4);
+        };
+        click(&mut harness, "a");
+        let field = harness.get_by_label("Time in the agent");
+        assert_eq!(field.value().as_deref(), Some("confirm 1h"));
+        // Looking at it changes nothing.
+        click(&mut harness, "b");
+        assert_eq!(text(&harness), unusual);
+        assert!(harness.query_by_label("Time in the agent").is_none());
+
+        click(&mut harness, "Keep key in the agent");
+        click(&mut harness, "8 hours");
+        let chosen = "Host a\n  AddKeysToAgent confirm 1h\nHost b\n  AddKeysToAgent 8h\n";
+        assert_eq!(text(&harness), chosen);
+
+        click(&mut harness, "Keep key in the agent");
+        click(&mut harness, "Another value");
+        let field = harness.get_by_label("Time in the agent");
+        field.focus();
+        harness.run_steps(2);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        harness.get_by_label("Time in the agent").type_text("30m");
+        harness.run_steps(2);
+        click(&mut harness, "a");
+        assert_eq!(text(&harness), chosen.replace("8h", "30m"));
+
+        click(&mut harness, "Keep key in the agent");
+        click(&mut harness, "Not set");
+        assert_eq!(text(&harness), "Host a\nHost b\n  AddKeysToAgent 30m\n");
     }
 
     #[test]

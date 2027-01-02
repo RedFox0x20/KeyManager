@@ -239,6 +239,10 @@ window shows it when you add a host. With home-manager, use `programs.keymanager
 stay as they are. Nothing is written until you save, and every save first makes a copy
 in `~/.ssh/backups`.
 
+For each host, *Keep key in the agent* sets `AddKeysToAgent`: after you typed the password of its key,
+the agent of SSH keeps the key for that time. *Usual time* leaves it to the agent, and the one of Key
+Manager has [its own setting](git-signing.md#when-it-forgets-keys).
+
     keymanager ssh config add-host server HostName=server.example.org --save
     keymanager ssh config set server User me          # only shows the change
     keymanager ssh config set server User me --save

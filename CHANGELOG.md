@@ -30,6 +30,7 @@ All changes that users can notice. The format is that of
   *age keys*. Decrypting recognises the format. *Files & releases* is now *Signed releases*.
 - Window: lists show everything about each entry in its place, and no panel beside them. Facts can be
   selected, and a right click on a card copies its texts.
+- Window: *SSH config* sets how long the agent keeps the key of a host (`AddKeysToAgent`).
 - Window: the dashboard has your hosts, each with *Connect*.
 - Window: the line at the bottom names the version and the licence, and leads to the project on GitHub.
   The dashboard and the settings have the same as a card.

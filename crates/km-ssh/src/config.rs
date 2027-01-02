@@ -1241,6 +1241,13 @@ Match host x exec \"test -f /tmp/x\"
     }
 
     #[test]
+    fn home_manager_gets_the_time_in_the_agent() {
+        let text = "Host a\n  AddKeysToAgent confirm 1h\n";
+        let nix = to_home_manager(&Document::parse(text));
+        assert!(nix.contains("AddKeysToAgent = \"confirm 1h\";"), "{nix}");
+    }
+
+    #[test]
     fn home_manager_strings_cannot_run_nix_code() {
         assert_eq!(nix_string(r#"a"${b}\"#), r#""a\"\${b}\\""#);
     }
