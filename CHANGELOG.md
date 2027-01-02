@@ -37,7 +37,8 @@ All changes that users can notice. The format is that of
 - Window: the line at the bottom names the version and the licence, and leads to the project on GitHub.
   The dashboard and the settings have the same as a card.
 - Window: the groups of the sidebar can be folded. The sections are sorted by name, and *Agent*,
-  *Hardware keys* and *Hosts* have the group *Devices*.
+  *Hardware keys* and *Hosts* have the group *Devices*. *Certificates*, *S/MIME* and *TLS check* are
+  in the group *Web*.
 - Window: every field for a file or folder of this computer has a button to look for it.
 - Window: *Connect* asks for the user name, and for a password if you want to log in with one.
   `keymanager ssh host connect` has the option `--user`.
