@@ -23,12 +23,13 @@ use km_pgp::certificate::address;
 use km_pgp::info::{KeyInfo, Status, key_id, now};
 use km_pgp::message::{Checked, Details, Verdict, broken_hash};
 use km_pgp::store::{KeyEntry, KeyStore};
+use km_platform::command::{Input, Logged as _};
 use km_platform::paths::Paths;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::process::{Command, ExitCode, ExitStatus};
 
 /// First argument that selects this mode.
 pub const COMMAND: &str = "gpg-program";
@@ -109,10 +110,11 @@ fn real(
     paths: &Paths,
 ) -> Result<ExitCode> {
     let mut command = real_command(program, arguments, paths)?;
-    if input.is_some() {
-        command.stdin(Stdio::piped());
+    let mut launch = command.logged().foreign();
+    if let Some(input) = input {
+        launch = launch.input(Input::of(input));
     }
-    let mut child = command.spawn().with_context(|| {
+    let mut child = launch.spawn().with_context(|| {
         format!("the key is not in Key Manager, and {program} cannot be started")
     })?;
     if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {

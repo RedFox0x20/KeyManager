@@ -4,6 +4,7 @@
 //! contacts a server. The names of devices are chosen by others, so only those
 //! that are plain host names are passed on as addresses.
 
+use km_platform::command::Logged as _;
 use km_platform::tools::{background_command, find_program};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -76,6 +77,8 @@ impl Tailscale {
             // The program in the application for macOS would open its window.
             .env("TAILSCALE_BE_CLI", "1")
             .stdin(Stdio::null())
+            .logged()
+            .discovery()
             .output()?;
         if !output.status.success() {
             let messages = String::from_utf8_lossy(&output.stderr).trim().to_owned();

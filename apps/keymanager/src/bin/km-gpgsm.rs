@@ -1,6 +1,7 @@
 //! The program that git calls for signatures with certificates. It only starts
 //! the real one next to it, because git cannot pass a command of its own.
 
+use km_platform::command::Logged as _;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
@@ -37,12 +38,12 @@ fn main() -> ExitCode {
 /// Takes the place of this process, so that all open files are kept.
 #[cfg(unix)]
 fn run(command: &mut Command) -> std::io::Result<ExitCode> {
-    Err(std::os::unix::process::CommandExt::exec(command))
+    Err(command.logged().foreign().exec())
 }
 
 #[cfg(not(unix))]
 fn run(command: &mut Command) -> std::io::Result<ExitCode> {
-    let code = command.status()?.code();
+    let code = command.logged().foreign().status()?.code();
     Ok(ExitCode::from(
         code.and_then(|code| code.try_into().ok()).unwrap_or(2),
     ))

@@ -2,6 +2,7 @@
 
 use crate::config::{InvalidHost, InvalidUser, check_host_name, check_user_name};
 use crate::login::{Login, try_login};
+use km_platform::command::{Logged as _, Script};
 use km_platform::tools::background_command;
 use std::ffi::OsString;
 use std::io::{self, Write as _};
@@ -9,7 +10,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 /// Adds the key on standard input to the account's authorized keys once.
-const INSTALL_KEY: &str = include_str!("scripts/install-key.sh");
+const INSTALL_KEY: Script = km_platform::script!("install-key.sh");
 
 /// Whether one of our scripts came to its end. A server that runs something else
 /// can end without an error, but does not print this.
@@ -121,6 +122,8 @@ pub(crate) fn effective_settings(arguments: Vec<OsString>) -> Result<String, Str
         .arg("-G")
         .args(arguments)
         .stdin(Stdio::null())
+        .logged()
+        .discovery()
         .output()
         .map_err(|error| SessionError::Start(error).to_string())?;
     if !output.status.success() {
@@ -483,7 +486,7 @@ mod tests {
         std::fs::write(&file, "ssh-ed25519 AAAA no-line-break").unwrap();
         for _ in 0..2 {
             let mut child = Command::new("sh")
-                .args(["-c", INSTALL_KEY])
+                .args(["-c", INSTALL_KEY.text])
                 .env("HOME", &home)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())

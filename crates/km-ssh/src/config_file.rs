@@ -1,5 +1,6 @@
 //! Saves configuration files, always after making a backup.
 
+use km_platform::command::Logged as _;
 use km_platform::fs::{Existing, WriteError, create_private_dir, private_temp_dir, write_private};
 use km_platform::tools::background_command;
 use std::io;
@@ -264,6 +265,8 @@ pub fn check(text: &str) -> Result<bool, ConfigError> {
         .arg(&file)
         .args(["--", "keymanager-check.invalid"])
         .stdin(Stdio::null())
+        .logged()
+        .discovery()
         .output();
     match output {
         Err(_) => Ok(false),

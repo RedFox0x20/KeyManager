@@ -4,6 +4,11 @@
 //! signatures, host keys, installing and replacing keys on servers, and the devices
 //! of a Tailscale network.
 #![deny(missing_docs)]
+// Programs that tests start belong in no log. The code itself is checked without `test`.
+#![cfg_attr(
+    test,
+    allow(clippy::disallowed_methods, reason = "only tests are exempt")
+)]
 
 pub mod access;
 pub mod agent_client;

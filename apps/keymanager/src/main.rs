@@ -2,6 +2,11 @@
 
 // These end the program if nobody reads the output. `messages` has functions for it.
 #![warn(clippy::print_stderr, clippy::print_stdout)]
+// Programs that tests start belong in no log. The code itself is checked without `test`.
+#![cfg_attr(
+    test,
+    allow(clippy::disallowed_methods, reason = "only tests are exempt")
+)]
 
 mod activity;
 mod agent_keys;

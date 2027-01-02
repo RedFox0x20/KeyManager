@@ -1,6 +1,11 @@
 //! Lists and sets up the devices of a Tailscale network, which a script stands
 //! in for.
 #![cfg(unix)]
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 

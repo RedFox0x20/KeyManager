@@ -7,6 +7,7 @@
 
 use crate::rotation::accepted_key;
 use crate::session::{Accepted, Asking, Client, Outcome, SessionError, TestReport};
+use km_platform::command::{Input, Logged as _, Purpose, Script};
 use km_platform::fs::private_temp_dir;
 use km_platform::tools::background_command;
 use std::ffi::OsString;
@@ -124,6 +125,7 @@ fn attempt(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
+        .logged()
         .spawn()?;
     let Some(stderr) = child.stderr.take() else {
         return Err(io::Error::other("ssh has no error output"));
@@ -359,7 +361,24 @@ impl Login {
     ///
     /// # Errors
     /// Fails without starting anything when the key may run only one command.
-    pub(crate) fn run(&self, script: &str, input: &str) -> Result<Finished, SessionError> {
+    pub(crate) fn run(&self, script: Script, input: &str) -> Result<Finished, SessionError> {
+        self.run_for(Purpose::Action, script, input)
+    }
+
+    /// Like [`Self::run`], for a script that changes nothing on the server.
+    ///
+    /// # Errors
+    /// As for [`Self::run`].
+    pub(crate) fn look(&self, script: Script, input: &str) -> Result<Finished, SessionError> {
+        self.run_for(Purpose::Discovery, script, input)
+    }
+
+    fn run_for(
+        &self,
+        purpose: Purpose,
+        script: Script,
+        input: &str,
+    ) -> Result<Finished, SessionError> {
         if self.commands == Commands::Forced {
             return Err(SessionError::ForcedCommand);
         }
@@ -371,15 +390,17 @@ impl Login {
         };
         let mut child = command
             .args(&self.arguments)
-            .arg(run_from_input(script.len()))
-            .stdin(Stdio::piped())
+            .arg(run_from_input(script.text.len()))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .logged()
+            .purpose(purpose)
+            .input(Input::script(script, input.as_bytes()))
             .spawn()?;
         if let Some(mut stdin) = child.stdin.take() {
             // If ssh has already failed, its exit status says so.
             let _ = stdin
-                .write_all(script.as_bytes())
+                .write_all(script.text.as_bytes())
                 .and_then(|()| stdin.write_all(input.as_bytes()));
         }
         let output = child.wait_with_output()?;

@@ -2,6 +2,7 @@
 //!
 //! Nothing is changed before the caller has seen the [`Change`]s.
 
+use km_platform::command::Logged as _;
 use km_platform::fs::{
     Access, Existing, Staged, WriteError, create_private_dir, is_same_file, private_temp_dir,
 };
@@ -256,7 +257,8 @@ impl Git {
             // Otherwise the repository in the current directory counts too.
             command.args(["--global", "--includes"]);
         }
-        answer(&command.args(arguments).output().map_err(GitError::Start)?)
+        let command = command.args(arguments).logged().discovery();
+        answer(&command.output().map_err(GitError::Start)?)
     }
 
     /// Describes how git signs now.
@@ -291,7 +293,8 @@ impl Git {
     fn work_tree(&self, scope: &Scope) -> Result<Option<PathBuf>, GitError> {
         let mut command = self.command(scope);
         command.args(["rev-parse", "--show-toplevel"]);
-        let output = command.output().map_err(GitError::Start)?;
+        let output = command.logged().discovery().output();
+        let output = output.map_err(GitError::Start)?;
         let path = String::from_utf8_lossy(&output.stdout);
         let path = path.trim_end_matches(['\r', '\n']);
         Ok((output.status.success() && !path.is_empty()).then(|| PathBuf::from(path)))
@@ -303,7 +306,8 @@ impl Git {
             return Ok(());
         }
         let mut command = self.command(scope);
-        let output = command.args(["rev-parse", "--git-dir"]).output();
+        command.args(["rev-parse", "--git-dir"]);
+        let output = command.logged().discovery().output();
         let output = output.map_err(GitError::Start)?;
         if output.status.success() {
             Ok(())
@@ -501,7 +505,8 @@ impl Git {
         let get = |arguments: &[&str]| -> Result<Option<String>, GitError> {
             let mut command = self.command(scope);
             command.args(["config", place(scope)]).args(arguments);
-            answer(&command.output().map_err(GitError::Start)?)
+            let output = command.logged().discovery().output();
+            answer(&output.map_err(GitError::Start)?)
         };
         let mut plan = Plan::default();
         let mut remove = |name, is_ours: &dyn Fn(&str) -> bool| -> Result<(), GitError> {
@@ -539,6 +544,8 @@ impl Git {
                 let output = self
                     .command(scope)
                     .args(["rev-parse", "--git-path", "config"])
+                    .logged()
+                    .discovery()
                     .output()
                     .map_err(GitError::Start)?;
                 if !output.status.success() {
@@ -583,7 +590,7 @@ impl Git {
                 Some(new) => command.args(["--replace-all", change.name, new]),
                 None => command.args(["--unset-all", change.name]),
             };
-            let output = command.output().map_err(GitError::Start)?;
+            let output = command.logged().output().map_err(GitError::Start)?;
             // Documented: there was nothing to remove.
             let is_gone = change.new.is_none() && output.status.code() == Some(5);
             if !output.status.success() && !is_gone {
@@ -625,6 +632,7 @@ impl Git {
                 // Keeps what is made here out of the repository.
                 .env("GIT_OBJECT_DIRECTORY", directory.path())
                 .args(arguments)
+                .logged()
                 .output()
                 .map_err(GitError::Start)?;
             if output.status.success() {

@@ -6,15 +6,16 @@
 use crate::login::Login;
 use crate::rotation::{Rotation, RotationError};
 use crate::session::is_complete;
+use km_platform::command::Script;
 
 /// Printed by our scripts. Without it, the server ran something else.
 const MARK: &str = "keymanager-";
 
 /// Prints the lines of two keys, whose encoded forms are on standard input.
-const READ_LINES: &str = include_str!("scripts/read-lines.sh");
+const READ_LINES: Script = km_platform::script!("read-lines.sh");
 
 /// Adds each line on standard input to the list, unless it is there already.
-const ADD_LINES: &str = include_str!("scripts/add-lines.sh");
+const ADD_LINES: Script = km_platform::script!("add-lines.sh");
 
 /// Exit code of the scripts when they cannot use the list.
 const UNUSABLE_LIST: i32 = 5;
@@ -170,7 +171,7 @@ fn check_run(code: Option<i32>, output: &str) -> Result<(), RotationError> {
 pub fn read(login: &Login, rotation: &Rotation) -> Result<Restrictions, RotationError> {
     let (old, new) = (&rotation.old_public_key, &rotation.new_public_key);
     let input = format!("{}\n{}\n", blob(old), blob(new));
-    let result = login.run(READ_LINES, &input)?;
+    let result = login.look(READ_LINES, &input)?;
     check_run(result.code, &result.output)?;
     parse(&result.output, rotation)
 }
@@ -311,19 +312,19 @@ mod tests {
         let before = format!("ssh-x OTHER\n{options} ssh-ed25519 AAAA me");
         std::fs::write(&list, &before).unwrap();
 
-        let (code, output) = run(home.path(), READ_LINES, "AAAA\nBBBB\n");
+        let (code, output) = run(home.path(), READ_LINES.text, "AAAA\nBBBB\n");
         check_run(code, &output).unwrap();
         let found = parse(&output, &rotation()).unwrap();
         assert_eq!(found.old, [options]);
         let lines = found.lines_for("ssh-x BBBB next");
         for _ in 0..2 {
-            let (code, output) = run(home.path(), ADD_LINES, &format!("{}\n", lines[0]));
+            let (code, output) = run(home.path(), ADD_LINES.text, &format!("{}\n", lines[0]));
             check_run(code, &output).unwrap();
             let after = std::fs::read_to_string(&list).unwrap();
             assert_eq!(after, format!("{before}\n{options} ssh-x BBBB next\n"));
         }
         // A line that was cut off on the way is not used.
-        run(home.path(), ADD_LINES, "command=\"x");
+        run(home.path(), ADD_LINES.text, "command=\"x");
         let after = std::fs::read_to_string(&list).unwrap();
         assert!(!after.contains("command=\"x"));
     }

@@ -1,3 +1,9 @@
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
+
 use crate::authority::{Authority, now};
 use km_testkit::have_recent_tools;
 use km_x509::tls::{CheckError, Options, Report, Start, Target, check};

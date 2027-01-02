@@ -5,6 +5,7 @@ use km_agent::client::{Client, ClientError};
 use km_agent::devices;
 use km_agent::server::Offer;
 use km_core::settings::{Agent as AgentSettings, Settings};
+use km_platform::command::Logged as _;
 use km_platform::paths::Paths;
 use km_platform::tools::{background_command, find_program};
 use km_ssh::authority::certificate_for;
@@ -90,7 +91,7 @@ fn spawn(paths: &Paths, messages: &File) -> Result<Child> {
     if cfg!(unix) && !paths.is_relocated() {
         command.current_dir("/");
     }
-    command.spawn().context("cannot start the agent")
+    command.logged().spawn().context("cannot start the agent")
 }
 
 /// Starts the agent as a program of its own, unless it is running already.

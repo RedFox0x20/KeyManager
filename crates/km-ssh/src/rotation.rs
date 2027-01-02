@@ -15,6 +15,7 @@ use crate::session::{
 };
 use crate::store::{KeyEntry, StoreError, check_existing_name};
 use km_core::stored::{self, StoredError};
+use km_platform::command::{Logged as _, Script};
 use km_platform::fs::{Existing, WriteError, create_private_dir, private_temp_dir, write_private};
 use km_platform::tools::background_command;
 use serde::de::Error as _;
@@ -40,7 +41,7 @@ const NEW_KEY_MISSING: i32 = 3;
 const OLD_KEY_IS_AUTHORITY: i32 = 6;
 /// Removes the key on the first line of standard input from the account's
 /// authorized keys, if the one on the second line is there.
-const REMOVE_KEY: &str = include_str!("scripts/remove-key.sh");
+const REMOVE_KEY: Script = km_platform::script!("remove-key.sh");
 
 /// A step of a rotation failed.
 #[derive(Debug, thiserror::Error)]
@@ -506,6 +507,7 @@ impl PrivateAgent {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .logged()
             .spawn()
             .map_err(failed)?;
         // From here on, dropping the value ends the process.
@@ -1120,7 +1122,7 @@ mod tests {
     #[cfg(unix)]
     fn remove(home: &Path, input: &str) -> Option<i32> {
         let mut child = Command::new("sh")
-            .args(["-c", REMOVE_KEY])
+            .args(["-c", REMOVE_KEY.text])
             .env("HOME", home)
             .env("LC_ALL", "C.UTF-8")
             .stdin(Stdio::piped())
