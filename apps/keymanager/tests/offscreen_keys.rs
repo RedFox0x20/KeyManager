@@ -201,9 +201,11 @@ fn message_opens_in_the_window_without_the_passphrase_that_the_agent_knows() {
     home.run("agent start");
     let _agent = Agent(&home);
     let text = format!("type:{sealed}");
-    let open = ["click:Encrypted text or file", &text, "click:Decrypt"];
+    let field = "click:Encrypted text or file";
+    // First the tab, and at the end the button.
+    let open = ["click:Decrypt", field, &text, "click:Decrypt"];
     // Without the agent, the passphrase has to be typed.
-    let asks = [&open[..2], &["click:Password of Me"]].concat();
+    let asks = [&open[..3], &["click:Password of Me"]].concat();
     home.click("Encrypt & decrypt", &asks);
     home.run(&format!("agent add --pgp Me --approval always {pw}"));
     // The button is there once the message is open.
@@ -295,6 +297,7 @@ fn gnupg_signs_and_decrypts_for_the_window() {
     home.click("Sign & verify", &steps);
     let text = format!("type:{sealed}");
     let steps = [
+        "click:Decrypt",
         "click:Encrypted text or file",
         &text,
         passphrase,

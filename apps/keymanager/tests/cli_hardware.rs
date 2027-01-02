@@ -459,6 +459,7 @@ fn the_window_opens_a_message_with_the_card() {
     let message = format!("type:{}", String::from_utf8(armored).unwrap());
     home.window(&[
         "click:Encrypt & decrypt",
+        "click:Decrypt",
         "click:Encrypted text or file",
         &message,
         "click:Look for the card",
