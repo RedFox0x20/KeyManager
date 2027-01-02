@@ -271,6 +271,9 @@ Copied secrets must disappear. Public keys may stay.
 5. Copy the password again, close the window at once, and choose *Close anyway*. Paste: nothing
    appears.
 6. Copy a public key on the page *SSH keys*. After two minutes, it is still there.
+7. Copy a password in your password manager, and paste it into the password field of *New key*. Mark
+   the field and press Ctrl+C: the clipboard stays as it was.
+8. Mark a fingerprint on the page *SSH keys* and copy it. Paste it into another program.
 
 ## Window
 
@@ -321,6 +324,13 @@ Copied secrets must disappear. Public keys may stay.
 6. In *Settings*, set *Text size* to the largest value. All pages and the questions of the agent still
    show all of their text.
 7. Set the text size back, and set the scaling of your system to 200 %. The same holds.
+
+### Activity and links
+
+1. The page *Activity* has entries for what you did in the steps above, and for the commands that were
+   started for it, such as `git commit`. *Discovery* also shows what was only looked up. No entry has a
+   password.
+2. Click *GitHub* and *MIT License* at the bottom of the window. Your browser opens both pages.
 
 ## Backup and a second computer
 
