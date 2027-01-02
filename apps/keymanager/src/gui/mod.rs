@@ -1,11 +1,20 @@
 //! The graphical interface.
 
+mod about;
+mod accessible;
+mod advisory;
 mod app;
 mod browser;
 mod card_pin;
+mod clipboard;
 mod commands;
 mod detect;
+mod dialogs;
 mod dropped;
+mod facts;
+mod file_field;
+#[cfg(unix)]
+mod handoff;
 mod logo;
 mod notice;
 #[cfg(feature = "offscreen")]
@@ -13,11 +22,13 @@ pub mod offscreen;
 mod pages;
 mod palette;
 pub mod prompt;
+mod questions;
 mod theme;
 mod widgets;
 mod worker;
 
 use anyhow::{Result, anyhow, bail};
+use clipboard::Clipboard;
 use km_core::settings::Settings;
 use km_platform::paths::Paths;
 
@@ -51,7 +62,11 @@ pub fn run(paths: Paths) -> Result<()> {
         Box::new(move |cc| {
             let page = cc.storage.and_then(app::restore_page);
             theme::install_fonts(&cc.egui_ctx);
-            Ok(Box::new(app::App::new(paths, settings, problem, page)))
+            let mut app = app::App::new(paths, settings, problem, page);
+            // Only here, so that tests and pictures never reach what the user copied.
+            app.use_clipboard(Clipboard::of_desktop(&cc.egui_ctx));
+            app.include_hosts();
+            Ok(Box::new(app))
         }),
     )
     // The error is not `Send`, which `anyhow` needs.
@@ -67,7 +82,25 @@ pub fn can_open_window() -> bool {
 }
 
 fn has_display() -> bool {
-    ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+    is_any_set(&["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"])
+}
+
+/// Whether files can be dropped on the window. The library for windows has no support
+/// for that on Wayland, which it prefers to X11.
+pub fn takes_dropped_files() -> bool {
+    !cfg!(target_os = "linux") || !is_any_set(&["WAYLAND_DISPLAY", "WAYLAND_SOCKET"])
+}
+
+/// What an empty field for a file says.
+pub fn file_hint() -> &'static str {
+    if takes_dropped_files() {
+        "Type a path, or drop a file here"
+    } else {
+        "Type a path, or choose a file"
+    }
+}
+
+fn is_any_set(names: &[&str]) -> bool {
+    let mut values = names.iter().filter_map(std::env::var_os);
+    values.any(|value| !value.is_empty())
 }

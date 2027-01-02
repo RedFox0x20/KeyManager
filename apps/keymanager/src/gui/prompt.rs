@@ -46,9 +46,9 @@ pub struct Dialog {
 }
 
 /// What the user decided.
-enum Decision {
+pub enum Reply {
     Refused,
-    Allowed(Option<SecretString>),
+    Answered(Answer),
 }
 
 /// The kind of question, coloured to be recognised at first glance.
@@ -134,7 +134,7 @@ fn is_window_entered(input: &egui::InputState) -> bool {
 }
 
 /// Asks for a passphrase or PIN.
-fn ask_secret(ui: &mut Ui, input: &mut SecretInput, words: &Wording) -> Option<Decision> {
+fn ask_secret(ui: &mut Ui, input: &mut SecretInput, words: &Wording) -> Option<Reply> {
     introduction(ui, words);
     ui.add_space(4.0);
     if let Some(mistake) = words.mistake {
@@ -161,14 +161,14 @@ fn ask_secret(ui: &mut Ui, input: &mut SecretInput, words: &Wording) -> Option<D
     let ready = !input.is_empty();
     let (cancel, go_on) = buttons(ui, &words.button, ready);
     if cancel || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        Some(Decision::Refused)
+        Some(Reply::Refused)
     } else {
-        ((go_on || entered) && ready).then(|| Decision::Allowed(Some(input.take())))
+        ((go_on || entered) && ready).then(|| Reply::Answered(Answer(Some(input.take()))))
     }
 }
 
 /// Asks whether a key may be used.
-fn ask_approval(ui: &mut Ui, words: &Wording) -> Option<Decision> {
+fn ask_approval(ui: &mut Ui, words: &Wording) -> Option<Reply> {
     introduction(ui, words);
     if let Some(note) = words.note {
         ui.label(RichText::new(note).weak());
@@ -178,24 +178,22 @@ fn ask_approval(ui: &mut Ui, words: &Wording) -> Option<Decision> {
         // No key press answers, since the window may appear while the user is
         // typing.
         if ui.button("Refuse").clicked() {
-            Some(Decision::Refused)
+            Some(Reply::Refused)
         } else {
-            primary_button(ui, &words.button, true).then_some(Decision::Allowed(None))
+            primary_button(ui, &words.button, true).then_some(Reply::Answered(Answer(None)))
         }
     })
     .inner
 }
 
 /// Tells the user to touch a device.
-fn ask_touch(ui: &mut Ui, words: &Wording) -> Option<Decision> {
+fn ask_touch(ui: &mut Ui, words: &Wording) -> Option<Reply> {
     introduction(ui, words);
     if let Some(note) = words.note {
         ui.label(RichText::new(note).weak());
     }
     ui.add_space(8.0);
-    ui.button(&words.button)
-        .clicked()
-        .then_some(Decision::Refused)
+    ui.button(&words.button).clicked().then_some(Reply::Refused)
 }
 
 impl Dialog {
@@ -238,7 +236,7 @@ impl Dialog {
     }
 
     /// Fills the window. Returns the decision and the height of the contents.
-    fn contents(&mut self, ui: &mut Ui) -> (Option<Decision>, f32) {
+    fn contents(&mut self, ui: &mut Ui) -> (Option<Reply>, f32) {
         if let Some(appearance) = self.appearance.take() {
             theme::apply(ui.ctx(), &appearance);
         }
@@ -246,18 +244,24 @@ impl Dialog {
         let panel = egui::CentralPanel::default().frame(frame);
         // Scrolls only on a screen that is smaller than the window should be.
         let area = ScrollArea::vertical().auto_shrink(false);
-        let output = panel.show(ui, |ui| area.show(ui, |ui| self.question(ui)));
+        let output = panel.show(ui, |ui| area.show(ui, |ui| self.ask(ui)));
         (output.inner.inner, output.inner.content_size.y)
     }
 
-    fn question(&mut self, ui: &mut Ui) -> Option<Decision> {
+    /// Shows the question as a part of something else, and returns the answer once the
+    /// user gives it.
+    pub fn ask(&mut self, ui: &mut Ui) -> Option<Reply> {
         let words = self.prompt.wording();
         match &self.prompt {
-            Prompt::Approve(_) => ask_approval(ui, &words),
+            Prompt::Approve(_) | Prompt::ServerKey(_) | Prompt::Commands(_) => {
+                ask_approval(ui, &words)
+            }
             Prompt::Touch(_) | Prompt::TouchCard(_) => ask_touch(ui, &words),
             Prompt::Passphrase(_)
             | Prompt::CardPin { .. }
             | Prompt::Unlock { .. }
+            | Prompt::LoginTest(_)
+            | Prompt::Server(_)
             | Prompt::Pin(_) => ask_secret(ui, &mut self.passphrase, &words),
         }
     }
@@ -285,14 +289,14 @@ impl eframe::App for Window {
         let left = self.deadline.saturating_duration_since(Instant::now());
         ui.ctx().request_repaint_after(left);
         let decision = if left.is_zero() {
-            Some(Decision::Refused)
+            Some(Reply::Refused)
         } else {
             self.dialog.contents(ui).0
         };
         let Some(decision) = decision else { return };
-        if let Decision::Allowed(secret) = decision {
+        if let Reply::Answered(answer) = decision {
             // Fails only when the window is closing already.
-            let _ = self.answer.send(Answer(secret));
+            let _ = self.answer.send(answer);
         }
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -373,7 +377,7 @@ mod tests {
         Prompt::Approve(request(key))
     }
 
-    fn prompts() -> [Prompt; 8] {
+    fn prompts() -> [Prompt; 12] {
         let question = "Confirm user presence for key ED25519-SK SHA256:".to_owned();
         let key = "somebody@example.org".to_owned();
         let card = CardPin {
@@ -406,6 +410,22 @@ mod tests {
                 request: request("somebody@example.org"),
                 wrong: true,
             },
+            Prompt::LoginTest(crate::prompt::LoginTest {
+                host: key.clone(),
+                file: key.clone(),
+                wrong: true,
+                sets_up: false,
+            }),
+            Prompt::ServerKey(crate::prompt::ServerKey {
+                host: "server.example.org (2001:db8::1)".to_owned(),
+                fingerprint: format!("SHA256:{}", "W".repeat(43)),
+                more: "x".repeat(200),
+            }),
+            Prompt::Server(crate::prompt::ServerQuestion {
+                question: "x".repeat(200),
+                again: true,
+            }),
+            Prompt::Commands(key.clone()),
             Prompt::Pin(question.clone()),
             Prompt::Touch(question),
         ]

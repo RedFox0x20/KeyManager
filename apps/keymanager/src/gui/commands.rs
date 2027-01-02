@@ -37,6 +37,7 @@ pub enum Intent {
     EncryptForAge,
     DecryptAge,
     ImportAgeKey,
+    AgeKeys,
     SignMinisign,
     VerifyMinisign,
     ImportMinisignKey,
@@ -82,6 +83,7 @@ impl Intent {
         Self::EncryptForAge,
         Self::DecryptAge,
         Self::ImportAgeKey,
+        Self::AgeKeys,
         Self::SignMinisign,
         Self::VerifyMinisign,
         Self::ImportMinisignKey,
@@ -127,6 +129,7 @@ impl Intent {
             Self::EncryptForAge => "Encrypt with age",
             Self::DecryptAge => "Decrypt an age file",
             Self::ImportAgeKey => "Import a key for age",
+            Self::AgeKeys => "Show the keys for age",
             Self::SignMinisign => "Sign a file with minisign",
             Self::VerifyMinisign => "Verify a minisign signature",
             Self::ImportMinisignKey => "Import a key for minisign",
@@ -185,7 +188,12 @@ impl Intent {
             }
             Self::NewPgpKey | Self::ImportPgpKey => Page::OpenPgp,
             Self::Sign | Self::Verify => Page::Signing,
-            Self::Encrypt | Self::Decrypt => Page::Encryption,
+            Self::Encrypt
+            | Self::Decrypt
+            | Self::EncryptForAge
+            | Self::DecryptAge
+            | Self::ImportAgeKey
+            | Self::AgeKeys => Page::Encryption,
             Self::NewCertificate
             | Self::NewAuthority
             | Self::OrderCertificate
@@ -193,10 +201,7 @@ impl Intent {
             | Self::ImportCertificate => Page::Certificates,
             Self::OpenPkcs12 | Self::SmimeCreate | Self::SmimeOpen | Self::Timestamp => Page::Smime,
             Self::CheckServer => Page::Tls,
-            Self::EncryptForAge
-            | Self::DecryptAge
-            | Self::ImportAgeKey
-            | Self::SignMinisign
+            Self::SignMinisign
             | Self::VerifyMinisign
             | Self::ImportMinisignKey
             | Self::SignRelease

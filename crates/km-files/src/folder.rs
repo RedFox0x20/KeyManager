@@ -7,14 +7,16 @@
 use crate::age::{Audience, Opener, Sealed, encrypt_with};
 use crate::error::{Error, at};
 use crate::progress::{Progress, copy};
-use km_platform::fs::{Existing, WriteError};
+use km_platform::fs::{Existing, TEMPORARY, WriteError, private_temp_dir_in};
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
-use tar::{Archive, Builder, EntryType, Header};
+use tar::{Archive, Builder, EntryType, Header, PaxExtensions};
 
+/// Bytes in a header about the whole archive. Git needs 52.
+const MAX_GLOBAL_HEADER: u64 = 64 * 1024;
 /// Folders within folders, more than any sensible archive has.
 const MAX_DEPTH: usize = 200;
 
@@ -188,6 +190,44 @@ pub fn pack(folder: &Path, output: impl Write, progress: &Progress) -> Result<()
         .map_err(Error::Output)
 }
 
+const SPARSE_REASON: &str = "files that are stored with holes are not supported";
+
+/// Reads a header about the whole archive, as `git archive` writes it to name the
+/// commit. Some programs would take names or sizes from there and so see other
+/// files than we do.
+fn check_global_header(path: &Path, header: impl Read) -> Result<(), Error> {
+    let refused = || refuse(path, "a setting for all files is not supported");
+    let mut data = Vec::new();
+    header
+        .take(MAX_GLOBAL_HEADER + 1)
+        .read_to_end(&mut data)
+        .map_err(Error::Archive)?;
+    if u64::try_from(data.len()).map_or(true, |size| size > MAX_GLOBAL_HEADER) {
+        return Err(refused());
+    }
+    for setting in PaxExtensions::new(&data) {
+        let key = setting.map_err(Error::Archive)?.key_bytes().to_vec();
+        if matches!(&key[..], b"path" | b"linkpath" | b"size" | b"hdrcharset") || is_sparse(&key) {
+            return Err(refused());
+        }
+    }
+    Ok(())
+}
+
+/// Whether a setting of a file says that its data has a list of holes in front.
+fn is_sparse(key: &[u8]) -> bool {
+    key.starts_with(b"GNU.sparse.")
+}
+
+/// Creates a file that only the owner can read, whatever its final permissions are.
+fn create_file(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
 /// Files that were unpacked into a private folder.
 struct Staging {
     folder: tempfile::TempDir,
@@ -198,9 +238,23 @@ struct Staging {
 impl Staging {
     fn add(&mut self, entry: &mut tar::Entry<'_, impl Read>) -> Result<(), Error> {
         let path = entry.path().map_err(Error::Archive)?.into_owned();
+        let kind = entry.header().entry_type();
+        if kind.is_pax_global_extensions() {
+            return check_global_header(&path, entry);
+        }
         let names =
             names(&path).ok_or_else(|| refuse(&path, "this name leads out of the folder"))?;
-        let kind = entry.header().entry_type();
+        // A few bytes could claim a file that fills the disk. There is an old and a
+        // new way to write this.
+        let settings = entry.pax_extensions().map_err(Error::Archive)?;
+        let has_holes = settings
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .any(|setting| is_sparse(setting.key_bytes()));
+        if has_holes || kind.is_gnu_sparse() {
+            return Err(refuse(&path, SPARSE_REASON));
+        }
         let Some((_, parents)) = names.split_last() else {
             // The folder itself, as in archives of `tar -c .`
             return if kind.is_dir() {
@@ -217,8 +271,8 @@ impl Staging {
         if kind.is_dir() {
             fs::create_dir_all(&target).map_err(at(&target))?;
             restrict(&target, mode | 0o700)
-        } else if kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse() {
-            let mut file = File::create_new(&target).map_err(|error| {
+        } else if kind.is_file() || kind.is_contiguous() {
+            let mut file = create_file(&target).map_err(|error| {
                 if error.kind() == io::ErrorKind::AlreadyExists {
                     refuse(&path, "this name occurs twice")
                 } else {
@@ -330,10 +384,7 @@ fn place(from: &Path, to: &Path, existing: Existing, act: bool) -> Result<(), Er
 /// not stay in `target` or is neither file, folder nor link, or when something
 /// exists already.
 pub fn unpack(input: impl Read, target: &Path, existing: Existing) -> Result<Vec<PathBuf>, Error> {
-    let folder = tempfile::Builder::new()
-        .prefix(".keymanager-")
-        .tempdir_in(target)
-        .map_err(at(target))?;
+    let folder = private_temp_dir_in(target, TEMPORARY).map_err(at(target))?;
     let mut staging = Staging {
         folder,
         links: Vec::new(),
@@ -526,6 +577,137 @@ mod tests {
             assert!(is_empty(&target), "{name} {kind:?} {link}");
             assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1, "{name}");
         }
+    }
+
+    /// An archive with one file that has these settings in front, of this kind.
+    fn with_settings(kind: EntryType, settings: &[(&str, &str)]) -> Vec<u8> {
+        let mut records = Vec::new();
+        for (key, value) in settings {
+            let rest = format!(" {key}={value}\n");
+            let mut length = rest.len();
+            while length != rest.len() + length.to_string().len() {
+                length = rest.len() + length.to_string().len();
+            }
+            records.extend_from_slice(format!("{length}{rest}").as_bytes());
+        }
+        let mut archive = Builder::new(Vec::new());
+        for (name, kind, data) in [
+            ("settings", kind, &records[..]),
+            ("photos/file", EntryType::Regular, b"data"),
+        ] {
+            let mut header = Header::new_ustar();
+            header.set_path(name).unwrap();
+            header.set_entry_type(kind);
+            header.set_mode(0o600);
+            header.set_size(data.len() as u64);
+            header.set_cksum();
+            archive.append(&header, data).unwrap();
+        }
+        archive.into_inner().unwrap()
+    }
+
+    #[test]
+    fn files_with_holes_are_refused_without_creating_them() {
+        let target = tempfile::tempdir().unwrap();
+        // The old way: a header that claims 2 GiB, with nothing behind it.
+        let mut header = Header::new_gnu();
+        header.set_path("photos/huge").unwrap();
+        header.set_entry_type(EntryType::GNUSparse);
+        header.set_mode(0o600);
+        header.set_size(0);
+        let gnu = header.as_gnu_mut().unwrap();
+        gnu.sparse[0].offset.copy_from_slice(b"20000000000\0");
+        gnu.sparse[0].numbytes.copy_from_slice(b"00000000000\0");
+        gnu.realsize.copy_from_slice(b"20000000000\0");
+        header.set_cksum();
+        let mut archive = Builder::new(Vec::new());
+        archive.append(&header, io::empty()).unwrap();
+        let old = archive.into_inner().unwrap();
+        // The new way, where a program that knows nothing of it writes the list of
+        // holes into the file.
+        let new = with_settings(
+            EntryType::XHeader,
+            &[("GNU.sparse.major", "1"), ("GNU.sparse.realsize", "9999")],
+        );
+        for archive in [old, new] {
+            let start = std::time::Instant::now();
+            let error = unpack(&archive[..], target.path(), Existing::Keep).unwrap_err();
+            assert!(error.to_string().contains("holes"), "{error}");
+            assert!(is_empty(target.path()));
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+    }
+
+    #[test]
+    fn header_about_the_whole_archive_must_not_change_files() {
+        let target = tempfile::tempdir().unwrap();
+        let global = |settings: &[_]| with_settings(EntryType::XGlobalHeader, settings);
+        let long = "x".repeat(70_000);
+        for (setting, value) in [
+            ("path", "photos/other"),
+            ("linkpath", "/etc/passwd"),
+            ("size", "0"),
+            ("GNU.sparse.major", "1"),
+            ("comment", &long),
+        ] {
+            let archive = global(&[("comment", "harmless"), (setting, value)]);
+            let result = unpack(&archive[..], target.path(), Existing::Keep);
+            assert!(result.is_err(), "{setting}");
+            assert!(is_empty(target.path()), "{setting}");
+        }
+        let archive = global(&[("comment", "0123456789012345678901234567890123456789")]);
+        unpack(&archive[..], target.path(), Existing::Keep).unwrap();
+        assert_eq!(
+            fs::read(target.path().join("photos/file")).unwrap(),
+            b"data"
+        );
+        assert!(!target.path().join("settings").exists());
+    }
+
+    /// Others may be able to open the folder that the user chose.
+    #[cfg(unix)]
+    #[test]
+    fn nobody_else_can_look_at_files_while_they_are_unpacked() {
+        use std::os::unix::fs::PermissionsExt;
+        /// Looks at what exists so far whenever more of the archive is read.
+        struct Watcher<'a> {
+            archive: &'a [u8],
+            target: &'a Path,
+            seen: usize,
+        }
+        impl Read for Watcher<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                for item in walk(self.target).unwrap() {
+                    let mode = item.metadata.permissions().mode();
+                    let is_growing = item.path.ends_with("open") && item.metadata.len() < 300_000;
+                    if item.path.components().count() == 1 || is_growing {
+                        assert_eq!(mode & 0o077, 0, "{}", item.path.display());
+                        self.seen += 1;
+                    }
+                }
+                let size = buffer.len().min(1000);
+                self.archive.read(&mut buffer[..size])
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("photos");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("open"), vec![1; 300_000]).unwrap();
+        fs::set_permissions(folder.join("open"), PermissionsExt::from_mode(0o755)).unwrap();
+        let archive = packed(&folder);
+        let target = tempfile::tempdir().unwrap();
+        fs::set_permissions(target.path(), PermissionsExt::from_mode(0o755)).unwrap();
+        let mut input = Watcher {
+            archive: &archive,
+            target: target.path(),
+            seen: 0,
+        };
+        unpack(&mut input, target.path(), Existing::Keep).unwrap();
+        assert!(input.seen > 100, "{}", input.seen);
+        assert_eq!(
+            mode(&fs::metadata(target.path().join("photos/open")).unwrap()),
+            0o755
+        );
     }
 
     #[cfg(unix)]

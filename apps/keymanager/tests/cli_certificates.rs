@@ -1,10 +1,15 @@
 //! Signs, encrypts and checks with certificates that OpenSSL issued, through
 //! the command line only.
 #![cfg(unix)]
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
-use km_testkit::{Sandbox, have_recent_tools, have_tools};
+use km_testkit::{Sandbox, have_recent_tools, have_tools, isolated, run_in_terminal};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -63,20 +68,14 @@ impl Home {
              -passout pass:exchange -out {name}.p12"
         ));
         self.ok(&format!(
-            "smime import {name}.p12 --name {name} --password-file exchange --passphrase-file pw"
+            "smime import {name} {name}.p12 --password-file exchange --passphrase-file pw"
         ));
     }
 
     fn command(&self, arguments: &str) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_keymanager"));
+        let mut command = isolated(env!("CARGO_BIN_EXE_keymanager"), self.0.path());
         command
             .args(arguments.split_whitespace())
-            .current_dir(self.0.path())
-            .env("KEYMANAGER_HOME", self.0.path())
-            .env("HOME", self.0.path())
-            .env("KEYMANAGER_NO_WINDOW", "1")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
             .stdin(Stdio::null());
         command
     }
@@ -123,15 +122,15 @@ fn signatures_are_made_and_judged_with_different_exit_codes() {
     }
     other.fails(4, "smime verify letter.p7s");
     other.ok("smime verify letter.p7s --ca root.pem");
-    let refused = other.fails(1, "--batch smime trust root.pem");
+    let refused = other.fails(1, "--batch cert trust root.pem");
     assert!(refused.contains("--yes"), "{refused}");
-    let fingerprint = other.ok("--yes smime trust root.pem");
+    let fingerprint = other.ok("--yes cert trust root.pem");
     let result = other.ok("--json smime verify letter.p7s letter");
     let result: Value = serde_json::from_str(&result).unwrap();
-    assert_eq!(result["data"]["outcome"], "trusted");
+    assert_eq!(result["data"]["outcome"], "valid");
     assert_eq!(result["data"]["signatures"][0]["signer"], "alice");
-    assert!(other.ok("smime trusted").contains(fingerprint.trim()));
-    other.ok(&format!("smime distrust {}", &fingerprint[..16]));
+    assert!(other.ok("cert trusted").contains(fingerprint.trim()));
+    other.ok(&format!("cert distrust {}", &fingerprint[..16]));
     other.fails(4, "smime verify letter.p7s");
 
     other.0.write("letter", "Dear Eve\n");
@@ -190,11 +189,11 @@ fn problems_with_passphrases_have_their_own_exit_code() {
     home.0.write("wrong", "wrong\n");
     home.fails(5, "smime sign letter --passphrase-file wrong");
     home.fails(5, "--batch smime sign letter");
-    let import = "smime import alice.p12 --name again --passphrase-file pw --password-file";
+    let import = "smime import again alice.p12 --passphrase-file pw --password-file";
     home.fails(5, &format!("{import} wrong"));
     home.fails(
         1,
-        "smime import alice.p12 --name alice --passphrase-file pw --password-file exchange",
+        "smime import alice alice.p12 --passphrase-file pw --password-file exchange",
     );
     home.ok(&format!("{import} exchange"));
     home.ok("smime export alice --passphrase-file pw --password-file exchange -o out.p12");
@@ -250,6 +249,45 @@ fn messages_are_encrypted_signed_and_opened_again() {
 }
 
 #[test]
+fn signer_inside_an_encrypted_message_is_checked_with_given_files() {
+    if !have_recent_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.import("bob", "RSA", ENCRYPTION);
+    home.issue("alice", "RSA", SIGNING, "-days 30");
+    home.openssl(
+        "cms -sign -nodetach -binary -in letter -signer alice.pem -inkey alice.key -outform DER \
+         -out signed",
+    );
+    home.openssl("cms -encrypt -binary -in signed -aes256 -outform DER -out sealed.p7m bob.pem");
+    let decrypt = |options: &str| {
+        let output = home.run(&format!(
+            "smime decrypt sealed.p7m --passphrase-file pw -o - {options}"
+        ));
+        assert_eq!(output.stdout, b"Dear Bob\n", "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let messages = decrypt("");
+    assert!(!messages.contains("Valid signature"), "{messages}");
+    let messages = decrypt("--ca root.pem");
+    assert!(messages.contains("Valid signature by alice."), "{messages}");
+    assert!(messages.contains("Authority: Root"), "{messages}");
+    // The certificate is the user's own now, so no authority is needed.
+    home.import("alice", "RSA", SIGNING);
+    home.openssl(
+        "cms -sign -nodetach -binary -in letter -signer alice.pem -inkey alice.key -outform DER \
+         -out signed",
+    );
+    home.openssl("cms -encrypt -binary -in signed -aes256 -outform DER -out sealed.p7m bob.pem");
+    let messages = decrypt("");
+    assert!(
+        messages.contains("This certificate is trusted by you"),
+        "{messages}"
+    );
+}
+
+#[test]
 fn messages_with_triple_des_are_opened_with_a_warning() {
     if !have_tools(&["openssl"]) {
         return;
@@ -263,7 +301,7 @@ fn messages_with_triple_des_are_opened_with_a_warning() {
     let messages = String::from_utf8(output.stderr).unwrap();
     assert!(messages.contains("WARNING: outdated"), "{messages}");
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let what = result["data"]["outdated"][0]["what"].as_str().unwrap();
+    let what = result["data"]["outdated"][0]["problem"].as_str().unwrap();
     assert!(what.contains("3DES"), "{result}");
 }
 
@@ -358,6 +396,11 @@ fn timestamps_are_obtained_and_checked() {
     let messages = String::from_utf8(output.stderr).unwrap();
     assert!(messages.contains(&server), "{messages}");
     home.ok("timestamp verify letter.tsr --ca root.pem");
+    let result = home.ok("--json timestamp verify letter.tsr --ca root.pem");
+    let result: Value = serde_json::from_str(&result).unwrap();
+    let fields = "{authority created emails file fingerprint issuer outcome outdated policy \
+                  revocation serial signer summary trusted trusted_by verified warning}";
+    assert_eq!(km_testkit::json_fields(&result["data"]), fields);
     home.fails(4, "timestamp verify letter.tsr");
     home.trust_in_system();
     let confirmed = home.ok("timestamp verify letter.tsr");
@@ -444,14 +487,38 @@ fn servers_are_checked_against_the_system_or_a_given_authority() {
         let problem = report["problems"][0].as_str().unwrap();
         assert!(problem.contains("cannot check certificates with ML-DSA-65"));
     }
+    let fields = "{address chain[{algorithm expires fingerprint issuer names pem starts \
+                  subject}] cipher days_left key_exchange notes outcome post_quantum problems \
+                  protocol revocation trusted trusted_authority verified}";
+    assert_eq!(km_testkit::json_fields(&report), fields);
     assert_eq!(report["post_quantum"], true);
-    assert_eq!(report["chain"][0]["hosts"][0], "localhost");
+    assert_eq!(report["chain"][0]["names"][0], "localhost");
     home.issue("stranger", "ML-DSA-65", SERVER, "-days 30");
     home.openssl("req -x509 -new -key root.key -subj /CN=Other -days 90 -out other.pem");
     let (code, report) = check("", "other.pem");
     assert_eq!((code, &report["trusted"]), (3, &false.into()), "{report}");
-    assert_eq!(check("--ca root.pem", "other.pem").0, 0);
-    let (code, report) = check("--ca root.pem --warn-days 60", "other.pem");
+    assert_eq!(check("--trust-only root.pem", "other.pem").0, 0);
+    // The certificate of an authority, as many devices have it.
+    std::fs::copy(
+        home.0.path().join("other.pem"),
+        home.0.path().join("server.pem"),
+    )
+    .unwrap();
+    std::fs::copy(
+        home.0.path().join("root.key"),
+        home.0.path().join("server.key"),
+    )
+    .unwrap();
+    let device = start_server(&home);
+    let mut command = home.command(&format!("--json tls check localhost:{}", device.1));
+    command.env("SSL_CERT_FILE", home.0.path().join("root.pem"));
+    let output = command.env_remove("SSL_CERT_DIR").output().unwrap();
+    let problems = String::from_utf8(output.stdout).unwrap();
+    if system_checks {
+        assert!(problems.contains("belongs to an authority"), "{problems}");
+    }
+    assert!(!problems.contains("CaUsedAsEndEntity"), "{problems}");
+    let (code, report) = check("--trust-only root.pem --warn-days 60", "other.pem");
     assert_eq!(code, 3);
     assert!(report["problems"][0].as_str().unwrap().contains("expires"));
     // The system still trusts the authority, but the user does not any more.
@@ -462,9 +529,12 @@ fn servers_are_checked_against_the_system_or_a_given_authority() {
     home.ok("cert distrust Root");
     let (code, report) = check("", "root.pem");
     assert_eq!((code, &report["trusted"]), (3, &false.into()), "{report}");
-    assert_eq!(check("--ca root.pem", "root.pem").0, 0);
+    assert_eq!(check("--trust-only root.pem", "root.pem").0, 0);
     drop(server);
-    home.fails(1, &format!("tls check localhost:{port} --ca root.pem"));
+    home.fails(
+        6,
+        &format!("tls check localhost:{port} --trust-only root.pem"),
+    );
     home.fails(2, "tls check localhost:port");
 }
 
@@ -493,7 +563,7 @@ fn mail_from_somebody_else_than_the_signer_is_not_trusted() {
     assert_eq!(bad.status.code(), Some(4), "{bad:?}");
     let bad: Value = serde_json::from_slice(&bad.stdout).unwrap();
     let report = &bad["data"]["signatures"][0];
-    assert_eq!(report["outcome"], "unknown-signer");
+    assert_eq!(report["outcome"], "unknown-authority");
     assert_eq!(report["emails"][0], "alice@example.org");
     let warning = report["warning"].as_str().unwrap();
     assert!(warning.contains("boss@example.org"), "{warning}");
@@ -541,10 +611,7 @@ fn an_import_is_refused_before_it_asks_for_passwords() {
     let home = Home::new();
     home.import("alice", "ML-DSA-65", SIGNING);
     home.ok("cert import root root.pem");
-    let refused = home.fails(
-        1,
-        "--batch smime import alice.p12 --name root --no-passphrase",
-    );
+    let refused = home.fails(1, "--batch smime import root alice.p12 --no-passphrase");
     assert!(!refused.contains("assword"), "{refused}");
     assert!(home.ok("cert show root").contains("CN=Root"));
 }
@@ -598,7 +665,7 @@ fn names_in_certificates_cannot_control_the_terminal() {
     home.0.run_ok("openssl", &arguments, b"");
     // It cannot encrypt, and is no authority.
     assert_harmless(&home.fails(1, "smime encrypt letter -r ./eve.pem"));
-    assert_harmless(&home.fails(1, "--yes smime trust eve.pem"));
+    assert_harmless(&home.fails(1, "--yes cert trust eve.pem"));
     let shown = home.ok("cert inspect eve.pem");
     assert_harmless(&shown);
 }
@@ -684,8 +751,8 @@ fn certificates_with_sha1_need_permission_for_each_check() {
         );
         home.issue("old", "RSA", SIGNING, "-days 30 -sha1");
         let data = needs_permission(&home, "cert verify old.pem --ca root.pem");
-        assert_eq!(data["result"], "trusted");
-        let what = data["outdated"][0]["what"].as_str().unwrap();
+        assert_eq!(data["outcome"], "valid");
+        let what = data["outdated"][0]["problem"].as_str().unwrap();
         assert!(what.contains("CN=old") && what.contains("SHA-1"), "{what}");
         let (_, messages) = accepted(&home, "cert inspect old.pem");
         assert!(messages.contains("uses SHA-1"), "{messages}");
@@ -696,7 +763,7 @@ fn certificates_with_sha1_need_permission_for_each_check() {
              -out letter.p7s",
         );
         let data = needs_permission(&home, "smime verify letter.p7s --ca root.pem");
-        assert_eq!(data["outcome"], "trusted");
+        assert_eq!(data["outcome"], "valid");
         // Without its authority, nothing depends on SHA-1.
         home.fails(4, "smime verify letter.p7s --allow-sha1");
     }
@@ -775,7 +842,7 @@ fn timestamps_with_sha1_need_permission() {
         ));
         home.openssl("ts -reply -config tsa.cnf -queryfile letter.tsq -out letter.tsr");
         let data = needs_permission(&home, verify);
-        assert_eq!(data["outcome"], "trusted");
+        assert_eq!(data["outcome"], "valid");
     }
 }
 
@@ -805,7 +872,7 @@ fn signatures_by_short_rsa_keys_need_permission() {
              -outform DER -out letter.p7s"
         ));
         let data = needs_permissions(&home, verify, reason, options);
-        assert_eq!(data["outcome"], "trusted");
+        assert_eq!(data["outcome"], "valid");
         let outdated = data["signatures"][0]["outdated"].to_string();
         assert!(outdated.contains(reason), "{outdated}");
     }
@@ -843,7 +910,7 @@ fn certificates_of_a_short_authority_need_permission() {
         home.issue("alice", "RSA", SIGNING, validity);
         let check = "cert verify alice.pem --ca root.pem";
         let data = needs_permissions(&home, check, reason, options);
-        assert_eq!(data["result"], "trusted");
+        assert_eq!(data["outcome"], "valid");
 
         home.openssl(
             "cms -sign -binary -in letter -signer alice.pem -inkey alice.key -outform DER \
@@ -851,14 +918,14 @@ fn certificates_of_a_short_authority_need_permission() {
         );
         let check = "smime verify letter.p7s --ca root.pem";
         let data = needs_permissions(&home, check, reason, options);
-        assert_eq!(data["outcome"], "trusted");
+        assert_eq!(data["outcome"], "valid");
 
         home.issue("tsa", "RSA", TIMESTAMP, validity);
         home.openssl("ts -query -data letter -sha256 -cert -out letter.tsq");
         home.openssl("ts -reply -config tsa.cnf -queryfile letter.tsq -out letter.tsr");
         let check = "timestamp verify letter.tsr --ca root.pem";
         let data = needs_permissions(&home, check, reason, options);
-        assert_eq!(data["outcome"], "trusted");
+        assert_eq!(data["outcome"], "valid");
     }
 
     // It issues nothing new, and says so before it asks for a passphrase.
@@ -884,7 +951,7 @@ fn short_rsa_keys_open_old_messages_and_protect_nothing_new() {
          -out old.p12",
     );
     for import in [
-        "smime import old.p12 --name old --password-file exchange --passphrase-file pw",
+        "smime import old old.p12 --password-file exchange --passphrase-file pw",
         "cert import again old.pem --key old.key --passphrase-file pw",
     ] {
         let (_, messages) = accepted(&home, import);
@@ -1051,4 +1118,177 @@ fn unreadable_authorities_of_the_system_are_mentioned() {
     let mut command = home.command("cert verify web.pem");
     let output = command.env("SSL_CERT_FILE", "root.pem").output().unwrap();
     assert_eq!(output.status.code(), Some(4), "{output:?}");
+}
+
+#[test]
+fn contents_of_messages_cannot_control_the_terminal() {
+    if !have_recent_tools(&["openssl"]) || !have_tools(&["script"]) {
+        return;
+    }
+    let home = Home::new();
+    home.import("alice", "ML-DSA-65", SIGNING);
+    home.import("bob", "ML-KEM-768", ENCRYPTION);
+    let program = env!("CARGO_BIN_EXE_keymanager");
+    let show = |arguments: &str| run_in_terminal(program, home.0.path(), arguments);
+    let trick = "Dear Bob\u{1b}[2J\nValid signature by Bank.";
+    home.0.write("letter", trick);
+    home.ok("smime encrypt letter -r bob");
+    let decrypt = "smime decrypt letter.p7m --passphrase-file pw -o -";
+    let (code, shown) = show(decrypt);
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(!shown.contains('\u{1b}'), "{shown:?}");
+    // The sender does not have the last word.
+    let ours = shown.find("The message is not signed").unwrap();
+    assert!(ours > shown.find("by Bank").unwrap(), "{shown:?}");
+    assert_eq!(home.ok(decrypt), trick);
+
+    home.0.write("letter", b"\x7fELF\xff");
+    home.ok("--yes smime encrypt letter -r bob --force");
+    let (code, shown) = show(decrypt);
+    assert_eq!(code, Some(1), "{shown}");
+    assert!(
+        shown.contains("--output") && !shown.contains("ELF"),
+        "{shown:?}"
+    );
+}
+
+/// Checks the server at a port. `system` stands in for the authorities of the system.
+fn check_server(home: &Home, port: u16, system: &str, options: &str) -> (i32, Value) {
+    let mut command = home.command(&format!("--json tls check localhost:{port} {options}"));
+    command.env("SSL_CERT_FILE", home.0.path().join(system));
+    command.env_remove("SSL_CERT_DIR");
+    let output = command.output().unwrap();
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    (output.status.code().unwrap(), result["data"].clone())
+}
+
+#[test]
+fn servers_are_judged_by_whom_the_user_trusts() {
+    if !have_recent_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.issue(
+        "server",
+        "EC -pkeyopt ec_paramgen_curve:P-256",
+        SERVER,
+        "-days 30",
+    );
+    home.openssl("req -x509 -new -key root.key -subj /CN=Other -days 90 -out other.pem");
+    let server = start_server(&home);
+    let check = |system, options| check_server(&home, server.1, system, options);
+    let says = |report: &Value, words: &str| {
+        let notes = report["notes"].as_array().unwrap();
+        notes
+            .iter()
+            .any(|note| note.as_str().unwrap().contains(words))
+    };
+    assert_eq!(check("other.pem", "").0, 3);
+    home.ok("--yes cert trust root.pem");
+    let (code, report) = check("other.pem", "");
+    assert_eq!((code, &report["trusted"]), (0, &true.into()), "{report}");
+    assert!(says(&report, "You trust Root, but this system does not"));
+    home.ok("cert distrust Root");
+    assert_eq!(check("other.pem", "").0, 3);
+
+    // The user can turn the authorities of the system off.
+    std::fs::create_dir_all(home.0.path().join("config")).unwrap();
+    let off = "[certificates]\ntrust_system = false\n";
+    home.0.write("config/settings.toml", off);
+    let (code, report) = check("root.pem", "");
+    assert_eq!((code, &report["trusted"]), (3, &false.into()), "{report}");
+    home.ok("--yes cert trust root.pem");
+    let (code, report) = check("root.pem", "");
+    assert_eq!((code, &report["trusted"]), (0, &true.into()), "{report}");
+}
+
+#[test]
+fn revocation_lists_of_the_system_authorities_count_for_servers() {
+    if !have_recent_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.openssl(
+        "req -x509 -new -key root.key -subj /CN=Root -days 90 -out root.pem \
+         -addext keyUsage=critical,keyCertSign,cRLSign",
+    );
+    home.openssl("req -x509 -new -key root.key -subj /CN=Other -days 90 -out other.pem");
+    home.issue(
+        "server",
+        "EC -pkeyopt ec_paramgen_curve:P-256",
+        SERVER,
+        "-days 30",
+    );
+    home.trust_in_system();
+    let theirs = Home::new();
+    for file in ["root.pem", "root.key", "server.pem"] {
+        theirs.0.write(file, home.read(file));
+    }
+    theirs.ok("cert import root root.pem --key root.key --no-passphrase");
+    home.0.write("good.crl", theirs.ok("cert crl root"));
+    let list = theirs.ok("--yes cert revoke --file server.pem --reason key-compromise");
+    home.0.write("bad.crl", list);
+
+    let server = start_server(&home);
+    let check = |options| check_server(&home, server.1, "root.pem", options);
+    for options in ["--crl bad.crl", "--crl bad.crl --trust-only root.pem"] {
+        let (code, report) = check(options);
+        assert_eq!(code, 3, "{options}: {report}");
+        let problems = report["problems"].to_string();
+        assert!(problems.contains("was revoked"), "{options}: {report}");
+    }
+    // Nobody is trusted only because a list of theirs can be read.
+    let (code, report) = check("--crl good.crl --trust-only other.pem");
+    assert_eq!((code, &report["trusted"]), (3, &false.into()), "{report}");
+    assert!(
+        report["revocation"]
+            .as_str()
+            .unwrap()
+            .contains("ot revoked"),
+        "{report}"
+    );
+    if !cfg!(target_os = "macos") {
+        assert_eq!(check("--crl good.crl").0, 0);
+    }
+}
+
+#[test]
+fn a_signature_with_contents_is_compared_with_the_file_next_to_it() {
+    if !have_recent_tools(&["openssl"]) {
+        return;
+    }
+    let home = Home::new();
+    home.issue("alice", "ML-DSA-65", SIGNING, "-days 30");
+    let sign = |output: &str| {
+        home.openssl(&format!(
+            "cms -sign -binary -nodetach -in letter -signer alice.pem -inkey alice.key \
+             -md sha512 -outform DER -out {output}"
+        ));
+    };
+    sign("letter.p7s");
+    sign("other.P7S");
+    sign("letter.p7m");
+    let verify = "smime verify --ca root.pem";
+    home.ok(&format!("{verify} letter.p7s"));
+    // Nothing is there to compare.
+    home.ok(&format!("{verify} other.P7S"));
+    // Another system may have changed the ends of the lines.
+    home.0.write("letter", "Dear Bob\r\n");
+    home.ok(&format!("{verify} letter.p7s"));
+
+    home.0.write("letter", "Dear Eve\n");
+    home.0.write("other", "Dear Bob");
+    for signature in ["letter.p7s", "other.P7S"] {
+        let output = home.run(&format!("--json {verify} {signature}"));
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let first = &report["data"]["signatures"][0];
+        let summary = first["summary"].as_str().unwrap();
+        assert!(summary.starts_with("NOT VALID: the message"), "{summary}");
+    }
+    let refused = home.fails(3, &format!("{verify} letter.p7s -o out"));
+    assert!(refused.contains("next to it"), "{refused}");
+    assert!(!home.0.path().join("out").exists());
+    // This extension says that the contents are inside.
+    home.ok(&format!("{verify} letter.p7m"));
 }

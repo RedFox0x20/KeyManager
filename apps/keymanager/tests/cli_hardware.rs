@@ -1,9 +1,15 @@
 //! Smart cards and security keys from scripts, always with simulated devices.
 #![cfg(feature = "offscreen")]
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
+use km_testkit::isolated;
 use serde_json::Value;
 use std::process::Output;
 
@@ -61,19 +67,12 @@ impl Home {
 
     fn command(&self, arguments: &[&str]) -> Command {
         let home = self.0.path();
-        let mut command = Command::cargo_bin("keymanager").unwrap();
+        let mut command = Command::from_std(isolated(env!("CARGO_BIN_EXE_keymanager"), home));
         command
-            .current_dir(home)
-            .env("KEYMANAGER_HOME", home)
-            .env("HOME", home)
             .env("KEYMANAGER_SIMULATED_CARD", home.join("card.json"))
             // Even a mistake must not reach the devices of the user.
             .env("PCSCLITE_CSOCK_NAME", home.join("no-service"))
             .env("SSH_SK_PROVIDER", home.join("no-provider"))
-            .env("KEYMANAGER_NO_WINDOW", "1")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .env_remove("SSH_AUTH_SOCK")
             .args(arguments);
         command
     }
@@ -106,6 +105,11 @@ impl Home {
 #[test]
 fn a_new_key_on_the_card_signs_and_decrypts() {
     let home = Home::with_card_key();
+    let fields = "{admin_pin_tries holder keys[{algorithm created fingerprint slot stored_key \
+                  touch}] manufacturer name pin_tries signatures url version}";
+    assert_eq!(km_testkit::json_fields(&home.card()), fields);
+    let list = home.json(&["hardware", "list"]);
+    assert_eq!(km_testkit::json_fields(&list), format!("[{fields}]"));
     home.ok(&["sign", "note", "--passphrase-file", "pin"]);
     home.ok(&["verify", "note.asc"]);
     home.ok(&["encrypt", "note", "-r", "Alice"]);
@@ -262,7 +266,7 @@ fn a_reset_needs_the_serial_number_and_a_confirmation() {
     assert_eq!(home.code(&[&reset[..], &["12345678"]].concat()), 1);
     assert_eq!(
         home.code(&[&["--yes"], &reset[..], &["00000000"]].concat()),
-        1
+        6
     );
     assert!(home.card()["keys"][0]["fingerprint"].is_string());
     home.ok(&[&["--yes"], &reset[..], &["12345678"]].concat());
@@ -317,8 +321,8 @@ fn a_missing_card_and_a_missing_service_are_explained() {
     let home = Home::with_card_key();
     home.write("card.json", "[]");
     assert_eq!(home.json(&["hardware", "list"]), serde_json::json!([]));
-    assert_eq!(home.code(&["hardware", "show"]), 1);
-    assert_eq!(home.code(&["sign", "note", "--passphrase-file", "pin"]), 1);
+    assert_eq!(home.code(&["hardware", "show"]), 6);
+    assert_eq!(home.code(&["sign", "note", "--passphrase-file", "pin"]), 6);
     // The real implementation, with a socket that does not exist.
     if cfg!(target_os = "linux") {
         let mut command = home.command(&["hardware", "list"]);
@@ -326,7 +330,7 @@ fn a_missing_card_and_a_missing_service_are_explained() {
             .env_remove("KEYMANAGER_SIMULATED_CARD")
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.status.code(), Some(6));
         let text = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(text.contains("smart card service is not running"), "{text}");
     }
@@ -357,7 +361,7 @@ fn an_ssh_key_on_a_security_key_is_created_listed_and_signs() {
         "--json",
         "hardware",
         "fido",
-        "create",
+        "generate",
         "id_sk",
         "--passphrase-file",
         "pw",
@@ -374,7 +378,7 @@ fn an_ssh_key_on_a_security_key_is_created_listed_and_signs() {
         "--passphrase-file",
         "pw",
     ]);
-    let public = run(&["ssh", "public", "id_sk"]).stdout;
+    let public = run(&["ssh", "export", "id_sk"]).stdout;
     let public = String::from_utf8(public).unwrap();
     home.write("signers", format!("alice@example.org {public}"));
     home.ok(&["verify", "note.sig", "note", "--allowed-signers", "signers"]);
@@ -391,7 +395,7 @@ fn a_security_key_asks_for_its_pin_only_if_the_user_wants_that() {
     let home = Home::new();
     // The library of the device is missing, so all of them fail.
     let error = |options: &[&str]| {
-        let create = ["hardware", "fido", "create", "id_sk", "--no-passphrase"];
+        let create = ["hardware", "fido", "generate", "id_sk", "--no-passphrase"];
         let output = home.run(&[&create[..], options].concat());
         assert!(!output.status.success(), "{options:?}");
         String::from_utf8(output.stderr).unwrap()
@@ -455,6 +459,7 @@ fn the_window_opens_a_message_with_the_card() {
     let message = format!("type:{}", String::from_utf8(armored).unwrap());
     home.window(&[
         "click:Encrypt & decrypt",
+        "click:Decrypt",
         "click:Encrypted text or file",
         &message,
         "click:Look for the card",
@@ -578,6 +583,29 @@ fn the_agent_asks_for_the_pin_and_then_uses_the_card() {
     let opened = home.ok(&["decrypt", "note.gpg", "--output", "-"]);
     assert_eq!(opened, b"hello\n");
     drop(agent);
+}
+
+#[test]
+#[cfg(all(unix, debug_assertions))]
+fn the_agent_learns_of_a_changed_pin() {
+    let home = Home::with_card_key();
+    let _agent = Agent(&home);
+    let unlock = |pin: &str| {
+        let signed = home.gpg_signs(&[], Some(pin));
+        assert!(signed.status.success(), "{signed:?}");
+    };
+    let key = || home.json(&["agent", "status"])["keys"][0].clone();
+    unlock("123456");
+    assert_eq!(key()["waiting"], false);
+    home.write("new", "654321\n");
+    let change = ["hardware", "pgp", "pin", "--new-pin-file"];
+    home.ok(&[&change[..], &["new", "--pin-file", "pin"]].concat());
+    assert_eq!(key()["waiting"], true);
+    unlock("654321");
+    let by_admin = ["pin", "--unblock", "--pin-file", "admin"];
+    home.ok(&[&change[..], &by_admin].concat());
+    assert_eq!(key()["waiting"], true);
+    assert_eq!(home.card()["pin_tries"], 3);
 }
 
 #[test]

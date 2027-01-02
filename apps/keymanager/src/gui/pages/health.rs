@@ -1,21 +1,22 @@
 //! The state of all keys, and replacing old SSH keys.
 
 use super::hosts::in_terminal;
-use super::{Page, Shared, finish_work};
+use super::{Page, Shared};
 use crate::activity::record;
 use crate::gui::commands::Intent;
+use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::theme::{Tone, tone_colors};
 use crate::gui::widgets::{
-    NewPassphrase, algorithm_label, algorithm_warning, buttons, callout, card, description, dialog,
-    field_width, item_title, labelled, loaded, page_header, primary_button, section_gap,
-    strength_badge, text_field,
+    NewPassphrase, algorithm_badges, algorithm_label, algorithm_warning, buttons, callout,
+    came_back, card, description, field_width, item_title, labelled, loaded, page_header,
+    primary_button, section_gap, text_field, working,
 };
-use crate::gui::worker::{Task, Work};
+use crate::gui::worker::{Latest, Task, Work};
 use crate::health::{ALL_GOOD, Area, Finding, Severity, check};
 use crate::messages::printable;
 use crate::new_keys;
 use crate::rotation::{Successor, describe_step, free_name, start, usage};
-use egui::{ComboBox, RichText, Ui};
+use egui::{ComboBox, RichText, Role, Ui, WidgetInfo};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::SshAlgorithm;
 use km_platform::paths::Paths;
@@ -46,15 +47,14 @@ struct Form {
 
 #[derive(Default)]
 pub struct Health {
-    state: Option<Task<Result<State, String>>>,
-    form: Option<Form>,
+    state: Latest<Result<State, String>>,
+    dialogs: Dialogs<Form>,
     /// A host to add, for each old key.
     hosts: BTreeMap<String, String>,
     /// Old keys that no server accepts, as the user says.
     used_nowhere: BTreeSet<String>,
-    /// Old keys whose unresolved parts the user has checked.
-    checked: BTreeSet<String>,
-    work: Option<Work>,
+    /// The unresolved parts that the user has checked, for each old key.
+    checked: BTreeMap<String, Vec<String>>,
     /// Whether to ask which key to replace, once the keys are loaded.
     replaces: bool,
 }
@@ -83,8 +83,9 @@ const fn page_of(area: Area) -> Page {
         Area::SshAuthority => Page::SshCa,
         Area::Openpgp => Page::OpenPgp,
         Area::Certificate => Page::Certificates,
-        Area::Age | Area::Minisign => Page::Files,
-        Area::Backup => Page::Backup,
+        Area::Age => Page::Encryption,
+        Area::Minisign => Page::Files,
+        Area::Backup | Area::File => Page::Backup,
     }
 }
 
@@ -101,8 +102,15 @@ const ACTIONS: f32 = 215.0;
 
 impl Health {
     /// Reads everything again the next time the page is visible.
-    pub fn refresh(&mut self) {
-        self.state = None;
+    pub const fn refresh(&mut self) {
+        self.state.refresh();
+    }
+
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        if self.dialogs.collect(&mut shared.notices) {
+            self.state.refresh();
+        }
     }
 
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
@@ -114,32 +122,35 @@ impl Health {
         let request = shared.take_request(Page::Health);
         self.replaces |= request.is_some_and(|request| request.intent == Intent::ReplaceSshKey);
         // The user comes back from the terminal, where steps were done.
-        let returned = ui.input(|input| {
-            let focus = |event: &egui::Event| matches!(event, egui::Event::WindowFocused(true));
-            input.events.iter().any(focus)
-        });
-        if finish_work(&mut self.work, shared) || returned {
-            self.state = None;
+        if came_back(ui) {
+            self.state.refresh();
         }
         // Taken out, so that the parts below can change the rest.
-        let mut task = self.state.take().unwrap_or_else(|| {
+        let mut latest = std::mem::take(&mut self.state);
+        let (task, is_fresh) = latest.get(|| {
             let paths = shared.paths.clone();
             Task::spawn(ui.ctx(), move || {
                 load(&paths).map_err(|error| format!("{error:#}"))
             })
         });
         let mut reload = false;
-        if let Some(state) = loaded(ui, &mut task, "The keys could not be checked.") {
-            let button = format!("{}  Check again", icon::ARROWS_CLOCKWISE);
-            reload = ui.button(button).clicked();
+        if let Some(state) = loaded(ui, task, "The keys could not be checked.") {
+            ui.horizontal_wrapped(|ui| {
+                let button = format!("{}  Check again", icon::ARROWS_CLOCKWISE);
+                reload = ui.button(button).clicked();
+                if !is_fresh {
+                    working(ui, "Checking your keys");
+                }
+            });
             self.findings(ui, state, shared);
             card(ui, "Replace an SSH key", |ui| {
-                self.rotations(ui, state, shared);
+                self.rotations(ui, state, is_fresh, shared);
             });
             self.dialog(ui, state, shared);
         }
-        if !reload {
-            self.state = Some(task);
+        self.state = latest;
+        if reload {
+            self.state.refresh();
         }
     }
 
@@ -192,9 +203,9 @@ impl Health {
     fn actions(&mut self, ui: &mut Ui, finding: &Finding, state: &State, shared: &mut Shared) {
         if let Some(fix) = &finding.fix {
             let button = egui::Button::new(format!("{}  {}", icon::WRENCH, fix.label()));
-            if ui.add_enabled(self.work.is_none(), button).clicked() {
+            if ui.add_enabled(!self.dialogs.is_working(), button).clicked() {
                 let (fix, paths) = (fix.clone(), shared.paths.clone());
-                self.work = Some(Task::spawn(ui.ctx(), move || {
+                self.dialogs.run(Task::action(ui.ctx(), move || {
                     fix.apply(&paths)
                         .map(|()| "Done.".to_owned())
                         .map_err(|error| format!("{error:#}"))
@@ -207,17 +218,22 @@ impl Health {
         if is_replaceable {
             let button = format!("{}  Replace key", icon::ARROWS_LEFT_RIGHT);
             if ui.button(button).clicked() {
-                self.form = Some(Form::new(&finding.subject, state, shared));
+                self.dialogs
+                    .open(Form::new(&finding.subject, state, shared));
             }
         }
         let page = page_of(finding.area);
         let button = format!("{}  Open {}", icon::ARROW_RIGHT, page.title());
         if ui.button(button).clicked() {
-            shared.requested = Some(page);
+            if finding.area == Area::Age {
+                shared.start(Intent::AgeKeys, None);
+            } else {
+                shared.requested = Some(page);
+            }
         }
     }
 
-    fn rotations(&mut self, ui: &mut Ui, state: &State, shared: &mut Shared) {
+    fn rotations(&mut self, ui: &mut Ui, state: &State, is_fresh: bool, shared: &mut Shared) {
         description(
             ui,
             "Creates a new key, installs it on your servers and tests it. The old key is removed \
@@ -237,18 +253,19 @@ impl Health {
         if !state.rotations.is_empty() {
             ui.separator();
         }
-        let requested = std::mem::take(&mut self.replaces);
+        // Not with an old list, which could suggest a name that is taken.
+        let requested = is_fresh && std::mem::take(&mut self.replaces);
         if state.keys.is_empty() {
             description(ui, "You have no SSH key that could be replaced.");
         } else if let Some(first) = first {
             let button = format!("{}  Replace a key", icon::ARROWS_LEFT_RIGHT);
-            let ready = self.work.is_none();
+            let ready = !self.dialogs.is_working();
             if primary_button(ui, button, ready) || (requested && ready) {
-                self.form = Some(Form::new(&first.name, state, shared));
+                self.dialogs.open(Form::new(&first.name, state, shared));
             }
         }
-        if self.work.is_some() {
-            ui.spinner();
+        if self.dialogs.is_working() {
+            working(ui, "Working");
         }
     }
 
@@ -289,13 +306,13 @@ impl Health {
                 ui.label(format!("{}  {}", icon::DOT_OUTLINE, printable(part)));
             }
             let text = format!("I checked them: no other server needs {}", rotation.old);
-            checked = remembered(ui, &mut self.checked, &rotation.old, text);
+            checked = all_checked(ui, &mut self.checked, &rotation.old, unresolved, text);
         }
         ui.horizontal_wrapped(|ui| {
             let button = format!("{}  Continue in a terminal", icon::TERMINAL_WINDOW);
             let hint = "Asks before each step, and connects to a server only after that";
             let has_work = unused || !rotation.hosts.is_empty();
-            let ready = self.work.is_none() && has_work && shared.may_open_windows;
+            let ready = !self.dialogs.is_working() && has_work && shared.may_open_windows;
             let button = egui::Button::new(button);
             if ui.add_enabled(ready, button).on_hover_text(hint).clicked() {
                 let mut arguments = vec!["keys", "rotate", "--wait"];
@@ -311,6 +328,8 @@ impl Health {
             let hint = "Both keys stay as they are, here and on the servers";
             let button = ui.button(format!("{}  Stop", icon::X)).on_hover_text(hint);
             if button.clicked() {
+                self.used_nowhere.remove(&rotation.old);
+                self.checked.remove(&rotation.old);
                 self.change(ui, shared, rotation, None);
             }
         });
@@ -318,7 +337,7 @@ impl Health {
         let entry = self.hosts.entry(rotation.old.clone()).or_default();
         text_field(ui, caption, entry, "me@server.example.org");
         let host = entry.trim().to_owned();
-        let ready = check_host_name(&host).is_ok() && self.work.is_none();
+        let ready = check_host_name(&host).is_ok() && !self.dialogs.is_working();
         if ui
             .add_enabled(ready, egui::Button::new("Add host"))
             .clicked()
@@ -332,7 +351,7 @@ impl Health {
     fn change(&mut self, ui: &Ui, shared: &Shared, rotation: &Rotation, host: Option<String>) {
         let paths = shared.paths.clone();
         let old = rotation.old.clone();
-        self.work = Some(Task::spawn(ui.ctx(), move || {
+        self.dialogs.run(Task::action(ui.ctx(), move || {
             let rotations = Rotations::new(paths.ssh_rotations());
             let result = if let Some(host) = host {
                 rotations
@@ -349,32 +368,21 @@ impl Health {
     }
 
     fn dialog(&mut self, ui: &Ui, state: &State, shared: &Shared) {
-        let Some(form) = &mut self.form else { return };
-        let (dismissed, (cancel, submit)) = dialog(ui.ctx(), "rotate-key", 440.0, |ui| {
-            form.show(ui, state);
-            let problem = form.problem();
-            if let Some(problem) = &problem {
-                description(ui, problem);
-            }
-            buttons(ui, "Start", problem.is_none())
-        });
-        if submit {
-            let paths = shared.paths.clone();
-            let old = form.old.clone();
-            let successor = form.successor();
-            self.work = Some(Task::spawn(ui.ctx(), move || {
-                start(&paths, &old, &successor)
-                    .map(|rotation| match rotation.hosts.len() {
-                        0 => format!("{} is ready.", rotation.new),
-                        1 => format!("{} is ready. One host uses {old}.", rotation.new),
-                        count => format!("{} is ready. {count} hosts use {old}.", rotation.new),
-                    })
-                    .map_err(|error| format!("{error:#}"))
-            }));
-        }
-        if submit || cancel || dismissed {
-            self.form = None;
-        }
+        self.dialogs
+            .show(ui.ctx(), "rotate-key", 440.0, |ui, form| {
+                form.show(ui, state);
+                let problem = form.problem();
+                if let Some(problem) = &problem
+                    && ui.is_enabled()
+                {
+                    description(ui, problem);
+                }
+                match buttons(ui, "Start", problem.is_none()) {
+                    (true, _) => Action::Close,
+                    (_, true) => Action::Run(form.start(ui, &shared.paths)),
+                    _ => Action::None,
+                }
+            });
     }
 }
 
@@ -419,13 +427,36 @@ fn remembered(ui: &mut Ui, keys: &mut BTreeSet<String>, key: &str, text: String)
     chosen
 }
 
+/// The same for what the user has checked. The answer does not count for other parts,
+/// for example after a change of the configuration.
+fn all_checked(
+    ui: &mut Ui,
+    checked: &mut BTreeMap<String, Vec<String>>,
+    key: &str,
+    parts: &[String],
+    text: String,
+) -> bool {
+    let mut chosen = checked.get(key).is_some_and(|seen| seen == parts);
+    if ui.checkbox(&mut chosen, text).changed() {
+        if chosen {
+            checked.insert(key.to_owned(), parts.to_vec());
+        } else {
+            checked.remove(key);
+        }
+    }
+    chosen
+}
+
 fn step(ui: &mut Ui, done: bool, text: &str) {
-    let symbol = if done {
-        icon::CHECK_CIRCLE
+    let (symbol, state) = if done {
+        (icon::CHECK_CIRCLE, "Done")
     } else {
-        icon::CIRCLE
+        (icon::CIRCLE, "Not done yet")
     };
-    ui.label(format!("{symbol}  {text}"));
+    let shown = ui.label(format!("{symbol}  {text}"));
+    // The symbol alone says nothing to screen readers.
+    let text = format!("{state}: {text}");
+    shown.widget_info(|| WidgetInfo::labeled(Role::Label, true, text.clone()));
 }
 
 impl Form {
@@ -459,6 +490,21 @@ impl Form {
                 passphrase: self.passphrase.take(),
             },
         }
+    }
+
+    /// Creates or takes the new key, and notes which hosts need it.
+    fn start(&mut self, ui: &Ui, paths: &Paths) -> Work {
+        let (paths, old) = (paths.clone(), self.old.clone());
+        let successor = self.successor();
+        Task::action(ui.ctx(), move || {
+            start(&paths, &old, &successor)
+                .map(|rotation| match rotation.hosts.len() {
+                    0 => format!("{} is ready.", rotation.new),
+                    1 => format!("{} is ready. One host uses {old}.", rotation.new),
+                    count => format!("{} is ready. {count} hosts use {old}.", rotation.new),
+                })
+                .map_err(|error| format!("{error:#}"))
+        })
     }
 
     fn show(&mut self, ui: &mut Ui, state: &State) {
@@ -496,28 +542,107 @@ impl Form {
         text_field(ui, "Name of the new key", &mut self.name, "");
         let before = self.algorithm;
         labelled(ui, "Algorithm", |ui| {
-            ui.horizontal(|ui| {
-                let shown = ComboBox::from_id_salt("rotate-algorithm")
-                    .selected_text(self.algorithm.label())
-                    .width(220.0)
-                    .show_ui(ui, |ui| {
-                        for algorithm in SshAlgorithm::ALL {
-                            let warning = new_keys::ssh_warning(*algorithm);
-                            let label = algorithm_label(algorithm.label(), warning);
-                            ui.selectable_value(&mut self.algorithm, *algorithm, label);
-                        }
-                    });
-                strength_badge(ui, self.algorithm.strength());
-                shown.response
-            })
-            .inner
+            ComboBox::from_id_salt("rotate-algorithm")
+                .selected_text(self.algorithm.label())
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    for algorithm in SshAlgorithm::ALL {
+                        let warning = new_keys::ssh_warning(*algorithm);
+                        let label = algorithm_label(algorithm.label(), warning);
+                        ui.selectable_value(&mut self.algorithm, *algorithm, label);
+                    }
+                })
+                .response
         });
         // The name follows, unless the user chose another one.
         if before != self.algorithm && self.name == free_name(before, &state.keys) {
             self.name = free_name(self.algorithm, &state.keys);
         }
-        description(ui, self.algorithm.note());
+        let chosen = self.algorithm;
+        algorithm_badges(
+            ui,
+            chosen.strength(),
+            chosen.family(),
+            chosen.brief(),
+            chosen.note(),
+        );
         algorithm_warning(ui, new_keys::ssh_warning(self.algorithm));
         self.passphrase.show(ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::run_for_test;
+    use crate::gui::pages::Pages;
+    use crate::gui::pages::testing::{open, wait};
+    use egui::accesskit::Toggled;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    /// The page with two keys, one of which is being replaced by the other.
+    fn page(dir: &tempfile::TempDir) -> Harness<'static, Pages> {
+        let paths = Paths::below(dir.path());
+        for name in ["id_old", "id_new"] {
+            let words = ["ssh", "generate", name, "--algorithm", "ed25519"];
+            let words = [&words[..], &["--no-passphrase"]].concat();
+            run_for_test(&paths, &words).unwrap();
+        }
+        let successor = Successor::Existing("id_new".to_owned());
+        start(&paths, "id_old", &successor).unwrap();
+        let mut harness = open(Page::Health, paths);
+        wait(&mut harness, |h| {
+            h.query_by_label_contains("Check again").is_some()
+        });
+        harness
+    }
+
+    #[test]
+    fn steps_say_in_words_whether_they_are_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = page(&dir);
+        harness.get_by_label("Done: The new key id_new exists.");
+        harness.get_by_label("Not done yet: Move the old key to the folder \"retired\".");
+    }
+
+    #[test]
+    fn checked_parts_do_not_count_after_they_changed() {
+        let parts = |text: &str| vec![text.to_owned()];
+        let state = (parts("first"), BTreeMap::new());
+        let mut harness = Harness::new_ui_state(
+            |ui, (parts, checked)| {
+                all_checked(ui, checked, "id_old", parts, "Checked".to_owned());
+            },
+            state,
+        );
+        harness.get_by_label("Checked").click();
+        harness.run();
+        let toggled = |h: &Harness<'_, _>| h.get_by_label("Checked").accesskit_node().toggled();
+        assert_eq!(toggled(&harness), Some(Toggled::True));
+        harness.state_mut().0 = parts("second");
+        harness.run();
+        assert_eq!(toggled(&harness), Some(Toggled::False));
+    }
+
+    #[test]
+    fn page_and_dialog_stay_while_the_keys_are_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = page(&dir);
+        let form = Form {
+            old: "id_old".to_owned(),
+            existing: None,
+            name: "id_typed".to_owned(),
+            algorithm: SshAlgorithm::Ed25519,
+            passphrase: NewPassphrase::default(),
+        };
+        harness.state_mut().health.dialogs.open(form);
+        harness.run_steps(3);
+        for _ in 0..3 {
+            harness.event(egui::Event::WindowFocused(true));
+            harness.run_steps(1);
+            assert!(harness.query_by_label("Name of the new key").is_some());
+            assert!(harness.query_by_label_contains("Check again").is_some());
+        }
     }
 }

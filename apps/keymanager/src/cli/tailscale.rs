@@ -1,6 +1,7 @@
 //! `keymanager ssh tailscale`: devices in a Tailscale network.
 
 use super::Context;
+use super::rows::known;
 use super::ssh::{Save, finish};
 use crate::messages::printable;
 use crate::rotation::user_files;
@@ -42,7 +43,7 @@ pub struct Add {
 /// Asks Tailscale for the devices.
 fn network(cx: &Context) -> Result<Network> {
     let tailscale = Tailscale::find().context("Tailscale is not installed")?;
-    let network = tailscale.network()?;
+    let network = cx.wait("Asking Tailscale", || tailscale.network())?;
     if !network.is_direct {
         cx.message(tailnet::NOT_DIRECT);
     }
@@ -61,7 +62,7 @@ fn list(all: bool, cx: &Context) -> Result<()> {
     struct Row<'a> {
         name: &'a str,
         address: &'a str,
-        os: &'a str,
+        os: Option<&'a str>,
         online: bool,
         tailscale_ssh: bool,
         /// Name in the SSH configuration.
@@ -76,7 +77,7 @@ fn list(all: bool, cx: &Context) -> Result<()> {
         .map(|device| Row {
             name: &device.name,
             address: &device.address,
-            os: &device.os,
+            os: known(&device.os),
             online: device.is_online,
             tailscale_ssh: device.has_tailscale_ssh,
             host: tailnet::configured_as(&files, device),
@@ -97,7 +98,7 @@ fn list(all: bool, cx: &Context) -> Result<()> {
             "{:<20} {:<40} {:<8} {}",
             row.name,
             row.address,
-            printable(row.os),
+            printable(row.os.unwrap_or_default()),
             notes.join(", ")
         );
         format!("{}\n", line.trim_end())
@@ -133,9 +134,6 @@ fn add(arguments: &Add, cx: &Context) -> Result<()> {
     };
     let mut plan = tailnet::plan(&cx.paths, &entry)?;
     finish(&mut plan.file, &plan.text, &arguments.save, &cx.out, cx)?;
-    if plan.needs_include {
-        cx.message(tailnet::NEEDS_INCLUDE);
-    }
     if device.has_tailscale_ssh {
         cx.message(tailnet::TAILSCALE_SSH);
     } else if let Some(key) = &arguments.key {

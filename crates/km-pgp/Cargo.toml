@@ -1,6 +1,6 @@
 [package]
 name = "km-pgp"
-description = "OpenPGP keys and messages (part of Key Manager)"
+description = "OpenPGP keys and messages, and the exchange with GnuPG (part of Key Manager)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

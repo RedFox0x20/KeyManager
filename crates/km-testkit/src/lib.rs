@@ -3,7 +3,9 @@
 //! Every external tool runs with a temporary home directory, so tests can
 //! never read or change the developer's own keys.
 // Only tests use this crate. A panic there is a failed test and harms nothing.
+// What it starts belongs in no log either.
 #![expect(
+    clippy::disallowed_methods,
     clippy::expect_used,
     clippy::unwrap_used,
     reason = "test support should fail loudly"
@@ -12,8 +14,9 @@
 pub mod pebble;
 
 use km_platform::tools::{POST_QUANTUM_SSH_KEY, SshSupport, Support};
+use serde_json::Value;
 use std::ffi::OsStr;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::LazyLock;
@@ -194,6 +197,186 @@ pub fn write_fake_tool(path: &Path, output: &str) {
     assert!(child.wait().unwrap().success());
 }
 
+/// Lets a command see only this home directory: nothing of the developer's keys,
+/// settings, agents and desktop. Whatever a test needs in addition is set afterwards.
+pub fn isolate(command: &mut Command, home: &Path) {
+    // Also those of the program that a later version adds.
+    let own = std::env::vars_os().map(|(name, _)| name);
+    for name in own.filter(|name| name.to_string_lossy().starts_with("KEYMANAGER_")) {
+        command.env_remove(name);
+    }
+    for name in [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "WAYLAND_SOCKET",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "SSH_AUTH_SOCK",
+        "SSH_AGENT_PID",
+        "SSH_ASKPASS",
+        "SSH_SK_PROVIDER",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "GNUPGHOME",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+    ] {
+        command.env_remove(name);
+    }
+    command
+        .current_dir(home)
+        .env("HOME", home)
+        .env("KEYMANAGER_HOME", home)
+        .env("KEYMANAGER_NO_WINDOW", "1")
+        // Otherwise a test could wait for a passphrase in the developer's terminal.
+        .env("KEYMANAGER_NO_TERMINAL", "1")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        // Otherwise an agent would learn when the developer locks the screen.
+        .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent");
+}
+
+/// The names of all fields in JSON output, such as `{name keys[{id}]}`, so that a
+/// test can fix them. The parts of a list may have different fields.
+#[must_use]
+pub fn json_fields(value: &Value) -> String {
+    match value {
+        Value::Object(fields) => {
+            let fields = fields
+                .iter()
+                .map(|(name, value)| format!("{name}{}", json_fields(value)));
+            format!("{{{}}}", fields.collect::<Vec<_>>().join(" "))
+        }
+        Value::Array(list) => {
+            let mut parts: Vec<_> = list.iter().map(json_fields).collect();
+            parts.sort_unstable();
+            parts.dedup();
+            parts.retain(|part| !part.is_empty());
+            if parts.is_empty() {
+                String::new()
+            } else {
+                format!("[{}]", parts.join(" | "))
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+/// Prepares a program that sees only this home directory, see [`isolate`].
+#[must_use]
+pub fn isolated(program: impl AsRef<OsStr>, home: &Path) -> Command {
+    let mut command = Command::new(program);
+    isolate(&mut command, home);
+    command
+}
+
+/// Prepares a line of shell that runs in a terminal of its own.
+fn in_terminal(home: &Path, line: &str) -> Command {
+    if cfg!(target_os = "macos") {
+        // The one of the system, which takes other arguments than that of Linux. `PATH`
+        // can lead to either.
+        let mut command = isolated("/usr/bin/script", home);
+        command.args(["-q", "/dev/null", "/bin/sh", "-c", line]);
+        return command;
+    }
+    let script = find_tool("script").expect("script not found");
+    let mut command = isolated(script, home);
+    command.args(["-qec", line, "/dev/null"]);
+    command
+}
+
+/// Runs a line of shell, where `$PROGRAM` is the program, in a terminal of its own,
+/// which nobody sees, and types a text there. Returns the exit code and all that the
+/// terminal got, where lines end with `\r\n`.
+///
+/// # Panics
+/// Panics when the tool `script` is missing or fails.
+#[must_use]
+pub fn type_in_terminal(
+    program: &str,
+    home: &Path,
+    line: &str,
+    typed: &str,
+) -> (Option<i32>, String) {
+    let mut child = in_terminal(home, line)
+        .env("SHELL", "/bin/sh")
+        .env("PROGRAM", program)
+        .env_remove("KEYMANAGER_NO_TERMINAL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("script starts");
+    // Open until the end: otherwise `script` of macOS types an end of file, which can
+    // arrive before the program reads the text.
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(typed.as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    drop(input);
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    (output.status.code(), shown)
+}
+
+/// Runs a line of shell like [`type_in_terminal`], and types one answer each time that
+/// this question appears. Programs such as `ssh` throw away what was typed before.
+///
+/// # Panics
+/// Panics when the tool `script` is missing or fails.
+#[must_use]
+pub fn answer_in_terminal(
+    program: &str,
+    home: &Path,
+    line: &str,
+    question: &str,
+    answers: &[&str],
+) -> (Option<i32>, String) {
+    let mut child = in_terminal(home, line)
+        .env("SHELL", "/bin/sh")
+        .env("PROGRAM", program)
+        .env_remove("KEYMANAGER_NO_TERMINAL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("script starts");
+    let mut input = child.stdin.take().unwrap();
+    let mut output = child.stdout.take().unwrap();
+    let mut answers = answers.iter();
+    let mut shown = Vec::new();
+    let mut seen = 0;
+    let mut part = [0; 1024];
+    loop {
+        // Linux reports the end of a terminal as an error.
+        let length = output.read(&mut part).unwrap_or_default();
+        if length == 0 {
+            break;
+        }
+        shown.extend_from_slice(&part[..length]);
+        let questions = String::from_utf8_lossy(&shown).matches(question).count();
+        for _ in seen..questions {
+            let answer = answers.next().copied().unwrap_or_default();
+            writeln!(input, "{answer}").unwrap();
+        }
+        seen = questions;
+    }
+    let status = child.wait().unwrap();
+    drop(input);
+    (status.code(), String::from_utf8_lossy(&shown).into_owned())
+}
+
+/// Runs a program like [`type_in_terminal`], with arguments that contain no spaces, and
+/// types nothing.
+///
+/// # Panics
+/// Panics when the tool `script` is missing or fails.
+#[must_use]
+pub fn run_in_terminal(program: &str, home: &Path, arguments: &str) -> (Option<i32>, String) {
+    type_in_terminal(program, home, &format!("\"$PROGRAM\" {arguments}"), "")
+}
+
 /// A temporary home directory in which reference tools run.
 pub struct Sandbox {
     dir: tempfile::TempDir,
@@ -317,6 +500,23 @@ impl Drop for Sandbox {
         if self.path().join("private-keys-v1.d").exists() && find_tool("gpgconf").is_some() {
             let _ = self.command("gpgconf").args(["--kill", "all"]).output();
         }
+        #[cfg(unix)]
+        open_folders(self.path());
+    }
+}
+
+/// Lets the owner change all folders below this one. Otherwise, a folder that a test
+/// protected would stay behind with what is in it.
+#[cfg(unix)]
+fn open_folders(folder: &Path) {
+    let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    // What fails here stays behind, which changes no result of a test.
+    let _ = std::fs::set_permissions(folder, private);
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        // Not for links, which can lead out of the sandbox.
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            open_folders(&entry.path());
+        }
     }
 }
 
@@ -353,6 +553,49 @@ mod tests {
         ] {
             assert_eq!(is_openssl_3(answer), expected, "{answer:?}");
         }
+    }
+
+    #[test]
+    fn isolated_command_sees_nothing_of_the_developer() {
+        let home = Path::new("/home/of/a/test");
+        let mut command = Command::new("env");
+        command.env("GNUPGHOME", "/home/developer/.gnupg");
+        isolate(&mut command, home);
+        let value = |name: &str| {
+            let set = command.get_envs().find(|(found, _)| *found == name);
+            set.and_then(|(_, value)| value)
+        };
+        assert_eq!(value("KEYMANAGER_HOME"), Some(home.as_os_str()));
+        assert_eq!(value("HOME"), Some(home.as_os_str()));
+        for name in ["GNUPGHOME", "SSH_AUTH_SOCK", "WAYLAND_DISPLAY"] {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(found, value)| found == name && value.is_none())
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_folders_do_not_stay_behind() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (sandbox, other) = (Sandbox::new(), Sandbox::new());
+        let path = sandbox.path().to_owned();
+        std::fs::create_dir_all(path.join("a/b")).unwrap();
+        sandbox.write("a/b/file", "");
+        std::os::unix::fs::symlink(other.path(), path.join("a/link")).unwrap();
+        let close = |path: &Path| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        };
+        for folder in ["a/b", "a"] {
+            close(&path.join(folder));
+        }
+        close(other.path());
+        drop(sandbox);
+        assert!(!path.exists());
+        let mode = other.path().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o500);
     }
 
     #[test]

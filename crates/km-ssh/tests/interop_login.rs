@@ -1,5 +1,10 @@
 //! Logs in to a throwaway OpenSSH server, and uses a private SSH agent.
 #![cfg(unix)]
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Clippy allows this by itself only in test functions and modules, and this
 // whole file is for tests. A panic there is a failed test and harms nothing.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
@@ -101,6 +106,29 @@ fn our_default_key_logs_in_over_a_post_quantum_connection() {
         assert_eq!(report.outcome, Outcome::Success, "{command}: {report:?}");
         assert_eq!(report.is_quantum_safe(), Some(true), "{report:?}");
     }
+}
+
+#[test]
+fn a_locked_key_is_not_called_rejected() {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let source = Sandbox::new();
+    let key = KeyStore::new(source.path())
+        .generate(
+            "id",
+            SshAlgorithm::default(),
+            "",
+            Some(&"correct horse".into()),
+        )
+        .unwrap();
+    let server = Server::start(&key.public_key, "true");
+    let keys = server.sandbox.path().join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    std::fs::copy(&key.path, keys.join("id")).unwrap();
+    std::fs::write(keys.join("id.pub"), &key.public_key).unwrap();
+    let report = server.client().test("test").unwrap();
+    assert_eq!(report.outcome, Outcome::NeedsAnswer, "{report:?}");
 }
 
 #[test]

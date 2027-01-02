@@ -2,13 +2,19 @@
 
 mod sidebar;
 
+use super::about;
+use super::accessible::hide_icons;
+use super::advisory::{self, Before};
+use super::clipboard::{Clipboard, Outcome, take_copied};
 use super::commands::Command;
 use super::dropped::Dropped;
 use super::logo;
 use super::pages::{Page, Pages};
 use super::palette::{Choice, Palette};
 use super::theme;
-use super::widgets::{dialog, follow_focus, item_title};
+use super::widgets::{came_back, dialog, follow_focus, forget_secrets, item_title, scroll_to_card};
+use super::worker;
+use crate::ssh_include;
 use egui::{Event, Key, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_core::settings::{Settings, SettingsError};
@@ -24,8 +30,27 @@ pub fn restore_page(storage: &dyn eframe::Storage) -> Option<Page> {
     eframe::get_value(storage, PAGE_KEY)
 }
 
+/// How far the question before closing the window is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closing {
+    NotAsked,
+    Asked,
+    /// The user agreed to lose something.
+    Agreed,
+}
+
+/// How far the way from a form to an advisory is, which has this title.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaving {
+    Asked(&'static str),
+    /// The user agreed, so the form closes in the next frame.
+    Agreed(&'static str),
+}
+
 pub struct App {
     page: Page,
+    /// The page whose fields may hold passphrases.
+    secrets_of: Page,
     /// The page whose name the sidebar has already scrolled to.
     shown_in_sidebar: Option<Page>,
     menu_focus: MenuFocus,
@@ -41,12 +66,14 @@ pub struct App {
     outdated: bool,
     /// What is wrong with the settings.
     problem: Option<String>,
-    /// Whether to ask about unsaved changes before closing.
-    closing: bool,
+    closing: Closing,
+    leaving: Option<Leaving>,
     /// The command palette while it is open.
     palette: Option<Palette>,
     help: bool,
     dropped: Dropped,
+    /// Where secrets are copied to. There is none without a real window.
+    clipboard: Option<Clipboard>,
 }
 
 /// Removes a typed question mark, and tells whether there was one. Its key
@@ -99,8 +126,10 @@ impl App {
         problem: Option<String>,
         page: Option<Page>,
     ) -> Self {
+        let page = page.unwrap_or(Page::Dashboard);
         Self {
-            page: page.unwrap_or(Page::Dashboard),
+            page,
+            secrets_of: page,
             shown_in_sidebar: None,
             menu_focus: MenuFocus::default(),
             content: Pages::new(paths, settings.clone()),
@@ -109,10 +138,63 @@ impl App {
             unsaved: None,
             outdated: false,
             problem,
-            closing: false,
+            closing: Closing::NotAsked,
+            leaving: None,
             palette: None,
             help: false,
             dropped: Dropped::default(),
+            clipboard: None,
+        }
+    }
+
+    /// Lets the user copy secrets to this clipboard.
+    pub fn use_clipboard(&mut self, clipboard: Clipboard) {
+        self.clipboard = Some(clipboard);
+    }
+
+    /// Lets OpenSSH read the hosts that this program keeps, the first time that it runs.
+    pub fn include_hosts(&mut self) {
+        let shared = &mut self.content.shared;
+        match ssh_include::include_once(&shared.paths) {
+            Ok(true) => shared.notices.success(
+                "Key Manager keeps your hosts in ~/.ssh/keymanager.conf. One line in \
+                 ~/.ssh/config now includes that file. Nothing else has changed there.",
+            ),
+            Ok(false) => {}
+            Err(error) => shared.notices.error(format!(
+                "~/.ssh/config could not be changed, so OpenSSH does not find the hosts of Key \
+                 Manager. {error:#}"
+            )),
+        }
+    }
+
+    /// Copies the secret that the user wanted to have, and says what became of it.
+    fn copy_secrets(&mut self, ui: &Ui) {
+        let notices = &mut self.content.shared.notices;
+        let secret = take_copied(ui.ctx());
+        let Some(clipboard) = &self.clipboard else {
+            if secret.is_some() {
+                notices.error("The clipboard cannot be used.");
+            }
+            return;
+        };
+        if let Some(secret) = secret {
+            clipboard.copy(secret);
+        }
+        while let Some(outcome) = clipboard.outcome() {
+            match outcome {
+                Outcome::Copied => {
+                    notices.success("Copied. It stays in the clipboard for one minute.");
+                }
+                Outcome::Unreachable(secret) => {
+                    ui.ctx().copy_text(secret.to_string());
+                    notices.success(
+                        "Copied. It cannot be removed later, so copy something else after you \
+                         used it.",
+                    );
+                }
+                Outcome::Failed(error) => notices.error(format!("Not copied: {error}")),
+            }
         }
     }
 
@@ -127,8 +209,19 @@ impl App {
     }
 
     fn show_page(&mut self, page: Page) {
+        let sidebar = &mut self.content.shared.settings.sidebar;
+        if page.is_visible(sidebar) {
+            sidebar.collapsed.remove(page.group().id());
+        }
         self.content.opened(page);
         self.page = page;
+    }
+
+    /// Erases what was typed as a passphrase once another page is open.
+    fn forget_secrets(&mut self, ui: &Ui) {
+        if std::mem::replace(&mut self.secrets_of, self.page) != self.page {
+            forget_secrets(ui.ctx());
+        }
     }
 
     /// Whether the user is still changing a setting, with the mouse or by typing.
@@ -144,11 +237,7 @@ impl App {
     /// Writes changed settings, once the user has finished the change, and takes
     /// over what other processes changed.
     fn sync_settings(&mut self, ui: &Ui) {
-        let came_back = ui.input(|input| {
-            let focus = |event: &Event| matches!(event, Event::WindowFocused(true));
-            input.events.iter().any(focus)
-        });
-        if came_back {
+        if came_back(ui) {
             self.outdated = true;
             // The user may have installed another version of a program meanwhile.
             let context = ui.ctx().clone();
@@ -265,33 +354,106 @@ impl App {
         self.help = !(dismissed || close);
     }
 
-    /// Keeps the window open while the SSH configuration has unsaved changes.
-    fn confirm_close(&mut self, ui: &Ui) {
+    /// Goes to the advisory that the user wants to read. A form closes first, if the user
+    /// agrees.
+    fn open_advisory(&mut self, ui: &Ui) {
         let ctx = ui.ctx();
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.closing
-            && self.content.ssh_config.has_changes()
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.closing = true;
-        }
-        if !self.closing {
+        if let Some(Leaving::Agreed(title)) = self.leaving {
+            // The form was just drawn for the last time.
+            self.leaving = None;
+            advisory::close_forms(ctx, false);
+            self.show_advisory(ui, title);
             return;
         }
-        let (dismissed, (back, discard)) = dialog(ctx, "confirm-close", 380.0, |ui| {
-            ui.heading("Close without saving?");
-            ui.label("Your changes to the SSH configuration are not saved yet.");
+        if let Some(wish) = advisory::take_wish(ctx) {
+            match wish.before {
+                Before::Nothing => self.show_advisory(ui, wish.title),
+                Before::Question => self.leaving = Some(Leaving::Asked(wish.title)),
+            }
+        }
+        let Some(Leaving::Asked(title)) = self.leaving else {
+            return;
+        };
+        let (dismissed, (stay, go)) = dialog(ctx, "leave-form", 380.0, |ui| {
+            ui.heading("Leave this form?");
+            ui.label("The advisory is on another page. What you entered here will be lost.");
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let back = ui.button("Back to the editor").clicked();
-                (back, ui.button("Discard changes and close").clicked())
+                (
+                    ui.button("Stay").clicked(),
+                    ui.button("Read the advisory").clicked(),
+                )
             })
             .inner
         });
-        if discard {
+        if go {
+            self.leaving = Some(Leaving::Agreed(title));
+            ctx.request_repaint();
+        } else if stay || dismissed {
+            self.leaving = None;
+        }
+    }
+
+    fn show_advisory(&mut self, ui: &Ui, title: &'static str) {
+        self.show_page(Page::Advisories);
+        scroll_to_card(ui, title);
+        ui.ctx().request_repaint();
+    }
+
+    /// Asks before something is lost by closing the window.
+    fn confirm_close(&mut self, ui: &Ui) {
+        let ctx = ui.ctx();
+        let is_requested = ctx.input(|input| input.viewport().close_requested());
+        match self.closing {
+            Closing::NotAsked if !is_requested => return,
+            Closing::NotAsked | Closing::Asked => {}
+            Closing::Agreed => return,
+        }
+        let has_changes = self.content.ssh_config.has_changes();
+        let has_secrets = self.content.has_new_secrets();
+        let is_acting = worker::is_acting(ctx);
+        if !(has_changes || has_secrets || is_acting) {
+            self.closing = Closing::NotAsked;
+            return;
+        }
+        self.closing = Closing::Asked;
+        if is_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        let (title, back, close) = if has_changes {
+            let close = "Discard changes and close";
+            ("Close without saving?", "Back to the editor", close)
+        } else {
+            ("Close the window?", "Back", "Close anyway")
+        };
+        let (dismissed, (back, close)) = dialog(ctx, "confirm-close", 380.0, |ui| {
+            ui.heading(title);
+            if has_changes {
+                ui.label("Your changes to the SSH configuration are not saved yet.");
+            }
+            if has_secrets {
+                ui.label(
+                    "The secrets of your new backup are still on the screen. Without them, \
+                     nobody can open it, and they are not stored anywhere.",
+                );
+            }
+            if is_acting {
+                ui.label("Something is still running. Closing the window stops it.");
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| (ui.button(back).clicked(), ui.button(close).clicked()))
+                .inner
+        });
+        if close {
+            self.closing = Closing::Agreed;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if back || dismissed {
-            self.closing = false;
-            self.show_page(Page::SshConfig);
+            self.closing = Closing::NotAsked;
+            if has_changes {
+                self.show_page(Page::SshConfig);
+            } else if has_secrets {
+                self.show_page(Page::Backup);
+            }
         }
     }
 
@@ -334,7 +496,14 @@ impl App {
             .default_size(width.max(200.0))
             .min_size(width)
             .show(ui, |ui| self.sidebar(ui));
+        // After the sidebar, which the keyboard has to reach first.
+        about::line(ui);
         self.problem_bar(ui);
+        self.forget_secrets(ui);
+        self.content.collect();
+        if matches!(self.leaving, Some(Leaving::Agreed(_))) {
+            advisory::close_forms(ui.ctx(), true);
+        }
 
         let mut margin = egui::Margin::same(20);
         if !self.page.scrolls_itself() {
@@ -364,14 +533,18 @@ impl App {
         self.dropped.show(ui, self.page, &mut self.content.shared);
         self.palette(ui);
         self.help(ui);
+        self.open_advisory(ui);
 
         if let Some(page) = self.content.shared.requested.take() {
             self.show_page(page);
         }
+        self.forget_secrets(ui);
+        self.copy_secrets(ui);
         self.content.shared.notices.show(ui);
         self.confirm_close(ui);
         self.sync_settings(ui);
         theme::show_focus(ui.ctx());
+        hide_icons(ui.ctx());
     }
 }
 
@@ -390,10 +563,20 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, PAGE_KEY, &self.page);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(clipboard) = self.clipboard.take() {
+            clipboard.finish();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    mod advisory;
+    mod clipboard;
+    mod closing;
+    mod layout;
     mod sidebar;
     mod ssh_ca;
     #[cfg(unix)]
@@ -404,7 +587,7 @@ mod tests {
     use super::sidebar::section_label;
     use super::*;
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
     use km_core::algorithm::{PgpProfile, SshAlgorithm};
     use km_core::settings::{IconColors, Sidebar};
 
@@ -436,6 +619,13 @@ mod tests {
         harness.run_steps(5);
     }
 
+    /// Opens the form for a new SSH key, which waits until the existing ones are read.
+    fn open_new_ssh_key(harness: &mut Harness<'static, App>) {
+        open(harness, Page::SshKeys);
+        harness.get_by_label_contains("New key").click();
+        wait_for(harness, |h| h.query_by_label("Create key").is_some());
+    }
+
     #[test]
     fn dashboard_opens_first() {
         let dir = tempfile::tempdir().unwrap();
@@ -444,10 +634,30 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_shows_on_every_page_that_something_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let work = worker::Task::action(&harness.ctx, move || ended.recv().is_ok());
+        open(&mut harness, Page::Algorithms);
+        assert!(harness.query_by_label_contains("Working").is_none());
+        wait_for(&mut harness, |h| {
+            h.query_by_label_contains("Working").is_some()
+        });
+        open(&mut harness, Page::Settings);
+        assert!(harness.query_by_label_contains("Working").is_some());
+        end.send(()).unwrap();
+        wait_for(&mut harness, |h| {
+            h.query_by_label_contains("Working").is_none()
+        });
+        drop(work);
+    }
+
+    #[test]
     fn sidebar_opens_the_settings() {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = harness(&dir);
-        harness.get_by_label_contains("  Settings").click();
+        harness.get_by_label("Settings").click();
         harness.run_steps(5);
         assert_eq!(harness.state().page, Page::Settings);
     }
@@ -608,7 +818,8 @@ mod tests {
                     let color = egui::Color32::PLACEHOLDER;
                     fonts.layout_no_wrap(label.clone(), body.clone(), color)
                 });
-                let button = harness.get_by_label(&label).rect();
+                let button = harness.get_by_role_and_label(egui::Role::Button, page.title());
+                let button = button.rect();
                 let padding = 2.0 * harness.ctx.global_style().spacing.button_padding;
                 assert!(
                     button.width() >= needed.size().x + padding.x,
@@ -639,6 +850,89 @@ mod tests {
     }
 
     #[test]
+    fn leaving_a_page_erases_only_passphrases() {
+        const TEXT: &str = "Text or file to encrypt";
+        const CHOICE: &str = "Can be opened with a password";
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = harness(&dir);
+        open(&mut harness, Page::Encryption);
+        wait_for(&mut harness, |harness| {
+            harness.query_by_label(CHOICE).is_some()
+        });
+        harness.get_by_label(CHOICE).click();
+        harness.run_steps(3);
+        type_into(&mut harness, "Password", "correct horse");
+        type_into(&mut harness, TEXT, "some text");
+        let value = |harness: &Harness<'static, App>, label: &str| {
+            let node = harness.get_by_label(label).accesskit_node();
+            node.value().unwrap_or_default()
+        };
+        // The page that is open already.
+        harness
+            .get_by_role_and_label(egui::Role::Button, "Encrypt & decrypt")
+            .click();
+        harness.run_steps(2);
+        // The keys are read again first.
+        wait_for(&mut harness, |h| h.query_by_label("Password").is_some());
+        assert_ne!(value(&harness, "Password"), "");
+        harness.get_by_label("Settings").click();
+        harness.run_steps(2);
+        open(&mut harness, Page::Encryption);
+        wait_for(&mut harness, |h| h.query_by_label("Password").is_some());
+        assert_eq!(value(&harness, "Password"), "");
+        assert_eq!(value(&harness, TEXT), "some text");
+    }
+
+    #[test]
+    fn secrets_are_copied_apart_from_other_texts() {
+        let copied = |harness: &Harness<'static, App>| {
+            let commands = &harness.output().platform_output.commands;
+            commands.iter().any(|command| {
+                use egui::OutputCommand::{CopyText, TextSelectionSettled};
+                matches!(command, CopyText(_) | TextSelectionSettled(_))
+            })
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(Paths::below(dir.path()), Settings::default(), None, None);
+        let show = |ui: &mut Ui, app: &mut App| {
+            crate::gui::pages::parts::secret_box(ui, "Decrypted", "secret text");
+            app.copy_secrets(ui);
+            app.content.shared.notices.show(ui);
+        };
+        let mut harness = Harness::builder()
+            .with_context_setup(theme::install_fonts)
+            .build_ui_state(show, app);
+        let board = crate::gui::clipboard::fake::Fake::default();
+        let lifetime = std::time::Duration::from_secs(600);
+        let clipboard = board.start(&harness.ctx, lifetime);
+        harness.state_mut().use_clipboard(clipboard);
+        for with_button in [true, false] {
+            board.copy_elsewhere("");
+            if with_button {
+                harness.get_by_label_contains("Copy").click();
+            } else {
+                harness.get_by_label("Decrypted").focus();
+                harness.run_steps(2);
+                harness.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+                harness.step();
+                harness.event(Event::Copy);
+            }
+            for _ in 0..500 {
+                harness.step();
+                assert!(!copied(&harness));
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                if board.content().as_deref() == Some("secret text") {
+                    break;
+                }
+            }
+            assert_eq!(board.content().as_deref(), Some("secret text"));
+        }
+        let clipboard = harness.state_mut().clipboard.take().unwrap();
+        clipboard.finish();
+        assert_eq!(board.content(), None);
+    }
+
+    #[test]
     fn key_that_openssh_cannot_use_has_a_warning_until_openssh_changes() {
         let openssh = |keys: &str| {
             let support = km_platform::tools::SshSupport::parse(keys, "");
@@ -649,9 +943,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = harness(&dir);
         harness.state_mut().content.shared.settings.defaults.ssh = Some(SshAlgorithm::default());
-        open(&mut harness, Page::SshKeys);
-        harness.get_by_label_contains("New key").click();
-        harness.run_steps(3);
+        open_new_ssh_key(&mut harness);
         assert!(harness.query_by_label(warning).is_some());
         harness.get_by_label("Algorithm").click();
         harness.run_steps(3);
@@ -676,11 +968,9 @@ mod tests {
     fn new_key_form_creates_a_protected_post_quantum_key() {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = harness(&dir);
-        open(&mut harness, Page::SshKeys);
-        harness.get_by_label_contains("New key").click();
-        harness.run_steps(3);
-        type_into(&mut harness, "Passphrase", "correct horse");
-        type_into(&mut harness, "Repeat the passphrase", "correct horse");
+        open_new_ssh_key(&mut harness);
+        type_into(&mut harness, "Password", "correct horse");
+        type_into(&mut harness, "Repeat password", "correct horse");
         harness.get_by_label("Create key").click();
         let store = km_ssh::store::KeyStore::new(dir.path().join("ssh"));
         wait_for(&mut harness, |_| !store.list().unwrap().is_empty());
@@ -700,8 +990,10 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let before = "[user]\n\temail = me@example.org\n";
         std::fs::write(&file, before).unwrap();
+        // The page shows the whole key. A long one could push the button out of the window,
+        // depending on where its random letters allow a new line.
         km_ssh::store::KeyStore::new(paths.ssh())
-            .generate("id", SshAlgorithm::default(), "", None)
+            .generate("id", SshAlgorithm::Ed25519, "", None)
             .unwrap();
         let mut harness = harness(&dir);
         open(&mut harness, Page::Git);
@@ -733,10 +1025,10 @@ mod tests {
             settings.lists.view = km_core::settings::ListView::Grid;
             open(&mut harness, Page::Hosts);
             wait_for(&mut harness, |harness| {
-                harness.query_by_label_contains("  Both ways").is_some()
+                harness.query_by_label("Both ways").is_some()
             });
-            let last = harness.get_by_label_contains("  Both ways").rect();
-            let install = harness.get_by_label_contains("  Install key").rect();
+            let last = harness.get_by_label("Both ways").rect();
+            let install = harness.get_by_label("Install key").rect();
             assert!((last.top() - install.top()).abs() < 1.0, "at {size}");
         }
     }
@@ -745,12 +1037,10 @@ mod tests {
     fn long_passphrases_are_not_cut_off() {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = harness(&dir);
-        open(&mut harness, Page::SshKeys);
-        harness.get_by_label_contains("New key").click();
-        harness.run_steps(3);
+        open_new_ssh_key(&mut harness);
         let long = "correct horse ".repeat(20);
-        type_into(&mut harness, "Passphrase", &long);
-        type_into(&mut harness, "Repeat the passphrase", &long);
+        type_into(&mut harness, "Password", &long);
+        type_into(&mut harness, "Repeat password", &long);
         harness.get_by_label("Create key").click();
         let store = km_ssh::store::KeyStore::new(dir.path().join("ssh"));
         let list = store.clone();
@@ -772,18 +1062,20 @@ mod tests {
         let mut harness = harness(&dir);
         open(&mut harness, Page::SshKeys);
         wait_for(&mut harness, |h| h.query_by_label("second").is_some());
-        harness.get_by_label("second").click();
-        harness.run_steps(3);
-        harness.get_by_label_contains("Use for a host").click();
+        let buttons = harness.query_all_by_label_contains("Use for a host");
+        buttons.last().unwrap().click();
         harness.run_steps(3);
         assert_eq!(harness.state().page, Page::Hosts);
         let chosen = |h: &Harness<'static, App>| {
             h.query_by_role(egui::Role::ComboBox)
                 .and_then(|node| node.value())
         };
-        assert_eq!(chosen(&harness).as_deref(), Some("second"));
-        let hint = harness.query_by_label_contains("Choose a host to install second");
-        assert!(hint.is_some());
+        let has = |h: &Harness<'static, App>, text| h.query_by_label_contains(text).is_some();
+        wait_for(&mut harness, |h| {
+            has(h, "Choose a host to install second") && has(h, "Install key")
+        });
+        harness.get_by_label_contains("Install key").click();
+        wait_for(&mut harness, |h| chosen(h).as_deref() == Some("second"));
     }
 
     #[test]
@@ -795,8 +1087,8 @@ mod tests {
         harness.run_steps(3);
         type_into(&mut harness, "Name", "Me");
         type_into(&mut harness, "Email address", "me@example.org");
-        type_into(&mut harness, "Passphrase", "correct horse");
-        type_into(&mut harness, "Repeat the passphrase", "correct horse");
+        type_into(&mut harness, "Password", "correct horse");
+        type_into(&mut harness, "Repeat password", "correct horse");
         harness.get_by_label("Create key").click();
         let store = km_pgp::store::KeyStore::new(Paths::below(dir.path()).openpgp());
         wait_for(&mut harness, |_| !store.list().unwrap().keys.is_empty());
@@ -811,9 +1103,7 @@ mod tests {
     fn sidebar_works_right_after_a_dialog_was_closed() {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = harness(&dir);
-        open(&mut harness, Page::SshKeys);
-        harness.get_by_label_contains("New key").click();
-        harness.run_steps(3);
+        open_new_ssh_key(&mut harness);
         harness.input_mut().events.push(egui::Event::Key {
             key: egui::Key::Escape,
             physical_key: None,
@@ -823,7 +1113,7 @@ mod tests {
         });
         // Draws only as many frames as the window asks for, like a desktop.
         harness.run();
-        let target = harness.get_by_label_contains("  Hosts").rect().center();
+        let target = harness.get_by_label("Hosts").rect().center();
         let button = |pressed| egui::Event::PointerButton {
             pos: target,
             button: egui::PointerButton::Primary,
@@ -849,7 +1139,7 @@ mod tests {
         let mut harness = harness(dir);
         open(&mut harness, Page::SshConfig);
         type_into(&mut harness, "New host", "fresh");
-        harness.get_by_label_contains("  Add").click();
+        harness.get_by_label("Add").click();
         harness.run_steps(3);
         assert!(harness.state().content.ssh_config.has_changes());
         assert!(harness.query_by_label_contains("SSH config *").is_some());
@@ -880,7 +1170,9 @@ mod tests {
         harness.run_steps(3);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "Host old\n");
         harness.get_by_label("Back up and save").click();
-        harness.run_steps(3);
+        wait_for(&mut harness, |h| {
+            !h.state().content.ssh_config.has_changes()
+        });
         assert!(
             std::fs::read_to_string(&path)
                 .unwrap()
@@ -936,7 +1228,7 @@ mod tests {
         type_into(&mut harness, "New host", "gamma");
         // Back in the field, so that the click has to take the focus away.
         type_into(&mut harness, "User name", "3");
-        click_at(&mut harness, "  Add");
+        click_at(&mut harness, "Add");
         let text = config_text(&harness);
         assert!(text.contains("User me23\n"), "{text}");
         assert!(text.contains("Host gamma\n"), "{text}");
@@ -957,7 +1249,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = type_user(&dir);
         assert!(harness.query_by_label("Discard and reload").is_some());
-        click_at(&mut harness, "  Hosts");
+        click_at(&mut harness, "Hosts");
         assert_eq!(harness.state().page, Page::Hosts);
         assert!(harness.state().content.ssh_config.has_changes());
         open(&mut harness, Page::SshConfig);
@@ -985,11 +1277,40 @@ mod tests {
         for _ in 0..6000 {
             harness.run_steps(1);
             if done(harness) {
+                // What is new has its final place only after some frames, and a click
+                // could miss it before.
+                harness.run_steps(3);
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("the expected change did not happen");
+    }
+
+    #[test]
+    fn keys_made_elsewhere_are_there_when_a_page_opens_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let mut harness = harness(&dir);
+        for (page, empty) in [
+            (Page::SshKeys, "No SSH keys yet"),
+            (Page::OpenPgp, "No OpenPGP keys yet"),
+        ] {
+            open(&mut harness, page);
+            wait_for(&mut harness, |h| h.query_by_label(empty).is_some());
+        }
+        let ssh = km_ssh::store::KeyStore::new(paths.ssh());
+        ssh.generate("made", SshAlgorithm::Ed25519, "", None)
+            .unwrap();
+        let pgp = km_pgp::store::KeyStore::new(paths.openpgp());
+        pgp.generate(PgpProfile::GnupgCompatible, "Anna", None, None)
+            .unwrap();
+        for (page, name) in [(Page::SshKeys, "made"), (Page::OpenPgp, "Anna")] {
+            open(&mut harness, page);
+            wait_for(&mut harness, |h| {
+                h.query_all_by_label(name).next().is_some()
+            });
+        }
     }
 
     fn press(harness: &mut Harness<'static, App>, label: &str) {
@@ -1056,6 +1377,9 @@ mod tests {
         wait_for(&mut harness, |h| output(h, "Encrypted").is_some());
         let message = output(&harness, "Encrypted").unwrap();
         assert!(message.starts_with("-----BEGIN PGP MESSAGE"), "{message}");
+        let tab = harness.get_by_role_and_label(egui::Role::Tab, "Decrypt");
+        tab.click();
+        harness.run_steps(3);
         type_into(&mut harness, "Encrypted text or file", &message);
         wait_for(&mut harness, |h| {
             h.query_by_label("Opens with the key of Me.").is_some()
@@ -1148,9 +1472,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = harness(&dir);
         let sidebar = &mut harness.state_mut().content.shared.settings.sidebar;
-        sidebar.hidden.insert(Page::SshKeys.id().to_owned());
+        sidebar.hidden.insert(Page::Agent.id().to_owned());
         press_key(&mut harness, egui::Modifiers::COMMAND, Key::PageDown);
-        assert_eq!(harness.state().page, Page::Hosts);
+        assert_eq!(harness.state().page, Page::Hardware);
         press_key(&mut harness, egui::Modifiers::COMMAND, Key::PageUp);
         press_key(&mut harness, egui::Modifiers::COMMAND, Key::PageUp);
         assert_eq!(harness.state().page, Page::Settings);
@@ -1164,7 +1488,7 @@ mod tests {
         let mut harness = harness(&dir);
         open(&mut harness, Page::SshKeys);
         press_key(&mut harness, egui::Modifiers::COMMAND, Key::N);
-        assert!(harness.query_by_label("Create key").is_some());
+        wait_for(&mut harness, |h| h.query_by_label("Create key").is_some());
         press_key(&mut harness, egui::Modifiers::COMMAND, Key::Num1);
         assert_eq!(harness.state().page, Page::SshKeys);
     }
@@ -1180,7 +1504,7 @@ mod tests {
         wait_for(&mut harness, |h| {
             h.query_by_label("This is an SSH private key.").is_some()
         });
-        harness.get_by_label_contains("  Import an SSH key").click();
+        harness.get_by_label("Import an SSH key").click();
         harness.run_steps(4);
         assert_eq!(harness.state().page, Page::SshKeys);
         let path = harness.get_by_label("Private key file").value().unwrap();
@@ -1278,9 +1602,9 @@ mod tests {
         settings.appearance.accent = [0, 120, 140];
         let file = dir.path().join("Sea.toml");
         type_into(&mut harness, "Theme file", &file.display().to_string());
-        harness.get_by_label_contains("  Export").click_accesskit();
+        harness.get_by_label("Export").click_accesskit();
         wait_for(&mut harness, |_| file.exists());
-        harness.get_by_label_contains("  Import").click_accesskit();
+        harness.get_by_label("Import").click_accesskit();
         let themes = |h: &Harness<'static, App>| h.state().content.shared.settings.themes.clone();
         wait_for(&mut harness, |h| !themes(h).is_empty());
         assert_eq!(themes(&harness)["Sea"].accent, [0, 120, 140]);
@@ -1341,8 +1665,8 @@ mod tests {
         harness.set_size(egui::vec2(900.0, 420.0));
         open(&mut harness, Page::Settings);
         harness.run_steps(30);
-        let name = section_label(Page::Settings);
-        let entry = harness.get_by_role_and_label(egui::Role::Button, &name);
+        let name = Page::Settings.title();
+        let entry = harness.get_by_role_and_label(egui::Role::Button, name);
         assert!(entry.rect().bottom() <= 420.0, "{:?}", entry.rect());
     }
 
@@ -1356,12 +1680,16 @@ mod tests {
             .with_context_setup(theme::install_fonts)
             .build_ui_state(|ui, app: &mut App| app.draw(ui), app);
         harness.run_steps(5);
+        let mut group = None;
         for page in visible_pages(&Sidebar::default()) {
+            if group.replace(page.group()) != Some(page.group()) {
+                // The title of the group, which folds it.
+                press_key(&mut harness, egui::Modifiers::NONE, Key::Tab);
+            }
             press_key(&mut harness, egui::Modifiers::NONE, Key::Tab);
             // Scrolling is animated.
             harness.run_steps(30);
-            let label = section_label(page);
-            let section = harness.get_by_label(&label);
+            let section = harness.get_by_role_and_label(egui::Role::Button, page.title());
             assert!(section.is_focused(), "{page:?}");
             let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 420.0));
             assert!(window.contains_rect(section.rect()), "{page:?}");

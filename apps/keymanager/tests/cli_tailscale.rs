@@ -1,10 +1,16 @@
 //! Lists and sets up the devices of a Tailscale network, which a script stands
 //! in for.
 #![cfg(unix)]
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
+use km_testkit::isolated;
 use std::process::Output;
 
 const STATUS: &str = r#"{
@@ -36,14 +42,8 @@ impl Home {
     fn run(&self, arguments: &str) -> Output {
         let mut path = vec![self.0.path().join("bin")];
         path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-        Command::cargo_bin("keymanager")
-            .unwrap()
-            .env("KEYMANAGER_HOME", self.0.path())
+        Command::from_std(isolated(env!("CARGO_BIN_EXE_keymanager"), self.0.path()))
             .env("PATH", std::env::join_paths(path).unwrap())
-            .env_remove("SSH_AUTH_SOCK")
-            .env("KEYMANAGER_NO_WINDOW", "1")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
             .args(arguments.split_whitespace())
             .output()
             .unwrap()
@@ -75,6 +75,10 @@ fn list_shows_what_can_be_reached() {
     assert!(lines[0].ends_with("Tailscale SSH, configured as storage"));
     assert!(lines[1].contains("web.example.ts.net"), "{list}");
     assert_eq!(home.ok("ssh tailscale list --all").lines().count(), 4);
+    let list = home.ok("--json ssh tailscale list --all");
+    let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+    let fields = km_testkit::json_fields(&list["data"]);
+    assert_eq!(fields, "[{address host name online os tailscale_ssh}]");
 }
 
 #[test]
@@ -91,7 +95,9 @@ fn add_writes_only_when_asked_to() {
         "Host web\n  HostName web.example.ts.net\n  User me\n  IdentityFile {}\n",
         key.display()
     );
-    assert_eq!(home.config(), expected);
+    let hosts = home.0.path().join("ssh/keymanager.conf");
+    assert_eq!(std::fs::read_to_string(hosts).unwrap(), expected);
+    assert!(home.config().starts_with("Include "));
     assert!(home.error(add).contains("as web already"));
 }
 

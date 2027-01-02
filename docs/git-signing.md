@@ -12,8 +12,8 @@ and `km-gpgsm` leave everything else, and all keys that are not in Key Manager, 
 Git has to know your address first: `git config --global user.email me@example.org`.
 
 In the window, the section *Git signing* does the same. From then on, git signs every commit
-and tag. To set up a single repository, or to sign with OpenPGP, see
-`keymanager git setup --help`.
+and tag. For a single repository, choose *One repository* there, or add `--repository FOLDER`. To sign
+with OpenPGP, see `keymanager git setup --help`.
 
 A certificate works too, and git then uses the format of S/MIME:
 
@@ -22,9 +22,12 @@ A certificate works too, and git then uses the format of S/MIME:
 If your git configuration is read-only, use the home-manager module described in
 [Packages](packages.md), or copy the options that the program shows.
 
+To stop signing, use `keymanager git setup --undo --save`, or *Stop signing* in the window. The list of
+people whose signatures git accepts stays.
+
 ## The agent
 
-The agent keeps unlocked keys in memory, so that git does not ask for the passphrase each
+The agent keeps unlocked keys in memory, so that git does not ask for the password each
 time. Signing with an OpenPGP key starts it when needed. For other keys, start it yourself:
 
     keymanager agent start                            # in the background, until `agent stop`
@@ -44,7 +47,8 @@ for the first time. The window has the same choices. Possible limits:
 
 An approval covers only the program and the purpose that the question named. Another one asks
 again. Another computer that you reach with agent forwarding needs your approval each time, also
-with `--approval first` or `15`. It gets no OpenPGP signatures.
+with `--approval first` or `15`. It gets no OpenPGP signatures. The agent learns where a request comes
+from only if OpenSSH 8.9 or newer runs here.
 
 With `ssh-add`, you choose by its own options, as with the agent of OpenSSH: a key is used without
 asking, or asks each time with `ssh-add -c`. `keymanager ssh agent add` and *Add to agent* on the
@@ -54,33 +58,39 @@ first use; other agents follow their own rules.
 The limits stay when another program adds the same key again, as `ssh` does with
 `AddKeysToAgent`. To change them, add the key again with `keymanager agent add`.
 
-`keymanager agent lock` stops all use until `unlock`.
+`keymanager agent lock` stops all use until `unlock`. If the agent
+[stands in for that of GnuPG](openpgp.md#use-your-keys-in-programs-that-need-gpg), the one of GnuPG
+runs behind it and does not know of the lock.
+
+After an update of Key Manager, [start the agent again](updates.md#update). Until then, the old
+version goes on running.
 
 ### When it forgets keys
 
-You type a passphrase once, and the key is then ready until one of these happens:
+You type a password once, and the key is then ready until one of these happens:
 
 - **Its time is over.** This is 4 hours after it was added, unless you chose another time for
   the key. It applies to keys from `ssh-add` and from `AddKeysToAgent yes` in
   `~/.ssh/config` too.
 - **You leave.** The agent forgets all keys when the screen is locked or the computer sleeps.
-- **You delete its file.** The agent then does not know the key any more. This does not apply
-  to keys from `ssh-add`.
+- **You delete its file.** The agent then does not know the key any more, whichever program
+  added it. It notices this only for files in `~/.ssh`. If you delete a key with Key Manager, the
+  agent that SSH uses now forgets it too, also if that is another one.
 - The agent stops.
 
 In the first two cases, the agent still knows which key it was and with which limits. It asks
-for the passphrase when a program needs the key again. Your approvals are forgotten too. Only
-keys from `ssh-add` have to be added again, because the agent does not know their file.
+for the password when a program needs the key again. Your approvals are forgotten too. Only
+keys from `ssh-add` have to be added again, because the agent does not read their files.
 
-The question for a passphrase names the program and the purpose. So with `--approval first`,
-typing it counts as your approval for them. A key without a passphrase would return by itself, so
+The question for a password names the program and the purpose. So with `--approval first`,
+typing it counts as your approval for them. A key without a password would return by itself, so
 the agent asks whether the program may use it. If nobody can be asked, it refuses.
 
-An OpenPGP key gets into the agent by itself: when git asks for its passphrase, the agent keeps
+An OpenPGP key gets into the agent by itself: when git asks for its password, the agent keeps
 the key. If no agent is running, for example after a restart of the computer, signing starts
-one. You have just typed the passphrase, so nothing more is asked while the agent keeps the
+one. You have just typed the password, so nothing more is asked while the agent keeps the
 key. With `keep_openpgp = false`, neither happens. The PIN of an [OpenPGP
-card](hardware.md#use-them-through-the-agent) is treated like the passphrase.
+card](hardware.md#use-them-through-the-agent) is treated like the password.
 
 All of this is in *Settings*, or in the [settings file](customising.md#the-settings-file):
 
@@ -88,15 +98,15 @@ All of this is in *Settings*, or in the [settings file](customising.md#the-setti
 [agent]
 forget_after_minutes = 240  # 0 keeps keys while the agent runs
 forget_on_lock = true
-keep_openpgp = true         # after you typed the passphrase for git
+keep_openpgp = true         # after you typed the password for git
 offer_keys = false          # offer all your keys from the start
 gnupg = false               # let gpg use this agent
 ```
 
 Changes apply to an agent that is running. A new time counts for keys that are added later, and
 `gnupg` when the agent starts the next time. With `offer_keys`, you do not add keys at all: the
-agent offers those of Key Manager, and asks for the passphrase at the first use. It asks for
-your approval if there is no passphrase, or when another program uses the key. Servers accept
+agent offers those of Key Manager, and asks for the password at the first use. It asks for
+your approval if there is no password, or when another program uses the key. Servers accept
 only a few attempts, so with many keys, name the right one with `IdentityFile`.
 
 `keymanager sign` and `keymanager decrypt` use an OpenPGP key in the agent too. A key that the
@@ -107,7 +117,7 @@ GNOME and KDE tell it, and so does `loginctl lock-session`. A program such as `h
 `swaylock` that you start directly does not. Without logind, `keymanager agent status` says
 that the lock cannot be noticed.
 
-On macOS and Windows, the agent looks at the screen every 10 seconds. This was not tried on a
+On macOS and Windows, the agent looks at the screen every 10 seconds. Nobody has tried this on a
 real computer yet.
 
 SSH programs and git with SSH keys use the agent once your shell knows about it. Put this
@@ -118,6 +128,20 @@ line into the start file of your shell, such as `~/.bashrc`:
 It starts the agent unless it is running already, so all your shells share one. If a service
 starts the agent, use `agent env` instead, which only prints where the agent is.
 
+On Windows, put this into the start file of PowerShell, whose path is in `$PROFILE`:
+
+    keymanager agent start | Out-Null
+    keymanager agent env | Invoke-Expression
+
+Only the OpenSSH of Windows can use the agent there, not the one that comes with Git for Windows. Tell
+git to use it:
+
+    git config --global gpg.ssh.program C:/Windows/System32/OpenSSH/ssh-keygen.exe
+    git config --global core.sshCommand C:/Windows/System32/OpenSSH/ssh.exe
+
+To stop it, use `keymanager agent stop`, or *Stop the agent* on the page *Agent*, which asks first. It
+then forgets all keys, and programs cannot use them until you start it again.
+
 The agent stays when you close the terminal. It can show its questions in a window only if it
 was started inside of the desktop. On a text console or through SSH, let it ask in your
 terminal instead:
@@ -125,7 +149,7 @@ terminal instead:
     keymanager agent terminal          # until you close the terminal, or `--off`
 
 This is enough for programs that you start in the same terminal, such as `ssh` and `git`. At
-the prompt of a shell, the agent does not ask, since the shell would read the passphrase. For
+the prompt of a shell, the agent does not ask, since the shell would read the password. For
 questions from programs elsewhere, such as an editor or a second login, give the agent a
 terminal of its own:
 
@@ -134,7 +158,7 @@ terminal of its own:
 A simple shell without line editing, such as `dash`, cannot be told apart from a program that
 waits for you. If you use one, choose its terminal only with `--wait`.
 
-Without a window or terminal to ask in, it refuses keys that need a passphrase or approval, and
+Without a window or terminal to ask in, it refuses keys that need a password or approval, and
 `agent add` and `agent status` say so. On a server or for scripts, add a key with
 `--approval always`.
 
@@ -147,8 +171,11 @@ It is off by default. Git with OpenPGP keys does not need it, see above.
 
 - **Linux:** a user service, see below
 - **NixOS and home-manager:** the option `programs.keymanager.agent.enable`, with
-  `socketActivation` and `gnupg` for the sockets
-- **macOS:** the file `io.keymanager.agent.plist` inside of the application explains how
+  `socketActivation` and `gnupg` for the sockets. For a [server](packages.md#nixos), NixOS also has
+  `agent.target`
+- **macOS:** the file `io.github.redfox0x20.keymanager.agent.plist` in the folder
+  `Contents/Resources` of the application explains how. If you used `io.keymanager.agent.plist` of an
+  earlier version, turn that off and delete it first
 - **Windows:** put a shortcut to `start-agent.vbs` into the startup folder
 
 #### Linux
@@ -213,3 +240,34 @@ For OpenPGP, give them your public key. For SSH keys, git looks into the file
 
 Websites decide themselves which algorithms they show as verified. If yours does not know
 post-quantum keys yet, sign with an Ed25519 key.
+
+## Check a commit of a colleague
+
+Git needs the key of your colleague, and you have to know that it is theirs.
+
+1. Get the key, for example as a file or from GitHub, and store it as a contact:
+
+       keymanager contacts import "Anna Berg" anna.pub
+       keymanager contacts add "Anna Berg" --address anna@example.org
+
+   The address must be the one in the commits.
+2. Ask Anna for the fingerprint, for example by telephone, and enter what she says:
+
+       keymanager contacts trust "Anna Berg" --fingerprint SHA256:... --allow-signing
+
+   For an OpenPGP key, leave out `--allow-signing`, which is for SSH keys.
+3. Let git check. `git setup` must have run once, also if you sign with another kind of key:
+
+       git verify-commit COMMIT
+       git log --show-signature
+
+| Git says | Meaning |
+|---|---|
+| `Good "git" signature for anna@example.org` | genuine, by an SSH key that you allowed |
+| `Good "git" signature with`, `No principal matched` | an SSH key signed, but you have not allowed it |
+| `Good signature from "Anna Berg <anna@example.org>"` | genuine, by an OpenPGP key. Look at the next lines: a warning says if you have not confirmed the key |
+| `No public key` | the key is not here, so nothing is certain |
+| `BAD signature`, `Could not verify signature` | the commit was changed or forged. Do not use it |
+
+A commit without a signature shows nothing at all. A good signature says who signed, not who wrote
+the commit, so compare the name with the author.

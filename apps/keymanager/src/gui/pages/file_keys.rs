@@ -3,22 +3,26 @@
 use crate::activity;
 use crate::contacts::{Advice, open_book};
 use crate::files::{age_keys, minisign_keys};
-use crate::gui::pages::parts::{FileField, danger_button};
-use crate::gui::pages::{Shared, finish_work};
+use crate::gui::dialogs::{Action, Dialogs};
+use crate::gui::pages::Shared;
+use crate::gui::pages::parts::{
+    FileField, PassphraseChange, Reading, danger_button, passphrase_changed,
+};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, badge, buttons, callout, card, description,
-    dialog as dialog_window, item_title, labelled, loaded, strength_badge, text_field,
+    NewPassphrase, SecretInput, algorithm_badges, badge, buttons, callout, card, delete_buttons,
+    description, item_title, labelled, strength_badge, symbol_button, text_field, working,
 };
-use crate::gui::worker::{Task, Work};
+use crate::gui::worker::Task;
 use anyhow::{Context as _, Result, ensure};
 use egui::{Align, ComboBox, Layout, Ui};
 use egui_phosphor::regular as icon;
-use km_core::algorithm::Strength;
+use km_core::algorithm::{Family, Strength};
 use km_files::{PrivatePart, age, check_name, identities, minisign};
 use km_platform::paths::Paths;
 use secrecy::SecretString;
 use std::path::Path;
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 /// Which keys a list shows.
@@ -134,7 +138,7 @@ impl Kind {
         if private {
             ensure!(
                 passphrase.is_some(),
-                "This is a private key. Enter its passphrase, or a new one if it has none."
+                "This is a private key. Enter its password, or a new one if it has none."
             );
         }
         match self {
@@ -144,12 +148,30 @@ impl Kind {
             Self::Minisign => {
                 ensure!(
                     !private || minisign::is_protected(&text),
-                    "This private key has no passphrase. Add one with `minisign -C` first."
+                    "This private key has no password. Add one with `minisign -C` first."
                 );
                 minisign_keys(paths).import(name, &text, passphrase)?;
             }
         }
         activity::record(paths, &format!("Imported {}", self.one()), name);
+        Ok(())
+    }
+
+    fn change_passphrase(
+        self,
+        paths: &Paths,
+        name: &str,
+        [old, new]: [Option<&SecretString>; 2],
+    ) -> Result<()> {
+        match self {
+            Self::Age => {
+                age_keys(paths).change_passphrase(name, old, new)?;
+            }
+            Self::Minisign => {
+                minisign_keys(paths).change_passphrase(name, old, new)?;
+            }
+        }
+        activity::record(paths, "Changed a password", name);
         Ok(())
     }
 
@@ -185,10 +207,24 @@ impl Algorithm {
         }
     }
 
+    const fn family(self) -> Option<Family> {
+        match self {
+            Self::Age(algorithm) => algorithm.family(),
+            Self::Minisign(algorithm) => algorithm.family(),
+        }
+    }
+
     const fn strength(self) -> Strength {
         match self {
             Self::Age(algorithm) => algorithm.strength(),
             Self::Minisign(algorithm) => algorithm.strength(),
+        }
+    }
+
+    const fn brief(self) -> &'static str {
+        match self {
+            Self::Age(algorithm) => algorithm.brief(),
+            Self::Minisign(algorithm) => algorithm.brief(),
         }
     }
 
@@ -226,6 +262,10 @@ enum Dialog {
         file: FileField,
         passphrase: SecretInput,
     },
+    Passphrase {
+        name: String,
+        change: PassphraseChange,
+    },
     Delete {
         key: Key,
         typed: String,
@@ -234,54 +274,55 @@ enum Dialog {
 
 pub struct Keys {
     kind: Kind,
-    list: Option<Task<Result<Vec<Key>, String>>>,
-    dialog: Option<Dialog>,
-    work: Option<Work>,
+    list: Reading<Vec<Key>>,
+    dialogs: Dialogs<Dialog>,
 }
 
 impl Keys {
-    pub const fn new(kind: Kind) -> Self {
+    pub fn new(kind: Kind) -> Self {
         Self {
             kind,
-            list: None,
-            dialog: None,
-            work: None,
+            list: Reading::default(),
+            dialogs: Dialogs::new(),
         }
     }
 
     pub fn refresh(&mut self) {
-        self.list = None;
+        self.list.refresh();
     }
 
     /// Asks for the name of a key to import.
     pub fn import(&mut self, path: Option<&Path>) {
         let mut file = FileField::default();
-        file.path = path
-            .map(|path| path.display().to_string())
-            .unwrap_or_default();
-        self.dialog = Some(Dialog::Import {
+        file.path = path.map_or_default(|path| path.display().to_string());
+        self.dialogs.open(Dialog::Import {
             name: String::new(),
             file,
             passphrase: SecretInput::default(),
         });
     }
 
-    pub fn collect(&mut self, shared: &mut Shared) {
-        if finish_work(&mut self.work, shared) {
-            self.list = None;
+    #[cfg(test)]
+    pub fn has(&self, name: &str) -> bool {
+        let keys = self.list.last();
+        keys.is_some_and(|keys| keys.iter().any(|key| key.name == name))
+    }
+
+    /// Returns whether the keys may have changed.
+    pub fn collect(&mut self, shared: &mut Shared) -> bool {
+        let is_changed = self.dialogs.collect(&mut shared.notices);
+        if is_changed {
+            self.refresh();
         }
+        is_changed
     }
 
     /// Returns the keys once they are there, and shows progress or errors.
-    pub fn load(&mut self, ui: &mut Ui, paths: &Paths) -> Option<Vec<Key>> {
+    pub fn load(&mut self, ui: &mut Ui, paths: &Paths) -> Option<Arc<Vec<Key>>> {
         let kind = self.kind;
-        let task = self.list.get_or_insert_with(|| {
-            let paths = paths.clone();
-            Task::spawn(ui.ctx(), move || {
-                kind.list(&paths).map_err(|error| format!("{error:#}"))
-            })
-        });
-        loaded(ui, task, "The keys could not be read.").cloned()
+        self.list.show(ui, paths, move |paths| {
+            kind.list(paths).map_err(|error| format!("{error:#}"))
+        })
     }
 
     /// Shows the card with all keys.
@@ -293,7 +334,7 @@ impl Keys {
                     let text = "Create a key, or import the public key of someone else.";
                     description(ui, text);
                 }
-                for key in &keys {
+                for key in keys.iter() {
                     self.row(ui, key, shared);
                     ui.separator();
                 }
@@ -304,7 +345,7 @@ impl Keys {
                     .button(format!("{}  {}", icon::PLUS, label("New")))
                     .clicked()
                 {
-                    self.dialog = Some(Dialog::Create {
+                    self.dialogs.open(Dialog::Create {
                         name: String::new(),
                         algorithm: Algorithm::default_of(self.kind),
                         passphrase: NewPassphrase::default(),
@@ -316,8 +357,8 @@ impl Keys {
                 {
                     self.import(None);
                 }
-                if self.work.is_some() {
-                    ui.spinner();
+                if self.dialogs.is_working() {
+                    working(ui, "Reading your keys");
                 }
             });
         });
@@ -326,7 +367,7 @@ impl Keys {
 
     fn row(&mut self, ui: &mut Ui, key: &Key, shared: &mut Shared) {
         /// Least width for the buttons beside the name.
-        const WIDE: f32 = 620.0;
+        const WIDE: f32 = 800.0;
         if ui.available_width() < WIDE {
             ui.horizontal_wrapped(|ui| about(ui, key));
             ui.horizontal_wrapped(|ui| self.row_buttons(ui, key, shared));
@@ -342,36 +383,45 @@ impl Keys {
     /// Shows the buttons of a key, in the opposite order where a row starts at
     /// its end.
     fn row_buttons(&mut self, ui: &mut Ui, key: &Key, shared: &mut Shared) {
-        let deletes = if ui.layout().prefer_right_to_left() {
-            [true, false]
-        } else {
-            [false, true]
-        };
-        for deletes in deletes {
-            if deletes {
-                if danger_button(ui, format!("{}  Delete", icon::TRASH)).clicked() {
-                    self.dialog = Some(Dialog::Delete {
-                        key: key.clone(),
-                        typed: String::new(),
-                    });
+        let mut buttons = [RowButton::Copy, RowButton::Passphrase, RowButton::Delete];
+        if ui.layout().prefer_right_to_left() {
+            buttons.reverse();
+        }
+        for button in buttons {
+            match button {
+                RowButton::Copy => {
+                    if symbol_button(ui, true, icon::COPY, "Copy public key").clicked() {
+                        ui.ctx().copy_text(key.public.clone());
+                        shared.notices.success("Public key copied.");
+                    }
                 }
-            } else if ui
-                .button(format!("{}  Copy public key", icon::COPY))
-                .clicked()
-            {
-                ui.ctx().copy_text(key.public.clone());
-                shared.notices.success("Public key copied.");
+                RowButton::Passphrase => {
+                    if key.is_own()
+                        && symbol_button(ui, true, icon::PASSWORD, "Change password").clicked()
+                    {
+                        self.dialogs.open(Dialog::Passphrase {
+                            name: key.name.clone(),
+                            change: PassphraseChange::new(key.is_locked()),
+                        });
+                    }
+                }
+                RowButton::Delete => {
+                    if danger_button(ui, format!("{}  Delete", icon::TRASH)).clicked() {
+                        self.dialogs.open(Dialog::Delete {
+                            key: key.clone(),
+                            typed: String::new(),
+                        });
+                    }
+                }
             }
         }
     }
 
     fn dialog(&mut self, ui: &Ui, shared: &Shared) {
-        let Some(dialog) = &mut self.dialog else {
-            return;
-        };
         let kind = self.kind;
         let id = format!("{}-key-dialog", kind.label());
-        let (dismissed, action) = dialog_window(ui.ctx(), &id, 420.0, |ui| match dialog {
+        let dialogs = &mut self.dialogs;
+        dialogs.show(ui.ctx(), &id, 420.0, |ui, dialog| match dialog {
             Dialog::Create {
                 name,
                 algorithm,
@@ -382,18 +432,20 @@ impl Keys {
                 file,
                 passphrase,
             } => import(ui, kind, name, file, passphrase, shared),
+            Dialog::Passphrase { name, change } => {
+                change_passphrase(ui, kind, name, change, shared)
+            }
             Dialog::Delete { key, typed } => delete(ui, kind, key, typed, shared),
         });
-        match action {
-            Action::Run(work) => {
-                self.work = Some(work);
-                self.dialog = None;
-            }
-            Action::Close => self.dialog = None,
-            Action::None if dismissed => self.dialog = None,
-            Action::None => {}
-        }
     }
+}
+
+/// What can be done with a key in the list.
+#[derive(Clone, Copy)]
+enum RowButton {
+    Copy,
+    Passphrase,
+    Delete,
 }
 
 /// Name and state of a key.
@@ -404,7 +456,7 @@ fn about(ui: &mut Ui, key: &Key) {
         PrivatePart::Encrypted => {}
         PrivatePart::Unencrypted => {
             let why = "Anyone who copies the file can use it";
-            badge(ui, Tone::Warning, "No passphrase").on_hover_text(why);
+            badge(ui, Tone::Warning, "No password").on_hover_text(why);
         }
         PrivatePart::Missing => {
             let why = "Public key of someone else";
@@ -416,7 +468,7 @@ fn about(ui: &mut Ui, key: &Key) {
 
 /// Runs a change in the background and reports it with `message`.
 fn run(ui: &Ui, message: String, change: impl FnOnce() -> Result<()> + Send + 'static) -> Action {
-    Action::Run(Task::spawn(ui.ctx(), move || {
+    Action::Run(Task::action(ui.ctx(), move || {
         change()
             .map(|()| message)
             .map_err(|error| format!("{error:#}"))
@@ -434,27 +486,31 @@ fn create(
     ui.heading(format!("New {} key", kind.label()));
     text_field(ui, "Name", name, "For example work");
     labelled(ui, "Algorithm", |ui| {
-        let row = ui.horizontal(|ui| {
-            let field = ComboBox::from_id_salt("algorithm");
-            let field = field.selected_text(algorithm.label()).width(220.0);
-            let field = field.show_ui(ui, |ui| {
-                for choice in kind.algorithms() {
-                    ui.selectable_value(algorithm, choice, choice.label());
-                }
-            });
-            strength_badge(ui, algorithm.strength());
-            field.response
+        let field = ComboBox::from_id_salt("algorithm");
+        let field = field.selected_text(algorithm.label()).width(220.0);
+        let field = field.show_ui(ui, |ui| {
+            for choice in kind.algorithms() {
+                ui.selectable_value(algorithm, choice, choice.label());
+            }
         });
-        row.inner
+        field.response
     });
-    description(ui, algorithm.note());
+    algorithm_badges(
+        ui,
+        algorithm.strength(),
+        algorithm.family(),
+        algorithm.brief(),
+        algorithm.note(),
+    );
     passphrase.show(ui);
     let problem = match check_name(name) {
         Err(_) if name.is_empty() => Some("Enter a name.".to_owned()),
         Err(error) => Some(error.to_string()),
         Ok(()) => passphrase.problem().map(str::to_owned),
     };
-    if let Some(problem) = &problem {
+    if let Some(problem) = &problem
+        && ui.is_enabled()
+    {
         description(ui, problem);
     }
     match buttons(ui, "Create key", problem.is_none()) {
@@ -486,7 +542,7 @@ fn import(
         "/path/to/key",
         shared,
     );
-    passphrase.show(ui, "Passphrase, only for a private key");
+    passphrase.show(ui, "Password, only for a private key");
     let ready = check_name(name).is_ok() && !file.is_empty();
     match buttons(ui, "Import", ready) {
         (true, _) => Action::Close,
@@ -495,6 +551,27 @@ fn import(
             let passphrase = (!passphrase.is_empty()).then(|| passphrase.take());
             run(ui, format!("Imported {name}."), move || {
                 kind.import(&paths, &name, &file, passphrase.as_ref())
+            })
+        }
+        _ => Action::None,
+    }
+}
+
+fn change_passphrase(
+    ui: &mut Ui,
+    kind: Kind,
+    name: &str,
+    change: &mut PassphraseChange,
+    shared: &Shared,
+) -> Action {
+    match change.show(ui, name) {
+        (true, _) => Action::Close,
+        (_, true) => {
+            let (paths, name) = (shared.paths.clone(), name.to_owned());
+            let [old, new] = change.take();
+            let text = passphrase_changed(&name, new.is_some());
+            run(ui, text, move || {
+                kind.change_passphrase(&paths, &name, [old.as_ref(), new.as_ref()])
             })
         }
         _ => Action::None,
@@ -519,7 +596,7 @@ fn delete(ui: &mut Ui, kind: Kind, key: &Key, typed: &mut String, shared: &Share
         ui.label(text);
     }
     text_field(ui, "Type the name of the key to confirm", typed, "");
-    match buttons(ui, "Delete permanently", *typed == key.name) {
+    match delete_buttons(ui, "Delete permanently", *typed == key.name) {
         (true, _) => Action::Close,
         (_, true) => {
             let (paths, name) = (shared.paths.clone(), key.name.clone());
@@ -528,5 +605,54 @@ fn delete(ui: &mut Ui, kind: Kind, key: &Key, typed: &mut String, shared: &Share
             })
         }
         _ => Action::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::commands::Intent;
+    use crate::gui::pages::Page;
+    use crate::gui::pages::testing::{open, wait};
+    use egui::Role;
+    use egui_kittest::kittest::Queryable;
+
+    #[test]
+    fn passphrase_of_a_key_can_be_changed() {
+        for kind in [Kind::Age, Kind::Minisign] {
+            let dir = tempfile::tempdir().unwrap();
+            let paths = Paths::below(dir.path());
+            let algorithm = Algorithm::default_of(kind);
+            algorithm.generate(&paths, "work", None).unwrap();
+            let page = match kind {
+                Kind::Age => Page::Encryption,
+                Kind::Minisign => Page::Files,
+            };
+            let mut harness = open(page, paths.clone());
+            if kind == Kind::Age {
+                harness.state_mut().shared.start(Intent::AgeKeys, None);
+            }
+            let button = Role::Button;
+            let label = "  Change password";
+            wait(&mut harness, |h| h.query_by_label_contains(label).is_some());
+            harness.get_by_label_contains(label).click();
+            harness.run_steps(6);
+            for label in ["Password", "Repeat password"] {
+                harness
+                    .get_by_role_and_label(Role::PasswordInput, label)
+                    .focus();
+                harness.run_steps(2);
+                harness
+                    .get_by_role_and_label(Role::PasswordInput, label)
+                    .type_text("secret");
+                harness.run_steps(6);
+            }
+            let buttons = harness.query_all_by_role_and_label(button, "Change password");
+            buttons.last().unwrap().click();
+            wait(&mut harness, |h| {
+                h.query_by_label("Changed the password of work.").is_some()
+            });
+            assert!(kind.list(&paths).unwrap()[0].is_locked());
+        }
     }
 }

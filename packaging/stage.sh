@@ -59,7 +59,7 @@ fi
 
 licenses=$share/licenses/keymanager
 mkdir -p "$licenses"
-install -m644 "$source_dir/../LICENSE" "$licenses/"
+install -m644 "$source_dir/../LICENSE" "$source_dir/THIRD-PARTY-LICENSES.txt" "$licenses/"
 
 # A program without the graphical interface has no such command.
 has_gui=

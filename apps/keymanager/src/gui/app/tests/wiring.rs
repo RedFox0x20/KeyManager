@@ -31,8 +31,9 @@ const FORMS: &[(Intent, &str)] = &[
     (Intent::Timestamp, "File to prove"),
     (Intent::CheckServer, "Host name"),
     (Intent::EncryptForAge, "Text, file or folder to encrypt"),
-    (Intent::DecryptAge, "Encrypted text or .age file"),
+    (Intent::DecryptAge, "Encrypted text or file"),
     (Intent::ImportAgeKey, "Import age key"),
+    (Intent::AgeKeys, "Keys for age"),
     (Intent::SignMinisign, "File to sign"),
     (Intent::VerifyMinisign, "Signature file"),
     (Intent::ImportMinisignKey, "Import minisign key"),
@@ -65,8 +66,12 @@ fn every_action_opens_its_form() {
     for &(intent, form) in FORMS {
         start(&mut harness, intent);
         let is_open = |h: &Harness<'static, App>| h.state().page == intent.page() && shows(h, form);
-        for _ in 0..50 {
+        // Some forms wait until the keys are read, which takes long on a busy computer.
+        for round in 0..3000 {
             harness.run_steps(1);
+            if round >= 20 && is_open(&harness) {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         if !is_open(&harness) {
@@ -102,7 +107,7 @@ fn chosen_file_is_filled_in() {
         (Intent::SmimeCreate, "Text or file to protect"),
         (Intent::SmimeOpen, "Message or signature to open"),
         (Intent::EncryptForAge, "Text, file or folder to encrypt"),
-        (Intent::DecryptAge, "Encrypted text or .age file"),
+        (Intent::DecryptAge, "Encrypted text or file"),
         (Intent::ImportAgeKey, "File with a public or private key"),
         (Intent::SignMinisign, "File to sign"),
         (Intent::VerifyMinisign, "Signature file"),
@@ -155,10 +160,7 @@ fn drop_and_choose(kind: &str, name: &str, contents: &str, intent: Intent, field
     drop_file(&mut harness, &file);
     let question = format!("This is {kind}.");
     wait_for(&mut harness, |h| h.query_by_label(&question).is_some());
-    press(
-        &mut harness,
-        &format!("{}  {}", intent.page().icon(), intent.title()),
-    );
+    press(&mut harness, intent.title());
     let path = file.display().to_string();
     wait_for(&mut harness, |h| {
         h.query_all_by_label(field)
@@ -182,7 +184,7 @@ fn dropped_files_reach_the_forms_of_the_new_pages() {
             "a.age",
             "age-encryption.org/v1\n",
             Intent::DecryptAge,
-            "Encrypted text or .age file",
+            "Encrypted text or file",
         ),
         (
             "a minisign signature",
@@ -215,6 +217,36 @@ fn dropped_files_reach_the_forms_of_the_new_pages() {
     ] {
         drop_and_choose(kind, name, contents, intent, field);
     }
+}
+
+#[test]
+fn replacing_a_key_opens_its_form_once_the_keys_are_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let words = ["ssh", "generate", "id_old", "--algorithm", "ed25519"];
+    let words = [&words[..], &["--no-passphrase"]].concat();
+    crate::cli::run_for_test(&Paths::below(dir.path()), &words).unwrap();
+    let mut harness = harness(&dir);
+    start(&mut harness, Intent::ReplaceSshKey);
+    wait_for(&mut harness, |h| {
+        h.query_by_label("Replace it by").is_some()
+    });
+    let old = harness.get_by_label("Old key");
+    assert_eq!(old.value().as_deref(), Some("id_old"));
+}
+
+#[test]
+fn dialog_opened_while_a_dropped_file_is_read_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = harness(&dir);
+    let file = dir.path().join("note.txt");
+    std::fs::write(&file, "test").unwrap();
+    harness.state_mut().help = true;
+    harness.run_steps(3);
+    harness.state_mut().dropped = Dropped::found(&file);
+    harness.run_steps(3);
+    assert!(shows(&harness, "Close the dialog first"));
+    assert!(harness.query_by_label("Keyboard shortcuts").is_some());
+    assert!(harness.query_by_label("What do you want to do?").is_none());
 }
 
 #[test]
@@ -266,4 +298,20 @@ fn first_steps_show_what_the_activity_log_remembers() {
     open(&mut window, Page::Algorithms);
     open(&mut window, Page::Dashboard);
     wait_for(&mut window, |h| done(h) == 2);
+}
+
+#[test]
+fn every_page_tells_the_version_and_the_licence() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = harness(&dir);
+    for page in [Page::Encryption, Page::Hosts] {
+        open(&mut harness, page);
+        let version = format!("Key Manager {}", env!("CARGO_PKG_VERSION"));
+        harness.get_by_label(&version);
+        harness.get_by_label("Copyright © 2026 RedFox0x20");
+        for name in ["MIT License", "GitHub"] {
+            let link = harness.get_by_label(name);
+            assert_eq!(link.accesskit_node().role(), egui::Role::Link);
+        }
+    }
 }

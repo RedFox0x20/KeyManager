@@ -20,7 +20,10 @@
 use crate::key::KeyError;
 use crate::store::{KeyEntry, KeyStore, StoreError, algorithm_name, check_name, strength};
 use km_core::algorithm::{SshAlgorithm, Strength};
-use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
+use km_platform::command::Logged as _;
+use km_platform::fs::{
+    Existing, TEMPORARY, WriteError, create_private_dir, private_temp_dir_in, write_private,
+};
 use km_platform::tools::background_command;
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
@@ -87,6 +90,12 @@ pub enum AuthorityError {
     /// The certificate is from somebody else.
     #[error("this certificate was not issued by the authority `{0}`, or it was changed")]
     NotFromHere(String),
+    /// It could stand for something that was revoked.
+    #[error(
+        "{0} is no record of a revocation, so it is not certain what is revoked. If it is a copy of \
+         another file there, remove it"
+    )]
+    UnknownRecord(PathBuf),
     /// OpenSSH could not write the list of revoked certificates.
     #[error("cannot write the revocation list with ssh-keygen: {0}")]
     RevocationList(String),
@@ -468,24 +477,22 @@ fn file_name(serial: u64) -> String {
     format!("{serial:08}")
 }
 
-/// Names of the files in a directory, which may be missing.
-fn file_names(dir: &Path) -> Result<Vec<String>, AuthorityError> {
+/// The number in the name of a file, if it is one.
+fn serial(name: &str) -> Option<u64> {
+    let number = name.strip_suffix(".pub").unwrap_or(name);
+    let is_number = number.bytes().all(|byte| byte.is_ascii_digit());
+    is_number.then(|| number.parse().ok())?
+}
+
+/// The numbers of the certificates in a directory, which may be missing.
+fn serials(dir: &Path) -> Result<BTreeSet<u64>, AuthorityError> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
         Err(error) => return Err(io_error(dir)(error)),
     };
     Ok(entries
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .collect())
-}
-
-/// Those that are numbers.
-fn serials(dir: &Path) -> Result<BTreeSet<u64>, AuthorityError> {
-    let names = file_names(dir)?;
-    let numbers = names.iter();
-    Ok(numbers
-        .filter_map(|name| name.trim_end_matches(".pub").parse().ok())
+        .filter_map(|entry| serial(entry.ok()?.file_name().to_str()?))
         .collect())
 }
 
@@ -838,20 +845,36 @@ struct Revoked {
 impl Revoked {
     fn read(directory: &Path) -> Result<Self, AuthorityError> {
         let folder = directory.join(REVOKED);
-        let mut keys = BTreeMap::new();
-        for name in file_names(&folder)? {
+        let mut revoked = Self {
+            serials: BTreeSet::new(),
+            keys: BTreeMap::new(),
+        };
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(revoked),
+            Err(error) => return Err(io_error(&folder)(error)),
+        };
+        for entry in entries {
+            // Leaving something out would allow a certificate again.
+            let path = entry.map_err(io_error(&folder))?.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if name.starts_with('.') {
+                // Never one of our records. We start to write them under such a name,
+                // and some systems add files of their own.
+                continue;
+            }
             if name.starts_with(KEY_PREFIX) {
-                let path = folder.join(&name);
                 let text = std::fs::read_to_string(&path).map_err(io_error(&path))?;
-                // Leaving out a damaged file would allow the key again.
                 let key = parse_public_key(&text)?;
-                keys.insert(key.fingerprint(HashAlg::Sha256).to_string(), text);
+                let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+                revoked.keys.insert(fingerprint, text);
+            } else if let Some(serial) = serial(&name) {
+                revoked.serials.insert(serial);
+            } else {
+                return Err(AuthorityError::UnknownRecord(path));
             }
         }
-        Ok(Self {
-            serials: serials(&folder)?,
-            keys,
-        })
+        Ok(revoked)
     }
 
     fn contains(&self, certificate: &Certificate) -> bool {
@@ -889,7 +912,7 @@ fn add_record(directory: &Path, name: &str, text: &str) -> Result<(), AuthorityE
 
 /// Lets OpenSSH write a list of revoked certificates.
 fn make_list(directory: &Path, public_key: &str, records: &str) -> Result<Vec<u8>, AuthorityError> {
-    let work = tempfile::tempdir_in(directory).map_err(io_error(directory))?;
+    let work = private_temp_dir_in(directory, TEMPORARY).map_err(io_error(directory))?;
     let [list, key, output] = ["list", "key.pub", "krl"].map(|file| work.path().join(file));
     write_private(&list, records.as_bytes(), Existing::Keep)?;
     write_private(&key, public_key.as_bytes(), Existing::Keep)?;
@@ -905,6 +928,7 @@ fn make_list(directory: &Path, public_key: &str, records: &str) -> Result<Vec<u8
         .arg(&key)
         .arg(&list)
         .stdin(Stdio::null())
+        .logged()
         .output()
         .map_err(|error| AuthorityError::RevocationList(error.to_string()))?;
     if !result.status.success() {
@@ -1042,6 +1066,38 @@ mod tests {
         let list = authorities.issued("work").unwrap();
         assert_eq!(list.certificates[0].certificate, good);
         assert_eq!((list.certificates.len(), list.damaged), (1, vec![damaged]));
+    }
+
+    #[test]
+    fn unknown_name_among_the_revoked_is_not_ignored() {
+        let (_dir, authorities) = authority(SshAlgorithm::Ed25519);
+        let request = request(&["me"]);
+        let issued = authorities.issue("work", None, &public_key(), &request);
+        let issued = issued.unwrap();
+        authorities.revoke("work", issued.serial).unwrap();
+        let folder = authorities.dir.join("work").join(REVOKED);
+        // Left behind by an interruption, or by macOS.
+        for name in [".keymanager-x", ".DS_Store"] {
+            std::fs::write(folder.join(name), "").unwrap();
+        }
+        assert!(authorities.is_revoked("work", &issued).unwrap());
+
+        // As some programs name their copies, and a number that is too large.
+        let record = folder.join(file_name(issued.serial));
+        for name in ["00000007 (1)", "+7", "99999999999999999999"] {
+            let other = folder.join(name);
+            std::fs::rename(&record, &other).unwrap();
+            let check = |error: AuthorityError| {
+                assert!(matches!(error, AuthorityError::UnknownRecord(_)), "{error}");
+                assert!(error.to_string().contains(name), "{error}");
+            };
+            check(authorities.is_revoked("work", &issued).unwrap_err());
+            check(authorities.issued("work").unwrap_err());
+            check(authorities.revocation_list("work").unwrap_err());
+            let again = authorities.issue("work", None, &public_key(), &request);
+            check(again.unwrap_err());
+            std::fs::rename(&other, &record).unwrap();
+        }
     }
 
     #[test]

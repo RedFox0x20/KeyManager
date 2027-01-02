@@ -1,0 +1,16 @@
+{"time":1798739136,"action":"Created an SSH key","subject":"id_old"}
+{"time":1798739136,"action":"Created an SSH key","subject":"id_new"}
+{"time":1798739136,"action":"Created an OpenPGP key","subject":"Fixture <fixture@example.org>"}
+{"time":1798739137,"action":"Created an age key","subject":"files"}
+{"time":1798739138,"action":"Created a minisign key","subject":"release"}
+{"time":1798739138,"action":"Created an SSH authority","subject":"people"}
+{"time":1798739138,"action":"Issued an SSH certificate","subject":"me by people"}
+{"time":1798739139,"action":"Revoked an SSH certificate","subject":"certificate 13910039847872814044 of people"}
+{"time":1798739139,"action":"Created a certificate authority","subject":"root"}
+{"time":1798739139,"action":"Issued a certificate","subject":"web"}
+{"time":1798739139,"action":"Revoked a certificate","subject":"web"}
+{"time":1798739139,"action":"Changed a contact","subject":"Colleague"}
+{"time":1798739139,"action":"Changed a contact","subject":"Colleague"}
+{"time":1798739139,"action":"Verified a key","subject":"Colleague, SHA256:yQ0hXo8AuV9Gj7Ib9bRQX6CeD6q3WroXzZ04Or/rHBE"}
+{"time":1798739139,"action":"Started to replace an SSH key","subject":"id_old"}
+{"time":1798739140,"action":"Created a backup","subject":"backup.tar.pgp"}

@@ -17,12 +17,13 @@ default-run = "keymanager"
 [features]
 default = ["gui"]
 # Without this feature the binary offers only the command line.
-gui = ["dep:eframe", "dep:egui", "dep:egui-phosphor", "dep:pollster", "dep:rfd"]
+gui = ["dep:arboard", "dep:eframe", "dep:egui", "dep:egui-phosphor", "dep:pollster", "dep:rfd"]
 # Developer tool: `gui --render FILE` draws the window into an image file.
 offscreen = ["gui", "dep:png", "km-hardware/simulation"]
 
 [dependencies]
 anyhow.workspace = true
+arboard = { workspace = true, optional = true }
 clap.workspace = true
 clap_complete.workspace = true
 clap_mangen.workspace = true
@@ -71,7 +72,7 @@ workspace = true
 # everything in the right order.
 [package.metadata.deb]
 name = "keymanager"
-maintainer = "Key Manager <keymanager@localhost>"
+maintainer = "RedFox0x20 <RedFox0x20@users.noreply.github.com>"
 copyright = "2026, RedFox0x20"
 license-file = ["../../LICENSE", "0"]
 section = "utils"
@@ -94,6 +95,7 @@ assets = [
     ["../../target/stage/share/keymanager/**/*", "usr/share/keymanager/", "644"],
     # Debian wants our own licence in the file `copyright`, which cargo-deb writes.
     ["assets/fonts/Inter-LICENSE.txt", "usr/share/doc/keymanager/", "644"],
+    ["../../packaging/THIRD-PARTY-LICENSES.txt", "usr/share/doc/keymanager/", "644"],
     ["../../target/stage/share/man/man1/*", "usr/share/man/man1/", "644"],
     # Debian has a place of its own for this one.
     ["../../target/stage/share/zsh/site-functions/*", "usr/share/zsh/vendor-completions/", "644"],
@@ -111,6 +113,7 @@ assets = [
 [package.metadata.generate-rpm.recommends]
 openssh-clients = "*"
 git = "*"
+libglvnd-egl = "*"
 libglvnd-glx = "*"
 libxkbcommon = "*"
 libxkbcommon-x11 = "*"

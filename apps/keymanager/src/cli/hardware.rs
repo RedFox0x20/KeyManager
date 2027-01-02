@@ -2,9 +2,10 @@
 
 use super::passphrase::{self, Source};
 use super::pgp::current_passphrase;
+use super::rows::known;
 use super::{Context, Exit};
 use crate::cards::{self, Movable, NOT_QUANTUM_SAFE, OnCard};
-use crate::messages::printable;
+use crate::messages::{printable, tell};
 use crate::pgp_import::leftover_note;
 use crate::{activity, dates};
 use anyhow::{Result, bail};
@@ -19,7 +20,7 @@ use km_ssh::store::KeyStore as SshKeyStore;
 use secrecy::SecretString;
 use serde::Serialize;
 use std::fmt::Write as _;
-use std::io::{IsTerminal, Write as _};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -52,7 +53,7 @@ pub struct CardChoice {
 pub struct Protection {
     #[command(flatten)]
     source: Source,
-    /// Store the files without a passphrase; they are useless without the
+    /// Store the files without a password; they are useless without the
     /// security key
     #[arg(long, conflicts_with_all = ["passphrase_file", "passphrase_fd"])]
     no_passphrase: bool,
@@ -69,7 +70,7 @@ pub enum FidoKind {
 #[derive(Debug, Subcommand)]
 pub enum Fido {
     /// Create an SSH key that works only with your security key
-    Create {
+    Generate {
         /// Name of the key file
         name: String,
         /// Older security keys know only ecdsa-sk
@@ -97,7 +98,7 @@ pub enum Fido {
         protection: Protection,
     },
     /// Copy the keys that are stored on a security key into ~/.ssh
-    Load {
+    Import {
         #[command(flatten)]
         protection: Protection,
     },
@@ -163,7 +164,7 @@ pub enum Pgp {
         card: CardChoice,
         #[command(flatten)]
         admin: AdminPin,
-        /// Passphrase of the stored key
+        /// Password of the stored key
         #[command(flatten)]
         source: Source,
     },
@@ -235,9 +236,10 @@ pub enum Pgp {
 struct SlotRow {
     slot: String,
     fingerprint: Option<String>,
-    algorithm: String,
+    algorithm: Option<String>,
     created: Option<u64>,
     touch: Option<&'static str>,
+    /// Fingerprint of the OpenPGP key that it belongs to, if that is stored here.
     stored_key: Option<String>,
 }
 
@@ -246,8 +248,8 @@ struct CardRow {
     name: String,
     manufacturer: String,
     version: String,
-    holder: String,
-    url: String,
+    holder: Option<String>,
+    url: Option<String>,
     pin_tries: u8,
     admin_pin_tries: u8,
     signatures: Option<u32>,
@@ -259,7 +261,7 @@ impl CardRow {
         let keys = card.slots.iter().map(|slot| SlotRow {
             slot: slot.slot.to_string(),
             fingerprint: slot.fingerprint.clone(),
-            algorithm: slot.algorithm.clone(),
+            algorithm: known(&slot.algorithm).map(str::to_owned),
             created: slot.created,
             touch: slot.touch.map(Touch::id),
             stored_key: slot
@@ -272,8 +274,8 @@ impl CardRow {
             name: card.name(),
             manufacturer: card.manufacturer.clone(),
             version: card.version.clone(),
-            holder: card.holder.clone(),
-            url: card.url.clone(),
+            holder: known(&card.holder).map(str::to_owned),
+            url: known(&card.url).map(str::to_owned),
             pin_tries: card.user_tries,
             admin_pin_tries: card.admin_tries,
             signatures: card.signatures,
@@ -314,7 +316,7 @@ fn details(card: &CardInfo, stored: &[KeyEntry]) -> String {
             let _ = writeln!(text, "{title:<15}empty");
             continue;
         };
-        let created = slot.created.map(dates::format).unwrap_or_default();
+        let created = slot.created.map_or_default(dates::format);
         let _ = writeln!(text, "{title:<15}{part}");
         let _ = writeln!(text, "               {}, created {created}", slot.algorithm);
         if let Some(touch) = slot.touch {
@@ -335,7 +337,7 @@ fn open(choice: &CardChoice) -> Result<(OpenCard, CardInfo)> {
 
 /// Tells that a touch is needed.
 pub fn touch_now() -> TouchNow {
-    Arc::new(|| eprintln!("Touch the card now if it blinks."))
+    Arc::new(|| tell("Touch the card now if it blinks."))
 }
 
 /// Nobody can agree to this in advance, so `--yes` does not count.
@@ -343,12 +345,9 @@ fn agree_to_last_try(kind: PinKind, cx: &Context) -> Result<()> {
     if cx.batch || !std::io::stdin().is_terminal() {
         return Err(CardError::LastTry(kind).into());
     }
-    eprint!(
+    let answer = super::answer(&format!(
         "This is the last try. If the {kind} is wrong, it is blocked. Type `last try` to go on: "
-    );
-    std::io::stderr().flush()?;
-    let mut answer = String::new();
-    std::io::stdin().read_line(&mut answer)?;
+    ))?;
     if answer.trim() == "last try" {
         Ok(())
     } else {
@@ -380,10 +379,26 @@ fn read_pin(
     Ok(pin)
 }
 
-fn pin(info: &CardInfo, kind: PinKind, file: Option<&Path>, cx: &Context) -> Result<Pin> {
+const PIN_FILE: &str = "use --pin-file";
+
+impl AdminPin {
+    fn read(&self, info: &CardInfo, cx: &Context) -> Result<Pin> {
+        let file = self.admin_pin_file.as_deref();
+        pin(info, PinKind::Admin, file, "use --admin-pin-file", cx)
+    }
+}
+
+/// `instead` tells which option holds the PIN for a script.
+fn pin(
+    info: &CardInfo,
+    kind: PinKind,
+    file: Option<&Path>,
+    instead: &'static str,
+    cx: &Context,
+) -> Result<Pin> {
     read_pin(info, kind, cx, |title| match file {
         Some(file) => passphrase::read_file(file),
-        None => passphrase::ask_pin(title, cx.batch),
+        None => passphrase::ask_pin(title, instead, cx.batch),
     })
 }
 
@@ -453,7 +468,7 @@ impl Protection {
 fn fido(command: &Fido, cx: &Context) -> Result<()> {
     let program = cards::security_keys(Prompts::Terminal)?;
     match command {
-        Fido::Create {
+        Fido::Generate {
             name,
             algorithm,
             comment,
@@ -493,7 +508,7 @@ fn fido(command: &Fido, cx: &Context) -> Result<()> {
                 .map_err(|error| cards::explain_pin(error, &new, "leave out --verify-required"))?;
             super::ssh::print_key(&key, &cx.out)
         }
-        Fido::Load { protection } => {
+        Fido::Import { protection } => {
             let passphrase = protection.passphrase(cx)?;
             cx.message("Enter the PIN of the security key, and touch it when it blinks.");
             let loaded = cards::load_fido(&cx.paths, &program, passphrase.as_ref())?;
@@ -507,9 +522,7 @@ fn fido(command: &Fido, cx: &Context) -> Result<()> {
 }
 
 fn pgp(command: &Pgp, cx: &Context) -> Result<()> {
-    let admin = |info: &CardInfo, admin: &AdminPin| {
-        pin(info, PinKind::Admin, admin.admin_pin_file.as_deref(), cx)
-    };
+    let admin = |info: &CardInfo, admin: &AdminPin| admin.read(info, cx);
     match command {
         Pgp::Link { card } => link_card(card, cx),
         Pgp::Move { .. } => move_key(command, cx),
@@ -555,6 +568,7 @@ fn pgp(command: &Pgp, cx: &Context) -> Result<()> {
             cx.message(
                 "The card is empty. The PIN is 123456 and the admin PIN is 12345678; change both.",
             );
+            forget_pin(&name, cx);
             Ok(())
         }
     }
@@ -566,6 +580,13 @@ fn link_card(card: &CardChoice, cx: &Context) -> Result<()> {
         cx.message(&message);
     }
     show(&info, cx)
+}
+
+/// Tells the agent that it needs another PIN now.
+fn forget_pin(card: &str, cx: &Context) {
+    if let Some(problem) = cards::forget_pin(&cx.paths, card) {
+        cx.message(problem);
+    }
 }
 
 fn change_pin(command: &Pgp, cx: &Context) -> Result<()> {
@@ -586,7 +607,7 @@ fn change_pin(command: &Pgp, cx: &Context) -> Result<()> {
         PinKind::User
     };
     let current = if *unblock { PinKind::Admin } else { kind };
-    let old = pin(&info, current, pin_file.as_deref(), cx)?;
+    let old = pin(&info, current, pin_file.as_deref(), PIN_FILE, cx)?;
     let new = match new_pin_file {
         Some(file) => passphrase::read_file(file)?,
         None => passphrase::ask_new_pin(cx.batch)?,
@@ -598,6 +619,9 @@ fn change_pin(command: &Pgp, cx: &Context) -> Result<()> {
     }
     activity::record(&cx.paths, "Changed a PIN", &info.name());
     cx.message(&format!("The {kind} was changed."));
+    if kind == PinKind::User {
+        forget_pin(&info.name(), cx);
+    }
     Ok(())
 }
 
@@ -616,8 +640,8 @@ fn generate(command: &Pgp, cx: &Context) -> Result<()> {
     cx.message(NOT_QUANTUM_SAFE);
     let (mut card, info) = open(card)?;
     confirm_replacing(&info, &Slot::ALL, *replace, cx)?;
-    let user = pin(&info, PinKind::User, pin_file.as_deref(), cx)?;
-    let admin = pin(&info, PinKind::Admin, admin.admin_pin_file.as_deref(), cx)?;
+    let user = pin(&info, PinKind::User, pin_file.as_deref(), PIN_FILE, cx)?;
+    let admin = admin.read(&info, cx)?;
     let new = NewCardKey {
         user_id: name.clone(),
         algorithm: *algorithm,
@@ -701,7 +725,7 @@ fn move_key(command: &Pgp, cx: &Context) -> Result<()> {
         ))?;
     }
     let passphrase = current_passphrase(&key, source, cx)?;
-    let admin = pin(&info, PinKind::Admin, admin.admin_pin_file.as_deref(), cx)?;
+    let admin = admin.read(&info, cx)?;
     let request = cards::Move {
         key: &key,
         parts: &parts,

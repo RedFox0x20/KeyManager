@@ -6,11 +6,12 @@ use crate::certificates::{
     request_parts,
 };
 use crate::dates;
+use crate::gui::dialogs::Action;
 use crate::gui::pages::{Shared, parts};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, buttons, callout, columns, description, field_width,
-    item_title, labelled, section_gap, strength_badge, text_field,
+    NewPassphrase, SecretInput, algorithm_badges, buttons, callout, columns, delete_buttons,
+    description, field_width, item_title, labelled, section_gap, text_field, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::{printable, write_file};
@@ -28,7 +29,7 @@ use km_x509::revocation::{self, DEFAULT_LIST_DAYS, MAX_LIST_DAYS, Reason};
 use km_x509::store::{KEY, PrivatePart, Store, StoreError, check_name};
 use secrecy::SecretString;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use zeroize::Zeroizing;
 
 /// What a form creates.
@@ -56,13 +57,13 @@ impl Unlock {
 
     fn show(&mut self, ui: &mut Ui) {
         if self.needed {
-            self.passphrase.show(ui, "Passphrase of the authority");
+            self.passphrase.show(ui, "Password of the authority");
         }
     }
 
     fn problem(&self) -> Option<String> {
         let missing = self.needed && self.passphrase.is_empty();
-        missing.then(|| "Enter the passphrase of the authority.".to_owned())
+        missing.then(|| "Enter the password of the authority.".to_owned())
     }
 
     fn take(&mut self) -> Option<SecretString> {
@@ -157,6 +158,29 @@ impl Content {
     }
 }
 
+/// A certificate that one of the user's authorities issued.
+#[derive(Clone)]
+pub struct OwnIssue {
+    /// What to call it.
+    pub name: String,
+    /// The certificate as text.
+    pub chain: String,
+    /// The name of the authority.
+    pub authority: String,
+}
+
+/// Renews a certificate with the authority that issued it.
+pub struct RenewForm {
+    name: String,
+    authority: String,
+    /// What the old one says. The expiry is not set yet.
+    template: Template,
+    expires: String,
+    algorithm: CertAlgorithm,
+    passphrase: NewPassphrase,
+    unlock: Unlock,
+}
+
 /// The request that was read, and what it says.
 type ReadRequest = Task<Result<(Vec<u8>, Box<RequestInfo>), String>>;
 
@@ -169,6 +193,11 @@ pub enum Dialog {
         work: Option<ReadRequest>,
     },
     Import(Box<ImportForm>),
+    Renew(Box<RenewForm>),
+    Passphrase {
+        name: String,
+        change: parts::PassphraseChange,
+    },
     Revoke {
         name: String,
         chain: String,
@@ -187,7 +216,7 @@ pub enum Dialog {
         choices: Vec<Content>,
         content: Content,
         encrypted: bool,
-        path: String,
+        path: parts::FileField,
     },
     Delete {
         name: String,
@@ -282,11 +311,36 @@ impl Dialog {
         }))
     }
 
-    pub fn revoke(stored: &Stored, authority: &Stored) -> Self {
-        Self::Revoke {
+    pub fn renew(
+        stored: &Stored,
+        authority: &Stored,
+        template: Template,
+        algorithm: CertAlgorithm,
+    ) -> Self {
+        Self::Renew(Box::new(RenewForm {
             name: stored.entry.name.clone(),
-            chain: stored.entry.chain.clone(),
             authority: authority.entry.name.clone(),
+            template,
+            expires: LIFETIME.to_owned(),
+            algorithm,
+            passphrase: NewPassphrase::default(),
+            unlock: Unlock::new(authority),
+        }))
+    }
+
+    pub fn change_passphrase(stored: &Stored) -> Self {
+        let is_locked = stored.entry.private == PrivatePart::Encrypted;
+        Self::Passphrase {
+            name: stored.entry.name.clone(),
+            change: parts::PassphraseChange::new(is_locked),
+        }
+    }
+
+    pub fn revoke(certificate: OwnIssue, authority: &Stored) -> Self {
+        Self::Revoke {
+            name: certificate.name,
+            chain: certificate.chain,
+            authority: certificate.authority,
             reason: Reason::default(),
             days: DEFAULT_LIST_DAYS.to_string(),
             unlock: Unlock::new(authority),
@@ -308,7 +362,7 @@ impl Dialog {
             content: choices[0],
             choices,
             encrypted: stored.entry.private == PrivatePart::Encrypted,
-            path: String::new(),
+            path: parts::FileField::default(),
         }
     }
 
@@ -338,11 +392,13 @@ impl Dialog {
                 Ok((der, info)) => {
                     let next = Self::sign(issuer, der, info, all);
                     *self = next;
-                    Action::None
+                    Action::Next
                 }
                 Err(action) => action,
             },
             Self::Import(form) => form.show(ui, shared, places),
+            Self::Renew(form) => form.show(ui, places),
+            Self::Passphrase { name, change } => change_passphrase(ui, name, change, places),
             Self::Revoke {
                 name,
                 chain,
@@ -404,10 +460,21 @@ pub fn choose_algorithm(ui: &mut Ui, chosen: &mut CertAlgorithm, choices: &[Cert
             })
             .response
     });
-    ui.horizontal_wrapped(|ui| {
-        strength_badge(ui, chosen.strength());
-        description(ui, chosen.note());
-    });
+    algorithm_badges(
+        ui,
+        chosen.strength(),
+        chosen.family(),
+        chosen.brief(),
+        chosen.note(),
+    );
+}
+
+/// The kinds of keys that are possible. `issued_for` tells what a certificate from an
+/// authority is used for.
+fn possible_algorithms(issued_for: Option<&[Usage]>) -> Vec<CertAlgorithm> {
+    let all = CertAlgorithm::ALL.iter().copied();
+    all.filter(|algorithm| kem::check(*algorithm, issued_for).is_ok())
+        .collect()
 }
 
 /// Tells when the authority ends earlier than the user asked for.
@@ -508,7 +575,7 @@ impl Form {
             return Some(problem);
         }
         if self.needs_passphrase(all) && self.unlock.is_empty() {
-            return Some("Enter the passphrase of the authority.".to_owned());
+            return Some("Enter the password of the authority.".to_owned());
         }
         match self.purpose {
             Purpose::Sign(..) => None,
@@ -533,7 +600,7 @@ impl Form {
     fn show_fields(&mut self, ui: &mut Ui, all: &[Stored]) {
         if let Purpose::Sign(_, info) = &self.purpose {
             ui.label("The request holds this. Only the key is taken over as it is.");
-            show_parts(ui, "request", &request_parts(info));
+            show_parts(ui, &request_parts(info));
             section_gap(ui);
         }
         let hint = match self.purpose {
@@ -576,11 +643,7 @@ impl Form {
     fn show_algorithm(&mut self, ui: &mut Ui) {
         let is_issued = matches!(self.purpose, Purpose::Certificate) && self.issuer.is_some();
         let issued_for = is_issued.then_some(&self.usages[..]);
-        let choices: Vec<_> = CertAlgorithm::ALL
-            .iter()
-            .copied()
-            .filter(|algorithm| kem::check(*algorithm, issued_for).is_ok())
-            .collect();
+        let choices = possible_algorithms(issued_for);
         if !choices.contains(&self.algorithm) {
             // The use or the issuer was changed.
             self.algorithm = CertAlgorithm::default();
@@ -646,7 +709,7 @@ impl Form {
             }
         }
         if self.needs_passphrase(all) {
-            self.unlock.show(ui, "Passphrase of the authority");
+            self.unlock.show(ui, "Password of the authority");
         }
     }
 
@@ -792,7 +855,7 @@ fn read_request(
         running.poll();
         match running {
             Task::Running(_) => {
-                ui.spinner();
+                working(ui, "Reading the file");
             }
             Task::Done(Ok(found)) => {
                 return Ok((std::mem::take(&mut found.0), found.1.clone()));
@@ -872,8 +935,8 @@ impl ImportForm {
             self.key.show(ui, "Private key", hint, shared);
             if !self.key.is_empty() {
                 self.old_passphrase
-                    .show(ui, "Passphrase of the key file, if it has one");
-                item_title(ui, "Passphrase for the key here");
+                    .show(ui, "Password of the key file, if it has one");
+                item_title(ui, "Password for the key here");
                 self.new_passphrase.show(ui);
             }
         }
@@ -921,6 +984,109 @@ impl ImportForm {
     }
 }
 
+impl RenewForm {
+    /// Explains why the form cannot be submitted yet.
+    fn problem(&self) -> Option<String> {
+        let end = last_second(&self.expires).err();
+        end.map(|error| format!("Expiry: {error}."))
+            .or_else(|| self.unlock.problem())
+            .or_else(|| self.passphrase.problem().map(str::to_owned))
+    }
+
+    fn show(&mut self, ui: &mut Ui, places: &Places) -> Action {
+        ui.heading(format!("Renew {}", self.name));
+        scrolling(ui, |ui| {
+            let names: Vec<_> = self
+                .template
+                .names
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            let usages: Vec<_> = self
+                .template
+                .usages
+                .iter()
+                .map(|usage| usage.label())
+                .collect();
+            let parts = [
+                ("Valid for", names.join(", ")),
+                ("Used for", usages.join(", ")),
+                ("Signed by", self.authority.clone()),
+            ];
+            show_parts(ui, &parts);
+            description(ui, "It gets a new key, and replaces the old certificate.");
+            text_field(ui, "Expires", &mut self.expires, "1y, 90d or a date");
+            let choices = possible_algorithms(Some(&self.template.usages));
+            if !choices.contains(&self.algorithm) {
+                self.algorithm = CertAlgorithm::default();
+            }
+            choose_algorithm(ui, &mut self.algorithm, &choices);
+            self.passphrase.show(ui);
+            self.unlock.show(ui);
+        });
+        let problem = self.problem();
+        if let Some(problem) = &problem
+            && ui.is_enabled()
+        {
+            description(ui, printable(problem));
+        }
+        match buttons(ui, "Renew", problem.is_none()) {
+            (true, _) => Action::Close,
+            (_, true) => self.submit(ui, places),
+            _ => Action::None,
+        }
+    }
+
+    fn submit(&mut self, ui: &Ui, places: &Places) -> Action {
+        let Ok(end) = last_second(&self.expires) else {
+            return Action::None;
+        };
+        let mut template = self.template.clone();
+        template.not_after = end;
+        let (name, authority) = (self.name.clone(), self.authority.clone());
+        let (algorithm, passphrase) = (self.algorithm, self.passphrase.take());
+        let unlock = self.unlock.take();
+        let subject = name.clone();
+        places.run(ui, "Renewed a certificate", subject, move |store| {
+            let issuer = manage::open_authority(store, &authority, unlock.as_ref())?;
+            let key = NewKey {
+                name: &name,
+                algorithm,
+                passphrase: passphrase.as_ref(),
+            };
+            let (signed, kept) = manage::replace_certificate(store, &key, &issuer, &template)?;
+            let kept = kept.map(|kept| {
+                format!(
+                    " The old key is stored as {kept}, because messages that were encrypted for \
+                     it need it."
+                )
+            });
+            let (end, kept) = (lifetime_note(&signed), kept.unwrap_or_default());
+            Ok(format!("Renewed {name}.{end}{kept}"))
+        })
+    }
+}
+
+fn change_passphrase(
+    ui: &mut Ui,
+    name: &str,
+    change: &mut parts::PassphraseChange,
+    places: &Places,
+) -> Action {
+    match change.show(ui, name) {
+        (true, _) => Action::Close,
+        (_, true) => {
+            let name = name.to_owned();
+            let [old, new] = change.take();
+            places.run(ui, "Changed a password", name.clone(), move |store| {
+                store.change_passphrase(&name, old.as_ref(), new.as_ref())?;
+                Ok(parts::passphrase_changed(&name, new.is_some()))
+            })
+        }
+        _ => Action::None,
+    }
+}
+
 fn days_field(ui: &mut Ui, days: &mut String) {
     let hint = "30";
     text_field(ui, "Days until the next revocation list", days, hint)
@@ -957,10 +1123,15 @@ fn revoke(
     days_field(ui, days);
     unlock.show(ui);
     let problem = read_days(days).err().or_else(|| unlock.problem());
-    if let Some(problem) = &problem {
+    if let Some(problem) = &problem
+        && ui.is_enabled()
+    {
         description(ui, problem);
     }
-    match (buttons(ui, "Revoke", problem.is_none()), read_days(days)) {
+    match (
+        delete_buttons(ui, "Revoke", problem.is_none()),
+        read_days(days),
+    ) {
         ((true, _), _) => Action::Close,
         ((_, true), Ok(days)) => {
             let (chain, authority) = (chain.to_owned(), authority.to_owned());
@@ -992,7 +1163,9 @@ fn new_list(
     days_field(ui, days);
     unlock.show(ui);
     let problem = read_days(days).err().or_else(|| unlock.problem());
-    if let Some(problem) = &problem {
+    if let Some(problem) = &problem
+        && ui.is_enabled()
+    {
         description(ui, problem);
     }
     match (buttons(ui, "Sign list", problem.is_none()), read_days(days)) {
@@ -1024,7 +1197,7 @@ fn show_export_choice(
     }
     if *content == Content::Key {
         let warning = if encrypted {
-            "Keep this file to yourself. It has the same passphrase as the key here."
+            "Keep this file to yourself. It has the same password as the key here."
         } else {
             "Keep this file to yourself. Anyone who gets it can use the key."
         };
@@ -1036,7 +1209,7 @@ fn export(
     ui: &mut Ui,
     name: &str,
     content: Content,
-    path: &mut String,
+    path: &mut parts::FileField,
     shared: &mut Shared,
     places: &Places,
 ) -> Action {
@@ -1051,11 +1224,12 @@ fn export(
             Err(error) => shared.notices.error(format!("{error:#}")),
         }
     }
-    text_field(ui, "File", path, "/path/to/file.pem");
-    match buttons(ui, "Save", !path.trim().is_empty()) {
+    let browse = parts::Browse::NewFile;
+    path.show_for(ui, "File", "/path/to/file.pem", browse, shared);
+    match buttons(ui, "Save", !path.is_empty()) {
         (true, _) => Action::Close,
         (_, true) => {
-            let (name, path) = (name.to_owned(), PathBuf::from(path.trim()));
+            let (name, path) = (name.to_owned(), path.path());
             let (action, access) = if content == Content::Key {
                 ("Exported a private key", Access::Private)
             } else {
@@ -1085,7 +1259,7 @@ fn delete(
         text_field(ui, "Type the name to confirm", typed, "");
         typed.trim() == name
     };
-    match buttons(ui, "Delete permanently", confirmed) {
+    match delete_buttons(ui, "Delete permanently", confirmed) {
         (true, _) => Action::Close,
         (_, true) => {
             let name = name.to_owned();

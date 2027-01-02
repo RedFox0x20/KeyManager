@@ -3,6 +3,7 @@
 use crate::fs::{
     Access, Existing, Staged, WriteError, create_private_dir, folder_of, keep_names, replace,
 };
+use crate::temporary;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{self, Write as _};
@@ -116,7 +117,10 @@ impl Batch {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             self.create_dir(parent, None)?;
         }
+        // Held meanwhile, so that no signal comes between the two steps.
+        let mut kept = temporary::keep();
         create_private_dir(path).map_err(io_error(path))?;
+        kept.add_folder(path);
         self.folders.push(Folder {
             path: path.to_owned(),
             mode,
@@ -164,6 +168,10 @@ impl Batch {
     /// Fails when a change cannot be made. The error tells whether everything
     /// is as before.
     pub fn commit(mut self) -> Result<(), BatchError> {
+        // Ctrl+C has to wait, or else it could leave only some of the changes. This
+        // also protects the old files, which are not among the temporary ones, since
+        // each can be the only copy.
+        let mut kept = temporary::keep();
         let mut done = Vec::new();
         let changes = std::mem::take(&mut self.changes);
         let result = changes
@@ -187,7 +195,9 @@ impl Batch {
         let mut folders = BTreeSet::new();
         folders.extend(done.iter().map(|done| folder_of(&done.path)));
         folders.into_iter().for_each(keep_names);
-        self.folders.clear();
+        for folder in self.folders.drain(..) {
+            kept.forget_folder(&folder.path);
+        }
         // The old files disappear together with `done`.
         Ok(())
     }
@@ -200,6 +210,7 @@ impl Drop for Batch {
         for folder in self.folders.iter().rev() {
             // Fails for folders that someone else uses by now.
             let _ = std::fs::remove_dir(&folder.path);
+            temporary::keep().forget_folder(&folder.path);
         }
     }
 }
@@ -289,14 +300,21 @@ fn undo(done: Vec<Done>) -> Vec<Stuck> {
     for Done { path, old } in done.into_iter().rev() {
         match old {
             Some(old) => {
-                if let Err(error) = replace(old, &path) {
-                    // The only copy, so it must not disappear.
-                    let old = error.path.to_path_buf();
-                    let _ = error.path.keep();
-                    stuck.push(Stuck {
-                        path,
-                        old: Some(old),
-                    });
+                let name = old.to_path_buf();
+                match replace(old, &path) {
+                    // If the file was not changed yet, both names belong to it, and
+                    // the system leaves both.
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(name);
+                    }
+                    Err(error) => {
+                        // The only copy, so it must not disappear.
+                        let _ = error.path.keep();
+                        stuck.push(Stuck {
+                            path,
+                            old: Some(name),
+                        });
+                    }
                 }
             }
             None => {
@@ -403,6 +421,26 @@ mod tests {
         ]);
         let error = batch.commit().unwrap_err();
         assert!(matches!(error.cause, WriteError::Exists(_)), "{error}");
+        assert!(error.stuck.is_empty(), "{error}");
+        assert_eq!(tree(dir.path()), before);
+    }
+
+    #[test]
+    fn failed_replacement_leaves_no_second_copy() {
+        let dir = folder();
+        let before = tree(dir.path());
+        let mut batch = Batch::default();
+        let replace = Existing::Replace;
+        batch
+            .write(&dir.path().join("a"), b"a", replace, None)
+            .unwrap();
+        // Without the new contents, the change fails after the old file got its
+        // second name.
+        let Some(Change::Write { new, .. }) = batch.changes.first() else {
+            panic!("the change is missing");
+        };
+        std::fs::remove_file(new).unwrap();
+        let error = batch.commit().unwrap_err();
         assert!(error.stuck.is_empty(), "{error}");
         assert_eq!(tree(dir.path()), before);
     }

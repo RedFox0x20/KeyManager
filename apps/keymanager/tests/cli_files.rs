@@ -1,8 +1,16 @@
 //! age, minisign and releases from scripts.
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
+use km_testkit::isolated;
+#[cfg(unix)]
+use km_testkit::{have_tools, run_in_terminal};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::Output;
@@ -32,17 +40,15 @@ impl Home {
     }
 
     fn run_with(&self, arguments: &str, input: &[u8]) -> Output {
-        Command::cargo_bin("keymanager")
-            .unwrap()
-            .current_dir(self.0.path())
-            .env("KEYMANAGER_HOME", self.0.path().join("home"))
-            .env("KEYMANAGER_NO_WINDOW", "1")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .args(arguments.split(' '))
-            .write_stdin(input)
-            .output()
-            .unwrap()
+        Command::from_std(isolated(
+            env!("CARGO_BIN_EXE_keymanager"),
+            &self.0.path().join("home"),
+        ))
+        .current_dir(self.0.path())
+        .args(arguments.split(' '))
+        .write_stdin(input)
+        .output()
+        .unwrap()
     }
 
     fn code(&self, arguments: &str) -> i32 {
@@ -291,8 +297,12 @@ fn release_problems_are_told_apart() {
     let home = Home::with_release();
     let verify = |arguments: &str| {
         let arguments = format!("release verify r{arguments}");
-        let outcome = home.json(&arguments)["outcome"].take();
-        (home.code(&arguments), outcome.as_str().unwrap().to_owned())
+        let (code, mut report) = (home.code(&arguments), home.json(&arguments));
+        // Whoever looks only at these must not use changed files.
+        assert_eq!(report["verified"], code == 0, "{report}");
+        assert_eq!(report["trusted"], code == 0, "{report}");
+        let outcome = report["outcome"].take();
+        (code, outcome.as_str().unwrap().to_owned())
     };
     let is = |code, outcome: &str| (code, outcome.to_owned());
     assert_eq!(verify(""), is(0, "valid"));
@@ -303,6 +313,9 @@ fn release_problems_are_told_apart() {
     std::fs::remove_file(home.path("r/app")).unwrap();
     assert_eq!(verify(""), is(3, "files-missing"));
     assert_eq!(verify(" --ignore-missing"), is(0, "valid"));
+    let text = String::from_utf8(home.ok("release verify r --ignore-missing")).unwrap();
+    assert!(text.contains("Others are missing"), "{text}");
+    assert!(!text.contains("complete"), "{text}");
     home.write("r/app", "apP");
     assert_eq!(verify(" --ignore-missing"), is(3, "files-changed"));
     home.write("r/app", "app");
@@ -391,4 +404,60 @@ fn health_looks_at_keys_for_files() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("age key old"), "{text}");
     assert!(!text.contains("laptop"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn contents_of_an_age_file_cannot_control_the_terminal() {
+    if !have_tools(&["script"]) {
+        return;
+    }
+    let home = Home::new();
+    let public = home.ok("age generate me --no-passphrase");
+    let public = String::from_utf8(public).unwrap();
+    let decrypt = |contents: &[u8]| {
+        home.write("in", contents);
+        home.ok(&format!("age encrypt in --force -r {}", public.trim()));
+        assert_eq!(home.ok("age decrypt in.age -o -"), contents);
+        let program = env!("CARGO_BIN_EXE_keymanager");
+        run_in_terminal(program, &home.path("home"), "age decrypt ../in.age -o -")
+    };
+    let (code, shown) = decrypt(b"one\ntwo\x1b[2J");
+    assert_eq!((code, &shown[..]), (Some(0), "one\r\ntwo\u{fffd}[2J\r\n"));
+    let (code, shown) = decrypt(b"\x7fELF\xff");
+    assert_eq!(code, Some(1));
+    assert!(
+        shown.contains("--output") && !shown.contains("ELF"),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn passphrases_of_age_and_minisign_keys_are_changed_and_removed() {
+    let home = Home::new();
+    home.ok("age generate a --no-passphrase");
+    home.ok("minisign generate m --no-passphrase");
+    for (kind, name, secret) in [
+        ("age", "a", "age export a"),
+        ("minisign", "m", "minisign export m"),
+    ] {
+        let public = home.ok(secret);
+        let passwd = format!("{kind} passwd {name}");
+        let state = || home.json(&format!("{kind} list"))[0]["private_key"].take();
+        assert_eq!(state(), "unencrypted");
+        // Nobody can be asked for the new one.
+        assert_eq!(home.code(&passwd), 5);
+        home.ok(&format!("{passwd} --new-passphrase-file pw"));
+        assert_eq!(state(), "encrypted");
+        let remove = format!("{passwd} --no-passphrase --passphrase-file");
+        assert_eq!(home.code(&format!("{remove} bad")), 5);
+        assert_eq!(state(), "encrypted");
+        home.ok(&format!("{remove} pw"));
+        assert_eq!(state(), "unencrypted");
+        assert_eq!(home.ok(secret), public);
+        assert_ne!(
+            home.code(&format!("{kind} passwd other --no-passphrase")),
+            0
+        );
+    }
 }

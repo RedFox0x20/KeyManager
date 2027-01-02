@@ -2,13 +2,15 @@
 # Runs the tests exactly as CI does. Use it inside `nix develop`.
 #
 #   scripts/test.sh [all-features|gnupg-2.4|default|command-line|platform]...
+#   scripts/test.sh [all-features-app|all-features-crates]...
 #
 # The first suite runs every test. The second repeats those with GnuPG with
 # version 2.4, which many people still have. The next two are for the other sets of
 # features that the program can have, and leave out the tests for which these
 # make no difference; a new feature needs a suite here and a line in lint.sh.
 # Without arguments these four run. The last is what CI runs on each operating
-# system, and has nothing that the first one lacks.
+# system, and has nothing that the first one lacks. CI runs the two halves of the
+# first one at the same time: the program, and the crates that it consists of.
 #
 # The suites share target/debug/keymanager, so do not run two at the same time
 # unless each has its own CARGO_TARGET_DIR.
@@ -41,10 +43,20 @@ show_tools() {
   } 2>&1 || true
 }
 
+# GnuPG makes a folder for the sockets of each home that a test has, and leaves it
+# there. Those of the last minute can belong to tests that still run elsewhere.
+started=$(date +%s)
+remove_socket_folders() {
+  local place=/run/user/$UID/gnupg
+  [ -d "$place" ] || return 0
+  find "$place" -mindepth 1 -maxdepth 1 -type d -name 'd.*' -empty \
+    -newermt "@$started" ! -mmin -1 -delete || true
+}
+
 failed=()
 child=
 # The tests are in a session of their own, which Ctrl+C does not reach.
-trap 'rm -f "$KM_SKIPPED"' EXIT
+trap 'rm -f "$KM_SKIPPED"; remove_socket_folders' EXIT
 trap '[ -z "$child" ] || kill -- "-$child" 2>/dev/null; exit 130' INT TERM
 
 run() {
@@ -91,6 +103,8 @@ show_tools
 for suite in "$@"; do
   case $suite in
     all-features) run --workspace --all-features ;;
+    all-features-app) run --package keymanager --all-features ;;
+    all-features-crates) run --workspace --exclude keymanager --all-features ;;
     gnupg-2.4) gnupg_2_4 ;;
     default) run --package keymanager "${by_features[@]}" ;;
     command-line) run --package keymanager --no-default-features "${by_features[@]}" ;;

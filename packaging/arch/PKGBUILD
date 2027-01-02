@@ -9,6 +9,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc='Manage SSH and OpenPGP keys, certificates, signing and encryption'
 arch=(x86_64 aarch64)
+url=https://github.com/RedFox0x20/KeyManager
 # The second one is for the font of the graphical interface.
 license=(MIT OFL-1.1)
 depends=(gcc-libs glibc pcsclite)

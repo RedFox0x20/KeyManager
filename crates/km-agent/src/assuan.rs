@@ -99,14 +99,21 @@ pub async fn read_secret_line(
     }
 }
 
-/// Lines that contain the data.
-pub fn data_lines(data: &[u8]) -> Vec<u8> {
-    let mut lines = Vec::new();
+/// Lines that contain the data, which can be a secret.
+pub fn data_lines(data: &[u8]) -> Zeroizing<Vec<u8>> {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    // Growing would leave copies behind. This is enough even if every byte has to
+    // be encoded.
+    let room = 3 * data.len() + 3 * data.len().div_ceil(PIECE);
+    let mut lines = Zeroizing::new(Vec::with_capacity(room));
     for piece in data.chunks(PIECE) {
         lines.extend_from_slice(b"D ");
         for &byte in piece {
             if matches!(byte, b'%' | b'\r' | b'\n') {
-                lines.extend_from_slice(format!("%{byte:02X}").as_bytes());
+                lines.push(b'%');
+                for digit in [byte >> 4, byte & 15] {
+                    lines.extend(DIGITS.get(usize::from(digit)));
+                }
             } else {
                 lines.push(byte);
             }
@@ -196,6 +203,7 @@ mod tests {
     fn data_survives_its_encoding() {
         let data: Vec<u8> = (0..=255).cycle().take(5000).collect();
         let lines = data_lines(&data);
+        assert!(lines.contains(&b'%'));
         let mut decoded = Vec::new();
         for line in lines.split_inclusive(|byte| *byte == b'\n') {
             assert!(line.len() <= 1002);

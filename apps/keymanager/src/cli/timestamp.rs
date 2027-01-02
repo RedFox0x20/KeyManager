@@ -1,12 +1,13 @@
 //! `keymanager timestamp`: proof of when a file existed.
 
 use super::message::{Target, is_stream, read};
+use super::rows::CertifiedRow;
 use super::smime::{AllowWeak, describe, exit, warn_outdated, whom_to_trust};
 use super::{Context, Exit};
 use crate::activity;
 use crate::messages::with_extension;
 use crate::smime::{
-    Obtained, Report, check_vacant, describe_timestamp, now, obtain_timestamp, without_extension,
+    Obtained, check_vacant, describe_timestamp, now, obtain_timestamp, without_extension,
 };
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
@@ -91,10 +92,10 @@ impl From<Hash> for timestamp::Hash {
 
 #[derive(Serialize)]
 struct Row<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    output: Option<&'a Path>,
+    /// Where the answer of the server was written.
+    file: Option<&'a Path>,
     #[serde(flatten)]
-    report: &'a Report,
+    report: CertifiedRow<'a>,
     serial: &'a str,
     policy: &'a str,
 }
@@ -126,7 +127,9 @@ fn get(args: &Get, cx: &Context) -> Result<Exit> {
         answer,
         timestamp,
         report,
-    } = obtain_timestamp(&args.server, &data, args.hash.into(), &trusted)?;
+    } = cx.wait("Waiting for an answer", || {
+        obtain_timestamp(&args.server, &data, args.hash.into(), &trusted)
+    })?;
     let file = target.as_deref();
     args.target.write(file, Access::Default, cx, |output| {
         Ok(output.write_all(&answer)?)
@@ -137,8 +140,8 @@ fn get(args: &Get, cx: &Context) -> Result<Exit> {
     cx.message(text.trim_end());
     if let Some(file) = file {
         let row = Row {
-            output: Some(file),
-            report: &report,
+            file: Some(file),
+            report: CertifiedRow::from(&report),
             serial: &timestamp.serial,
             policy: &timestamp.policy,
         };
@@ -177,8 +180,8 @@ fn verify(
     let report = describe_timestamp(&checked);
     warn_outdated(std::slice::from_ref(&report), accepted, cx);
     let row = Row {
-        output: None,
-        report: &report,
+        file: None,
+        report: CertifiedRow::from(&report),
         serial: &checked.serial,
         policy: &checked.policy,
     };
@@ -197,7 +200,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 Ok(output.write_all(&request)?)
             })?;
             if let Some(output) = output {
-                cx.out.path(&output)?;
+                cx.out.file(&output)?;
             }
             Ok(Exit::Success)
         }

@@ -209,6 +209,15 @@ pub fn current() -> Option<PathBuf> {
         .or_else(|| name(&io::stdout()))
 }
 
+/// Whether this program runs in the background of the terminal at its standard input.
+/// The system stops it if it reads there or changes the modes.
+#[must_use]
+pub fn in_background() -> bool {
+    let own = rustix::process::getpgrp();
+    // Fails if this is not the terminal of this program. Then nothing stops it.
+    rustix::termios::tcgetpgrp(io::stdin()).is_ok_and(|front| front != own)
+}
+
 impl Tty {
     /// Opens a terminal without making it that of this program.
     ///
@@ -425,9 +434,9 @@ mod tests {
             let withdrawn = Arc::clone(withdrawn);
             let (sender, answer) = channel();
             thread::spawn(move || {
-                sender.send(terminal.ask("Passphrase: ", true, patience, &withdrawn))
+                sender.send(terminal.ask("Password: ", true, patience, &withdrawn))
             });
-            person.sees("Passphrase: ");
+            person.sees("Password: ");
             then();
             answer.recv_timeout(LIMIT).unwrap()
         }
@@ -472,7 +481,7 @@ mod tests {
             let before = modes(&terminal);
             person.types("ls");
             let answer = terminal.ask(
-                "Passphrase: ",
+                "Password: ",
                 true,
                 Duration::from_secs(1),
                 &AtomicBool::new(false),

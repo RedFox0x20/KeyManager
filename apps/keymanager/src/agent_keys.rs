@@ -14,7 +14,7 @@ use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::paths::Paths;
 use km_ssh::agent_client;
 use km_ssh::authority::certificate_for;
-use km_ssh::store::{KeyStore as SshKeyStore, StoreError};
+use km_ssh::store::{KeyEntry as SshKeyEntry, KeyStore as SshKeyStore, PrivatePart, StoreError};
 use secrecy::SecretString;
 #[cfg(feature = "gui")]
 use std::collections::HashSet;
@@ -209,6 +209,35 @@ pub fn add_ssh_in_use(
     let mut client = Client::connect(&own)?;
     add_ssh(&mut client, paths, name, passphrase, policy)?;
     Ok(warning(&mut client))
+}
+
+/// Makes the agents forget an SSH key that was just deleted, since it could still log in
+/// from there. Returns what the user should know if one keeps it.
+pub fn forget_deleted(paths: &Paths, key: &SshKeyEntry) -> Option<&'static str> {
+    let left = SshKeyStore::new(paths.ssh()).list().unwrap_or_default();
+    let has_copy = |other: &SshKeyEntry| {
+        other.fingerprint == key.fingerprint && other.private != PrivatePart::Missing
+    };
+    if left.iter().any(has_copy) {
+        return None;
+    }
+    let own = paths.agent_socket();
+    // Without an agent, or if it does not have the key, there is nothing to do.
+    let is_kept = Client::connect(&own).is_ok_and(|mut client| {
+        client.status().is_ok_and(|status| {
+            let is_this = |held: &HeldKey| held.fingerprint == key.fingerprint;
+            // A locked agent does not tell which keys it has.
+            status.locked
+                || status.keys.iter().any(is_this) && client.remove(&key.fingerprint).is_err()
+        })
+    });
+    let is_kept_elsewhere = agent_client::socket().is_some_and(|socket| !is_same(&socket, &own))
+        && agent_client::list().is_ok_and(|keys| {
+            keys.iter().any(|held| held.fingerprint == key.fingerprint)
+                && agent_client::remove(&key.public_key).is_err()
+        });
+    (is_kept || is_kept_elsewhere)
+        .then_some("An agent may still have the key in memory. Unlock or restart the agent.")
 }
 
 /// Whether two paths lead to the same socket, perhaps through a link.

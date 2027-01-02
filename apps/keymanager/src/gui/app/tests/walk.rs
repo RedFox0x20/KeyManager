@@ -4,13 +4,13 @@
 use super::*;
 use egui::Role;
 use egui::accesskit::Action;
-use egui_kittest::kittest::NodeT;
+
 use km_core::settings::ListView;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 /// Runs command lines that fill a home with something for every page.
-fn fill(dir: &tempfile::TempDir) {
+pub(super) fn fill(dir: &tempfile::TempDir) {
     let paths = Paths::below(dir.path());
     let work = dir.path().join("w");
     std::fs::create_dir_all(work.join("release")).unwrap();
@@ -31,13 +31,13 @@ fn fill(dir: &tempfile::TempDir) {
         "ssh generate id_safe --passphrase-file @pw",
         "pgp generate Me --no-passphrase",
         "pgp generate Anna --passphrase-file @pw --algorithm gnupg-compatible",
-        "cert authority create root --no-passphrase",
+        "cert authority generate root --no-passphrase",
         "cert issue web --issuer root --for www.example.org --no-passphrase",
         "cert issue me --issuer root --for me@example.org --usage email --no-passphrase",
         "cert request waiting --for b.example.org --no-passphrase",
         "age generate one --no-passphrase",
         "minisign generate two --no-passphrase",
-        "ssh-ca create staff --no-passphrase",
+        "ssh-ca generate staff --no-passphrase",
         "ssh-ca user staff --key id_open --principal alice",
         "contacts import Anna @../ssh/id_safe.pub",
         "backup create -o @all.tar.pgp --passphrase-file @pw",
@@ -64,7 +64,7 @@ fn fill_card(dir: &tempfile::TempDir) {
 /// Draws until nothing changes any more. Some pages are never at rest, so the
 /// number of frames without work is limited. Work gets much longer, because other
 /// tests may keep the computer busy.
-fn settle(harness: &mut Harness<'static, App>) {
+pub(super) fn settle(harness: &mut Harness<'static, App>) {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut frames = 0;
     while frames < 12 && Instant::now() < deadline {
@@ -87,12 +87,9 @@ fn is_safe(label: &str, has_card: bool) -> bool {
     if label.ends_with("Look for cards") {
         return has_card;
     }
-    if label.starts_with("Connect to ") {
-        return false;
-    }
     ![
-        "Connect",
         "Test",
+        "Manage keys",
         "Start the agent",
         "Stop the agent",
         "Forget",
@@ -117,7 +114,10 @@ fn choices(harness: &Harness<'static, App>, has_card: bool) -> Vec<(Role, String
         .filter_map(|node| {
             let access = node.accesskit_node();
             let role = access.role();
-            let kind = matches!(role, Role::Button | Role::RadioButton | Role::CheckBox);
+            let kind = matches!(
+                role,
+                Role::Button | Role::RadioButton | Role::CheckBox | Role::Tab
+            );
             let active = access.data().supports_action(Action::Click) && !access.is_disabled();
             // The sidebar has its own test.
             (kind && active && node.rect().left() > 200.0)
@@ -126,6 +126,21 @@ fn choices(harness: &Harness<'static, App>, has_card: bool) -> Vec<(Role, String
                 .map(|l| (role, l))
         })
         .filter(|(_, label)| is_safe(label, has_card))
+        .collect()
+}
+
+/// The names that a screen reader cannot say, because they contain an icon.
+fn names_with_icons(harness: &Harness<'static, App>) -> Vec<String> {
+    let nodes = harness.root().children_recursive();
+    let names = nodes.flat_map(|node| {
+        let node = node.accesskit_node();
+        // The lines of a text are for its cursor. The text itself has the name.
+        let is_read = !node.is_hidden() && node.role() != Role::TextRun;
+        let names = [node.label(), node.value()].map(|name| name.filter(|_| is_read));
+        names.into_iter().flatten()
+    });
+    names
+        .filter(|name| name.contains(|c| ('\u{e000}'..='\u{f8ff}').contains(&c)))
         .collect()
 }
 
@@ -160,6 +175,9 @@ fn walk(
         let mut check = |harness: &Harness<'static, App>, after: &str| {
             for control in unnamed_controls(harness) {
                 problems.insert(format!("{place}, after {after:?}: {control}"));
+            }
+            for name in names_with_icons(harness) {
+                problems.insert(format!("{place}: icon in {name:?}"));
             }
         };
         check(&harness, "opening");
@@ -243,12 +261,12 @@ fn every_control_on_a_card_has_a_name() {
     let dir = tempfile::tempdir().unwrap();
     fill(&dir);
     for (page, names) in [
-        (Page::SshKeys, &["Change passphrase", "Delete"][..]),
+        (Page::SshKeys, &["Change password", "Delete"][..]),
         (Page::Hosts, &["server"]),
         (Page::OpenPgp, &["Change expiry", "Revoke", "Delete"]),
         (Page::Contacts, &["Remove person"]),
         (Page::Certificates, &["Export", "Delete"]),
-        (Page::SshCa, &["Change passphrase"]),
+        (Page::SshCa, &["Change password"]),
     ] {
         let (problems, clicked) = walk(&dir, page, ListView::Grid, false);
         assert!(problems.is_empty(), "{}", problems.join("\n"));

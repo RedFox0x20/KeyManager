@@ -1,6 +1,6 @@
 //! Remembers what the program did, on this computer only.
 
-use km_core::activity::Log;
+use km_core::activity::{Entry, Kind, Log};
 use km_core::settings::Settings;
 use km_platform::paths::Paths;
 
@@ -10,6 +10,15 @@ pub const BACKED_UP: &str = "Created a backup";
 pub const INSTALLED_SSH_KEY: &str = "Installed an SSH key";
 /// The action that stands for a host that may log in to this computer.
 pub const LET_HOST_IN: &str = "Let a host log in here";
+/// The action that stands for a host that may no longer log in to this computer.
+pub const SHUT_HOST_OUT: &str = "Stopped a host from logging in here";
+
+/// What the user did, oldest first. Empty if that cannot be read.
+pub fn user_actions(paths: &Paths) -> Vec<Entry> {
+    let mut entries = Log::new(paths.activity_log()).entries().unwrap_or_default();
+    entries.retain(|entry| entry.kind == Kind::UserAction);
+    entries
+}
 
 /// Notes an action, such as `Created an SSH key`, and what it was done to.
 ///

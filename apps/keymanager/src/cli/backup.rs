@@ -11,15 +11,15 @@ use crate::backups::{
 use crate::dates;
 use crate::messages::{printable, read_secret_text};
 use crate::own::SSH_HINT;
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{ArgGroup, Args, Subcommand};
-use km_backup::archive::{Backup, Entry, Places, Skipped, State, default_name};
+use km_backup::archive::{Backup, BackupError, Places, Skipped, State, default_name};
 use km_backup::shares::{Share, ShareError, combine, split};
 use km_backup::{RECOVERY_TEXT, paper, passphrase};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Serialize, Serializer};
 use std::fmt::Write as _;
-use std::io::{BufRead, Write as _};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -41,9 +41,9 @@ pub enum Command {
     },
     /// Get files back from a backup
     Restore(Restore),
-    /// Create a random passphrase that is easy to write down
+    /// Create a random password that is easy to write down
     Passphrase,
-    /// Split a passphrase into shares, of which some are enough
+    /// Split a password into shares, of which some are enough
     Split {
         /// For example 3/5: any 3 of 5 shares are enough
         parts: Parts,
@@ -56,7 +56,7 @@ pub enum Command {
         #[command(flatten)]
         source: Source,
     },
-    /// Get a passphrase back from its shares
+    /// Get a password back from its shares
     Combine {
         /// Text files with one or more shares. Without any, you can type them
         files: Vec<PathBuf>,
@@ -89,14 +89,14 @@ pub struct Create {
     /// Replace files that exist
     #[arg(long)]
     force: bool,
-    /// Create a random passphrase and show it
+    /// Create a random password and show it
     #[arg(long, conflicts_with_all = ["passphrase_file", "passphrase_fd"])]
     recovery: bool,
-    /// Split the passphrase into shares, for example 3/5. Creates a random one
+    /// Split the password into shares, for example 3/5. Creates a random one
     /// unless you choose it
     #[arg(long, value_name = "K/N")]
     split: Option<Parts>,
-    /// Write the passphrase or the shares as pages to print into this HTML file,
+    /// Write the password or the shares as pages to print into this HTML file,
     /// instead of showing them
     #[arg(long, value_name = "FILE")]
     paper: Option<PathBuf>,
@@ -104,7 +104,7 @@ pub struct Create {
     source: Source,
 }
 
-/// The passphrase of a backup, or its shares.
+/// The password of a backup, or its shares.
 #[derive(Debug, Args)]
 pub struct Unlock {
     #[command(flatten)]
@@ -112,20 +112,21 @@ pub struct Unlock {
     /// Read shares from a text file; can be repeated
     #[arg(long = "share-file", value_name = "FILE", conflicts_with_all = ["passphrase_file", "passphrase_fd"])]
     share_files: Vec<PathBuf>,
-    /// Type shares instead of the passphrase
+    /// Type shares instead of the password
     #[arg(long, conflicts_with_all = ["share_files", "passphrase_file", "passphrase_fd"])]
     shares: bool,
 }
 
 #[derive(Debug, Args)]
 #[command(group = ArgGroup::new("target").required(true).args(["to", "in_place"]))]
+#[command(group = ArgGroup::new("what").args(["items", "all"]))]
 pub struct Restore {
     file: PathBuf,
     /// Restore into this folder, with the folders ssh, config and data in it
     #[arg(long, value_name = "FOLDER")]
     to: Option<PathBuf>,
-    /// Restore chosen items to where they belong
-    #[arg(long, requires = "items")]
+    /// Restore to where the files belong. Needs --item or --all
+    #[arg(long, requires = "what")]
     in_place: bool,
     // This is the help text, which shows backticks as they are.
     #[expect(clippy::doc_markdown, reason = "part of the help text")]
@@ -133,11 +134,26 @@ pub struct Restore {
     /// data/openpgp; can be repeated
     #[arg(long = "item", value_name = "PATH")]
     items: Vec<String>,
-    /// Replace files that exist with other contents
+    /// Restore everything
+    #[arg(long)]
+    all: bool,
+    /// Replace files that exist with other contents. Replaced keys are copied first,
+    /// and what you revoked, distrusted or rejected stays so
     #[arg(long)]
     force: bool,
     #[command(flatten)]
     unlock: Unlock,
+}
+
+impl Restore {
+    /// What to do when files are in the way.
+    fn replace_hint(&self) -> &'static str {
+        if self.to.is_some() {
+            "Nothing was restored. Choose an empty folder, or replace the files with --force"
+        } else {
+            "Nothing was restored. Replace them with --force, or choose other files with --item"
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -176,24 +192,71 @@ fn expose<S: Serializer>(text: &SecretString, serializer: S) -> Result<S::Ok, S:
 #[derive(Serialize)]
 struct CreatedRow<'a> {
     file: &'a Path,
-    files: usize,
+    /// Number of files in it.
+    count: usize,
+    /// Of the backup, in bytes.
     size: u64,
-    skipped: &'a [Skipped],
-    #[serde(skip_serializing_if = "Option::is_none")]
+    skipped: Vec<SkippedRow<'a>>,
+    /// The new password, if it was created here and is not on paper.
     passphrase: Option<&'a str>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    /// Those of the password, if it was split and they are not on paper.
     shares: Vec<ShareRow>,
+}
+
+#[derive(Serialize)]
+struct SplitRow<'a> {
+    /// The page to print, which then has the shares.
+    file: Option<&'a Path>,
+    shares: Vec<ShareRow>,
+}
+
+#[derive(Serialize)]
+struct PassphraseRow<'a> {
+    passphrase: &'a str,
+}
+
+fn print_passphrase(passphrase: &SecretString, cx: &Context) -> Result<()> {
+    let passphrase = passphrase.expose_secret();
+    let text = Zeroizing::new([passphrase, "\n"].concat());
+    cx.out.print(PassphraseRow { passphrase }, &text)
+}
+
+/// A file that was left out.
+#[derive(Serialize)]
+struct SkippedRow<'a> {
+    file: &'a Path,
+    reason: &'a str,
+}
+
+fn skipped(list: &[Skipped]) -> Vec<SkippedRow<'_>> {
+    list.iter()
+        .map(|skipped| SkippedRow {
+            file: &skipped.path,
+            reason: &skipped.reason,
+        })
+        .collect()
 }
 
 #[derive(Serialize)]
 struct Contents<'a> {
     created: u64,
-    entries: &'a [Entry],
+    files: Vec<EntryRow<'a>>,
+}
+
+#[derive(Serialize)]
+struct EntryRow<'a> {
+    file: &'a str,
+    folder: bool,
+    size: u64,
+    /// The permissions as a number, which is octal on the command line.
+    mode: u32,
+    /// `null` for a folder.
+    sha256: Option<&'a str>,
 }
 
 #[derive(Serialize)]
 struct FileRow<'a> {
-    path: &'a str,
+    file: &'a str,
     state: State,
 }
 
@@ -207,11 +270,19 @@ struct Tested<'a> {
 #[derive(Serialize)]
 struct RestoredRow<'a> {
     written: &'a [String],
+    /// Number of files that were here already.
     unchanged: usize,
     /// Public halves that were left out.
     kept: &'a [String],
     /// Files that are not the user's to change.
-    skipped: &'a [Skipped],
+    skipped: Vec<SkippedRow<'a>>,
+    /// Written files that also hold what was here.
+    combined: &'a [String],
+    /// Files that stay, because the backup says nothing new.
+    newer: &'a [String],
+    /// Copies of replaced files.
+    copies: &'a [PathBuf],
+    notes: &'a [String],
 }
 
 fn rows(shares: &[Share]) -> Vec<ShareRow> {
@@ -236,8 +307,7 @@ fn type_shares(cx: &Context) -> Result<SecretString> {
     let mut shares: Vec<Share> = Vec::new();
     let mut lines = std::io::stdin().lock().lines();
     loop {
-        eprint!("Share {}: ", shares.len() + 1);
-        std::io::stderr().flush()?;
+        crate::messages::ask(&format!("Share {}: ", shares.len() + 1));
         let line = lines.next().context("there are not enough shares")??;
         let line = Zeroizing::new(line);
         if line.trim().is_empty() {
@@ -272,7 +342,7 @@ impl Unlock {
         if self.shares {
             type_shares(cx)
         } else if self.share_files.is_empty() {
-            self.source.existing("Passphrase of the backup: ", cx.batch)
+            self.source.existing("Password of the backup: ", cx.batch)
         } else {
             read_shares(&self.share_files)
         }
@@ -281,7 +351,8 @@ impl Unlock {
     fn open(&self, file: &Path, cx: &Context) -> Result<Backup> {
         // Before asking for the passphrase.
         std::fs::File::open(file).with_context(|| format!("cannot read {}", file.display()))?;
-        Ok(Backup::open(file, &self.passphrase(cx)?)?)
+        let passphrase = self.passphrase(cx)?;
+        Ok(cx.wait("Opening the backup", || Backup::open(file, &passphrase))?)
     }
 }
 
@@ -298,13 +369,15 @@ fn create(args: &Create, cx: &Context) -> Result<()> {
     let passphrase = if generated {
         passphrase::generate()
     } else {
-        args.source.new_one(cx.batch)?
+        args.source.required(cx.batch)?
     };
     let shares = match args.split {
         Some(parts) => split(&passphrase, parts.threshold, parts.count)?,
         None => Vec::new(),
     };
-    let created = backups::create(&cx.paths, &passphrase, &file, args.force)?;
+    let created = cx.wait("Creating the backup", || {
+        backups::create(&cx.paths, &passphrase, &file, args.force)
+    })?;
     for skipped in &created.skipped {
         let path = printable(&skipped.path.display().to_string());
         cx.message(&format!("warning: left out {path}: {}", skipped.reason));
@@ -331,7 +404,7 @@ fn create(args: &Create, cx: &Context) -> Result<()> {
     if shown {
         // No formatting and no growing afterwards: both would leave a copy of the
         // passphrase in memory.
-        let label = "Passphrase: ";
+        let label = "Password: ";
         let passphrase = passphrase.expose_secret();
         text.reserve(label.len() + passphrase.len() + 1);
         text.push_str(label);
@@ -344,15 +417,15 @@ fn create(args: &Create, cx: &Context) -> Result<()> {
     }
     let row = CreatedRow {
         file: &file,
-        files: created.files,
+        count: created.files,
         size: created.size,
-        skipped: &created.skipped,
+        skipped: skipped(&created.skipped),
         passphrase: shown.then(|| passphrase.expose_secret()),
         shares: rows(shown_shares),
     };
     cx.out.print(row, &text)?;
     cx.message(&format!(
-        "Saved {} files. Copy the backup to another device, and keep the passphrase elsewhere.",
+        "Saved {} files. Copy the backup to another device, and keep the password elsewhere.",
         created.files
     ));
     Ok(())
@@ -366,9 +439,16 @@ fn inspect(backup: &Backup, cx: &Context) -> Result<()> {
     });
     let text: String = lines.collect();
     cx.message(&format!("Made on {}.", dates::format(backup.created())));
+    let files = backup.entries().iter().map(|entry| EntryRow {
+        file: &entry.path,
+        folder: entry.is_folder(),
+        size: entry.size,
+        mode: entry.mode,
+        sha256: entry.sha256.as_deref(),
+    });
     let contents = Contents {
         created: backup.created(),
-        entries: backup.entries(),
+        files: files.collect(),
     };
     cx.out.print(contents, &text)
 }
@@ -399,7 +479,7 @@ fn test(backup: &Backup, cx: &Context) -> Result<()> {
         created: backup.created(),
         files: files
             .map(|(path, state)| FileRow {
-                path,
+                file: path,
                 state: *state,
             })
             .collect(),
@@ -411,7 +491,12 @@ fn test(backup: &Backup, cx: &Context) -> Result<()> {
 fn restore(args: &Restore, cx: &Context) -> Result<()> {
     let backup = args.unlock.open(&args.file, cx)?;
     let target = args.to.clone().map_or(Target::InPlace, Target::Folder);
-    let restored = backups::restore(&cx.paths, &backup, &target, &args.items, args.force)?;
+    let outcome = backups::restore(&cx.paths, &backup, &target, &args.items, args.force);
+    let outcome = outcome.map_err(|error| match error.downcast_ref() {
+        Some(BackupError::Exists(_)) => anyhow!("{error}. {}", args.replace_hint()),
+        _ => error,
+    })?;
+    let restored = &outcome.files;
     let text = lines(&restored.written, |text, path| {
         writeln!(text, "{}", printable(path))
     });
@@ -419,14 +504,25 @@ fn restore(args: &Restore, cx: &Context) -> Result<()> {
         written: &restored.written,
         unchanged: restored.same,
         kept: &restored.kept,
-        skipped: &restored.skipped,
+        skipped: skipped(&restored.skipped),
+        combined: &restored.combined,
+        newer: &restored.newer,
+        copies: &restored.copies,
+        notes: &outcome.notes,
     };
     cx.out.print(row, &text)?;
     cx.message(&format!(
         "Restored {} files; {} were here already.",
         restored.written.len(),
-        restored.same
+        restored.same + restored.newer.len()
     ));
+    for path in &restored.combined {
+        cx.message(&format!("Combined {} with what was here.", printable(path)));
+    }
+    for copy in &restored.copies {
+        let copy = printable(&copy.display().to_string());
+        cx.message(&format!("Kept a copy of the replaced file in {copy}."));
+    }
     for path in &restored.kept {
         cx.message(&format!(
             "Left out {}: it is only the public half of a key, and does not replace the secret one.",
@@ -437,6 +533,9 @@ fn restore(args: &Restore, cx: &Context) -> Result<()> {
         let path = printable(&skipped.path.display().to_string());
         cx.message(&format!("Skipped {path}: {}.", skipped.reason));
     }
+    for note in &outcome.notes {
+        cx.message(&format!("NOTE: {}", printable(note)));
+    }
     Ok(())
 }
 
@@ -446,25 +545,29 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Inspect { file, unlock } => inspect(&unlock.open(file, cx)?, cx)?,
         Command::Test { file, unlock } => test(&unlock.open(file, cx)?, cx)?,
         Command::Restore(args) => restore(args, cx)?,
-        Command::Passphrase => {
-            let passphrase = passphrase::generate();
-            let text = passphrase.expose_secret();
-            cx.out.print(text, &Zeroizing::new([text, "\n"].concat()))?;
-        }
+        Command::Passphrase => print_passphrase(&passphrase::generate(), cx)?,
         Command::Split {
             parts,
             paper,
             force,
             source,
         } => {
-            let passphrase = source.existing("Passphrase to split: ", cx.batch)?;
+            let passphrase = source.existing("Password to split: ", cx.batch)?;
             let shares = split(&passphrase, parts.threshold, parts.count)?;
             if let Some(file) = paper {
                 write_paper(&cx.paths, &share_pages(&shares), file, *force)?;
-                cx.out.path(file)?;
+                let row = SplitRow {
+                    file: Some(file),
+                    shares: Vec::new(),
+                };
+                cx.out.print(row, &format!("{}\n", file.display()))?;
                 cx.message(PAPER_HINT);
             } else {
-                cx.out.print(rows(&shares), &share_text(&shares))?;
+                let row = SplitRow {
+                    file: None,
+                    shares: rows(&shares),
+                };
+                cx.out.print(row, &share_text(&shares))?;
             }
         }
         Command::Combine { files } => {
@@ -473,8 +576,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             } else {
                 read_shares(files)?
             };
-            let text = passphrase.expose_secret();
-            cx.out.print(text, &Zeroizing::new([text, "\n"].concat()))?;
+            print_passphrase(&passphrase, cx)?;
         }
         Command::Paper(args) => {
             let key = match (&args.ssh, &args.pgp, &args.file) {
@@ -486,7 +588,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             if let Some(warning) = print_key(&cx.paths, &key, &args.output, args.force)? {
                 cx.message(&warning);
             }
-            cx.out.path(&args.output)?;
+            cx.out.file(&args.output)?;
             cx.message(PAPER_HINT);
         }
         Command::FromPaper {
@@ -501,7 +603,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 let save = |secret| backups::type_in(&cx.paths, &typed, path, *force, secret);
                 let is_doubtful = match save(None) {
                     Err(error) if backups::needs_passphrase(&error) => {
-                        let question = "Passphrase of the SSH key on the page: ";
+                        let question = "Password of the SSH key on the page: ";
                         save(Some(&source.existing(question, cx.batch)?))
                     }
                     result => result,
@@ -509,13 +611,13 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 if is_doubtful {
                     cx.message(&format!("The key is not verified. {SSH_HINT}"));
                 }
-                cx.out.path(path)?;
+                cx.out.file(path)?;
             } else {
                 let text = paper::read_listing(&typed)?;
-                cx.out.print(text.as_str(), &text)?;
+                cx.out.text(&text)?;
             }
         }
-        Command::Explain => cx.out.print(RECOVERY_TEXT, RECOVERY_TEXT)?,
+        Command::Explain => cx.out.text(RECOVERY_TEXT)?,
     }
     Ok(Exit::Success)
 }

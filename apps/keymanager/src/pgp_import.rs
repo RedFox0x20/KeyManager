@@ -36,8 +36,8 @@ fn is_unclaimed(imported: &Imported) -> bool {
 pub fn replaced_note(imported: &Imported) -> Option<String> {
     let copy = imported.replaced.as_ref()?;
     Some(format!(
-        "The key of {} now has the passphrase of the imported file. The previous secret key is \
-         kept unchanged in {}. Delete that file only after you tried the new passphrase.",
+        "The key of {} now has the password of the imported file. The previous secret key is \
+         kept unchanged in {}. Delete that file only after you tried the new password.",
         printable(imported.key.info.name()),
         copy.display()
     ))
@@ -63,7 +63,7 @@ pub fn leftover_note(store: &KeyStore, fingerprint: &str) -> Option<String> {
 pub fn old_passphrase_note(store: &KeyStore, fingerprint: &str) -> Option<String> {
     let copies = leftovers(store, fingerprint)?;
     Some(format!(
-        "{copies} Those files still open with the passphrase that they had, if any. Delete them if \
+        "{copies} Those files still open with the password that they had, if any. Delete them if \
          you do not need them any more."
     ))
 }

@@ -14,17 +14,24 @@ already have. New keys use post-quantum algorithms if your other programs suppor
     cargo install --locked keymanager
     cargo install --locked keymanager --no-default-features   # only the command line
 
-This needs Rust 1.95 or newer, a C compiler and, on Linux, `pkg-config` and the header files of
+This needs Rust 1.100 or newer, a C compiler and, on Linux, `pkg-config` and the header files of
 PC/SC, for example `libpcsclite-dev`. It also installs `km-gpg` and `km-gpgsm`, which git uses to
 sign.
 
     keymanager gui
     keymanager help
 
+## Status
+
+Every area was tested on Linux. On macOS, a person tried the program. Windows only had automatic
+tests, and was tried in virtual machines. Forgetting keys when the screen is locked is untested on both.
+Security keys and cards were only simulated. The
+[full list](https://github.com/RedFox0x20/KeyManager#status) says more.
+
 ## More
 
 - [Guide](https://github.com/RedFox0x20/KeyManager/blob/master/docs/README.md)
-- [What was tested, and what was not](https://github.com/RedFox0x20/KeyManager#status)
+- [Report a weakness](https://github.com/RedFox0x20/KeyManager/blob/master/SECURITY.md)
 
 ## Tests
 
@@ -34,4 +41,6 @@ The tests only run from the [repository](https://github.com/RedFox0x20/KeyManage
 ## Licence
 
 [MIT](https://github.com/RedFox0x20/KeyManager/blob/master/LICENSE). The font Inter, which is part
-of the graphical interface, has its own licence, the SIL Open Font License 1.1.
+of the graphical interface, has its own licence, the SIL Open Font License 1.1. The
+[licences of all libraries and fonts](https://github.com/RedFox0x20/KeyManager/blob/master/packaging/THIRD-PARTY-LICENSES.txt)
+are in the repository.

@@ -1,0 +1,11 @@
+{
+  "number": 1,
+  "revoked": [
+    {
+      "serial": "7580D67370E3A7C49FF1F90A7CEA0FFA",
+      "subject": "CN=localhost",
+      "time": 1798739139,
+      "reason": "unspecified"
+    }
+  ]
+}

@@ -12,6 +12,7 @@ use km_pgp::key::KeyError;
 use km_pgp::message::{Opener, Sealed, Signer, sign};
 use km_pgp::store::{KeyStore, SecretPart, StoreError};
 use km_testkit::{Sandbox, have_tools};
+use pgp::types::KeyDetails as _;
 use secrecy::{ExposeSecret, SecretString};
 
 const ME: &str = "Me <me@example.org>";
@@ -118,9 +119,20 @@ fn sequoia_agrees_with_us_about_a_changed_key() {
             assert!(!report.contains(bad), "{profile}: {report}");
         }
 
-        // It also encrypts to the newest subkey, which we must be able to use.
+        // It also encrypts to the new subkey, which we must be able to use.
         let args = ["encrypt", "--without-signature", "--for-file", "cert.pgp"];
-        sandbox.run_ok("sq", &args, b"hello");
+        let message = sandbox.run_ok("sq", &args, b"hello");
+        let key = store.secret_key(&id).unwrap();
+        let newest = key.secret_subkeys.last().unwrap().key.legacy_key_id();
+        let sealed = Sealed::read(&message[..]).unwrap();
+        let ids: Vec<_> = sealed.addressees().into_iter().map(|(id, _)| id).collect();
+        let mut opened = Vec::new();
+        let openers = [Opener::new(key, None).unwrap()];
+        sealed.open(&openers, &[], &[], &mut opened).unwrap();
+        assert_eq!(opened, b"hello", "{profile}");
+        let newest = newest.to_string().to_uppercase();
+        let is_new = |id: &String| id.to_uppercase() == newest;
+        assert!(ids.iter().any(is_new), "{profile}: {ids:?}");
     }
 }
 

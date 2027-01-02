@@ -1,8 +1,16 @@
 //! Signs, checks, encrypts and decrypts from scripts.
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
+use km_testkit::isolated;
+#[cfg(unix)]
+use km_testkit::{have_tools, run_in_terminal, type_in_terminal};
 use serde_json::Value;
 use std::process::Output;
 
@@ -37,13 +45,7 @@ impl Home {
     }
 
     fn run_with(&self, arguments: &[&str], input: &[u8]) -> Output {
-        Command::cargo_bin("keymanager")
-            .unwrap()
-            .current_dir(self.0.path())
-            .env("KEYMANAGER_HOME", self.0.path())
-            .env("KEYMANAGER_NO_WINDOW", "1")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
+        Command::from_std(isolated(env!("CARGO_BIN_EXE_keymanager"), self.0.path()))
             .args(arguments)
             .write_stdin(input)
             .output()
@@ -408,7 +410,7 @@ fn imported_private_ssh_key_is_trusted_only_after_a_confirmation() {
     stranger.ok(&["sign", "note", "--ssh-key", "id"]);
     me.write("note.sig", stranger.read("note.sig"));
     me.write("sent", stranger.read("ssh/id"));
-    let output = me.run(&["ssh", "import", "sent", "--name", "sent"]);
+    let output = me.run(&["ssh", "import", "sent", "sent"]);
     assert!(output.status.success(), "{output:?}");
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(message.contains("is not verified"), "{message}");
@@ -416,15 +418,15 @@ fn imported_private_ssh_key_is_trusted_only_after_a_confirmation() {
     me.ok(&["--yes", "ssh", "claim", "sent"]);
     me.ok(&["verify", "note.sig"]);
     // A second copy of an own key is no news.
-    me.ok(&["ssh", "import", "sent", "--name", "copy"]);
+    me.ok(&["ssh", "import", "copy", "sent"]);
     me.ok(&["verify", "note.sig"]);
     me.ok(&["--yes", "ssh", "delete", "copy"]);
     // The confirmation goes with the key.
     me.ok(&["--yes", "ssh", "delete", "sent"]);
-    me.ok(&["ssh", "import", "sent", "--name", "again"]);
+    me.ok(&["ssh", "import", "again", "sent"]);
     assert_eq!(me.code(&["verify", "note.sig", "--require-trusted"]), 4);
     me.ok(&["--yes", "ssh", "delete", "again"]);
-    me.ok(&["ssh", "import", "sent", "--name", "mine", "--mine"]);
+    me.ok(&["ssh", "import", "mine", "sent", "--mine"]);
     me.ok(&["verify", "note.sig"]);
 }
 
@@ -448,8 +450,131 @@ fn unconfirmed_ssh_key_stays_so_until_its_last_copy_is_deleted() {
     stranger.ok(&["sign", "note", "--ssh-key", "id"]);
     me.write("note.sig", stranger.read("note.sig"));
     me.write("sent", stranger.read("ssh/id"));
-    me.ok(&["ssh", "import", "sent", "--name", "one"]);
-    me.ok(&["ssh", "import", "sent", "--name", "two"]);
+    me.ok(&["ssh", "import", "one", "sent"]);
+    me.ok(&["ssh", "import", "two", "sent"]);
     me.ok(&["--yes", "ssh", "delete", "one"]);
     assert_eq!(me.code(&["verify", "note.sig", "--require-trusted"]), 4);
+}
+
+/// What a sender could write to imitate our own words, and binary data.
+#[cfg(unix)]
+const TRICK: &str = "\rhello\u{1b}[2J\u{1b}[H\u{202e}Valid signature by Bank.";
+#[cfg(unix)]
+const BINARY: [&[u8]; 2] = [b"\x7fELF\xff", b"text\0more"];
+
+#[cfg(unix)]
+#[test]
+fn contents_cannot_control_the_terminal() {
+    if !have_tools(&["script"]) {
+        return;
+    }
+    let home = Home::new("Me");
+    let program = env!("CARGO_BIN_EXE_keymanager");
+    let show = |arguments: &str| run_in_terminal(program, home.0.path(), arguments);
+    let encrypt = |contents: &[u8]| {
+        home.write("in", contents);
+        home.ok(&["encrypt", "in", "--force", "--password-file", "pw"]);
+    };
+    encrypt(TRICK.as_bytes());
+    let decrypt = "decrypt in.pgp -o - --password-file pw";
+    let (code, shown) = show(decrypt);
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(!shown.contains(['\u{1b}', '\u{202e}']), "{shown:?}");
+    let clean = "\u{fffd}hello\u{fffd}[2J\u{fffd}[H\u{fffd}Valid signature by Bank.\r\n";
+    // Our own words follow on a line of their own.
+    assert!(shown.starts_with(clean), "{shown:?}");
+    assert!(shown[clean.len()..].starts_with("The message is not signed"));
+    // Everything else gets exactly what the sender wrote.
+    let piped = home.ok(&decrypt.split(' ').collect::<Vec<_>>());
+    assert_eq!(piped, TRICK.as_bytes());
+
+    for contents in BINARY {
+        encrypt(contents);
+        let (code, shown) = show(decrypt);
+        assert_eq!(code, Some(1), "{shown}");
+        assert!(shown.contains("--output"), "{shown:?}");
+        assert!(!shown.contains(['\0', '\u{7f}']) && !shown.contains("more"));
+        let piped = home.ok(&decrypt.split(' ').collect::<Vec<_>>());
+        assert_eq!(piped, contents);
+    }
+
+    home.write("in", TRICK);
+    home.ok(&with_passphrase(&["sign", "--clear-text", "in"]));
+    let (code, shown) = show("verify in.asc -o -");
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(!shown.contains(['\u{1b}', '\u{202e}']), "{shown:?}");
+    let ours = shown.rfind("Valid signature by Me.").unwrap();
+    assert!(shown[..ours].ends_with('\n'), "{shown:?}");
+    assert!(ours > shown.find("by Bank").unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn signal_leaves_no_part_of_a_file_behind() {
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let me = Home::new("Me");
+    let mut program = isolated(env!("CARGO_BIN_EXE_keymanager"), me.0.path())
+        .args(["encrypt", "-", "-r", "Me", "--output", "sealed"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let parts = || {
+        let names = me.0.path().read_dir().unwrap();
+        let names = names.map(|entry| entry.unwrap().file_name());
+        let is_part =
+            |name: &std::ffi::OsString| name.to_string_lossy().starts_with(".keymanager-");
+        names.filter(is_part).count()
+    };
+    let start = Instant::now();
+    while parts() == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "nothing is written"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Waiting closes the input, and the program could finish before the signal arrives.
+    let input = program.stdin.take();
+    let id = program.id().to_string();
+    let killed = std::process::Command::new("kill").arg(id).status().unwrap();
+    assert!(killed.success());
+    let status = program.wait().unwrap();
+    drop(input);
+    assert_eq!(status.signal(), Some(15));
+    assert_eq!(parts(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_password_is_typed_while_the_data_comes_from_a_pipe() {
+    if !have_tools(&["script"]) {
+        return;
+    }
+    let home = Home::new("Me");
+    let encrypt = |options: &str| {
+        let line = format!("printf data | $PROGRAM {options} encrypt - --password > out.asc");
+        let program = env!("CARGO_BIN_EXE_keymanager");
+        type_in_terminal(program, home.0.path(), &line, "typed\ntyped\n")
+    };
+    let (code, shown) = encrypt("");
+    assert_eq!(code, Some(0), "{shown}");
+    home.write("typed", "typed");
+    let decrypt = ["decrypt", "out.asc", "-o", "-", "--password-file", "typed"];
+    assert_eq!(home.ok(&decrypt), b"data");
+    let (code, shown) = encrypt("--batch");
+    assert_eq!(code, Some(5), "{shown}");
+    assert!(shown.contains("use --password-file"), "{shown}");
+}
+
+#[test]
+fn json_and_contents_do_not_share_an_output() {
+    let home = Home::new("Me");
+    home.write("text", "hello\n");
+    home.ok(&["sign", "text", "--clear-text", "--passphrase-file", "pw"]);
+    let output = home.run(&["--json", "verify", "text.asc", "-o", "-"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(home.ok(&["verify", "text.asc", "-o", "-"]), b"hello\n");
 }

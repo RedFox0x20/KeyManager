@@ -19,8 +19,8 @@ fn revocation_list_is_made_only_when_it_is_shown() {
     let shows = |harness: &Harness<'static, App>, text: &str| {
         harness.query_all_by_label_contains(text).next().is_some()
     };
-    // The first entry is selected by itself, which must not make the list either.
-    wait_for(&mut harness, |h| shows(h, "None yet."));
+    // The list shows the authority, which must not make the file either.
+    wait_for(&mut harness, |h| shows(h, "None yet"));
     harness.get_by_role_and_label(egui::Role::Button, "work");
     assert!(!list.exists());
     harness.get_by_label("Set up servers and users").click();

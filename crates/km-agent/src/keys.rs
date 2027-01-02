@@ -27,7 +27,7 @@ use ssh_key::{Algorithm, Certificate, HashAlg, PrivateKey, PublicKey, Signature}
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroizing;
 
@@ -113,6 +113,7 @@ pub struct PgpKey {
     pub signer: Option<Signer>,
     pub opener: Option<Opener>,
     /// For the programs of `GnuPG`, which use the parts one by one.
+    #[cfg(unix)]
     pub raw: RawKey,
     /// Subkeys that log in, in the form of SSH.
     logins: Vec<(LoginKey, Arc<PrivateKey>)>,
@@ -134,6 +135,7 @@ impl PgpKey {
             (signer, opener) => Ok(Self {
                 signer: signer.ok(),
                 opener: opener.ok(),
+                #[cfg(unix)]
                 raw,
                 logins,
             }),
@@ -165,7 +167,7 @@ pub enum Source {
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
     /// Another passphrase may work.
-    #[error("the passphrase is missing or wrong")]
+    #[error("the password is missing or wrong")]
     Passphrase,
     /// The PIN of the card is missing or wrong, but may be tried again.
     #[error("the PIN of the card is missing or wrong")]
@@ -227,24 +229,26 @@ pub fn load(
             // Nobody is asked when the answer could block the card.
             let tries = cards.tries_left(card).map_err(|e| other(&e))?;
             let pin = Pin::new(passphrase.ok_or_else(|| question(tries))?.clone());
+            let changes = cards.changes(card);
             match cards.check_pin(card, &pin) {
                 Ok(()) => {}
                 Err(CardError::WrongPin { left, .. }) if left > 1 => return Err(question(left)),
                 Err(CardError::PinLength { .. }) => return Err(question(tries)),
                 Err(error) => return Err(other(&error)),
             }
-            on_card(card, fingerprint, store, cards, pin).map_err(|e| other(&e))
+            on_card(card, fingerprint, store, cards, (pin, changes)).map_err(|e| other(&e))
         }
     }
 }
 
-/// The parts of a key on this card, whose PIN is known.
+/// The parts of a key on this card, whose PIN is known. It comes with what
+/// [`Cards::changes`] said before it was checked.
 pub fn on_card(
     card: &str,
     fingerprint: &str,
     store: &KeyStore,
     cards: &Arc<Cards>,
-    pin: Pin,
+    (pin, changes): (Pin, u64),
 ) -> Result<Secret, StoreError> {
     let entry = store.find(fingerprint)?;
     Ok(Secret::Card(Arc::new(CardKey {
@@ -254,7 +258,7 @@ pub fn on_card(
         parts: parts_on(&entry.on_card, card),
         card: card.to_owned(),
         pin,
-        spoiled: AtomicBool::new(false),
+        changes,
     })))
 }
 
@@ -303,6 +307,9 @@ pub struct Held {
     pub secret: Option<Secret>,
     /// Without one, the whole key is forgotten when its time is over.
     pub source: Option<Source>,
+    /// Where a key from another program is stored, which does not say so itself. The key
+    /// goes together with this file, but is not read from it again.
+    pub file: Option<PathBuf>,
     pub policy: Policy,
     pub expires: Option<Deadline>,
     pub approved: Vec<Approved>,
@@ -378,7 +385,7 @@ impl Held {
             held.opens = opens.filter(|part| on_card.contains(part)).collect();
             keys.push(held);
         }
-        let here = secret.as_ref().map(usable_login_keys).unwrap_or_default();
+        let here = secret.as_ref().map_or_default(usable_login_keys);
         for login in login_keys(&public) {
             let source = match card_of(&login.part) {
                 Some(card) if has_cards => Source::Card(card),
@@ -438,6 +445,18 @@ impl Held {
             Some(Secret::Token(key)) => Some(&key.provider),
             _ => None,
         }
+    }
+
+    /// Whether there can be a file with this key that nobody has told us about.
+    pub fn may_have_a_file(&self) -> bool {
+        self.source.is_none()
+            && matches!(self.secret, Some(Secret::Ssh(_) | Secret::SecurityKey(_)))
+    }
+
+    /// The place with which the key goes.
+    fn stored_in(&self) -> Option<Source> {
+        let file = || self.file.clone().map(Source::File);
+        self.source.clone().or_else(file)
     }
 
     /// Whether it is on a security key.
@@ -536,6 +555,7 @@ impl Held {
             offered: self.offered,
             secret: self.secret.clone(),
             source: self.source.clone(),
+            file: self.file.clone(),
             policy: self.policy.clone(),
             expires: self.expires,
             approved: Vec::new(),
@@ -568,6 +588,7 @@ impl Held {
             offered: false,
             secret,
             source: None,
+            file: None,
             expires: policy.lifetime.and_then(Deadline::after),
             policy,
             approved: Vec::new(),
@@ -575,6 +596,28 @@ impl Held {
             own: true,
             used_sha1: false,
         }
+    }
+
+    /// The same key with further limits. `None` if it is for certain hosts and they
+    /// name others, since no key can be limited to what both have in common.
+    pub fn limited(mut self, limits: Policy) -> Option<Self> {
+        let policy = &mut self.policy;
+        policy.approval = policy.approval.stricter(limits.approval);
+        if policy.destinations.is_empty() {
+            policy.destinations = limits.destinations;
+        } else if !limits.destinations.is_empty() && policy.destinations != limits.destinations {
+            return None;
+        }
+        // Nothing else can be asked for.
+        if let Some(time) = limits.lifetime {
+            policy.lifetime = Some(policy.lifetime.map_or(time, |old| old.min(time)));
+            let end = Deadline::after(time);
+            self.expires = match (self.expires, end) {
+                (Some(old), Some(new)) if old.left() < new.left() => Some(old),
+                (old, new) => new.or(old),
+            };
+        }
+        Some(self)
     }
 
     /// Takes over the limits of the same key that is here already. Otherwise,
@@ -674,11 +717,11 @@ pub struct State {
 impl State {
     pub fn clean(&mut self) {
         self.forget(|key| {
-            let is_spoiled = match &key.secret {
-                Some(Secret::Card(card)) => card.spoiled.load(Ordering::Relaxed),
+            let is_outdated = match &key.secret {
+                Some(Secret::Card(card)) => card.is_outdated(),
                 _ => false,
             };
-            is_spoiled || key.expires.is_some_and(|end| end.is_over())
+            is_outdated || key.expires.is_some_and(|end| end.is_over())
         });
     }
 
@@ -832,11 +875,11 @@ impl State {
         found
     }
 
-    /// Where the keys can be read again that the user added or has used.
+    /// Where the keys are stored that the user added or has used.
     pub fn sources(&self) -> Vec<(String, Source)> {
         let keys = self.keys.iter().filter(|key| !key.offered);
         let mut sources: Vec<_> = keys
-            .filter_map(|key| Some((key.fingerprint.clone(), key.source.clone()?)))
+            .filter_map(|key| Some((key.fingerprint.clone(), key.stored_in()?)))
             .collect();
         sources.dedup();
         sources
@@ -846,7 +889,7 @@ impl State {
     /// [`Self::remove`], it is offered again if it comes back.
     pub fn drop_deleted(&mut self, fingerprint: &str, source: &Source) {
         let is_gone =
-            |key: &Held| key.fingerprint == fingerprint && key.source.as_ref() == Some(source);
+            |key: &Held| key.fingerprint == fingerprint && key.stored_in().as_ref() == Some(source);
         self.keys.retain(|key| !is_gone(key));
     }
 

@@ -10,7 +10,7 @@ programs keep working next to it. Nothing is converted without your command.
 | SSH keys in the OpenSSH format | They are listed and used where they are, in `~/.ssh`. |
 | SSH keys in an older format, such as `BEGIN RSA PRIVATE KEY` | They work, with a warning. [Convert them](#ssh-keys-in-an-older-format). |
 | SSH keys with spaces in their names | They work. Put the name in quotes. |
-| `~/.ssh/config`, `known_hosts`, `allowed_signers` | They are read as they are. |
+| `~/.ssh/config`, `known_hosts`, `allowed_signers` | They are read as they are. The program adds one line to `~/.ssh/config`, which [includes its own hosts](ssh.md#configuration). Otherwise, it changes these files only when you ask for it. It keeps a copy of the first two. |
 | Keys in GnuPG | They stay there. [Copy them](openpgp.md#gnupg) with `keymanager pgp gnupg import`. |
 | Old kinds of OpenPGP keys: DSA, ElGamal, short RSA | They work, with a warning. |
 | Certificates and keys of OpenSSL, `.p12` files | Import them with `keymanager cert import` or `keymanager smime import`. |
@@ -32,13 +32,13 @@ The program never creates anything in an outdated format.
 
 ### SSH keys in an older format
 
-These files protect their passphrase badly. The command writes the same key in the format of
-OpenSSH, with the same passphrase, so your servers notice nothing:
+These files protect their password badly. The command writes the same key in the format of
+OpenSSH, with the same password, so your servers notice nothing:
 
     keymanager ssh convert id_old
 
 The original goes to `~/.ssh/backups`. Delete it there after a test, because that copy still has
-the weak protection. If the key has no `.pub` file and a passphrase, the program cannot know
+the weak protection. If the key has no `.pub` file and a password, the program cannot know
 what kind of key it is. Such keys are listed separately until you convert them.
 
 ### Signatures with SHA-1
@@ -63,7 +63,7 @@ with 3. `km-gpg` refuses these signatures too, so git shows old commits with SHA
   [Use your keys in programs that need gpg](openpgp.md#use-your-keys-in-programs-that-need-gpg).
   Keys that only GnuPG has keep working.
 - **Scripts** that call `gpg --batch --pinentry-mode loopback --passphrase-file FILE` work
-  with keys in Key Manager. The passphrase that they send counts as your approval. No
+  with keys in Key Manager. The password that they send counts as your approval. No
   window opens. This does not work for the PIN of a card, or from another computer.
 - **Old servers** that only know `ssh-rsa` get a signature with SHA-1, as from `ssh-agent`, if
   your settings for `ssh` allow that. The approval question and `keymanager agent status`
@@ -74,7 +74,7 @@ with 3. `km-gpg` refuses these signatures too, so git shows old commits with SHA
 ## New keys
 
 New SSH and OpenPGP keys are post-quantum if the OpenSSH and GnuPG on this computer can use
-them, or are not installed. Otherwise they are classical, and the program says why. Choose
+them, or are not installed. GnuPG 2.4 and 2.5 cannot. Otherwise they are classical, and the program says why. Choose
 yourself with `--algorithm`, or [in the settings](customising.md#algorithms-of-new-keys).
 
 ## In scripts
@@ -88,6 +88,12 @@ signer, add `--require-trusted`**, which ends with 4 in that case.
 
 ### Changed since earlier versions
 
+- Some commands and options have new names. The
+  [list of changes](https://github.com/RedFox0x20/KeyManager/blob/master/CHANGELOG.md) has a table of
+  them.
+- JSON output has the same names everywhere, see [JSON](commands.md#json). Messages and errors are JSON
+  too then.
+- A wrong password always ends with 5, and what cannot be reached with 6. Both were 1 in some places.
 - `verify`, `release verify`, `minisign verify` and `ssh-ca inspect` ended with 4 for a genuine
   signature by a key that nobody confirmed. They now end with 0, unless you add
   `--require-trusted`.

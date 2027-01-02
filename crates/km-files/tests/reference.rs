@@ -1,4 +1,9 @@
 //! Exchanges files with the Go program `age`, `minisign` and `sha256sum`.
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Clippy allows this by itself only in test functions and modules, and this
 // whole file is for tests. A panic there is a failed test and harms nothing.
 #![expect(clippy::unwrap_used, reason = "a failed step should fail the test")]
@@ -269,6 +274,51 @@ fn minisign_opens_our_protected_key() {
     sandbox.run_ok("minisign", &["-V", "-m", "data", "-P", &line], b"");
 }
 
+#[test]
+fn others_open_our_keys_after_their_passphrase_was_changed() {
+    let (old, new) = (SecretString::from("old"), SecretString::from(PASSWORD));
+    if have_tools(&["minisign"]) {
+        let sandbox = Sandbox::new();
+        let keys = Keys::new(sandbox.path().join("keys"));
+        let entry = keys
+            .generate("me", minisign::Algorithm::Ed25519, Some(&old))
+            .unwrap();
+        let line = entry.key.line();
+        sandbox.write("data", "hello");
+        let sign = |options: &[&str], input: &str| {
+            sandbox.write("me.key", keys.export_private("me").unwrap().as_bytes());
+            let _ = std::fs::remove_file(sandbox.path().join("data.minisig"));
+            let arguments = [&["-S", "-s", "me.key", "-m", "data"], options].concat();
+            let signed = sandbox.run("minisign", &arguments, input.as_bytes());
+            let verify = ["-V", "-m", "data", "-P", &line];
+            signed.status.success() && sandbox.run("minisign", &verify, b"").status.success()
+        };
+        keys.change_passphrase("me", Some(&old), Some(&new))
+            .unwrap();
+        assert!(sign(&[], "correct horse\n"));
+        assert!(!sign(&[], "old\n"));
+        keys.change_passphrase("me", Some(&new), None).unwrap();
+        assert!(sign(&[], ""));
+    }
+    if have_tools(&["age", "age-plugin-batchpass"]) {
+        let sandbox = Sandbox::new();
+        let store = Identities::new(sandbox.path().join("keys"));
+        store
+            .generate("me", Algorithm::default(), Some(&old))
+            .unwrap();
+        let options = ["-d", "-j", "batchpass"];
+        let protected = |name| store.export_private(name).unwrap();
+        assert!(age(&sandbox, &options, protected("me").as_bytes()).is_none());
+        store
+            .change_passphrase("me", Some(&old), Some(&new))
+            .unwrap();
+        let opened = age(&sandbox, &options, protected("me").as_bytes()).unwrap();
+        let identity = store.load("me", Some(&new)).unwrap();
+        let line = format!("# public key: {}", identity.recipient());
+        assert!(String::from_utf8(opened).unwrap().contains(&line));
+    }
+}
+
 /// Both kinds of keys and signatures travel in both directions.
 #[test]
 fn minisign_understands_both_kinds_of_keys() {
@@ -364,4 +414,34 @@ fn sha256sum_agrees_with_our_list() {
     let checked = list.check(&base, MANIFEST, &progress).unwrap();
     let changed = checked.iter().filter(|file| file.state == State::Changed);
     assert_eq!(changed.count(), 1);
+}
+
+/// Git writes the commit into a header about the whole archive.
+#[test]
+fn archive_of_git_is_unpacked() {
+    if !have_tools(&["git"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    sandbox.write("readme", "hello");
+    let long = format!("{}.txt", "n".repeat(120));
+    sandbox.write(&long, "long");
+    let git = |arguments: &[&str]| {
+        let mut all = vec!["-c", "user.name=Me", "-c", "user.email=me@example.org"];
+        all.extend(["-c", "commit.gpgsign=false"]);
+        all.extend(arguments);
+        sandbox.run_ok("git", &all, b"")
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "readme", &long]);
+    git(&["commit", "--quiet", "-m", "first"]);
+    let archive = git(&["archive", "--format=tar", "--prefix=project/", "HEAD"]);
+    let marker = b"pax_global_header";
+    assert!(archive.starts_with(marker), "git writes no such header");
+    let target = tempfile::tempdir().unwrap();
+    let created = folder::unpack(&archive[..], target.path(), Existing::Keep).unwrap();
+    assert_eq!(created, [target.path().join("project")]);
+    let read = |name: &str| std::fs::read(created[0].join(name)).unwrap();
+    assert_eq!(read("readme"), b"hello");
+    assert_eq!(read(&long), b"long");
 }

@@ -5,6 +5,7 @@ use km_agent::client::{Client, GnupgStatus};
 use km_agent::gnupg::{Broken, Setup};
 use km_core::algorithm::Strength;
 use km_core::settings::Settings;
+use km_pgp::certificate;
 use km_pgp::gnupg::{AgentPlace, Gnupg};
 use km_pgp::info::KeyInfo;
 use km_pgp::raw::parts;
@@ -21,6 +22,8 @@ pub struct Plan {
     pub is_set: bool,
     /// Keys whose public half GnuPG does not have yet.
     pub keys: Vec<KeyEntry>,
+    /// Keys of which GnuPG has an older copy, for example without a new subkey.
+    pub changed: Vec<KeyEntry>,
     /// The user's own keys that `GnuPG` has, but does not know to be theirs. They
     /// may have confirmed them after an earlier setup.
     pub unmarked: Vec<KeyEntry>,
@@ -65,7 +68,8 @@ pub fn plan(paths: &Paths) -> Result<Plan> {
     let place = gnupg.agent()?;
     let known = gnupg.list()?;
     let store = KeyStore::new(paths.openpgp());
-    let (mut keys, mut unmarked, mut unusable) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut keys, mut changed) = (Vec::new(), Vec::new());
+    let (mut unmarked, mut unusable) = (Vec::new(), Vec::new());
     for key in store.list()?.keys {
         let id = &key.info.fingerprint;
         if !key.has_secret() {
@@ -76,11 +80,16 @@ pub fn plan(paths: &Paths) -> Result<Plan> {
             unusable.push(key);
             continue;
         }
-        match known.iter().find(|known| known.fingerprint == *id) {
-            None => keys.push(key),
-            // What the user decided in GnuPG stays.
-            Some(known) if key.own && !known.owner_judged => unmarked.push(key),
-            Some(_) => {}
+        let Some(known) = known.iter().find(|known| known.fingerprint == *id) else {
+            keys.push(key);
+            continue;
+        };
+        if has_news(&store.export_public(id)?, &gnupg.export_public(id)?) {
+            changed.push(key.clone());
+        }
+        // What the user decided in GnuPG stays.
+        if key.own && !known.owner_judged {
+            unmarked.push(key);
         }
     }
     Ok(Plan {
@@ -88,8 +97,30 @@ pub fn plan(paths: &Paths) -> Result<Plan> {
         state: state(paths, &place),
         place,
         keys,
+        changed,
         unmarked,
         unusable,
+    })
+}
+
+/// Whether our copy of a key knows more than that of GnuPG.
+fn has_news(ours: &str, theirs: &[u8]) -> bool {
+    let first = |data| certificate::read(data).into_iter().next();
+    match (first(ours.as_bytes()), first(theirs)) {
+        (Some(ours), Some(theirs)) => ours.has_news_for(&theirs).unwrap_or(false),
+        // GnuPG can have a key that we cannot read from it. Ours does no harm then.
+        (ours, _) => ours.is_some(),
+    }
+}
+
+/// What to say after a key was created or changed, if GnuPG uses our agent. It has
+/// a copy of the public key that does not change by itself.
+pub fn news_note(paths: &Paths, key: &KeyEntry) -> Option<String> {
+    let is_used = Settings::load(paths).is_ok_and(|settings| settings.agent.gnupg);
+    let is_known = key.has_secret() && key.info.version == 4;
+    (is_used && is_known).then(|| {
+        "GnuPG does not know about this yet. Tell it with `keymanager agent gnupg setup --save`."
+            .to_owned()
     })
 }
 
@@ -99,13 +130,13 @@ pub fn apply(paths: &Paths, plan: &Plan) -> Result<()> {
     set(paths, true)
 }
 
-/// Gives `GnuPG` the public halves that it does not have, and marks the user's own
-/// keys as such.
+/// Gives `GnuPG` the public halves that it does not have or that changed, and marks
+/// the user's own keys as such.
 fn copy_keys(paths: &Paths, plan: &Plan) -> Result<()> {
     let gnupg = gnupg(paths);
     let store = KeyStore::new(paths.openpgp());
     let failed = |key: &KeyEntry| format!("GnuPG did not take the key of {}", key.info.name());
-    for key in &plan.keys {
+    for key in plan.keys.iter().chain(&plan.changed) {
         let public = store.export_public(&key.info.fingerprint)?;
         let imported = gnupg.import(public.as_ref());
         imported.with_context(|| failed(key))?;
@@ -151,6 +182,26 @@ pub const TURN_OFF: &str = "\
 systemctl --user disable --now gpg-agent.socket gpg-agent-extra.socket \\
     gpg-agent-ssh.socket gpg-agent-browser.socket gpg-agent.service
 gpgconf --kill gpg-agent";
+
+/// The same for the sockets that systemd opens for our agent.
+const TURN_OFF_OURS: &str = "\
+systemctl --user disable --now keymanager-agent-gnupg.socket \\
+    keymanager-agent-gnupg-extra.socket";
+
+/// How to give GnuPG its own agent back.
+const TURN_ON: &str = "\
+systemctl --user enable --now gpg-agent.socket gpg-agent-extra.socket \\
+    gpg-agent-ssh.socket gpg-agent-browser.socket";
+
+/// What the user has to do after [`set`] turned the setting off.
+pub fn undo_steps() -> String {
+    format!(
+        "Start the agent again, so that it leaves GnuPG alone. If systemd opens the sockets for \
+         it, turn them off first, or it goes on:\n\n{TURN_OFF_OURS}\n{RESTART}\n\nIf you turned \
+         the agent of GnuPG off, turn it on again. With systemd:\n\n{TURN_ON}\n\nThe public keys \
+         stay in GnuPG."
+    )
+}
 
 /// How to start ours again.
 pub const RESTART: &str = "keymanager agent stop && keymanager agent start";
@@ -230,6 +281,9 @@ impl fmt::Display for Plan {
         }
         for key in &self.keys {
             writeln!(f, "Public key for GnuPG  {}", describe_key(key))?;
+        }
+        for key in &self.changed {
+            writeln!(f, "Changed key for GnuPG  {}", describe_key(key))?;
         }
         for key in self.newly_trusted() {
             writeln!(f, "Your own key for GnuPG to trust  {}", describe_key(key))?;

@@ -1,6 +1,7 @@
 //! `keymanager cert`: certificate authorities, certificates and requests.
 
-use super::message::open;
+use super::cert_rows::{CertificateRow, CheckRow, ItemRow, OrderRow, RequestRow, RevokedRow};
+use super::message::{Target, open};
 use super::output::lines;
 use super::passphrase::{self, Source};
 use super::{Context, Exit};
@@ -15,22 +16,22 @@ use clap::{Args, Subcommand, ValueEnum};
 use km_core::algorithm::CertAlgorithm;
 use km_core::outdated::Outdated;
 use km_core::settings::Settings;
+use km_platform::fs::Access;
 use km_x509::acme::{self, AcmeError, Client, DnsRecord, Method, Observer, Server};
 use km_x509::ca::CertError;
 use km_x509::chain::Certificate;
-use km_x509::inspect::{self, CertificateInfo, Item, RequestInfo, RevocationListInfo};
+use km_x509::inspect::{self, Item, RevocationListInfo};
 use km_x509::issue::{self, Issued, Issuer, Subject, Template};
 use km_x509::kem;
 use km_x509::manage::{self, Kind, NewKey, Stored};
 use km_x509::name::Name;
-use km_x509::revocation::{self, DEFAULT_LIST_DAYS, MAX_LIST_DAYS, Revoked};
+use km_x509::revocation::{self, DEFAULT_LIST_DAYS, MAX_LIST_DAYS};
 use km_x509::store::{KEY, PrivatePart, Store, StoreError, describe_key};
-use km_x509::trust::TrustedBy;
-use km_x509::verify::{Outcome, Report, Revocation};
+use km_x509::verify::Outcome;
 use secrecy::SecretString;
 use serde::Serialize;
 use std::fmt::Write as _;
-use std::io::{IsTerminal, Read, Write as _};
+use std::io::{IsTerminal, Read};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
@@ -46,12 +47,21 @@ pub enum Command {
     #[command(subcommand)]
     Authority(AuthorityCommand),
     /// Create a certificate, signed by an authority of yours
+    ///
+    /// With --replace, everything that you leave out comes from the old
+    /// certificate, except for its end. If the old key may be known to others,
+    /// revoke the old certificate first. A key that opens email is kept under
+    /// another name, because old messages need it.
     Issue {
         /// New name for the certificate here
         name: String,
         /// Name of the authority that signs
-        #[arg(long, value_name = "NAME")]
-        issuer: String,
+        #[arg(long, value_name = "NAME", required_unless_present = "replace")]
+        issuer: Option<String>,
+        /// Renew the certificate with this name: a new key and a new certificate
+        /// take its place
+        #[arg(long)]
+        replace: bool,
         #[command(flatten)]
         contents: Contents,
         #[command(flatten)]
@@ -68,7 +78,7 @@ pub enum Command {
         #[command(flatten)]
         contents: Contents,
         /// A lifetime such as 90d, 6m or 3y, or the last day of use
-        #[arg(long, default_value = LIFETIME, value_parser = last_second)]
+        #[arg(long, value_name = "WHEN", default_value = LIFETIME, value_parser = last_second)]
         expires: u64,
         #[command(flatten)]
         key: KeyOptions,
@@ -87,11 +97,10 @@ pub enum Command {
     /// Only the key and the names come from the request. You decide about the
     /// use and the lifetime.
     SignRequest {
+        /// What to call the copy of the certificate that is kept here
+        name: String,
         /// The request, or `-` for standard input
         file: PathBuf,
-        /// What to call the copy of the certificate that is kept here
-        #[arg(long)]
-        name: String,
         /// Name of the authority that signs
         #[arg(long, value_name = "NAME")]
         issuer: String,
@@ -128,6 +137,8 @@ pub enum Command {
         list: ListOptions,
         #[command(flatten)]
         unlock: Unlock,
+        #[command(flatten)]
+        target: Target,
     },
     /// Show what is in a certificate, request or revocation list
     Inspect {
@@ -181,15 +192,26 @@ pub enum Command {
     Export {
         /// Name of the certificate
         name: String,
-        /// Print the private key, still protected by its passphrase
+        /// Print the private key, still protected by its password
         #[arg(long, conflicts_with_all = ["single", "der"])]
-        key: bool,
+        secret: bool,
         /// Leave out the certificates of the issuers
         #[arg(long)]
         single: bool,
         /// Print only the certificate, in binary form
         #[arg(long)]
         der: bool,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Change, add or remove the password of a private key
+    Passwd {
+        name: String,
+        /// Current password
+        #[command(flatten)]
+        source: Source,
+        #[command(flatten)]
+        new: passphrase::New,
     },
     /// Delete a certificate and its private key
     Delete { name: String },
@@ -201,7 +223,7 @@ pub enum Command {
 #[derive(Debug, Subcommand)]
 pub enum AuthorityCommand {
     /// Create a root authority, or one below another authority
-    Create {
+    Generate {
         /// New name for the authority here
         name: String,
         /// Name in the certificate; the same as NAME if left out
@@ -222,7 +244,7 @@ pub enum AuthorityCommand {
         path_length: Option<u8>,
         /// A lifetime such as 6m or 10y, or the last day of use [default: 10y
         /// for a root, 5y for others]
-        #[arg(long, value_parser = last_second)]
+        #[arg(long, value_name = "WHEN", value_parser = last_second)]
         expires: Option<u64>,
         #[command(flatten)]
         key: KeyOptions,
@@ -241,7 +263,7 @@ pub enum AcmeCommand {
     /// Order certificates again when less than a third of their lifetime is left
     ///
     /// With --batch, this can run from a timer. Only certificates with a key
-    /// that has no passphrase can be renewed that way.
+    /// that has no password can be renewed that way.
     Renew {
         /// Only these certificates
         names: Vec<String>,
@@ -284,8 +306,8 @@ pub struct Order {
         hide_default_value = true
     )]
     contact: String,
-    /// ecdsa-p256 or ecdsa-p384; there is no post-quantum choice yet
-    #[arg(long, default_value_t = CertAlgorithm::EcdsaP256)]
+    /// ecdsa-p384 or ecdsa-p256; there is no post-quantum choice yet
+    #[arg(long, default_value_t = acme::ALGORITHMS[0])]
     algorithm: CertAlgorithm,
     #[command(flatten)]
     source: Source,
@@ -340,15 +362,15 @@ pub struct Contents {
     /// Two letters, such as DE
     #[arg(long, default_value = "", hide_default_value = true)]
     country: String,
-    /// What it is used for; can be repeated
-    #[arg(long, value_enum, default_values_t = [Usage::Server])]
+    /// What it is used for; can be repeated [default: server]
+    #[arg(long, value_enum)]
     usage: Vec<Usage>,
 }
 
 #[derive(Debug, Args)]
 pub struct Lifetime {
     /// A lifetime such as 90d, 6m or 3y, or the last day of use
-    #[arg(long, default_value = LIFETIME, value_parser = last_second)]
+    #[arg(long, value_name = "WHEN", default_value = LIFETIME, value_parser = last_second)]
     expires: u64,
     /// Address where you publish the revocation list of the authority
     #[arg(long, value_name = "URL")]
@@ -360,7 +382,7 @@ pub struct KeyOptions {
     /// Kind of the key; see `keymanager algorithms`
     #[arg(long)]
     algorithm: Option<CertAlgorithm>,
-    /// Passphrase of the new key
+    /// Password of the new key
     #[command(flatten)]
     source: Source,
     /// Store the key without protection
@@ -370,7 +392,7 @@ pub struct KeyOptions {
 
 #[derive(Debug, Args)]
 pub struct Unlock {
-    /// Read the passphrase of the authority from the first line of a file
+    /// Read the password of the authority from the first line of a file
     #[arg(long, value_name = "FILE")]
     issuer_passphrase_file: Option<PathBuf>,
 }
@@ -458,38 +480,18 @@ impl From<Reason> for revocation::Reason {
     }
 }
 
-/// Whether the passphrase of a certificate key is missing or wrong.
-pub fn is_passphrase_problem(error: &anyhow::Error) -> bool {
-    let store = error.downcast_ref::<StoreError>();
-    let cert = error.downcast_ref::<CertError>();
-    let cert = cert.or(match error.downcast_ref() {
-        Some(AcmeError::Cert(error)) => Some(error),
-        _ => None,
-    });
-    let store = store.or(match cert {
-        Some(CertError::Store(error)) => Some(error),
-        _ => None,
-    });
-    matches!(
-        store,
-        Some(
-            StoreError::EmptyPassphrase
-                | StoreError::PassphraseNeeded
-                | StoreError::WrongPassphrase
-        )
-    )
-}
-
-/// Dates are in seconds since 1970.
 #[derive(Serialize)]
 struct Row<'a> {
     name: &'a str,
     kind: &'static str,
     private_key: &'static str,
-    certificate: Option<&'a CertificateInfo>,
-    request: Option<&'a RequestInfo>,
-    revoked: Option<&'a Revoked>,
-    acme: Option<&'a acme::Settings>,
+    certificate: Option<CertificateRow<'a>>,
+    request: Option<RequestRow<'a>>,
+    revoked: Option<RevokedRow<'a>>,
+    /// How it was ordered, if it was.
+    acme: Option<OrderRow<'a>>,
+    /// Why nobody can read how it was ordered.
+    acme_problem: Option<&'a str>,
     renewal_due: bool,
 }
 
@@ -516,10 +518,11 @@ impl<'a> From<&'a Stored> for Row<'a> {
             name: &stored.entry.name,
             kind: kind(stored.kind),
             private_key: private_state(stored.entry.private),
-            certificate: stored.certificate.as_ref(),
-            request: stored.request.as_ref(),
-            revoked: stored.revoked.as_ref(),
-            acme: stored.order.as_ref(),
+            certificate: stored.certificate.as_ref().map(Into::into),
+            request: stored.request.as_ref().map(Into::into),
+            revoked: stored.revoked.as_ref().map(Into::into),
+            acme: stored.order.as_ref().map(Into::into),
+            acme_problem: stored.order_problem.as_deref(),
             renewal_due: is_due(stored),
         }
     }
@@ -569,6 +572,9 @@ fn details(stored: &Stored, all: &[Stored]) -> String {
     );
     if let Some(order) = &stored.order {
         describe(&mut text, &[("Ordered from", order.server.description())]);
+    }
+    if let Some(problem) = &stored.order_problem {
+        describe(&mut text, &[("Renewal", problem.clone())]);
     }
     text
 }
@@ -648,6 +654,39 @@ impl Contents {
         self.template(lifetime.expires, lifetime.crl_url.clone())
     }
 
+    /// For a certificate that takes the place of another one (DER).
+    fn template_after(&self, old: &[u8], lifetime: &Lifetime) -> Result<Template> {
+        let mut new = self.template_for(lifetime);
+        let old = Template::from_certificate(old, lifetime.expires);
+        let old = old.context("say what the new certificate is for, with --for and --usage");
+        let old = match old {
+            Ok(old) => old,
+            Err(_) if !self.names.is_empty() && !self.usage.is_empty() => return Ok(new),
+            Err(error) => return Err(error),
+        };
+        let or = |new: &mut String, old: String| {
+            if new.trim().is_empty() {
+                *new = old;
+            }
+        };
+        // A name that is only one of the hosts goes with them.
+        let mut names = old.names.iter().map(ToString::to_string);
+        let is_host = names.any(|name| name == old.subject.common_name);
+        if self.names.is_empty() || !is_host {
+            or(&mut new.subject.common_name, old.subject.common_name);
+        }
+        or(&mut new.subject.organization, old.subject.organization);
+        or(&mut new.subject.country, old.subject.country);
+        if self.names.is_empty() {
+            new.names = old.names;
+        }
+        if self.usage.is_empty() {
+            new.usages = old.usages;
+        }
+        new.revocation_list = new.revocation_list.or(old.revocation_list);
+        Ok(new)
+    }
+
     /// `not_after` does not matter for a request.
     fn template(&self, not_after: u64, revocation_list: Option<String>) -> Template {
         let mut usages = Vec::new();
@@ -656,6 +695,9 @@ impl Contents {
             if !usages.contains(&usage) {
                 usages.push(usage);
             }
+        }
+        if usages.is_empty() {
+            usages.push(issue::Usage::Server);
         }
         Template {
             subject: Subject {
@@ -708,8 +750,12 @@ impl Session<'_> {
         ) {
             (PrivatePart::Encrypted, Some(file)) => Some(passphrase::read_file(file)?),
             (PrivatePart::Encrypted, None) => {
-                let text = format!("Passphrase of the authority {name}: ");
-                Some(passphrase::ask(&text, self.cx.batch)?)
+                let text = format!("Password of the authority {name}: ");
+                Some(passphrase::ask(
+                    &text,
+                    "--issuer-passphrase-file",
+                    self.cx.batch,
+                )?)
             }
             _ => None,
         };
@@ -741,6 +787,85 @@ impl Session<'_> {
         self.show(name)
     }
 
+    /// Renews a certificate with one of our authorities.
+    fn replace(
+        &self,
+        name: &str,
+        issuer: Option<&str>,
+        contents: &Contents,
+        lifetime: &Lifetime,
+        options: &KeyOptions,
+        unlock: &Unlock,
+    ) -> Result<()> {
+        let old = manage::replaceable(&self.store, name)?;
+        let template = contents.template_after(&old, lifetime)?;
+        template.check()?;
+        let kind = inspect::certificate(&old)?.key.name;
+        let same = CertAlgorithm::ALL
+            .iter()
+            .find(|known| known.label() == kind);
+        let algorithm = match options.algorithm.or(same.copied()) {
+            Some(algorithm) => algorithm,
+            // The old kind is not possible for new keys, such as RSA.
+            None => options.algorithm(self.cx)?,
+        };
+        kem::check(algorithm, Some(&template.usages))?;
+        let issuer = match issuer {
+            Some(issuer) => issuer.to_owned(),
+            None => manage::issuer_of(&self.store, &old)
+                .context("choose one of your authorities with --issuer")?,
+        };
+        let issuer = self.open(&issuer, unlock)?;
+        let passphrase = options.passphrase(self.cx)?;
+        let key = NewKey {
+            name,
+            algorithm,
+            passphrase: passphrase.as_ref(),
+        };
+        let (signed, kept) = manage::replace_certificate(&self.store, &key, &issuer, &template)?;
+        self.mention(&signed);
+        self.record("Renewed a certificate", name);
+        if let Some(kept) = kept {
+            self.cx.message(&format!(
+                "The old key is stored as {kept}, because messages that were encrypted for it \
+                 need it."
+            ));
+        }
+        self.show(name)
+    }
+
+    /// Issues a certificate with a new key.
+    fn issue(
+        &self,
+        name: &str,
+        issuer: &str,
+        contents: &Contents,
+        lifetime: &Lifetime,
+        options: &KeyOptions,
+        unlock: &Unlock,
+    ) -> Result<()> {
+        let template = contents.template_for(lifetime);
+        template.check()?;
+        options.check(Some(&template.usages), self.cx)?;
+        self.store.check_free(name)?;
+        let issuer = self.open(issuer, unlock)?;
+        self.create(name, options, "Issued a certificate", |key| {
+            manage::create_certificate(&self.store, key, Some(&issuer), &template)
+        })
+    }
+
+    fn inspect(&self, file: &Path) -> Result<()> {
+        let items = inspect::inspect(&read(file)?)?;
+        let text: Vec<_> = items.iter().map(item_text).collect();
+        for item in &items {
+            if let Item::Certificate(info) = item {
+                self.warn(&info.outdated);
+            }
+        }
+        let rows: Vec<_> = items.iter().map(ItemRow::from).collect();
+        self.cx.out.print(rows, &text.join("\n"))
+    }
+
     fn mention(&self, issued: &Issued) {
         if issued.shortened {
             self.cx.message(&format!(
@@ -751,15 +876,20 @@ impl Session<'_> {
     }
 }
 
+/// Shows a stored certificate.
+pub(super) fn show(name: &str, cx: &Context) -> Result<()> {
+    let store = Store::new(cx.paths.certificates());
+    Session { store, cx }.show(name)
+}
+
 pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
     let session = Session {
         store: Store::new(cx.paths.certificates()),
         cx,
     };
-    let store = &session.store;
     match command {
         Command::List => {
-            let all = manage::list(store)?;
+            let all = manage::list(&session.store)?;
             let rows: Vec<_> = all.iter().map(Row::from).collect();
             let text: String = all.iter().map(|stored| line(stored, &all)).collect();
             cx.out.print(&rows, &text)?;
@@ -769,20 +899,17 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Issue {
             name,
             issuer,
+            replace,
             contents,
             lifetime,
             key,
             unlock,
-        } => {
-            let template = contents.template_for(lifetime);
-            template.check()?;
-            key.check(Some(&template.usages), cx)?;
-            store.check_free(name)?;
-            let issuer = session.open(issuer, unlock)?;
-            session.create(name, key, "Issued a certificate", |key| {
-                manage::create_certificate(store, key, Some(&issuer), &template)
-            })?;
-        }
+        } => match issuer.as_deref() {
+            Some(issuer) if !replace => {
+                session.issue(name, issuer, contents, lifetime, key, unlock)?;
+            }
+            issuer => session.replace(name, issuer, contents, lifetime, key, unlock)?,
+        },
         Command::SelfSigned {
             name,
             contents,
@@ -814,17 +941,12 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             latest,
             list,
             unlock,
-        } => session.print_list(authority, *latest, list, unlock)?,
-        Command::Inspect { file } => {
-            let items = inspect::inspect(&read(file)?)?;
-            let text: Vec<_> = items.iter().map(item_text).collect();
-            for item in &items {
-                if let Item::Certificate(info) = item {
-                    session.warn(&info.outdated);
-                }
-            }
-            cx.out.print(&items, &text.join("\n"))?;
+            target,
+        } => {
+            let text = session.revocation_list(authority, *latest, list, unlock)?;
+            target.export(text.as_bytes(), Access::Default, cx, || cx.out.text(&text))?;
         }
+        Command::Inspect { file } => session.inspect(file)?,
         Command::Verify(arguments) => return session.verify(arguments),
         Command::Trusted(which) => super::smime::list_trusted(*which, cx)?,
         Command::Trust { certificate } => session.trust(certificate)?,
@@ -838,10 +960,14 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         } => session.import(name, file, key.as_deref(), source, *no_passphrase)?,
         Command::Export {
             name,
-            key,
+            secret,
             single,
             der,
-        } => session.export(name, *key, *single, *der)?,
+            target,
+        } => session.export(name, *secret, [*single, *der], target)?,
+        Command::Passwd { name, source, new } => {
+            session.change_passphrase(name, source, new)?;
+        }
         Command::Delete { name } => session.delete(name)?,
         Command::Acme(AcmeCommand::Issue(order)) => session.order(order)?,
         Command::Acme(AcmeCommand::Renew {
@@ -854,62 +980,9 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
     Ok(Exit::Success)
 }
 
-#[derive(Serialize)]
-struct LinkRow<'a> {
-    subject: &'a str,
-    fingerprint: &'a str,
-    problems: Vec<String>,
-    revocation: &'static str,
-}
-
-#[derive(Serialize)]
-struct ReportRow<'a> {
-    result: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    trusted_by: Option<TrustedBy>,
-    missing_issuer: Option<&'a str>,
-    #[serde(skip_serializing_if = "<[Outdated]>::is_empty")]
-    outdated: &'a [Outdated],
-    certificates: Vec<LinkRow<'a>>,
-}
-
-const fn revocation_id(state: Revocation) -> &'static str {
-    match state {
-        Revocation::NotApplicable => "not-applicable",
-        Revocation::Unknown => "unknown",
-        Revocation::NotListed => "not-revoked",
-        Revocation::Problem => "problem",
-    }
-}
-
-fn report_row(report: &Report) -> ReportRow<'_> {
-    ReportRow {
-        result: match report.outcome() {
-            Outcome::Trusted => "trusted",
-            Outcome::UnknownAuthority => "unknown-authority",
-            Outcome::Invalid => "invalid",
-        },
-        trusted_by: report
-            .trusted_by
-            .filter(|_| report.outcome() == Outcome::Trusted),
-        missing_issuer: report.missing_issuer.as_deref(),
-        outdated: &report.outdated,
-        certificates: report
-            .links
-            .iter()
-            .map(|link| LinkRow {
-                subject: &link.subject,
-                fingerprint: &link.fingerprint,
-                problems: link.problems.iter().map(ToString::to_string).collect(),
-                revocation: revocation_id(link.revocation),
-            })
-            .collect(),
-    }
-}
-
 impl Session<'_> {
     fn create_authority(&self, command: &AuthorityCommand) -> Result<()> {
-        let AuthorityCommand::Create {
+        let AuthorityCommand::Generate {
             name,
             subject,
             organization,
@@ -983,7 +1056,7 @@ impl Session<'_> {
             "Send this request to an authority. Store its answer with `keymanager cert import \
              {name} FILE`."
         ));
-        self.cx.out.print(&request, &request)
+        self.cx.out.text(&request)
     }
 
     fn sign_request(
@@ -1010,7 +1083,7 @@ impl Session<'_> {
             printable(&names.join(", ")),
             printable(&manage::subject_of(&signed)?)
         ));
-        self.cx.out.print(&signed.chain, &signed.chain)
+        self.cx.out.text(&signed.chain)
     }
 
     fn revoke(
@@ -1022,7 +1095,7 @@ impl Session<'_> {
         unlock: &Unlock,
     ) -> Result<()> {
         let data = match (name, file) {
-            (Some(name), _) => self.store.get(name)?.chain.into_bytes(),
+            (Some(name), _) => self.certificate_of(name)?,
             (_, Some(file)) => read(file)?,
             _ => bail!("name a certificate"),
         };
@@ -1040,34 +1113,41 @@ impl Session<'_> {
         self.cx.message(&format!(
             "Revoked. Publish this new list of {authority}, so that others notice."
         ));
-        self.cx.out.print(&text, &text)
+        self.cx.out.text(&text)
     }
 
-    /// Prints the revocation list of an authority, a new one unless the `latest`
+    /// The revocation list of an authority, a new one unless the `latest`
     /// is wanted.
-    fn print_list(
+    fn revocation_list(
         &self,
         authority: &str,
         latest: bool,
         list: &ListOptions,
         unlock: &Unlock,
-    ) -> Result<()> {
-        let text = if latest {
-            revocation::latest(&self.store, authority)?
-                .with_context(|| format!("{authority} has no revocation list yet"))?
-        } else {
-            let issuer = self.open_to_revoke(authority, unlock)?;
-            let text = manage::renew_list(&self.store, &issuer, list.list_days)?;
-            self.record("Signed a revocation list", authority);
-            text
-        };
-        self.cx.out.print(&text, &text)
+    ) -> Result<String> {
+        if latest {
+            return revocation::latest(&self.store, authority)?
+                .with_context(|| format!("{authority} has no revocation list yet"));
+        }
+        let issuer = self.open_to_revoke(authority, unlock)?;
+        let text = manage::renew_list(&self.store, &issuer, list.list_days)?;
+        self.record("Signed a revocation list", authority);
+        Ok(text)
+    }
+
+    /// A stored certificate with those below its root, as text.
+    fn certificate_of(&self, name: &str) -> Result<Vec<u8>> {
+        let chain = self.store.get(name)?.chain;
+        if chain.is_empty() {
+            bail!("{name} is only a request; there is no certificate for it yet");
+        }
+        Ok(chain.into_bytes())
     }
 
     fn verify(&self, arguments: &Verify) -> Result<Exit> {
         let data = match (&arguments.file, &arguments.stored) {
             (Some(file), _) => read(file)?,
-            (None, Some(name)) => self.store.get(name)?.chain.into_bytes(),
+            (None, Some(name)) => self.certificate_of(name)?,
             (None, None) => bail!("name a certificate"),
         };
         let certificates = inspect::read_certificates(&data)?;
@@ -1091,7 +1171,7 @@ impl Session<'_> {
         self.warn(&report.outdated);
         super::smime::explain_weak(report.needs.without(check.accepted), self.cx);
         let text = crate::certificates::report_lines(&report).join("\n") + "\n";
-        self.cx.out.print(report_row(&report), &text)?;
+        self.cx.out.print(CheckRow::from(&report), &text)?;
         if let Some(authority) = report.distrusted.as_ref() {
             self.cx.message(&format!(
                 "To trust it again, use `keymanager cert trust {}`.",
@@ -1104,8 +1184,8 @@ impl Session<'_> {
         }
         Ok(match report.outcome() {
             Outcome::Trusted => Exit::Success,
-            Outcome::UnknownAuthority => Exit::UnknownSigner,
-            Outcome::Invalid => Exit::BadSignature,
+            Outcome::UnknownAuthority => Exit::Unknown,
+            Outcome::Invalid => Exit::Wrong,
         })
     }
 
@@ -1177,7 +1257,7 @@ impl Session<'_> {
         let text = read_text(key)?;
         let encrypted = describe_key(&text).is_some_and(|key| key.encrypted);
         let old = encrypted
-            .then(|| source.existing("Passphrase of the key file: ", self.cx.batch))
+            .then(|| source.existing("Password of the key file: ", self.cx.batch))
             .transpose()?;
         let der = manage::read_key(&text, old.as_ref())?;
         let new = match old {
@@ -1193,18 +1273,32 @@ impl Session<'_> {
         self.show(name)
     }
 
-    fn export(&self, name: &str, key: bool, single: bool, der: bool) -> Result<()> {
+    fn export(
+        &self,
+        name: &str,
+        secret: bool,
+        [single, der]: [bool; 2],
+        target: &Target,
+    ) -> Result<()> {
+        let out = &self.cx.out;
+        let export =
+            |text: &str, access| target.export(text.as_bytes(), access, self.cx, || out.text(text));
+        let export_der =
+            |data: &[u8]| target.export(data, Access::Default, self.cx, || out.raw(data));
+        if der && self.cx.out.is_json() {
+            bail!("--der prints binary data, so it does not go together with --json");
+        }
         let entry = self.store.get(name)?;
-        if key {
+        if secret {
             let text = self.store.read(name, KEY)?;
             let text = text.ok_or_else(|| StoreError::NoPrivateKey(name.to_owned()))?;
             let text = zeroize::Zeroizing::new(text);
             if entry.private == PrivatePart::Unencrypted {
                 self.cx
-                    .message("Anyone who reads this key can use it. It has no passphrase.");
+                    .message("Anyone who reads this key can use it. It has no password.");
             }
             self.record("Exported a private key", name);
-            return self.cx.out.print(&*text, &text);
+            return export(&text, Access::Private);
         }
         if entry.chain.is_empty() {
             let request = manage::request_of(&self.store, name)?
@@ -1212,20 +1306,40 @@ impl Session<'_> {
             self.cx
                 .message("There is no certificate yet, so this is the request.");
             if der {
-                return self.cx.out.raw(&inspect::read_request(request.as_bytes())?);
+                return export_der(&inspect::read_request(request.as_bytes())?);
             }
-            return self.cx.out.print(&request, &request);
+            return export(&request, Access::Default);
         }
         let first = inspect::read_certificates(entry.chain.as_bytes())?.swap_remove(0);
         if der {
-            return self.cx.out.raw(&first);
+            return export_der(&first);
         }
         let text = if single {
             issue::certificate_pem(&first)
         } else {
             entry.chain
         };
-        self.cx.out.print(&text, &text)
+        export(&text, Access::Default)
+    }
+
+    fn change_passphrase(&self, name: &str, source: &Source, new: &passphrase::New) -> Result<()> {
+        let old = match self.store.get(name)?.private {
+            PrivatePart::Missing => return Err(StoreError::NoPrivateKey(name.to_owned()).into()),
+            PrivatePart::Encrypted => {
+                let question = format!("Current password of {name}: ");
+                Some(source.existing(&question, self.cx.batch)?)
+            }
+            PrivatePart::Unencrypted => None,
+        };
+        let new = new.read(self.cx.batch)?;
+        self.store
+            .change_passphrase(name, old.as_ref(), new.as_ref())?;
+        self.record("Changed a password", name);
+        self.cx.message(&match new {
+            Some(_) => format!("Changed the password of {name}."),
+            None => format!("The private key of {name} has no password now."),
+        });
+        Ok(())
     }
 
     fn delete(&self, name: &str) -> Result<()> {
@@ -1259,12 +1373,9 @@ impl Observer for Terminal<'_> {
                 .message("Nobody can confirm them here. Use --dns-hook for that.");
             return false;
         }
-        eprint!("Press Enter when they are in place, or type `q` to stop. ");
-        let mut answer = String::new();
-        let asked = std::io::stderr()
-            .flush()
-            .and_then(|()| std::io::stdin().read_line(&mut answer));
-        asked.is_ok_and(|length| length > 0) && answer.trim().is_empty()
+        let answer = super::answer("Press Enter when they are in place, or type `q` to stop. ");
+        // Without even a line break, the input has ended.
+        answer.is_ok_and(|answer| !answer.is_empty() && answer.trim().is_empty())
     }
 }
 
@@ -1317,8 +1428,14 @@ impl Proof {
 #[derive(Serialize)]
 struct RenewalRow<'a> {
     name: &'a str,
-    result: &'static str,
+    /// `renewed`, `not-due` or `failed`.
+    outcome: &'static str,
     error: Option<String>,
+}
+
+/// Whether a certificate came from an ACME server, even if nobody can read how.
+const fn was_ordered(stored: &Stored) -> bool {
+    stored.order.is_some() || stored.order_problem.is_some()
 }
 
 impl Session<'_> {
@@ -1328,7 +1445,7 @@ impl Session<'_> {
 
     fn list_orders(&self) -> Result<()> {
         let mut all = manage::list(&self.store)?;
-        all.retain(|stored| stored.order.is_some());
+        all.retain(was_ordered);
         let rows: Vec<_> = all.iter().map(Row::from).collect();
         let text = lines(&all, |text, stored| {
             let end = stored
@@ -1336,6 +1453,7 @@ impl Session<'_> {
                 .as_ref()
                 .map(|info| dates::format(info.not_after));
             let host = stored.order.as_ref().map(|order| order.server.host());
+            let host = host.or(stored.order_problem.as_deref());
             writeln!(
                 text,
                 "{:<24} {:<11} {:<8} {}",
@@ -1363,11 +1481,7 @@ impl Session<'_> {
                 bail!("read the terms of service, and add --agree-terms to accept them");
             }
             // Not the usual confirmation, which --yes would answer.
-            eprint!("Do you accept them? [y/N] ");
-            std::io::stderr().flush()?;
-            let mut answer = String::new();
-            std::io::stdin().read_line(&mut answer)?;
-            if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            if !super::ask("Do you accept them?")? {
                 bail!("cancelled");
             }
         }
@@ -1389,7 +1503,7 @@ impl Session<'_> {
             None
         } else {
             self.cx.message(
-                "A key with a passphrase cannot be renewed by a timer; use --no-passphrase for \
+                "A key with a password cannot be renewed by a timer; use --no-passphrase for \
                  that.",
             );
             Some(order.source.new_one(self.cx.batch)?)
@@ -1406,7 +1520,7 @@ impl Session<'_> {
         let name = &stored.entry.name;
         let passphrase = match stored.entry.private {
             PrivatePart::Encrypted => {
-                let text = format!("Passphrase of {name}: ");
+                let text = format!("Password of {name}: ");
                 Some(source.existing(&text, self.cx.batch)?)
             }
             _ => None,
@@ -1419,37 +1533,53 @@ impl Session<'_> {
     /// Renews what is due. One failure does not stop the others.
     fn renew(&self, names: &[String], early: bool, source: &Source) -> Result<Exit> {
         for name in names {
-            if manage::find(&self.store, name)?.order.is_none() {
+            if !was_ordered(&manage::find(&self.store, name)?) {
                 return Err(AcmeError::NotOrdered(name.clone()).into());
             }
         }
         let mut all = manage::list(&self.store)?;
         all.retain(|stored| {
-            stored.order.is_some() && (names.is_empty() || names.contains(&stored.entry.name))
+            was_ordered(stored) && (names.is_empty() || names.contains(&stored.entry.name))
         });
         let client = self.client();
-        let mut rows = Vec::new();
+        let (mut rows, mut codes) = (Vec::new(), Vec::new());
         for stored in &all {
-            let (result, error) = if !early && !is_due(stored) {
+            let mut code = Exit::Success;
+            let (outcome, error) = if let Some(problem) = &stored.order_problem {
+                // Whether it is due or not, or else it would end one day without notice.
+                code = Exit::Failure;
+                ("failed", Some(problem.clone()))
+            } else if !early && !is_due(stored) {
                 ("not-due", None)
             } else {
                 match self.renew_one(&client, stored, source) {
                     Ok(()) => ("renewed", None),
-                    Err(error) => ("failed", Some(format!("{error:#}"))),
+                    Err(error) => {
+                        code = super::exit::code(&error);
+                        ("failed", Some(format!("{error:#}")))
+                    }
                 }
             };
+            if code != Exit::Success {
+                codes.push(code);
+            }
             rows.push(RenewalRow {
                 name: &stored.entry.name,
-                result,
+                outcome,
                 error,
             });
         }
         let text = lines(&rows, |text, row| {
-            let error = row.error.as_deref().map(printable).unwrap_or_default();
-            writeln!(text, "{:<24} {:<8} {error}", row.name, row.result)
+            let error = row.error.as_deref().map_or_default(printable);
+            writeln!(text, "{:<24} {:<8} {error}", row.name, row.outcome)
         });
         self.cx.out.print(&rows, &text)?;
-        let failed = rows.iter().any(|row| row.error.is_some());
-        Ok(if failed { Exit::Failure } else { Exit::Success })
+        codes.dedup();
+        Ok(match codes[..] {
+            [] => Exit::Success,
+            // All for the same reason.
+            [code] => code,
+            _ => Exit::Failure,
+        })
     }
 }

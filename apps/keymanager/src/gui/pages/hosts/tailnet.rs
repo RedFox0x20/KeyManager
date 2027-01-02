@@ -1,12 +1,12 @@
 //! Devices in the Tailscale network, for which the configuration may have no
 //! entry yet.
 
+use super::Hosts;
 use super::setup::Setup;
-use super::{Hosts, connect_action};
 use crate::gui::browser::{Badge, Entry, Place, card_actions, line};
 use crate::gui::pages::Shared;
 use crate::gui::theme::Tone;
-use crate::gui::widgets::{badge, callout, description, description_text, sentence};
+use crate::gui::widgets::{badge, callout, description, description_text, sentence, working};
 use crate::gui::worker::Task;
 use crate::messages::printable;
 use crate::rotation::user_files;
@@ -66,7 +66,6 @@ impl Row {
             id: self.id.clone(),
             subtitle: self.device.address.clone(),
             badges: self.badges(),
-            action: (!self.device.is_mobile()).then(|| connect_action(&title, self.can_connect())),
             title,
         }
     }
@@ -91,6 +90,8 @@ fn system(os: &str) -> String {
 
 pub(super) struct Listed {
     pub(super) rows: Vec<Row>,
+    /// Where the devices reach this computer.
+    own_address: Option<String>,
     is_direct: bool,
 }
 
@@ -116,6 +117,7 @@ fn load(tailscale: &Tailscale, paths: &Paths) -> Result<Listed, String> {
     };
     Ok(Listed {
         is_direct: network.is_direct,
+        own_address: network.own_address,
         rows: network.devices.into_iter().map(row).collect(),
     })
 }
@@ -152,8 +154,7 @@ impl Tailnet {
     /// Shows progress, and the choice to see all devices if some are hidden.
     pub(super) fn toolbar(&mut self, ui: &mut Ui) {
         if self.loading.is_some() && self.listed.is_none() {
-            ui.spinner();
-            ui.label("Looking for devices");
+            working(ui, "Looking for devices");
         }
         if let Some(Ok(listed)) = &self.listed
             && listed.rows.iter().any(|row| !row.device.is_candidate())
@@ -185,6 +186,21 @@ impl Tailnet {
     }
 }
 
+/// What to know about a device. Returns whether it can run an SSH server.
+fn about_device(ui: &mut Ui, row: &Row) -> bool {
+    if let Some(host) = &row.host {
+        ui.label(format!("In your SSH configuration as {host}"));
+    }
+    if row.device.is_mobile() {
+        description(ui, "Phones and televisions run no SSH server.");
+        return false;
+    }
+    if row.device.has_tailscale_ssh {
+        description(ui, TAILSCALE_SSH);
+    }
+    true
+}
+
 impl Hosts {
     pub(super) fn device(&mut self, ui: &mut Ui, row: &Row, shared: &mut Shared) {
         let device = &row.device;
@@ -194,23 +210,34 @@ impl Hosts {
                 badge(ui, about.tone, &about.text).on_hover_text(about.explanation);
             }
         });
-        if let Some(host) = &row.host {
-            ui.label(format!("In your SSH configuration as {host}"));
-        }
-        if device.is_mobile() {
-            description(ui, "Phones and televisions run no SSH server.");
+        if !about_device(ui, row) {
             return;
-        }
-        if device.has_tailscale_ssh {
-            description(ui, TAILSCALE_SSH);
         }
         ui.horizontal_wrapped(|ui| {
             self.device_buttons(ui, row, shared);
+            if row.takes_keys() {
+                self.manage_button(ui, row.target(), row.can_connect(), shared);
+            }
         });
-        self.test_result(ui, row.target(), Place::Details);
+        self.test_result(ui, row.target(), Place::Details, shared);
         if row.takes_keys() {
             self.key_section(ui, row.target(), shared);
         }
+    }
+
+    /// Everything about a device that its title and badges do not tell.
+    pub(super) fn device_row(&mut self, ui: &mut Ui, row: &Row, shared: &mut Shared) {
+        if !about_device(ui, row) {
+            return;
+        }
+        card_actions(ui, |ui| {
+            self.device_buttons(ui, row, shared);
+            if row.takes_keys() {
+                self.key_buttons(ui, row.target(), shared);
+                self.manage_button(ui, row.target(), row.can_connect(), shared);
+            }
+        });
+        self.test_result(ui, row.target(), Place::Row, shared);
     }
 
     pub(super) fn device_card(&mut self, ui: &mut Ui, row: &Row, shared: &mut Shared) {
@@ -223,10 +250,11 @@ impl Hosts {
         card_actions(ui, |ui| {
             self.device_buttons(ui, row, shared);
             if row.takes_keys() {
-                self.key_menus(ui, row.target(), shared);
+                self.key_buttons(ui, row.target(), shared);
+                self.manage_button(ui, row.target(), row.can_connect(), shared);
             }
         });
-        self.test_result(ui, row.target(), Place::Card);
+        self.test_result(ui, row.target(), Place::Card, shared);
     }
 
     fn device_buttons(&mut self, ui: &mut Ui, row: &Row, shared: &mut Shared) {
@@ -238,7 +266,14 @@ impl Hosts {
                 .on_hover_text(hint)
                 .clicked()
         {
-            self.setup = Some(Setup::new(Some(row.device.clone()), &shared.paths));
+            let listed = self
+                .tailnet
+                .listed
+                .as_ref()
+                .and_then(|list| list.as_ref().ok());
+            let here = listed.and_then(|listed| listed.own_address.as_deref());
+            let device = Some((row.device.clone(), here));
+            self.setup = Some(Setup::new(device, None, shared));
         }
     }
 }

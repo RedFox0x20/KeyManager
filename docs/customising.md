@@ -24,6 +24,7 @@ font_size = 15.0        # 10 to 24
 ```
 
 Values that are missing have their usual setting.
+The window can also delete a saved theme, and asks first.
 
 The colours of the icon apply inside the program and, on Windows and X11, to its window.
 Application menus, and task bars on Wayland, take the icon from the menu entry instead. To change
@@ -37,6 +38,9 @@ Drag a section of the sidebar to move it within its group. A right click opens a
 *Move up*, *Move down* and *Hide*. With the keyboard, press `Shift+F10` or the menu key.
 *Restore usual sidebar* undoes all changes.
 
+A click on the title of a group folds it. It unfolds when you open one of its sections in another
+way, such as with `Ctrl+K`.
+
 Hidden sections are below *Hidden* at the end of the sidebar. They still open from there and
 through `Ctrl+K`, and *Show* in their menu brings them back. The settings are always visible.
 
@@ -44,8 +48,10 @@ Each card of the dashboard has a button that hides it. *Show hidden cards* bring
 
 ## Lists
 
-Keys, hosts, contacts and certificates appear as a list with details beside it, or as cards.
-Cards also show the actions for each entry. A click on a card opens all details. Switch with the two buttons next to the search. The choice applies to all of these sections.
+Keys, hosts, contacts and certificates appear as a list or as cards. The list shows
+everything about each entry. Cards show the most important facts and the actions. A click on a card
+opens all details, and a right click copies its texts. Switch with the two
+buttons next to the search. The choice applies to all of these sections.
 
 ## Shortcuts
 
@@ -58,6 +64,8 @@ Cards also show the actions for each entry. A click on a card opens all details.
 | `Ctrl+N` | new SSH key |
 | `Ctrl+,` | settings |
 | `Shift+F10` | menu of a section in the sidebar |
+| `Enter` | in a dialog: press its main button, unless that deletes something |
+| `Escape` | close a dialog |
 
 On macOS, use the command key instead of `Ctrl`.
 
@@ -66,7 +74,7 @@ them, and a frame shows where you are. Controls have names for screen readers.
 
 ## The settings file
 
-`keymanager settings --path` prints where it is. An open window takes over what you change there,
+`keymanager settings path` prints where it is. An open window takes over what you change there,
 or on the command line, when you come back to it:
 
 ```toml
@@ -74,6 +82,11 @@ terminal = "kitty"
 
 [defaults]
 ssh = "ed25519"            # or "auto", see below
+certificate = "ecdsa-p384" # for new certificates and authorities
+
+[activity]
+enabled = true             # false: do not note what you and the program did
+hidden = ["discovery"]     # types of entries that the window leaves out
 
 [certificates]
 trust_system = true        # false: only authorities that you chose
@@ -81,10 +94,12 @@ trust_system = true        # false: only authorities that you chose
 [agent]
 forget_after_minutes = 60  # see "Signing in git"
 forget_on_lock = true
+join = []                  # sockets of other agents, whose keys are offered too
 
 [sidebar]
 order = ["ssh-keys", "hosts", "git-signing"]
 hidden = ["hardware-keys"]
+collapsed = ["care"]       # folded groups
 
 [dashboard]
 hidden = ["first-steps"]
@@ -93,8 +108,15 @@ hidden = ["first-steps"]
 view = "grid"              # list, grid
 ```
 
-`keymanager settings` prints all settings in use. If the file has a mistake, the program says
-so and does not overwrite it.
+On the command line:
+
+    keymanager settings list                           # all settings in use
+    keymanager settings get appearance.theme
+    keymanager settings set appearance.theme dark
+    keymanager settings set sidebar.hidden hardware-keys hosts   # a list
+    keymanager settings unset appearance.theme         # the usual value again
+
+If the file has a mistake, the program says so and does not overwrite it.
 
 When you change a setting in the program, it writes only that one, and removes it from the file
 if it is the default again. The rest of the text stays as you wrote it, with its order, empty

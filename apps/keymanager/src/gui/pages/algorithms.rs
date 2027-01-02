@@ -1,12 +1,13 @@
 //! Reference of all algorithms, to help the user choose.
 
+use crate::gui::advisory::{self, Before};
 use crate::gui::theme::{self, Tone};
 use crate::gui::widgets::{
     badge, card, columns, description, item_title, page_header, strength_badge,
 };
 use crate::new_keys;
 use egui::{Frame, Margin, Ui};
-use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm, Strength};
+use km_core::algorithm::{CertAlgorithm, Family, PgpProfile, SshAlgorithm, Strength};
 use km_core::settings::Defaults;
 
 pub fn show(ui: &mut Ui, defaults: &Defaults) {
@@ -21,7 +22,8 @@ pub fn show(ui: &mut Ui, defaults: &Defaults) {
             card($ui, $title, |ui| {
                 let default = $default;
                 for a in $catalogue::ALL {
-                    row(ui, a.label(), a.strength(), a.note(), *a == default);
+                    let rating = (a.strength(), a.family());
+                    row(ui, a.label(), rating, a.note(), *a == default);
                 }
             })
         };
@@ -44,7 +46,13 @@ pub fn show(ui: &mut Ui, defaults: &Defaults) {
 }
 
 /// One algorithm. The one for new keys has a background of its own.
-fn row(ui: &mut Ui, name: &str, strength: Strength, note: &str, is_default: bool) {
+fn row(
+    ui: &mut Ui,
+    name: &str,
+    (strength, family): (Strength, Option<Family>),
+    note: &str,
+    is_default: bool,
+) {
     let mut frame = Frame::new()
         .inner_margin(Margin::symmetric(12, 8))
         .corner_radius(ui.visuals().widgets.inactive.corner_radius);
@@ -60,6 +68,7 @@ fn row(ui: &mut Ui, name: &str, strength: Strength, note: &str, is_default: bool
             ui.spacing_mut().interact_size.y = 0.0;
             ui.horizontal_wrapped(|ui| {
                 strength_badge(ui, strength);
+                advisory::badge(ui, family, Before::Nothing);
                 if is_default {
                     badge(ui, Tone::Neutral, "Default").on_hover_text("For new keys");
                 }

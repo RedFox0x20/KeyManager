@@ -1,6 +1,11 @@
 //! Certificates of our authorities, checked by OpenSSH, and a whole key
 //! rotation, all with a throwaway server.
 #![cfg(unix)]
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Clippy allows this by itself only in test functions and modules, and this
 // whole file is for tests. A panic there is a failed test and harms nothing.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
@@ -12,7 +17,7 @@ use km_ssh::login::{Commands, Login};
 use km_ssh::rotation::{
     HostsWithKey, Identity, RotationError, Rotations, Step, hosts_with_key, remove_old_key, retire,
 };
-use km_ssh::session::{Client, Outcome, TestReport};
+use km_ssh::session::{Client, HostKeyIssue, Outcome, TestReport};
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart};
 use km_testkit::{Sandbox, find_tool, have_recent_tools, have_tools, skip};
 use secrecy::SecretString;
@@ -386,21 +391,73 @@ fn client_trusts_a_server_by_its_certificate() {
         let mut config = std::fs::OpenOptions::new();
         let mut config = config.append(true).open(world.file("config")).unwrap();
         config.write_all(options_of_client.as_bytes()).unwrap();
-        client.test("test").unwrap().outcome
+        let report = client.test("test").unwrap();
+        (report.outcome, report.host_key_issue)
     };
+    let problem = |issue| (Outcome::HostKeyProblem, Some(issue));
     world.issue("host", &host_request("other.example.org"));
-    assert_eq!(connect(""), Outcome::HostKeyProblem);
+    assert_eq!(connect(""), problem(HostKeyIssue::New));
 
     let certificate = world.issue("host", &host_request("test.example.org"));
     let list = world.authorities.revocation_list("test").unwrap();
     let refuse = authority.setup("*").refuse_hosts;
     let refuse = refuse.replace("~/.ssh/test.krl", &list.display().to_string());
-    assert_eq!(connect(&refuse), Outcome::Success);
+    assert_eq!(connect(&refuse), (Outcome::Success, None));
     world
         .authorities
         .revoke("test", certificate.serial)
         .unwrap();
-    assert_eq!(connect(&refuse), Outcome::HostKeyProblem);
+    assert_eq!(connect(&refuse), problem(HostKeyIssue::Revoked));
+}
+
+#[test]
+fn changed_key_of_a_server_is_told_apart_and_can_be_forgotten() {
+    if !have_recent_tools(&TOOLS) {
+        return;
+    }
+    let world = World::new(SshAlgorithm::Ed25519);
+    let id = world.keys.get("id").unwrap().public_key;
+    let authorized = world.sandbox.write("authorized", &id);
+    let host_key = &world.host_key;
+    let options = format!(
+        "HostKey {}\nAuthorizedKeysFile {}\n",
+        host_key.path.display(),
+        authorized.display()
+    );
+    let server = serve(&world.sandbox, &options, "true");
+    // Any other key does.
+    let known = format!("test.example.org {id}\n");
+    let client = world.client(server.port, &known);
+    // A second name, which goes through the first server.
+    let config = std::fs::read_to_string(world.file("config")).unwrap();
+    let jump = config
+        .replace("Host test\n", "Host behind\n")
+        .replace("test.example.org", "behind.example.org");
+    let program = format!("ssh -v -F {} -W %h:%p test", world.file("config").display());
+    let jump = format!("{config}{jump}  ProxyCommand {program}\n");
+    world.sandbox.write("config", jump);
+    let issue = |host: &str| {
+        let report = client.test(host).unwrap();
+        assert_eq!(report.host_key.as_ref(), Some(&host_key.fingerprint));
+        (report.outcome, report.host_key_issue)
+    };
+    let problem = |issue| (Outcome::HostKeyProblem, Some(issue));
+    assert_eq!(issue("test"), problem(HostKeyIssue::Changed));
+    assert_eq!(issue("behind"), problem(HostKeyIssue::OnTheWay));
+
+    let host = client.known_host("test").unwrap();
+    assert_eq!(host.name, "test.example.org");
+    let removed = host.forget().unwrap().removed;
+    assert_eq!(removed[0].file, world.file("known"));
+    assert_eq!(issue("test"), problem(HostKeyIssue::New));
+
+    let line = |name: &str| format!("{name}.example.org {}\n", host_key.public_key.trim());
+    world.sandbox.write("known", line("test"));
+    assert_eq!(issue("test"), (Outcome::Success, None));
+    assert_eq!(issue("behind"), problem(HostKeyIssue::New));
+    let both = format!("{}@revoked {}", line("test"), line("behind"));
+    world.sandbox.write("known", both);
+    assert_eq!(issue("behind"), problem(HostKeyIssue::Revoked));
 }
 
 /// Runs the commands of the client in a home directory of its own.

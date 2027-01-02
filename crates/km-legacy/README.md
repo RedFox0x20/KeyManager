@@ -3,7 +3,7 @@
 Reads private keys in the formats that OpenSSL and OpenSSH wrote before the current ones.
 
 This crate only reads. Store such a key again in a modern format, since the old ones protect the
-passphrase badly.
+password badly.
 
 This crate is an internal part of [Key Manager](https://github.com/RedFox0x20/KeyManager). It is published
 because the program `keymanager` needs it. Its interface can change with every version.

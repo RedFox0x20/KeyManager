@@ -18,6 +18,7 @@ workspace = true
 zeroize.workspace = true
 jiff.workspace = true
 sha2.workspace = true
+blake2.workspace = true
 tempfile.workspace = true
 tar.workspace = true
 minisign.workspace = true
@@ -29,3 +30,5 @@ thiserror.workspace = true
 
 [dev-dependencies]
 km-testkit.workspace = true
+base64ct.workspace = true
+proptest.workspace = true

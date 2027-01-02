@@ -1,7 +1,7 @@
 //! Making and checking signatures.
 
 use super::parts::{
-    FileField, Input, KeyList, Keys, SignerField, SigningKey, Source, Subject, collect,
+    FileField, Finding, Input, KeyList, Keys, SignerField, SigningKey, Source, Subject, collect,
     outdated_notes, output_box, reports,
 };
 use super::smime::WeakChoice;
@@ -11,7 +11,7 @@ use crate::cards;
 use crate::gui::card_pin::Unlock;
 use crate::gui::commands::Intent;
 use crate::gui::widgets::{
-    card, columns, page_header, primary_button, scroll_to_card, section_gap,
+    card, columns, page_header, primary_button, scroll_to_card, section_gap, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::{
@@ -70,7 +70,7 @@ pub struct Signing {
     checking: Option<Task<Result<Verified>>>,
     /// What is or was checked: the signature, and the path of the signed file.
     checked: (Subject, String),
-    verified: Option<Verified>,
+    verified: Finding<Verified>,
     weak: WeakChoice,
 }
 
@@ -213,13 +213,29 @@ fn outdated(keys: &Keys, signer: &SignerField) -> Vec<Outdated> {
         return Vec::new();
     };
     let key = keys.pgp.iter().find(|key| key.info.fingerprint == *id);
-    key.map(outdated_pgp::of_key).unwrap_or_default()
+    key.map_or_default(outdated_pgp::of_key)
 }
 
 impl Signing {
     /// Called when the page opens, since keys may have changed.
     pub fn refresh(&mut self) {
         self.keys.refresh();
+        self.verified.page_opened();
+    }
+
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        match collect(&mut self.work, shared) {
+            Some(Signed::Text(text)) => self.signed = Some(text),
+            Some(Signed::File(path)) => {
+                let text = format!("Saved the signature as {}.", path.display());
+                shared.notices.success(text);
+            }
+            None => {}
+        }
+        if let Some(verified) = collect(&mut self.checking, shared) {
+            self.verified.set(verified);
+        }
     }
 
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
@@ -239,17 +255,6 @@ impl Signing {
                     self.input.choose(&path);
                 }
             }
-        }
-        match collect(&mut self.work, shared) {
-            Some(Signed::Text(text)) => self.signed = Some(text),
-            Some(Signed::File(path)) => {
-                let text = format!("Saved the signature as {}.", path.display());
-                shared.notices.success(text);
-            }
-            None => {}
-        }
-        if let Some(verified) = collect(&mut self.checking, shared) {
-            self.verified = Some(verified);
         }
         columns(ui, 2, 380.0, |ui, index| {
             if index == 0 {
@@ -273,7 +278,7 @@ impl Signing {
             ui.checkbox(&mut self.replace, text);
         }
         let ready = ready && !self.input.is_empty() && self.work.is_none();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if primary_button(ui, "Sign", ready)
                 && let Some(key) = self.signer.chosen.clone()
             {
@@ -283,7 +288,7 @@ impl Signing {
                 let unlock = self.signer.take_unlock(ui.ctx());
                 let (source, replace) = (self.input.source(), self.replace);
                 let in_gnupg = self.signer.in_gnupg.clone();
-                self.work = Some(Task::spawn(ui.ctx(), move || {
+                self.work = Some(Task::action(ui.ctx(), move || {
                     let signed = match in_gnupg {
                         Some(key) => sign_with_gnupg(&paths, &key, &unlock, &source, replace)?,
                         None => sign(&paths, &key, unlock, &source, replace)?,
@@ -293,11 +298,12 @@ impl Signing {
                 }));
             }
             if self.work.is_some() {
-                ui.spinner();
+                working(ui, "Signing");
                 self.signer.card.light.show(ui);
             }
         });
-        if self.signed.is_some() && self.asked != (self.input.subject(), self.signer.chosen.clone())
+        let (subject, signer) = &self.asked;
+        if self.signed.is_some() && !(self.input.is_about(subject) && *signer == self.signer.chosen)
         {
             // The signature would seem to be for the new text, or by the new key.
             self.signed = None;
@@ -315,18 +321,16 @@ impl Signing {
             let hint = usual.unwrap_or_else(|| "Not needed if the signature is inside".to_owned());
             self.data.show(ui, "Signed file", &hint, shared);
         }
-        if self.checking.is_some() || self.verified.is_some() {
-            let current = (self.check.subject(), self.data.path.clone());
-            if current != self.checked {
-                // The result would seem to be about the new choice.
-                self.checking = None;
-                self.verified = None;
-            }
+        if !(self.check.is_about(&self.checked.0) && self.data.path == self.checked.1) {
+            // The result would seem to be about the new choice.
+            self.checking = None;
+            self.verified.clear();
+            self.weak = WeakChoice::default();
         }
         let ready = !self.check.is_empty() && self.checking.is_none();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if primary_button(ui, "Check", ready) {
-                self.verified = None;
+                self.verified.clear();
                 self.checked = (self.check.subject(), self.data.path.clone());
                 let paths = shared.paths.clone();
                 let source = self.check.source();
@@ -336,11 +340,13 @@ impl Signing {
                 self.checking = Some(Task::spawn(ui.ctx(), work));
             }
             if self.checking.is_some() {
-                ui.spinner();
+                working(ui, "Checking the signature");
             }
         });
-        if let Some(verified) = &self.verified {
+        if self.verified.get().is_some() {
             section_gap(ui);
+        }
+        if let Some(verified) = self.verified.show(ui) {
             reports(ui, &verified.reports);
             if verified.reports.iter().any(|report| report.needs_sha1) {
                 self.weak.show(ui, Weak::SHA1);
@@ -379,6 +385,38 @@ mod tests {
         assert_eq!(text_label(&[report(true)]), "This is what was signed");
         assert_eq!(text_label(&[report(false)]), "Text of the message");
         assert_eq!(text_label(&[]), "Text of the message");
+    }
+
+    #[test]
+    fn results_are_noticed_while_another_page_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let store = KeyStore::new(paths.openpgp());
+        let profile = PgpProfile::GnupgCompatible;
+        store.generate(profile, "Me", None, None).unwrap();
+        let file = dir.path().join("letter");
+        std::fs::write(&file, "hello").unwrap();
+        let mut harness = open(Page::Signing, paths);
+        harness.state_mut().signing.input.choose(&file);
+        wait(&mut harness, |h| h.state().signing.signer.chosen.is_some());
+        let button = egui::Role::Button;
+        harness.get_by_role_and_label(button, "Sign").click();
+        harness.step();
+        let pages = harness.state_mut();
+        assert!(pages.signing.work.is_some());
+        // The page is not shown any more.
+        let has_ended = (0..500).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            pages.collect();
+            pages.signing.work.is_none()
+        });
+        assert!(has_ended);
+        harness.run_steps(3);
+        assert!(
+            harness
+                .query_by_label_contains("Saved the signature")
+                .is_some()
+        );
     }
 
     #[test]

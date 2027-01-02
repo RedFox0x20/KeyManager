@@ -47,10 +47,10 @@ fn protect(
         .map_err(|_| Error::Damaged)
 }
 
-/// Reads a private key, decrypting it if necessary.
-fn unlock(text: &str, passphrase: Option<&SecretString>) -> Result<Identity, Error> {
+/// The text of a private key without its protection.
+fn open(text: &str, passphrase: Option<&SecretString>) -> Result<Zeroizing<String>, Error> {
     if !is_encrypted(text.as_bytes()) {
-        return Identity::parse(text);
+        return Ok(Zeroizing::new(text.to_owned()));
     }
     let sealed = Sealed::read(text.trim_start().as_bytes())?;
     if !sealed.needs_password() {
@@ -60,7 +60,13 @@ fn unlock(text: &str, passphrase: Option<&SecretString>) -> Result<Identity, Err
     let mut plain = Zeroizing::new(Vec::with_capacity(4096));
     sealed.open(&Opener::Password(passphrase.clone()), &mut *plain)?;
     let plain = std::str::from_utf8(&plain);
-    Identity::parse(plain.map_err(|_| Error::Unrecognized("a private key of age"))?)
+    let plain = plain.map_err(|_| Error::Unrecognized("a private key of age"))?;
+    Ok(Zeroizing::new(plain.to_owned()))
+}
+
+/// Reads a private key, decrypting it if necessary.
+fn unlock(text: &str, passphrase: Option<&SecretString>) -> Result<Identity, Error> {
+    Identity::parse(&open(text, passphrase)?)
 }
 
 fn describe(identity: &Identity) -> Zeroizing<String> {
@@ -204,6 +210,40 @@ impl Identities {
         unlock(&self.export_private(name)?, passphrase)
     }
 
+    /// Changes, adds or removes the passphrase of a private key. `old` is ignored if
+    /// the key has none.
+    ///
+    /// # Errors
+    /// Fails when the old passphrase is missing or wrong, or the new one is empty.
+    /// The file then stays as it is.
+    pub fn change_passphrase(
+        &self,
+        name: &str,
+        old: Option<&SecretString>,
+        new: Option<&SecretString>,
+    ) -> Result<Entry, Error> {
+        if new.is_some_and(|new| new.expose_secret().is_empty()) {
+            return Err(Error::EmptyPassphrase);
+        }
+        let public = self.get(name)?.recipient.to_string();
+        let check = |text: &str, passphrase| {
+            let identity = unlock(text, passphrase)?;
+            let is_same = identity.recipient().to_string() == public;
+            is_same.then_some(()).ok_or(Error::Damaged)
+        };
+        self.0.change_private(
+            name,
+            |text| {
+                // The text stays the same, with the comments in it.
+                let plain = open(text, old)?;
+                check(&plain, None)?;
+                protect(plain, new)
+            },
+            |text| check(text, new),
+        )?;
+        self.get(name)
+    }
+
     /// The private key as it is stored, still encrypted if it has a passphrase.
     ///
     /// # Errors
@@ -274,6 +314,53 @@ mod tests {
                 .is_err()
         );
         assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn passphrase_is_added_changed_and_removed() {
+        let (dir, store) = store();
+        let (first, second) = (SecretString::from("first"), SecretString::from("second"));
+        for (algorithm, name) in [(Algorithm::Hybrid, "new"), (Algorithm::X25519, "old")] {
+            let entry = store.generate(name, algorithm, None).unwrap();
+            let public = entry.recipient.to_string();
+            let original = store.export_private(name).unwrap();
+            let check = |old, new: Option<&SecretString>, expected| {
+                let entry = store.change_passphrase(name, old, new).unwrap();
+                assert_eq!(entry.private, expected);
+                let identity = store.load(name, new).unwrap();
+                assert_eq!(identity.recipient().to_string(), public);
+            };
+            check(None, Some(&first), PrivatePart::Encrypted);
+            check(Some(&first), Some(&second), PrivatePart::Encrypted);
+            assert!(store.load(name, Some(&first)).is_err());
+
+            let before = store.export_private(name).unwrap();
+            let empty = SecretString::from("");
+            let change = |old, new| store.change_passphrase(name, old, new).unwrap_err();
+            assert!(matches!(change(Some(&first), None), Error::WrongPassphrase));
+            assert!(matches!(change(None, None), Error::PassphraseNeeded));
+            assert!(matches!(
+                change(Some(&second), Some(&empty)),
+                Error::EmptyPassphrase
+            ));
+            assert_eq!(store.export_private(name).unwrap(), before);
+
+            store.change_passphrase(name, Some(&second), None).unwrap();
+            // Also the comments.
+            assert_eq!(store.export_private(name).unwrap(), original);
+        }
+        let public = store.get("old").unwrap().recipient.to_string();
+        store.import("friend", &public, None).unwrap();
+        let error = store.change_passphrase("friend", None, None).unwrap_err();
+        assert!(matches!(error, Error::NoPrivateKey(_)));
+        // A file that belongs to another key is not touched.
+        let folder = dir.path().join("age");
+        std::fs::copy(folder.join("new.key"), folder.join("old.key")).unwrap();
+        let error = store
+            .change_passphrase("old", None, Some(&first))
+            .unwrap_err();
+        assert!(matches!(error, Error::Damaged), "{error}");
+        assert_eq!(store.get("old").unwrap().private, PrivatePart::Unencrypted);
     }
 
     #[test]

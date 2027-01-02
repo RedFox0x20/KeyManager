@@ -1,19 +1,22 @@
 //! Signing and checking the files of a release.
 
-use super::keys::{Keys, Kind};
 use super::minisign::KeyChoice;
-use super::{FolderButton, Slow, two_cards};
+use super::two_cards;
 use crate::cards;
 use crate::files::{
     MinisignKeys, ReleaseOutcome, ReleaseReport, ReleaseSigner, Tolerance, sign_release,
     verify_release,
 };
 use crate::gui::pages::Shared;
+use crate::gui::pages::file_keys::{Keys, Kind};
 use crate::gui::pages::parts::{
-    FileField, KeyList, Keys as MessageKeys, SignerField, SigningKey, reports,
+    Browse, FileField, Finding, KeyList, Keys as MessageKeys, SignerField, SigningKey, reports,
 };
+use crate::gui::pages::slow::Slow;
 use crate::gui::theme::Tone;
-use crate::gui::widgets::{callout, description, item_title, primary_button, section_gap};
+use crate::gui::widgets::{
+    announced_callout, description, item_title, primary_button, section_gap,
+};
 use crate::messages::{KnownKeys, printable};
 use egui::Ui;
 use egui_phosphor::regular as icon;
@@ -27,19 +30,17 @@ pub struct Releases {
     keys: KeyList,
     minisign_keys: Keys,
     folder: FileField,
-    folder_button: FolderButton,
     pgp: SignerField,
     ssh: SignerField,
     minisign: KeyChoice,
     replace: bool,
     signing: Slow<Vec<PathBuf>>,
     download: FileField,
-    download_button: FolderButton,
     tolerance: Tolerance,
     checking: Slow<ReleaseReport>,
     /// What is or was checked.
     checked: (String, bool, bool),
-    report: Option<ReleaseReport>,
+    report: Finding<ReleaseReport>,
 }
 
 impl Default for Releases {
@@ -48,18 +49,16 @@ impl Default for Releases {
             keys: KeyList::default(),
             minisign_keys: Keys::new(Kind::Minisign),
             folder: FileField::default(),
-            folder_button: FolderButton::default(),
             pgp: SignerField::default(),
             ssh: SignerField::default(),
             minisign: KeyChoice::default(),
             replace: false,
             signing: Slow::default(),
             download: FileField::default(),
-            download_button: FolderButton::default(),
             tolerance: Tolerance::default(),
             checking: Slow::default(),
             checked: Default::default(),
-            report: None,
+            report: Finding::default(),
         }
     }
 }
@@ -78,7 +77,7 @@ const fn tone_of(outcome: ReleaseOutcome) -> Tone {
 }
 
 fn show_report(ui: &mut Ui, report: &ReleaseReport) {
-    callout(ui, tone_of(report.outcome), report.outcome.summary());
+    announced_callout(ui, tone_of(report.outcome), report.summary());
     let count = |state| report.files.iter().filter(|f| f.state == state).count();
     let counts = [
         (State::Intact, "intact"),
@@ -125,6 +124,18 @@ fn show_report(ui: &mut Ui, report: &ReleaseReport) {
 impl Releases {
     pub fn refresh(&mut self) {
         self.keys.refresh();
+        self.refresh_keys();
+        self.report.page_opened();
+    }
+
+    /// Whether a key for minisign can be chosen.
+    #[cfg(test)]
+    pub fn offers(&self, name: &str) -> bool {
+        self.minisign_keys.has(name)
+    }
+
+    /// Reads the keys for minisign again.
+    pub fn refresh_keys(&mut self) {
         self.minisign_keys.refresh();
     }
 
@@ -149,7 +160,7 @@ impl Releases {
                 .success(format!("Saved {}.", names.join(", ")));
         }
         if let Some(report) = self.checking.collect(shared) {
-            self.report = Some(report);
+            self.report.set(report);
         }
     }
 
@@ -178,6 +189,7 @@ impl Releases {
         let mut complete = true;
         let ssh = MessageKeys {
             ssh: keys.ssh.clone(),
+            ssh_warnings: keys.ssh_warnings.clone(),
             ..MessageKeys::default()
         };
         for (field, label, keys, with_ssh) in [
@@ -198,10 +210,9 @@ impl Releases {
 
     fn sign_card(&mut self, ui: &mut Ui, shared: &Shared) {
         let hint = "Folder with all files, or one file";
-        self.folder.show(ui, "Files to release", hint, shared);
-        if let Some(folder) = self.folder_button.show(ui, shared) {
-            self.folder.path = folder.display().to_string();
-        }
+        let browse = Browse::FileOrFolder;
+        self.folder
+            .show_for(ui, "Files to release", hint, browse, shared);
         let ready = self.signers(ui, shared);
         let text = "Replace an existing list and its signatures";
         ui.checkbox(&mut self.replace, text);
@@ -253,10 +264,9 @@ impl Releases {
 
     fn check_card(&mut self, ui: &mut Ui, shared: &Shared) {
         let hint = "Folder with SHA256SUMS, or drop it here";
-        self.download.show(ui, "Release to check", hint, shared);
-        if let Some(folder) = self.download_button.show(ui, shared) {
-            self.download.path = folder.display().to_string();
-        }
+        let browse = Browse::FileOrFolder;
+        self.download
+            .show_for(ui, "Release to check", hint, browse, shared);
         ui.checkbox(
             &mut self.tolerance.missing,
             "Accept missing files, because I downloaded only some",
@@ -272,16 +282,17 @@ impl Releases {
         let current = (self.download.path.clone(), missing, additional);
         if current != self.checked {
             // The result would seem to be about the new choice.
-            self.report = None;
+            self.report.clear();
+            self.checking.abandon();
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let ready = !self.download.is_empty() && !self.checking.is_running();
             if primary_button(ui, "Check release", ready) {
-                self.report = None;
+                self.report.clear();
                 self.checked = current;
                 let paths = shared.paths.clone();
                 let (path, tolerance) = (self.download.path(), self.tolerance);
-                self.checking.start(ui, move |progress| {
+                self.checking.start_check(ui, move |progress| {
                     let known = KnownKeys::load(&paths, None)?;
                     let minisign = MinisignKeys::load(&paths)?;
                     verify_release(&path, &known, &minisign, tolerance, progress)
@@ -289,8 +300,10 @@ impl Releases {
             }
             self.checking.show(ui);
         });
-        if let Some(report) = &self.report {
+        if self.report.get().is_some() {
             section_gap(ui);
+        }
+        if let Some(report) = self.report.show(ui) {
             show_report(ui, report);
         }
     }

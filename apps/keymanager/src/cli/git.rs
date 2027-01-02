@@ -18,6 +18,9 @@ pub enum Command {
     /// Show how git signs now
     Status(Place),
     /// Make git sign all commits and tags; only shows the change without --save
+    ///
+    /// With an SSH key, git also gets `km-gpg` to check commits that others signed
+    /// with OpenPGP, unless you chose another program for that.
     Setup {
         /// Sign with this SSH key from ~/.ssh
         #[arg(long, value_name = "NAME", conflicts_with = "key")]
@@ -30,6 +33,9 @@ pub enum Command {
         certificate: Option<String>,
         #[command(flatten)]
         place: Place,
+        /// Let git no longer sign by itself, and remove our programs from its options
+        #[arg(long, conflicts_with_all = ["ssh_key", "key", "certificate", "nix"])]
+        undo: bool,
         /// Write the change
         #[arg(long)]
         save: bool,
@@ -68,7 +74,8 @@ struct StatusRow<'a> {
 struct ChangeRow<'a> {
     option: &'a str,
     old: Option<&'a str>,
-    new: &'a str,
+    /// `null` if the option is removed.
+    new: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -91,6 +98,30 @@ fn only_key(cx: &Context) -> Result<String> {
     }
 }
 
+/// Writes the change if the user wants that, and shows it.
+fn carry_out(plan: &Plan, scope: &Scope, action: &str, save: bool, cx: &Context) -> Result<()> {
+    if save {
+        crate::signing_setup::apply(&cx.paths, scope, plan)?;
+        record(&cx.paths, action, &describe_scope(scope));
+    }
+    let row = PlanRow {
+        changes: plan
+            .changes
+            .iter()
+            .map(|change| ChangeRow {
+                option: change.name,
+                old: change.old.as_deref(),
+                new: change.new.as_deref(),
+            })
+            .collect(),
+        allowed_signer: plan.signer.as_ref().map(|(_, line)| line.as_str()),
+        saved: save,
+    };
+    cx.out.print(row, &plan.to_string())
+}
+
+const NOT_SAVED: &str = "Nothing was changed. Add --save to write this.";
+
 fn setup(plan: &Plan, scope: &Scope, save: bool, nix: bool, cx: &Context) -> Result<()> {
     if let Some(warning) = program_warning(plan) {
         cx.message(&format!("warning: {warning}"));
@@ -102,30 +133,26 @@ fn setup(plan: &Plan, scope: &Scope, save: bool, nix: bool, cx: &Context) -> Res
                 file.display()
             ));
         }
-        return cx.out.raw(to_home_manager(plan).as_bytes());
+        return cx.out.text(&to_home_manager(plan));
     }
-    if save {
-        crate::signing_setup::apply(&cx.paths, scope, plan)?;
-        record(&cx.paths, "Set up signing in git", &describe_scope(scope));
-    }
-    let row = PlanRow {
-        changes: plan
-            .changes
-            .iter()
-            .map(|change| ChangeRow {
-                option: change.name,
-                old: change.old.as_deref(),
-                new: &change.new,
-            })
-            .collect(),
-        allowed_signer: plan.signer.as_ref().map(|(_, line)| line.as_str()),
-        saved: save,
-    };
-    cx.out.print(row, &plan.to_string())?;
+    carry_out(plan, scope, "Set up signing in git", save, cx)?;
     cx.message(match (plan.is_empty(), save) {
         (true, _) => "Git is set up already.",
         (false, true) => "Saved. Try it with `keymanager git test`.",
-        (false, false) => "Nothing was changed. Add --save to write this.",
+        (false, false) => NOT_SAVED,
+    });
+    Ok(())
+}
+
+fn undo(scope: &Scope, save: bool, cx: &Context) -> Result<()> {
+    let plan = git(&cx.paths).undo(scope)?;
+    carry_out(&plan, scope, "Ended signing in git", save, cx)?;
+    cx.message(match (plan.is_empty(), save) {
+        (true, _) => "There is nothing to remove.",
+        (false, true) => {
+            "Saved. The list of people whose SSH signatures git accepts stays as it is."
+        }
+        (false, false) => NOT_SAVED,
     });
     Ok(())
 }
@@ -151,12 +178,19 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             cx.out.print(row, &text)?;
         }
         Command::Setup {
+            place,
+            undo: true,
+            save,
+            ..
+        } => undo(&place.scope(), *save, cx)?,
+        Command::Setup {
             ssh_key,
             key,
             certificate,
             place,
             save,
             nix,
+            undo: false,
         } => {
             let scope = place.scope();
             let plan = match (ssh_key, key, certificate) {
@@ -168,8 +202,9 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             setup(&plan, &scope, *save, *nix, cx)?;
         }
         Command::Test(place) => {
+            cx.message("Signing a test commit…");
             let answer = git(&cx.paths).test(&place.scope(), !cx.batch)?;
-            cx.out.print(&answer, &format!("{answer}\n"))?;
+            cx.out.text(&format!("{answer}\n"))?;
             cx.message("Git signed a test commit and accepts the signature.");
         }
     }

@@ -9,6 +9,7 @@ use km_x509::issue::now;
 use km_x509::manage::{Kind, Stored};
 use km_x509::store::{Store, describe_key};
 use km_x509::tls;
+use km_x509::trust::Vouchers;
 use km_x509::verify::{Outcome, Report, Revocation};
 use std::path::{Path, PathBuf};
 
@@ -26,9 +27,10 @@ pub fn last_second(text: &str) -> Result<u64, String> {
         .ok_or_else(|| "a certificate has to end; use a lifetime such as 1y, or a date".to_owned())
 }
 
-/// Connects to a server and judges its certificate. With `authority`, a file or
-/// the name of a stored certificate, only that one is trusted, and those of the
-/// system are not. `lists` are files with revocation lists.
+/// Connects to a server and judges its certificate. Everyone counts whom the user or
+/// the system trusts, as in other checks. With `authority`, a file or the name of a
+/// stored certificate, only that one is trusted. `lists` are files with revocation
+/// lists.
 pub fn check_server(
     paths: &Paths,
     target: &tls::Target,
@@ -37,22 +39,39 @@ pub fn check_server(
     warn_days: u32,
 ) -> anyhow::Result<tls::Report> {
     let mut trusted = smime::revocations(paths, lists)?;
+    let chosen = smime::authorities(paths);
+    trusted.distrusted = chosen.distrusted()?;
+    let mut problem = None;
+    let mut system = false;
     if let Some(name) = authority {
         trusted.authorities = smime::find(paths, name)?;
+        smime::excuse(&mut trusted.distrusted, &trusted.authorities);
     } else {
-        trusted.distrusted = smime::authorities(paths).distrusted()?;
-        if !trusted.distrusted.is_empty() {
-            // The system itself decides, but does not say which one it relies on.
-            trusted.system = smime::all_system_authorities(paths).certificates;
+        trusted.authorities = Vouchers::read(&smime::store(paths), &chosen)?.roots();
+        match smime::trusts_system(paths) {
+            Ok(trusts) => system = trusts,
+            Err(error) => problem = Some(smime::system_problem(&error.to_string())),
+        }
+    }
+    // The system decides by itself, but does not say on whom it relies. It is also
+    // the only one that knows the issuer of most lists.
+    if !lists.is_empty() || system && !trusted.distrusted.is_empty() {
+        let known = smime::all_system_authorities(paths).certificates;
+        if system {
+            trusted.system = known;
+        } else {
+            trusted.issuers.extend(known);
         }
     }
     let options = tls::Options {
         trusted: &trusted,
-        system: authority.is_none(),
+        system,
         warn_days,
         now: now(),
     };
-    Ok(tls::check(target, &options)?)
+    let mut report = tls::check(target, &options)?;
+    report.notes.extend(problem);
+    Ok(report)
 }
 
 /// Warns about the file from which a key was imported, if its format protects the
@@ -69,10 +88,11 @@ pub fn client(paths: &Paths) -> Client {
     Client::new(paths.data().join("acme"), store)
 }
 
-/// Whether an ordered certificate should be renewed now.
+/// Whether an ordered certificate should be renewed now. A new one also replaces one
+/// that is damaged.
 pub fn is_due(stored: &Stored) -> bool {
     let info = stored.certificate.as_ref();
-    stored.order.is_some() && info.is_some_and(|info| km_x509::acme::is_due(info, now()))
+    stored.order.is_some() && info.is_none_or(|info| km_x509::acme::is_due(info, now()))
 }
 
 /// How much something needs the attention of the user.
@@ -143,6 +163,8 @@ pub fn state(stored: &Stored, all: &[Stored]) -> State {
         new("expired", Severity::Bad)
     } else if info.not_before > now {
         new("not valid yet", Severity::Attention)
+    } else if stored.order_problem.is_some() {
+        new("cannot be renewed", Severity::Attention)
     } else if is_due(stored) {
         new("renewal is due", Severity::Attention)
     } else {
@@ -225,10 +247,7 @@ pub fn list_parts(info: &RevocationListInfo) -> Vec<(&'static str, String)> {
         ("Issuer", info.issuer.clone()),
         ("Number", info.number.clone().unwrap_or_default()),
         ("Made on", dates::format(info.this_update)),
-        (
-            "Next one",
-            info.next_update.map(dates::format).unwrap_or_default(),
-        ),
+        ("Next one", info.next_update.map_or_default(dates::format)),
         ("Signature", algorithm(&info.signature)),
         ("Revoked", info.revoked.len().to_string()),
     ]

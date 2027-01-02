@@ -1,29 +1,33 @@
 //! First steps, often used actions, and an overview of the system.
 
 use super::{Page, Pages, Shared};
-use crate::activity::{BACKED_UP, INSTALLED_SSH_KEY};
+use crate::activity::{BACKED_UP, INSTALLED_SSH_KEY, user_actions};
+use crate::gui::about;
 use crate::gui::commands::{Command, Intent};
+use crate::gui::facts::named;
 use crate::gui::theme::{self, Tone};
 use crate::gui::widgets::{
     badge, callout, columns, description, hideable_card, item_title, page_header, section_gap,
-    strength_badge,
+    strength_badge, working,
 };
 use crate::gui::worker::Task;
-use egui::{Align, Grid, Layout, RichText, Ui};
+use crate::through_gnupg;
+use egui::{Align, Layout, RichText, Ui};
 use egui_phosphor::regular as icon;
 use km_agent::git::Scope;
-use km_core::activity::Log;
 use km_core::algorithm::Strength;
 use km_platform::paths::Paths;
 use km_platform::tools::{self, Tool};
 use km_ssh::store::PrivatePart;
 
 /// Cards of the dashboard: the identifier in the settings, and the title.
-const CARDS: [(&str, &str); 4] = [
+const CARDS: [(&str, &str); 6] = [
     ("first-steps", "First steps"),
+    ("hosts", "Hosts"),
     ("actions", "Often used"),
     ("defaults", "Defaults for new keys"),
     ("system", "System"),
+    ("about", about::TITLE),
 ];
 
 /// What the user has set up already.
@@ -44,17 +48,19 @@ impl Progress {
             key.private != PrivatePart::Missing && crate::own::is_own_ssh(paths, &key.fingerprint)
         };
         let own_pgp = |key: &km_pgp::store::KeyEntry| key.own;
+        // Asks GnuPG, and only if there is no other key.
+        let in_gnupg = || through_gnupg::own_keys(paths).is_ok_and(|keys| !keys.is_empty());
         let ssh = km_ssh::store::KeyStore::new(paths.ssh()).list();
         let pgp = km_pgp::store::KeyStore::new(paths.openpgp()).list();
         let git = crate::signing_setup::git(paths).current(&Scope::Global);
         // The log is the only place that may know about these. It can be off.
-        let log = Log::new(paths.activity_log()).entries().unwrap_or_default();
+        let log = user_actions(paths);
         let happened = |action: &str| log.iter().any(|entry| entry.action == action);
         Self {
             installed: happened(INSTALLED_SSH_KEY),
             backup: happened(BACKED_UP),
             ssh_key: ssh.is_ok_and(|keys| keys.iter().any(own_ssh)),
-            pgp_key: pgp.is_ok_and(|list| list.keys.iter().any(own_pgp)),
+            pgp_key: pgp.is_ok_and(|list| list.keys.iter().any(own_pgp)) || in_gnupg(),
             git: git.is_ok_and(|git| git.signs_commits),
         }
     }
@@ -120,7 +126,11 @@ fn run(command: Command, shared: &mut Shared) {
 
 impl Pages {
     pub(super) fn dashboard(&mut self, ui: &mut Ui) {
-        let text = "Drop a file on the window to see what can be done with it.";
+        let text = if crate::gui::takes_dropped_files() {
+            "Drop a file on the window to see what can be done with it."
+        } else {
+            "Your keys, and what to do next."
+        };
         page_header(ui, "Dashboard", text);
         let hidden = self.shared.settings.dashboard.hidden.clone();
         let (hidden, visible): (Vec<_>, Vec<_>) =
@@ -131,6 +141,8 @@ impl Pages {
                 "first-steps" => self.first_steps(ui),
                 "actions" => self.actions(ui),
                 "defaults" => self.defaults_overview(ui),
+                "hosts" => self.hosts.overview(ui, &mut self.shared),
+                "about" => about::contents(ui),
                 _ => self.system_check(ui),
             });
             if hide {
@@ -140,6 +152,7 @@ impl Pages {
                 self.shared.notices.success(text);
             }
         });
+        self.hosts.connect_dialog(ui, &self.shared);
         if !hidden.is_empty() {
             section_gap(ui);
             let titles: Vec<_> = hidden.iter().map(|(_, title)| *title).collect();
@@ -215,20 +228,13 @@ impl Pages {
                 defaults.certificate.strength(),
             ),
         ];
-        let space = ui.available_width();
-        Grid::new("defaults").num_columns(3).show(ui, |ui| {
-            for (purpose, algorithm, strength) in rows {
-                let start = ui.cursor().left();
-                ui.label(purpose);
+        let names = rows.map(|(purpose, ..)| purpose);
+        named(ui, &names, |ui, index, _| {
+            let (_, algorithm, strength) = rows[index];
+            ui.horizontal_wrapped(|ui| {
                 strength_badge(ui, strength);
-                // A grid does not limit its last column by itself.
-                let used = ui.cursor().left() - start;
-                ui.scope(|ui| {
-                    ui.set_max_width((space - used).max(80.0));
-                    ui.add(egui::Label::new(algorithm).wrap());
-                });
-                ui.end_row();
-            }
+                ui.label(algorithm);
+            });
         });
         if ui.button("Change defaults").clicked() {
             self.shared.requested = Some(Page::Settings);
@@ -242,10 +248,7 @@ impl Pages {
         task.poll();
         match task {
             Task::Running(_) => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Checking installed programs");
-                });
+                working(ui, "Checking installed programs");
             }
             Task::Failed => {
                 callout(ui, Tone::Error, "The system check failed.");
@@ -304,4 +307,85 @@ fn tool_row(ui: &mut Ui, tool: &Tool) {
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::pages::testing::{open, wait};
+    use egui_kittest::kittest::Queryable as _;
+    use km_testkit::{Sandbox, have_tools};
+
+    #[test]
+    fn hosts_are_one_click_away() {
+        use std::fmt::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        std::fs::create_dir(paths.ssh()).unwrap();
+        let gone = paths.ssh().join("gone");
+        let mut config = format!(
+            "Host web\n  HostName web.example.org\n  IdentityFile \"{}\"\n",
+            gone.display()
+        );
+        for number in 2..=9 {
+            writeln!(config, "Host host{number}").unwrap();
+        }
+        std::fs::write(paths.ssh_config(), config).unwrap();
+        let mut harness = open(Page::Dashboard, paths);
+        wait(&mut harness, |h| {
+            h.query_by_label("web.example.org").is_some()
+        });
+        assert!(harness.query_by_label("Key missing").is_some());
+        assert!(harness.query_by_label("Connect to host8").is_some());
+        // Eight are enough here.
+        assert!(harness.query_by_label("Connect to host9").is_none());
+        harness.get_by_label("Connect to web").click();
+        wait(&mut harness, |h| h.query_by_label("User name").is_some());
+        harness.get_by_label("Cancel").click();
+        harness.run_steps(3);
+        harness.get_by_label("Show all (9)").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().shared.requested, Some(Page::Hosts));
+    }
+
+    #[test]
+    fn first_host_can_be_added_from_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = open(Page::Dashboard, Paths::below(dir.path()));
+        wait(&mut harness, |h| {
+            h.query_by_label_contains("Add host").is_some()
+        });
+        harness.get_by_label_contains("Add host").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().shared.requested, Some(Page::Hosts));
+    }
+
+    #[test]
+    fn key_that_only_gnupg_has_counts_as_an_openpgp_key() {
+        if !have_tools(&["gpg"]) {
+            return;
+        }
+        let sandbox = Sandbox::new();
+        // GnuPG has its files here, and ours are below.
+        let paths = Paths::below(sandbox.path());
+        assert!(!Progress::read(&paths).pgp_key);
+        let home = paths.gnupg().unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let home = home.to_str().unwrap();
+        let key = [
+            "--homedir",
+            home,
+            "--batch",
+            "--passphrase",
+            "",
+            "--quick-generate-key",
+        ];
+        sandbox.run_ok("gpg", &[&key[..], &["Me <me@example.org>"]].concat(), b"");
+        assert!(Progress::read(&paths).pgp_key);
+    }
 }

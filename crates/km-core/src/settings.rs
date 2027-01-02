@@ -1,5 +1,6 @@
 //! User settings, stored as a TOML file that is safe to edit by hand.
 
+use crate::activity::Kind;
 use crate::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm};
 use crate::patch::patch;
 use km_platform::fs::{Existing, WriteError, create_private_dir, lock, write_private};
@@ -10,6 +11,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use toml::{Table, Value};
+
+mod named;
+
+pub use named::{NamedError, Setting};
+pub use toml::Value as SettingValue;
 
 /// Settings could not be read or written.
 #[derive(Debug, thiserror::Error)]
@@ -115,7 +121,16 @@ pub struct Appearance {
     /// Corner radius of cards and buttons, in points.
     pub corner_radius: u8,
     /// Size of normal text, in points.
+    #[serde(serialize_with = "as_typed")]
     pub font_size: f32,
+}
+
+/// Writes 14.3 and not 14.300000190734863, which is what the number is in a file.
+// Serde passes every field by reference, and that costs nothing here.
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde calls it so")]
+fn as_typed<S: serde::Serializer>(number: &f32, serializer: S) -> Result<S::Ok, S::Error> {
+    let exact = f64::from(*number);
+    serializer.serialize_f64(number.to_string().parse().unwrap_or(exact))
 }
 
 impl Default for Appearance {
@@ -200,11 +215,16 @@ pub struct Defaults {
 pub struct ActivityLog {
     /// Whether new entries are added.
     pub enabled: bool,
+    /// Types of entries that the window does not show, by their identifiers.
+    pub hidden: BTreeSet<String>,
 }
 
 impl Default for ActivityLog {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            hidden: BTreeSet::from([Kind::Discovery.id().to_owned()]),
+        }
     }
 }
 
@@ -285,7 +305,7 @@ impl Agent {
     }
 }
 
-/// Sections that the user moved or hid, by their identifiers.
+/// What the user changed in the sidebar, by the identifiers of sections and groups.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Sidebar {
@@ -295,13 +315,16 @@ pub struct Sidebar {
     /// Sections that are not shown.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub hidden: BTreeSet<String>,
+    /// Groups of sections that are folded.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub collapsed: BTreeSet<String>,
 }
 
 /// How pages with lists show their entries.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ListView {
-    /// Lines, with the details of the selected one beside them.
+    /// One below the other, each with everything about it.
     #[default]
     List,
     /// Cards beside each other.
@@ -443,14 +466,6 @@ impl Settings {
         Ok(settings)
     }
 
-    /// The settings as the text of a settings file.
-    ///
-    /// # Errors
-    /// Fails when a value cannot be expressed as TOML.
-    pub fn to_toml(&self) -> Result<String, SettingsError> {
-        Ok(toml::to_string_pretty(self)?)
-    }
-
     /// Changes the settings in the file and returns the ones in use then.
     ///
     /// The file is read again right before, while other processes wait, so that
@@ -499,9 +514,7 @@ impl Settings {
         if before == after {
             return Ok(after);
         }
-        // Where backups leave out such files.
-        let path = paths.data().join("settings.lock");
-        let _lock = lock(&path).map_err(|source| WriteError::Io { path, source })?;
+        let _lock = lock_file(paths)?;
         let (before, after) = changed()?;
         if before != after {
             after.write(&before, paths)?;
@@ -516,22 +529,73 @@ impl Settings {
     /// other text.
     fn write(&self, before: &Self, paths: &Paths) -> Result<(), SettingsError> {
         let usual = Table::try_from(Self::usual(paths)?)?;
-        let path = paths.settings_file();
-        let (text, file) = read(&path)?;
         let (before, after) = (Table::try_from(before)?, Table::try_from(self)?);
-        let mut changed = file.clone();
-        edit(&mut changed, &before, &after, &usual);
-        let text = patch(&text, &file, &changed);
-        let text = text.ok_or_else(|| SettingsError::Change(path.clone()))?;
-        if let Some(parent) = path.parent() {
-            create_private_dir(parent).map_err(|source| WriteError::Io {
-                path: parent.to_owned(),
-                source,
-            })?;
-        }
-        write_private(&path, text.as_bytes(), Existing::Replace)?;
-        Ok(())
+        rewrite(paths, |file| edit(file, &before, &after, &usual))
     }
+}
+
+/// Keeps other processes from changing the settings.
+fn lock_file(paths: &Paths) -> Result<std::fs::File, SettingsError> {
+    // Where backups leave out such files.
+    let path = paths.data().join("settings.lock");
+    Ok(lock(&path).map_err(|source| WriteError::Io { path, source })?)
+}
+
+/// Changes what the file of the user contains, and keeps all other text in it.
+fn rewrite(paths: &Paths, change: impl FnOnce(&mut Table)) -> Result<(), SettingsError> {
+    let path = paths.settings_file();
+    let (text, file) = read(&path)?;
+    let mut changed = file.clone();
+    change(&mut changed);
+    let text = patch(&text, &file, &changed);
+    let text = text.ok_or_else(|| SettingsError::Change(path.clone()))?;
+    if let Some(parent) = path.parent() {
+        create_private_dir(parent).map_err(|source| WriteError::Io {
+            path: parent.to_owned(),
+            source,
+        })?;
+    }
+    write_private(&path, text.as_bytes(), Existing::Replace)?;
+    Ok(())
+}
+
+/// Changes an older settings file, such as one from a backup, so that it does not
+/// undo that the user no longer trusts the authorities of the system. `None` means
+/// that nothing has to change.
+///
+/// # Errors
+/// Fails when a text is no settings file, or the older one cannot be changed.
+pub fn keep_distrust(
+    path: &Path,
+    older: &str,
+    here: &str,
+) -> Result<Option<String>, SettingsError> {
+    const SECTION: &str = "certificates";
+    const OPTION: &str = "trust_system";
+    let read = |text: &str| -> Result<Table, SettingsError> {
+        toml::from_str(text).map_err(|source| SettingsError::Parse {
+            path: path.to_owned(),
+            source: Box::new(source),
+        })
+    };
+    let (table, here) = (read(older)?, read(here)?);
+    let is_off = |table: &Table| {
+        let option = table.get(SECTION).and_then(|section| section.get(OPTION));
+        option.and_then(Value::as_bool) == Some(false)
+    };
+    if !is_off(&here) || is_off(&table) {
+        return Ok(None);
+    }
+    let mut changed = table.clone();
+    let section = changed
+        .entry(SECTION)
+        .or_insert_with(|| Value::Table(Table::new()));
+    if let Value::Table(section) = section {
+        section.insert(OPTION.to_owned(), Value::Boolean(false));
+    }
+    let text = patch(older, &table, &changed).filter(|_| is_off(&changed));
+    text.map(Some)
+        .ok_or_else(|| SettingsError::Change(path.to_owned()))
 }
 
 /// Reads a settings file, which may be missing, and checks it. Returns the text
@@ -772,6 +836,8 @@ mod tests {
         };
         settings.sidebar.order.push("hosts".to_owned());
         settings.sidebar.hidden.insert("backup".to_owned());
+        settings.sidebar.collapsed.insert("care".to_owned());
+        settings.activity.hidden.clear();
         settings.dashboard.hidden.insert("system".to_owned());
         settings.lists.view = ListView::Grid;
         assert!(settings.agent.add(Path::new("/run/other agent")));
@@ -982,5 +1048,27 @@ mod tests {
         assert!(load("name = \"a\\nb\"\n[appearance]\n").is_err());
         let extreme = load("name = \"Big\"\n[appearance]\nfont_size = 900.0\n").unwrap();
         assert_eq!(extreme.appearance.font_size, *Appearance::FONT_SIZES.end());
+    }
+
+    #[test]
+    fn older_settings_do_not_bring_back_the_trust_in_the_system() {
+        let off = "[certificates]\ntrust_system = false\n";
+        let keep = |older: &str, here: &str| keep_distrust(Path::new("s"), older, here);
+        for (older, here) in [(off, ""), (off, off), ("", ""), ("[a]\nb = 1\n", "x = 2")] {
+            assert_eq!(keep(older, here).unwrap(), None);
+        }
+        for older in [
+            "",
+            "# mine\n[agent]\nnew = 1\n",
+            "[certificates]\ntrust_system = true\n",
+        ] {
+            let text = keep(older, off).unwrap().unwrap();
+            let settings: Settings = toml::from_str(&text).unwrap();
+            assert!(!settings.certificates.trust_system, "{text}");
+            assert_eq!(text.contains("# mine"), older.contains("# mine"));
+            assert_eq!(text.contains("new = 1"), older.contains("new = 1"));
+        }
+        assert!(keep("certificates = 1", off).is_err());
+        assert!(keep("[", off).is_err());
     }
 }

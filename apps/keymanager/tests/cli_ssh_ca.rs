@@ -1,8 +1,14 @@
 //! Issues, inspects and withdraws SSH certificates from scripts.
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
+use km_testkit::isolated;
 use std::path::PathBuf;
 use std::process::Output;
 
@@ -15,7 +21,7 @@ impl Home {
         std::fs::write(home.file("pass"), "correct horse\n").unwrap();
         std::fs::write(home.file("wrong"), "wrong\n").unwrap();
         home.ok("ssh generate id --no-passphrase");
-        home.ok("ssh-ca create work --passphrase-file PASS");
+        home.ok("ssh-ca generate work --passphrase-file PASS");
         home
     }
 
@@ -26,17 +32,12 @@ impl Home {
     /// `PASS` stands for the file with the passphrase, `HOME` for our folder.
     fn command(&self, arguments: &str) -> Command {
         let dir = self.0.path().display().to_string();
-        let mut command = Command::cargo_bin("keymanager").unwrap();
-        command
-            .env("KEYMANAGER_HOME", self.0.path())
-            .env_remove("SSH_AUTH_SOCK")
-            .env("KEYMANAGER_NO_WINDOW", "1")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .args(arguments.split_whitespace().map(|word| {
-                word.replace("PASS", &format!("{dir}/pass"))
-                    .replace("HOME", &dir)
-            }));
+        let mut command =
+            Command::from_std(isolated(env!("CARGO_BIN_EXE_keymanager"), self.0.path()));
+        command.args(arguments.split_whitespace().map(|word| {
+            word.replace("PASS", &format!("{dir}/pass"))
+                .replace("HOME", &dir)
+        }));
         command
     }
 
@@ -150,8 +151,8 @@ fn wrong_or_missing_passphrase_issues_nothing() {
 fn accounts_and_a_sensible_lifetime_are_required() {
     let home = Home::new();
     assert_eq!(home.code("ssh-ca user work --key id"), 2);
-    assert_eq!(home.code(&format!("{ISSUE} --valid soon")), 2);
-    assert_eq!(home.code(&format!("{ISSUE} --valid 0h")), 2);
+    assert_eq!(home.code(&format!("{ISSUE} --expires soon")), 2);
+    assert_eq!(home.code(&format!("{ISSUE} --expires 0h")), 2);
 }
 
 #[test]
@@ -246,4 +247,29 @@ fn certificate_is_deleted_with_its_key() {
     assert!(messages.contains("and its certificate"), "{messages}");
     home.ok("ssh delete id --yes");
     assert!(!home.file("ssh/id-cert.pub").exists());
+}
+
+#[test]
+fn certificates_end_after_a_time_or_on_a_day() {
+    let home = Home::new();
+    let ends = |when: &str| {
+        let text = home.ok(&format!("--json {ISSUE} --force --expires {when}"));
+        let row: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let time = |name: &str| row["data"][name].as_u64().unwrap();
+        (time("starts"), time("expires"))
+    };
+    // It starts a few minutes early, for clocks that are late.
+    for (when, hours) in [("8h", 8), ("2d", 48), ("1w", 168)] {
+        let (start, end) = ends(when);
+        assert_eq!((end - start) / 3600, hours, "{when}");
+    }
+    // The whole day counts. No time zone is off by less than a quarter of an hour.
+    if ends("1d").1 < 1_890_000_000 {
+        assert_eq!(ends("2030-01-31").1 % (15 * 60), 0);
+    }
+    assert_eq!(
+        home.code(&format!("{ISSUE} --force --expires 2001-01-01")),
+        2
+    );
+    assert_eq!(home.code(&format!("{ISSUE} --force --expires 90y")), 2);
 }

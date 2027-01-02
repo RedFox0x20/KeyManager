@@ -3,8 +3,10 @@
 //! The document keeps every line exactly as written. An edit changes only the
 //! lines it has to, so comments, order and unknown options survive.
 
+use crate::rotation::missing_key;
 use std::fmt::{self, Write as _};
 use std::ops::Range;
+use std::path::PathBuf;
 
 /// Options that may appear several times, each adding a value.
 const REPEATABLE: [&str; 7] = [
@@ -23,7 +25,8 @@ pub enum EditError {
     /// The option name is not a single word.
     #[error("`{0}` is not a valid option name")]
     InvalidOption(String),
-    /// The value is empty or contains a line break or quotation mark.
+    /// The value is empty, or contains a line break or a quotation mark. Commands may
+    /// contain quotes that are closed again, but cannot start with an equals sign.
     #[error("`{0}` is not a valid value")]
     InvalidValue(String),
     /// No section has this header.
@@ -116,6 +119,16 @@ impl Section {
             .iter()
             .find(|s| s.option.eq_ignore_ascii_case(option))
             .map(|s| s.value.as_str())
+    }
+
+    /// The key files that the section names and that do not exist any more.
+    #[must_use]
+    pub fn missing_keys(&self) -> Vec<PathBuf> {
+        self.settings
+            .iter()
+            .filter(|setting| setting.option.eq_ignore_ascii_case("IdentityFile"))
+            .filter_map(|setting| missing_key(&setting.value))
+            .collect()
     }
 }
 
@@ -234,17 +247,41 @@ fn check_option(option: &str) -> Result<(), EditError> {
     }
 }
 
+/// Whether a shell finds the end of all quotes in a command.
+fn has_closed_quotes(command: &str) -> bool {
+    let mut open = None;
+    let mut letters = command.chars();
+    while let Some(letter) = letters.next() {
+        match (open, letter) {
+            // The next letter has no meaning, except between single quotes.
+            (None | Some('"'), '\\') => {
+                letters.next();
+            }
+            (None, '"' | '\'') => open = Some(letter),
+            (Some(quote), _) if quote == letter => open = None,
+            _ => {}
+        }
+    }
+    open.is_none()
+}
+
 /// Rejects values that would change the meaning of other lines.
-fn check_value(value: &str) -> Result<(), EditError> {
-    if value.trim().is_empty() || value.contains(['\n', '\r', '\0', '"']) {
+fn check_value(option: &str, value: &str) -> Result<(), EditError> {
+    let has_bad_quotes =
+        value.contains('"') && !(is_command(option) && has_closed_quotes(value.trim()));
+    // OpenSSH skips it as a part of the separator, and quotes would not help.
+    let has_bad_start = is_command(option) && value.trim_start().starts_with('=');
+    let has_line_break = value.contains(['\n', '\r', '\0']);
+    if value.trim().is_empty() || has_line_break || has_bad_quotes || has_bad_start {
         Err(EditError::InvalidValue(value.to_owned()))
     } else {
         Ok(())
     }
 }
 
-/// Quotes a path with spaces or an apostrophe, and what would start a comment.
-/// Other options treat spaces as separators.
+/// Quotes a path with spaces or an apostrophe, and what would start a comment, belong
+/// to the separator or open quotes without an end. Other options treat spaces as
+/// separators.
 fn format_value(option: &str, value: &str) -> String {
     if is_command(option) {
         return value.to_owned();
@@ -258,7 +295,12 @@ fn format_value(option: &str, value: &str) -> String {
     .iter()
     .any(|name| name.eq_ignore_ascii_case(option));
     let needs_quotes = |c: char| c.is_whitespace() || c == '\'';
-    if (is_path && value.contains(needs_quotes)) || find_comment(value).is_some() {
+    let mut quotes = Quotes::default();
+    for letter in value.chars() {
+        quotes.toggle(letter);
+    }
+    let is_misread = value.starts_with('=') || quotes.is_open() || find_comment(value).is_some();
+    if (is_path && value.contains(needs_quotes)) || is_misread {
         format!("\"{value}\"")
     } else {
         value.to_owned()
@@ -381,7 +423,7 @@ impl Document {
         keep_others: bool,
     ) -> Result<(), EditError> {
         check_option(option)?;
-        check_value(value)?;
+        check_value(option, value)?;
         let section = self.require_host(host)?;
         let value = format_value(option, value.trim());
 
@@ -402,7 +444,13 @@ impl Document {
             if range.is_empty() {
                 // Before the line break and the space in front of a comment.
                 let end = line[..range.start].trim_end().len();
-                line.insert_str(end, &format!(" {value}"));
+                // A comment can follow the equals sign directly.
+                let space = if line[end..].starts_with('#') {
+                    " "
+                } else {
+                    ""
+                };
+                line.insert_str(end, &format!(" {value}{space}"));
             } else {
                 line.replace_range(range, &value);
             }
@@ -474,19 +522,19 @@ impl Document {
         Ok(())
     }
 
-    /// Removes the section of a host together with the comment above it.
+    /// Removes the section of a host together with the comment above it. Returns the
+    /// lines that were removed.
     ///
     /// # Errors
     /// Fails when there is no such host.
-    pub fn remove_host(&mut self, name: &str) -> Result<(), EditError> {
+    pub fn remove_host(&mut self, name: &str) -> Result<String, EditError> {
         let section = self.require_host(name)?;
         let start = self.leading_comments(section.lines.start);
         let mut end = section.lines.end;
         while self.lines.get(end).is_some_and(|l| l.trim().is_empty()) {
             end += 1;
         }
-        self.lines.drain(start..end);
-        Ok(())
+        Ok(self.lines.drain(start..end).collect())
     }
 
     /// First line of the comment block directly above a header. Comments that are
@@ -539,7 +587,7 @@ impl Document {
             return self.set(host, option, value);
         }
         check_option(option)?;
-        check_value(value)?;
+        check_value(option, value)?;
         let section = self.require_host(host)?;
         let line = format!(
             "{}{option} {}",
@@ -566,6 +614,62 @@ impl Document {
         found
     }
 
+    /// Whether the file includes the one where this program keeps hosts, and not only for
+    /// the named host in whose section the line is.
+    #[must_use]
+    pub fn includes_our_hosts(&self) -> bool {
+        self.includes().iter().any(|(scope, files)| {
+            scope.is_general() && files.iter().any(|file| file.ends_with(OUR_HOSTS))
+        })
+    }
+
+    /// Includes a file before everything else, so that its values count first.
+    ///
+    /// # Errors
+    /// Fails when the name is not valid.
+    pub fn include_first(&mut self, file: &str) -> Result<(), EditError> {
+        check_value("Include", file)?;
+        if !self.lines.is_empty() {
+            self.insert_line(0, "");
+        }
+        let line = format!("Include {}", format_value("Include", file));
+        self.insert_line(0, &line);
+        Ok(())
+    }
+
+    /// Adds a section for a host, or changes the one that is there. Options without a value
+    /// are removed.
+    ///
+    /// # Errors
+    /// Fails when the name, an option or a value is not valid.
+    pub fn put_host(
+        &mut self,
+        name: &str,
+        options: &[(&str, Option<&str>)],
+    ) -> Result<(), EditError> {
+        if self.host(name).is_none() {
+            self.add_host(name)?;
+        }
+        for (option, value) in options {
+            match value {
+                Some(value) => self.set(name, option, value)?,
+                None => {
+                    self.unset(name, option)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a section is for a host with this name, also together with others.
+    #[must_use]
+    pub fn names_host(&self, name: &str) -> bool {
+        self.sections().iter().any(|section| {
+            matches!(&section.scope, Scope::Host(names)
+                if names.iter().any(|other| other.eq_ignore_ascii_case(name)))
+        })
+    }
+
     /// Changes the values of an option in the whole file, for which `change`
     /// returns a new one. It gets the section too. Returns how many there were.
     ///
@@ -584,7 +688,7 @@ impl Document {
                     continue;
                 };
                 if let Some(value) = change(&section.scope, unquote(option, &line[range.clone()])) {
-                    check_value(&value)?;
+                    check_value(option, &value)?;
                     line.replace_range(range, &format_value(option, &value));
                     count += 1;
                 }
@@ -608,6 +712,9 @@ impl Document {
 #[error("`{0}` is not a valid host name")]
 pub struct InvalidHost(String);
 
+/// Name of the file in `~/.ssh` where this program keeps hosts.
+pub const OUR_HOSTS: &str = "keymanager.conf";
+
 /// Checks a host name or alias. Names that `ssh` could take for an option or
 /// that contain unusual characters are rejected.
 ///
@@ -623,6 +730,24 @@ pub fn check_host_name(name: &str) -> Result<(), InvalidHost> {
         Ok(())
     } else {
         Err(InvalidHost(name.to_owned()))
+    }
+}
+
+/// The user name is not usable.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{0}` is not a valid user name")]
+pub struct InvalidUser(String);
+
+/// Checks the name of a user on a server. Servers have their own rules, so only names that
+/// `ssh` could take for an option, and control characters, are rejected.
+///
+/// # Errors
+/// Fails when the name is not usable.
+pub fn check_user_name(name: &str) -> Result<(), InvalidUser> {
+    if name.is_empty() || name.starts_with('-') || name.contains(char::is_control) {
+        Err(InvalidUser(name.to_owned()))
+    } else {
+        Ok(())
     }
 }
 
@@ -755,6 +880,109 @@ Match host x exec \"test -f /tmp/x\"
         let mut document = Document::parse(SAMPLE);
         edit(&mut document);
         document.to_string()
+    }
+
+    #[test]
+    fn our_hosts_are_included_before_everything_else() {
+        for (text, rest) in [("", ""), ("Host a\n", "\nHost a\n"), ("User x", "\nUser x")] {
+            let mut document = Document::parse(text);
+            assert!(!document.includes_our_hosts());
+            document.include_first("~/.ssh/keymanager.conf").unwrap();
+            let expected = format!("Include ~/.ssh/keymanager.conf\n{rest}");
+            assert_eq!(document.to_string(), expected);
+            assert!(Document::parse(&expected).includes_our_hosts());
+        }
+        let only_for_one = "Host a\n  Include ~/.ssh/keymanager.conf\n";
+        assert!(!Document::parse(only_for_one).includes_our_hosts());
+    }
+
+    #[test]
+    fn host_is_added_once_and_then_changed() {
+        let mut document = Document::parse("");
+        let put = |document: &mut Document, address, port| {
+            let options = [("HostName", Some(address)), ("Port", port)];
+            document.put_host("web", &options).unwrap();
+            document.to_string()
+        };
+        let text = put(&mut document, "a", Some("1"));
+        assert_eq!(text, "Host web\n  HostName a\n  Port 1\n");
+        let text = put(&mut document, "b", None);
+        assert_eq!(text, "Host web\n  HostName b\n");
+        assert!(document.names_host("WEB") && !document.names_host("we"));
+    }
+
+    #[test]
+    fn every_value_is_read_back_as_it_was_set() {
+        let letters = ['a', '=', '\'', '#', ' ', '\\'];
+        let mut values = vec![String::new()];
+        for start in 0..1 + 6 + 36 {
+            let longer = letters.map(|letter| format!("{}{letter}", values[start]));
+            values.extend(longer);
+        }
+        // Quotes around the whole value mean the same as none.
+        values.retain(|value| {
+            let value = value.trim();
+            !(value.starts_with('\'') && value.ends_with('\'') && value.len() > 1)
+        });
+        for line in [
+            "",
+            "X",
+            "X=",
+            "X #",
+            "X=#",
+            "X = #c",
+            "X=b #c",
+            "X 'b'#",
+            "X \"b\" #c",
+        ] {
+            for option in ["User", "IdentityFile", "ProxyCommand"] {
+                let text = format!("Host a\n{}\nHost b\n  User c\n", line.replace('X', option));
+                for value in &values {
+                    let mut document = Document::parse(&text);
+                    if document.set("a", option, value).is_err() {
+                        let is_command = option == "ProxyCommand";
+                        let value = value.trim();
+                        assert!(value.is_empty() || is_command && value.starts_with('='));
+                        assert_eq!(document.to_string(), text);
+                        continue;
+                    }
+                    let read = Document::parse(&document.to_string());
+                    let found = read.host("a").unwrap();
+                    let context = format!("`{value}` in `{line}`: {document}");
+                    assert_eq!(found.get(option), Some(value.trim()), "{context}");
+                    assert_eq!(read.host("b").unwrap().get("User"), Some("c"), "{context}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn commands_may_have_quotes_that_are_closed() {
+        let set = |option: &str, value: &str| {
+            let mut document = Document::parse("Host a\n");
+            document.set("a", option, value)?;
+            Ok(document.host("a").unwrap().get(option).unwrap().to_owned())
+        };
+        for command in [
+            r#"ssh -W "[%h]:%p" gate"#,
+            r#"sh -c "echo \"a b\" 'c'""#,
+            r#"echo "it's" '"' \""#,
+        ] {
+            for option in ["ProxyCommand", "localcommand"] {
+                assert_eq!(set(option, command).as_deref(), Ok(command));
+            }
+            let expected = EditError::InvalidValue(command.to_owned());
+            assert_eq!(set("User", command), Err(expected));
+        }
+        for command in [
+            r#"echo "a"#,
+            r#"echo "a\""#,
+            r#"echo '"'""#,
+            "echo \"a\nb\"",
+        ] {
+            let expected = EditError::InvalidValue(command.to_owned());
+            assert_eq!(set("ProxyCommand", command), Err(expected));
+        }
     }
 
     #[test]
@@ -972,7 +1200,9 @@ Match host x exec \"test -f /tmp/x\"
 
     #[test]
     fn remove_host_takes_its_comment_along_and_nothing_else() {
-        let text = edited(|d| d.remove_host("build").unwrap());
+        let text = edited(|d| {
+            d.remove_host("build").unwrap();
+        });
         let start = SAMPLE.find("# The build server").unwrap();
         let end = SAMPLE.find("Host *.example.org").unwrap();
         assert_eq!(text, format!("{}{}", &SAMPLE[..start], &SAMPLE[end..]));
@@ -1008,6 +1238,13 @@ Match host x exec \"test -f /tmp/x\"
             "{nix}"
         );
         assert!(nix.contains(r#""Host c" = {"#), "{nix}");
+    }
+
+    #[test]
+    fn home_manager_gets_the_time_in_the_agent() {
+        let text = "Host a\n  AddKeysToAgent confirm 1h\n";
+        let nix = to_home_manager(&Document::parse(text));
+        assert!(nix.contains("AddKeysToAgent = \"confirm 1h\";"), "{nix}");
     }
 
     #[test]

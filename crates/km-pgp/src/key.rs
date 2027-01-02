@@ -15,13 +15,13 @@ use secrecy::{ExposeSecret, SecretString};
 #[derive(Debug, thiserror::Error)]
 pub enum KeyError {
     /// An empty passphrase would leave the key unprotected by accident.
-    #[error("the passphrase is empty")]
+    #[error("the password is empty")]
     EmptyPassphrase,
     /// The key is protected and no passphrase was given.
-    #[error("the key needs a passphrase")]
+    #[error("the key needs a password")]
     PassphraseNeeded,
     /// The passphrase does not open the key.
-    #[error("the passphrase is wrong")]
+    #[error("the password is wrong")]
     WrongPassphrase,
     /// The name on the key cannot be used.
     #[error("invalid user ID: {0}")]
@@ -46,14 +46,14 @@ pub enum KeyError {
     Elsewhere,
     /// Two copies of a key could end up with different passphrases in one file.
     #[error(
-        "the file adds secret subkeys that may have another passphrase; import the complete \
-         secret key instead, protected by a passphrase"
+        "the file adds secret subkeys that may have another password; import the complete \
+         secret key instead, protected by a password"
     )]
     MixedProtection,
     /// Some secret parts of a key are encrypted and others are not.
     #[error(
-        "only some parts of the secret key have a passphrase, so the others would be stored \
-         without protection; set one passphrase for the whole key in the program that it comes \
+        "only some parts of the secret key have a password, so the others would be stored \
+         without protection; set one password for the whole key in the program that it comes \
          from, then export it again"
     )]
     PartlyProtected,

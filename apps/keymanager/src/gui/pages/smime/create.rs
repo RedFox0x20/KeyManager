@@ -3,7 +3,7 @@
 use super::fields::{CertificateField, label, warning};
 use crate::gui::pages::Shared;
 use crate::gui::pages::parts::{FileField, Input, Source, Subject, collect, output_box};
-use crate::gui::widgets::{item_title, primary_button};
+use crate::gui::widgets::{item_title, primary_button, working};
 use crate::gui::worker::Task;
 use crate::messages::{printable_lines, with_extension, write_file};
 use crate::smime::{
@@ -31,10 +31,9 @@ struct Created {
     warnings: Vec<(String, Vec<String>)>,
 }
 
-/// Everything that a protected text depends on.
+/// Everything that a protected text depends on, apart from the text itself.
 #[derive(Default, PartialEq, Eq)]
 struct Question {
-    input: Subject,
     signer: Option<String>,
     recipients: Vec<String>,
     for_old_software: bool,
@@ -53,7 +52,7 @@ pub struct Create {
     replace: bool,
     work: Option<Task<Result<Created>>>,
     /// What the text is the answer to.
-    asked: Question,
+    asked: (Subject, Question),
     text: Option<String>,
     /// What the user should know about each chosen recipient.
     checks: BTreeMap<String, Task<Result<Vec<String>, String>>>,
@@ -135,7 +134,8 @@ impl Create {
         self.checks.clear();
     }
 
-    pub fn show(&mut self, ui: &mut Ui, certificates: &[Stored], shared: &mut Shared) {
+    /// Takes the result of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
         if let Some(created) = collect(&mut self.work, shared) {
             // The newest state counts.
             let newest = created.warnings.into_iter();
@@ -149,13 +149,16 @@ impl Create {
                 }
             }
         }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, certificates: &[Stored], shared: &mut Shared) {
         self.input.show(ui, "Text or file to protect", shared);
         let own: Vec<_> = certificates.iter().filter(|c| c.can_sign()).collect();
         self.signer
             .show_choice(ui, "Sign with", &own, Some("Do not sign"));
         let unlocked = self
             .signer
-            .show_passphrase(ui, "Passphrase of the signing key");
+            .show_passphrase(ui, "Password of the signing key");
         self.show_recipients(ui, certificates, shared);
         self.show_checks(ui, &shared.paths);
         let encrypts = !self.recipients.is_empty() || !self.other.is_empty();
@@ -179,15 +182,17 @@ impl Create {
         };
         let ready =
             (signs || encrypts) && unlocked && !self.input.is_empty() && self.work.is_none();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if primary_button(ui, action, ready) {
                 self.start(ui, shared);
             }
             if self.work.is_some() {
-                ui.spinner();
+                working(ui, "Creating the message");
             }
         });
-        if self.text.is_some() && self.asked != self.question() {
+        if self.text.is_some()
+            && !(self.input.is_about(&self.asked.0) && self.asked.1 == self.question())
+        {
             // The text would seem to be for the new recipients.
             self.text = None;
         }
@@ -235,7 +240,7 @@ impl Create {
             check.poll();
             match check {
                 Task::Running(_) => {
-                    ui.spinner();
+                    working(ui, "Checking the certificates");
                 }
                 Task::Done(Ok(warnings)) => warnings.iter().for_each(|text| warning(ui, text)),
                 Task::Done(Err(error)) => warning(ui, &printable_lines(error)),
@@ -258,7 +263,6 @@ impl Create {
 
     fn question(&self) -> Question {
         Question {
-            input: self.input.subject(),
             signer: self.signer.chosen.clone(),
             recipients: self.all_recipients(),
             for_old_software: self.for_old_software,
@@ -268,7 +272,7 @@ impl Create {
 
     fn start(&mut self, ui: &Ui, shared: &Shared) {
         self.text = None;
-        self.asked = self.question();
+        self.asked = (self.input.subject(), self.question());
         let passphrase = self.signer.take_passphrase();
         let job = Job {
             paths: shared.paths.clone(),
@@ -283,7 +287,7 @@ impl Create {
             as_mail: self.as_mail,
             replace: self.replace,
         };
-        self.work = Some(Task::spawn(ui.ctx(), move || job.run()));
+        self.work = Some(Task::action(ui.ctx(), move || job.run()));
     }
 }
 

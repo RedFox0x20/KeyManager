@@ -20,6 +20,7 @@ impl Window {
             .with_context_setup(crate::gui::theme::install_fonts)
             .build_ui_state(
                 |ui, pages: &mut Pages| {
+                    pages.collect();
                     pages.show(ui, Page::Smime);
                     pages.shared.notices.show(ui);
                 },
@@ -97,7 +98,7 @@ fn people(sandbox: &Sandbox, bits: u32) {
     }
     run(
         "req -x509 -new -key root.key -subj /CN=Root -days 90 -out root.pem -addext \
-         keyUsage=critical,keyCertSign",
+         keyUsage=critical,keyCertSign,cRLSign",
     );
     run(
         "req -x509 -new -key alice.key -subj /CN=alice -CA root.pem -CAkey root.key -days 9 \
@@ -201,4 +202,94 @@ fn authority_of_the_system_can_be_excluded_and_trusted_again() {
         (list.list().unwrap(), list.distrusted().unwrap()),
         (vec![], vec![])
     );
+}
+
+/// The page, with the authority of [`people`] and a message in a file that is chosen.
+/// The arguments go to `openssl cms -sign`.
+fn with_file(sandbox: &Sandbox, name: &str, arguments: &str) -> Window {
+    people(sandbox, 2048);
+    let root = Certificate::read_all(read(sandbox, "root.pem").as_bytes()).unwrap();
+    let list = authorities(&Paths::below(sandbox.path()));
+    list.add(&root[0]).unwrap();
+    let arguments = format!(
+        "cms -sign -binary -in letter -signer alice.pem -inkey alice.key -outform DER -out {name} \
+         {arguments}"
+    );
+    let arguments: Vec<_> = arguments.split_whitespace().collect();
+    sandbox.run_ok("openssl", &arguments, b"");
+    let mut window = Window::new(sandbox);
+    let file = sandbox.path().join(name);
+    window.0.state_mut().smime.open.choose(&file);
+    window.wait_for_check();
+    window
+}
+
+#[test]
+fn file_beside_a_message_with_other_contents_is_noticed() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let mut window = with_file(&sandbox, "letter.p7s", "-nodetach");
+    window.press("Check");
+    window.wait_for("Valid signature by alice.");
+    sandbox.write("letter", "Dear Eve\n");
+    window.press("Check");
+    window.wait_for("the message contains something else than the file letter");
+}
+
+#[test]
+fn contents_of_a_message_can_be_saved_and_cleared() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    // The name says nothing about another file.
+    let mut window = with_file(&sandbox, "message", "-nodetach");
+    window.press("Check");
+    window.wait_for("Contents of the message");
+    let target = sandbox.path().join("saved");
+    let field = |window: &Window, act: &dyn Fn(egui_kittest::Node<'_>)| {
+        let label = "Save the contents as";
+        act(window.0.get_by_role_and_label(Role::TextInput, label));
+    };
+    field(&window, &|node| node.focus());
+    window.0.run_steps(2);
+    field(&window, &|node| node.type_text(target.to_str().unwrap()));
+    window.0.run_steps(3);
+    window.press("Save");
+    window.wait_for("Saved ");
+    assert_eq!(read(&sandbox, "saved"), "Dear Bob\n");
+    window.press("Clear");
+    assert!(!window.shows("Contents of the message"));
+}
+
+#[test]
+fn revocation_list_in_a_file_counts() {
+    if !have_tools(&["openssl"]) {
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let mut window = with_file(&sandbox, "message", "-nodetach");
+    window.press("Check");
+    window.wait_for("Valid signature by alice.");
+    // The authority revokes her certificate.
+    sandbox.write("index.txt", "");
+    sandbox.write("number", "01\n");
+    let settings = "[ca]\ndefault_ca=own\n[own]\ndatabase=index.txt\ncrlnumber=number\n\
+                    default_md=sha256\ndefault_crl_days=9\n";
+    sandbox.write("ca.conf", settings);
+    for arguments in ["-revoke alice.pem", "-gencrl -out list.pem"] {
+        let arguments = format!("ca -config ca.conf -cert root.pem -keyfile root.key {arguments}");
+        let arguments: Vec<_> = arguments.split_whitespace().collect();
+        sandbox.run_ok("openssl", &arguments, b"");
+    }
+    window.press("More to check with");
+    let list = sandbox.path().join("list.pem").display().to_string();
+    window.0.state_mut().smime.open.set_list(&list);
+    window.0.run_steps(3);
+    // The result was about a check without the list.
+    assert!(!window.shows("Valid signature by alice."));
+    window.press("Check");
+    window.wait_for("NOT VALID");
 }

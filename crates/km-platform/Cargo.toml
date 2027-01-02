@@ -1,6 +1,6 @@
 [package]
 name = "km-platform"
-description = "Operating system differences: private files, paths and external programs (part of Key Manager)"
+description = "Private files, paths, terminals, web requests and external programs on each operating system (part of Key Manager)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -22,7 +22,12 @@ ureq.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
+signal-hook.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+ctrlc.workspace = true
+windows-permissions.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { workspace = true, features = ["pty"] }

@@ -6,42 +6,21 @@
 use crate::authorized_keys::{end_of_options, is_authority};
 use crate::login::Login;
 use crate::session::{SessionError, is_complete};
-use crate::store::{KeyEntry, strength};
+use crate::store::{KeyEntry, check_new_name, strength};
 use km_core::algorithm::SshAlgorithm;
+use km_platform::command::Script;
 use km_platform::fs::{Existing, WriteError, create_private_dir, write_private};
+use secrecy::{ExposeSecret, SecretString};
 use ssh_key::{HashAlg, PublicKey};
 use std::io;
 use std::path::Path;
+use zeroize::Zeroizing;
 
-/// Prints the public key of the account, and creates a key if there is none.
-///
-/// The first line of standard input is the file name for a new key, and the
-/// second one has the options for `ssh-keygen`. The third one has the keys of this
-/// computer, in Base64 and with spaces between them. A copy of one of them on the
-/// host does not count, so that each direction has a key of its own. Only names that OpenSSH tries by
-/// itself count, so that the host needs no configuration.
-///
-/// OpenSSH 10.4 and 10.5 create post-quantum keys in an experimental format, which
-/// nobody else reads. Such a key is neither created nor offered.
-///
-/// Contains no single quotes, because the remote shell gets it as `sh -c '…'`.
-const OFFER_KEY: &str = "umask 077; read -r name && read -r options && read -r ours || exit 4; \
-    d=~/.ssh; mkdir -p \"$d\" || exit 5; \
-    is_own() { for o in $ours; do \
-    if grep -qF -- \"$o\" \"$1\"; then return 1; fi; done; return 0; }; \
-    search() { for k in \"$name\" id_mldsa44_ed25519 id_ed25519 id_ecdsa id_rsa; do \
-    if [ -f \"$d/$k\" ] && [ -f \"$d/$k.pub\" ] && \
-    ! grep -q \"^ssh-mldsa44-ed25519@\" \"$d/$k.pub\" && \
-    is_own \"$d/$k.pub\"; then f=\"$d/$k.pub\"; return 0; fi; \
-    done; return 1; }; \
-    knows() { case \"$1\" in \
-    *mldsa44*) ssh -Q key 2> /dev/null | grep -qx ssh-mldsa44-ed25519;; esac; }; \
-    make() { knows \"$2\" && ssh-keygen -q -N \"\" -f \"$d/$1\" $2 < /dev/null >&2; }; \
-    state=found; if ! search; then state=created; \
-    make \"$name\" \"$options\" || make id_ed25519 \"-t ed25519\" || \
-    make id_ecdsa \"-t ecdsa\" || exit 5; \
-    search || exit 5; fi; \
-    echo keymanager-$state; cat \"$f\" || exit 5; echo; echo keymanager-end";
+/// Prints the public key of the account, and creates a key if that is wanted.
+/// [`request`] makes its input.
+const OFFER_KEY: Script = km_platform::script!("offer-key.sh");
+/// The exit code if another file has the name that the user chose.
+const TAKEN: i32 = 6;
 
 /// The usual file name of a key, and the options with which `ssh-keygen` makes it.
 const fn recipe(algorithm: SshAlgorithm) -> (&'static str, &'static str) {
@@ -54,34 +33,98 @@ const fn recipe(algorithm: SshAlgorithm) -> (&'static str, &'static str) {
     }
 }
 
+/// Name of the file that a new key on a host gets, unless the user chooses one.
+#[must_use]
+pub const fn usual_name(algorithm: SshAlgorithm) -> &'static str {
+    recipe(algorithm).0
+}
+
+/// What kind of key the host shall have.
+#[derive(Debug, Clone, Copy)]
+pub struct Wanted<'a> {
+    /// The file name in `~/.ssh` that the user chose. Without one, any key counts
+    /// that OpenSSH tries by itself.
+    pub name: Option<&'a str>,
+    /// How a new key is made. If the host does not know that, Ed25519 is used.
+    pub algorithm: SshAlgorithm,
+    /// The keys of this computer. A copy of one of them is not a key of the host.
+    pub our_keys: &'a [KeyEntry],
+}
+
+/// What [`OFFER_KEY`] does if there is no key.
+#[derive(Clone, Copy)]
+enum Mode<'a> {
+    Find,
+    Make(Option<&'a SecretString>),
+}
+
 /// What [`OFFER_KEY`] reads.
-fn request(name: &str, options: &str, our_keys: &[KeyEntry]) -> String {
+fn request(wanted: &Wanted<'_>, mode: Mode<'_>) -> Result<Zeroizing<String>, SessionError> {
+    let (usual, options) = recipe(wanted.algorithm);
+    if let Some(name) = wanted.name {
+        check_new_name(name).map_err(|error| SessionError::HostKey(error.to_string()))?;
+    }
+    let (word, passphrase) = match mode {
+        Mode::Find => ("find", ""),
+        Mode::Make(passphrase) => ("make", passphrase.map_or("", ExposeSecret::expose_secret)),
+    };
+    if passphrase.contains(['\n', '\r', '\0']) {
+        let reason = "the password must be a single line";
+        return Err(SessionError::HostKey(reason.to_owned()));
+    }
     // The comment can be another one on the host.
     let data = |key: &KeyEntry| key.public_key.split(' ').nth(1).map(str::to_owned);
-    let ours: Vec<_> = our_keys.iter().filter_map(data).collect();
-    format!("{name}\n{options}\n{}\n", ours.join(" "))
+    let ours: Vec<_> = wanted.our_keys.iter().filter_map(data).collect();
+    let name = wanted.name.unwrap_or(usual);
+    let names = if wanted.name.is_some() {
+        "exact"
+    } else {
+        "usual"
+    };
+    let start = format!("{word}\n{name}\n{options}\n{names}\n{}\n", ours.join(" "));
+    // Growing the text would leave copies of the passphrase behind.
+    let mut text = Zeroizing::new(String::with_capacity(start.len() + passphrase.len() + 1));
+    for part in [&start, passphrase, "\n"] {
+        text.push_str(part);
+    }
+    Ok(text)
 }
 
 /// The key with which the account on a host logs in elsewhere.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostKey {
+    /// Name of its file in `~/.ssh` on the host.
+    pub name: String,
     /// The public key as one line, safe to put into a list of keys.
     pub public_key: String,
     /// SHA-256 fingerprint.
     pub fingerprint: String,
-    /// Whether it was created just now, without a passphrase.
-    pub is_new: bool,
 }
 
-/// Understands what [`OFFER_KEY`] printed. Greetings of the shell may precede it.
-fn parse(output: &str) -> Option<HostKey> {
+impl HostKey {
+    /// Whether OpenSSH on the host uses the key without being told.
+    #[must_use]
+    pub fn has_usual_name(&self) -> bool {
+        let mut all = SshAlgorithm::ALL.iter();
+        all.any(|algorithm| usual_name(*algorithm) == self.name)
+    }
+}
+
+/// Understands what [`OFFER_KEY`] printed. Greetings of the shell may precede it. The
+/// inner `None` means that the host has no key.
+// The two cases are an answer that is not understood, and one without a key.
+#[expect(clippy::option_option, reason = "both are needed, and only here")]
+fn parse(output: &str) -> Option<Option<HostKey>> {
     if !is_complete(output) {
         return None;
     }
-    let mut lines = output
-        .lines()
-        .skip_while(|line| !matches!(*line, "keymanager-found" | "keymanager-created"));
-    let is_new = lines.next()? == "keymanager-created";
+    let states = ["keymanager-none", "keymanager-found", "keymanager-created"];
+    let mut lines = output.lines().skip_while(|line| !states.contains(line));
+    if lines.next()? == "keymanager-none" {
+        return Some(None);
+    }
+    let name = lines.next()?.trim().to_owned();
+    check_new_name(&name).ok()?;
     // Fails for a line that starts with options, such as `command=`.
     let mut key = PublicKey::from_openssh(lines.next()?.trim()).ok()?;
     // Leaves out certificates and whatever else we do not know.
@@ -89,52 +132,80 @@ fn parse(output: &str) -> Option<HostKey> {
     let comment = key.comment().to_string();
     let comment: String = comment.chars().filter(|c| !c.is_control()).collect();
     key.set_comment(comment.trim());
-    Some(HostKey {
+    Some(Some(HostKey {
+        name,
         public_key: key.to_openssh().ok()?.trim().to_owned(),
         fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
-        is_new,
-    })
+    }))
 }
 
 impl Login {
-    /// Finds the key of the account on the host. If it has none, one is created
-    /// there, with Ed25519 if the host does not know the algorithm. A copy of one
-    /// of `our_keys`, those of this computer, is not a key of the host.
+    /// Finds the key of the account on the host, if it has one. Nothing is created.
     ///
     /// # Errors
-    /// Fails when the host has no key and cannot create one, or sends something
-    /// else than a public key.
-    pub fn offered_key(
+    /// Fails when another file has the name, or the host sends something else than a
+    /// public key.
+    pub fn find_key(&self, wanted: &Wanted<'_>) -> Result<Option<HostKey>, SessionError> {
+        self.offer(wanted, Mode::Find)
+    }
+
+    /// Creates a key for the account on the host, or finds the one that is there by
+    /// now. The private key never leaves the host.
+    ///
+    /// # Errors
+    /// Fails when another file has the name, or the host cannot create a key or sends
+    /// something else than a public key.
+    pub fn create_key(
         &self,
-        algorithm: SshAlgorithm,
-        our_keys: &[KeyEntry],
+        wanted: &Wanted<'_>,
+        passphrase: Option<&SecretString>,
     ) -> Result<HostKey, SessionError> {
-        let (name, options) = recipe(algorithm);
-        let result = self.run(OFFER_KEY, &request(name, options, our_keys))?;
-        if result.code != Some(0) {
-            return Err(SessionError::HostKey(result.messages));
+        self.offer(wanted, Mode::Make(passphrase))?
+            .ok_or_else(|| SessionError::HostKey("the server created no key".to_owned()))
+    }
+
+    fn offer(&self, wanted: &Wanted<'_>, mode: Mode<'_>) -> Result<Option<HostKey>, SessionError> {
+        let result = self.run(OFFER_KEY, &request(wanted, mode)?)?;
+        match result.code {
+            Some(0) => parse(&result.output).ok_or_else(|| {
+                SessionError::HostKey("the server did not answer with a public key".to_owned())
+            }),
+            Some(TAKEN) => Err(SessionError::Taken(
+                wanted.name.unwrap_or_default().to_owned(),
+            )),
+            _ => Err(SessionError::HostKey(result.messages)),
         }
-        parse(&result.output).ok_or_else(|| {
-            SessionError::HostKey("the server did not answer with a public key".to_owned())
-        })
     }
 }
 
 /// Whether a line of a list of keys lets this key log in, with or without
 /// options. An authority signs certificates, but cannot log in itself.
 pub(crate) fn has_key(line: &str, key: &PublicKey) -> bool {
+    options_for(line, key).is_some_and(|options| !is_authority(options))
+}
+
+/// The options in front of this key, or `None` if the line is about something
+/// else. Without options, the text is empty.
+///
+/// Like OpenSSH, this allows any number of spaces and tabs between the parts.
+pub(crate) fn options_for<'a>(line: &'a str, key: &PublicKey) -> Option<&'a str> {
     let line = line.trim();
     if line.starts_with('#') {
-        return false;
+        return None;
     }
     let is_key = |text: &str| {
-        PublicKey::from_openssh(text.trim()).is_ok_and(|found| found.key_data() == key.key_data())
+        let mut words = text.split_whitespace();
+        let (Some(kind), Some(data)) = (words.next(), words.next()) else {
+            return false;
+        };
+        PublicKey::from_openssh(&format!("{kind} {data}"))
+            .is_ok_and(|found| found.key_data() == key.key_data())
     };
-    is_key(line)
-        || end_of_options(line).is_some_and(|end| {
-            let (options, rest) = line.split_at(end);
-            !is_authority(options) && is_key(rest)
-        })
+    if is_key(line) {
+        return Some("");
+    }
+    let (options, rest) = line.split_at(end_of_options(line)?);
+    is_key(rest).then_some(options)
 }
 
 /// Adds a public key to a list of authorized keys on this computer. Returns
@@ -187,15 +258,15 @@ mod tests {
     }
 
     fn answer(line: &str) -> String {
-        format!("Welcome\nkeymanager-found\n{line}\n\nkeymanager-end\n")
+        format!("Welcome\nkeymanager-found\nid_x\n{line}\n\nkeymanager-end\n")
     }
 
     #[test]
     fn key_is_found_after_greetings() {
         let line = public_key("me@server");
-        let key = parse(&answer(&line)).unwrap();
-        assert_eq!(key.public_key, line);
-        assert!(!key.is_new);
+        let key = parse(&answer(&line)).unwrap().unwrap();
+        assert_eq!((key.name.as_str(), &key.public_key), ("id_x", &line));
+        assert_eq!(parse("Hi\nkeymanager-none\nkeymanager-end\n"), Some(None));
     }
 
     #[test]
@@ -210,12 +281,14 @@ mod tests {
         ] {
             assert_eq!(parse(&answer(text)), None, "{text}");
         }
-        assert_eq!(parse(&format!("keymanager-found\n{line}\n")), None);
+        assert_eq!(parse(&format!("keymanager-found\nid_x\n{line}\n")), None);
     }
 
     #[test]
     fn control_characters_do_not_get_into_the_list() {
-        let key = parse(&answer(&public_key("me\u{1b}[2J\rx"))).unwrap();
+        let key = parse(&answer(&public_key("me\u{1b}[2J\rx")))
+            .unwrap()
+            .unwrap();
         assert!(!key.public_key.chars().any(char::is_control));
     }
 
@@ -245,6 +318,21 @@ mod tests {
         // A line that is switched off does not count.
         std::fs::write(&list, format!("# {key}\n")).unwrap();
         assert!(authorize(&list, &key).unwrap());
+    }
+
+    #[test]
+    fn key_is_found_whatever_the_space_between_its_parts() {
+        let text = public_key("a");
+        let key = PublicKey::from_openssh(&text).unwrap();
+        for space in [" ", "  ", "\t", " \t "] {
+            let line = text.replace(' ', space);
+            for options in ["", "no-pty", "command=\"echo a  b\",no-pty"] {
+                let line = format!("{space}{options}{space}{line}{space}");
+                assert!(has_key(&line, &key), "{line:?}");
+            }
+            assert!(!has_key(&format!("cert-authority{space}{line}"), &key));
+            assert!(!has_key(&format!("#{space}{line}"), &key));
+        }
     }
 
     #[test]
@@ -279,28 +367,64 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn run(home: &Path, input: &str) -> Option<HostKey> {
-        run_with(&std::env::var_os("PATH").unwrap(), home, input)
+    fn usual(algorithm: SshAlgorithm, our_keys: &[KeyEntry]) -> Wanted<'_> {
+        Wanted {
+            name: None,
+            algorithm,
+            our_keys,
+        }
     }
 
     #[cfg(unix)]
-    fn run_with(path: &std::ffi::OsStr, home: &Path, input: &str) -> Option<HostKey> {
+    fn exact(name: &str) -> Wanted<'_> {
+        Wanted {
+            name: Some(name),
+            ..usual(SshAlgorithm::Ed25519, &[])
+        }
+    }
+
+    /// Runs the script in this home. Returns the exit code and the key.
+    #[cfg(unix)]
+    fn script(
+        path: Option<&std::ffi::OsStr>,
+        home: &Path,
+        wanted: &Wanted<'_>,
+        mode: Mode<'_>,
+    ) -> (Option<i32>, Option<HostKey>) {
         use std::{io::Write as _, process::Stdio};
-        assert!(!OFFER_KEY.contains('\''));
+        let usual = std::env::var_os("PATH").unwrap();
         let mut child = std::process::Command::new("sh")
-            .args(["-c", OFFER_KEY])
+            .args(["-c", OFFER_KEY.text])
             .env("HOME", home)
-            .env("PATH", path)
+            .env("PATH", path.unwrap_or(&usual))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
         let mut stdin = child.stdin.take().unwrap();
+        let input = request(wanted, mode).unwrap();
         stdin.write_all(input.as_bytes()).unwrap();
         drop(stdin);
         let output = child.wait_with_output().unwrap();
-        parse(&String::from_utf8(output.stdout).unwrap())
+        // Whatever it needed for the passphrase is gone.
+        let mut left = std::fs::read_dir(home.join(".ssh")).unwrap();
+        assert!(left.all(|file| {
+            let name = file.unwrap().file_name();
+            !name.to_string_lossy().starts_with(".km-")
+        }));
+        let text = String::from_utf8(output.stdout).unwrap();
+        (output.status.code(), parse(&text).flatten())
+    }
+
+    #[cfg(unix)]
+    fn find(home: &Path, wanted: &Wanted<'_>) -> Option<HostKey> {
+        script(None, home, wanted, Mode::Find).1
+    }
+
+    #[cfg(unix)]
+    fn make(home: &Path, wanted: &Wanted<'_>) -> Option<HostKey> {
+        script(None, home, wanted, Mode::Make(None)).1
     }
 
     #[cfg(unix)]
@@ -311,16 +435,140 @@ mod tests {
         }
         for algorithm in SshAlgorithm::ALL {
             let home = tempfile::tempdir().unwrap();
-            let (name, options) = recipe(*algorithm);
-            let input = request(name, options, &[]);
-            let first = run(home.path(), &input).unwrap();
-            assert!(first.is_new);
-            assert!(home.path().join(".ssh").join(name).exists());
+            let wanted = usual(*algorithm, &[]);
+            assert_eq!(find(home.path(), &wanted), None);
+            assert!(
+                !home
+                    .path()
+                    .join(".ssh")
+                    .join(usual_name(*algorithm))
+                    .exists()
+            );
+            let first = make(home.path(), &wanted).unwrap();
+            assert_eq!(first.name, usual_name(*algorithm));
+            assert!(home.path().join(".ssh").join(&first.name).exists());
             // Another choice does not lead to a second key.
-            let again = run(home.path(), "id_new\n-t ed25519\n\n").unwrap();
-            assert!(!again.is_new);
-            assert_eq!(again.public_key, first.public_key);
+            let other = usual(SshAlgorithm::Ed25519, &[]);
+            assert_eq!(find(home.path(), &other).as_ref(), Some(&first));
+            assert_eq!(make(home.path(), &other), Some(first));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_gets_the_name_that_the_user_chose() {
+        if !km_testkit::have_tools(&["ssh-keygen"]) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let first = make(home.path(), &usual(SshAlgorithm::Ed25519, &[])).unwrap();
+        // The key with a usual name does not count, and stays.
+        assert_eq!(find(home.path(), &exact("my key")), None);
+        let key = make(home.path(), &exact("my key")).unwrap();
+        assert_eq!(key.name, "my key");
+        assert_ne!(key.fingerprint, first.fingerprint);
+        assert_eq!(find(home.path(), &exact("my key")), Some(key));
+        // The algorithm can be unknown there, but the name stays.
+        let future = Wanted {
+            algorithm: SshAlgorithm::MlDsa44Ed25519,
+            ..exact("future")
+        };
+        let programs = tempfile::tempdir().unwrap();
+        km_testkit::write_fake_tool(&programs.path().join("ssh"), "ssh-ed25519");
+        let path = before_others(programs.path());
+        let (_, key) = script(Some(&path), home.path(), &future, Mode::Make(None));
+        let key = key.unwrap();
+        assert_eq!(key.name, "future");
+        assert!(key.public_key.starts_with("ssh-ed25519 "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn other_files_are_never_replaced() {
+        if !km_testkit::have_tools(&["ssh-keygen"]) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join(".ssh");
+        std::fs::create_dir(&folder).unwrap();
+        for (name, file) in [("notes", "notes"), ("half", "half.pub")] {
+            std::fs::write(folder.join(file), "mine").unwrap();
+            for mode in [Mode::Find, Mode::Make(None)] {
+                let result = script(None, home.path(), &exact(name), mode);
+                assert_eq!(result, (Some(TAKEN), None), "{name}");
+            }
+            assert_eq!(std::fs::read_to_string(folder.join(file)).unwrap(), "mine");
+        }
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_key_gets_the_passphrase() {
+        if !km_testkit::have_tools(&["ssh-keygen"]) {
+            return;
+        }
+        // All of them mean something to a shell or to `printf`.
+        for text in ["correct horse", " a\\n%s\"b'$HOME`id` ", "-x-é-x-"] {
+            let home = tempfile::tempdir().unwrap();
+            let passphrase = SecretString::from(text);
+            let mode = Mode::Make(Some(&passphrase));
+            let (_, key) = script(None, home.path(), &exact("own"), mode);
+            let key = key.unwrap();
+            let private = std::fs::read(home.path().join(".ssh/own")).unwrap();
+            assert!(crate::key::unlock(&private, None).is_err(), "{text}");
+            let opened = crate::key::unlock(&private, Some(&passphrase)).unwrap();
+            let fingerprint = opened.fingerprint(HashAlg::Sha256).to_string();
+            assert_eq!(fingerprint, key.fingerprint, "{text}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_without_the_wanted_passphrase_does_not_stay() {
+        if !km_testkit::have_tools(&["ssh-keygen"]) {
+            return;
+        }
+        // An ssh-keygen that asks nobody.
+        let real = km_testkit::find_tool("ssh-keygen").unwrap();
+        let programs = tempfile::tempdir().unwrap();
+        let fake = programs.path().join("ssh-keygen");
+        let text = format!(
+            "#!/bin/sh\ncase \"$*\" in *-y*) exec \"{0}\" \"$@\";; esac\nexec \"{0}\" -N '' \"$@\"\n",
+            real.display()
+        );
+        std::fs::write(&fake, text).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(&fake, mode).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let passphrase = SecretString::from("correct horse");
+        let path = before_others(programs.path());
+        let mode = Mode::Make(Some(&passphrase));
+        let result = script(Some(&path), home.path(), &exact("own"), mode);
+        assert_eq!(result, (Some(5), None));
+        assert!(!home.path().join(".ssh/own").exists());
+    }
+
+    #[test]
+    fn nothing_but_one_line_gets_into_the_request() {
+        let wanted = |name| Wanted {
+            name,
+            algorithm: SshAlgorithm::Ed25519,
+            our_keys: &[],
+        };
+        for name in ["../x", "a\nb", "", "a\"b", "$x"] {
+            assert!(request(&wanted(Some(name)), Mode::Find).is_err(), "{name}");
+        }
+        let passphrase = SecretString::from("a\nb");
+        assert!(request(&wanted(None), Mode::Make(Some(&passphrase))).is_err());
+    }
+
+    /// A search path that starts with this folder.
+    #[cfg(unix)]
+    fn before_others(folder: &Path) -> std::ffi::OsString {
+        let usual = std::env::var_os("PATH").unwrap();
+        let path = std::iter::once(folder.to_owned()).chain(std::env::split_paths(&usual));
+        std::env::join_paths(path).unwrap()
     }
 
     #[cfg(unix)]
@@ -333,14 +581,13 @@ mod tests {
         let programs = tempfile::tempdir().unwrap();
         let list = "ssh-ed25519\nssh-mldsa44-ed25519@openssh.com";
         km_testkit::write_fake_tool(&programs.path().join("ssh"), list);
-        let usual = std::env::var_os("PATH").unwrap();
-        let path = std::iter::once(programs.path().to_owned()).chain(std::env::split_paths(&usual));
-        let path = std::env::join_paths(path).unwrap();
-        let (name, options) = recipe(SshAlgorithm::MlDsa44Ed25519);
-        let input = request(name, options, &[]);
+        let path = before_others(programs.path());
+        let wanted = usual(SshAlgorithm::MlDsa44Ed25519, &[]);
+        let name = usual_name(wanted.algorithm);
+        let make = |home: &Path| script(Some(&path), home, &wanted, Mode::Make(None)).1;
 
         let home = tempfile::tempdir().unwrap();
-        let key = run_with(&path, home.path(), &input).unwrap();
+        let key = make(home.path()).unwrap();
         assert!(key.public_key.starts_with("ssh-ed25519 "));
         assert!(!home.path().join(".ssh").join(name).exists());
 
@@ -351,8 +598,8 @@ mod tests {
         let experiment = "ssh-mldsa44-ed25519@openssh.com AAAA me\n";
         std::fs::write(folder.join(name), "secret").unwrap();
         std::fs::write(folder.join(format!("{name}.pub")), experiment).unwrap();
-        let key = run_with(&path, home.path(), &input).unwrap();
-        assert!(key.is_new && key.public_key.starts_with("ssh-ed25519 "));
+        let key = make(home.path()).unwrap();
+        assert!(key.public_key.starts_with("ssh-ed25519 "));
         assert_eq!(
             std::fs::read_to_string(folder.join(name)).unwrap(),
             "secret"
@@ -373,28 +620,22 @@ mod tests {
             store.get(name).unwrap()
         };
         let ours = [create("id_ed25519"), create("another")];
-        let input = request("id_ed25519", "-t ed25519", &ours);
-        let first = run(home.path(), &input).unwrap();
-        assert!(first.is_new);
+        let wanted = usual(SshAlgorithm::Ed25519, &ours);
+        assert_eq!(find(home.path(), &wanted), None);
+        let first = make(home.path(), &wanted).unwrap();
         assert!(ours.iter().all(|key| key.fingerprint != first.fingerprint));
         // The copy is still there, and the new key is found the next time.
         assert_eq!(
             store.get("id_ed25519").unwrap().fingerprint,
             ours[0].fingerprint
         );
-        let again = run(home.path(), &input).unwrap();
-        assert!(!again.is_new);
-        assert_eq!(again.fingerprint, first.fingerprint);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn script_uses_ed25519_where_the_algorithm_is_unknown() {
-        if !km_testkit::have_tools(&["ssh-keygen"]) {
-            return;
-        }
-        let home = tempfile::tempdir().unwrap();
-        let key = run(home.path(), "id_future\n-t future\n\n").unwrap();
-        assert!(key.public_key.starts_with("ssh-ed25519 "));
+        assert_eq!(find(home.path(), &wanted), Some(first));
+        // Nor is it one under the name that the user chose.
+        let wanted = Wanted {
+            name: Some("another"),
+            ..wanted
+        };
+        let result = script(None, home.path(), &wanted, Mode::Make(None));
+        assert_eq!(result, (Some(TAKEN), None));
     }
 }

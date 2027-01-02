@@ -1,7 +1,7 @@
 //! SSH certificates: authorities, issuing, revoking and inspecting.
 
 use super::parts::{Input, Source, Subject, danger_button, output_box};
-use super::{Page, Shared, finish_work};
+use super::{Page, Shared};
 use crate::activity::record;
 use crate::cli::ssh_ca::{
     Order, describe_damaged, details, end, find_key, look_up, setup_steps, state, usual_id,
@@ -9,19 +9,21 @@ use crate::cli::ssh_ca::{
 };
 use crate::gui::browser::{Badge, Browser, Entry, Group, Place, card_actions, view_switch};
 use crate::gui::commands::{Intent, Request as Started};
+use crate::gui::dialogs::{Action, Dialogs};
+use crate::gui::facts::{facts, facts_in_columns};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    Action, NewPassphrase, SecretInput, algorithm_label, algorithm_warning, buttons, callout, card,
-    columns, description, dialog as dialog_window, field_width, item_title, labelled, loaded,
-    page_header, primary_button, search_field, section_gap, strength_badge, symbol_button,
-    text_field,
+    NewPassphrase, SecretInput, algorithm_badges, algorithm_label, algorithm_warning, buttons,
+    callout, card, columns, delete_buttons, description, field_width, form_dialog, item_title,
+    labelled, loaded, page_header, primary_button, search_field, section_gap, strength_badge,
+    symbol_button, text_field, working,
 };
-use crate::gui::worker::{Task, Work};
+use crate::gui::worker::Task;
 use crate::health::ends_soon;
 use crate::messages::printable;
 use crate::new_keys::{self, Choice};
 use crate::ssh_keys;
-use egui::{ComboBox, Grid, RichText, ScrollArea, Ui};
+use egui::{ComboBox, RichText, ScrollArea, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::SshAlgorithm;
 use km_platform::paths::Paths;
@@ -35,14 +37,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// An authority with everything that belongs to it.
-#[derive(Clone)]
 struct Loaded {
     authority: Authority,
     /// Or why they cannot be read, which does not affect the other authorities.
     issued: Result<IssuedList, String>,
 }
 
-#[derive(Clone)]
 struct State {
     authorities: Vec<Loaded>,
     /// Names of the user's own SSH keys.
@@ -205,7 +205,7 @@ impl IssueForm {
         request.check().map_err(|e| e.to_string())?;
         let locked = self.authority.key.private.is_encrypted();
         if locked && self.passphrase.is_empty() {
-            return Err("Enter the passphrase of the authority.".to_owned());
+            return Err("Enter the password of the authority.".to_owned());
         }
         Ok(Wish {
             own_key: self.own_key.clone(),
@@ -265,17 +265,22 @@ pub struct SshCa {
     lists: BTreeMap<String, Task<Result<PathBuf, String>>>,
     search: String,
     browser: Browser,
-    dialog: Option<Dialog>,
-    work: Option<Work>,
+    dialogs: Dialogs<Dialog>,
     /// The hosts to trust, for the lines that users need.
     hosts: String,
     /// Whether the dialog to inspect a certificate is there.
     is_inspecting: bool,
     input: Input,
     inspection: Option<(Subject, Task<Result<Inspected, String>>)>,
-    /// Public key to issue a certificate for, once the authorities are loaded.
-    /// Empty if none was chosen.
-    request: Option<PathBuf>,
+    /// Public key to issue a certificate for, once it and the authorities are loaded, or
+    /// why it cannot be read. Empty if none was chosen.
+    request: Option<Task<Result<String, String>>>,
+}
+
+fn read_public_key(file: &Path) -> Result<String, String> {
+    std::fs::read_to_string(file)
+        .map(|text| text.trim().to_owned())
+        .map_err(|error| format!("Cannot read {}: {error}", file.display()))
 }
 
 fn inspect(paths: &Paths, source: &Source) -> anyhow::Result<Inspected> {
@@ -298,19 +303,23 @@ impl SshCa {
         self.lists.clear();
     }
 
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        if self.dialogs.collect(&mut shared.notices) {
+            self.refresh();
+            // What was inspected may be revoked now.
+            self.inspection = None;
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
         page_header(
             ui,
             "SSH certificates",
             "Servers trust one authority instead of a list of keys.",
         );
-        if finish_work(&mut self.work, shared) {
-            self.refresh();
-            // What was inspected may be revoked now.
-            self.inspection = None;
-        }
         if let Some(request) = shared.take_request(Page::SshCa) {
-            self.start(request, shared);
+            self.start(ui, request, shared);
         }
         self.toolbar(ui, shared);
         self.authorities(ui, shared);
@@ -321,79 +330,103 @@ impl SshCa {
     fn toolbar(&mut self, ui: &mut Ui, shared: &mut Shared) {
         ui.horizontal_wrapped(|ui| {
             if primary_button(ui, format!("{}  New authority", icon::PLUS), true) {
-                self.dialog = Some(Dialog::create(shared));
+                self.dialogs.open(Dialog::create(shared));
             }
             let mut button = |symbol, label| ui.button(format!("{symbol}  {label}")).clicked();
             if button(icon::MAGNIFYING_GLASS, "Inspect") {
                 self.is_inspecting = true;
+                // The file may have changed since then.
+                self.inspection = None;
             }
             if button(icon::ARROWS_CLOCKWISE, "Refresh") {
                 self.refresh();
             }
             search_field(ui, &mut self.search);
             view_switch(ui, &mut shared.settings.lists.view);
-            if self.work.is_some() {
-                ui.spinner();
+            if self.dialogs.is_working() {
+                working(ui, "Working");
             }
         });
     }
 
     /// Does what was started elsewhere, or by dropping a file on the window.
-    fn start(&mut self, request: Started, shared: &Shared) {
+    fn start(&mut self, ui: &Ui, request: Started, shared: &Shared) {
         match request.intent {
-            Intent::NewSshAuthority => self.dialog = Some(Dialog::create(shared)),
+            Intent::NewSshAuthority => self.dialogs.open(Dialog::create(shared)),
             Intent::IssueSshCertificate => {
-                self.request = Some(request.file.unwrap_or_default());
+                self.request = Some(request.file.map_or_else(
+                    || Task::Done(Ok(String::new())),
+                    |file| Task::spawn(ui.ctx(), move || read_public_key(&file)),
+                ));
             }
             _ => {
                 if let Some(path) = &request.file {
                     self.input.choose(path);
                 }
+                // The file may have changed since it was inspected last.
+                self.inspection = None;
                 self.is_inspecting = true;
             }
         }
     }
 
     /// Asks for a certificate from the chosen authority, or else the first one.
-    fn issue(&mut self, public_key: &Path, state: &State, shared: &mut Shared) {
+    fn issue(&mut self, public_key: Result<String, String>, state: &State, shared: &mut Shared) {
         let mut all = state.authorities.iter().map(|loaded| &loaded.authority);
         let chosen = all
             .clone()
             .find(|a| self.browser.selected == Some(authority_id(&a.name)));
         let Some(authority) = chosen.or_else(|| all.next()) else {
             shared.notices.error("Create an authority first.");
-            self.dialog = Some(Dialog::create(shared));
+            self.dialogs.open(Dialog::create(shared));
             return;
         };
         let mut form = IssueForm::new(authority.clone(), Kind::User, &state.keys);
-        if !public_key.as_os_str().is_empty() {
-            match std::fs::read_to_string(public_key) {
-                Ok(text) => {
-                    text.trim().clone_into(&mut form.public_key);
-                    form.own_key = None;
-                }
-                Err(error) => {
-                    let text = format!("Cannot read {}: {error}", public_key.display());
-                    shared.notices.error(text);
-                }
+        match public_key {
+            Ok(text) if text.is_empty() => {}
+            Ok(text) => {
+                form.public_key = text;
+                form.own_key = None;
             }
+            Err(error) => shared.notices.error(error),
         }
-        self.dialog = Some(Dialog::Issue(Box::new(form)));
+        self.dialogs.open(Dialog::Issue(Box::new(form)));
     }
 
     fn authorities(&mut self, ui: &mut Ui, shared: &mut Shared) {
-        let task = self.state.get_or_insert_with(|| {
+        // Taken out, so that the buttons can change the rest.
+        let mut task = self.state.take().unwrap_or_else(|| {
             let paths = shared.paths.clone();
             Task::spawn(ui.ctx(), move || {
                 load(&paths).map_err(|error| format!("{error:#}"))
             })
         });
-        let Some(state) = loaded(ui, task, "The authorities could not be read.").cloned() else {
-            return;
-        };
-        if let Some(public_key) = self.request.take() {
-            self.issue(&public_key, &state, shared);
+        if let Some(state) = loaded(ui, &mut task, "The authorities could not be read.") {
+            self.answer_request(state, shared);
+            self.list(ui, state, shared);
         }
+        self.state = Some(task);
+    }
+
+    /// Opens the form for a certificate if somebody asked for it, once the key is read.
+    fn answer_request(&mut self, state: &State, shared: &mut Shared) {
+        if let Some(request) = &mut self.request {
+            request.poll();
+        }
+        match self
+            .request
+            .take_if(|request| !matches!(request, Task::Running(_)))
+        {
+            Some(Task::Done(public_key)) => self.issue(public_key, state, shared),
+            Some(_) => {
+                let text = "The public key could not be read.".to_owned();
+                self.issue(Err(text), state, shared);
+            }
+            None => {}
+        }
+    }
+
+    fn list(&mut self, ui: &mut Ui, state: &State, shared: &mut Shared) {
         if state.authorities.is_empty() {
             card(ui, "No authority yet", |ui| {
                 ui.label(
@@ -403,7 +436,7 @@ impl SshCa {
             });
             return;
         }
-        let groups = groups(&state, &self.search.to_lowercase());
+        let groups = groups(state, &self.search.to_lowercase());
         if groups.iter().all(|group| group.entries.is_empty()) {
             description(ui, "No authority and no certificate matches the search.");
             return;
@@ -421,14 +454,29 @@ impl SshCa {
                             }
                             self.actions(ui, &loaded.authority, &state.keys);
                         }
+                        Place::Row => self.row(ui, loaded, &state.keys, shared),
                         Place::Details => self.details(ui, loaded, &state.keys, shared),
                     }
                     return;
                 }
                 let mut issued = loaded.certificates().iter();
-                if let Some(issued) = issued.find(|issued| id == issued_id(name, issued)) {
+                let prefix = issued_prefix(name);
+                let Some(text) = id.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if let Some(issued) = issued.find(|issued| issued.certificate.text == text) {
                     match place {
                         Place::Card => {
+                            card_actions(ui, |ui| {
+                                copy_button(ui, &issued.certificate, shared);
+                                self.revoke_button(ui, name, issued);
+                            });
+                        }
+                        Place::Row => {
+                            facts_in_columns(ui, details(&issued.certificate, Some(name)));
+                            if let Some(problem) = problem(&issued.certificate, issued.revoked) {
+                                callout(ui, problem.tone, &problem.explanation);
+                            }
                             card_actions(ui, |ui| {
                                 copy_button(ui, &issued.certificate, shared);
                                 self.revoke_button(ui, name, issued);
@@ -443,6 +491,26 @@ impl SshCa {
         self.browser = browser;
     }
 
+    /// Everything about an authority that its title and badges do not tell.
+    fn row(&mut self, ui: &mut Ui, loaded: &Loaded, keys: &[String], shared: &mut Shared) {
+        let key = &loaded.authority.key;
+        let certificates = count(loaded).unwrap_or_else(|| "None yet".to_owned());
+        let lines = [
+            ("Fingerprint", RichText::new(&key.fingerprint).monospace()),
+            ("Certificates", RichText::new(certificates)),
+        ];
+        facts(ui, lines);
+        records_problem(ui, loaded);
+        self.actions(ui, &loaded.authority, keys);
+        self.setup_section(ui, &loaded.authority, shared);
+    }
+
+    fn setup_section(&mut self, ui: &mut Ui, authority: &Authority, shared: &mut Shared) {
+        egui::CollapsingHeader::new("Set up servers and users")
+            .id_salt(("ssh-ca-setup", &authority.name))
+            .show(ui, |ui| self.setup(ui, authority, shared));
+    }
+
     fn details(&mut self, ui: &mut Ui, loaded: &Loaded, keys: &[String], shared: &mut Shared) {
         let authority = &loaded.authority;
         ui.horizontal_wrapped(|ui| {
@@ -453,30 +521,21 @@ impl SshCa {
         });
         ui.add(egui::Label::new(RichText::new(&authority.key.fingerprint).monospace()).wrap());
         if !authority.key.private.is_encrypted() {
-            let text = "The key has no passphrase. Anyone who copies the file can issue \
+            let text = "The key has no password. Anyone who copies the file can issue \
                         certificates.";
             callout(ui, Tone::Warning, text);
         }
         self.actions(ui, authority, keys);
         section_gap(ui);
         item_title(ui, "Issued certificates");
-        match &loaded.issued {
-            Ok(issued) => {
-                if let Some(problem) = describe_damaged(&issued.damaged) {
-                    callout(ui, Tone::Warning, &printable(&sentence(&problem)));
-                }
-                if let Some(text) = count(loaded) {
-                    ui.label(text);
-                } else if issued.damaged.is_empty() {
-                    ui.label("None yet.");
-                }
-            }
-            Err(error) => callout(ui, Tone::Error, &printable(error)),
+        records_problem(ui, loaded);
+        if let Some(text) = count(loaded) {
+            ui.label(text);
+        } else if matches!(&loaded.issued, Ok(issued) if issued.damaged.is_empty()) {
+            ui.label("None yet.");
         }
         section_gap(ui);
-        egui::CollapsingHeader::new("Set up servers and users")
-            .id_salt(("ssh-ca-setup", &authority.name))
-            .show(ui, |ui| self.setup(ui, authority, shared));
+        self.setup_section(ui, authority, shared);
     }
 
     fn actions(&mut self, ui: &mut Ui, authority: &Authority, keys: &[String]) {
@@ -488,12 +547,12 @@ impl SshCa {
             for (kind, symbol, text) in kinds {
                 if ui.button(format!("{symbol}  {text}")).clicked() {
                     let form = IssueForm::new(authority.clone(), kind, keys);
-                    self.dialog = Some(Dialog::Issue(Box::new(form)));
+                    self.dialogs.open(Dialog::Issue(Box::new(form)));
                 }
             }
-            let button = symbol_button(ui, true, icon::PASSWORD, "Change passphrase");
+            let button = symbol_button(ui, true, icon::PASSWORD, "Change password");
             if button.clicked() {
-                self.dialog = Some(Dialog::Passphrase {
+                self.dialogs.open(Dialog::Passphrase {
                     authority: Box::new(authority.clone()),
                     old: SecretInput::default(),
                     new: NewPassphrase::default(),
@@ -506,7 +565,8 @@ impl SshCa {
         if is_useful(&issued.certificate, issued.revoked)
             && danger_button(ui, format!("{}  Revoke", icon::PROHIBIT)).clicked()
         {
-            self.dialog = Some(revocation(authority, &issued.certificate));
+            self.dialogs
+                .open(revocation(authority, &issued.certificate));
         }
     }
 
@@ -536,7 +596,8 @@ impl SshCa {
     fn revocation_list(&mut self, ui: &mut Ui, authority: &str, shared: &Shared) {
         let task = self.lists.entry(authority.to_owned()).or_insert_with(|| {
             let (paths, name) = (shared.paths.clone(), authority.to_owned());
-            Task::spawn(ui.ctx(), move || {
+            // It may write the file.
+            Task::action(ui.ctx(), move || {
                 Authorities::new(paths.ssh_authorities())
                     .revocation_list(&name)
                     .map_err(|error| error.to_string())
@@ -545,7 +606,7 @@ impl SshCa {
         task.poll();
         match task {
             Task::Running(_) => {
-                ui.spinner();
+                working(ui, "Making the list");
             }
             Task::Failed => {
                 callout(ui, Tone::Error, "The revocation list could not be made.");
@@ -587,7 +648,7 @@ impl SshCa {
             return;
         }
         let width = (ui.ctx().content_rect().width() - 60.0).min(620.0);
-        let (dismissed, is_closed) = dialog_window(ui.ctx(), "inspect-ssh-dialog", width, |ui| {
+        let (dismissed, is_closed) = form_dialog(ui.ctx(), "inspect-ssh-dialog", width, |ui| {
             ui.heading("Inspect certificate");
             self.inspect(ui, shared);
             ui.add_space(8.0);
@@ -620,7 +681,7 @@ impl SshCa {
         task.poll();
         match task {
             Task::Running(_) => {
-                ui.spinner();
+                working(ui, "Reading the certificate");
             }
             Task::Failed => {
                 callout(ui, Tone::Error, "The certificate could not be read.");
@@ -634,23 +695,23 @@ impl SshCa {
                     && is_useful(&found.certificate, found.revoked)
                     && ui.button(format!("{}  Revoke", icon::PROHIBIT)).clicked()
                 {
-                    self.dialog = Some(revocation(authority, &found.certificate));
+                    self.dialogs.open(revocation(authority, &found.certificate));
                 }
             }
         }
     }
 
     fn dialog(&mut self, ui: &Ui, shared: &Shared) {
-        let Some(dialog) = &mut self.dialog else {
-            return;
-        };
         let paths = &shared.paths;
         let keys = match &self.state {
             Some(Task::Done(Ok(state))) => &state.keys[..],
             _ => &[],
         };
-        let (dismissed, action) =
-            dialog_window(ui.ctx(), "ssh-ca-dialog", 460.0, |ui| match dialog {
+        self.dialogs.show(
+            ui.ctx(),
+            "ssh-ca-dialog",
+            460.0,
+            |ui, dialog| match dialog {
                 Dialog::Create {
                     name,
                     algorithm,
@@ -668,16 +729,8 @@ impl SshCa {
                     certificate,
                     whole_key,
                 } => revoke(ui, authority, certificate, whole_key, paths),
-            });
-        match action {
-            Action::Run(work) => {
-                self.work = Some(work);
-                self.dialog = None;
-            }
-            Action::Close => self.dialog = None,
-            Action::None if dismissed => self.dialog = None,
-            Action::None => {}
-        }
+            },
+        );
     }
 }
 
@@ -707,24 +760,25 @@ fn show_certificate(ui: &mut Ui, found: &Inspected) {
 const WRONG_SIGNATURE: &str = "WRONG signature. The certificate was changed.";
 
 fn show_details(ui: &mut Ui, certificate: &Certificate, authority: Option<&str>) {
-    let gap = ui.spacing().item_spacing.x;
-    Grid::new("ssh-certificate")
-        .num_columns(2)
-        .min_row_height(20.0)
-        .spacing([gap, 6.0])
-        .show(ui, |ui| {
-            for (name, value) in details(certificate, authority) {
-                ui.label(RichText::new(name).weak());
-                ui.add(egui::Label::new(value).wrap());
-                ui.end_row();
-            }
-        });
+    facts(ui, details(certificate, authority));
 }
 
 fn copy_button(ui: &mut Ui, certificate: &Certificate, shared: &mut Shared) {
     if ui.button(format!("{}  Copy", icon::COPY)).clicked() {
         ui.ctx().copy_text(certificate.text.clone());
         shared.notices.success("Certificate copied.");
+    }
+}
+
+/// Says if the records of what an authority issued cannot be read.
+fn records_problem(ui: &mut Ui, loaded: &Loaded) {
+    match &loaded.issued {
+        Ok(issued) => {
+            if let Some(problem) = describe_damaged(&issued.damaged) {
+                callout(ui, Tone::Warning, &printable(&sentence(&problem)));
+            }
+        }
+        Err(error) => callout(ui, Tone::Error, &printable(error)),
     }
 }
 
@@ -755,7 +809,11 @@ fn authority_id(name: &str) -> String {
 
 /// Numbers can repeat, so the certificate itself tells it apart.
 fn issued_id(authority: &str, issued: &Issued) -> String {
-    format!("issued by {authority}: {}", issued.certificate.text)
+    format!("{}{}", issued_prefix(authority), issued.certificate.text)
+}
+
+fn issued_prefix(authority: &str) -> String {
+    format!("issued by {authority}: ")
 }
 
 /// The authorities that match a search, and what each one issued.
@@ -799,7 +857,7 @@ fn authority_entry(loaded: &Loaded) -> Entry {
         .collect();
     if !authority.key.private.is_encrypted() {
         let why = "Anyone who copies the file can issue certificates";
-        badges.push(Badge::new(Tone::Warning, "No passphrase", why));
+        badges.push(Badge::new(Tone::Warning, "No password", why));
     }
     let damaged = match &loaded.issued {
         Ok(issued) => describe_damaged(&issued.damaged),
@@ -814,7 +872,6 @@ fn authority_entry(loaded: &Loaded) -> Entry {
         title: authority.name.clone(),
         subtitle: authority.key.algorithm.clone(),
         badges,
-        action: None,
     }
 }
 
@@ -840,7 +897,6 @@ fn issued_entry(authority: &str, issued: &Issued) -> Entry {
         title,
         subtitle: format!("{kind} · {end}"),
         badges,
-        action: None,
     }
 }
 
@@ -893,15 +949,18 @@ fn create(
             })
             .response
     });
-    ui.horizontal_wrapped(|ui| {
-        strength_badge(ui, algorithm.strength());
-        description(ui, algorithm.note());
-        if algorithm.strength().is_quantum_safe() {
-            description(ui, new_keys::POST_QUANTUM_AUTHORITY);
-        } else if let Some(why) = suggested.why(algorithm) {
-            description(ui, why);
-        }
-    });
+    algorithm_badges(
+        ui,
+        algorithm.strength(),
+        algorithm.family(),
+        algorithm.brief(),
+        algorithm.note(),
+    );
+    if algorithm.strength().is_quantum_safe() {
+        description(ui, new_keys::POST_QUANTUM_AUTHORITY);
+    } else if let Some(why) = suggested.why(algorithm) {
+        description(ui, why);
+    }
     algorithm_warning(ui, new_keys::ssh_authority_warning(*algorithm));
     passphrase.show(ui);
     let problem = if name.is_empty() {
@@ -910,7 +969,9 @@ fn create(
         let wrong = check_name(name).err().map(|e| e.to_string());
         wrong.or_else(|| passphrase.problem().map(str::to_owned))
     };
-    if let Some(problem) = &problem {
+    if let Some(problem) = &problem
+        && ui.is_enabled()
+    {
         description(ui, problem);
     }
     match buttons(ui, "Create authority", problem.is_none()) {
@@ -918,7 +979,7 @@ fn create(
         (_, true) => {
             let (paths, name, algorithm) = (paths.clone(), name.clone(), *algorithm);
             let passphrase = passphrase.take();
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            Action::Run(Task::action(ui.ctx(), move || {
                 Authorities::new(paths.ssh_authorities())
                     .create(&name, algorithm, passphrase.as_ref())
                     .map_err(|e| e.to_string())?;
@@ -952,7 +1013,7 @@ fn issue(ui: &mut Ui, form: &mut IssueForm, keys: &[String], paths: &Paths) -> A
             let name = form.authority.name.clone();
             let locked = form.authority.key.private.is_encrypted();
             let passphrase = locked.then(|| form.passphrase.take());
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            Action::Run(Task::action(ui.ctx(), move || {
                 wish.issue(&paths, &name, passphrase.as_ref())
                     .map_err(|error| format!("{error:#}"))
             }))
@@ -1015,7 +1076,7 @@ fn issue_fields(ui: &mut Ui, form: &mut IssueForm, keys: &[String]) {
         text_field(ui, "Only from these networks", &mut form.networks, hint);
     }
     if form.authority.key.private.is_encrypted() {
-        let label = format!("Passphrase of the authority {}", form.authority.name);
+        let label = format!("Password of the authority {}", form.authority.name);
         form.passphrase.show(ui, &label);
     }
 }
@@ -1027,23 +1088,32 @@ fn change_passphrase(
     new: &mut NewPassphrase,
     paths: &Paths,
 ) -> Action {
-    ui.heading(format!("Change the passphrase of {}", authority.name));
+    ui.heading(format!("Change the password of {}", authority.name));
     let locked = authority.key.private.is_encrypted();
     if locked {
-        old.show(ui, "Current passphrase");
+        old.show(ui, "Current password");
     }
     new.show(ui);
-    let ready = new.problem().is_none() && !(locked && old.is_empty());
-    match buttons(ui, "Change passphrase", ready) {
+    let problem = if locked && old.is_empty() {
+        Some("Enter the current password.")
+    } else {
+        new.problem()
+    };
+    if let Some(problem) = problem
+        && ui.is_enabled()
+    {
+        description(ui, problem);
+    }
+    match buttons(ui, "Change password", problem.is_none()) {
         (true, _) => Action::Close,
         (_, true) => {
             let (paths, name) = (paths.clone(), authority.name.clone());
             let (old, new) = (locked.then(|| old.take()), new.take());
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            Action::Run(Task::action(ui.ctx(), move || {
                 let original = Authorities::new(paths.ssh_authorities())
                     .change_passphrase(&name, old.as_ref(), new.as_ref())
                     .map_err(|e| e.to_string())?;
-                record(&paths, "Changed a passphrase", &name);
+                record(&paths, "Changed a password", &name);
                 Ok(ssh_keys::changed_passphrase(&name, original.as_deref()))
             }))
         }
@@ -1073,12 +1143,12 @@ fn revoke(
     callout(ui, Tone::Warning, &text);
     let text = "Also revoke all others for the same key, now and in future";
     ui.checkbox(whole_key, text);
-    match buttons(ui, "Revoke permanently", true) {
+    match delete_buttons(ui, "Revoke permanently", true) {
         (true, _) => Action::Close,
         (_, true) => {
             let (paths, authority) = (paths.clone(), authority.to_owned());
             let (certificate, whole_key) = (certificate.clone(), *whole_key);
-            Action::Run(Task::spawn(ui.ctx(), move || {
+            Action::Run(Task::action(ui.ctx(), move || {
                 let what = if whole_key {
                     format!("all for the key of certificate {serial}")
                 } else {
@@ -1190,7 +1260,7 @@ mod tests {
             };
             assert!(about("bob").contains("Expired"), "{}", about("bob"));
             assert!(!about("alice").contains("Expire"), "{}", about("alice"));
-            assert!(about("work").contains("No passphrase"));
+            assert!(about("work").contains("No password"));
         }
         let revoke = "  Revoke";
         harness.get_by_role_and_label(Role::Button, "bob").click();
@@ -1211,6 +1281,56 @@ mod tests {
         harness.get_by_role_and_label(Role::Button, "alice").click();
         harness.run_steps(3);
         assert_eq!(count(&harness), 2);
+    }
+
+    #[test]
+    fn inspected_certificate_can_be_revoked() {
+        if !km_testkit::have_tools(&["ssh-keygen"]) {
+            return;
+        }
+        let (_dir, paths) = world();
+        KeyStore::new(paths.ssh())
+            .generate("id", SshAlgorithm::Ed25519, "", None)
+            .unwrap();
+        let now = km_pgp::info::now();
+        certify(&paths, "alice", now - 60, now + 86_400);
+        let store = Authorities::new(paths.ssh_authorities());
+        let issued = move || store.issued("work").unwrap().certificates.remove(0);
+        let file = paths.ssh().join("copy-cert.pub");
+        std::fs::write(&file, issued().certificate.text).unwrap();
+        let mut harness = open(Page::SshCa, paths);
+        let shared = &mut harness.state_mut().shared;
+        shared.start(Intent::InspectSshCertificate, Some(file));
+        let shows = |h: &egui_kittest::Harness<'_, crate::gui::pages::Pages>, text: &str| {
+            h.query_all_by_label_contains(text).next().is_some()
+        };
+        wait(&mut harness, |h| {
+            shows(h, "Valid, and issued by one of your authorities.")
+        });
+        let buttons = harness.get_all_by_label_contains("  Revoke");
+        buttons.last().unwrap().click();
+        harness.run_steps(3);
+        assert!(shows(&harness, "Revoke this certificate?"));
+        harness.get_by_label("Revoke permanently").click();
+        // It is checked again and not shown as valid any more.
+        wait(&mut harness, |h| shows(h, "This certificate is revoked."));
+        assert!(issued().revoked);
+    }
+
+    #[test]
+    fn form_says_what_is_missing_for_a_new_passphrase() {
+        let (_dir, paths) = world();
+        let mut harness = open(Page::SshCa, paths);
+        wait(&mut harness, |h| {
+            h.query_all_by_label_contains("Change password")
+                .next()
+                .is_some()
+        });
+        let buttons = harness.get_all_by_label_contains("Change password");
+        buttons.last().unwrap().click();
+        harness.run_steps(3);
+        let missing = "Enter a password, or choose to store the key without one.";
+        assert!(harness.query_by_label(missing).is_some());
     }
 
     #[test]

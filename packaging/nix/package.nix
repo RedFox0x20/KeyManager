@@ -49,6 +49,9 @@ rustPlatform.buildRustPackage {
       ../../packaging/icons
       ../../packaging/linux
       ../../packaging/stage.sh
+      ../../packaging/THIRD-PARTY-LICENSES.txt
+      # A test reads its samples.
+      ../../scripts/test-prompts.sh
     ];
   };
   cargoLock.lockFile = ../../Cargo.lock;
@@ -96,6 +99,7 @@ rustPlatform.buildRustPackage {
 
   meta = {
     description = "Manage SSH and OpenPGP keys, certificates, signing and encryption";
+    homepage = "https://github.com/RedFox0x20/KeyManager";
     # The second one is for the font of the graphical interface.
     license = [ lib.licenses.mit ] ++ lib.optional withGui lib.licenses.ofl;
     mainProgram = "keymanager";

@@ -52,7 +52,7 @@ in
       description = ''
         Contents of the settings file. If this is not empty, the program cannot
         save changes to its settings; `defaultSettings` has no such effect.
-        `keymanager settings` shows the names.
+        `keymanager settings list` shows the names.
       '';
     };
 
@@ -67,7 +67,7 @@ in
       '';
       description = ''
         Values for the settings that you have not changed in the program. The program
-        can still change every setting. `keymanager settings` shows the names.
+        can still change every setting. `keymanager settings list` shows the names.
       '';
     };
 
@@ -131,7 +131,8 @@ in
       default = false;
       description = ''
         Whether ssh also reads `~/.ssh/keymanager.conf`, where the program keeps
-        hosts when `~/.ssh/config` is read-only.
+        the hosts that you add. Turn it on if home-manager creates `~/.ssh/config`,
+        since the program cannot add the line then.
       '';
     };
   };

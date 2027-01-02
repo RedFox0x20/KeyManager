@@ -4,14 +4,19 @@
   Starts the agent when you log in. It is off by default. To turn it on, copy
   this file to ~/Library/LaunchAgents and run:
 
-    launchctl bootstrap gui/$UID ~/Library/LaunchAgents/io.keymanager.agent.plist
+    launchctl bootstrap gui/$UID ~/Library/LaunchAgents/io.github.redfox0x20.keymanager.agent.plist
 
   To turn it off again, use `launchctl bootout` with the same arguments.
+
+  Before version 1.0 the file was io.keymanager.agent.plist. If you have it, turn
+  it off first and delete it, or two agents start:
+
+    launchctl bootout gui/$UID ~/Library/LaunchAgents/io.keymanager.agent.plist
 -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>io.keymanager.agent</string>
+  <string>io.github.redfox0x20.keymanager.agent</string>
   <key>ProgramArguments</key>
   <array>
     <string>/Applications/Key Manager.app/Contents/MacOS/keymanager</string>

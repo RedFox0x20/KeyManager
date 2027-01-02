@@ -6,6 +6,8 @@
 //! without our limits.
 
 use crate::wire::{self, Identity, Message};
+#[cfg(unix)]
+use km_platform::command::{Input, Logged as _, Script};
 use ssh_agent_lib::proto::{
     AddIdentity, AddIdentityConstrained, Extension, KeyConstraint, PrivateCredential, SignRequest,
     SmartcardKey,
@@ -29,7 +31,7 @@ const LIBRARIES: &str = "/usr/lib*/*,/usr/local/*,/opt/*,/nix/store/*,/Library/O
 /// Runs beside the agent and ends it when we close the pipe, which also happens
 /// if we crash. The first line says that its socket is there.
 #[cfg(unix)]
-const GUARD: &str = r#"echo; read -r _; kill "$SSH_AGENT_PID""#;
+const GUARD: Script = km_platform::script!("guard-ssh-agent.sh");
 
 /// The constraint with which `ssh-add` names the library for a security key.
 pub(crate) const PROVIDER: &str = "sk-provider@openssh.com";
@@ -107,16 +109,29 @@ impl Worker {
         })
     }
 
+    /// The caller is the same on all systems, and has to wait on the others.
     #[cfg(windows)]
-    // The caller is the same on all systems and has to wait on the others.
-    #[expect(clippy::unused_async, reason = "other systems wait here")]
-    async fn start(_: &Setup, _: Prompts) -> io::Result<Self> {
-        Err(io::ErrorKind::Unsupported.into())
+    fn start(_: &Setup, _: Prompts) -> impl Future<Output = io::Result<Self>> {
+        std::future::ready(Err(io::ErrorKind::Unsupported.into()))
+    }
+
+    /// Whether it was killed or crashed.
+    // On Windows none is ever started, so there is nothing to look at.
+    #[cfg_attr(windows, expect(clippy::unused_self))]
+    fn has_ended(&self) -> bool {
+        #[cfg(unix)]
+        // It says nothing without being asked, so there is only an end to read.
+        return !matches!(
+            self.stream.try_read(&mut [0]),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock
+        );
+        #[cfg(windows)]
+        false
     }
 
     async fn ask(&mut self, message: &[u8]) -> io::Result<Message> {
         wire::write(&mut self.stream, message).await?;
-        let answer = wire::read(&mut self.stream).await?;
+        let answer = wire::read(&mut self.stream, wire::LONGEST).await?;
         answer.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
     }
 
@@ -167,11 +182,14 @@ fn start(setup: &Setup, prompts: Prompts) -> io::Result<(Child, std::os::unix::n
     let mut process = km_platform::tools::background_command(&setup.program)
         .args(["-P", LIBRARIES, "-a"])
         .arg(&socket)
-        .args(["/bin/sh", "-c", GUARD])
+        .args(["/bin/sh", "-c", GUARD.text])
         .envs(prompts)
-        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .logged()
+        .script(GUARD)
+        // Nothing is ever written to it. It ends the agent together with us.
+        .input(Input::Nothing)
         .spawn()?;
     let mut connect = || {
         let output = process.stdout.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
@@ -339,13 +357,27 @@ impl Devices {
         }
     }
 
-    /// The same, but does nothing while a token is working.
-    pub(crate) fn close_idle(&self, in_use: impl FnOnce() -> bool) {
-        if let Ok(mut tokens) = self.tokens.try_lock()
-            && tokens.is_some()
-            && !in_use()
-        {
-            *tokens = None;
+    /// The same, but does nothing while a token is working. Calls `lost` if the agent
+    /// of the tokens has ended by itself, while their keys cannot change.
+    pub(crate) fn close_idle(&self, in_use: impl FnOnce() -> bool, lost: impl FnOnce()) {
+        let Ok(mut tokens) = self.tokens.try_lock() else {
+            return;
+        };
+        match &*tokens {
+            Some(worker) if worker.has_ended() => {
+                *tokens = None;
+                lost();
+            }
+            Some(_) if !in_use() => *tokens = None,
+            _ => {}
+        }
+    }
+
+    /// Calls `lost` if there is no agent for tokens. None can start meanwhile.
+    pub(crate) async fn if_lost(&self, lost: impl FnOnce()) {
+        let tokens = self.tokens.lock().await;
+        if tokens.is_none() {
+            lost();
         }
     }
 
@@ -424,7 +456,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         // Does not wait for it.
-        devices.close_idle(|| false);
+        devices.close_idle(|| false, || {});
         assert!(!work.is_finished());
         devices.interrupt();
         let close = devices.close(|| false);

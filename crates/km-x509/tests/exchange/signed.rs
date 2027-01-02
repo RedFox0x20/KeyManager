@@ -385,14 +385,29 @@ fn a_limit_that_cannot_be_checked_is_not_called_a_violation() {
         return;
     }
     let authority = Authority::new();
-    let limited = format!("{VOUCHING}nameConstraints=critical,permitted;email:example.org\n");
-    authority.issue("middle", "P-256", &limited);
+    authority.issue("middle", "P-256", VOUCHING);
     authority.issue("alice", "P-256", SIGNING);
-    for (address, is_allowed, words) in [
-        ("alice@example.org", true, "cannot be checked here"),
-        ("boss@bank.example", false, "may not vouch for this name"),
+    let mail = "email:example.org";
+    let page = "URI:example.org";
+    for (limit, name, is_allowed, words) in [
+        (mail, "email:alice@example.org", true, ""),
+        (
+            mail,
+            "email:boss@bank.example",
+            false,
+            "may not vouch for this name",
+        ),
+        (page, "email:alice@example.org", true, ""),
+        (
+            page,
+            "URI:https://example.org/",
+            true,
+            "cannot be checked here",
+        ),
     ] {
-        let extensions = SIGNING.replace("alice@example.org", address);
+        let limited = format!("{VOUCHING}nameConstraints=critical,permitted;{limit}\n");
+        authority.certify("middle", "root", &limited, "-days 30");
+        let extensions = SIGNING.replace("email:alice@example.org", name);
         authority.certify("alice", "middle", &extensions, "-days 30");
         let chain = [authority.read("alice.pem"), authority.read("middle.pem")].concat();
         let chain = std::str::from_utf8(&chain).unwrap();
@@ -400,12 +415,14 @@ fn a_limit_that_cannot_be_checked_is_not_called_a_violation() {
         let message = sign(&signer, MESSAGE, Placement::Attached, now()).unwrap();
         authority.sandbox.write("message.p7m", &message);
         let theirs = "cms -verify -inform DER -in message.p7m -binary -CAfile root.pem -out read";
-        assert_eq!(authority.accepts(theirs), is_allowed, "{address}");
+        assert_eq!(authority.accepts(theirs), is_allowed, "{limit} {name}");
         let verdict = verdict(&authority, &message, None);
-        assert!(
-            matches!(&verdict, Verdict::Invalid(why) if why.contains(words)),
-            "{verdict:?}"
-        );
+        let is_expected = match &verdict {
+            Verdict::Trusted => words.is_empty(),
+            Verdict::Invalid(why) => !words.is_empty() && why.contains(words),
+            _ => false,
+        };
+        assert!(is_expected, "{limit} {name}: {verdict:?}");
     }
 }
 

@@ -198,7 +198,9 @@ impl Options {
         };
         let encrypts = matches!(action, Action::Encrypt | Action::SignAndEncrypt);
         let lists = matches!(action, Action::List { .. });
-        let no_output = lists || action == Action::Verify;
+        // It would be for data in the same file.
+        let checks_two = action == Action::Verify && self.files.len() == 2;
+        let no_output = lists || (action == Action::Verify && !checks_two);
         let unfit = [
             ("--recipient", !self.recipients.is_empty() && !encrypts),
             ("--trust-model", self.trust_all && !encrypts),
@@ -287,6 +289,12 @@ mod tests {
         assert!(parse(look).unwrap().list_only);
         let list = action(&format!("{common} --list-keys --with-colons A")).unwrap();
         assert_eq!(list, Action::List { secret: false });
+    }
+
+    #[test]
+    fn arguments_of_mutt_are_understood() {
+        let verify = "--status-fd=2 --no-verbose --quiet --batch --output - --verify sig text";
+        assert_eq!(action(verify).unwrap(), Action::Verify);
     }
 
     #[test]

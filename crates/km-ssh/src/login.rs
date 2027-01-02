@@ -5,18 +5,28 @@
 //! whether there is one, and runs nothing until then. On Unix, the scripts then
 //! use the very same connection.
 
-use crate::session::{Accepted, Client, Outcome, SessionError, TestReport};
+use crate::rotation::accepted_key;
+use crate::session::{Accepted, Asking, Client, Outcome, SessionError, TestReport};
+use km_platform::command::{Input, Logged as _, Purpose, Script};
+use km_platform::fs::private_temp_dir;
 use km_platform::tools::background_command;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStderr, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 /// How long OpenSSH servers may take to tell what a key may do. They do it right
 /// after the login.
 const OPTIONS_TIME: Duration = Duration::from_secs(5);
+
+/// How long a server may stay silent before the user hears why nothing happens.
+/// `ssh` itself only gives up when the system does, often after two minutes.
+const PATIENCE: Duration = Duration::from_secs(4);
+/// How often to look whether the user has given up.
+const LOOK: Duration = Duration::from_millis(50);
 
 /// Whether the server runs the commands that we send.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,13 +103,29 @@ struct Attempt {
     status: Status,
 }
 
+/// The address and port to which `ssh` opens a connection, if this line says so.
+fn place_in(line: &str) -> Option<String> {
+    let text = line.strip_prefix("debug1: Connecting to ")?.trim_end();
+    let (host, port) = text.strip_suffix('.')?.rsplit_once(" port ")?;
+    let address = host.split_once(" [").and_then(|(_, a)| a.strip_suffix(']'));
+    Some(format!("{}, port {port},", address.unwrap_or(host)))
+}
+
 /// Starts `ssh -v -N`, and waits until the server has let us in or `ssh` gives
-/// up. Messages for the user go to standard error if `visible`.
-fn attempt(command: &mut Command, visible: bool) -> io::Result<Attempt> {
+/// up. `show` gets the messages for the user, also one about a server that does
+/// not answer within `patience`. Once `stop` is set, `ssh` is ended, which counts as
+/// giving up.
+fn attempt(
+    command: &mut Command,
+    patience: Duration,
+    stop: &AtomicBool,
+    mut show: impl FnMut(&str),
+) -> io::Result<Attempt> {
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
+        .logged()
         .spawn()?;
     let Some(stderr) = child.stderr.take() else {
         return Err(io::Error::other("ssh has no error output"));
@@ -110,7 +136,27 @@ fn attempt(command: &mut Command, visible: bool) -> io::Result<Attempt> {
         log: String::new(),
         status: Status::Running,
     };
-    while let Ok(line) = attempt.lines.recv() {
+    // Set while `ssh` waits for an answer to its attempt to connect.
+    let mut silent: Option<(String, Instant)> = None;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            attempt.child.kill()?;
+            break;
+        }
+        let line = match attempt.lines.recv_timeout(LOOK) {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some((place, _)) = silent.take_if(|(_, since)| since.elapsed() >= patience) {
+                    show(&format!(
+                        "{place} does not answer. Still trying; Ctrl+C stops. Is the computer on, \
+                         and does it allow SSH logins, also in its firewall?\n"
+                    ));
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+        silent = place_in(&line).map(|place| (place, Instant::now()));
         attempt.log.push_str(&line);
         // Servers on the way let us in too, so all messages count.
         if line.starts_with("Authenticated to ")
@@ -118,8 +164,8 @@ fn attempt(command: &mut Command, visible: bool) -> io::Result<Attempt> {
         {
             return Ok(attempt);
         }
-        if visible && !TestReport::is_debugging(&line) {
-            let _ = io::stderr().write_all(line.as_bytes());
+        if !TestReport::is_debugging(&line) {
+            show(&line);
         }
     }
     attempt.status = Status::GaveUp(attempt.child.wait()?.code());
@@ -127,9 +173,12 @@ fn attempt(command: &mut Command, visible: bool) -> io::Result<Attempt> {
 }
 
 /// Logs in and out again, without running anything there. Returns the exit code,
-/// if `ssh` gave up, and all messages.
-pub(crate) fn try_login(command: &mut Command) -> io::Result<(Option<i32>, String)> {
-    let mut attempt = attempt(command, false)?;
+/// if `ssh` gave up, and all messages. `show` gets those for the user.
+pub(crate) fn try_login(
+    command: &mut Command,
+    show: impl FnMut(&str),
+) -> io::Result<(Option<i32>, String)> {
+    let mut attempt = attempt(command, PATIENCE, &AtomicBool::new(false), show)?;
     if let Status::GaveUp(code) = attempt.status {
         return Ok((code, attempt.log));
     }
@@ -137,6 +186,15 @@ pub(crate) fn try_login(command: &mut Command) -> io::Result<(Option<i32>, Strin
     attempt.child.kill()?;
     attempt.child.wait()?;
     Ok((None, attempt.log))
+}
+
+/// The command that runs a script of this length on a server. The script comes first
+/// on standard input, and then what the script itself reads.
+///
+/// The login shell there can be of any kind, and some refuse a text of several lines.
+/// This line means the same to all of them. `dd` takes no byte more than it should.
+fn run_from_input(length: usize) -> String {
+    format!("sh -c 'eval \"$(dd bs=1 count={length} 2>/dev/null)\"'")
 }
 
 /// How a script ended.
@@ -154,6 +212,10 @@ pub struct Login {
     process: Child,
     commands: Commands,
     accepted: Accepted,
+    /// Fingerprint of the key that logged in, if it was one.
+    used_key: Option<String>,
+    /// Where OpenSSH asks if it has to log in again.
+    asking: Asking,
     /// Starts another `ssh` that runs a command, which has to be added.
     arguments: Vec<OsString>,
     /// Holds the socket through which other processes use the connection.
@@ -173,7 +235,28 @@ impl Login {
     /// # Errors
     /// Fails when the host name is not usable or the login fails.
     pub fn open(client: &Client, host: &str) -> Result<Self, SessionError> {
-        Self::with(client, host, &[], true)
+        let stop = AtomicBool::new(false);
+        Self::with(client, host, &[], &Asking::Terminal, &stop, true)
+    }
+
+    /// Logs in from the background. OpenSSH asks its questions in this `place`. Setting
+    /// `stop` ends the attempt.
+    ///
+    /// # Errors
+    /// As for [`Self::open`], and if it was stopped.
+    pub fn asking(
+        client: &Client,
+        host: &str,
+        place: &Asking,
+        stop: &AtomicBool,
+    ) -> Result<Self, SessionError> {
+        // Nobody could press Ctrl+C if the server goes away later.
+        let options = ["ServerAliveInterval=15".into()];
+        let login = Self::with(client, host, &options, place, stop, false);
+        if stop.load(Ordering::SeqCst) {
+            return Err(SessionError::Stopped);
+        }
+        login
     }
 
     /// Logs in with additional options for `ssh`.
@@ -181,6 +264,8 @@ impl Login {
         client: &Client,
         host: &str,
         options: &[OsString],
+        place: &Asking,
+        stop: &AtomicBool,
         visible: bool,
     ) -> Result<Self, SessionError> {
         let mut common: Vec<OsString> = vec!["-T".into()];
@@ -192,8 +277,7 @@ impl Login {
         }
         // Windows cannot share a connection, so each script gets its own there.
         let directory = if cfg!(unix) {
-            let directory = tempfile::Builder::new().prefix("km-").tempdir()?;
-            Some(directory)
+            Some(private_temp_dir("km-")?)
         } else {
             None
         };
@@ -223,15 +307,22 @@ impl Login {
         first.extend(target.iter().cloned());
         later.extend(target);
 
-        // Not a background command, since it may need the terminal.
-        let mut command = Command::new("ssh");
+        let mut command = place.command();
         command.args(["-v", "-N"]).args(first);
-        let attempt = attempt(&mut command, visible)?;
+        let attempt = attempt(&mut command, PATIENCE, stop, |text| {
+            if visible {
+                let _ = io::stderr().write_all(text.as_bytes());
+            }
+        })?;
         if let Status::GaveUp(code) = attempt.status {
             let messages = TestReport::parse(code, &attempt.log).messages;
             return Err(SessionError::Login(messages));
         }
-        let commands = if used_a_key(&attempt.log) {
+        let is_by_key = used_a_key(&attempt.log);
+        let used_key = accepted_key(&attempt.log)
+            .filter(|_| is_by_key)
+            .map(str::to_owned);
+        let commands = if is_by_key {
             attempt.wait_for_options()
         } else {
             Commands::Allowed
@@ -240,6 +331,8 @@ impl Login {
             process: attempt.child,
             commands,
             accepted: Accepted::parse(&attempt.log),
+            used_key,
+            asking: place.clone(),
             arguments: later,
             directory,
         })
@@ -259,31 +352,56 @@ impl Login {
         &self.accepted
     }
 
-    /// Runs a script, which must contain no single quotes.
+    /// Fingerprint of the key that logged in, if it was one.
+    pub(crate) fn used_key(&self) -> Option<&str> {
+        self.used_key.as_deref()
+    }
+
+    /// Runs a script for the shell `sh`, which gets this input.
     ///
     /// # Errors
     /// Fails without starting anything when the key may run only one command.
-    pub(crate) fn run(&self, script: &str, input: &str) -> Result<Finished, SessionError> {
+    pub(crate) fn run(&self, script: Script, input: &str) -> Result<Finished, SessionError> {
+        self.run_for(Purpose::Action, script, input)
+    }
+
+    /// Like [`Self::run`], for a script that changes nothing on the server.
+    ///
+    /// # Errors
+    /// As for [`Self::run`].
+    pub(crate) fn look(&self, script: Script, input: &str) -> Result<Finished, SessionError> {
+        self.run_for(Purpose::Discovery, script, input)
+    }
+
+    fn run_for(
+        &self,
+        purpose: Purpose,
+        script: Script,
+        input: &str,
+    ) -> Result<Finished, SessionError> {
         if self.commands == Commands::Forced {
             return Err(SessionError::ForcedCommand);
         }
         let mut command = if self.directory.is_some() {
             background_command("ssh")
         } else {
-            // A new login, which may need the terminal.
-            Command::new("ssh")
+            // A new login, which may have questions.
+            self.asking.command()
         };
         let mut child = command
             .args(&self.arguments)
-            // The remote shell can be of any kind.
-            .arg(format!("sh -c '{script}'"))
-            .stdin(Stdio::piped())
+            .arg(run_from_input(script.text.len()))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .logged()
+            .purpose(purpose)
+            .input(Input::script(script, input.as_bytes()))
             .spawn()?;
         if let Some(mut stdin) = child.stdin.take() {
             // If ssh has already failed, its exit status says so.
-            let _ = stdin.write_all(input.as_bytes());
+            let _ = stdin
+                .write_all(script.text.as_bytes())
+                .and_then(|()| stdin.write_all(input.as_bytes()));
         }
         let output = child.wait_with_output()?;
         Ok(Finished {
@@ -334,6 +452,85 @@ mod tests {
         }
         assert_eq!(options("Pty allocation disabled."), None);
         assert_eq!(commands_in("key options: pty"), None);
+    }
+
+    /// What the user sees of a program that prints this instead of `ssh`.
+    #[cfg(unix)]
+    fn shown(script: &str) -> String {
+        let mut text = String::new();
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        let patience = Duration::from_millis(300);
+        let stop = AtomicBool::new(false);
+        attempt(&mut command, patience, &stop, |message| {
+            text.push_str(message);
+        })
+        .unwrap();
+        text
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn user_hears_of_a_server_that_does_not_answer() {
+        let connecting = "echo 'debug1: Connecting to a [192.0.2.1] port 22.' >&2";
+        let text = shown(&format!(
+            "{connecting}; sleep 1; echo 'timed out' >&2; exit 255"
+        ));
+        let hint = "192.0.2.1, port 22, does not answer.";
+        assert_eq!(text.matches(hint).count(), 1, "{text}");
+        assert!(text.ends_with("timed out\n"), "{text}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn waiting_for_the_user_is_not_blamed_on_the_server() {
+        let connected = "echo 'debug1: Connecting to a [192.0.2.1] port 22.' >&2; \
+                         echo 'debug1: Connection established.' >&2";
+        assert_eq!(shown(&format!("{connected}; sleep 1; exit 255")), "");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn attempt_ends_when_the_user_gives_up() {
+        let stop = AtomicBool::new(false);
+        let mut command = Command::new("sh");
+        command.args(["-c", "echo ready >&2; exec sleep 60"]);
+        let start = Instant::now();
+        let ready = |_: &str| stop.store(true, Ordering::SeqCst);
+        let attempt = attempt(&mut command, PATIENCE, &stop, ready).unwrap();
+        assert!(matches!(attempt.status, Status::GaveUp(None)));
+        assert!(start.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn script_and_its_input_arrive_as_they_are() {
+        let script = "#!/bin/sh\n# It's \"more\" than $one `line`, caf\u{e9}.\n\
+                      while IFS= read -r line; do\n    printf '<%s>\\n' \"$line\"\ndone\nexit 7\n";
+        let mut child = Command::new("sh")
+            .args(["-c", &run_from_input(script.len())])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let input = "first 'line'\n\n  $HOME \\ \"x\"\n";
+        write!(stdin, "{script}{input}").unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(7));
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text, "<first 'line'>\n<>\n<  $HOME \\ \"x\">\n");
+    }
+
+    #[test]
+    fn address_is_found_in_the_messages_of_ssh() {
+        let place = |text: &str| place_in(&format!("debug1: {text}\r\n"));
+        let found = place("Connecting to a.example [2001:db8::1] port 2222.");
+        assert_eq!(found.as_deref(), Some("2001:db8::1, port 2222,"));
+        let found = place("Connecting to a.example port 22.");
+        assert_eq!(found.as_deref(), Some("a.example, port 22,"));
+        assert_eq!(place("Connection established."), None);
     }
 
     #[test]

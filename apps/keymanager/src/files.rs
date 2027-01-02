@@ -303,8 +303,6 @@ pub enum ReleaseOutcome {
     /// Files are there that the list does not mention.
     AdditionalFiles,
     /// Everything fits, but nobody confirmed whose key signed the list.
-    // Like the outcome of a single signature.
-    #[serde(rename = "unknown-key")]
     Unconfirmed,
     /// Everything fits, but the key is not known here.
     UnknownKey,
@@ -312,7 +310,7 @@ pub enum ReleaseOutcome {
 }
 
 impl ReleaseOutcome {
-    pub const fn summary(self) -> &'static str {
+    const fn summary(self) -> &'static str {
         match self {
             Self::InvalidSignature => {
                 "A signature of the list of files is wrong. Do not use these files."
@@ -331,12 +329,23 @@ impl ReleaseOutcome {
 }
 
 /// Everything that was found out about a release.
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct ReleaseReport {
     pub outcome: ReleaseOutcome,
     pub signatures: Vec<Report>,
-    #[serde(skip)]
     pub files: Vec<Checked>,
+}
+
+impl ReleaseReport {
+    /// The result in a sentence or two.
+    pub fn summary(&self) -> &'static str {
+        let is_missing = |file: &Checked| file.state == State::Missing;
+        if self.outcome == ReleaseOutcome::Valid && self.files.iter().any(is_missing) {
+            // The user accepted that.
+            return "The files that are here are genuine. Others are missing.";
+        }
+        self.outcome.summary()
+    }
 }
 
 /// What to accept in a release.

@@ -4,13 +4,20 @@ use super::App;
 use crate::gui::logo;
 use crate::gui::pages::{Group, Page, move_page};
 use crate::gui::theme;
-use crate::gui::widgets::follow_focus;
+use crate::gui::widgets::{follow_focus, waited, working};
+use crate::gui::worker;
+use egui::accesskit::Role;
 use egui::containers::menu::menu_style;
 use egui::{
     Align, Button, CollapsingHeader, CursorIcon, FontId, Id, Key, Layout, Modifiers, PointerButton,
     Popup, Rect, Response, RichText, Sense, SetOpenCommand, Stroke, Ui, UiBuilder,
 };
+use egui_phosphor::regular as icon;
 use km_core::settings::{Appearance, Sidebar};
+use std::time::Duration;
+
+/// Work that ends sooner is not worth a line in the sidebar, which would only flicker.
+const BRIEF: Duration = Duration::from_secs(1);
 
 /// The sections of the sidebar from top to bottom.
 pub(super) fn visible_pages(sidebar: &Sidebar) -> Vec<Page> {
@@ -53,7 +60,10 @@ pub(super) fn sidebar_width(ui: &Ui, appearance: &Appearance) -> f32 {
     let small = egui::TextStyle::Small.resolve(ui.style());
     let groups = Group::ALL
         .iter()
-        .map(|&group| width(group.title().to_owned(), small.clone()))
+        .map(|&group| {
+            let title = format!("{}  {}{UNSAVED}", icon::CARET_DOWN, group.title());
+            width(title, small.clone())
+        })
         .fold(0.0, f32::max);
     let logo = icon_size(appearance)
         + appearance.font_size * 0.5
@@ -113,6 +123,8 @@ enum Request {
     Move(Page, usize),
     Hide(Page),
     Show(Page),
+    /// Folds a group, or unfolds it.
+    Fold(Group),
     Restore,
 }
 
@@ -159,6 +171,14 @@ impl App {
         title(ui, &self.content.shared.settings.appearance);
         ui.add_space(16.0);
 
+        // On every page, because the user can go to another one while something runs.
+        if worker::is_acting(ui.ctx()) && !worker::is_asking(ui.ctx()) {
+            if waited(ui.ctx(), "in the background") >= BRIEF {
+                egui::Panel::bottom("in-background").show(ui, |ui| working(ui, "Working"));
+            }
+            ui.ctx().request_repaint_after(BRIEF);
+        }
+
         let mut request = None;
         egui::ScrollArea::vertical()
             .auto_shrink(false)
@@ -200,6 +220,11 @@ impl App {
             Request::Show(page) => {
                 sidebar.hidden.remove(page.id());
             }
+            Request::Fold(group) => {
+                if !sidebar.collapsed.remove(group.id()) {
+                    sidebar.collapsed.insert(group.id().to_owned());
+                }
+            }
             Request::Restore => sidebar.clone_from(&shared.usual_settings.sidebar),
         }
     }
@@ -211,12 +236,14 @@ impl App {
         if pages.is_empty() {
             return;
         }
+        let is_open = !group.is_collapsed(sidebar);
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            // In line with the names of the sections.
-            ui.add_space(ui.spacing().button_padding.x);
-            ui.label(group_label(group.title()));
-        });
+        if self.group_title(ui, group, &pages, is_open).clicked() {
+            *request = Some(Request::Fold(group));
+        }
+        if !is_open {
+            return;
+        }
         let mut areas = Vec::new();
         let mut moved = None;
         for (index, &page) in pages.iter().enumerate() {
@@ -253,6 +280,40 @@ impl App {
         let y = pointer.y.clamp(group.top(), group.bottom());
         let near = Rect::from_center_size(egui::pos2(group.center().x, y), egui::Vec2::splat(40.0));
         ui.scroll_to_rect(near, None);
+    }
+
+    /// The title of a group, which folds it. While it is folded, it tells what the
+    /// sections in it would show.
+    fn group_title(&self, ui: &mut Ui, group: Group, pages: &[Page], is_open: bool) -> Response {
+        let arrow = if is_open {
+            icon::CARET_DOWN
+        } else {
+            icon::CARET_RIGHT
+        };
+        let is_unsaved = |page: &Page| self.content.has_unsaved_changes(*page);
+        let marker = if !is_open && pages.iter().any(is_unsaved) {
+            UNSAVED
+        } else {
+            ""
+        };
+        let mut text = group_label(format!("{arrow}  {}{marker}", group.title()));
+        if !is_open && pages.contains(&self.page) {
+            text = text.color(ui.visuals().strong_text_color());
+        }
+        let scope = UiBuilder::new().scope_id(Id::unique(("group", group.id())));
+        let title = ui.scope_builder(scope, |ui| {
+            // Lower than the sections, in line with their icons.
+            ui.spacing_mut().button_padding.y = 2.0;
+            ui.spacing_mut().interact_size.y = 0.0;
+            ui.add(Button::selectable(false, text))
+        });
+        let title = title.inner;
+        ui.ctx().accesskit_node_builder(title.id, |node| {
+            // Groups and sections can have the same name.
+            node.set_role(Role::DisclosureTriangle);
+            node.set_expanded(is_open);
+        });
+        title
     }
 
     /// The sections that the user has hidden, folded at the end.

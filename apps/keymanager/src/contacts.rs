@@ -17,10 +17,10 @@ use km_files::{PrivatePart, identities};
 use km_pgp::certificate::{self, Certificate};
 use km_pgp::info::{Status, now};
 use km_pgp::store::{KeyEntry, KeyStore};
-use km_platform::fs::lock;
+use km_platform::fs::{is_same_file, lock};
 use km_platform::paths::Paths;
 use km_ssh::key::{PublicInfo, describe_public};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The list of people.
 pub fn book_file(paths: &Paths) -> PathBuf {
@@ -50,6 +50,8 @@ pub struct Candidate {
     /// Name on the key, if there is one.
     pub name: Option<String>,
     pub address: Option<String>,
+    /// All names on the key. Anyone can put the name of someone else after the first.
+    names: Vec<String>,
     pub algorithm: Option<String>,
     pub strength: Option<Strength>,
     /// Why the key cannot be used, if that is so.
@@ -82,6 +84,7 @@ impl Candidate {
             key: ContactKey::open_pgp(&info.fingerprint, source),
             address: address.map(str::to_owned),
             name,
+            names: info.user_ids.iter().map(|user| user.name.clone()).collect(),
             algorithm: Some(info.algorithm.clone()),
             strength: info.strength,
             problem,
@@ -94,6 +97,7 @@ impl Candidate {
         Ok(Self {
             key: ContactKey::ssh(&info.public_key, source)?,
             address: certificate::address(&info.comment).map(str::to_owned),
+            names: vec![info.comment.clone()],
             name: (!info.comment.is_empty()).then_some(info.comment),
             algorithm: Some(info.algorithm),
             strength: info.strength,
@@ -116,6 +120,7 @@ impl Candidate {
             key: ContactKey::age(recipient, source)?,
             name: None,
             address: None,
+            names: Vec::new(),
             algorithm: None,
             strength,
             problem: None,
@@ -230,7 +235,7 @@ pub enum Notice {
 }
 
 /// Compares a key with what is known about the person. `name` is the contact it
-/// would be added to; the address on the key also counts.
+/// would be added to; all names and addresses on the key also count.
 pub fn compare(book: &Book, name: Option<&str>, candidate: &Candidate) -> Option<Notice> {
     let notice = compare_known(book, name, candidate);
     let Some(subkey) = &candidate.subkey else {
@@ -259,9 +264,15 @@ fn compare_known(book: &Book, name: Option<&str>, candidate: &Candidate) -> Opti
         });
     }
     let named = name.and_then(|name| book.named(name));
-    let address = candidate.address.as_deref();
-    let addressed = address.and_then(|address| book.with_address(address));
-    let mut people = named.into_iter().chain(addressed);
+    let on_key = candidate.names.iter().flat_map(|text| {
+        let address = certificate::address(text);
+        let name = text.split('<').next().unwrap_or_default();
+        [
+            address.and_then(|address| book.with_address(address)),
+            book.named(name),
+        ]
+    });
+    let mut people = named.into_iter().chain(on_key.flatten());
     people.find_map(|person| changed(person, key))
 }
 
@@ -349,13 +360,18 @@ pub fn remove(paths: &Paths, name: &str, key: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Whether the list of allowed signers mentions a key.
+/// Whether the list of allowed signers that git reads mentions a key.
 pub fn is_allowed_signer(paths: &Paths, key: &ContactKey) -> bool {
+    key.kind == Kind::Ssh
+        && crate::signing_setup::signers(paths).is_ok_and(|list| is_listed(&list.file, key))
+}
+
+fn is_listed(file: &Path, key: &ContactKey) -> bool {
     let data = key
         .public_key
         .as_ref()
         .and_then(|k| k.split_whitespace().nth(1));
-    let list = std::fs::read_to_string(allowed_signers_file(paths)).unwrap_or_default();
+    let list = std::fs::read_to_string(file).unwrap_or_default();
     data.is_some_and(|data| {
         list.lines()
             .filter(|line| !line.trim_start().starts_with('#'))
@@ -363,8 +379,36 @@ pub fn is_allowed_signer(paths: &Paths, key: &ContactKey) -> bool {
     })
 }
 
-/// Lets git and `ssh-keygen` accept signatures by a verified SSH key.
-pub fn allow_signing(paths: &Paths, name: &str, id: &str) -> Result<()> {
+/// The lists because of which git still accepts one of these keys, whatever the user
+/// thinks of it: the usual one, and the one that git is set up to read.
+pub fn accepting_lists(paths: &Paths, keys: &[ContactKey]) -> Vec<PathBuf> {
+    let is_wanted = |line: &str| {
+        let mut data = keys
+            .iter()
+            .filter_map(|key| key.public_key.as_deref()?.split_whitespace().nth(1));
+        !line.trim_start().starts_with('#')
+            && data.any(|data| line.split_whitespace().any(|word| word == data))
+    };
+    if !keys.iter().any(|key| key.kind == Kind::Ssh) {
+        return Vec::new();
+    }
+    let usual = allowed_signers_file(paths);
+    let other = crate::signing_setup::signers(paths)
+        .ok()
+        .map(|list| list.file)
+        .filter(|other| !is_same_file(other, &usual));
+    let lists = std::iter::once(usual).chain(other);
+    lists
+        .filter(|list| {
+            let text = std::fs::read(list).unwrap_or_default();
+            String::from_utf8_lossy(&text).lines().any(is_wanted)
+        })
+        .collect()
+}
+
+/// Lets git and `ssh-keygen` accept signatures by a verified SSH key. Returns what the
+/// user still has to do, if git cannot be set up here.
+pub fn allow_signing(paths: &Paths, name: &str, id: &str) -> Result<Option<String>> {
     let _lock = crate::signing_setup::lock_signers(paths)?;
     let book = open_book(paths)?;
     let contact = book.find(name)?;
@@ -375,16 +419,39 @@ pub fn allow_signing(paths: &Paths, name: &str, id: &str) -> Result<()> {
     if key.trust != Trust::Verified {
         bail!("verify the key first");
     }
-    if is_allowed_signer(paths, key) {
-        return Ok(());
+    let git = crate::signing_setup::git(paths);
+    let list = crate::signing_setup::signers(paths)?;
+    let mut plan = Plan::default();
+    if !is_listed(&list.file, key) {
+        let line = contact.signer_line(key).with_context(|| {
+            format!(
+                "git finds the key by a mail address; add one with `keymanager contacts add {} \
+                 --address ADDRESS`",
+                shell_quote(&contact.name)
+            )
+        })?;
+        plan.signer = Some((list.file, line));
     }
-    let plan = Plan {
-        changes: Vec::new(),
-        signer: Some((allowed_signers_file(paths), contact.signer_line(key)?)),
-    };
-    crate::signing_setup::git(paths).apply(&Scope::Global, &plan)?;
-    activity::record(paths, "Allowed a signer", &contact.name);
-    Ok(())
+    let mut todo = None;
+    if let Some(change) = list.change {
+        // The list is of use for others, even if git cannot be told about it here.
+        if let Some(file) = git.read_only(&Scope::Global)? {
+            todo = Some(format!(
+                "{} is read-only, so git does not know the list yet. Set {} to {} where that file \
+                 is made.",
+                file.display(),
+                change.name,
+                change.new.as_deref().unwrap_or_default()
+            ));
+        } else {
+            plan.changes.push(change);
+        }
+    }
+    if !plan.is_empty() {
+        git.apply(&Scope::Global, &plan)?;
+        activity::record(paths, "Allowed a signer", &contact.name);
+    }
+    Ok(todo)
 }
 
 /// What the user decided about a key that something is encrypted for.
@@ -615,6 +682,48 @@ mod tests {
     }
 
     #[test]
+    fn every_name_on_a_key_is_compared() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let theirs = KeyStore::new(dir.path().join("theirs"));
+        let make = |name: &str| {
+            let profile = km_core::algorithm::PgpProfile::GnupgCompatible;
+            theirs.generate(profile, name, None, None).unwrap()
+        };
+        let read = |id: &str| {
+            let text = theirs.export_public(id).unwrap();
+            read_candidates(text.as_bytes(), "file").unwrap()
+        };
+        let anna = make("Anna <anna@x.org>").info.fingerprint;
+        add(&paths, "Anna Berg", &[], &read(&anna), &[]).unwrap();
+        add(
+            &paths,
+            "Carl",
+            &[],
+            &read(&make("Carl").info.fingerprint),
+            &[],
+        )
+        .unwrap();
+        let book = open_book(&paths).unwrap();
+        for (second, owner) in [("A <ANNA@x.org>", "Anna Berg"), ("carl <c@y.org>", "Carl")] {
+            let id = make("Mallory <mallory@y.org>").info.fingerprint;
+            let found = warnings(&book, "Mallory", &read(&id));
+            assert_eq!(found, [] as [String; 0]);
+            theirs
+                .edit(&id, None, |key, password| {
+                    km_pgp::edit::add_user_id(key, password, second)
+                })
+                .unwrap();
+            let found = warnings(&book, "Mallory", &read(&id));
+            assert_eq!(found.len(), 1, "{second}");
+            assert!(
+                found[0].contains(&format!("{owner} already has")),
+                "{found:?}"
+            );
+        }
+    }
+
+    #[test]
     fn verified_key_enters_the_list_of_signers_once() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::below(dir.path());
@@ -628,5 +737,44 @@ mod tests {
         let list = std::fs::read_to_string(allowed_signers_file(&paths)).unwrap();
         assert_eq!(list.lines().count(), 1, "{list}");
         assert!(list.starts_with("anna@x.org namespaces="));
+    }
+
+    #[test]
+    fn signer_enters_the_list_that_git_reads() {
+        if !km_testkit::have_tools(&["git"]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let keys = read_candidates(ssh_line("").as_bytes(), "file").unwrap();
+        add(&paths, "Anna", &[], &keys, &[]).unwrap();
+        let id = &keys[0].key.id;
+        set_trust(&paths, "Anna", id, Trust::Verified).unwrap();
+        let error = format!("{:#}", allow_signing(&paths, "Anna", id).unwrap_err());
+        assert!(error.contains("contacts add 'Anna' --address"), "{error}");
+        add(&paths, "Anna", &["anna@x.org".to_owned()], &[], &[]).unwrap();
+
+        let config = paths.git_config().unwrap();
+        km_platform::fs::create_private_dir(config.parent().unwrap()).unwrap();
+        let other = dir.path().join("signers");
+        // Git gives the backslash of Windows a meaning.
+        let shown = other.display().to_string().replace('\\', "/");
+        let option = format!("[gpg \"ssh\"]\nallowedSignersFile = {shown}\n");
+        std::fs::write(&config, &option).unwrap();
+        assert_eq!(allow_signing(&paths, "Anna", id).unwrap(), None);
+        assert!(
+            std::fs::read_to_string(&other)
+                .unwrap()
+                .contains("anna@x.org")
+        );
+        assert!(!allowed_signers_file(&paths).exists());
+        assert!(is_allowed_signer(&paths, &keys[0].key));
+
+        // Without the option, git would not read the usual list.
+        std::fs::write(&config, "").unwrap();
+        allow_signing(&paths, "Anna", id).unwrap();
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(text.contains("allowed_signers"), "{text}");
+        assert!(is_allowed_signer(&paths, &keys[0].key));
     }
 }

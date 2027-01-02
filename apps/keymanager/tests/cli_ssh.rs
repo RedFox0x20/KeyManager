@@ -1,9 +1,14 @@
 //! Manages SSH keys, configuration and the agent from scripts.
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
-use km_testkit::{Sandbox, have_tools};
+use km_testkit::{Sandbox, have_tools, isolated};
 use std::path::PathBuf;
 use std::process::Output;
 
@@ -24,15 +29,9 @@ impl Home {
     }
 
     fn command_words(&self, arguments: &[&str]) -> Command {
-        let mut command = Command::cargo_bin("keymanager").unwrap();
-        command
-            .env("KEYMANAGER_HOME", self.0.path())
-            .env_remove("SSH_AUTH_SOCK")
-            .env("KEYMANAGER_NO_WINDOW", "1")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .current_dir(self.0.path())
-            .args(arguments);
+        let mut command =
+            Command::from_std(isolated(env!("CARGO_BIN_EXE_keymanager"), self.0.path()));
+        command.args(arguments);
         command
     }
 
@@ -118,6 +117,7 @@ fn hosts_work_before_there_is_a_configuration() {
         return;
     }
     let output = Home::new().run("ssh host test keymanager.invalid");
+    assert_eq!(output.status.code(), Some(6));
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("cannot be reached"), "{text}");
     assert!(!text.contains("configuration file"), "{text}");
@@ -170,10 +170,40 @@ fn config_save_makes_a_backup_that_can_be_restored() {
 fn new_host_gets_all_values_of_an_option() {
     let home = Home::with_config("");
     home.ok("ssh config add-host b User=me IdentityFile=~/x IdentityFile=~/y --save");
-    assert_eq!(
-        home.config(),
-        "Host b\n  User me\n  IdentityFile ~/x\n  IdentityFile ~/y\n"
-    );
+    let hosts = || std::fs::read_to_string(home.file("ssh/keymanager.conf")).unwrap();
+    let section = "Host b\n  User me\n  IdentityFile ~/x\n  IdentityFile ~/y\n";
+    assert_eq!(hosts(), section);
+    let config = home.config();
+    assert!(config.starts_with("Include "), "{config}");
+
+    // Changes find the host there.
+    home.ok("ssh config set b User you --save");
+    assert_eq!(hosts(), section.replace("me", "you"));
+    home.ok("ssh config remove-host b --save");
+    assert_eq!(hosts(), "");
+    assert_eq!(home.config(), config);
+}
+
+#[test]
+fn host_of_the_main_file_is_not_added_again() {
+    let home = Home::with_config(CONFIG);
+    let output = home.run("ssh config add-host a User=me --save");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(!home.file("ssh/keymanager.conf").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn user_learns_what_a_read_only_configuration_needs() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::with_config(CONFIG);
+    let read_only = std::fs::Permissions::from_mode(0o400);
+    std::fs::set_permissions(home.file("ssh/config"), read_only).unwrap();
+    let output = home.run("ssh config add-host b User=me --save");
+    assert!(output.status.success(), "{output:?}");
+    let messages = String::from_utf8_lossy(&output.stderr);
+    assert!(messages.contains("\nInclude "), "{messages}");
+    assert_eq!(home.config(), CONFIG);
 }
 
 #[test]
@@ -305,7 +335,7 @@ fn old_key_without_public_file_is_shown_and_converted() {
         "{messages}"
     );
     // What needs the public key says how to get it.
-    let output = home.run("ssh public old");
+    let output = home.run("ssh export old");
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(home.run("--batch ssh convert old").status.code(), Some(5));
 
@@ -322,7 +352,7 @@ fn old_key_without_public_file_is_shown_and_converted() {
     assert_eq!(key["private_key"], "encrypted");
     assert_eq!(key["old_format"], false);
     assert_eq!(key["outdated"][0]["urgency"], "aging");
-    assert_eq!(blob(&home.ok("ssh public old")), blob(&public));
+    assert_eq!(blob(&home.ok("ssh export old")), blob(&public));
     let kept: Vec<_> = std::fs::read_dir(home.file("ssh/backups"))
         .unwrap()
         .collect();
@@ -375,10 +405,10 @@ fn old_key_is_imported_in_the_current_format() {
         return;
     }
     let (home, public) = home_with_old_key();
-    let output = home.run("--batch ssh import ssh/old --name copy");
+    let output = home.run("--batch ssh import copy ssh/old");
     assert_eq!(output.status.code(), Some(5), "{output:?}");
-    home.ok("ssh import ssh/old --name copy --passphrase-file pw");
-    assert_eq!(blob(&home.ok("ssh public copy")), blob(&public));
+    home.ok("ssh import copy ssh/old --passphrase-file pw");
+    assert_eq!(blob(&home.ok("ssh export copy")), blob(&public));
     let copy = std::fs::read_to_string(home.file("ssh/copy")).unwrap();
     assert!(copy.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
 }
@@ -407,7 +437,7 @@ fn key_names_may_have_spaces() {
         "--algorithm",
         "ed25519",
     ]);
-    let public = ok(&["ssh", "public", "my key"]);
+    let public = ok(&["ssh", "export", "my key"]);
     assert!(public.starts_with("ssh-ed25519 "));
     ok(&["ssh", "passwd", "my key", "--new-passphrase-file", "pw"]);
     ok(&["ssh", "agent", "add", "my key", "--passphrase-file", "pw"]);
@@ -441,5 +471,29 @@ fn key_names_may_have_spaces() {
         "pw",
     ];
     ok(&[&restore[..], &["--item", "ssh/my key"]].concat());
-    assert_eq!(blob(&ok(&["ssh", "public", "my key"])), blob(&public));
+    assert_eq!(blob(&ok(&["ssh", "export", "my key"])), blob(&public));
+}
+
+#[test]
+fn host_whose_key_is_gone_is_named() {
+    let home = Home::new();
+    home.ok("ssh generate id --no-passphrase --algorithm ed25519");
+    let key = home.file("ssh/id");
+    let config = format!("Host web\n  IdentityFile \"{}\"\n", key.display());
+    let file = home.file("ssh/config");
+    std::fs::write(&file, &config).unwrap();
+    assert!(!home.ok("ssh host list").contains("missing"));
+    let output = home.run("ssh delete id --yes");
+    let messages = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        messages.contains("still names it: `Host web`"),
+        "{messages}"
+    );
+    let list = home.ok("ssh host list");
+    assert!(
+        list.contains(&format!("key missing: {}", key.display())),
+        "{list}"
+    );
+    // The host may still be needed, so only the user removes it.
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), config);
 }

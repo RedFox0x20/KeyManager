@@ -24,7 +24,7 @@ pub enum PaperError {
     /// QR codes have a limited size.
     #[error(
         "{0} bytes do not fit into a QR code, which post-quantum keys usually exceed; make an \
-         encrypted backup and print its passphrase or shares instead"
+         encrypted backup and print its password or shares instead"
     )]
     TooLong(usize),
 }

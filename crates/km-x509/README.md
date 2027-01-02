@@ -1,6 +1,7 @@
 # km-x509
 
-X.509 certificates: creating, checking, storing and revoking them.
+X.509 certificates: creating, checking, storing and revoking them. Also S/MIME messages, timestamps,
+PKCS#12 files, certificates from public authorities (ACME), and the check of TLS servers.
 
 This crate is an internal part of [Key Manager](https://github.com/RedFox0x20/KeyManager). It is published
 because the program `keymanager` needs it. Its interface can change with every version.

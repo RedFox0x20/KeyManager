@@ -1,8 +1,14 @@
 //! Finds, stores and judges the keys of other people from scripts.
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
+use km_testkit::isolated;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -29,13 +35,7 @@ impl Home {
     }
 
     fn run(&self, arguments: &[&str]) -> Output {
-        Command::cargo_bin("keymanager")
-            .unwrap()
-            .current_dir(self.0.path())
-            .env("KEYMANAGER_HOME", self.0.path())
-            .env("KEYMANAGER_NO_WINDOW", "1")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
+        Command::from_std(isolated(env!("CARGO_BIN_EXE_keymanager"), self.0.path()))
             .args(arguments)
             .output()
             .unwrap()
@@ -104,6 +104,8 @@ fn found_key_is_stored_only_on_request() {
     let find = ["contacts", "find", "anna@example.org", "--server", &server];
     let found = home.json(&find);
     assert_eq!(found[0]["name"], ANNA);
+    let fields = "[{algorithm fingerprint kind name problem public_key source strength warning}]";
+    assert_eq!(km_testkit::json_fields(&found), fields);
     assert_eq!(found[0]["strength"], "hybrid");
     assert_eq!(home.ok(&["contacts", "list"]), "");
     assert_eq!(home.ok(&["pgp", "list"]), "");
@@ -136,7 +138,7 @@ fn changed_key_needs_confirmation() {
     home.ok(&["contacts", "import", "Anna", "old"]);
     home.ok(&["contacts", "import", "Anna", "new", "--yes"]);
     let keys = keys(&home);
-    let id = keys[1]["id"].as_str().unwrap();
+    let id = keys[1]["fingerprint"].as_str().unwrap();
     let message = home.fails(&["contacts", "trust", "Anna", "--yes"]);
     assert!(message.contains("several keys"), "{message}");
     home.fails(&[
@@ -148,7 +150,7 @@ fn changed_key_needs_confirmation() {
     ]);
     // Comparing is the confirmation.
     home.ok(&["contacts", "trust", "Anna", "--fingerprint", id]);
-    home.ok(&["contacts", "remove", "Anna", "--key", id, "--yes"]);
+    home.ok(&["contacts", "remove", "Anna", id, "--yes"]);
     home.ok(&["contacts", "remove", "Anna", "--yes"]);
     assert_eq!(home.json(&["contacts", "list"]), Value::Array(Vec::new()));
 }
@@ -183,6 +185,47 @@ fn ssh_keys_of_an_account_can_be_trusted_for_signatures() {
         let args: Vec<_> = args.split(' ').collect();
         sandbox.run_ok("ssh-keygen", &args, b"hello");
     }
+}
+
+#[test]
+fn removing_somebody_says_that_git_still_accepts_the_key() {
+    let home = Home::new();
+    let remove = || {
+        let output = home.run(&["contacts", "remove", "Anna", "--yes"]);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let other = Home::new();
+    other.ok(&["ssh", "generate", "id", "--no-passphrase"]);
+    let public = std::fs::read(other.0.path().join("ssh/id.pub")).unwrap();
+    home.write("key.pub", &public);
+    let add = || {
+        home.ok(&["contacts", "add", "Anna", "--address", "anna@example.org"]);
+        home.ok(&["contacts", "import", "Anna", "key.pub"]);
+    };
+    add();
+    let message = remove();
+    assert!(!message.contains("WARNING"), "{message}");
+    add();
+    home.ok(&["contacts", "trust", "Anna", "--allow-signing", "--yes"]);
+    let message = remove();
+    assert!(message.contains("git still accepts this key"), "{message}");
+    assert!(message.contains("allowed_signers"), "{message}");
+
+    // The list that git reads can be another one.
+    if !km_testkit::have_tools(&["git"]) {
+        return;
+    }
+    std::fs::remove_file(home.0.path().join("ssh/allowed_signers")).unwrap();
+    std::fs::create_dir_all(home.0.path().join("config")).unwrap();
+    home.write(
+        "config/gitconfig",
+        "[gpg \"ssh\"]\n\tallowedSignersFile = ~/mine\n",
+    );
+    home.write("mine", [&b"anna@example.org "[..], &public].concat());
+    add();
+    let message = remove();
+    assert!(message.contains("mine"), "{message}");
 }
 
 #[test]

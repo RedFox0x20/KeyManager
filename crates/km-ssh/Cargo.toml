@@ -1,6 +1,6 @@
 [package]
 name = "km-ssh"
-description = "SSH keys (part of Key Manager)"
+description = "SSH keys, hosts, configuration, certificates, signatures and the replacement of keys (part of Key Manager)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -37,4 +37,4 @@ zeroize.workspace = true
 
 [dev-dependencies]
 km-testkit.workspace = true
-ssh-agent-lib.workspace = true
+proptest.workspace = true

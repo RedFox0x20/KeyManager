@@ -1,6 +1,6 @@
 //! `keymanager tls`: the certificate and encryption of a server.
 
-use super::{Context, Exit};
+use super::{Context, Exit, Proof};
 use crate::certificates::check_server;
 use crate::messages::printable;
 use crate::smime::{describe_revocation, validity};
@@ -15,6 +15,9 @@ use std::path::PathBuf;
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Connect to a server, and show its certificate and encryption
+    ///
+    /// Trusted are the authorities of this system and those of `cert trust`, except
+    /// those of `cert distrust`.
     Check(Check),
 }
 
@@ -23,10 +26,9 @@ pub struct Check {
     /// Host name or network address, and the port if it is not the usual one
     #[arg(value_name = "HOST[:PORT]")]
     server: Target,
-    /// Trust only the authorities in this file or stored certificate, and not
-    /// those of the system
+    /// Trust only the authorities in this file or stored certificate
     #[arg(long, value_name = "FILE|NAME")]
-    ca: Option<String>,
+    trust_only: Option<String>,
     /// Also use the revocation lists in this file; can be repeated
     #[arg(long, value_name = "FILE")]
     crl: Vec<PathBuf>,
@@ -50,10 +52,10 @@ pub enum StartTls {
 struct CertificateRow<'a> {
     subject: &'a str,
     issuer: &'a str,
-    hosts: &'a [String],
+    names: &'a [String],
     algorithm: &'a str,
-    not_before: u64,
-    not_after: u64,
+    starts: u64,
+    expires: u64,
     fingerprint: String,
     pem: String,
 }
@@ -63,10 +65,10 @@ impl<'a> CertificateRow<'a> {
         Self {
             subject: &certificate.subject,
             issuer: &certificate.issuer,
-            hosts: &certificate.hosts,
+            names: &certificate.hosts,
             algorithm: &certificate.algorithm,
-            not_before: certificate.not_before,
-            not_after: certificate.not_after,
+            starts: certificate.not_before,
+            expires: certificate.not_after,
             fingerprint: certificate.fingerprint(),
             pem: certificate.to_pem(),
         }
@@ -75,13 +77,17 @@ impl<'a> CertificateRow<'a> {
 
 #[derive(Serialize)]
 struct Row<'a> {
+    outcome: &'static str,
+    #[serde(flatten)]
+    proof: Proof,
+    /// Whether an authority vouches for the certificate and the name, whatever else
+    /// is wrong.
+    trusted_authority: bool,
     address: &'a str,
     protocol: &'a str,
     cipher: &'a str,
     key_exchange: &'a str,
     post_quantum: bool,
-    trusted: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     revocation: Option<String>,
     days_left: i64,
     problems: &'a [String],
@@ -142,15 +148,23 @@ fn check(args: &Check, cx: &Context) -> Result<Exit> {
         Some(StartTls::Imap) => Start::Imap,
     };
     cx.message(&format!("Connecting to {target} ..."));
-    let authority = args.ca.as_deref();
-    let report = check_server(&cx.paths, &target, authority, &args.crl, args.warn_days)?;
+    let authority = args.trust_only.as_deref();
+    let report = cx.wait("Waiting for an answer", || {
+        check_server(&cx.paths, &target, authority, &args.crl, args.warn_days)
+    })?;
+    let verified = report.problems.is_empty();
     let row = Row {
+        outcome: if verified { "valid" } else { "invalid" },
+        proof: Proof {
+            verified,
+            trusted: verified && report.is_trusted,
+        },
+        trusted_authority: report.is_trusted,
         address: &report.address,
         protocol: &report.protocol,
         cipher: &report.cipher,
         key_exchange: &report.key_exchange,
         post_quantum: report.strength.is_quantum_safe(),
-        trusted: report.is_trusted,
         revocation: describe_revocation(&report.revocation),
         days_left: report.days_left,
         problems: &report.problems,
@@ -158,11 +172,7 @@ fn check(args: &Check, cx: &Context) -> Result<Exit> {
         chain: report.chain.iter().map(CertificateRow::new).collect(),
     };
     cx.out.print(row, &describe(&report))?;
-    Ok(if report.problems.is_empty() {
-        Exit::Success
-    } else {
-        Exit::BadSignature
-    })
+    Ok(if verified { Exit::Success } else { Exit::Wrong })
 }
 
 pub fn run(command: &Command, cx: &Context) -> Result<Exit> {

@@ -1,6 +1,6 @@
 [package]
 name = "km-discovery"
-description = "Finding the public keys of other people (part of Key Manager)"
+description = "Finding the public keys of other people, and remembering whom they belong to (part of Key Manager)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -19,13 +19,13 @@ sha1.workspace = true
 jiff.workspace = true
 serde_json.workspace = true
 serde.workspace = true
+km-core.workspace = true
 km-pgp.workspace = true
 km-ssh.workspace = true
 km-platform.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-km-core.workspace = true
 pgp.workspace = true
 rand.workspace = true
 tempfile.workspace = true

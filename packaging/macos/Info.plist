@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key>
-  <string>io.keymanager</string>
+  <string>io.github.redfox0x20.keymanager</string>
   <key>CFBundleName</key>
   <string>Key Manager</string>
   <key>CFBundleExecutable</key>

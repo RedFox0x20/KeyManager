@@ -1,6 +1,8 @@
 # km-ssh
 
-SSH keys, hosts, configuration and the SSH agent.
+SSH keys, hosts and the configuration of OpenSSH. Also a client for the SSH agent, certificates and
+their authorities, signatures, host keys, installing and replacing keys on servers, and the devices of
+a Tailscale network.
 
 This crate is an internal part of [Key Manager](https://github.com/RedFox0x20/KeyManager). It is published
 because the program `keymanager` needs it. Its interface can change with every version.

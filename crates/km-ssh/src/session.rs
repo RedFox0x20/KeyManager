@@ -1,21 +1,16 @@
 //! Connects to hosts with the system's OpenSSH.
 
-use crate::config::{InvalidHost, check_host_name};
+use crate::config::{InvalidHost, InvalidUser, check_host_name, check_user_name};
 use crate::login::{Login, try_login};
+use km_platform::command::{Logged as _, Script};
 use km_platform::tools::background_command;
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Adds the key on standard input to the account's authorized keys once.
-///
-/// Contains no single quotes, because the remote shell gets it as `sh -c '…'`.
-const INSTALL_KEY: &str = "umask 077; mkdir -p ~/.ssh && f=~/.ssh/authorized_keys && touch \"$f\" && \
-    IFS= read -r k && if ! grep -qxF -- \"$k\" \"$f\"; then \
-    if [ -n \"$(tail -c1 \"$f\")\" ]; then echo >> \"$f\"; fi; \
-    printf \"%s\\n\" \"$k\" >> \"$f\"; fi && \
-    echo keymanager-end";
+const INSTALL_KEY: Script = km_platform::script!("install-key.sh");
 
 /// Whether one of our scripts came to its end. A server that runs something else
 /// can end without an error, but does not print this.
@@ -29,12 +24,21 @@ pub enum SessionError {
     /// The host name is not usable.
     #[error(transparent)]
     Host(#[from] InvalidHost),
+    /// The user name is not usable.
+    #[error(transparent)]
+    User(#[from] InvalidUser),
+    /// OpenSSH refuses its configuration.
+    #[error("OpenSSH cannot use its configuration: {0}")]
+    Settings(String),
     /// OpenSSH could not be started.
     #[error("cannot run ssh: {0}")]
     Start(#[from] io::Error),
     /// The login failed. OpenSSH may have shown its messages already.
     #[error("the login failed{}", explanation(.0))]
     Login(String),
+    /// The user has given up.
+    #[error("the login was stopped")]
+    Stopped,
     /// The key that logged in may run only one command.
     #[error(
         "the key that logs in there may run only one command, so nothing was sent to the server"
@@ -46,6 +50,14 @@ pub enum SessionError {
     /// The host has no key of its own that could be used here.
     #[error("getting a key from the server failed{}", explanation(.0))]
     HostKey(String),
+    /// The SSH configuration on the host stays as it was.
+    #[error("changing ~/.ssh/config on the server failed{}", explanation(.0))]
+    Config(String),
+    /// The name for a new key on the host belongs to a file that is no usable key.
+    #[error(
+        "~/.ssh/{0} exists on the server already, and is not a key of its own; choose another name"
+    )]
+    Taken(String),
 }
 
 fn explanation(messages: &str) -> String {
@@ -56,11 +68,75 @@ fn explanation(messages: &str) -> String {
     }
 }
 
+/// Where OpenSSH asks the user.
+#[derive(Debug, Clone)]
+pub enum Asking {
+    /// In the terminal of this process.
+    Terminal,
+    /// Through a program, which gets the question as its argument and prints the answer.
+    Program {
+        /// The program to start.
+        program: PathBuf,
+        /// More variables for its environment.
+        variables: Vec<(OsString, OsString)>,
+    },
+}
+
+impl Asking {
+    /// Prepares `ssh` so that it asks there.
+    pub(crate) fn command(&self) -> Command {
+        match self {
+            // Not a background command, since it may need the terminal.
+            Self::Terminal => Command::new("ssh"),
+            Self::Program { .. } => {
+                let mut command = background_command("ssh");
+                self.prepare(&mut command);
+                command
+            }
+        }
+    }
+
+    /// Lets OpenSSH ask through the program, if there is one.
+    fn prepare(&self, command: &mut Command) {
+        if let Self::Program { program, variables } = self {
+            command
+                .env("SSH_ASKPASS", program)
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .envs(variables.iter().map(|(name, value)| (name, value)));
+        }
+    }
+}
+
 /// Starts OpenSSH with the right configuration.
 #[derive(Debug, Clone, Default)]
 pub struct Client {
     config: Option<PathBuf>,
     port: Option<u16>,
+    user: Option<String>,
+}
+
+/// Asks OpenSSH which settings it would use, with the arguments for a connection. The
+/// error is for the user.
+pub(crate) fn effective_settings(arguments: Vec<OsString>) -> Result<String, String> {
+    let output = background_command("ssh")
+        .arg("-G")
+        .args(arguments)
+        .stdin(Stdio::null())
+        .logged()
+        .discovery()
+        .output()
+        .map_err(|error| SessionError::Start(error).to_string())?;
+    if !output.status.success() {
+        let messages = String::from_utf8_lossy(&output.stderr);
+        let lines = messages.lines().map(str::trim);
+        let lines: Vec<_> = lines.filter(|line| !line.is_empty()).collect();
+        return Err(if lines.is_empty() {
+            format!("ssh failed ({})", output.status)
+        } else {
+            lines.join("; ")
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 impl Client {
@@ -77,7 +153,7 @@ impl Client {
     pub fn with_config(path: impl Into<PathBuf>) -> Self {
         Self {
             config: Some(path.into()),
-            port: None,
+            ..Self::default()
         }
     }
 
@@ -85,6 +161,13 @@ impl Client {
     #[must_use]
     pub const fn with_port(mut self, port: Option<u16>) -> Self {
         self.port = port;
+        self
+    }
+
+    /// Logs in as this user instead of the one in the configuration or before the `@`.
+    #[must_use]
+    pub fn with_user(mut self, user: Option<String>) -> Self {
+        self.user = user;
         self
     }
 
@@ -97,6 +180,10 @@ impl Client {
         if let Some(port) = self.port {
             arguments.extend(["-p".into(), port.to_string().into()]);
         }
+        if let Some(user) = &self.user {
+            check_user_name(user)?;
+            arguments.extend(["-l".into(), user.into()]);
+        }
         arguments.extend(["--".into(), host.into()]);
         Ok(arguments)
     }
@@ -104,9 +191,28 @@ impl Client {
     /// Prepares an interactive session.
     ///
     /// # Errors
-    /// Fails when the host name is not usable.
+    /// Fails when the host name or the user name is not usable.
     pub fn connect(&self, host: &str) -> Result<Command, SessionError> {
         let mut command = Command::new("ssh");
+        command.args(self.arguments(host)?);
+        Ok(command)
+    }
+
+    /// Prepares an interactive session for a user who wants to log in with a password. It
+    /// is tried before the keys, since a server ends the login after too many of them.
+    ///
+    /// # Errors
+    /// As for [`Self::connect`].
+    pub fn connect_with_password(
+        &self,
+        host: &str,
+        place: &Asking,
+    ) -> Result<Command, SessionError> {
+        let mut command = Command::new("ssh");
+        place.prepare(&mut command);
+        let order = "PreferredAuthentications=password,keyboard-interactive,publickey,\
+                     hostbased,gssapi-with-mic";
+        command.args(["-o", order, "-o", "PasswordAuthentication=yes"]);
         command.args(self.arguments(host)?);
         Ok(command)
     }
@@ -120,21 +226,47 @@ impl Client {
     /// # Errors
     /// Fails when the host name is not usable or OpenSSH cannot be started.
     pub fn test(&self, host: &str) -> Result<TestReport, SessionError> {
-        let mut command = background_command("ssh");
+        let command = background_command("ssh");
+        self.test_with(command, host, &["BatchMode=yes"], |_| {})
+    }
+
+    /// Tries to log in once more after [`Self::test`] found that the server accepts a key
+    /// that is locked. Now the user is asked for its passphrase, and may have to touch a
+    /// security key.
+    ///
+    /// Only keys count, so nobody is asked for a password of the server.
+    ///
+    /// # Errors
+    /// As for [`Self::test`].
+    pub fn test_asking(&self, host: &str, place: &Asking) -> Result<TestReport, SessionError> {
+        let only_keys = ["BatchMode=no", "PreferredAuthentications=publickey"];
+        self.test_with(place.command(), host, &only_keys, |text| {
+            if matches!(place, Asking::Terminal) {
+                let _ = io::stderr().write_all(text.as_bytes());
+            }
+        })
+    }
+
+    fn test_with(
+        &self,
+        mut command: Command,
+        host: &str,
+        options: &[&str],
+        show: impl FnMut(&str),
+    ) -> Result<TestReport, SessionError> {
         command.args(["-v", "-T", "-N"]);
-        for option in [
-            "BatchMode=yes",
+        for option in options.iter().copied().chain([
             "ConnectTimeout=10",
             // An open connection would make every test succeed.
             "ControlMaster=no",
             "ControlPath=none",
             "ClearAllForwardings=yes",
             "RemoteCommand=none",
-        ] {
+        ]) {
             command.args(["-o", option]);
         }
         command.args(self.arguments(host)?);
-        let (code, log) = try_login(&mut command)?;
+        let (code, log) = try_login(&mut command, show)?;
         Ok(TestReport::parse(code, &log))
     }
 }
@@ -164,10 +296,46 @@ pub enum Outcome {
     Success,
     /// The server's key has not been accepted yet, or has changed.
     HostKeyProblem,
+    /// The server accepts a key, but the login did not go on without a question, such as
+    /// the one for the passphrase of the key.
+    NeedsAnswer,
     /// The server accepts none of the available keys.
     AuthenticationFailed,
     /// The server could not be reached.
     Unreachable,
+}
+
+/// Why OpenSSH does not accept the key of a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostKeyIssue {
+    /// OpenSSH does not know the server yet.
+    New,
+    /// It knows the server with another key. Either somebody replaced the key, or
+    /// this is another server.
+    Changed,
+    /// The key was revoked, so nobody should use it any more.
+    Revoked,
+    /// The problem is not with this server, but with one on the way to it.
+    OnTheWay,
+}
+
+impl HostKeyIssue {
+    /// Finds the reason in the messages of a connection that failed because of it.
+    fn parse(log: &str) -> Self {
+        // This connection breaks after the one through which it goes. OpenSSH does
+        // not know an address then.
+        let after = log.rsplit("Host key verification failed").next();
+        if after.is_some_and(|text| text.contains("UNKNOWN port 65535")) {
+            Self::OnTheWay
+        } else if log.contains("REVOKED HOST KEY DETECTED") || log.contains(" revoked by file ") {
+            Self::Revoked
+        } else if log.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+            Self::Changed
+        } else {
+            // OpenSSH says nothing about it when it may not ask.
+            Self::New
+        }
+    }
 }
 
 /// What a connection test found out.
@@ -181,6 +349,12 @@ pub struct TestReport {
     pub messages: String,
     /// What the server accepts from keys.
     pub accepted: Accepted,
+    /// More about [`Outcome::HostKeyProblem`]. For a changed key, see
+    /// [`Client::known_host`].
+    pub host_key_issue: Option<HostKeyIssue>,
+    /// SHA-256 fingerprint of the key that the server has, or the last one on the
+    /// way to it.
+    pub host_key: Option<String>,
 }
 
 /// The kinds of signatures that a server accepts from keys. Many servers tell, and
@@ -213,6 +387,16 @@ impl Accepted {
             _ => algorithm == kind,
         }))
     }
+}
+
+/// Whether the last server in the messages of `ssh -v` agreed to a key, and then did not
+/// let us in. It agrees before the key has to sign anything.
+fn accepts_a_key(log: &str) -> bool {
+    // Servers on the way come first.
+    let start = log.rfind("debug1: Remote protocol version ");
+    let lines = log[start.unwrap_or_default()..].lines();
+    let has = |text: &str| lines.clone().any(|line| line.starts_with(text));
+    has("debug1: Server accepts key: ") && !has("Authenticated to ")
 }
 
 impl TestReport {
@@ -248,6 +432,9 @@ impl TestReport {
             Outcome::Success
         } else if find("Host key verification failed") {
             Outcome::HostKeyProblem
+        } else if accepts_a_key(log) {
+            // Some servers hang up if an answer takes too long.
+            Outcome::NeedsAnswer
         } else if find("Permission denied") || find("Too many authentication failures") {
             Outcome::AuthenticationFailed
         } else {
@@ -265,6 +452,13 @@ impl TestReport {
                 .collect::<Vec<_>>()
                 .join("\n"),
             accepted: Accepted::parse(log),
+            host_key_issue: (outcome == Outcome::HostKeyProblem).then(|| HostKeyIssue::parse(log)),
+            host_key: log
+                .lines()
+                .filter_map(|line| line.strip_prefix("debug1: Server host "))
+                .next_back()
+                .and_then(|line| line.split_whitespace().find(|w| w.starts_with("SHA256:")))
+                .map(str::to_owned),
         }
     }
 }
@@ -272,8 +466,6 @@ impl TestReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    use std::{io::Write as _, process::Stdio};
 
     #[test]
     fn connect_rejects_a_host_that_looks_like_an_option() {
@@ -282,11 +474,6 @@ mod tests {
                 .connect("-oProxyCommand=touch /tmp/x")
                 .is_err()
         );
-    }
-
-    #[test]
-    fn install_script_can_be_quoted_for_the_remote_shell() {
-        assert!(!INSTALL_KEY.contains('\''));
     }
 
     #[cfg(unix)]
@@ -299,7 +486,7 @@ mod tests {
         std::fs::write(&file, "ssh-ed25519 AAAA no-line-break").unwrap();
         for _ in 0..2 {
             let mut child = Command::new("sh")
-                .args(["-c", INSTALL_KEY])
+                .args(["-c", INSTALL_KEY.text])
                 .env("HOME", &home)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -363,6 +550,38 @@ mod tests {
         assert_eq!(outcome(1, login), Outcome::Success);
         assert_eq!(outcome(255, login), Outcome::Success);
         assert_eq!(outcome(255, ""), Outcome::Unreachable);
+    }
+
+    #[test]
+    fn report_tells_a_locked_key_from_one_that_is_not_accepted() {
+        let outcome = |log: &str| TestReport::parse(Some(255), log).outcome;
+        let server = "debug1: Remote protocol version 2.0, remote software version x\n";
+        let accepted = "debug1: Server accepts key: /k/id ED25519 SHA256:aaa explicit\n";
+        let denied = "git@example.org: Permission denied (publickey).\n";
+        assert_eq!(
+            outcome(&[server, accepted, denied].concat()),
+            Outcome::NeedsAnswer
+        );
+        assert_eq!(
+            outcome(&[server, denied].concat()),
+            Outcome::AuthenticationFailed
+        );
+        // Only a server on the way accepted a key.
+        assert_eq!(
+            outcome(&[server, accepted, server, denied].concat()),
+            Outcome::AuthenticationFailed
+        );
+        assert_eq!(
+            outcome(&[server, accepted, "Connection closed.\n"].concat()),
+            Outcome::NeedsAnswer
+        );
+        // The server on the way let us in, and the target cannot be reached.
+        let way = "debug1: Executing proxy command: exec ssh -v -W '[target]:22' jump\n";
+        let jump = "Authenticated to jump ([192.0.2.1]:22) using \"publickey\".\n";
+        assert_eq!(
+            outcome(&[way, server, accepted, jump].concat()),
+            Outcome::Unreachable
+        );
     }
 
     #[test]

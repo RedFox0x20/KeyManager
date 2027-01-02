@@ -2,9 +2,11 @@
 
 use super::fields::CertificateField;
 use crate::activity;
-use crate::gui::pages::parts::FileField;
+use crate::gui::pages::parts::{Browse, FileField};
 use crate::gui::pages::{Shared, finish_work};
-use crate::gui::widgets::{NewPassphrase, SecretInput, description, primary_button, text_field};
+use crate::gui::widgets::{
+    NewPassphrase, SecretInput, description, item_title, primary_button, text_field, working,
+};
 use crate::gui::worker::{Task, Work};
 use crate::messages::{printable, write_file};
 use crate::smime::{Stored, store};
@@ -17,7 +19,7 @@ use km_x509::pkcs12;
 use km_x509::store::PrivatePart;
 use secrecy::SecretString;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use zeroize::Zeroizing;
 
 #[derive(Default)]
@@ -28,7 +30,7 @@ pub struct Exchange {
     name: String,
     passphrase: NewPassphrase,
     own: CertificateField,
-    target: String,
+    target: FileField,
     new_password: SecretInput,
     repeat: SecretInput,
     work: Option<Work>,
@@ -79,14 +81,18 @@ impl Exchange {
         }
     }
 
-    /// Returns whether the stored certificates changed.
-    pub fn show(&mut self, ui: &mut Ui, certificates: &[Stored], shared: &mut Shared) -> bool {
-        let changed = finish_work(&mut self.work, shared);
+    /// Takes the result of work that has ended. Returns whether the stored
+    /// certificates may have changed.
+    pub fn collect(&mut self, shared: &mut Shared) -> bool {
+        finish_work(&mut self.work, shared)
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, certificates: &[Stored], shared: &Shared) {
         description(
             ui,
             "PKCS#12 files (.p12, .pfx) hold a certificate and its private key.",
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.exports, false, "Import");
             ui.selectable_value(&mut self.exports, true, "Export");
         });
@@ -97,12 +103,11 @@ impl Exchange {
         };
         if let Some(work) = work {
             let work = move || work().map_err(|error| format!("{error:#}"));
-            self.work = Some(Task::spawn(ui.ctx(), work));
+            self.work = Some(Task::action(ui.ctx(), work));
         }
         if self.work.is_some() {
-            ui.spinner();
+            working(ui, "Working");
         }
-        changed
     }
 
     fn show_import(
@@ -110,10 +115,11 @@ impl Exchange {
         ui: &mut Ui,
         shared: &Shared,
     ) -> Option<Box<dyn FnOnce() -> Result<String> + Send>> {
-        let hint = "Type a path, or drop a file here";
+        let hint = crate::gui::file_hint();
         self.source.show(ui, "PKCS#12 file", hint, shared);
         self.password.show(ui, "Password of the file");
         text_field(ui, "Name for the certificate", &mut self.name, "work");
+        item_title(ui, "Password for the key here");
         ui.push_id("import", |ui| self.passphrase.show(ui));
         let problem = self.passphrase.problem();
         let is_filled = !self.source.is_empty() && !self.name.trim().is_empty();
@@ -148,10 +154,12 @@ impl Exchange {
         {
             return None;
         }
-        let unlocked = self.own.show_passphrase(ui, "Passphrase of its key");
+        let unlocked = self.own.show_passphrase(ui, "Password of its key");
         self.new_password.show(ui, "New password for the file");
         self.repeat.show(ui, "Repeat the password");
-        text_field(ui, "Save as", &mut self.target, "/home/me/work.p12");
+        let hint = "/home/me/work.p12";
+        self.target
+            .show_for(ui, "Save as", hint, Browse::NewFile, shared);
         let is_equal = self.new_password.matches(&self.repeat);
         if !is_equal {
             description(ui, "The passwords do not match.");
@@ -159,7 +167,7 @@ impl Exchange {
         let ready = unlocked
             && is_equal
             && !self.new_password.is_empty()
-            && !self.target.trim().is_empty()
+            && !self.target.is_empty()
             && self.work.is_none();
         if !primary_button(ui, "Export certificate", ready) {
             return None;
@@ -168,7 +176,7 @@ impl Exchange {
         let paths = shared.paths.clone();
         let (passphrase, password) = (self.own.take_passphrase(), self.new_password.take());
         self.repeat = SecretInput::default();
-        let file = PathBuf::from(self.target.trim());
+        let file = self.target.path();
         Some(Box::new(move || {
             export(&paths, &name, passphrase.as_ref(), &password, &file)
         }))

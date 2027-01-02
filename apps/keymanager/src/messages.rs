@@ -10,7 +10,7 @@ use km_core::outdated::Outdated;
 use km_discovery::contacts::{Book, Kind, Trust};
 use km_pgp::PublicKey;
 use km_pgp::gnupg::{Belief, Gnupg, Judged};
-use km_pgp::info::{Status, key_id, now};
+use km_pgp::info::{KeyInfo, Status, key_id, now};
 use km_pgp::message::{self, Opener, Recipient, SHA1, Verdict, broken_hash};
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::fs::{Access, Existing, Staged};
@@ -49,6 +49,38 @@ pub fn clean_lines(text: &str) -> impl Iterator<Item = char> {
     text.char_indices()
         .filter(|&(at, c)| c != '\r' || !text[at + 1..].starts_with('\n'))
         .map(move |(_, c)| if is_kept(c) { c } else { '\u{fffd}' })
+}
+
+/// Contents from others in a form that a terminal may show, or `None` if they are
+/// not text. They end with a line break, so that whatever we say next has a line of
+/// its own, and cannot look like a part of them.
+pub fn for_terminal(contents: &[u8]) -> Option<Zeroizing<String>> {
+    let text = std::str::from_utf8(contents).ok()?;
+    if text.contains('\0') {
+        return None;
+    }
+    let size: usize = clean_lines(text).map(char::len_utf8).sum();
+    // Large enough at once, since the contents can be secret.
+    let mut clean = Zeroizing::new(String::with_capacity(size + 1));
+    clean.extend(clean_lines(text));
+    if !clean.is_empty() && !clean.ends_with('\n') {
+        clean.push('\n');
+    }
+    Some(clean)
+}
+
+/// Shows a line on standard error. If nobody reads that any more, there is nothing to
+/// tell, and what the command does goes on.
+pub fn tell(text: &str) {
+    ask(&format!("{text}\n"));
+}
+
+/// Like [`tell`], without a line break, for a question.
+pub fn ask(text: &str) {
+    let mut stderr = io::stderr().lock();
+    let _ = stderr
+        .write_all(text.as_bytes())
+        .and_then(|()| stderr.flush());
 }
 
 /// Writes to standard output. The buffer of the standard library would keep
@@ -122,9 +154,6 @@ pub enum Outcome {
     /// verified, or one in the list of allowed signers.
     Valid,
     /// Genuine, but nobody confirmed whose key it is.
-    // Scripts know both kinds of doubt by this name. Two more fields of the JSON
-    // output tell them apart.
-    #[serde(rename = "unknown-key")]
     Unconfirmed,
     /// The key is not here, or not in the list that has to be used.
     UnknownKey,
@@ -150,7 +179,7 @@ pub enum Standing {
 }
 
 /// The result of checking a signature, in words.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub outcome: Outcome,
     pub trust: Standing,
@@ -161,16 +190,12 @@ pub struct Report {
     pub created: Option<u64>,
     /// Whether the signature fits the contents. It may still be worthless, for
     /// example because the key was revoked.
-    #[serde(skip)]
     pub intact: bool,
     /// Whether GnuPG checked it, and not this program.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub by_gnupg: bool,
     /// Whether it was refused only because of SHA-1, which the user can accept.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub needs_sha1: bool,
     /// What the result relies on although it is outdated.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Outdated>,
 }
 
@@ -212,6 +237,39 @@ pub fn forged(reports: &[Report]) -> Option<&Report> {
     reports
         .iter()
         .find(|report| report.outcome == Outcome::Invalid && !report.intact)
+}
+
+/// Whom a key belongs to according to the contacts, and its trust.
+pub fn contact_of(contacts: &Book, kind: Kind, id: &str) -> Option<(String, Trust)> {
+    let (contact, key) = contacts.owner(kind, id)?;
+    Some((printable(&contact.name), key.trust))
+}
+
+/// Whose OpenPGP key it is. The name on a key can be anything, so the one that the
+/// user chose for the contact comes first.
+pub fn name_of(contacts: &Book, info: &KeyInfo) -> String {
+    contact_of(contacts, Kind::OpenPgp, &info.fingerprint)
+        .map_or_else(|| printable(info.name()), |(name, _)| name)
+}
+
+/// A note about a key that somebody else seems to have revoked for the owner.
+pub fn other_revocation(info: &KeyInfo) -> Option<String> {
+    // Nothing is left to doubt if the owner did it too.
+    let revoker = info
+        .revoked_by
+        .as_ref()
+        .filter(|_| info.revoked.is_none())?;
+    Some(format!(
+        "The key seems to be revoked by somebody whom its owner allowed to do so (key {revoker}). \
+         This cannot be checked here, so ask the owner."
+    ))
+}
+
+/// What to say about a signature with a condition that nobody here understands.
+fn describe_conditional() -> (Outcome, String) {
+    let text = "Cannot be checked: the signer attached a condition that this program does not \
+                know.";
+    (Outcome::UnknownKey, text.to_owned())
 }
 
 /// Describes an intact signature by a key that is here.
@@ -373,8 +431,7 @@ impl KnownKeys {
 
     /// Whom a key belongs to according to the contacts, and its trust.
     fn contact(&self, kind: Kind, id: &str) -> Option<(String, Trust)> {
-        let (contact, key) = self.contacts.owner(kind, id)?;
-        Some((printable(&contact.name), key.trust))
+        contact_of(&self.contacts, kind, id)
     }
 
     /// Describes signatures. For those by keys that are not here, `ask` lets GnuPG
@@ -435,7 +492,10 @@ impl KnownKeys {
                 let text = "Cannot be checked: GnuPG does not have the key of the signer.";
                 (Outcome::UnknownKey, text.to_owned())
             }
-            _ => describe_worthless(&judged.verdict, &name),
+            Verdict::UnknownCondition => describe_conditional(),
+            Verdict::Revoked | Verdict::Expired | Verdict::Invalid => {
+                describe_worthless(&judged.verdict, &name)
+            }
         };
         Report {
             outcome,
@@ -455,17 +515,15 @@ impl KnownKeys {
         let id = info.map_or("", |info| &info.fingerprint);
         let contact = self.contact(Kind::OpenPgp, id);
         let trust = match &contact {
-            _ if info.is_none() => Standing::Unknown,
+            _ if info.is_none() || checked.verdict == Verdict::UnknownCondition => {
+                Standing::Unknown
+            }
             Some((_, Trust::Rejected)) => Standing::Rejected,
             _ if self.own.iter().any(|own| own == id) => Standing::Own,
             Some((_, Trust::Verified)) => Standing::Verified,
             _ => Standing::Unverified,
         };
-        let name = match contact {
-            // The name on a key can be anything; this one is from the user.
-            Some((name, _)) => name,
-            None => info.map_or_else(String::new, |info| printable(info.name())),
-        };
+        let name = info.map_or_else(String::new, |info| name_of(&self.contacts, info));
         let hash = checked.details.hash_algorithm;
         let accepted = self.accepts(&checked.verdict, hash);
         let (outcome, summary) = match checked.verdict {
@@ -484,13 +542,16 @@ impl KnownKeys {
                 } else {
                     String::new()
                 };
-                (outcome, text + note + &hint)
+                let revocation = info.and_then(other_revocation);
+                let revocation = revocation.map_or_else(String::new, |note| format!(" {note}"));
+                (outcome, text + note + &hint + &revocation)
             }
             Verdict::UnknownKey => {
                 let text =
                     "Cannot be checked: the key of the signer is not among your OpenPGP keys.";
                 (Outcome::UnknownKey, text.to_owned())
             }
+            Verdict::UnknownCondition => describe_conditional(),
             Verdict::Revoked | Verdict::Expired | Verdict::Invalid => {
                 describe_worthless(&checked.verdict, &name)
             }

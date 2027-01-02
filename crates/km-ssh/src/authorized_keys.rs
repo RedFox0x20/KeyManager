@@ -6,31 +6,16 @@
 use crate::login::Login;
 use crate::rotation::{Rotation, RotationError};
 use crate::session::is_complete;
+use km_platform::command::Script;
 
 /// Printed by our scripts. Without it, the server ran something else.
 const MARK: &str = "keymanager-";
 
-/// Prints the lines of the keys whose encoded forms are on standard input:
-/// those of the first, those of the second, and those of the first in the other
-/// file that servers read by default.
-///
-/// Like all scripts here, it contains no single quotes, because the remote
-/// shell gets it as `sh -c '…'`.
-const READ_LINES: &str = "LC_ALL=C; export LC_ALL; f=~/.ssh/authorized_keys; \
-    read -r old && read -r new && [ -n \"$old\" ] && [ -n \"$new\" ] || exit 4; \
-    find() { [ ! -e \"$2\" ] || grep -F -- \"$1\" \"$2\" || [ $? -eq 1 ] || exit 5; }; \
-    echo keymanager-old; find \"$old\" \"$f\"; \
-    echo keymanager-new; find \"$new\" \"$f\"; \
-    echo keymanager-more; find \"$old\" \"${f}2\"; \
-    echo keymanager-end";
+/// Prints the lines of two keys, whose encoded forms are on standard input.
+const READ_LINES: Script = km_platform::script!("read-lines.sh");
 
 /// Adds each line on standard input to the list, unless it is there already.
-const ADD_LINES: &str = "echo keymanager-start; umask 077; f=~/.ssh/authorized_keys; [ -f \"$f\" ] || exit 5; \
-    while IFS= read -r line; do \
-    if ! grep -qxF -- \"$line\" \"$f\"; then \
-    if [ -n \"$(tail -c1 \"$f\")\" ]; then echo >> \"$f\" || exit 5; fi; \
-    printf \"%s\\n\" \"$line\" >> \"$f\" || exit 5; fi; done; \
-    echo keymanager-end";
+const ADD_LINES: Script = km_platform::script!("add-lines.sh");
 
 /// Exit code of the scripts when they cannot use the list.
 const UNUSABLE_LIST: i32 = 5;
@@ -186,7 +171,7 @@ fn check_run(code: Option<i32>, output: &str) -> Result<(), RotationError> {
 pub fn read(login: &Login, rotation: &Rotation) -> Result<Restrictions, RotationError> {
     let (old, new) = (&rotation.old_public_key, &rotation.new_public_key);
     let input = format!("{}\n{}\n", blob(old), blob(new));
-    let result = login.run(READ_LINES, &input)?;
+    let result = login.look(READ_LINES, &input)?;
     check_run(result.code, &result.output)?;
     parse(&result.output, rotation)
 }
@@ -302,7 +287,6 @@ mod tests {
 
     #[cfg(unix)]
     fn run(home: &std::path::Path, script: &str, input: &str) -> (Option<i32>, String) {
-        assert!(!script.contains('\''));
         let mut child = Command::new("sh")
             .args(["-c", script])
             .env("HOME", home)
@@ -328,19 +312,19 @@ mod tests {
         let before = format!("ssh-x OTHER\n{options} ssh-ed25519 AAAA me");
         std::fs::write(&list, &before).unwrap();
 
-        let (code, output) = run(home.path(), READ_LINES, "AAAA\nBBBB\n");
+        let (code, output) = run(home.path(), READ_LINES.text, "AAAA\nBBBB\n");
         check_run(code, &output).unwrap();
         let found = parse(&output, &rotation()).unwrap();
         assert_eq!(found.old, [options]);
         let lines = found.lines_for("ssh-x BBBB next");
         for _ in 0..2 {
-            let (code, output) = run(home.path(), ADD_LINES, &format!("{}\n", lines[0]));
+            let (code, output) = run(home.path(), ADD_LINES.text, &format!("{}\n", lines[0]));
             check_run(code, &output).unwrap();
             let after = std::fs::read_to_string(&list).unwrap();
             assert_eq!(after, format!("{before}\n{options} ssh-x BBBB next\n"));
         }
         // A line that was cut off on the way is not used.
-        run(home.path(), ADD_LINES, "command=\"x");
+        run(home.path(), ADD_LINES.text, "command=\"x");
         let after = std::fs::read_to_string(&list).unwrap();
         assert!(!after.contains("command=\"x"));
     }

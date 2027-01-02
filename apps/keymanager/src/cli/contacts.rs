@@ -1,9 +1,10 @@
 //! `keymanager contacts`: other people, their keys, and whom to trust.
 
+use super::rows::{known, time};
 use super::{Context, Exit};
 use crate::contacts::{
-    Candidate, Notice, Search, add, allow_signing, compare, export, grouped, is_allowed_signer,
-    open_book, publish, read_candidates, remove, set_trust,
+    Candidate, Notice, Search, accepting_lists, add, allow_signing, compare, export, grouped,
+    is_allowed_signer, open_book, publish, read_candidates, remove, set_trust,
 };
 use crate::dates;
 use crate::messages::printable;
@@ -67,8 +68,7 @@ pub enum Command {
     /// Remove a person, or only one key
     Remove {
         contact: String,
-        /// Fingerprint of the key
-        #[arg(long)]
+        /// Remove only this key
         key: Option<String>,
     },
     /// Send your own public OpenPGP key to a server, which cannot be undone
@@ -112,14 +112,75 @@ pub struct Find {
     key: Option<String>,
 }
 
+/// A name for scripts, as in other commands.
+const fn kind_id(kind: Kind) -> &'static str {
+    match kind {
+        Kind::OpenPgp => "openpgp",
+        Kind::Ssh => "ssh",
+        Kind::Age => "age",
+    }
+}
+
+/// The fingerprint of a key, if it has one. Those of age are known by themselves.
+fn fingerprint(key: &ContactKey) -> Option<&str> {
+    (key.kind != Kind::Age).then_some(&key.id)
+}
+
+/// The key itself, if it is stored with the person.
+fn public_key(key: &ContactKey) -> Option<&str> {
+    match key.kind {
+        Kind::Age => Some(&key.id),
+        Kind::OpenPgp | Kind::Ssh => key.public_key.as_deref(),
+    }
+}
+
+#[derive(Serialize)]
+struct KeyRow<'a> {
+    kind: &'static str,
+    fingerprint: Option<&'a str>,
+    public_key: Option<&'a str>,
+    trust: Trust,
+    source: Option<&'a str>,
+    added: Option<u64>,
+    /// Whether git and `ssh-keygen` accept signatures by it.
+    allowed_signer: bool,
+}
+
+#[derive(Serialize)]
+struct ContactRow<'a> {
+    name: &'a str,
+    addresses: &'a [String],
+    keys: Vec<KeyRow<'a>>,
+}
+
+impl<'a> ContactRow<'a> {
+    fn new(contact: &'a Contact, cx: &Context) -> Self {
+        let keys = contact.keys.iter().map(|key| KeyRow {
+            kind: kind_id(key.kind),
+            fingerprint: fingerprint(key),
+            public_key: public_key(key),
+            trust: key.trust,
+            source: known(&key.source),
+            added: time(key.added),
+            allowed_signer: is_allowed_signer(&cx.paths, key),
+        });
+        Self {
+            name: &contact.name,
+            addresses: &contact.addresses,
+            keys: keys.collect(),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct CandidateRow<'a> {
-    kind: Kind,
-    id: &'a str,
+    kind: &'static str,
+    fingerprint: Option<&'a str>,
+    public_key: Option<&'a str>,
     name: Option<&'a str>,
     algorithm: Option<&'a str>,
     strength: Option<&'static str>,
-    source: &'a str,
+    source: Option<&'a str>,
     problem: Option<&'a str>,
     warning: Option<String>,
 }
@@ -159,7 +220,8 @@ fn describe(contact: &Contact, cx: &Context) -> String {
 fn show(name: &str, cx: &Context) -> Result<()> {
     let book = open_book(&cx.paths)?;
     let contact = book.find(name)?;
-    cx.out.print(contact, &describe(contact, cx))
+    cx.out
+        .print(ContactRow::new(contact, cx), &describe(contact, cx))
 }
 
 fn describe_candidate(candidate: &Candidate) -> String {
@@ -190,12 +252,13 @@ fn preview(
         let rows = candidates.iter().zip(&notices).map(|(candidate, notice)| {
             let key = &candidate.key;
             CandidateRow {
-                kind: key.kind,
-                id: &key.id,
+                kind: kind_id(key.kind),
+                fingerprint: fingerprint(key),
+                public_key: public_key(key),
                 name: candidate.name.as_deref(),
                 algorithm: candidate.algorithm.as_deref(),
                 strength: candidate.strength.map(Strength::id),
-                source: &key.source,
+                source: known(&key.source),
                 problem: candidate.problem.as_deref(),
                 warning: match notice {
                     Some(Notice::Warning(text)) => Some(text.clone()),
@@ -252,7 +315,7 @@ fn find(args: &Find, cx: &Context) -> Result<()> {
         _ => bail!("say what to look for"),
     };
     cx.message(&format!("Asking {}…", search.servers()?));
-    let mut found = search.run()?;
+    let mut found = cx.wait("Waiting for an answer", || search.run())?;
     if let Some(wanted) = &args.key {
         let wanted: String = wanted.split_whitespace().collect();
         found.retain(|candidate| candidate.key.id.eq_ignore_ascii_case(&wanted));
@@ -332,8 +395,8 @@ fn trust(
         }
         set_trust(&cx.paths, &name, &key.id, Trust::Verified)?;
     }
-    if sign {
-        allow_signing(&cx.paths, &name, &key.id)?;
+    if sign && let Some(todo) = allow_signing(&cx.paths, &name, &key.id)? {
+        cx.message(&todo);
     }
     show(&name, cx)
 }
@@ -342,10 +405,16 @@ fn trust(
 fn forget(contact: &str, key: Option<&str>, cx: &Context) -> Result<()> {
     let book = open_book(&cx.paths)?;
     let contact = book.find(contact)?;
-    let what = match key {
-        Some(key) => format!("the key {} of {}", contact.key(Some(key))?.id, contact.name),
-        None => contact.name.clone(),
+    let (what, keys) = match key {
+        Some(key) => {
+            let key = contact.key(Some(key))?;
+            let what = format!("the key {} of {}", key.id, contact.name);
+            (what, std::slice::from_ref(key))
+        }
+        None => (contact.name.clone(), &contact.keys[..]),
     };
+    // Afterwards, nobody would find the key in this program any more.
+    warn_about_list(keys, cx);
     cx.confirm(&format!("Remove {}?", printable(&what)))?;
     remove(&cx.paths, &contact.name, key)?;
     cx.message(&format!("Removed {}.", printable(&what)));
@@ -370,7 +439,9 @@ fn send(key: &str, server: &Server, cx: &Context) -> Result<()> {
          there, for good."
     ))?;
     cx.message(&format!("Contacting {server}…"));
-    publish(&cx.paths, server, &key.info.fingerprint)?;
+    cx.wait("Waiting for an answer", || {
+        publish(&cx.paths, server, &key.info.fingerprint)
+    })?;
     cx.message(&format!(
         "{server} accepted the key. Some servers show your name only after you confirm \
          your address there."
@@ -383,7 +454,9 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::List => {
             let book = open_book(&cx.paths)?;
             let texts: Vec<_> = book.contacts().iter().map(|c| describe(c, cx)).collect();
-            cx.out.print(book.contacts(), &texts.join("\n"))?;
+            let rows = book.contacts().iter().map(|c| ContactRow::new(c, cx));
+            let rows: Vec<_> = rows.collect();
+            cx.out.print(rows, &texts.join("\n"))?;
         }
         Command::Show { contact } => show(contact, cx)?,
         Command::Add {
@@ -416,7 +489,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         } => {
             let (name, key) = select(contact, key.as_deref(), cx)?;
             set_trust(&cx.paths, &name, &key.id, Trust::Unknown)?;
-            warn_about_list(&key, cx);
+            warn_about_list(std::slice::from_ref(&key), cx);
             show(&name, cx)?;
         }
         Command::Trust {
@@ -435,7 +508,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Reject { contact, key } => {
             let (name, key) = select(contact, key.as_deref(), cx)?;
             set_trust(&cx.paths, &name, &key.id, Trust::Rejected)?;
-            warn_about_list(&key, cx);
+            warn_about_list(std::slice::from_ref(&key), cx);
             show(&name, cx)?;
         }
         Command::Remove { contact, key } => forget(contact, key.as_deref(), cx)?,
@@ -443,18 +516,22 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Export { contact } => {
             let book = open_book(&cx.paths)?;
             let text = export(&cx.paths, book.find(contact)?)?;
-            cx.out.print(&text, &text)?;
+            cx.out.text(&text)?;
         }
     }
     Ok(Exit::Success)
 }
 
 /// Other programs do not know what the user thinks of a key.
-fn warn_about_list(key: &ContactKey, cx: &Context) {
-    if is_allowed_signer(&cx.paths, key) {
-        let file = crate::messages::allowed_signers_file(&cx.paths);
+fn warn_about_list(keys: &[ContactKey], cx: &Context) {
+    for file in accepting_lists(&cx.paths, keys) {
+        let what = if keys.len() == 1 {
+            "this key"
+        } else {
+            "a key of this person"
+        };
         cx.message(&format!(
-            "WARNING: git still accepts this key. Remove its line from {}.",
+            "WARNING: git still accepts {what}. Remove its line from {}.",
             file.display()
         ));
     }

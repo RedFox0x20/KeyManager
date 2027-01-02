@@ -1,8 +1,8 @@
 //! Signing, and checking signatures.
 
 use super::key::{self, Hash, Signer};
-use super::{CmsError, ID_DATA, ID_SIGNED, read_info, write_info};
-use crate::chain::{Certificate, Purpose, Trust, check, check_path};
+use super::{CmsError, ID_DATA, ID_SIGNED, MOST_SIGNERS, read_info, write_info};
+use crate::chain::{Case, Certificate, Judgement, Purpose, Trust};
 use crate::inspect::SHORTEST_RSA;
 use crate::text::one_line;
 use crate::trust::{Revocation, Trusted, Voucher};
@@ -279,12 +279,49 @@ fn refusal(weak: Weak, certificate: &Certificate) -> String {
     }
 }
 
+/// Certificates of signers. Each is judged only once, however often it signed.
+struct Signers<'a> {
+    judge: &'a Judge<'a>,
+    /// Those in the message.
+    certificates: &'a [Certificate],
+    judged: Vec<(&'a Certificate, Case<'a>, Judgement)>,
+}
+
+impl<'a> Signers<'a> {
+    fn find(&self, id: &SignerIdentifier) -> Option<&'a Certificate> {
+        let trusted = self.judge.trusted;
+        self.certificates
+            .iter()
+            .chain(&trusted.authorities)
+            .chain(&trusted.issuers)
+            .find(|certificate| is_signer(certificate, id))
+    }
+
+    /// What the certificate is worth now. The other value answers for other times.
+    fn judge(&mut self, signer: &'a Certificate) -> (Judgement, &mut Case<'a>) {
+        let known = self.judged.iter().position(|(known, ..)| *known == signer);
+        let index = known.unwrap_or(self.judged.len());
+        if known.is_none() {
+            let Judge {
+                trusted,
+                purpose,
+                now,
+                accepted,
+            } = *self.judge;
+            let mut case = Case::new(signer, self.certificates, trusted, purpose, accepted);
+            let judgement = case.judge(now);
+            self.judged.push((signer, case, judgement));
+        }
+        let (_, case, judgement) = &mut self.judged[index];
+        (judgement.clone(), case)
+    }
+}
+
 fn check_signature(
     info: &SignerInfo,
-    certificates: &[Certificate],
+    signers: &mut Signers<'_>,
     content_type: ObjectIdentifier,
     content: &[u8],
-    judge: &Judge<'_>,
 ) -> Signature {
     let attributes = info
         .signed_attrs
@@ -293,83 +330,54 @@ fn check_signature(
     let time = attribute(&attributes, SIGNING_TIME)
         .and_then(|value| value.decode_as::<Time>().ok())
         .map(|time| time.to_unix_duration().as_secs());
-    let certificate = certificates
-        .iter()
-        .chain(&judge.trusted.authorities)
-        .chain(&judge.trusted.issuers)
-        .find(|certificate| is_signer(certificate, &info.sid))
-        .cloned();
-    let Some(signer) = &certificate else {
-        return Signature {
-            certificate: None,
-            time,
-            verdict: Verdict::Invalid(
-                "the certificate of the signer is missing, so it cannot be checked".to_owned(),
-            ),
-            intact: false,
-            revocation: Revocation::Unknown,
-            voucher: None,
-            needs: Weak::NONE,
-            weak: Weak::NONE,
-            outdated: Vec::new(),
-            attributes,
-        };
+    // A signature that proves nothing, whoever made it.
+    let worthless = |certificate: Option<&Certificate>, reason: String| Signature {
+        certificate: certificate.cloned(),
+        time,
+        verdict: Verdict::Invalid(reason),
+        intact: false,
+        revocation: Revocation::NotApplicable,
+        voucher: None,
+        needs: Weak::NONE,
+        weak: Weak::NONE,
+        outdated: Vec::new(),
+        attributes: attributes.clone(),
     };
-    let contents = check_contents(info, signer, content_type, content);
-    let own_weak = contents.as_ref().copied().unwrap_or_default();
-    let fits = contents.is_ok();
-    let refused = own_weak.without(judge.accepted);
-    let contents = contents.and_then(|_| {
-        if refused.is_none() {
-            Ok(())
-        } else {
-            Err(refusal(refused, signer))
-        }
-    });
-    let intact = contents.is_ok();
-    let judgement = check(
-        signer,
-        certificates,
-        judge.trusted,
-        judge.purpose,
-        judge.now,
-        judge.accepted,
-    );
-    let was_trusted = |time| {
-        let path = check_path(
-            signer,
-            certificates,
-            judge.trusted,
-            judge.purpose,
-            time,
-            judge.accepted,
-        );
-        path.trust == Trust::Trusted
+    let Some(signer) = signers.find(&info.sid) else {
+        let reason = "the certificate of the signer is missing, so it cannot be checked";
+        return worthless(None, reason.to_owned());
     };
-    let verdict = match contents {
-        Err(reason) => Verdict::Invalid(reason),
-        Ok(()) => match judgement.trust {
+    // Judging a certificate can take long, so this comes first.
+    let own_weak = match check_contents(info, signer, content_type, content) {
+        Ok(weak) => weak,
+        Err(reason) => return worthless(Some(signer), reason),
+    };
+    let Judge { now, accepted, .. } = *signers.judge;
+    let refused = own_weak.without(accepted);
+    let intact = refused.is_none();
+    let (judgement, case) = signers.judge(signer);
+    let mut was_trusted = |time| case.follow(time).trust == Trust::Trusted;
+    let verdict = if intact {
+        match judgement.trust {
             Trust::Trusted => Verdict::Trusted,
             Trust::Unknown => Verdict::UnknownSigner,
             Trust::Expired => Verdict::Expired {
-                when_signed: time.is_some_and(|time| time <= judge.now && was_trusted(time)),
+                when_signed: time.is_some_and(|time| time <= now && was_trusted(time)),
             },
             // The time in the signature is no proof that it is older.
             Trust::Revoked(reason) => Verdict::Revoked(reason),
             Trust::Refused(reason) => {
                 Verdict::Invalid(format!("the certificate is not acceptable: {reason}"))
             }
-        },
+        }
+    } else {
+        Verdict::Invalid(refusal(refused, signer))
     };
     // Everything at once, so that the user is not asked again for the next reason.
-    let weak = if fits {
-        own_weak.and(judgement.needs).and(judgement.accepted)
-    } else {
-        Weak::NONE
-    };
-    let is_refused = !refused.is_none() || !judgement.needs.is_none();
+    let weak = own_weak.and(judgement.needs).and(judgement.accepted);
+    let is_refused = !intact || !judgement.needs.is_none();
     Signature {
-        certificate,
+        certificate: Some(signer.clone()),
         time,
         verdict,
         voucher: judgement.voucher.filter(|_| intact),
@@ -397,6 +405,10 @@ pub(crate) fn verify_for(
         return Err(CmsError::WrongKind("signed"));
     }
     let data: SignedData = info.content.decode_as().map_err(|_| CmsError::Unreadable)?;
+    let infos = &data.signer_infos.0;
+    if infos.len() > MOST_SIGNERS {
+        return Err(CmsError::TooManySigners(infos.len()));
+    }
     let own = match &data.encap_content_info.econtent {
         Some(content) => Some(
             content
@@ -417,11 +429,14 @@ pub(crate) fn verify_for(
         }
     }
     let content_type = data.encap_content_info.econtent_type;
-    let signatures = data
-        .signer_infos
-        .0
+    let mut signers = Signers {
+        judge,
+        certificates: &certificates,
+        judged: Vec::new(),
+    };
+    let signatures = infos
         .iter()
-        .map(|info| check_signature(info, &certificates, content_type, content, judge))
+        .map(|info| check_signature(info, &mut signers, content_type, content))
         .collect();
     Ok(Signed {
         // Contents that nobody checked are never handed out.
@@ -456,4 +471,83 @@ pub fn verify(
         accepted,
     };
     verify_for(message, detached, &judge)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ca::generate_key;
+    use crate::issue::{Template, Usage, now, self_signed};
+    use km_core::algorithm::CertAlgorithm;
+
+    const TEXT: &[u8] = b"Pay 10 euros to Bob";
+
+    fn signer() -> Signer {
+        let key = generate_key(CertAlgorithm::EcdsaP256).unwrap();
+        let template = Template {
+            names: vec!["bob@example.org".parse().unwrap()],
+            usages: vec![Usage::Email],
+            not_after: now() + 1000,
+            ..Template::default()
+        };
+        let chain = self_signed(&template, &key).unwrap().chain;
+        Signer::new(&chain, key.serialized_der()).unwrap()
+    }
+
+    fn read(message: &[u8]) -> SignedData {
+        read_info(message).unwrap().content.decode_as().unwrap()
+    }
+
+    /// A message that the same person signed several times.
+    fn signed_often(signer: &Signer, times: u64) -> Vec<u8> {
+        let sign = |time| sign(signer, TEXT, Placement::Attached, time).unwrap();
+        let infos = (1..=times).flat_map(|time| read(&sign(time)).signer_infos.0.into_vec());
+        let mut message = read(&sign(1));
+        message.signer_infos = SignerInfos::try_from(infos.collect::<Vec<_>>()).unwrap();
+        write_info(ID_SIGNED, &message).unwrap()
+    }
+
+    #[test]
+    fn a_message_with_too_many_signatures_is_refused() {
+        let signer = signer();
+        let check = |times| {
+            let message = signed_often(&signer, times);
+            verify(&message, None, &Trusted::default(), now(), Weak::NONE)
+        };
+        let most = u64::try_from(MOST_SIGNERS).unwrap();
+        let found = check(most).unwrap();
+        assert_eq!(found.signatures.len(), MOST_SIGNERS);
+        for signature in &found.signatures {
+            assert_eq!(signature.verdict, Verdict::UnknownSigner);
+        }
+        assert!(matches!(check(most + 1), Err(CmsError::TooManySigners(33))));
+    }
+
+    #[test]
+    fn a_certificate_is_judged_once_and_only_if_the_signature_fits() {
+        let signer = signer();
+        let message = read(&signed_often(&signer, 3));
+        let (trusted, certificates) = (Trusted::default(), [signer.certificate().clone()]);
+        let judge = Judge {
+            trusted: &trusted,
+            purpose: Purpose::Message,
+            now: now(),
+            accepted: Weak::NONE,
+        };
+        let mut known = Signers {
+            judge: &judge,
+            certificates: &certificates,
+            judged: Vec::new(),
+        };
+        let mut check = |text: &[u8]| {
+            for info in message.signer_infos.0.iter() {
+                let found = check_signature(info, &mut known, ID_DATA, text);
+                assert_eq!(found.intact, text == TEXT);
+                assert_eq!(found.certificate.as_ref(), Some(signer.certificate()));
+            }
+            known.judged.len()
+        };
+        assert_eq!(check(b"Pay 99 euros to Bob"), 0);
+        assert_eq!(check(TEXT), 1);
+    }
 }

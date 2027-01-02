@@ -4,10 +4,14 @@ use super::Shared;
 use crate::agent_keys::InAgent;
 use crate::cards::{self, OnCard};
 use crate::contacts::{Advice, open_book};
+use crate::gui::browser::Group;
 use crate::gui::card_pin::{CardPin, Unlock};
+use crate::gui::clipboard::copy_secret;
+pub use crate::gui::file_field::{Browse, FileField, Picker};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    SecretInput, callout, description, field_width, labelled, loaded, secret_text, section_gap,
+    NewPassphrase, SecretInput, announced_callout, buttons, callout, description, field_width,
+    item_title, labelled, secret_text, section_gap, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::{Outcome, Report, can_sign, can_sign_somehow, printable};
@@ -19,65 +23,11 @@ use km_pgp::gnupg::GnupgKey;
 use km_pgp::store::{KeyEntry, KeyStore, SecretPart};
 use km_platform::paths::Paths;
 use km_ssh::store::{KeyEntry as SshKeyEntry, KeyStore as SshKeyStore};
+use secrecy::SecretString;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeroize::Zeroizing;
-
-/// Field for the name of a file, with a button to look for it.
-#[derive(Default)]
-pub struct FileField {
-    pub path: String,
-    picker: Option<Task<Option<PathBuf>>>,
-}
-
-impl FileField {
-    pub fn show(&mut self, ui: &mut Ui, label: &str, hint: &str, shared: &Shared) {
-        if let Some(picker) = &mut self.picker {
-            picker.poll();
-            match picker {
-                Task::Running(_) => {}
-                Task::Done(chosen) => {
-                    if let Some(path) = chosen.take() {
-                        self.path = path.display().to_string();
-                    }
-                    self.picker = None;
-                }
-                Task::Failed => self.picker = None,
-            }
-        }
-        labelled(ui, label, |ui| {
-            let row = ui.horizontal(|ui| {
-                // Leaves space for the button in a narrow column.
-                let width = (ui.available_width() - 130.0).clamp(120.0, 480.0);
-                let field = TextEdit::singleline(&mut self.path)
-                    .hint_text(hint)
-                    .desired_width(width);
-                let field = ui.add(field);
-                let button = egui::Button::new(format!("{}  Browse", icon::FOLDER_OPEN));
-                let ready = self.picker.is_none() && shared.may_open_windows;
-                if ui.add_enabled(ready, button).clicked() {
-                    // Some systems insist on starting this in the main thread. The
-                    // waiting must not happen there.
-                    let choice = rfd::AsyncFileDialog::new().pick_file();
-                    self.picker = Some(Task::spawn(ui.ctx(), move || {
-                        pollster::block_on(choice).map(|file| file.path().to_owned())
-                    }));
-                }
-                field
-            });
-            row.inner
-        });
-    }
-
-    pub fn path(&self) -> PathBuf {
-        PathBuf::from(self.path.trim())
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.path.trim().is_empty()
-    }
-}
 
 /// What to work on.
 pub enum Source {
@@ -109,13 +59,18 @@ pub struct Input {
 
 impl Input {
     pub fn show(&mut self, ui: &mut Ui, label: &str, shared: &Shared) {
-        ui.horizontal(|ui| {
+        self.show_for(ui, label, Browse::File, shared);
+    }
+
+    /// The same where a folder is possible too.
+    pub fn show_for(&mut self, ui: &mut Ui, label: &str, browse: Browse, shared: &Shared) {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.is_file, false, "Text");
             ui.selectable_value(&mut self.is_file, true, "File");
         });
         if self.is_file {
-            let hint = "Type a path, or drop a file here";
-            self.file.show(ui, label, hint, shared);
+            let hint = crate::gui::file_hint();
+            self.file.show_for(ui, label, hint, browse, shared);
         } else {
             labelled(ui, label, |ui| {
                 // Long texts scroll inside, so that the button stays near.
@@ -156,6 +111,17 @@ impl Input {
             self.text.clone()
         };
         Subject(self.is_file, text)
+    }
+
+    /// Whether a result is about what is entered now. Unlike a comparison with
+    /// [`Self::subject`], this copies nothing, so it can run in every frame.
+    pub fn is_about(&self, subject: &Subject) -> bool {
+        let text = if self.is_file {
+            self.file.path.trim()
+        } else {
+            &self.text
+        };
+        subject.0 == self.is_file && *subject.1 == text
     }
 
     pub fn source(&self) -> Source {
@@ -222,27 +188,255 @@ fn load_keys(paths: &Paths) -> anyhow::Result<Keys> {
     })
 }
 
+/// Something that a page reads in the background, such as a list of keys. What was read
+/// last stays until it was read again, so that choices and dialogs keep their places.
+pub struct Reading<T> {
+    task: Option<Task<Result<T, String>>>,
+    /// The last result, or why there is none.
+    last: Option<Result<Arc<T>, String>>,
+    is_current: bool,
+}
+
+impl<T> Default for Reading<T> {
+    fn default() -> Self {
+        Self {
+            task: None,
+            last: None,
+            is_current: false,
+        }
+    }
+}
+
+impl<T: Send + 'static> Reading<T> {
+    /// Reads it again when it is needed next.
+    pub fn refresh(&mut self) {
+        // What is being read could be from before the change.
+        self.task = None;
+        self.is_current = false;
+    }
+
+    /// Returns it once it is there, and starts to read it if that is needed.
+    pub fn get(
+        &mut self,
+        ctx: &egui::Context,
+        paths: &Paths,
+        read: impl FnOnce(&Paths) -> Result<T, String> + Send + 'static,
+    ) -> Option<Arc<T>> {
+        if !self.is_current && self.task.is_none() {
+            let paths = paths.clone();
+            self.task = Some(Task::spawn(ctx, move || read(&paths)));
+        }
+        if let Some(task) = &mut self.task {
+            task.poll();
+        }
+        match self.task.take() {
+            Some(Task::Done(result)) => self.finish(result.map(Arc::new)),
+            Some(Task::Failed) => self.finish(Err("The files could not be read.".to_owned())),
+            running => self.task = running,
+        }
+        self.last.as_ref()?.as_ref().ok().cloned()
+    }
+
+    /// Whether nothing changed since it was read.
+    pub const fn is_current(&self) -> bool {
+        self.is_current
+    }
+
+    fn finish(&mut self, result: Result<Arc<T>, String>) {
+        self.last = Some(result);
+        self.is_current = true;
+    }
+
+    /// What was read last.
+    #[cfg(test)]
+    pub fn last(&self) -> Option<&T> {
+        self.last.as_ref()?.as_deref().ok()
+    }
+
+    /// Like [`Self::get`], and shows progress or the error.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        paths: &Paths,
+        read: impl FnOnce(&Paths) -> Result<T, String> + Send + 'static,
+    ) -> Option<Arc<T>> {
+        let found = self.get(ui.ctx(), paths, read);
+        if found.is_none() {
+            self.show_state(ui);
+        }
+        found
+    }
+
+    /// Shows progress, or why there is nothing.
+    pub fn show_state(&self, ui: &mut Ui) {
+        match &self.last {
+            Some(Err(error)) => {
+                announced_callout(ui, Tone::Error, error);
+            }
+            _ => {
+                working(ui, "Loading");
+            }
+        }
+    }
+}
+
+/// The groups of a list. They are made again only if the list or the search changed, as
+/// that takes long with many entries.
+pub struct Groups<T> {
+    source: Option<(Arc<T>, String)>,
+    groups: Arc<[Group]>,
+}
+
+impl<T> Default for Groups<T> {
+    fn default() -> Self {
+        Self {
+            source: None,
+            groups: Arc::new([]),
+        }
+    }
+}
+
+impl<T> Groups<T> {
+    /// `make` gets the search in lower case.
+    pub fn get(
+        &mut self,
+        list: &Arc<T>,
+        search: &str,
+        make: impl FnOnce(&str) -> Vec<Group>,
+    ) -> Arc<[Group]> {
+        let is_same = |(old, text): &(Arc<T>, String)| Arc::ptr_eq(old, list) && text == search;
+        if !self.source.as_ref().is_some_and(is_same) {
+            self.groups = make(&search.to_lowercase()).into();
+            self.source = Some((Arc::clone(list), search.to_owned()));
+        }
+        Arc::clone(&self.groups)
+    }
+}
+
+/// What to say after the passphrase of a key changed.
+pub fn passphrase_changed(name: &str, is_protected: bool) -> String {
+    if is_protected {
+        format!("Changed the password of {name}.")
+    } else {
+        format!("The private key of {name} has no password now.")
+    }
+}
+
 /// The keys, read in the background.
 #[derive(Default)]
-pub struct KeyList(Option<Task<Result<Arc<Keys>, String>>>);
+pub struct KeyList(Reading<Keys>);
 
 impl KeyList {
     /// Reads the keys again when they are needed next.
     pub fn refresh(&mut self) {
-        self.0 = None;
+        self.0.refresh();
     }
 
     /// Returns the keys once they are there, and shows progress or errors.
     pub fn show(&mut self, ui: &mut Ui, paths: &Paths) -> Option<Arc<Keys>> {
-        let task = self.0.get_or_insert_with(|| {
-            let paths = paths.clone();
-            Task::spawn(ui.ctx(), move || {
-                load_keys(&paths)
-                    .map(Arc::new)
-                    .map_err(|error| format!("{error:#}"))
-            })
-        });
-        loaded(ui, task, "The keys could not be read.").cloned()
+        let read = |paths: &Paths| load_keys(paths).map_err(|error| format!("{error:#}"));
+        self.0.show(ui, paths, read)
+    }
+}
+
+/// The result of a check. It stays when the user leaves the page. Afterwards it says that
+/// it is from before, because what counts may have changed in the meantime: a key that was
+/// imported or rejected, an authority that is trusted now, or the file itself.
+pub struct Finding<T> {
+    value: Option<T>,
+    was_shown: bool,
+    is_old: bool,
+}
+
+impl<T> Default for Finding<T> {
+    fn default() -> Self {
+        Self {
+            value: None,
+            was_shown: false,
+            is_old: false,
+        }
+    }
+}
+
+impl<T> Finding<T> {
+    pub fn set(&mut self, value: T) {
+        *self = Self {
+            value: Some(value),
+            was_shown: false,
+            is_old: false,
+        };
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub const fn get(&self) -> Option<&T> {
+        self.value.as_ref()
+    }
+
+    /// Called when the page opens. A check that ended while another page was open is new.
+    pub const fn page_opened(&mut self) {
+        self.is_old = self.was_shown;
+    }
+
+    /// Returns what to show, below a note if it is old.
+    pub fn show(&mut self, ui: &mut Ui) -> Option<&T> {
+        let value = self.value.as_ref()?;
+        self.was_shown = true;
+        if self.is_old {
+            let text = "This result is from before you left the page. Check again if something \
+                        changed.";
+            callout(ui, Tone::Info, text);
+        }
+        Some(value)
+    }
+}
+
+/// Fields that change the passphrase of a key.
+#[derive(Default)]
+pub struct PassphraseChange {
+    /// Whether the key has a passphrase now.
+    locked: bool,
+    old: SecretInput,
+    new: NewPassphrase,
+}
+
+impl PassphraseChange {
+    pub fn new(locked: bool) -> Self {
+        Self {
+            locked,
+            ..Self::default()
+        }
+    }
+
+    /// Shows the dialog for the key with this name. The result is as for [`buttons`].
+    pub fn show(&mut self, ui: &mut Ui, name: &str) -> (bool, bool) {
+        ui.heading("Change password");
+        ui.label(name);
+        if self.locked {
+            self.old.show(ui, "Current password");
+            section_gap(ui);
+        }
+        item_title(ui, "New password");
+        self.new.show(ui);
+        let problem = if self.locked && self.old.is_empty() {
+            Some("Enter the current password.")
+        } else {
+            self.new.problem()
+        };
+        if let Some(problem) = problem
+            && ui.is_enabled()
+        {
+            description(ui, problem);
+        }
+        buttons(ui, "Change password", problem.is_none())
+    }
+
+    /// Hands over the old and the new passphrase, and clears the fields.
+    pub fn take(&mut self) -> [Option<SecretString>; 2] {
+        let old = self.old.take();
+        [self.locked.then_some(old), self.new.take()]
     }
 }
 
@@ -378,7 +572,7 @@ pub fn gnupg_passphrase(ui: &mut Ui, key: &GnupgKey, passphrase: &mut SecretInpu
         printable(key.name())
     );
     description(ui, text);
-    passphrase.show(ui, "Passphrase in GnuPG, if it has one");
+    passphrase.show(ui, "Password in GnuPG, if it has one");
 }
 
 /// Shows warnings about old algorithms, without the commands that solve them. The
@@ -421,8 +615,8 @@ impl SignerField {
             return self.card.show(ui, &place.card);
         }
         let label = match &self.chosen {
-            Some(SigningKey::Ssh(key)) => format!("Passphrase of the SSH key {key}"),
-            _ => format!("Passphrase of the {name}"),
+            Some(SigningKey::Ssh(key)) => format!("Password of the SSH key {key}"),
+            _ => format!("Password of the {name}"),
         };
         self.show_passphrase(ui, &label)
     }
@@ -457,6 +651,7 @@ impl SignerField {
         choices: Vec<Choice>,
         none: Option<&str>,
     ) -> bool {
+        let before = self.chosen.clone();
         if !choices.iter().any(|c| Some(&c.key) == self.chosen.as_ref()) {
             // Signing is the purpose where it is not optional.
             let first = choices.first().filter(|_| none.is_none());
@@ -484,6 +679,10 @@ impl SignerField {
             });
             field.response
         });
+        if self.chosen != before {
+            // It was meant for the other key.
+            self.passphrase = SecretInput::default();
+        }
         let chosen = choices
             .into_iter()
             .find(|c| Some(&c.key) == self.chosen.as_ref());
@@ -504,9 +703,13 @@ impl SignerField {
         }
     }
 
-    /// Hands over the passphrase and clears the field.
-    pub fn take_passphrase(&mut self) -> Option<secrecy::SecretString> {
-        (!self.passphrase.is_empty()).then(|| self.passphrase.take())
+    /// Hands over the passphrase and clears the field. There is none if the chosen
+    /// key does not need it, even if one was typed for another key.
+    pub fn take_passphrase(&mut self) -> Option<SecretString> {
+        let is_needed = self.locked || self.in_gnupg.is_some();
+        let is_there = is_needed && !self.passphrase.is_empty();
+        let passphrase = self.passphrase.take();
+        is_there.then_some(passphrase)
     }
 }
 
@@ -517,7 +720,7 @@ pub fn reports(ui: &mut Ui, reports: &[Report]) {
         callout(ui, Tone::Warning, text);
     }
     for report in reports {
-        callout(ui, tone_of(report.outcome), &report.summary);
+        announced_callout(ui, tone_of(report.outcome), &report.summary);
         for warning in &report.warnings {
             callout(ui, Tone::Warning, &printable(&warning.to_string()));
         }
@@ -534,8 +737,44 @@ const fn tone_of(outcome: Outcome) -> Tone {
     }
 }
 
-/// Shows text that can be selected and copied, but not changed.
+/// Shows text that others may see. It can be selected and copied, but not changed. For
+/// everything else there is [`secret_box`].
+///
+/// ```ignore
+/// output_box(ui, "Signed", &signed, shared);
+/// ```
 pub fn output_box(ui: &mut Ui, label: &str, text: &str, shared: &mut Shared) {
+    result_text(ui, label, text, |ui, field| ui.add(field));
+    if copy_button(ui) {
+        ui.ctx().copy_text(text.to_owned());
+        shared.notices.success("Copied.");
+    }
+}
+
+/// Like [`output_box`], for a text that is secret, such as a decrypted message or a
+/// passphrase. What the user copies from it stays out of the history of the clipboard, and
+/// is removed after a minute.
+///
+/// ```ignore
+/// secret_box(ui, "Decrypted", &text);
+/// ```
+pub fn secret_box(ui: &mut Ui, label: &str, text: &str) {
+    result_text(ui, label, text, secret_text);
+    if copy_button(ui) {
+        copy_secret(ui.ctx(), text);
+    }
+}
+
+fn copy_button(ui: &mut Ui) -> bool {
+    ui.button(format!("{}  Copy", icon::COPY)).clicked()
+}
+
+fn result_text(
+    ui: &mut Ui,
+    label: &str,
+    text: &str,
+    show: impl FnOnce(&mut Ui, TextEdit<'_>) -> Response,
+) {
     section_gap(ui);
     labelled(ui, label, |ui| {
         let area = egui::ScrollArea::vertical().id_salt(label);
@@ -546,33 +785,9 @@ pub fn output_box(ui: &mut Ui, label: &str, text: &str, shared: &mut Shared) {
                 .code_editor()
                 .desired_width(f32::INFINITY)
                 .desired_rows(4);
-            // Often a decrypted text.
-            secret_text(ui, field)
+            show(ui, field)
         });
         area.inner
-    });
-    if ui.button(format!("{}  Copy", icon::COPY)).clicked() {
-        ui.ctx().copy_text(text.to_owned());
-        shared.notices.success("Copied.");
-    }
-}
-
-/// Lines with a name and a value each, below one another.
-pub fn facts<'a>(ui: &mut Ui, lines: impl IntoIterator<Item = (&'a str, String)>) {
-    /// Space for the longest name.
-    const NAME: f32 = 116.0;
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing.y /= 3.0;
-        for (name, value) in lines {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().interact_size.y = 0.0;
-                ui.vertical(|ui| {
-                    ui.set_width(NAME);
-                    description(ui, name);
-                });
-                ui.add(egui::Label::new(value).wrap());
-            });
-        }
     });
 }
 
@@ -617,6 +832,83 @@ pub fn collect<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passphrase_of_another_key_is_not_handed_over() {
+        for locked in [false, true] {
+            let mut field = SignerField {
+                passphrase: SecretInput::typed("secret"),
+                locked,
+                ..SignerField::default()
+            };
+            assert_eq!(field.take_passphrase().is_some(), locked);
+            assert!(field.passphrase.is_empty());
+        }
+    }
+
+    #[test]
+    fn passphrase_goes_when_its_key_vanishes() {
+        let field = SignerField {
+            chosen: Some(SigningKey::Pgp("deleted".to_owned())),
+            passphrase: SecretInput::typed("secret"),
+            locked: true,
+            ..SignerField::default()
+        };
+        let harness = egui_kittest::Harness::new_ui_state(
+            |ui, field: &mut SignerField| {
+                let choice = Choice {
+                    key: SigningKey::Pgp("other".to_owned()),
+                    in_gnupg: None,
+                    label: "Other".to_owned(),
+                    locked: true,
+                    place: None,
+                };
+                field.choose(ui, "Sign with", &Keys::default(), vec![choice], None);
+            },
+            field,
+        );
+        let field = harness.state();
+        assert_eq!(field.chosen, Some(SigningKey::Pgp("other".to_owned())));
+        assert!(field.passphrase.is_empty());
+    }
+
+    #[test]
+    fn list_stays_until_it_was_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::below(dir.path());
+        let ctx = egui::Context::default();
+        let mut reading = Reading::default();
+        let wait_for = |reading: &mut Reading<u8>, number: u8| {
+            let before = reading.get(&ctx, &paths, move |_| Ok(number));
+            for _ in 0..500 {
+                if reading.is_current {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                reading.get(&ctx, &paths, |_| Err("read twice".to_owned()));
+            }
+            (before, reading.get(&ctx, &paths, |_| Ok(0)))
+        };
+        let (_, first) = wait_for(&mut reading, 1);
+        assert_eq!(first.as_deref(), Some(&1));
+        reading.refresh();
+        let (before, second) = wait_for(&mut reading, 2);
+        assert_eq!((before.as_deref(), second.as_deref()), (Some(&1), Some(&2)));
+    }
+
+    #[test]
+    fn only_a_result_that_was_seen_before_is_old() {
+        let mut finding = Finding::default();
+        finding.set("fine");
+        // The check ended while another page was open.
+        finding.page_opened();
+        assert!(!finding.is_old);
+        egui::__run_test_ui(|ui| assert_eq!(finding.show(ui), Some(&"fine")));
+        finding.page_opened();
+        assert!(finding.is_old);
+        finding.set("new");
+        assert!(!finding.is_old);
+    }
 
     #[test]
     fn only_a_trusted_signature_looks_good() {

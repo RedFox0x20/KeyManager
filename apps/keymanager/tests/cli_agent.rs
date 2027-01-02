@@ -3,11 +3,16 @@
 //! Everything happens on a private bus with a stand-in for logind, so the
 //! session of the developer is neither watched nor changed.
 #![cfg(target_os = "linux")]
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
-use km_testkit::{Sandbox, have_tools};
-use serde_json::Value;
+use km_testkit::{Sandbox, have_tools, isolated};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::fs::MetadataExt as _;
@@ -19,7 +24,7 @@ use zbus::zvariant::{OwnedFd, OwnedObjectPath, Value as Variant};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 /// How the agent asks for the passphrase in a terminal.
-const QUESTION: &str = "Key passphrase: ";
+const QUESTION: &str = "Key password: ";
 const OWN_SESSION: &str = "/org/freedesktop/login1/session/_31";
 const OTHER_SESSION: &str = "/org/freedesktop/login1/session/_32";
 const SESSION: &str = "org.freedesktop.login1.Session";
@@ -191,23 +196,13 @@ impl Home {
 
 /// Runs the program on the private bus, without a display.
 fn command(sandbox: &Sandbox, address: &str, arguments: &str) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_keymanager"));
+    let mut command = isolated(env!("CARGO_BIN_EXE_keymanager"), sandbox.path());
     command
-        .current_dir(sandbox.path())
-        .env("HOME", sandbox.path())
-        .env("KEYMANAGER_HOME", sandbox.path())
         .env("DBUS_SYSTEM_BUS_ADDRESS", address)
+        // This is what some tests are about. Without a display there is no window.
+        .env_remove("KEYMANAGER_NO_WINDOW")
         .stdin(Stdio::null())
         .args(arguments.split_whitespace());
-    for name in [
-        "DISPLAY",
-        "WAYLAND_DISPLAY",
-        "WAYLAND_SOCKET",
-        "SSH_AUTH_SOCK",
-        "DBUS_SESSION_BUS_ADDRESS",
-    ] {
-        command.env_remove(name);
-    }
     command
 }
 
@@ -307,6 +302,37 @@ fn agent_keeps_keys_at_the_lock_if_the_user_wants_that() {
     assert_eq!(home.keys(), 1);
 }
 
+#[test]
+fn agent_keeps_the_settings_that_it_could_read() {
+    if !have_tools(&["dbus-daemon", "ssh-add"]) {
+        return;
+    }
+    let home = Home::start("");
+    home.delays.recv_timeout(PATIENCE).unwrap();
+    home.ok("ssh generate id --no-passphrase");
+    home.ok("ssh generate other --no-passphrase");
+    let settings = "[agent]\nforget_on_lock = false\nforget_after_minutes = 5\n";
+    home.sandbox.write("config/settings.toml", settings);
+    home.ok("agent add id");
+    // For example, an editor has written only a part of the file so far.
+    home.sandbox.write("config/settings.toml", "[agent");
+    home.lock(OWN_SESSION);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(home.keys(), 1);
+    let added = home
+        .sandbox
+        .command("ssh-add")
+        .arg("ssh/other")
+        .env("SSH_AUTH_SOCK", home.sandbox.path().join("run/agent.sock"))
+        .status();
+    assert!(added.unwrap().success());
+    let keys = home.status()["keys"].take();
+    for key in keys.as_array().unwrap() {
+        let left = key["seconds_left"].as_u64();
+        assert!(left.is_some_and(|left| left <= 300), "{key}");
+    }
+}
+
 /// Runs a line of shell in a terminal of its own, where `$PROGRAM` is ours.
 fn open_terminal(home: &Home, line: &str) -> Child {
     home.sandbox
@@ -353,7 +379,7 @@ fn sign_in_terminal(home: &Home) -> bool {
     let id = keys["data"][0]["fingerprint"].as_str().unwrap();
     home.sandbox.write("message", "hello");
     let line = format!("$PROGRAM gpg-program --status-fd=2 -bsau {id} < message > signature");
-    let (asked, shown) = run_in_terminal(home, &line, "Passphrase of");
+    let (asked, shown) = run_in_terminal(home, &line, "Password of");
     let signature = std::fs::read_to_string(home.sandbox.path().join("signature")).unwrap();
     assert!(signature.contains("BEGIN PGP SIGNATURE"), "{shown}");
     asked
@@ -387,7 +413,7 @@ fn home_with_forgotten_key() -> Home {
     home.ok("ssh generate id --passphrase-file pw");
     home.add_key();
     home.lock_and_wait();
-    let public = home.ok("ssh public id");
+    let public = home.ok("ssh export id");
     home.sandbox.write("id.pub", public);
     home
 }
@@ -535,6 +561,10 @@ fn terminal_that_waits_ends_only_its_own_choice() {
     home.ok("agent lock --passphrase-file pw");
     second.types("\x03");
     second.sees("no longer asks");
+    home.sandbox.write("wrong", "other\n");
+    let mut unlock = home.command("agent unlock --passphrase-file wrong");
+    let output = unlock.output().unwrap();
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
     home.ok("agent unlock --passphrase-file pw");
     assert!(!signs(sign(&home)));
 }
@@ -558,7 +588,7 @@ fn question_ends_with_the_program_that_needs_the_key() {
         waiting.sees(QUESTION);
     }
     waiting.types("guess\n");
-    waiting.sees("That was not the right passphrase.");
+    waiting.sees("That was not the right password.");
     waiting.types("secret\n");
     assert!(signs(next));
 
@@ -642,10 +672,21 @@ fn key_that_needs_an_answer_is_refused_without_anybody_to_ask() {
         (output.status.success(), error)
     };
     let hint = "--approval always";
+    home.sandbox.write("bad", "wrong");
+    let bad = home
+        .command("agent add --pgp Me --passphrase-file bad")
+        .output();
+    assert_eq!(bad.unwrap().status.code(), Some(5));
     let (added, error) = run("agent add --pgp Me --passphrase-file pw");
     assert!(added && error.contains(hint), "{error}");
     let status = home.status();
     assert_eq!(status["cannot_ask"], true);
+    // The JSON of a status, whose fields scripts rely on.
+    let key = "{algorithm approval certificate device fingerprint logs_in_with name only \
+               outdated remember_seconds seconds_left waiting}";
+    let fields =
+        format!("{{can_be_swapped cannot_ask gnupg keys[{key}] locked misses_lock others socket}}");
+    assert_eq!(km_testkit::json_fields(&status), fields);
     assert_eq!(status["keys"][0]["approval"], "first");
     assert_eq!(status["keys"][0]["remember_seconds"], Value::Null);
     let text = String::from_utf8(home.ok("agent status")).unwrap();
@@ -664,6 +705,47 @@ fn key_that_needs_an_answer_is_refused_without_anybody_to_ask() {
     let (added, error) = run(&command);
     assert!(added && !error.contains(hint), "{error}");
     home.ok(sign);
+}
+
+#[test]
+fn agent_in_the_background_leaves_the_terminal_alone() {
+    if !have_tools(&["dbus-daemon", "script", "ssh-keygen", "timeout"]) {
+        return;
+    }
+    let home = home_with_forgotten_key();
+    home.ok("agent stop");
+    // The shell gives each program a group of its own, and the terminal to those in
+    // front. The system would stop the agent if it asked there from the background.
+    let line = "set -m; $PROGRAM agent run & \
+                until $PROGRAM agent status > /dev/null 2>&1; do sleep 0.1; done; \
+                $PROGRAM agent add id --approval ask --passphrase-file pw; \
+                timeout 10 ssh-keygen -Y sign -n git -f id.pub < pw; echo code $?; sleep 0.5; fg";
+    let terminal = Waiting::open(&home, line);
+    let shown = terminal.sees("code 255");
+    assert!(!shown.contains("[y/N]"), "{shown}");
+    // In front, it asks there, also for programs elsewhere.
+    terminal.sees("agent run");
+    let program = sign(&home);
+    terminal.sees("[y/N]");
+    terminal.types("y\n");
+    assert!(signs(program));
+}
+
+/// A refusal has code 1.
+#[cfg(feature = "gui")]
+#[test]
+fn window_that_cannot_open_is_no_refusal() {
+    let sandbox = Sandbox::new();
+    let mut window = isolated(env!("CARGO_BIN_EXE_keymanager"), sandbox.path());
+    let mut window = window
+        .args(["agent", "ask"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let question = br#"{"TouchCard":"Me"}"#;
+    window.stdin.take().unwrap().write_all(question).unwrap();
+    assert_eq!(window.wait().unwrap().code(), Some(7));
 }
 
 #[test]
@@ -844,7 +926,7 @@ fn login_with_sha1_leaves_a_warning() {
     let home = Home::start("");
     home.ok("ssh generate id --algorithm rsa4096 --no-passphrase");
     home.ok("agent add id --approval always");
-    assert_eq!(home.status()["keys"][0]["outdated"], Value::Null);
+    assert_eq!(home.status()["keys"][0]["outdated"], json!([]));
     // The list has the kind of message and the number of keys in front.
     let listed = ask_agent(&home, &[11]);
     let length = u32::from_be_bytes(listed[5..9].try_into().unwrap());
@@ -864,7 +946,7 @@ fn login_with_sha1_leaves_a_warning() {
     let request = [&[13][..], &string(key), &string(&login), &[0; 4]].concat();
     assert_eq!(ask_agent(&home, &request)[0], 14);
     assert_eq!(
-        home.status()["keys"][0]["outdated"]["urgency"],
+        home.status()["keys"][0]["outdated"][0]["urgency"],
         Value::from("insecure")
     );
     let status = String::from_utf8(home.ok("agent status")).unwrap();
@@ -872,4 +954,40 @@ fn login_with_sha1_leaves_a_warning() {
     let log = home.sandbox.path().join("data/activity.jsonl");
     let log = std::fs::read_to_string(log).unwrap();
     assert!(log.contains("SHA-1"), "{log}");
+}
+
+#[test]
+fn deleted_key_is_gone_from_every_agent_at_once() {
+    if !have_tools(&["dbus-daemon", "ssh-agent", "ssh-add"]) {
+        return;
+    }
+    let home = Home::start("[agent]\noffer_keys = false\n");
+    let socket = home.sandbox.path().join("other.sock");
+    let mut agent = home.sandbox.command("ssh-agent");
+    let agent = agent.arg("-D").arg("-a").arg(&socket);
+    let _agent = Running(agent.stdout(Stdio::null()).spawn().unwrap());
+    wait_until("the other agent listens", || socket.exists());
+    let run = |arguments: &str| {
+        let mut command = home.command(arguments);
+        let output = command.env("SSH_AUTH_SOCK", &socket).output().unwrap();
+        assert!(output.status.success(), "{arguments}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for name in ["id", "other"] {
+        run(&format!("ssh generate {name} --passphrase-file pw"));
+        run(&format!("agent add {name} --passphrase-file pw"));
+        run(&format!("ssh agent add {name} --passphrase-file pw"));
+    }
+    std::fs::copy(
+        home.sandbox.path().join("ssh/other"),
+        home.sandbox.path().join("ssh/copy"),
+    )
+    .unwrap();
+    let held = || (home.keys(), run("ssh agent list").lines().count());
+    assert_eq!(held(), (2, 2));
+    run("ssh delete id --yes");
+    assert_eq!(held(), (1, 1));
+    // The same key is still here under another name.
+    run("ssh delete copy --yes");
+    assert_eq!(held(), (1, 1));
 }

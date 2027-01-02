@@ -1,8 +1,14 @@
 //! Manages OpenPGP keys from scripts.
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
 use assert_cmd::Command;
+use km_testkit::isolated;
 use serde_json::Value;
 use std::process::Output;
 
@@ -22,13 +28,7 @@ impl Home {
     }
 
     fn run_with(&self, arguments: &[&str], input: &[u8]) -> Output {
-        Command::cargo_bin("keymanager")
-            .unwrap()
-            .current_dir(self.0.path())
-            .env("KEYMANAGER_HOME", self.0.path())
-            .env("KEYMANAGER_NO_WINDOW", "1")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
+        Command::from_std(isolated(env!("CARGO_BIN_EXE_keymanager"), self.0.path()))
             .arg("pgp")
             .args(arguments)
             .write_stdin(input)
@@ -93,9 +93,23 @@ fn unusable_expiry_is_a_usage_error() {
 fn wrong_passphrase_has_its_own_exit_code() {
     let home = Home::new();
     home.ok(&[&["generate", ME, "--passphrase-file", "pw"], &FAST[..]].concat());
-    let output = home.run(&["expire", "me", "never", "--passphrase-file", "bad"]);
+    let output = home.run(&[
+        "expire",
+        "me",
+        "--expires",
+        "never",
+        "--passphrase-file",
+        "bad",
+    ]);
     assert_eq!(output.status.code(), Some(5), "{output:?}");
-    home.ok(&["expire", "me", "never", "--passphrase-file", "pw"]);
+    home.ok(&[
+        "expire",
+        "me",
+        "--expires",
+        "never",
+        "--passphrase-file",
+        "pw",
+    ]);
     assert!(home.json(&["show", "me"])["expires"].is_null());
 }
 
@@ -117,9 +131,35 @@ fn public_key_reaches_another_person_through_a_pipe() {
     let public = mine.ok(&["export", "me"]);
     let output = theirs.run_with(&["import", "-"], public.as_bytes());
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(theirs.json(&["show", "me"])["secret_key"], "missing");
+    assert_eq!(theirs.json(&["show", "me"])["private_key"], "missing");
     let output = theirs.run(&["export", "me", "--secret"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
+}
+
+#[test]
+fn exported_key_goes_into_a_file() {
+    let home = Home::new();
+    home.ok(&["generate", "Me", "--no-passphrase"]);
+    let file = home.0.path().join("me.asc");
+    let name = file.to_str().unwrap();
+    home.ok(&["export", "Me", "--output", name]);
+    let printed = home.ok(&["export", "Me"]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), printed);
+    // A file that is there stays, unless the user says otherwise.
+    let refused = home.run(&["export", "Me", "--secret", "--output", name]);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), printed);
+    let secret = ["export", "Me", "--secret", "--force", "--output", name];
+    let shown = home.ok(&secret);
+    assert!(!shown.contains("PRIVATE KEY"), "{shown}");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("PRIVATE KEY"), "{text}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = file.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 }
 
 #[test]
@@ -136,6 +176,30 @@ fn revoke_and_delete_need_confirmation() {
     assert_eq!(home.json(&["list"]).as_array().unwrap().len(), 0);
 }
 
+#[test]
+fn forgotten_passphrase_does_not_keep_a_key_in_use() {
+    let home = Home::new();
+    let generate = |name| {
+        let args = ["generate", name, "--passphrase-file", "pw"];
+        home.ok(&[&args[..], &FAST[..]].concat());
+    };
+    generate(ME);
+    // The refusal names the way out.
+    let output = home.run(&["revoke", "me", "--yes", "--passphrase-file", "bad"]);
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let messages = String::from_utf8(output.stderr).unwrap();
+    assert!(messages.contains("--prepared"), "{messages}");
+    // It gives no reason, so none is accepted.
+    let both = ["revoke", "me", "--prepared", "--reason", "retired", "--yes"];
+    assert_eq!(home.run(&both).status.code(), Some(2));
+    // Also this way, somebody has to agree.
+    let output = home.run(&["revoke", "me", "--prepared"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(home.json(&["show", "me"])["status"], "valid");
+    home.ok(&["revoke", "me", "--prepared", "--yes"]);
+    assert_eq!(home.json(&["show", "me"])["status"], "revoked");
+}
+
 /// The way back that the documentation describes.
 #[test]
 fn secret_key_that_an_import_replaced_can_be_restored() {
@@ -150,7 +214,14 @@ fn secret_key_that_an_import_replaced_can_be_restored() {
     let newer = other.ok(&["export", "me", "--secret"]);
     let output = mine.run_with(&["import", "-"], newer.as_bytes());
     assert!(output.status.success(), "{output:?}");
-    let expire = ["expire", "me", "never", "--passphrase-file", "pw"];
+    let expire = [
+        "expire",
+        "me",
+        "--expires",
+        "never",
+        "--passphrase-file",
+        "pw",
+    ];
     assert_eq!(mine.run(&expire).status.code(), Some(5));
 
     // One by one, because the message has the separators of the system.
@@ -191,12 +262,21 @@ fn keys_go_to_gnupg_and_back() {
     home.ok(&["gnupg", "export", "me", "--secret"]);
     home.ok(&["delete", "me", "--yes"]);
     let keys = home.json(&["gnupg", "list"]);
-    assert_eq!(keys[0]["secret_key"], true);
+    assert_eq!(keys[0]["private_key"], "present");
     let id = keys[0]["fingerprint"].as_str().unwrap();
     let import = ["gnupg", "import", id, "--secret", "--passphrase-file"];
-    assert!(!home.run(&[&import[..], &["bad"]].concat()).status.success());
-    home.ok(&[&import[..], &["pw"]].concat());
-    assert_eq!(home.json(&["show", id])["secret_key"], "encrypted");
+    for file in ["bad", "/dev/null"] {
+        let output = home.run(&[&import[..], &[file]].concat());
+        assert_eq!(output.status.code(), Some(5), "{file}: {output:?}");
+    }
+    // Nobody is asked for the passphrase of a key that is not there.
+    let output = home.run(&["gnupg", "import", "nobody@example.org", "--secret"]);
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{message}");
+    assert!(message.contains("no such secret key"), "{message}");
+    let imported = home.json(&[&import[..], &["pw"]].concat());
+    assert_eq!(imported[0]["fingerprint"], id);
+    assert_eq!(home.json(&["show", id])["private_key"], "encrypted");
 }
 
 #[test]

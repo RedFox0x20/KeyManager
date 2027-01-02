@@ -1,6 +1,6 @@
 # km-pgp
 
-OpenPGP keys, certificates and messages.
+OpenPGP keys and messages, and the exchange of keys with GnuPG.
 
 This crate is an internal part of [Key Manager](https://github.com/RedFox0x20/KeyManager). It is published
 because the program `keymanager` needs it. Its interface can change with every version.

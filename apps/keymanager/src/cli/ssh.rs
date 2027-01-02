@@ -1,30 +1,36 @@
 //! `keymanager ssh`: keys, agent, hosts and configuration.
 
+use super::host_keys::{self, KnownRow};
+use super::message::Target;
 use super::output::{Output, lines};
 use super::passphrase::{self, Source};
-use super::{Context, Exit, tailscale};
-use crate::activity::{INSTALLED_SSH_KEY, LET_HOST_IN, record};
+use super::rows::{OldRow, known, outdated};
+use super::{Context, Exit, access, tailscale};
+use crate::activity::record;
 use crate::agent_keys;
-use crate::messages::printable;
+use crate::deploy::{Back, Deployment, Guide, Named};
+use crate::messages::{ask, printable};
 use crate::new_keys;
 use crate::own;
 use crate::prompt::Subject;
-use crate::rotation::user_files;
+use crate::rotation::{mentions, user_files};
+use crate::ssh_include;
 use crate::ssh_keys;
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use km_core::algorithm::SshAlgorithm;
 use km_core::outdated::Outdated;
-use km_core::settings::Settings;
+use km_platform::command::Logged as _;
+use km_platform::fs::Access;
 use km_platform::paths::Paths;
 use km_ssh::config::{Document, Scope, to_home_manager};
 use km_ssh::config_file::{self, ConfigFile};
 use km_ssh::health::{Unlisted, unlisted_keys};
 use km_ssh::login::Login;
-use km_ssh::server::Account;
-use km_ssh::session::{Client, Outcome};
+use km_ssh::session::{Asking, Client, HostKeyIssue, Outcome, SessionError, TestReport};
 use km_ssh::store::{KeyEntry, KeyStore, PrivatePart};
-use km_ssh::{agent_client, store, way_back};
+use km_ssh::way_back::{self, Wanted};
+use km_ssh::{agent_client, store};
 use secrecy::SecretString;
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -36,27 +42,26 @@ use std::time::Duration;
 pub enum Command {
     /// List the keys in ~/.ssh
     List,
-    /// Create a key pair, post-quantum by default
+    /// Create a key pair. It is post-quantum if your OpenSSH knows such keys
     Generate(Generate),
     /// Copy a private key into ~/.ssh
     ///
     /// A key in an older format, such as `BEGIN RSA PRIVATE KEY`, is stored in the
-    /// current one with the same passphrase. Only this needs the passphrase.
+    /// current one with the same password. Only this needs the password.
     Import {
+        /// Name of the new key
+        name: String,
         /// The private key to copy
         file: PathBuf,
-        /// Name of the new key
-        #[arg(long)]
-        name: String,
         /// The key is your own. Otherwise signatures by it count as not verified
         #[arg(long)]
         mine: bool,
         #[command(flatten)]
         source: Source,
     },
-    /// Give a key in an older format the current one, with the same passphrase
+    /// Give a key in an older format the current one, with the same password
     ///
-    /// Formats such as `BEGIN RSA PRIVATE KEY` protect the passphrase badly. The key
+    /// Formats such as `BEGIN RSA PRIVATE KEY` protect the password badly. The key
     /// itself stays the same, so nothing changes for the servers. The original is
     /// kept in ~/.ssh/backups. A missing public key file is written too.
     Convert {
@@ -66,23 +71,23 @@ pub enum Command {
     },
     /// Confirm that an imported key is your own, so that its signatures are trusted
     Claim { name: String },
-    /// Change, add or remove the passphrase of a key
+    /// Change, add or remove the password of a key
     Passwd {
         name: String,
-        /// Current passphrase
+        /// Current password
         #[command(flatten)]
         source: Source,
-        /// Read the new passphrase from the first line of a file
-        #[arg(long, value_name = "FILE", conflicts_with = "no_passphrase")]
-        new_passphrase_file: Option<PathBuf>,
-        /// Store the key without protection
-        #[arg(long)]
-        no_passphrase: bool,
+        #[command(flatten)]
+        new: passphrase::New,
     },
     /// Delete a key with its certificate
     Delete { name: String },
     /// Print the public key
-    Public { name: String },
+    Export {
+        name: String,
+        #[command(flatten)]
+        target: Target,
+    },
     /// Manage the keys held by the running SSH agent
     #[command(subcommand)]
     Agent(Agent),
@@ -140,12 +145,49 @@ pub enum Host {
     /// Open a session in this terminal
     Connect {
         host: String,
+        /// Log in as this user instead of the one in the configuration
+        #[arg(long)]
+        user: Option<String>,
         /// Wait for a key press if the connection fails
         #[arg(long, hide = true)]
         wait_on_error: bool,
+        /// Socket of the window that has the password of the server
+        #[cfg(unix)]
+        #[arg(long, hide = true, value_name = "SOCKET")]
+        password_from: Option<std::path::PathBuf>,
     },
     /// Check whether logging in with a key works
+    ///
+    /// In a terminal, you are asked for the password of the key if it is needed. No
+    /// command runs on the server.
+    ///
+    /// Ends with 3 if the server has another key than before or a revoked one, 4 if
+    /// OpenSSH does not know its key yet, and 6 if it cannot be reached.
     Test { host: String },
+    /// Show which keys of a server OpenSSH remembers
+    KnownKeys { host: String },
+    /// Make OpenSSH forget the key of a server that has a new one
+    ///
+    /// Do this only if you know why the key changed, and have the new fingerprint
+    /// from the administrator. Otherwise somebody may be between you and the server.
+    /// The files are copied to ~/.ssh/backups first.
+    ForgetKey { host: String },
+    /// Show which keys can log in to your account on the host
+    ///
+    /// Also shows the host's own keys that can log in to this computer.
+    Keys { host: String },
+    /// Remove keys from your account on the host
+    ///
+    /// In a terminal, you can choose from a list. Keys that are not on this computer can
+    /// be removed too. To stop the host from logging in here, use `--both-ways`.
+    RemoveKey {
+        host: String,
+        #[command(flatten)]
+        choice: access::Choice,
+        /// Wait for a key press before closing
+        #[arg(long, hide = true)]
+        wait: bool,
+    },
     /// Add a public key to your account on the host
     DeployKey {
         host: String,
@@ -154,32 +196,61 @@ pub enum Host {
         key: String,
         /// Also let your account on the host log in to this computer
         ///
-        /// The host uses its own key, which is created there if it has none. A
-        /// new key has no passphrase.
+        /// The host uses its own key, which is created there if it has none. In a
+        /// terminal, you are asked for the file name and the password of a new key.
         #[arg(long)]
         both_ways: bool,
+        #[command(flatten)]
+        remote: RemoteKey,
         /// Port of the server, if not the one in the configuration
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         port: Option<u16>,
-        /// Wait for a key press before closing
-        #[arg(long, hide = true)]
-        wait: bool,
     },
+}
+
+/// The key of a host that may log in here.
+#[derive(Debug, Args)]
+pub struct RemoteKey {
+    /// File name of the key on the host, in ~/.ssh there
+    ///
+    /// If there is no such key, it is created. Without this option, a key that the
+    /// host has already is used.
+    #[arg(long = "remote-name", value_name = "NAME", requires = "both_ways", value_parser = new_name)]
+    name: Option<String>,
+    /// Read the password for a new key on the host from the first line of a file
+    #[arg(
+        long = "remote-passphrase-file",
+        value_name = "FILE",
+        requires = "both_ways"
+    )]
+    passphrase_file: Option<PathBuf>,
+    /// Create the key on the host without a password
+    #[arg(
+        long = "remote-no-passphrase",
+        requires = "both_ways",
+        conflicts_with = "passphrase_file"
+    )]
+    no_passphrase: bool,
+}
+
+fn new_name(text: &str) -> Result<String, store::StoreError> {
+    store::check_new_name(text).map(|()| text.to_owned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum File {
     /// ~/.ssh/config
     Config,
-    /// ~/.ssh/keymanager.conf, for systems where the other file is read-only
+    /// ~/.ssh/keymanager.conf, where this program keeps hosts
     Hosts,
 }
 
 #[derive(Debug, Args)]
 pub struct Config {
-    /// The file to work with
-    #[arg(long, value_enum, default_value_t = File::Config)]
-    file: File,
+    /// The file to work with. Without it, new hosts go into `hosts`, changes into the file
+    /// that has the host, and everything else is about `config`
+    #[arg(long, value_enum)]
+    file: Option<File>,
     #[command(subcommand)]
     action: ConfigAction,
 }
@@ -247,14 +318,13 @@ struct KeyRow<'a> {
     algorithm: &'a str,
     strength: Option<&'static str>,
     fingerprint: &'a str,
-    comment: &'a str,
+    comment: Option<&'a str>,
     private_key: &'static str,
     /// Whether `ssh convert` has something to do.
     old_format: bool,
     /// What should be replaced or converted.
-    outdated: Vec<Outdated>,
+    outdated: Vec<OldRow<'a>>,
     public_key: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
     security_key: Option<SecurityKeyRow<'a>>,
 }
 
@@ -275,17 +345,17 @@ const fn private_state(private: PrivatePart) -> &'static str {
     }
 }
 
-impl<'a> From<&'a KeyEntry> for KeyRow<'a> {
-    fn from(key: &'a KeyEntry) -> Self {
+impl<'a> KeyRow<'a> {
+    fn new(key: &'a KeyEntry, warnings: &'a [Outdated]) -> Self {
         Self {
             name: &key.name,
             algorithm: &key.algorithm,
             strength: key.strength.map(km_core::algorithm::Strength::id),
             fingerprint: &key.fingerprint,
-            comment: &key.comment,
+            comment: known(&key.comment),
             private_key: private_state(key.private),
             old_format: key.private.is_old(),
-            outdated: ssh_keys::warnings(key),
+            outdated: outdated(warnings),
             public_key: &key.public_key,
             security_key: key.security_key.as_ref().map(|device| SecurityKeyRow {
                 application: &device.application,
@@ -297,17 +367,22 @@ impl<'a> From<&'a KeyEntry> for KeyRow<'a> {
 }
 
 pub fn print_key(key: &KeyEntry, out: &Output) -> Result<()> {
-    out.print(KeyRow::from(key), &describe(key))
+    out.print(KeyRow::new(key, &ssh_keys::warnings(key)), &describe(key))
 }
 
 pub fn print_keys(keys: &[KeyEntry], out: &Output) -> Result<()> {
-    let rows: Vec<_> = keys.iter().map(KeyRow::from).collect();
-    out.print(rows, &keys.iter().map(describe).collect::<String>())
+    print_list(keys, &keys.iter().map(describe).collect::<String>(), out)
+}
+
+fn print_list(keys: &[KeyEntry], text: &str, out: &Output) -> Result<()> {
+    let warnings: Vec<_> = keys.iter().map(ssh_keys::warnings).collect();
+    let rows = keys.iter().zip(&warnings);
+    let rows: Vec<_> = rows.map(|(key, old)| KeyRow::new(key, old)).collect();
+    out.print(rows, text)
 }
 
 /// Lists the keys, and those about which only the name is known.
 fn list(keys: &[KeyEntry], unlisted: &[Unlisted], cx: &Context) -> Result<()> {
-    let rows: Vec<_> = keys.iter().map(KeyRow::from).collect();
     let mut text: String = keys.iter().map(describe).collect();
     let locked: Vec<_> = unlisted.iter().filter(|k| k.problem.is_none()).collect();
     if !locked.is_empty() {
@@ -320,7 +395,7 @@ fn list(keys: &[KeyEntry], unlisted: &[Unlisted], cx: &Context) -> Result<()> {
             writeln!(text, "{:<20} {command}", printable(&key.name))
         });
     }
-    cx.out.print(rows, &text)?;
+    print_list(keys, &text, &cx.out)?;
     for key in keys {
         warn_about(&key.name, ssh_keys::warnings(key), cx);
     }
@@ -344,7 +419,7 @@ pub fn warn(keys: &KeyStore, name: &str, cx: &Context) {
     warn_about(name, ssh_keys::warnings_for(keys, name), cx);
 }
 
-/// Asks for the passphrase of a key if it has one, after telling what is outdated
+/// Asks for the password of a key if it has one, after telling what is outdated
 /// about the key.
 pub fn key_passphrase(name: &str, source: &Source, cx: &Context) -> Result<Option<SecretString>> {
     let keys = KeyStore::new(cx.paths.ssh());
@@ -385,6 +460,14 @@ fn describe(key: &KeyEntry) -> String {
     text
 }
 
+/// What both ways mean for this computer. The user has to agree to it.
+fn both_ways_warning(host: &str) -> String {
+    format!(
+        "Whoever controls your account on {} will be able to log in to this computer as you.",
+        printable(host)
+    )
+}
+
 pub fn client(paths: &km_platform::paths::Paths) -> Client {
     if !paths.is_relocated() {
         return Client::new();
@@ -413,16 +496,18 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             } else {
                 Some(args.source.new_one(cx.batch)?)
             };
-            let key = keys.generate(&args.name, algorithm, &args.comment, secret.as_ref())?;
+            let key = cx.wait("Creating the key", || {
+                keys.generate(&args.name, algorithm, &args.comment, secret.as_ref())
+            })?;
             record(&cx.paths, "Created an SSH key", &key.name);
             print_key(&key, out)?;
         }
         Command::Import {
-            file,
             name,
+            file,
             mine,
             source,
-        } => import(file, name, *mine, source, cx)?,
+        } => import(name, file, *mine, source, cx)?,
         Command::Convert { name, source } => convert(name, source, &keys, cx)?,
         Command::Claim { name } => {
             let key = keys.get(name)?;
@@ -437,26 +522,17 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             record(&cx.paths, "Confirmed an own SSH key", name);
             cx.message(&format!("{name} counts as your own key now."));
         }
-        Command::Passwd {
-            name,
-            source,
-            new_passphrase_file,
-            no_passphrase,
-        } => {
+        Command::Passwd { name, source, new } => {
             let old = if keys.private_part(name)?.is_encrypted() {
                 let name = printable(name);
-                let question = format!("Current passphrase of the SSH key {name}: ");
+                let question = format!("Current password of the SSH key {name}: ");
                 Some(source.existing(&question, cx.batch)?)
             } else {
                 None
             };
-            let new = match new_passphrase_file {
-                _ if *no_passphrase => None,
-                Some(file) => Some(passphrase::read_file(file)?),
-                None => Some(passphrase::ask_new(cx.batch)?),
-            };
+            let new = new.read(cx.batch)?;
             let original = keys.change_passphrase(name, old.as_ref(), new.as_ref())?;
-            record(&cx.paths, "Changed a passphrase", name);
+            record(&cx.paths, "Changed a password", name);
             cx.message(&ssh_keys::changed_passphrase(name, original.as_deref()));
             warn(&keys, name, cx);
         }
@@ -473,12 +549,15 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
                 }
                 (None, None) => format!("Delete {name} ({id}) permanently?"),
             };
+            if let Some(note) = crate::rotation::git_note(&cx.paths, &key, None) {
+                cx.message(&note);
+            }
             cx.confirm(&question)?;
             cx.message(&delete_key(&cx.paths, &key)?);
         }
-        Command::Public { name } => {
-            let key = keys.get(name)?.public_key;
-            out.print(&key, &format!("{key}\n"))?;
+        Command::Export { name, target } => {
+            let text = format!("{}\n", keys.get(name)?.public_key);
+            target.export(text.as_bytes(), Access::Default, cx, || out.text(&text))?;
         }
         Command::Agent(command) => agent(command, &keys, cx)?,
         Command::Host(command) => return host(command, &keys, cx),
@@ -489,12 +568,12 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
 }
 
 /// Copies a key into the folder of SSH.
-fn import(file: &Path, name: &str, mine: bool, source: &Source, cx: &Context) -> Result<()> {
+fn import(name: &str, file: &Path, mine: bool, source: &Source, cx: &Context) -> Result<()> {
     let is_locked = own::import_needs_passphrase(file)?;
     let secret = if is_locked {
         // Checked before asking.
         KeyStore::new(cx.paths.ssh()).check_new(name)?;
-        let question = format!("Passphrase of the SSH key in {}: ", file.display());
+        let question = format!("Password of the SSH key in {}: ", file.display());
         Some(source.existing(&question, cx.batch)?)
     } else {
         None
@@ -540,22 +619,21 @@ fn agent(command: &Agent, keys: &KeyStore, cx: &Context) -> Result<()> {
     match command {
         Agent::List => {
             #[derive(Serialize)]
-            struct Row {
-                algorithm: String,
-                fingerprint: String,
-                comment: String,
+            struct Row<'a> {
+                algorithm: &'a str,
+                fingerprint: &'a str,
+                comment: Option<&'a str>,
             }
-            let rows: Vec<_> = agent_client::list()?
-                .into_iter()
-                .map(|key| Row {
-                    algorithm: key.algorithm,
-                    fingerprint: key.fingerprint,
-                    comment: key.comment,
-                })
-                .collect();
-            let text = lines(&rows, |text, row| {
-                let (algorithm, comment) = (printable(&row.algorithm), printable(&row.comment));
-                writeln!(text, "{algorithm:<20} {} {comment}", row.fingerprint)
+            let keys = agent_client::list()?;
+            let rows = keys.iter().map(|key| Row {
+                algorithm: &key.algorithm,
+                fingerprint: &key.fingerprint,
+                comment: known(&key.comment),
+            });
+            let rows: Vec<_> = rows.collect();
+            let text = lines(&keys, |text, key| {
+                let (algorithm, comment) = (printable(&key.algorithm), printable(&key.comment));
+                writeln!(text, "{algorithm:<20} {} {comment}", key.fingerprint)
             });
             cx.out.print(&rows, &text)
         }
@@ -586,7 +664,7 @@ fn agent(command: &Agent, keys: &KeyStore, cx: &Context) -> Result<()> {
 /// Keeps a terminal window open so that messages can be read.
 pub fn wait_for_enter() {
     if std::io::stdin().is_terminal() {
-        eprint!("\nPress Enter to close this window. ");
+        ask("\nPress Enter to close this window. ");
         let _ = std::io::stdin().read_line(&mut String::new());
     }
 }
@@ -598,8 +676,10 @@ fn list_hosts(cx: &Context) -> Result<()> {
         host: String,
         host_name: Option<String>,
         user: Option<String>,
-        port: Option<String>,
+        port: Option<u16>,
         file: PathBuf,
+        /// Key files that the section names and that do not exist any more.
+        missing_keys: Vec<PathBuf>,
     }
     let mut rows = Vec::new();
     for file in user_files(&cx.paths)? {
@@ -615,39 +695,72 @@ fn list_hosts(cx: &Context) -> Result<()> {
                 host: name.clone(),
                 host_name: get("HostName"),
                 user: get("User"),
-                port: get("Port"),
+                port: get("Port").and_then(|port| port.parse().ok()),
                 file: file.path.clone(),
+                missing_keys: section.missing_keys(),
             }));
         }
     }
     let text = lines(&rows, |text, row| {
         let name = row.host_name.as_deref().unwrap_or(&row.host);
-        let user = row
-            .user
-            .as_deref()
-            .map(|u| format!("{u}@"))
-            .unwrap_or_default();
-        let port = row
-            .port
-            .as_deref()
-            .map(|p| format!(":{p}"))
-            .unwrap_or_default();
-        writeln!(text, "{:<24} {user}{name}{port}", row.host)
+        let user = row.user.as_deref().map_or_default(|u| format!("{u}@"));
+        let port = row.port.map_or_default(|p| format!(":{p}"));
+        write!(text, "{:<24} {user}{name}{port}", row.host)?;
+        for key in &row.missing_keys {
+            write!(text, "  (key missing: {})", key.display())?;
+        }
+        writeln!(text)
     });
     cx.out.print(&rows, &text)
 }
 
+/// The word for the result of a test, and the exit code.
+const fn test_result(report: &TestReport) -> (&'static str, Exit) {
+    match (report.outcome, report.host_key_issue) {
+        (Outcome::Success, _) => ("success", Exit::Success),
+        (Outcome::Unreachable, _) => ("unreachable", Exit::Unreachable),
+        (Outcome::NeedsAnswer, _) => ("needs-answer", Exit::Failure),
+        (Outcome::AuthenticationFailed, _) => ("authentication-failed", Exit::Failure),
+        (Outcome::HostKeyProblem, Some(HostKeyIssue::Changed)) => ("changed-host-key", Exit::Wrong),
+        (Outcome::HostKeyProblem, Some(HostKeyIssue::Revoked)) => ("revoked-host-key", Exit::Wrong),
+        (Outcome::HostKeyProblem, Some(HostKeyIssue::New) | None) => {
+            ("unknown-host-key", Exit::Unknown)
+        }
+        // This says nothing about the server itself.
+        (Outcome::HostKeyProblem, Some(HostKeyIssue::OnTheWay)) => {
+            ("host-key-on-the-way", Exit::Failure)
+        }
+    }
+}
+
 fn test_host(client: &Client, host: &str, cx: &Context) -> Result<Exit> {
     #[derive(Serialize)]
-    struct Row {
-        success: bool,
-        key_exchange: Option<String>,
-        quantum_safe: Option<bool>,
-        messages: String,
+    struct Row<'a> {
+        outcome: &'static str,
+        /// Fingerprint of the key that the server has.
+        host_key: Option<&'a str>,
+        /// What OpenSSH remembers, if the server has another key now.
+        known_keys: Vec<KnownRow<'a>>,
+        key_exchange: Option<&'a str>,
+        post_quantum: Option<bool>,
+        /// What OpenSSH said.
+        messages: Option<&'a str>,
     }
-    let report = client.test(host)?;
-    let success = report.outcome == Outcome::Success;
-    let mut text = format!("{}\n", explain(report.outcome));
+    let report = cx.wait(&format!("Connecting to {}", printable(host)), || {
+        client.test(host)
+    })?;
+    let asks = report.outcome == Outcome::NeedsAnswer && super::keys::is_interactive(cx);
+    let report = if asks {
+        cx.message("The server accepts your key. Logging in with it…");
+        client.test_asking(host, &Asking::Terminal)?
+    } else {
+        report
+    };
+    let (outcome, exit) = test_result(&report);
+    let known_keys = host_keys::known(client, host, &report);
+    let mut text = host_keys::explain(host, &report, &known_keys)
+        .unwrap_or_else(|| explain(report.outcome).to_owned());
+    text.push('\n');
     if let Some(kex) = &report.key_exchange {
         let kind = match report.is_quantum_safe() {
             Some(true) => "post-quantum",
@@ -656,24 +769,36 @@ fn test_host(client: &Client, host: &str, cx: &Context) -> Result<Exit> {
         // Writing to a string cannot fail.
         let _ = writeln!(text, "Key exchange: {kex} ({kind})");
     }
-    if !success && !report.messages.is_empty() {
+    // In the terminal, they were shown as they came.
+    if report.outcome != Outcome::Success && !report.messages.is_empty() && !asks {
         // The server can put text of its own in here.
         for line in report.messages.lines() {
             let _ = writeln!(text, "{}", printable(line));
         }
     }
     let row = Row {
-        success,
-        quantum_safe: report.is_quantum_safe(),
-        key_exchange: report.key_exchange,
-        messages: report.messages,
+        outcome,
+        host_key: report.host_key.as_deref(),
+        known_keys: host_keys::rows(&known_keys),
+        key_exchange: report.key_exchange.as_deref(),
+        post_quantum: report.is_quantum_safe(),
+        messages: known(&report.messages),
     };
     cx.out.print(row, &text)?;
-    Ok(if success {
-        Exit::Success
-    } else {
-        Exit::Failure
-    })
+    Ok(exit)
+}
+
+/// Prepares a session that gets the password from the window. If that is not possible,
+/// OpenSSH has to ask for it, and says itself what is wrong with its configuration.
+#[cfg(unix)]
+fn session_with_password(
+    client: &Client,
+    host: &str,
+    socket: &std::path::Path,
+) -> Option<std::process::Command> {
+    let login = client.login_name(host).ok()?;
+    let place = crate::prompt::asking_for_session(&login, socket)?;
+    client.connect_with_password(host, &place).ok()
 }
 
 fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
@@ -682,9 +807,29 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
         Host::List => list_hosts(cx)?,
         Host::Connect {
             host,
+            user,
             wait_on_error,
+            #[cfg(unix)]
+            password_from,
         } => {
-            let status = client.connect(host)?.status()?;
+            if *wait_on_error {
+                // In a window of its own, where nobody saw the command.
+                let user = user.as_ref().map(|user| format!(" as {}", printable(user)));
+                let user = user.unwrap_or_default();
+                cx.message(&format!("Connecting to {}{user}…", printable(host)));
+            }
+            let client = client.with_user(user.clone());
+            #[cfg(unix)]
+            let with_password = password_from
+                .as_deref()
+                .and_then(|socket| session_with_password(&client, host, socket));
+            #[cfg(not(unix))]
+            let with_password = None;
+            let mut session = match with_password {
+                Some(session) => session,
+                None => client.connect(host)?,
+            };
+            let status = session.logged().status()?;
             // OpenSSH uses 255 for its own errors, otherwise the exit code of
             // the last command, which is no reason to keep a window open.
             if status.code() == Some(255) {
@@ -695,158 +840,185 @@ fn host(command: &Host, keys: &KeyStore, cx: &Context) -> Result<Exit> {
             }
         }
         Host::Test { host } => return test_host(&client, host, cx),
+        Host::KnownKeys { host } => return host_keys::show(&client, host, cx),
+        Host::ForgetKey { host } => return host_keys::forget(&client, host, cx),
+        Host::Keys { host } => access::show(&client, host, cx)?,
+        Host::RemoveKey { host, choice, wait } => {
+            let result = access::remove(&client, host, choice, cx);
+            return end_of(result, *wait, cx);
+        }
         Host::DeployKey {
             host,
             key,
             both_ways,
+            remote,
             port,
-            wait,
         } => {
             let client = client.with_port(*port);
             let key = keys.get(key)?;
             warn_about(&key.name, ssh_keys::warnings(&key), cx);
-            let result = deploy(&client, host, &key, *both_ways, cx);
-            if let Err(error) = &result
-                && *wait
-            {
-                cx.message(&format!("error: {error:#}"));
-            }
-            if *wait {
-                wait_for_enter();
-            }
-            if !result? {
-                return Ok(Exit::Failure);
-            }
+            return Ok(if deploy(&client, host, &key, *both_ways, remote, cx)? {
+                Exit::Success
+            } else {
+                Exit::Failure
+            });
         }
     }
     Ok(Exit::Success)
 }
 
-/// Adds a key to the account on a host, and the key of that account here if the
-/// user wants it `both_ways`. Returns false if something is left for the user to do.
+/// Ends a command that may have a window of its own. It closes only after the user has
+/// read what happened. `result` tells whether everything was done.
+fn end_of(result: Result<bool>, wait: bool, cx: &Context) -> Result<Exit> {
+    if wait {
+        if let Err(error) = &result {
+            cx.out
+                .error(&format!("{error:#}"), super::exit::code(error));
+        }
+        wait_for_enter();
+    }
+    Ok(if result? {
+        Exit::Success
+    } else {
+        Exit::Failure
+    })
+}
+
+/// Talks in the terminal during an installation.
+struct InTerminal<'a> {
+    host: &'a str,
+    remote: &'a RemoteKey,
+    /// What the file says that the options name.
+    passphrase: Option<SecretString>,
+    cx: &'a Context,
+}
+
+impl InTerminal<'_> {
+    fn can_ask(&self) -> bool {
+        !self.cx.batch && std::io::stdin().is_terminal()
+    }
+}
+
+impl Guide for InTerminal<'_> {
+    fn step(&self, text: &str) {
+        self.cx.message(&format!("{text}…"));
+    }
+
+    fn tell(&self, text: &str) {
+        self.cx.message(text);
+    }
+
+    fn may_run(&self, login: &Login) -> Result<bool> {
+        super::keys::may_run_commands(login, self.host, self.cx)
+    }
+
+    fn name(&self, login: &Login, wanted: &Wanted<'_>) -> Result<Named> {
+        if !self.can_ask() {
+            return Ok((None, None));
+        }
+        let host = &printable(self.host);
+        self.tell(&format!("{host} has no key yet, so one is created there."));
+        ask_remote_name(login, host, wanted, self.cx)
+    }
+
+    fn passphrase(&self) -> Result<Option<SecretString>> {
+        if self.passphrase.is_none() && !self.remote.no_passphrase && self.can_ask() {
+            return passphrase::ask_optional(&format!("the new key on {}", printable(self.host)));
+        }
+        Ok(self.passphrase.clone())
+    }
+}
+
+/// Installs a key on a host. `remote` is about the key of the host, if that may log in
+/// here. Returns false if something is left for the user to do.
 fn deploy(
     client: &Client,
     host: &str,
     key: &KeyEntry,
     both_ways: bool,
+    remote: &RemoteKey,
     cx: &Context,
 ) -> Result<bool> {
+    let guide = InTerminal {
+        host,
+        remote,
+        passphrase: remote.passphrase()?,
+        cx,
+    };
     if both_ways {
         // Asked first, so that nothing has changed anywhere if the answer is no.
-        cx.confirm(&format!(
-            "Whoever controls your account on {host} will be able to log in to this computer as \
-             you. Go on?"
-        ))?;
+        cx.confirm(&format!("{} Go on?", both_ways_warning(host)))?;
     }
+    guide.step(&format!("Connecting to {}", printable(host)));
     let login = Login::open(client, host)?;
-    if !super::keys::may_run_commands(&login, host, cx)? {
-        bail!("nothing was sent to {host}; add the key there in another way");
-    }
-    let mut is_complete = install(&login, host, key, cx)?;
-    if both_ways {
-        is_complete &= let_in(&login, host, cx)?;
-    }
-    Ok(is_complete)
+    let deployment = Deployment {
+        paths: &cx.paths,
+        client,
+        host,
+        key: Some(key),
+        back: both_ways.then_some(Back {
+            name: remote.name.as_deref(),
+            algorithm: None,
+            must_exist: false,
+            here: None,
+        }),
+    };
+    Ok(deployment.run(&login, &guide)?.is_complete)
 }
 
-/// Installs a key on a host. Returns false if the user has to do it instead.
-fn install(login: &Login, host: &str, key: &KeyEntry, cx: &Context) -> Result<bool> {
-    let name = &key.name;
-    let is_refused = login.accepted().accepts(&key.public_key) == Some(false);
-    if is_refused {
-        cx.message(&super::keys::refused_kind(host, name, &key.public_key));
+impl RemoteKey {
+    /// The password from the file, if the user named one.
+    fn passphrase(&self) -> Result<Option<SecretString>> {
+        let Some(file) = &self.passphrase_file else {
+            return Ok(None);
+        };
+        let without = "; use --remote-no-passphrase for an unprotected key";
+        passphrase::not_empty(passphrase::read_file(file)?, without).map(Some)
     }
-    let account = login.account()?;
-    if let Some(account) = account.filter(|account| !account.takes_keys()) {
-        if login.knows(&account, &key.public_key)? {
-            cx.message(&format!("{name} can log in to {host} already."));
-            return Ok(true);
+}
+
+/// Asks for the file name of a new key on a host. Returns none for the usual one, and
+/// the key if there is one with that name.
+fn ask_remote_name(login: &Login, host: &str, wanted: &Wanted<'_>, cx: &Context) -> Result<Named> {
+    let usual = way_back::usual_name(wanted.algorithm);
+    loop {
+        let text = super::answer(&format!("File name of the key on {host} [{usual}]: "))?;
+        let name = text.trim();
+        if name.is_empty() || name == usual {
+            return Ok((None, None));
         }
-        cx.message(&format!(
-            "{host} does not take new keys from ~/.ssh/authorized_keys, so {name} cannot log in \
-             there yet. {}",
-            account.instructions(host, &key.public_key)
-        ));
-        return Ok(false);
-    }
-    login.install_key(&key.public_key)?;
-    record(&cx.paths, INSTALLED_SSH_KEY, &format!("{name} on {host}"));
-    cx.message(&if is_refused {
-        format!("{name} is now in the list of keys on {host}.")
-    } else {
-        format!("{name} can now log in to {host}.")
-    });
-    Ok(true)
-}
-
-/// Name of the user on this computer.
-fn user_name(cx: &Context) -> String {
-    let variables = ["USER", "LOGNAME", "USERNAME"];
-    let name = variables.iter().find_map(|name| std::env::var(name).ok());
-    name.filter(|name| !name.is_empty()).unwrap_or_else(|| {
-        let folder = cx.paths.home().file_name().unwrap_or_default();
-        folder.to_string_lossy().into_owned()
-    })
-}
-
-/// Allows the account on a host to log in to this computer. Returns false if the
-/// user has to do it instead.
-fn let_in(login: &Login, host: &str, cx: &Context) -> Result<bool> {
-    let algorithm = new_keys::ssh(&Settings::load(&cx.paths)?.defaults).algorithm;
-    let ours = KeyStore::new(cx.paths.ssh()).list()?;
-    let key = login.offered_key(algorithm, &ours)?;
-    if key.is_new {
-        cx.message(&format!("Created a key without a passphrase on {host}."));
-    }
-    let fingerprint = &key.fingerprint;
-    let list = cx.paths.ssh_authorized_keys();
-    let account = Account::here(
-        cx.paths.system_root(),
-        cx.paths.home(),
-        &list,
-        &user_name(cx),
-    );
-    if !account.takes_keys() {
-        if account.knows_here(&key.public_key) {
-            cx.message(&format!(
-                "This computer accepts the key of {host} ({fingerprint}) already."
-            ));
-            return Ok(true);
+        if let Err(error) = store::check_new_name(name) {
+            cx.message(&format!("{error}. Try again."));
+            continue;
         }
-        cx.message(&format!(
-            "This computer does not take new keys from ~/.ssh/authorized_keys, so {host} \
-             ({fingerprint}) cannot log in here yet. {}",
-            account.instructions("this computer", &key.public_key)
-        ));
-        return Ok(false);
+        let wanted = Wanted {
+            name: Some(name),
+            ..*wanted
+        };
+        match login.find_key(&wanted) {
+            Ok(found) => return Ok((Some(name.to_owned()), found)),
+            Err(error @ SessionError::Taken(_)) => cx.message(&format!("{error}.")),
+            Err(error) => return Err(error.into()),
+        }
     }
-    let place = list.display();
-    // The user can add the line there if we may not.
-    let is_added = way_back::authorize(&list, &key.public_key)
-        .with_context(|| format!("add this line to {place} yourself: {}", key.public_key))?;
-    if is_added {
-        record(&cx.paths, LET_HOST_IN, &format!("{host} ({fingerprint})"));
-        cx.message(&format!(
-            "Added the key of {host} ({fingerprint}) to {place}. It can log in here if this \
-             computer runs an SSH server that accepts this type of key. This was not tested."
-        ));
-    } else {
-        cx.message(&format!(
-            "The key of {host} ({fingerprint}) is in {place} already."
-        ));
-    }
-    Ok(true)
 }
 
 /// Deletes a key, and returns a message about what is left.
 pub fn delete_key(paths: &Paths, key: &KeyEntry) -> Result<String> {
     let name = &key.name;
     let store = KeyStore::new(paths.ssh());
+    let named_in = mentions(paths, key);
     let Some(target) = store.delete(name)? else {
         // First, so that it is noted even if the rest fails.
         record(paths, "Deleted an SSH key", name);
+        // Before anything that can fail.
+        let in_agent = agent_keys::forget_deleted(paths, key);
         own::forget_ssh(paths, &key.fingerprint)?;
         let mut text = format!("Deleted {name}.");
+        if let Some(note) = in_agent {
+            // Writing to a string cannot fail.
+            let _ = write!(text, " {note}");
+        }
         for original in store.originals(name) {
             // Writing to a string cannot fail.
             let _ = write!(
@@ -854,6 +1026,10 @@ pub fn delete_key(paths: &Paths, key: &KeyEntry) -> Result<String> {
                 " A copy from before its conversion is still in {}.",
                 original.display()
             );
+        }
+        if !named_in.is_empty() {
+            let places = named_in.join(", ");
+            let _ = write!(text, " Your SSH configuration still names it: {places}.");
         }
         return Ok(text);
     };
@@ -872,23 +1048,42 @@ pub const fn explain(outcome: Outcome) -> &'static str {
         Outcome::HostKeyProblem => {
             "The server's key is unknown or has changed. Connect once in a terminal to check it."
         }
+        Outcome::NeedsAnswer => {
+            "The server accepts your key, but the login was not completed. Either the key was not \
+             unlocked, or the server asks for more than a key."
+        }
         Outcome::AuthenticationFailed => "The server accepts none of your keys.",
         Outcome::Unreachable => "The server cannot be reached.",
     }
 }
 
 fn config(command: &Config, cx: &Context) -> Result<()> {
-    let path = match command.file {
-        File::Config => cx.paths.ssh_config(),
-        File::Hosts => cx.paths.ssh_hosts(),
+    let (main, hosts) = (cx.paths.ssh_config(), cx.paths.ssh_hosts());
+    let has_host = |path: &Path, host: &str| {
+        anyhow::Ok(Document::parse(ConfigFile::open(path)?.text()).names_host(host))
+    };
+    let path = match (command.file, &command.action) {
+        (Some(File::Hosts), _) => hosts,
+        (None, ConfigAction::AddHost { host, .. }) => {
+            if has_host(&main, host)? {
+                bail!("there is a host named {host} already in {}", main.display());
+            }
+            hosts
+        }
+        (
+            None,
+            ConfigAction::RemoveHost { host, .. }
+            | ConfigAction::Set { host, .. }
+            | ConfigAction::Unset { host, .. },
+        ) if has_host(&hosts, host)? => hosts,
+        _ => main,
     };
     let mut file = ConfigFile::open(path)?;
     let mut document = Document::parse(file.text());
     let save = match &command.action {
-        ConfigAction::Show => return cx.out.print(file.text(), file.text()),
+        ConfigAction::Show => return cx.out.text(file.text()),
         ConfigAction::Nix => {
-            let nix = to_home_manager(&document);
-            return cx.out.print(&nix, &nix);
+            return cx.out.text(&to_home_manager(&document));
         }
         ConfigAction::Check => {
             let message = if config_file::check(file.text())? {
@@ -900,13 +1095,18 @@ fn config(command: &Config, cx: &Context) -> Result<()> {
             return Ok(());
         }
         ConfigAction::Backups => {
-            let names: Vec<_> = file
-                .backups()
-                .iter()
-                .filter_map(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
-                .collect();
-            let text = lines(&names, |text, name| writeln!(text, "{name}"));
-            return cx.out.print(&names, &text);
+            #[derive(Serialize)]
+            struct Row {
+                name: String,
+                file: PathBuf,
+            }
+            let rows = file.backups().into_iter().filter_map(|file| {
+                let name = file.file_name()?.to_string_lossy().into_owned();
+                Some(Row { name, file })
+            });
+            let rows: Vec<_> = rows.collect();
+            let text = lines(&rows, |text, row| writeln!(text, "{}", row.name));
+            return cx.out.print(&rows, &text);
         }
         ConfigAction::AddHost {
             host,
@@ -1003,5 +1203,23 @@ pub(super) fn finish(
         Some(backup) => cx.message(&format!("Saved. Backup: {}", backup.display())),
         None => cx.message("Saved."),
     }
+    if file.path() == cx.paths.ssh_hosts() {
+        include_hosts(cx);
+    }
     Ok(())
+}
+
+/// Lets OpenSSH read the hosts of this program, or tells the user how.
+fn include_hosts(cx: &Context) {
+    match ssh_include::include_once(&cx.paths) {
+        Ok(true) => cx.message("~/.ssh/config includes this file now."),
+        Ok(false) => {
+            if let Some(advice) = ssh_include::advice(&cx.paths) {
+                cx.message(&advice);
+            }
+        }
+        Err(error) => cx.message(&format!(
+            "warning: ~/.ssh/config was not changed: {error:#}"
+        )),
+    }
 }

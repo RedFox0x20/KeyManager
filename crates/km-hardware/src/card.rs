@@ -76,7 +76,7 @@ pub enum CardError {
     /// The place on the card is empty or has another key.
     #[error("the card does not hold this key")]
     WrongKey,
-    /// Cards know only the older format with classical algorithms.
+    /// The OpenPGP card specification 3.4.1 has only the older format with classical algorithms.
     #[error(
         "smart cards can only hold keys in the older OpenPGP format with classical algorithms, \
          and this is a newer one"

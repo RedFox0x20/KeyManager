@@ -1,7 +1,8 @@
 # Files and releases
 
 For OpenPGP, see [OpenPGP](openpgp.md); for certificates, [Certificates](certificates.md).
-The section *Files & releases* covers the rest.
+In the window, age is on the page *Encrypt & decrypt*, where you choose between it and OpenPGP.
+The page *Signed releases* has minisign and the signed lists.
 
 ## age
 
@@ -20,6 +21,9 @@ If you have not verified the key of a recipient, a note says so. Add the key to
 The program `age` before version 1.3 cannot use the post-quantum keys. For it, create a key
 with `--algorithm x25519`.
 
+`keymanager age passwd laptop` changes the password of a key. Old copies of the file keep the old
+one.
+
 ## minisign
 
 Small signatures for single files.
@@ -28,6 +32,7 @@ Small signatures for single files.
     keymanager minisign export releases                # publish this
     keymanager minisign sign app.tar.gz --key releases
     keymanager minisign verify app.tar.gz.minisig
+    keymanager minisign passwd releases                # changes the password
 
 ## Releases
 
@@ -36,7 +41,10 @@ One signed list, `SHA256SUMS`, covers all files of a folder:
     keymanager release sign app-1.0 --minisign-key releases --ssh-key id_work
     keymanager release verify app-1.0
 
-`verify` complains about files that are missing, changed or not in the list. People without
+`verify` complains about files that are missing, changed or not in the list. For the releases of Key
+Manager itself, see [Check a download](updates.md#check-a-download).
+
+People without
 Key Manager can use `sha256sum -c SHA256SUMS` and check the signature with `minisign`, `gpg`
 or `ssh-keygen`. The `sha256sum` of macOS cannot check files with a backslash or a line break in
 their name.

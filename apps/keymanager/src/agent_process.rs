@@ -4,7 +4,8 @@ use anyhow::{Context as _, Result, bail};
 use km_agent::client::{Client, ClientError};
 use km_agent::devices;
 use km_agent::server::Offer;
-use km_core::settings::Settings;
+use km_core::settings::{Agent as AgentSettings, Settings};
+use km_platform::command::Logged as _;
 use km_platform::paths::Paths;
 use km_platform::tools::{background_command, find_program};
 use km_ssh::authority::certificate_for;
@@ -12,8 +13,9 @@ use std::fs::File;
 use std::io::{Read as _, Seek as _};
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Time the agent gets to start.
@@ -76,7 +78,7 @@ fn is_running(socket: &Path) -> Result<bool, ClientError> {
 
 fn spawn(paths: &Paths, messages: &File) -> Result<Child> {
     // Absolute, since the agent runs in another directory.
-    let program = std::path::absolute(std::env::current_exe()?)?;
+    let program = std::path::absolute(crate::program::path()?)?;
     let mut command = background_command(program);
     command
         .args(["agent", "run", "--detached"])
@@ -89,7 +91,7 @@ fn spawn(paths: &Paths, messages: &File) -> Result<Child> {
     if cfg!(unix) && !paths.is_relocated() {
         command.current_dir("/");
     }
-    command.spawn().context("cannot start the agent")
+    command.logged().spawn().context("cannot start the agent")
 }
 
 /// Starts the agent as a program of its own, unless it is running already.
@@ -132,10 +134,32 @@ pub fn start(paths: &Paths) -> Result<Started> {
     bail!("the agent does not answer")
 }
 
+/// The settings of an agent that is running. While their file cannot be read, for
+/// example since an editor is writing it, the ones before stay in use. The built-in
+/// ones could be less strict.
+pub struct Current {
+    paths: Paths,
+    last: Mutex<AgentSettings>,
+}
+
+impl Current {
+    pub const fn new(paths: Paths, first: AgentSettings) -> Self {
+        let last = Mutex::new(first);
+        Self { paths, last }
+    }
+
+    pub fn read(&self) -> AgentSettings {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Ok(settings) = Settings::load(&self.paths) {
+            *last = settings.agent;
+        }
+        last.clone()
+    }
+}
+
 /// The keys that the agent offers without being given them, as the settings say.
 /// Those that cannot be read are left out.
-pub fn offers(paths: &Paths) -> Vec<Offer> {
-    let settings = Settings::load(paths).unwrap_or_default().agent;
+pub fn offers(paths: &Paths, settings: &AgentSettings) -> Vec<Offer> {
     let mut offers = Vec::new();
     if settings.offer_keys {
         offers.extend(ssh_offers(paths));
@@ -144,6 +168,16 @@ pub fn offers(paths: &Paths) -> Vec<Offer> {
         offers.extend(openpgp_offers(paths));
     }
     offers
+}
+
+/// The files of the SSH keys, with their fingerprints.
+pub fn ssh_files(paths: &Paths) -> Vec<(String, PathBuf)> {
+    let keys = km_ssh::store::KeyStore::new(paths.ssh());
+    let keys = keys.list().unwrap_or_default().into_iter();
+    // Of some keys, only the public part is here.
+    keys.filter(|key| key.path.exists())
+        .map(|key| (key.fingerprint, key.path))
+        .collect()
 }
 
 /// How to reach security keys and tokens, if OpenSSH is installed.

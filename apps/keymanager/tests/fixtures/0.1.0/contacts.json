@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "contacts": [
+    {
+      "name": "Colleague",
+      "addresses": [
+        "colleague@example.org"
+      ],
+      "keys": [
+        {
+          "kind": "ssh",
+          "id": "SHA256:yQ0hXo8AuV9Gj7Ib9bRQX6CeD6q3WroXzZ04Or/rHBE",
+          "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAOS6emopr+F2mR2Kir5MWMFWDIbRsYGM0Z0SS5ljFIg",
+          "trust": "verified",
+          "source": "standard input",
+          "added": 1798739139
+        }
+      ]
+    }
+  ]
+}

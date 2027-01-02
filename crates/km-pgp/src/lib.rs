@@ -1,4 +1,4 @@
-//! OpenPGP keys and messages.
+//! OpenPGP keys and messages, and the exchange of keys with GnuPG.
 #![deny(missing_docs)]
 
 pub mod card;

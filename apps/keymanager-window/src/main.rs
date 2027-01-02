@@ -32,6 +32,12 @@ fn report(error: &io::Error) {
     eprintln!("keymanager cannot be started: {error}");
 }
 
+// Not in the activity log: the user did nothing else than to open the window, and that
+// program writes down what it starts itself. So this one can stay this small.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "opening the window needs no entry"
+)]
 fn start() -> io::Result<()> {
     let name = format!("keymanager{}", std::env::consts::EXE_SUFFIX);
     let mut command = Command::new(std::env::current_exe()?.with_file_name(name));

@@ -1,10 +1,15 @@
 //! Uses certificates of our own authorities for signing, encryption, git and
 //! servers, before and after they were revoked.
 #![cfg(unix)]
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Only tests call these helpers, and a panic there names the line that failed.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
 
-use km_testkit::{Sandbox, have_recent_tools, have_tools};
+use km_testkit::{Sandbox, have_recent_tools, have_tools, isolated};
 use serde_json::Value;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -16,8 +21,8 @@ impl Home {
     /// Has a root authority, and one below it.
     fn new() -> Self {
         let home = Self::empty();
-        home.ok("cert authority create root --no-passphrase");
-        home.ok("cert authority create middle --issuer root --no-passphrase");
+        home.ok("cert authority generate root --no-passphrase");
+        home.ok("cert authority generate middle --issuer root --no-passphrase");
         home.0.write("root.pem", home.ok("cert export root"));
         home
     }
@@ -40,26 +45,12 @@ impl Home {
             .unwrap();
         let usual = std::env::var_os("PATH").unwrap();
         let path = std::iter::once(own.to_owned()).chain(std::env::split_paths(&usual));
-        let mut command = Command::new(program);
+        let mut command = isolated(program, self.0.path());
         command
             .args(arguments.split_whitespace())
-            .current_dir(self.0.path())
             .env("PATH", std::env::join_paths(path).unwrap())
-            .env("HOME", self.0.path())
-            .env("KEYMANAGER_HOME", self.0.path())
-            .env("KEYMANAGER_NO_WINDOW", "1")
             .env("GIT_CONFIG_GLOBAL", self.path("config/gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .stdin(Stdio::null());
-        for name in [
-            "DISPLAY",
-            "WAYLAND_DISPLAY",
-            "SSH_AUTH_SOCK",
-            "GNUPGHOME",
-            "XDG_CONFIG_HOME",
-        ] {
-            command.env_remove(name);
-        }
         command
     }
 
@@ -262,7 +253,7 @@ impl Drop for Server {
 fn start_server(home: &Home) -> Server {
     home.0.write("server.pem", home.ok("cert export server"));
     home.0
-        .write("server.key", home.ok("cert export server --key"));
+        .write("server.key", home.ok("cert export server --secret"));
     let options = "s_server -accept 127.0.0.1:0 -cert server.pem -cert_chain server.pem \
                    -key server.key";
     let mut process = home
@@ -296,23 +287,23 @@ fn servers_with_a_revoked_certificate_are_reported() {
     home.issue("server", "--for localhost --usage server");
     let server = start_server(&home);
     let check = format!("tls check localhost:{}", server.1);
-    let good = home.ok(&format!("{check} --ca root"));
+    let good = home.ok(&format!("{check} --trust-only root"));
     assert!(good.contains("Revocation: not revoked"), "{good}");
     let other = Home::empty();
     other.copy(&home, "root.pem");
-    let unknown = other.ok(&format!("{check} --ca root.pem"));
+    let unknown = other.ok(&format!("{check} --trust-only root.pem"));
     assert!(
         unknown.contains("Revocation: no list to check"),
         "{unknown}"
     );
 
     home.revoke("server");
-    let bad = home.fails(3, &format!("{check} --ca root"));
+    let bad = home.fails(3, &format!("{check} --trust-only root"));
     assert!(bad.contains("localhost was revoked"), "{bad}");
     other
         .0
         .write("list.pem", home.ok("cert crl middle --latest"));
-    let bad = other.fails(3, &format!("{check} --ca root.pem --crl list.pem"));
+    let bad = other.fails(3, &format!("{check} --trust-only root.pem --crl list.pem"));
     assert!(bad.contains("was revoked"), "{bad}");
     // The same when the system trusts the authority.
     let program = env!("CARGO_BIN_EXE_keymanager");
@@ -402,7 +393,7 @@ fn own_authorities_issue_post_quantum_certificates_for_encryption() {
         home.openssl("verify -CAfile root.pem -untrusted chain.pem chain.pem");
 
         // OpenSSL reads the private key, and it belongs to the certificate.
-        let key = home.ok(&format!("cert export {name} --key"));
+        let key = home.ok(&format!("cert export {name} --secret"));
         assert!(key.contains("ENCRYPTED PRIVATE KEY"), "{key}");
         home.0.write("own.key", key);
         let public = home.openssl("pkey -in own.key -passin file:pw -pubout");
@@ -425,8 +416,8 @@ fn keys_that_can_only_encrypt_are_refused_where_they_make_no_sense() {
     let home = Home::new();
     let key = "--algorithm ml-kem-768 --no-passphrase";
     for command in [
-        "cert authority create other",
-        "cert authority create other --issuer root",
+        "cert authority generate other",
+        "cert authority generate other --issuer root",
         "cert self-signed other --for bob@example.org --usage email",
         "cert request other --for bob@example.org --usage email",
     ] {

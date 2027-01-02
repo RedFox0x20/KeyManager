@@ -23,13 +23,13 @@ pub enum Error {
     #[error("the file with the public key of `{0}` is missing")]
     NoPublicKey(String),
     /// An empty passphrase would leave the key unprotected by accident.
-    #[error("the passphrase is empty")]
+    #[error("the password is empty")]
     EmptyPassphrase,
     /// The key or file is encrypted and no passphrase was given.
-    #[error("a passphrase is needed")]
+    #[error("a password is needed")]
     PassphraseNeeded,
     /// The passphrase does not match.
-    #[error("the passphrase is wrong")]
+    #[error("the password is wrong")]
     WrongPassphrase,
 
     /// The text is no key of the expected kind.

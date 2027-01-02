@@ -1,10 +1,16 @@
 //! Goes through the pages for SSH certificates, key health and activity.
 #![cfg(feature = "offscreen")]
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Clippy allows this by itself only in test functions and modules, and this
 // whole file is for tests. A panic there is a failed test and harms nothing.
 #![expect(clippy::unwrap_used, reason = "a failed step should fail the test")]
 
 use assert_cmd::Command;
+use km_testkit::isolated;
 use std::path::{Path, PathBuf};
 
 struct Home(tempfile::TempDir);
@@ -25,19 +31,7 @@ impl Home {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::cargo_bin("keymanager").unwrap();
-        for name in [
-            "DISPLAY",
-            "WAYLAND_DISPLAY",
-            "WAYLAND_SOCKET",
-            "SSH_AUTH_SOCK",
-        ] {
-            command.env_remove(name);
-        }
-        command
-            .env("KEYMANAGER_HOME", self.0.path())
-            .env("KEYMANAGER_NO_WINDOW", "1");
-        command
+        Command::from_std(isolated(env!("CARGO_BIN_EXE_keymanager"), self.0.path()))
     }
 
     fn run(&self, arguments: &str) -> String {
@@ -73,7 +67,7 @@ fn certificate_is_issued_and_revoked_in_the_window() {
             "click:New authority",
             "click:Name",
             "type:work",
-            "click:No passphrase (less secure)",
+            "click:No password (less secure)",
             "click:Create authority",
         ],
     );
@@ -129,7 +123,7 @@ fn replacing_a_key_starts_and_stops_in_the_window() {
         "Key health",
         &[
             "click:Replace key",
-            "click:No passphrase (less secure)",
+            "click:No password (less secure)",
             "click:Start",
         ],
     );
@@ -207,9 +201,11 @@ fn message_opens_in_the_window_without_the_passphrase_that_the_agent_knows() {
     home.run("agent start");
     let _agent = Agent(&home);
     let text = format!("type:{sealed}");
-    let open = ["click:Encrypted text or file", &text, "click:Decrypt"];
+    let field = "click:Encrypted text or file";
+    // First the tab, and at the end the button.
+    let open = ["click:Decrypt", field, &text, "click:Decrypt"];
     // Without the agent, the passphrase has to be typed.
-    let asks = [&open[..2], &["click:Passphrase of Me"]].concat();
+    let asks = [&open[..3], &["click:Password of Me"]].concat();
     home.click("Encrypt & decrypt", &asks);
     home.run(&format!("agent add --pgp Me --approval always {pw}"));
     // The button is there once the message is open.
@@ -242,7 +238,10 @@ fn agent_takes_locks_and_forgets_a_key_in_the_window() {
     assert!(status().contains("only for git"), "{}", status());
     home.click("Agent", &["click:Show details of id", "click:Forget"]);
     assert!(!status().contains("only for git"), "{}", status());
+    // Only after a question, whose button has the same name.
     home.click("Agent", &["click:Stop the agent"]);
+    assert!(home.file("run/agent.sock").exists());
+    home.click("Agent", &["click:Stop the agent"; 2]);
     assert!(!home.file("run/agent.sock").exists());
 }
 
@@ -285,7 +284,7 @@ fn gnupg_signs_and_decrypts_for_the_window() {
     }
     let home = Home::new();
     let sealed = make_key_for_gnupg(&home);
-    let passphrase = "click:Passphrase in GnuPG, if it has one";
+    let passphrase = "click:Password in GnuPG, if it has one";
     let steps = [
         "click:Text or file to sign",
         "type:hello",
@@ -298,6 +297,7 @@ fn gnupg_signs_and_decrypts_for_the_window() {
     home.click("Sign & verify", &steps);
     let text = format!("type:{sealed}");
     let steps = [
+        "click:Decrypt",
         "click:Encrypted text or file",
         &text,
         passphrase,

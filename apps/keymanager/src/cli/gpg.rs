@@ -15,20 +15,21 @@ pub(super) use options::{Action, Options};
 
 use super::output;
 use crate::contacts::open_book;
-use crate::messages::printable;
+use crate::messages::{other_revocation, printable, tell, write_stdout};
 use anyhow::{Context as _, Result, bail};
-use km_discovery::contacts::{Book, Kind, Trust};
+use km_discovery::contacts::{Book, Contact, Kind, Trust};
 use km_pgp::PublicKey;
-use km_pgp::info::{Status, key_id, now};
+use km_pgp::certificate::address;
+use km_pgp::info::{KeyInfo, Status, key_id, now};
 use km_pgp::message::{Checked, Details, Verdict, broken_hash};
 use km_pgp::store::{KeyEntry, KeyStore};
+use km_platform::command::{Input, Logged as _};
 use km_platform::paths::Paths;
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::process::{Command, ExitCode, ExitStatus};
 
 /// First argument that selects this mode.
 pub const COMMAND: &str = "gpg-program";
@@ -47,12 +48,20 @@ pub(super) fn report(status: Option<u32>, lines: &str) -> Result<()> {
         None => Ok(()),
         Some(1) => io::stdout().write_all(text.as_bytes()),
         Some(2) => io::stderr().write_all(text.as_bytes()),
-        Some(fd) => File::options()
-            .write(true)
-            .open(format!("/dev/fd/{fd}"))
-            .and_then(|mut file| file.write_all(text.as_bytes())),
+        Some(fd) => write_to(fd, &text),
     }
     .context("cannot write to --status-fd")
+}
+
+#[cfg(unix)]
+fn write_to(descriptor: u32, text: &str) -> io::Result<()> {
+    km_platform::descriptor::writer(descriptor)?.write_all(text.as_bytes())
+}
+
+/// Programs cannot pass on other open files by their number here. Git uses 1 and 2.
+#[cfg(windows)]
+fn write_to(_: u32, _: &str) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Whether the real program is there and would not lead back to us.
@@ -101,10 +110,11 @@ fn real(
     paths: &Paths,
 ) -> Result<ExitCode> {
     let mut command = real_command(program, arguments, paths)?;
-    if input.is_some() {
-        command.stdin(Stdio::piped());
+    let mut launch = command.logged().foreign();
+    if let Some(input) = input {
+        launch = launch.input(Input::of(input));
     }
-    let mut child = command.spawn().with_context(|| {
+    let mut child = launch.spawn().with_context(|| {
         format!("the key is not in Key Manager, and {program} cannot be started")
     })?;
     if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
@@ -131,6 +141,10 @@ pub(super) fn read_input() -> Result<Vec<u8>> {
     Ok(data)
 }
 
+pub(super) fn read_file(file: &Path) -> Result<Vec<u8>> {
+    std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))
+}
+
 /// Whose key it is according to the user, in the words of `gpg`.
 fn trust_of(contacts: &Book, key: &KeyEntry) -> &'static str {
     let contact = contacts.owner(Kind::OpenPgp, &key.info.fingerprint);
@@ -143,8 +157,63 @@ fn trust_of(contacts: &Book, key: &KeyEntry) -> &'static str {
     }
 }
 
-/// The result of one signature, in the words of `gpg`.
-fn status_lines(checked: &Checked, trust: &str) -> String {
+/// Whether a name on a key is that of the contact who has it. Owners choose the
+/// names on their keys, and one of them can be that of somebody else.
+fn is_name_of(contact: &Contact, name: &str) -> bool {
+    match address(name) {
+        Some(address) => {
+            let mut own = contact.addresses.iter();
+            own.any(|own| own.eq_ignore_ascii_case(address))
+        }
+        None => name.trim().to_lowercase() == contact.name.to_lowercase(),
+    }
+}
+
+/// Like [`trust_of`], for one name on the key. The user confirmed only that the key
+/// belongs to the contact.
+fn trust_in_name(contacts: &Book, key: &KeyEntry, name: &str) -> &'static str {
+    let trust = trust_of(contacts, key);
+    let contact = contacts.owner(Kind::OpenPgp, &key.info.fingerprint);
+    if trust == "FULLY" && !contact.is_some_and(|(contact, _)| is_name_of(contact, name)) {
+        return "UNDEFINED";
+    }
+    trust
+}
+
+/// Whether the user confirmed that a key belongs to whom the caller named.
+fn trust_for(contacts: &Book, key: &KeyEntry, query: &str) -> &'static str {
+    let trust = trust_of(contacts, key);
+    let Some(names) = KeyStore::names_for(&key.info, query) else {
+        return trust;
+    };
+    let is_same = |name: &&str| trust_in_name(contacts, key, name) == trust;
+    if names.iter().any(is_same) {
+        trust
+    } else {
+        "UNDEFINED"
+    }
+}
+
+/// Whose signature it is, for programs that look for a name or an address. Those of
+/// the contact come first, since the ones on the key can be anything.
+fn signer_name(contacts: &Book, info: &KeyInfo) -> String {
+    let Some((contact, _)) = contacts.owner(Kind::OpenPgp, &info.fingerprint) else {
+        return printable(info.name());
+    };
+    let is_on_key = |own: &&String| {
+        let mut names = info.user_ids.iter().filter(|user| !user.revoked);
+        names.any(|user| address(&user.name).is_some_and(|a| a.eq_ignore_ascii_case(own)))
+    };
+    let mut addresses = contact.addresses.iter();
+    let address = addresses.find(is_on_key).or(contact.addresses.first());
+    printable(&match address {
+        Some(address) => format!("{} <{address}>", contact.name),
+        None => contact.name.clone(),
+    })
+}
+
+/// The result of one signature, in the words of `gpg`. `name` is that of the signer.
+fn status_lines(checked: &Checked, name: &str, trust: &str) -> String {
     let details = &checked.details;
     let created = details.created.unwrap_or(0);
     let signing_key = details.issuer.as_deref().unwrap_or_default();
@@ -168,15 +237,25 @@ fn status_lines(checked: &Checked, trust: &str) -> String {
         );
         return lines;
     }
+    if checked.verdict == Verdict::UnknownCondition {
+        let _ = writeln!(
+            lines,
+            "ERRSIG {id} {} {} 00 {created} 1 {signing_key}",
+            details.key_algorithm, details.hash_algorithm
+        );
+        return lines;
+    }
     let expired = signer.status(now()) == Status::Expired;
     let word = match checked.verdict {
         Verdict::Valid | Verdict::Expired if expired => "EXPKEYSIG",
         Verdict::Valid => "GOODSIG",
         Verdict::Revoked => "REVKEYSIG",
         Verdict::Expired => "EXPSIG",
-        Verdict::Invalid | Verdict::Weak | Verdict::UnknownKey => "BADSIG",
+        Verdict::Invalid | Verdict::Weak | Verdict::UnknownKey | Verdict::UnknownCondition => {
+            "BADSIG"
+        }
     };
-    let _ = writeln!(lines, "{word} {id} {}", printable(signer.name()));
+    let _ = writeln!(lines, "{word} {id} {name}");
     if word == "BADSIG" {
         return lines;
     }
@@ -231,8 +310,11 @@ impl Known {
                 entries.find(|key| key.info.fingerprint == signer.fingerprint)
             });
             let trust = entry.map_or("UNDEFINED", |key| trust_of(&self.contacts, key));
-            report(status, &status_lines(checked, trust))?;
-            let name = signer.map_or_else(|| "unknown".into(), |signer| printable(signer.name()));
+            let name = signer.map_or_else(
+                || "unknown".to_owned(),
+                |signer| signer_name(&self.contacts, signer),
+            );
+            report(status, &status_lines(checked, &name, trust))?;
             let (text, result) = match checked.verdict {
                 Verdict::Valid if trust == "NEVER" => ("You REJECTED the key of", BAD_SIGNATURE),
                 Verdict::Valid => ("Good signature from", 0),
@@ -241,11 +323,23 @@ impl Known {
                 Verdict::Invalid => ("BAD signature from", BAD_SIGNATURE),
                 Verdict::Weak => ("Refused, since others can forge it. Signed by", FAILURE),
                 Verdict::UnknownKey => ("Cannot check the signature, key:", FAILURE),
+                Verdict::UnknownCondition => (
+                    "Cannot check the signature, since it has an unknown condition. Key:",
+                    FAILURE,
+                ),
             };
             let key = checked.details.issuer.as_deref().unwrap_or("unknown");
-            eprintln!("km-gpg: {text} \"{name}\"\nkm-gpg: key {key}");
+            tell(&format!("km-gpg: {text} \"{name}\"\nkm-gpg: key {key}"));
+            if checked.verdict == Verdict::Valid && trust == "UNDEFINED" {
+                tell("km-gpg: WARNING: you have not verified that the key is theirs");
+            }
+            if let Some(note) = signer.and_then(other_revocation) {
+                tell(&format!("km-gpg: WARNING: {note}"));
+            }
             if let Some(hash) = broken_hash(checked.details.hash_algorithm) {
-                eprintln!("km-gpg: the signature uses the hash algorithm {hash}, which is broken");
+                tell(&format!(
+                    "km-gpg: the signature uses the hash algorithm {hash}, which is broken"
+                ));
             }
             code = code.max(result);
         }
@@ -295,7 +389,7 @@ pub fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
         };
         match action {
             Action::Version => {
-                println!("km-gpg {}", env!("CARGO_PKG_VERSION"));
+                write_stdout(concat!("km-gpg ", env!("CARGO_PKG_VERSION"), "\n").as_bytes())?;
                 Ok(ExitCode::SUCCESS)
             }
             Action::SignDetached | Action::Sign | Action::SignText => call.sign(action),

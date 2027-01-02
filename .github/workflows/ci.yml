@@ -33,17 +33,21 @@ jobs:
         with:
           # The compiler comes from Nix, so a new flake.lock needs a new cache.
           key: ${{ hashFiles('flake.lock') }}
-          cmd-format: nix develop --command {0}
-      - run: nix develop --command scripts/lint.sh
+          cmd-format: nix develop .#lint --command {0}
+      - run: nix develop .#lint --command scripts/lint.sh
+      # Whether the packages and modules can be built at all, also for other systems.
+      - run: nix flake check --all-systems --no-build
 
   # Runs all tests, including checks against GnuPG, Sequoia, OpenSSH and
   # OpenSSL in the versions pinned by the flake. A missing tool is an error.
-  # Each set of features has a suite, and so has the older GnuPG.
+  # Each set of features has a suite, and so has the older GnuPG. The largest suite
+  # is in two halves. Each job has a cache of its own, because Cargo compiles the
+  # libraries in another way for each of them.
   features:
     strategy:
       fail-fast: false
       matrix:
-        suite: [all-features, gnupg-2.4, default, command-line]
+        suite: [all-features-app, all-features-crates, gnupg-2.4, default, command-line]
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     steps:
@@ -51,6 +55,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - uses: ./.github/actions/own-tools
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.suite }}-${{ hashFiles('flake.lock') }}

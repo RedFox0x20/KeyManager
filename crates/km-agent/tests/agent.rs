@@ -1,5 +1,10 @@
 //! Runs the agent with the programs of OpenSSH and git as its clients.
 #![cfg(unix)]
+// Programs that tests start belong in no log.
+#![allow(
+    clippy::disallowed_methods,
+    reason = "only code of the application is checked"
+)]
 // Clippy allows this by itself only in test functions and modules, and this
 // whole file is for tests. A panic there is a failed test and harms nothing.
 #![expect(clippy::unwrap_used, reason = "a failed test helper should panic")]
@@ -7,7 +12,7 @@
 use km_agent::cards::ReadCards;
 use km_agent::client::{Client, ClientError};
 use km_agent::devices;
-use km_agent::policy::{Approval, Approver, Policy, Purpose, Request};
+use km_agent::policy::{Approval, Approver, CannotAsk, Policy, Purpose, Request};
 use km_agent::server::{self, Offer, Preferences, ReadOffers, Setup};
 use km_core::algorithm::{PgpProfile, SshAlgorithm};
 use km_hardware::card::{
@@ -36,20 +41,40 @@ struct User {
     /// Which passphrases were asked for, and whether the one before was wrong.
     unlocked: Mutex<Vec<(Request, bool)>>,
     absent: AtomicBool,
+    /// Whether no window opens, although there is a display.
+    fails: AtomicBool,
     /// The names of keys that signed with SHA-1.
     outdated: Mutex<Vec<String>>,
 }
 
+impl User {
+    fn show(&self) -> Result<(), CannotAsk> {
+        if self.absent.load(Ordering::SeqCst) {
+            Err(CannotAsk::Nowhere)
+        } else if self.fails.load(Ordering::SeqCst) {
+            Err(CannotAsk::Failed)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl Approver for User {
-    fn approve(&self, request: &Request) -> bool {
+    fn approve(&self, request: &Request) -> Result<bool, CannotAsk> {
+        self.show()?;
         self.asked.lock().unwrap().push(request.clone());
-        self.agrees.load(Ordering::SeqCst)
+        Ok(self.agrees.load(Ordering::SeqCst))
     }
 
-    fn passphrase(&self, request: &Request, wrong: bool) -> Option<SecretString> {
+    fn passphrase(
+        &self,
+        request: &Request,
+        wrong: bool,
+    ) -> Result<Option<SecretString>, CannotAsk> {
+        self.show()?;
         self.unlocked.lock().unwrap().push((request.clone(), wrong));
         let mut types = self.types.lock().unwrap();
-        (!types.is_empty()).then(|| types.remove(0).into())
+        Ok((!types.is_empty()).then(|| types.remove(0).into()))
     }
 
     fn signed_with_sha1(&self, key: &str, purpose: &Purpose) {
@@ -140,6 +165,7 @@ impl Agent {
         let (sender, ready) = mpsc::channel();
         let socket = sandbox.path().join("run/agent.sock");
         let keys = sandbox.path().join("openpgp");
+        let ssh = km_ssh::store::KeyStore::new(sandbox.path().join("ssh"));
         let approver = Arc::clone(&user);
         let thread = std::thread::spawn(move || {
             let read = Box::new(move || preferences);
@@ -150,6 +176,12 @@ impl Agent {
                 openpgp: keys,
                 others,
                 offers: find.unwrap_or_else(|| Box::new(move || offers.clone())),
+                files: Box::new(move || {
+                    let keys = ssh.list().unwrap().into_iter();
+                    keys.filter(|key| key.path.exists())
+                        .map(|key| (key.fingerprint, key.path))
+                        .collect()
+                }),
                 devices,
                 cards,
                 gnupg: None,
@@ -158,7 +190,8 @@ impl Agent {
             };
             server::run(setup, ready).unwrap();
         });
-        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        // It waits for the disk, which can take long while that is busy.
+        ready.recv_timeout(Duration::from_secs(60)).unwrap();
         Self {
             sandbox,
             user,
@@ -290,6 +323,7 @@ fn setup_at(socket: PathBuf) -> Setup {
         openpgp: PathBuf::new(),
         others: Vec::new(),
         offers: Box::new(Vec::new),
+        files: Box::new(Vec::new),
         devices: None,
         cards: None,
         gnupg: None,
@@ -520,7 +554,8 @@ fn locked_agent_neither_signs_nor_tells_its_keys() {
             .add_ssh("id", &key, None, Policy::default(), None)
             .is_err()
     );
-    assert!(client.unlock(&wrong).is_err());
+    let error = client.unlock(&wrong).unwrap_err();
+    assert!(matches!(error, ClientError::WrongSecret(_)), "{error}");
     assert!(!agent.signs("git"));
     client.unlock(&right).unwrap();
     assert!(agent.signs("git"));
@@ -538,7 +573,7 @@ fn openpgp_key_signs_without_handing_out_its_passphrase() {
         .fingerprint;
     let mut client = agent.client();
     let refused = client.add_pgp(&id, Some(&wrong), Policy::default());
-    assert!(matches!(refused, Err(ClientError::Refused(_))));
+    assert!(matches!(refused, Err(ClientError::WrongSecret(_))));
     assert!(client.add_pgp(&id, Some(&right), only("git")).is_err());
     client
         .add_pgp(&id, Some(&right), Policy::default())
@@ -900,6 +935,39 @@ fn certificate_arrives_without_its_plain_key() {
 }
 
 #[test]
+fn certificate_keeps_the_limits_that_came_with_it() {
+    if !have_recent_tools(&["ssh-add", "ssh-keygen", "id"]) {
+        return;
+    }
+    for &algorithm in SshAlgorithm::ALL {
+        let agent = Agent::start();
+        write_certified(&agent, algorithm);
+        let limits = |index: usize| {
+            let policy = agent.client().status().unwrap().keys[index].policy.clone();
+            (policy.approval, policy.lifetime.map(|time| time.as_secs()))
+        };
+        agent.run("ssh-add", "-k id", b"");
+        assert_eq!(limits(0), (Approval::Always, None), "{algorithm}");
+        let added = agent.run("ssh-add", "-C -c -t 1000 id", b"");
+        let text = String::from_utf8_lossy(&added.stderr);
+        assert!(text.contains("Certificate added"), "{algorithm}: {text}");
+        let (approval, lifetime) = limits(1);
+        assert_eq!(approval, Approval::Ask, "{algorithm}");
+        assert!(lifetime.is_some_and(|time| time <= 1000), "{algorithm}");
+        // The limits of the key itself count as well.
+        agent.run("ssh-add", "-D", b"");
+        agent.run("ssh-add", "-k -c -t 1000 id", b"");
+        agent.run("ssh-add", "-C -t 2000 id", b"");
+        let (approval, lifetime) = limits(1);
+        assert_eq!(approval, Approval::Ask, "{algorithm}");
+        // The library can read the other messages, and that program has the key.
+        if algorithm == SshAlgorithm::MlDsa44Ed25519 {
+            assert!(lifetime.is_some_and(|time| time <= 1000), "{lifetime:?}");
+        }
+    }
+}
+
+#[test]
 fn certificate_in_the_agent_logs_in() {
     if !have_recent_tools(&["ssh", "sshd", "ssh-keygen", "id"]) {
         return;
@@ -1159,6 +1227,37 @@ fn key_with_a_destination_goes_no_further() {
 }
 
 #[test]
+fn other_computers_cannot_send_long_messages() {
+    use std::io::{Read as _, Write as _};
+    let agent = Agent::start();
+    let length = |length: usize| u32::try_from(length).unwrap().to_be_bytes();
+    let forward = |stream: &mut std::os::unix::net::UnixStream| {
+        // Without the details, it counts as another computer.
+        let name = b"session-bind@openssh.com";
+        let message = [&[27][..], &length(name.len()), name].concat();
+        stream.write_all(&length(message.len())).unwrap();
+        stream.write_all(&message).unwrap();
+        let mut answer = [0; 5];
+        stream.read_exact(&mut answer).unwrap();
+    };
+    for (forwarded, size, accepted) in [
+        (false, 256 * 1024 + 1, true),
+        (true, 256 * 1024 + 1, false),
+        (true, 256 * 1024, true),
+    ] {
+        let mut stream = std::os::unix::net::UnixStream::connect(agent.socket()).unwrap();
+        if forwarded {
+            forward(&mut stream);
+        }
+        // An unknown message, which gets an answer when it has been read.
+        let _ = stream.write_all(&length(size));
+        let _ = stream.write_all(&vec![255; size]);
+        let answered = stream.read_exact(&mut [0; 5]).is_ok();
+        assert_eq!(answered, accepted, "{forwarded} {size}");
+    }
+}
+
+#[test]
 fn agent_tells_its_extensions() {
     if !have_recent_tools(&["ssh-add"]) {
         return;
@@ -1235,6 +1334,34 @@ fn with_security_key() -> Option<Agent> {
 fn sign_with(agent: &Agent, key: &str, namespace: &str) -> Output {
     let arguments = format!("-Y sign -n {namespace} -f {key}");
     agent.run("ssh-keygen", &arguments, b"data")
+}
+
+#[test]
+fn certificate_of_a_security_key_keeps_its_limits() {
+    let Some(agent) = with_security_key() else {
+        return;
+    };
+    let provider = library("KM_SK_DUMMY").unwrap();
+    let make = |kind: &str, file: &str| {
+        let options = ["-q", "-t", kind, "-w", &provider, "-N", "", "-f", file];
+        agent.sandbox.run_ok("ssh-keygen", &options, b"");
+    };
+    make("ed25519", "ca");
+    make("ecdsa-sk", "id_ec");
+    for file in ["id_sk", "id_ec"] {
+        let public = format!("{file}.pub");
+        let sign = ["-q", "-s", "ca", "-I", "badge", "-n", "me", &public];
+        agent.sandbox.run_ok("ssh-keygen", &sign, b"");
+        for options in ["-k", "-C -c -t 1000"] {
+            let added = agent.run("ssh-add", &format!("-S {provider} {options} {file}"), b"");
+            let text = String::from_utf8_lossy(&added.stderr);
+            assert!(text.contains(" added: "), "{options}: {text}");
+        }
+        let held = agent.client().status().unwrap().keys.pop().unwrap();
+        assert_eq!(held.certificate.as_deref(), Some("badge"));
+        assert_eq!(held.policy.approval, Approval::Ask);
+        assert!(held.policy.lifetime.is_some());
+    }
 }
 
 /// Checks a signature with the program of OpenSSH.
@@ -1385,6 +1512,33 @@ fn token_signs_until_it_is_removed() {
         [] as [km_agent::client::HeldKey; 0]
     );
     assert!(!sign_with(&agent, "token.pub", "git").status.success());
+}
+
+#[test]
+fn keys_of_a_token_disappear_with_the_agent_that_uses_it() {
+    let Some((agent, library)) = with_token() else {
+        return;
+    };
+    let add = || assert!(ssh_add_token(&agent, &["-s", &library], "123456"));
+    let count = || agent.client().status().unwrap().keys.len();
+    let kill = || {
+        // Only that of this test has this directory.
+        let devices = agent.sandbox.path().join("run/devices");
+        agent
+            .sandbox
+            .run_ok("pkill", &["-KILL", "-f", devices.to_str().unwrap()], b"");
+    };
+    add();
+    let public = agent.run("ssh-add", "-L", b"").stdout;
+    agent.sandbox.write("token.pub", public);
+    assert_eq!(count(), 1);
+    kill();
+    assert!(!sign_with(&agent, "token.pub", "git").status.success());
+    assert_eq!(count(), 0);
+    add();
+    kill();
+    // Also if nobody uses it.
+    wait_until("the end of the key", || count() == 0);
 }
 
 #[test]
@@ -1580,6 +1734,8 @@ fn refusal_without_anybody_to_ask_says_what_to_do() {
     assert!(!client.status().unwrap().cannot_ask);
     let refused = |client: &mut Client| client.sign_pgp(&id, b"hello").unwrap_err().to_string();
     assert!(refused(&mut client).contains("not approved"));
+    agent.user.fails.store(true, Ordering::SeqCst);
+    assert!(refused(&mut client).contains("could not show its question"));
     agent.user.absent.store(true, Ordering::SeqCst);
     assert!(client.status().unwrap().cannot_ask);
     assert!(refused(&mut client).contains("--approval always"));
@@ -1706,6 +1862,51 @@ fn key_goes_with_its_file() {
         .unwrap();
     let_the_agent_look();
     assert_eq!(names(), ["no-file", "disk/away", "closed/unreadable"]);
+}
+
+#[test]
+fn key_from_another_program_goes_with_its_file() {
+    if !have_tools(&["ssh-add", "ssh-keygen"]) {
+        return;
+    }
+    let agent = Agent::start();
+    let store = km_ssh::store::KeyStore::new(agent.sandbox.path().join("ssh"));
+    let create = |name: &str| {
+        let key = store.generate(name, SshAlgorithm::Ed25519, name, None);
+        key.unwrap().path
+    };
+    let names = || -> Vec<_> {
+        let keys = agent.client().status().unwrap().keys;
+        keys.into_iter().map(|key| key.name).collect()
+    };
+    let add = |file: &str| assert!(agent.run("ssh-add", file, b"").status.success());
+    // As if an earlier program had just asked for the keys.
+    assert_eq!(names(), [""; 0]);
+    let (deleted, replaced, moved) = (create("deleted"), create("replaced"), create("moved"));
+    create("kept");
+    for name in ["deleted", "replaced", "moved", "kept"] {
+        add(&format!("ssh/{name}"));
+    }
+    // This one is nowhere that we know.
+    let elsewhere = generate(SshAlgorithm::Ed25519, "elsewhere", None).unwrap();
+    let text = elsewhere.to_openssh(LineEnding::LF).unwrap();
+    let file = agent.sandbox.write("elsewhere", text.as_bytes());
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+    std::fs::set_permissions(&file, mode).unwrap();
+    add("elsewhere");
+
+    // Nobody has asked the agent since the keys were added.
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_file(deleted).unwrap();
+    std::fs::remove_file(&replaced).unwrap();
+    std::fs::remove_file(replaced.with_extension("pub")).unwrap();
+    create("replaced");
+    std::fs::rename(&moved, moved.with_file_name("new")).unwrap();
+    let_the_agent_look();
+    assert_eq!(names(), ["moved", "kept", "elsewhere"]);
+    std::fs::remove_file(moved.with_file_name("new")).unwrap();
+    let_the_agent_look();
+    assert_eq!(lines(&agent.run("ssh-add", "-L", b"")), 2);
 }
 
 #[test]
@@ -1870,6 +2071,8 @@ struct Card {
     cards: SimulatedCards,
     /// How often the agent used the card.
     uses: Arc<AtomicUsize>,
+    /// Lets the agent wait for the card.
+    is_slow: Arc<AtomicBool>,
     store: KeyStore,
     id: String,
 }
@@ -1881,6 +2084,7 @@ fn pin(text: &str) -> Pin {
 impl Card {
     fn new(policy: Policy) -> Self {
         let (cards, uses) = (SimulatedCards::new(&[1]), Arc::<AtomicUsize>::default());
+        let is_slow = Arc::<AtomicBool>::default();
         let mut made = None;
         let prepare = |sandbox: &Sandbox| {
             let store = KeyStore::new(sandbox.path().join("openpgp"));
@@ -1895,8 +2099,12 @@ impl Card {
             let entry = card::store_generated(&info, &key.unwrap(), &store).unwrap();
             made = Some((store, entry.info.fingerprint));
             let (cards, uses) = (cards.clone(), Arc::clone(&uses));
+            let is_slow = Arc::clone(&is_slow);
             let read = move || -> Result<Box<dyn CardSource>, CardError> {
                 uses.fetch_add(1, Ordering::SeqCst);
+                if is_slow.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
                 Ok(Box::new(cards.clone()))
             };
             Extras {
@@ -1911,9 +2119,17 @@ impl Card {
             agent,
             cards,
             uses,
+            is_slow,
             store,
             id,
         }
+    }
+
+    /// Changes the PIN without telling the agent.
+    fn change_pin(&self) {
+        let mut open = OpenCard::open(&self.cards, None).unwrap();
+        open.change_pin(PinKind::User, &pin("123456"), &"222222".into())
+            .unwrap();
     }
 
     fn signs(&self) -> Result<String, ClientError> {
@@ -1967,6 +2183,21 @@ fn card_works_after_its_pin_was_asked_for_once() {
 }
 
 #[test]
+fn changed_pin_is_asked_for_again() {
+    let card = Card::new(Policy::default());
+    card.agent.types(&["123456"]);
+    card.signs().unwrap();
+    let mut client = card.agent.client();
+    client.forget_card("FFFE:99999999").unwrap();
+    assert!(!client.status().unwrap().keys[0].waiting);
+    client.forget_card("FFFE:00000001").unwrap();
+    assert!(client.status().unwrap().keys[0].waiting);
+    card.agent.types(&["123456"]);
+    card.signs().unwrap();
+    assert_eq!(card.agent.unlocked(), [false, false]);
+}
+
+#[test]
 fn card_logs_in_over_ssh() {
     if !have_tools(&["ssh", "sshd", "ssh-add"]) {
         return;
@@ -2016,14 +2247,187 @@ fn agent_forgets_a_pin_that_was_changed() {
     let card = Card::new(Policy::default());
     card.agent.types(&["123456"]);
     card.signs().unwrap();
-    let mut open = OpenCard::open(&card.cards, None).unwrap();
-    open.change_pin(PinKind::User, &pin("123456"), &"222222".into())
-        .unwrap();
-    drop(open);
+    card.change_pin();
     assert!(card.signs().is_err());
     assert_eq!(card.cards.tries(PinKind::User), 2);
     assert!(card.agent.is_waiting());
     card.agent.types(&["222222"]);
     card.signs().unwrap();
     assert_eq!(card.cards.tries(PinKind::User), 3);
+}
+
+#[test]
+fn requests_that_wait_for_a_card_do_not_use_up_its_tries() {
+    let card = Card::new(Policy::default());
+    card.agent.types(&["123456"]);
+    card.signs().unwrap();
+    card.change_pin();
+    card.is_slow.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let work = [(); 3].map(|()| scope.spawn(|| card.signs()));
+        assert!(work.into_iter().all(|work| work.join().unwrap().is_err()));
+    });
+    assert_eq!(card.cards.tries(PinKind::User), 2);
+}
+
+#[test]
+fn request_that_waits_for_a_card_learns_of_a_new_pin() {
+    let card = Card::new(Policy::default());
+    card.agent.types(&["123456"]);
+    card.signs().unwrap();
+    card.is_slow.store(true, Ordering::SeqCst);
+    std::thread::scope(|scope| {
+        let before = card.uses.load(Ordering::SeqCst);
+        let first = scope.spawn(|| card.signs());
+        while card.uses.load(Ordering::SeqCst) == before {
+            std::thread::yield_now();
+        }
+        // It has the PIN already, and waits for the first one.
+        let second = scope.spawn(|| card.signs());
+        std::thread::sleep(Duration::from_millis(200));
+        card.agent.client().forget_card("FFFE:00000001").unwrap();
+        // It may have been too early for this one.
+        let _ = first.join().unwrap();
+        assert!(second.join().unwrap().is_err());
+    });
+}
+
+/// An agent that is not ours. Remembers the messages, and treats each one as
+/// `answer` says: without an answer, it hangs up.
+struct Stranger {
+    socket: PathBuf,
+    heard: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// Counts the connections that have ended.
+    ended: Arc<AtomicUsize>,
+}
+
+impl Stranger {
+    fn start(
+        socket: PathBuf,
+        answer: impl Fn(&[u8]) -> Option<Vec<u8>> + Clone + Send + 'static,
+    ) -> Self {
+        use std::io::{Read as _, Write as _};
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let stranger = Self {
+            socket,
+            heard: Arc::default(),
+            ended: Arc::default(),
+        };
+        let (heard, ended) = (Arc::clone(&stranger.heard), Arc::clone(&stranger.ended));
+        // Ends with the test.
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().map_while(Result::ok) {
+                let (heard, ended) = (Arc::clone(&heard), Arc::clone(&ended));
+                let answer = answer.clone();
+                std::thread::spawn(move || {
+                    let mut length = [0; 4];
+                    while stream.read_exact(&mut length).is_ok() {
+                        let mut message = vec![0; u32::from_be_bytes(length) as usize];
+                        stream.read_exact(&mut message).unwrap();
+                        heard.lock().unwrap().push(message.clone());
+                        let Some(answer) = answer(&message) else {
+                            break;
+                        };
+                        if !answer.is_empty() {
+                            let _ = stream.write_all(&packet(&answer));
+                        }
+                    }
+                    ended.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+        stranger
+    }
+
+    fn heard(&self, kind: u8) -> usize {
+        let heard = self.heard.lock().unwrap();
+        heard.iter().filter(|message| message[0] == kind).count()
+    }
+}
+
+/// Puts the length in front, as in all messages and strings of the protocol.
+fn packet(bytes: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(bytes.len()).unwrap().to_be_bytes();
+    [&length[..], bytes].concat()
+}
+
+const REQUEST_IDENTITIES: u8 = 11;
+const SIGN_REQUEST: u8 = 13;
+const ADD_SMARTCARD_KEY: u8 = 20;
+
+/// The answer with one key, whose blob is `key`.
+fn one_key() -> Vec<u8> {
+    [&[12, 0, 0, 0, 1][..], &packet(b"key"), &packet(b"name")].concat()
+}
+
+#[test]
+fn pin_of_a_token_goes_to_one_other_agent_only_once() {
+    use std::io::{Read as _, Write as _};
+    let mut strangers = Vec::new();
+    let agent = Agent::start_with(|sandbox| {
+        // It hangs up when it gets a PIN, and otherwise knows only its keys.
+        let answer = |message: &[u8]| match message[0] {
+            REQUEST_IDENTITIES => Some(one_key()),
+            ADD_SMARTCARD_KEY => None,
+            _ => Some(vec![5]),
+        };
+        for name in ["one.sock", "two.sock"] {
+            strangers.push(Stranger::start(sandbox.path().join(name), answer));
+        }
+        let sockets = strangers.iter().map(|stranger| stranger.socket.clone());
+        std::iter::once(sandbox.path().join("missing.sock"))
+            .chain(sockets)
+            .collect()
+    });
+    let mut stream = std::os::unix::net::UnixStream::connect(agent.socket()).unwrap();
+    let add = [
+        &[ADD_SMARTCARD_KEY][..],
+        &packet(b"library"),
+        &packet(b"1234"),
+    ]
+    .concat();
+    // The first message opens the connections, which are used for the second.
+    for message in [&[REQUEST_IDENTITIES][..], &add] {
+        stream.write_all(&packet(message)).unwrap();
+        let mut length = [0; 4];
+        stream.read_exact(&mut length).unwrap();
+        let mut answer = vec![0; u32::from_be_bytes(length) as usize];
+        stream.read_exact(&mut answer).unwrap();
+        assert_eq!(answer == [5], message == add);
+    }
+    let heard = strangers.iter().map(|other| other.heard(ADD_SMARTCARD_KEY));
+    assert_eq!(heard.collect::<Vec<_>>(), [1, 0]);
+}
+
+#[test]
+fn another_agent_learns_that_a_program_has_ended() {
+    use std::io::Write as _;
+    let mut stranger = None;
+    let agent = Agent::start_with(|sandbox| {
+        // It goes on asking the user, so there is no answer yet.
+        let answer = |message: &[u8]| {
+            Some(match message[0] {
+                REQUEST_IDENTITIES => one_key(),
+                SIGN_REQUEST => Vec::new(),
+                _ => vec![5],
+            })
+        };
+        let socket = sandbox.path().join("other.sock");
+        let started = stranger.insert(Stranger::start(socket, answer));
+        vec![started.socket.clone()]
+    });
+    let stranger = stranger.unwrap();
+    let mut stream = std::os::unix::net::UnixStream::connect(agent.socket()).unwrap();
+    let sign = [
+        &[SIGN_REQUEST][..],
+        &packet(b"key"),
+        &packet(b"data"),
+        &[0; 4],
+    ]
+    .concat();
+    stream.write_all(&packet(&sign)).unwrap();
+    wait_until("the request", || stranger.heard(SIGN_REQUEST) == 1);
+    assert_eq!(stranger.ended.load(Ordering::SeqCst), 0);
+    drop(stream);
+    wait_until("the end", || stranger.ended.load(Ordering::SeqCst) == 1);
 }

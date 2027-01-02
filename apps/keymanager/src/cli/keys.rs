@@ -3,8 +3,9 @@
 use super::output::lines;
 use super::passphrase::Source;
 use super::ssh::{client, explain};
-use super::{Context, Exit};
+use super::{Context, Exit, host_keys};
 use crate::activity::{INSTALLED_SSH_KEY, record};
+use crate::deploy::refused_kind;
 use crate::health::{self, Finding, Severity};
 use crate::messages::printable;
 use crate::new_keys;
@@ -16,11 +17,11 @@ use crate::rotation::{
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
 use km_core::algorithm::SshAlgorithm;
-use km_platform::tools::POST_QUANTUM_SSH_KEY;
 use km_ssh::authorized_keys::{self, Restrictions};
 use km_ssh::login::{Commands, Login};
 use km_ssh::rotation::{
-    Identity, KeyTest, Rotation, RotationError, Rotations, Step, remove_old_key, retire,
+    Identity, KeyTest, Rotation, RotationError, Rotations, Step, check_old_key_gone,
+    remove_old_key, retire,
 };
 use km_ssh::session::{Client, Outcome};
 use km_ssh::store::{KeyEntry, KeyStore, check_new_name};
@@ -44,7 +45,8 @@ pub enum Command {
     /// Replace an SSH key, on this computer and on your servers
     ///
     /// Asks before it connects to a server, and removes the old key there only
-    /// after a login with nothing but the new one. Run it again to continue.
+    /// after a login with nothing but the new one. A server is done once it no
+    /// longer accepts the old key. Run this again to continue.
     Rotate(Rotate),
     /// Show the SSH keys that are being replaced
     Rotations,
@@ -87,7 +89,7 @@ pub struct Rotate {
     /// hosts that are not known; needed with --yes if there are such parts
     #[arg(long)]
     accept_unresolved: bool,
-    /// Passphrase of the new key
+    /// Password of the new key
     #[command(flatten)]
     source: Source,
     /// Store the new key without protection
@@ -101,6 +103,7 @@ pub struct Rotate {
 #[derive(Serialize)]
 struct HostRow<'a> {
     host: &'a str,
+    /// `waiting`, `installed`, `verified` or `finished`.
     step: Step,
 }
 
@@ -179,14 +182,10 @@ fn check_health(fix: bool, cx: &Context) -> Result<Exit> {
         bail!("not every problem could be fixed");
     }
     let serious = findings.iter().any(|f| f.severity == Severity::Serious);
-    Ok(if serious {
-        Exit::BadSignature
-    } else {
-        Exit::Success
-    })
+    Ok(if serious { Exit::Wrong } else { Exit::Success })
 }
 
-fn is_interactive(cx: &Context) -> bool {
+pub fn is_interactive(cx: &Context) -> bool {
     !cx.batch && std::io::stdin().is_terminal()
 }
 
@@ -224,20 +223,6 @@ pub fn may_run_commands(login: &Login, host: &str, cx: &Context) -> Result<bool>
     }
 }
 
-/// Warns that a server does not accept a key, whoever has it in the list there.
-pub fn refused_kind(host: &str, name: &str, public_key: &str) -> String {
-    let instead = if public_key.starts_with(POST_QUANTUM_SSH_KEY) {
-        " Post-quantum keys need OpenSSH 10.6 or newer there. For older servers, create a key with \
-         `--algorithm ed25519`."
-    } else {
-        ""
-    };
-    format!(
-        "warning: {host} does not accept keys of this kind, so {name} cannot log in there \
-         yet.{instead}"
-    )
-}
-
 /// Everything that the steps of a rotation need.
 struct Work<'a> {
     cx: &'a Context,
@@ -250,7 +235,7 @@ struct Work<'a> {
     failed: bool,
 }
 
-/// Creates the successor, or finds it, and returns its passphrase if known.
+/// Creates the successor, or finds it, and returns its password if known.
 fn begin(args: &Rotate, cx: &Context) -> Result<(Rotation, Option<SecretString>)> {
     let keys = KeyStore::new(cx.paths.ssh());
     let algorithm = super::algorithm(args.algorithm, new_keys::ssh, new_keys::ssh_warning, cx)?;
@@ -294,6 +279,8 @@ impl Work<'_> {
     /// Logs in on a host, and makes sure that no command runs there that is not
     /// ours. Returns `None` if the user or we decide against going on.
     fn log_in(&mut self, host: &str, identity: Option<&Identity>) -> Result<Option<Login>> {
+        self.cx
+            .message(&format!("Connecting to {}…", printable(host)));
         let login = match identity {
             Some(identity) => identity.log_in(&self.client, host),
             None => Login::open(&self.client, host).map_err(RotationError::from),
@@ -311,6 +298,12 @@ impl Work<'_> {
         let reason = "its login may run something else than what we send, so nothing was sent.";
         self.fail(host, reason);
         Ok(None)
+    }
+
+    /// Tries whether the new key can log in.
+    fn test(&self, identity: &Identity, host: &str) -> Result<KeyTest> {
+        let what = format!("Testing the new key on {}", printable(host));
+        Ok(self.cx.wait(&what, || identity.test(&self.client, host))?)
     }
 
     fn hosts(&self, wanted: impl Fn(Step) -> bool) -> Vec<String> {
@@ -333,8 +326,20 @@ impl Work<'_> {
             Outcome::Success | Outcome::AuthenticationFailed => {
                 "The server does not accept the new key."
             }
-            other => explain(other),
+            other => {
+                let known = host_keys::known(&self.client, host, &test.report);
+                let reason = host_keys::explain(host, &test.report, &known);
+                return self.show_reason(
+                    host,
+                    &reason.unwrap_or_else(|| explain(other).to_owned()),
+                    test,
+                );
+            }
         };
+        self.show_reason(host, reason, test);
+    }
+
+    fn show_reason(&mut self, host: &str, reason: &str, test: &KeyTest) {
         self.fail(host, reason);
         for line in test.report.messages.lines() {
             // The server can put text of its own in here.
@@ -343,7 +348,7 @@ impl Work<'_> {
     }
 
     fn install(&mut self, host: &str, identity: &Identity) -> Result<()> {
-        let test = identity.test(&self.client, host)?;
+        let test = self.test(identity, host)?;
         if !test.works
             && matches!(
                 test.report.outcome,
@@ -380,7 +385,7 @@ impl Work<'_> {
             self.failed = failed;
         }
         if !test.works {
-            let test = identity.test(&self.client, host)?;
+            let test = self.test(identity, host)?;
             if !test.works {
                 self.explain(host, &test);
                 return Ok(());
@@ -429,7 +434,10 @@ impl Work<'_> {
 
     fn describe_difference(&self, found: &Restrictions) -> String {
         let public_key = &self.rotation.new_public_key;
-        let expected = printable(&found.lines_for(public_key).join("\n"));
+        let lines = found.lines_for(public_key);
+        // One by one, since this replaces line breaks.
+        let expected: Vec<_> = lines.iter().map(|line| printable(line)).collect();
+        let expected = expected.join("\n");
         if found.new.is_empty() {
             return format!(
                 "the server accepts {}, but not because of ~/.ssh/authorized_keys. Expected \
@@ -539,7 +547,7 @@ impl Work<'_> {
                 continue;
             }
             // Things may have changed since the first test.
-            let test = identity.test(&self.client, &host)?;
+            let test = self.test(identity, &host)?;
             if !test.works {
                 self.save(&host, Step::Installed)?;
                 self.explain(&host, &test);
@@ -551,7 +559,10 @@ impl Work<'_> {
             let own = own.is_ok_and(|login| login.commands() == Commands::Allowed);
             let identity = own.then_some(identity);
             let login = self.log_in(&host, identity)?;
-            let result = login.map(|login| remove_old_key(&login, &self.rotation));
+            let result = login.map(|login| {
+                remove_old_key(&login, &self.rotation)?;
+                check_old_key_gone(&login, &self.client, &host, &self.rotation, &self.old)
+            });
             match result {
                 Some(Ok(())) => {
                     self.save(&host, Step::Finished)?;
@@ -623,6 +634,9 @@ impl Work<'_> {
     }
 
     fn retire(&self) -> Result<Option<PathBuf>> {
+        if let Some(note) = shared::git_note(&self.cx.paths, &self.old, Some(&self.new.name)) {
+            self.cx.message(&format!("warning: {note}"));
+        }
         let question = format!(
             "Move {} to the folder `retired`, where OpenSSH no longer uses it?",
             self.old.name
@@ -643,7 +657,7 @@ impl Work<'_> {
 }
 
 /// The rotation that was begun earlier, or a new one. Returns also the
-/// passphrase of the new key if it is known.
+/// password of the new key if it is known.
 fn continue_or_begin(
     args: &Rotate,
     rotations: &Rotations,
@@ -799,7 +813,8 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             let result = rotate(args, cx);
             if args.wait {
                 if let Err(error) = &result {
-                    super::print_error("error", error);
+                    cx.out
+                        .error(&format!("{error:#}"), super::exit::code(error));
                 }
                 super::ssh::wait_for_enter();
             }

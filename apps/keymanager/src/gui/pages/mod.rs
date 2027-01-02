@@ -1,6 +1,7 @@
 //! The pages of the main window.
 
 mod activity;
+mod advisories;
 mod agent;
 mod algorithms;
 mod backup;
@@ -8,15 +9,17 @@ mod certificates;
 mod contacts;
 pub mod dashboard;
 mod encryption;
+mod file_keys;
 mod files;
 mod git;
 mod hardware;
 mod health;
 mod hosts;
 mod openpgp;
-mod parts;
+pub mod parts;
 pub mod settings;
 mod signing;
+mod slow;
 mod smime;
 mod ssh_ca;
 mod ssh_config;
@@ -41,9 +44,10 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Group {
     Overview,
+    Devices,
     Ssh,
     OpenPgp,
-    Certificates,
+    Web,
     Files,
     Care,
     System,
@@ -52,9 +56,10 @@ pub enum Group {
 impl Group {
     pub const ALL: &[Self] = &[
         Self::Overview,
+        Self::Devices,
         Self::Ssh,
         Self::OpenPgp,
-        Self::Certificates,
+        Self::Web,
         Self::Files,
         Self::Care,
         Self::System,
@@ -63,13 +68,32 @@ impl Group {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
+            Self::Devices => "Devices",
             Self::Ssh => "SSH",
             Self::OpenPgp => "OpenPGP",
-            Self::Certificates => "Certificates",
+            Self::Web => "Web",
             Self::Files => "Files",
             Self::Care => "Care",
             Self::System => "System",
         }
+    }
+
+    /// Identifies the group in the settings file.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Devices => "devices",
+            Self::Ssh => "ssh",
+            Self::OpenPgp => "openpgp",
+            Self::Web => "web",
+            Self::Files => "files",
+            Self::Care => "care",
+            Self::System => "system",
+        }
+    }
+
+    pub fn is_collapsed(self, sidebar: &Sidebar) -> bool {
+        sidebar.collapsed.contains(self.id())
     }
 
     /// The sections of this group in the order that the user chose.
@@ -125,32 +149,34 @@ pub enum Page {
     Backup,
     Hardware,
     Activity,
+    Advisories,
     Algorithms,
     Settings,
 }
 
 impl Page {
-    /// All pages in the usual order of the sidebar.
+    /// All pages in the usual order of the sidebar: by name in each group.
     pub const ALL: &[Self] = &[
         Self::Dashboard,
-        Self::SshKeys,
-        Self::Hosts,
-        Self::SshConfig,
-        Self::SshCa,
         Self::Agent,
+        Self::Hardware,
+        Self::Hosts,
         Self::Git,
-        Self::OpenPgp,
+        Self::SshCa,
+        Self::SshConfig,
+        Self::SshKeys,
         Self::Contacts,
+        Self::OpenPgp,
         Self::Certificates,
         Self::Smime,
         Self::Tls,
-        Self::Signing,
         Self::Encryption,
+        Self::Signing,
         Self::Files,
-        Self::Health,
-        Self::Backup,
-        Self::Hardware,
         Self::Activity,
+        Self::Advisories,
+        Self::Backup,
+        Self::Health,
         Self::Algorithms,
         Self::Settings,
     ];
@@ -169,13 +195,14 @@ impl Page {
             Self::Certificates => "Certificates",
             Self::Smime => "S/MIME",
             Self::Tls => "TLS check",
-            Self::Files => "Files & releases",
+            Self::Files => "Signed releases",
             Self::SshCa => "SSH certificates",
             Self::Health => "Key health",
             Self::Contacts => "Contacts",
             Self::Backup => "Backup",
             Self::Hardware => "Hardware keys",
             Self::Activity => "Activity",
+            Self::Advisories => "Advisories",
             Self::Algorithms => "Algorithms",
             Self::Settings => "Settings",
         }
@@ -203,6 +230,7 @@ impl Page {
             Self::Backup => "backup",
             Self::Hardware => "hardware-keys",
             Self::Activity => "activity",
+            Self::Advisories => "advisories",
             Self::Algorithms => "algorithms",
             Self::Settings => "settings",
         }
@@ -211,16 +239,12 @@ impl Page {
     pub const fn group(self) -> Group {
         match self {
             Self::Dashboard => Group::Overview,
-            Self::SshKeys
-            | Self::Hosts
-            | Self::SshConfig
-            | Self::SshCa
-            | Self::Agent
-            | Self::Git => Group::Ssh,
+            Self::Agent | Self::Hardware | Self::Hosts => Group::Devices,
+            Self::Git | Self::SshCa | Self::SshConfig | Self::SshKeys => Group::Ssh,
             Self::OpenPgp | Self::Contacts => Group::OpenPgp,
-            Self::Certificates | Self::Smime | Self::Tls => Group::Certificates,
+            Self::Certificates | Self::Smime | Self::Tls => Group::Web,
             Self::Signing | Self::Encryption | Self::Files => Group::Files,
-            Self::Health | Self::Backup | Self::Hardware | Self::Activity => Group::Care,
+            Self::Activity | Self::Advisories | Self::Backup | Self::Health => Group::Care,
             Self::Algorithms | Self::Settings => Group::System,
         }
     }
@@ -265,6 +289,7 @@ impl Page {
             Self::Backup => icon::ARCHIVE,
             Self::Hardware => icon::USB,
             Self::Activity => icon::CLOCK_COUNTER_CLOCKWISE,
+            Self::Advisories => icon::MEGAPHONE,
             Self::Algorithms => icon::FUNCTION,
             Self::Settings => icon::GEAR,
         }
@@ -390,10 +415,20 @@ impl Pages {
     /// Called when the user switches to a page.
     pub fn opened(&mut self, page: Page) {
         match page {
-            Page::Dashboard => self.progress = None,
-            Page::Hosts => self.hosts.refresh(),
+            Page::Dashboard => {
+                self.progress = None;
+                self.hosts.reread();
+            }
+            Page::SshKeys => self.ssh_keys.refresh(),
+            Page::Hosts => {
+                self.hosts.refresh();
+                // They can be installed there.
+                self.ssh_keys.refresh();
+            }
+            Page::SshConfig => self.ssh_config.refresh(),
             Page::Agent => self.agent.refresh(),
             Page::Git => self.git.refresh(),
+            Page::OpenPgp => self.openpgp.refresh(),
             Page::Signing => self.signing.refresh(),
             Page::Encryption => self.encryption.refresh(),
             Page::Certificates => self.certificates.refresh(),
@@ -408,6 +443,41 @@ impl Pages {
             Page::Activity => self.activity.refresh(),
             _ => {}
         }
+    }
+
+    /// Takes the results of work that has ended, for all pages. Called in every frame, so
+    /// that the user hears of them while another page is open.
+    pub fn collect(&mut self) {
+        let shared = &mut self.shared;
+        self.ssh_keys.collect(shared);
+        self.hosts.collect(shared);
+        self.ssh_config.collect(shared);
+        self.agent.collect(shared);
+        self.git.collect(shared);
+        self.openpgp.collect(shared);
+        self.signing.collect(shared);
+        self.encryption.collect(shared);
+        self.certificates.collect(shared);
+        self.backup.collect(shared);
+        self.tls.collect(shared);
+        self.smime.collect(shared);
+        self.files.collect(shared);
+        self.ssh_ca.collect(shared);
+        self.health.collect(shared);
+        self.contacts.collect(shared);
+        self.hardware.collect(shared);
+        self.activity.collect(shared);
+        self.settings.collect(shared);
+    }
+
+    /// Whether the page for backups has secrets that are not stored anywhere.
+    pub fn has_new_secrets(&mut self) -> bool {
+        self.backup.has_new_secrets()
+    }
+
+    #[cfg(test)]
+    pub fn show_new_secrets(&mut self, secrets: &str) {
+        self.backup.show_made(secrets);
     }
 
     /// Whether a page has changes that are not saved yet.
@@ -438,6 +508,7 @@ impl Pages {
             Page::Backup => self.backup.show(ui, shared),
             Page::Hardware => self.hardware.show(ui, shared),
             Page::Activity => self.activity.show(ui, shared),
+            Page::Advisories => advisories::show(ui, shared),
             Page::Algorithms => algorithms::show(ui, &shared.settings.defaults),
             Page::Settings => self.settings.show(ui, shared),
         }
@@ -461,12 +532,23 @@ mod tests {
     }
 
     #[test]
+    fn sections_are_sorted_by_name_in_each_group() {
+        for group in Group::ALL {
+            let pages = group.pages(&Sidebar::default());
+            let names: Vec<_> = pages.iter().map(|page| page.title()).collect();
+            assert!(!names.is_empty() && names.is_sorted(), "{names:?}");
+        }
+        let pages = Group::ALL.iter().flat_map(|g| g.pages(&Sidebar::default()));
+        assert_eq!(pages.collect::<Vec<_>>(), Page::ALL);
+    }
+
+    #[test]
     fn hidden_sections_do_not_count_as_places() {
         let mut order = Sidebar::default();
-        order.hidden.insert(Page::Hosts.id().to_owned());
-        move_page(&mut order, Page::SshKeys, 1);
+        order.hidden.insert(Page::SshCa.id().to_owned());
+        move_page(&mut order, Page::Git, 1);
         let pages = Group::Ssh.pages(&order);
-        assert_eq!(pages[..3], [Page::Hosts, Page::SshConfig, Page::SshKeys]);
+        assert_eq!(pages[..3], [Page::SshCa, Page::SshConfig, Page::Git]);
     }
 
     #[test]

@@ -1,29 +1,32 @@
 //! Looks for keys that are weak, badly protected or about to expire.
 
-use crate::activity::BACKED_UP;
+use crate::activity::{BACKED_UP, user_actions};
 use crate::dates;
 use crate::files::{age_keys, minisign_keys};
 use crate::messages::printable;
 use crate::ssh_keys::{convert_command, word};
-use crate::{outdated_pgp, through_gnupg};
+use crate::{new_keys, outdated_pgp, through_gnupg};
 use anyhow::Result;
-use km_core::activity::Log;
-use km_core::algorithm::Strength;
+use km_core::algorithm::{SshAlgorithm, Strength};
 use km_core::outdated::{Outdated, Urgency};
+use km_files::minisign::Algorithm;
 use km_files::{Damaged, PrivatePart as FileKey};
 use km_pgp::info::Status;
 use km_pgp::store::{KeyEntry as PgpKey, KeyStore as PgpStore, SecretPart};
-use km_platform::fs::{is_exposed, make_private};
+use km_platform::fs::{TEMPORARY, is_exposed, make_private};
 use km_platform::paths::Paths;
 use km_ssh::authority::{Authorities, Certificate as SshCertificate};
 use km_ssh::health::{
     Files, PublicFile, examine, old_algorithm, old_file, restore_public_file, unlisted_keys,
 };
 use km_ssh::store::{KeyEntry as SshKey, KeyStore as SshStore, PrivatePart};
-use km_x509::manage::request_of;
-use km_x509::store::{Entry as CertificateEntry, PrivatePart as CertificateKey, Store};
+use km_x509::acme;
+use km_x509::manage::{Kind, find, issuer_of, replaceable, request_of};
+use km_x509::store::{Entry as CertificateEntry, LOCKS, PrivatePart as CertificateKey, Store};
 use serde::Serialize;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::pem::Pem;
 use x509_parser::public_key::PublicKey;
@@ -35,6 +38,8 @@ const SOON: u64 = 30 * DAY;
 const BROKEN_RSA: usize = 2048;
 /// Recommended for keys in use after 2030.
 const GOOD_RSA: usize = 3072;
+/// A file that still waits for its final name after this time was left behind.
+const WRITING: Duration = Duration::from_mins(10);
 /// Start of the names of ML-DSA, SLH-DSA (2.16.840.1.101.3.4.3.17 and later)
 /// and ML-KEM (2.16.840.1.101.3.4.4).
 const NIST_SIGNATURES: &str = "2.16.840.1.101.3.4.3.";
@@ -74,6 +79,8 @@ pub enum Area {
     Age,
     Minisign,
     Backup,
+    /// Something that belongs to no kind of key.
+    File,
 }
 
 impl Area {
@@ -86,6 +93,7 @@ impl Area {
             Self::Age => "age key",
             Self::Minisign => "minisign key",
             Self::Backup => "Backup",
+            Self::File => "File",
         }
     }
 }
@@ -165,6 +173,43 @@ impl From<&str> for Solution {
     }
 }
 
+/// How to replace an SSH key or an authority.
+struct Replace {
+    /// Any current algorithm will do.
+    weak: Solution,
+    /// Names the algorithm, since the usual one can be classical as well.
+    classical: Solution,
+}
+
+impl Replace {
+    fn new(text: &str, needs: &str, command: &str) -> Self {
+        let algorithm = SshAlgorithm::default().id();
+        Self {
+            weak: Solution::command(text, command),
+            classical: Solution::command(
+                &format!("{text} {needs}"),
+                format!("{command} --algorithm {algorithm}"),
+            ),
+        }
+    }
+}
+
+/// Restores files from a backup. Only the user knows where that is.
+fn restore(text: &str, items: &[String]) -> Solution {
+    let mut command = "keymanager backup restore BACKUP --in-place --force".to_owned();
+    for item in items {
+        command.push_str(" --item ");
+        command.push_str(&word(item));
+    }
+    Solution::command(text, command)
+}
+
+/// What a backup calls a file that is directly in this folder of ours.
+fn item(folder: &str, path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    format!("data/{folder}/{name}")
+}
+
 /// Collects what is found out about one key.
 struct Findings<'a> {
     list: &'a mut Vec<Finding>,
@@ -195,6 +240,19 @@ impl Findings<'_> {
         &mut self.list[last].fix
     }
 
+    /// Mentions a key that a quantum computer could break, and the `risk`. It is more urgent
+    /// if authorities want this kind to be replaced first, as the advisories say.
+    fn classical(&mut self, replace_soon: bool, risk: &str, solution: impl Into<Solution>) {
+        let (severity, what) = if replace_soon {
+            let what = "Not post-quantum, and authorities want this kind of key replaced soon.";
+            (Severity::Warning, what)
+        } else {
+            (Severity::Notice, "Not post-quantum.")
+        };
+        let problem = format!("{what} {risk}");
+        self.add(severity, "not-post-quantum", problem, solution);
+    }
+
     fn exposed(&mut self, path: PathBuf) {
         let problem = format!(
             "Other users of this computer can access {}.",
@@ -214,7 +272,8 @@ impl Findings<'_> {
 
     fn unreadable_certificate(&mut self) {
         let problem = "The files of this certificate cannot be read.";
-        let solution = "Restore them from a backup, or create it again.";
+        let item = format!("data/certificates/{}", self.subject);
+        let solution = restore("Restore them from a backup, or create it again.", &[item]);
         self.add(Severity::Serious, "damaged", problem, solution);
     }
 
@@ -273,6 +332,7 @@ pub fn check(paths: &Paths) -> Result<Vec<Finding>> {
     certificates(paths, now, &mut list)?;
     keys_for_files(paths, &mut list)?;
     backup(paths, &mut list);
+    leftovers(paths, &mut list);
     list.sort_by_key(|finding| (finding.severity, finding.area));
     Ok(list)
 }
@@ -288,17 +348,18 @@ fn ssh_keys(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> {
             area: Area::Ssh,
             subject: key.name.clone(),
         };
-        let replace = Solution::command(
+        let replace = Replace::new(
             "Replace it.",
-            format!("keymanager keys rotate {}", word(&key.name)),
+            "This computer and your servers need OpenSSH 10.6 or newer for the new key.",
+            &format!("keymanager keys rotate {}", word(&key.name)),
         );
         let files = examine(&key);
         let convert = convert_command(&key.name);
         ssh_key(&key, &files, &replace, convert, &mut findings);
         if key.private.is_usable() && !key.private.is_encrypted() {
-            let problem = "It has no passphrase. Anyone who copies the file can use it.";
+            let problem = "It has no password. Anyone who copies the file can use it.";
             let solution = Solution::command(
-                "Add a passphrase.",
+                "Add a password.",
                 format!("keymanager ssh passwd {}", word(&key.name)),
             );
             findings.add(Severity::Warning, "no-passphrase", problem, solution);
@@ -317,7 +378,10 @@ fn ssh_keys(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> {
         };
         if let Some(problem) = key.problem {
             let problem = format!("It cannot be read: {problem}.");
-            let solution = "Restore it from a backup. If it is a DSA key, replace it.";
+            let solution = restore(
+                "Restore it from a backup. If it is a DSA key, replace it.",
+                &[format!("ssh/{name}")],
+            );
             findings.add(Severity::Warning, "unreadable", problem, solution);
         } else {
             findings.outdated("old-format", &crate::ssh_keys::locked(&name));
@@ -334,7 +398,7 @@ fn ssh_keys(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> {
 fn ssh_key(
     key: &SshKey,
     files: &Files,
-    replace: &Solution,
+    replace: &Replace,
     convert: String,
     findings: &mut Findings<'_>,
 ) {
@@ -344,19 +408,15 @@ fn ssh_key(
     let old = old_algorithm(key);
     if let Some(old) = &old {
         // How to replace it depends on what it is used for.
-        findings.add(severity(old), "weak-algorithm", &old.what, replace.clone());
+        let solution = replace.weak.clone();
+        findings.add(severity(old), "weak-algorithm", &old.what, solution);
     }
     // Whoever has to replace the key today needs no word about the future.
     let is_broken = old.is_some_and(|old| old.urgency == Urgency::Insecure);
     if !is_broken && key.strength == Some(Strength::Classical) {
-        let problem = "Not post-quantum. A future quantum computer could imitate you, but what you \
-                       do today stays safe.";
-        findings.add(
-            Severity::Notice,
-            "not-post-quantum",
-            problem,
-            replace.clone(),
-        );
+        let small = ["Ed25519", "ECDSA P-256"].contains(&key.algorithm.as_str());
+        let risk = "A future quantum computer could imitate you, but what you do today stays safe.";
+        findings.classical(small, risk, replace.classical.clone());
     }
     if key.private.is_old() {
         findings.outdated("old-format", &old_file(&key.path).with_command(convert));
@@ -410,21 +470,24 @@ fn ssh_authorities(paths: &Paths, list: &mut Vec<Finding>) -> Result<()> {
             area: Area::SshAuthority,
             subject: authority.name.clone(),
         };
-        let replace =
-            Solution::from("Create a new authority, and let your servers trust both for a while.");
+        let replace = Replace::new(
+            "Create a new authority, and let your servers trust both for a while.",
+            new_keys::POST_QUANTUM_AUTHORITY,
+            &format!("keymanager ssh-ca generate {}-new", word(&authority.name)),
+        );
         ssh_key(
             &authority.key,
             &examine(&authority.key),
             &replace,
-            format!("keymanager ssh-ca passwd {}", authority.name),
+            format!("keymanager ssh-ca passwd {}", word(&authority.name)),
             &mut findings,
         );
         if authority.key.private.is_usable() && !authority.key.private.is_encrypted() {
-            let problem = "It has no passphrase. Anyone who copies the file can log in to every \
+            let problem = "It has no password. Anyone who copies the file can log in to every \
                            server that trusts it.";
             let solution = Solution::command(
-                "Add a passphrase.",
-                format!("keymanager ssh-ca passwd {}", authority.name),
+                "Add a password.",
+                format!("keymanager ssh-ca passwd {}", word(&authority.name)),
             );
             findings.add(Severity::Serious, "no-passphrase", problem, solution);
         }
@@ -442,7 +505,7 @@ fn openpgp_keys(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> 
     };
     for path in &listing.damaged {
         let problem = format!("{} cannot be read.", path.display());
-        let solution = "Restore the file from a backup.";
+        let solution = restore("Restore the file from a backup.", &[item("openpgp", path)]);
         general.add(Severity::Serious, "damaged", problem, solution);
     }
     for path in exposed_files(&paths.openpgp()) {
@@ -450,7 +513,7 @@ fn openpgp_keys(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> 
     }
     for key in &listing.keys {
         // Withdrawn keys are kept on purpose, to read old messages.
-        if key.secret == SecretPart::Missing || key.info.status(now) == Status::Revoked {
+        if !key.has_secret() || key.info.status(now) == Status::Revoked {
             continue;
         }
         let mut findings = Findings {
@@ -459,11 +522,23 @@ fn openpgp_keys(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> 
             subject: printable(key.info.name()),
         };
         openpgp_key(key, now, &mut findings);
-        let revocation = store.revocation_path(&key.info.fingerprint);
-        if !key.offline_primary && !revocation.exists() {
+        let id = &key.info.fingerprint;
+        let is_on_card = key.on_card.iter().any(|part| part.fingerprint == *id);
+        if (key.has_primary() || is_on_card) && !store.revocation_path(id).exists() {
             let problem = "There is no prepared revocation. If you lose the key, you cannot tell \
                            others to stop using it.";
-            let solution = "Keep a backup of the key, so that you can still revoke it.";
+            let solution = if is_on_card {
+                // A card gives no copy of its keys, and we do not sign with it here.
+                Solution::command(
+                    "Make one with GnuPG while you have the card, and keep the file.",
+                    format!("gpg --output revocation.asc --gen-revoke {id}"),
+                )
+            } else {
+                Solution::command(
+                    "Keep a backup of the key, so that you can still revoke it.",
+                    "keymanager backup create",
+                )
+            };
             findings.add(Severity::Warning, "no-revocation", problem, solution);
         }
     }
@@ -488,8 +563,32 @@ fn openpgp_keys(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> 
 fn openpgp_key(key: &PgpKey, now: u64, findings: &mut Findings<'_>) {
     let info = &key.info;
     let id = &info.fingerprint;
-    let replace = "Create a new key, then revoke this one.";
-    let extend = Solution::command("Extend it.", format!("keymanager pgp expire {id} 3y"));
+    let replace = Solution::command(
+        "Create a new key, then revoke this one.",
+        outdated_pgp::new_key(info.name()),
+    );
+    let replace_classical = || {
+        Solution::command(
+            "Create a new key, then revoke this one. GnuPG and older programs may be unable to use \
+             the new key, so keep this one if you need them.",
+            outdated_pgp::new_post_quantum_key(info.name()),
+        )
+    };
+    // Only the primary key can extend it or add a subkey.
+    let has_primary = key.has_primary();
+    let extend = if has_primary {
+        Solution::command(
+            "Extend it.",
+            format!("keymanager pgp expire {id} --expires 3y"),
+        )
+    } else if key.on_card.iter().any(|part| part.fingerprint == *id) {
+        Solution::command(
+            "Extend it with GnuPG, which can use the card.",
+            format!("gpg --quick-set-expire {id} 3y"),
+        )
+    } else {
+        "Extend it where its primary key is.".into()
+    };
     findings.end("The key", info.created, info.expires, now, extend);
 
     let in_use = |expires: Option<u64>| expires.is_none_or(|end| end > now);
@@ -497,10 +596,14 @@ fn openpgp_key(key: &PgpKey, now: u64, findings: &mut Findings<'_>) {
     let encrypts = subkeys.iter().any(|s| s.encrypts && in_use(s.expires));
     if !encrypts && subkeys.iter().any(|s| s.encrypts) && info.status(now) == Status::Valid {
         let problem = "Its encryption subkey has expired, so nobody can encrypt for you.";
-        let solution = Solution::command(
-            "Add a new one.",
-            format!("keymanager pgp rotate-encryption {id}"),
-        );
+        let solution = if has_primary {
+            Solution::command(
+                "Add a new one.",
+                format!("keymanager pgp rotate-encryption {id}"),
+            )
+        } else {
+            replace
+        };
         findings.add(Severity::Serious, "expired", problem, solution);
     }
     for old in outdated_pgp::of_key(key) {
@@ -515,20 +618,21 @@ fn openpgp_key(key: &PgpKey, now: u64, findings: &mut Findings<'_>) {
     if used().any(|s| s.encrypts && s.strength == classical) {
         let problem = "Encryption is not post-quantum. Someone who records your messages now could \
                        read them with a future quantum computer.";
-        findings.add(Severity::Warning, "not-post-quantum", problem, replace);
+        let solution = replace_classical();
+        findings.add(Severity::Warning, "not-post-quantum", problem, solution);
     } else if info.strength == classical {
-        let problem = "Not post-quantum. A future quantum computer could forge your signature.";
-        findings.add(Severity::Notice, "not-post-quantum", problem, replace);
+        let signs = used().filter(|s| s.signs).map(|s| s.bits);
+        let small = signs.chain([info.bits]).flatten().any(is_small_curve);
+        findings.classical(small, FORGED, replace_classical());
     }
     if key.secret == SecretPart::Unencrypted || key.partly_open {
         let problem = if key.partly_open {
-            "Only some of its parts have a passphrase. Anyone who copies the file can use the \
+            "Only some of its parts have a password. Anyone who copies the file can use the \
              others."
         } else {
-            "It has no passphrase. Anyone who copies the file can use it."
+            "It has no password. Anyone who copies the file can use it."
         };
-        let solution =
-            Solution::command("Add a passphrase.", format!("keymanager pgp passwd {id}"));
+        let solution = Solution::command("Add a password.", format!("keymanager pgp passwd {id}"));
         findings.add(Severity::Warning, "no-passphrase", problem, solution);
     }
 }
@@ -558,12 +662,35 @@ fn certificates(paths: &Paths, now: u64, list: &mut Vec<Finding>) -> Result<()> 
         {
             findings.unreadable_certificate();
         }
-        certificate(&entry, now, &mut findings);
+        certificate(&entry, now, &renewal(&store, &entry), &mut findings);
     }
     Ok(())
 }
 
-fn certificate(entry: &CertificateEntry, now: u64, findings: &mut Findings<'_>) {
+/// How to get a new certificate in place of this one.
+fn renewal(store: &Store, entry: &CertificateEntry) -> Solution {
+    let name = word(&entry.name);
+    // An order that a later version wrote still says where it comes from.
+    if !matches!(acme::Settings::load(store, &entry.name), Ok(None)) {
+        return Solution::command("Renew it.", format!("keymanager cert acme renew {name}"));
+    }
+    let ours = replaceable(store, &entry.name).and_then(|old| issuer_of(store, &old));
+    if ours.is_ok() {
+        return Solution::command(
+            "Renew it, or delete it if you no longer need it.",
+            format!("keymanager cert issue {name} --replace"),
+        );
+    }
+    if find(store, &entry.name).is_ok_and(|stored| stored.kind == Kind::Authority) {
+        return Solution::command(
+            "Create a new authority, and issue its certificates again.",
+            format!("keymanager cert authority generate {name}-new"),
+        );
+    }
+    "Get a new one where it comes from, or delete it if you no longer need it.".into()
+}
+
+fn certificate(entry: &CertificateEntry, now: u64, renew: &Solution, findings: &mut Findings<'_>) {
     // A request that still waits for its certificate has none.
     let is_waiting = entry.chain.is_empty();
     let unprotected = entry.private == CertificateKey::Unencrypted;
@@ -573,21 +700,40 @@ fn certificate(entry: &CertificateEntry, now: u64, findings: &mut Findings<'_>) 
         let pem = pem.and_then(Result::ok);
         if let Some(certificate) = pem.as_ref().and_then(|pem| pem.parse_x509().ok()) {
             is_authority = certificate.is_ca();
-            x509(&certificate, now, findings);
+            x509(&certificate, now, renew, findings);
         } else {
             findings.unreadable_certificate();
         }
     }
     if unprotected && is_authority {
-        let problem = "The key of this authority has no passphrase. Anyone who copies it can issue \
+        let problem = "The key of this authority has no password. Anyone who copies it can issue \
                        certificates that you trust.";
-        let solution = "Keep the folder on an encrypted disk, or create a protected authority.";
+        let solution = Solution::command(
+            "Add a password.",
+            format!("keymanager cert passwd {}", word(&entry.name)),
+        );
         findings.add(Severity::Serious, "no-passphrase", problem, solution);
     } else if unprotected {
-        let problem = "The private key has no passphrase, as most servers need it.";
-        let solution = "Make sure that nobody else can read the file or its backups.";
+        let problem = "The private key has no password, as most servers need it.";
+        let solution = Solution::command(
+            "If no server needs it, add one. Otherwise make sure that nobody else can read the \
+             file or its backups.",
+            format!("keymanager cert passwd {}", word(&entry.name)),
+        );
         findings.add(Severity::Notice, "no-passphrase", problem, solution);
     }
+}
+
+/// What can happen to keys that only sign.
+const FORGED: &str = "A future quantum computer could forge your signature.";
+
+/// Ed25519 in certificates.
+const ED25519: &str = "1.3.101.112";
+
+/// Whether a key is on one of the curves that authorities want to be replaced first, see
+/// `Family::SmallCurve`. No other key has so few bits.
+const fn is_small_curve(bits: u32) -> bool {
+    bits > 0 && bits < 384
 }
 
 fn is_post_quantum(oid: &str) -> bool {
@@ -597,13 +743,17 @@ fn is_post_quantum(oid: &str) -> bool {
         || oid.starts_with(NIST_KEY_EXCHANGE)
 }
 
-fn x509(certificate: &X509Certificate<'_>, now: u64, findings: &mut Findings<'_>) {
+fn x509(
+    certificate: &X509Certificate<'_>,
+    now: u64,
+    renew: &Solution,
+    findings: &mut Findings<'_>,
+) {
     let time = |time: &x509_parser::time::ASN1Time| u64::try_from(time.timestamp()).unwrap_or(0);
     let validity = certificate.validity();
     // The last second still counts.
     let (start, end) = (time(&validity.not_before), time(&validity.not_after) + 1);
-    let renew = "Renew it, or delete it if you no longer need it.";
-    findings.end("The certificate", start, Some(end), now, renew);
+    findings.end("The certificate", start, Some(end), now, renew.clone());
 
     let replace = "Create a new one with a current algorithm.";
     // Nobody relies on the signature that a root puts on itself.
@@ -632,9 +782,17 @@ fn x509(certificate: &X509Certificate<'_>, now: u64, findings: &mut Findings<'_>
         _ => {}
     }
     if !is_post_quantum(&key.algorithm.algorithm.to_id_string()) {
-        let problem = "Not post-quantum. Public web sites cannot use anything else yet; a private \
-                       authority can.";
-        findings.add(Severity::Notice, "not-post-quantum", problem, replace);
+        let small = match key.parsed() {
+            Ok(PublicKey::EC(point)) => u32::try_from(point.key_size()).is_ok_and(is_small_curve),
+            _ => key.algorithm.algorithm.to_id_string() == ED25519,
+        };
+        let risk = "Public web sites cannot use post-quantum keys yet; a private authority can.";
+        let replace = if small {
+            "Create a new one: with P-384 for public web sites, otherwise with a post-quantum key."
+        } else {
+            replace
+        };
+        findings.classical(small, risk, replace);
     }
 }
 
@@ -662,13 +820,18 @@ fn keys_for_files(paths: &Paths, list: &mut Vec<Finding>) -> Result<()> {
         if key.algorithm().strength() == Strength::Classical {
             let problem = "Encryption is not post-quantum. Someone who records your files now \
                            could read them with a future quantum computer.";
-            let solution = "Create a new key. Keep this one to open older files.";
+            let solution = Solution::command(
+                "Create a new key. Keep this one to open older files.",
+                format!("keymanager age generate {}-new", word(&key.name)),
+            );
             findings.add(Severity::Warning, "not-post-quantum", problem, solution);
         }
         if key.private == FileKey::Unencrypted {
-            let problem = "It has no passphrase. Anyone who copies the file can use it.";
-            let solution = "Export the private key and import it under a new name with a \
-                            passphrase. Then delete this one and the exported file.";
+            let problem = "It has no password. Anyone who copies the file can use it.";
+            let solution = Solution::command(
+                "Add a password.",
+                format!("keymanager age passwd {}", word(&key.name)),
+            );
             findings.add(Severity::Warning, "no-passphrase", problem, solution);
         }
     }
@@ -688,15 +851,23 @@ fn keys_for_files(paths: &Paths, list: &mut Vec<Finding>) -> Result<()> {
         };
         findings.exposed_key(store.private_path(&key.name)?);
         if key.key.algorithm().strength() == Strength::Classical {
-            let problem = "Not post-quantum. A future quantum computer could forge your signature.";
-            let solution = "Create a new key with SLH-DSA, unless others still use minisign 0.12 \
-                            or older, which cannot read it.";
-            findings.add(Severity::Notice, "not-post-quantum", problem, solution);
+            let solution = Solution::command(
+                "Create a new key with SLH-DSA, unless others still use minisign 0.12 or older, \
+                 which cannot read it.",
+                format!(
+                    "keymanager minisign generate {}-new --algorithm {}",
+                    word(&key.name),
+                    Algorithm::SlhDsa.id()
+                ),
+            );
+            findings.classical(true, FORGED, solution);
         }
         if key.private == FileKey::Unencrypted {
-            let problem = "It has no passphrase. Anyone who copies the file can use it.";
-            let solution = "Create a new key with a passphrase, and give its public key to those \
-                            who check your signatures.";
+            let problem = "It has no password. Anyone who copies the file can use it.";
+            let solution = Solution::command(
+                "Add a password.",
+                format!("keymanager minisign passwd {}", word(&key.name)),
+            );
             findings.add(Severity::Warning, "no-passphrase", problem, solution);
         }
     }
@@ -710,6 +881,7 @@ fn damaged(
     private_path: impl Fn(&str) -> Result<PathBuf, km_files::Error>,
     list: &mut Vec<Finding>,
 ) -> Result<()> {
+    let folder = if area == Area::Age { "age" } else { "minisign" };
     for key in keys {
         let mut findings = Findings {
             list,
@@ -717,16 +889,18 @@ fn damaged(
             subject: key.name.clone(),
         };
         let problem = format!("It cannot be used: {}.", key.reason);
-        let solution = "Restore the file from a backup.";
+        let path = private_path(&key.name)?;
+        let items = [&path, &path.with_extension("pub")].map(|path| item(folder, path));
+        let solution = restore("Restore it from a backup.", &items);
         findings.add(Severity::Serious, "damaged", problem, solution);
-        findings.exposed_key(private_path(&key.name)?);
+        findings.exposed_key(path);
     }
     Ok(())
 }
 
 /// The activity log is the only place that may know about backups.
 fn backup(paths: &Paths, list: &mut Vec<Finding>) {
-    let entries = Log::new(paths.activity_log()).entries().unwrap_or_default();
+    let entries = user_actions(paths);
     if entries.is_empty() || entries.iter().any(|entry| entry.action == BACKED_UP) {
         return;
     }
@@ -736,14 +910,65 @@ fn backup(paths: &Paths, list: &mut Vec<Finding>) {
         subject: "of all keys".to_owned(),
     };
     let problem = "The activity log mentions no backup.";
-    let solution = "Create one, unless you back up your files in another way.";
+    let solution = Solution::command(
+        "Create one, unless you back up your files in another way.",
+        "keymanager backup create",
+    );
     findings.add(Severity::Notice, "no-backup", problem, solution);
+}
+
+/// Mentions files that a program left behind when it was stopped halfway. One can be
+/// the only copy of a key, so it is up to the user to delete it.
+fn leftovers(paths: &Paths, list: &mut Vec<Finding>) {
+    let settings = paths.settings_file();
+    let config = settings.parent().map(|folder| (folder, 1));
+    // Certificates have folders of their own.
+    let folders = [(paths.ssh(), 1), (paths.data(), 4)];
+    let mut found = BTreeSet::new();
+    for (folder, depth) in folders.into_iter().chain(config) {
+        find_leftovers(folder, depth, &mut found);
+    }
+    for path in found {
+        let mut findings = Findings {
+            list,
+            area: Area::File,
+            subject: path.display().to_string(),
+        };
+        let problem = "A program that was stopped left it behind. It can be the only copy of a \
+                       key.";
+        let solution = "If all your keys are here and work, delete it. Otherwise keep it, and \
+                        look into it.";
+        findings.add(Severity::Warning, "leftover", problem, solution);
+    }
+}
+
+fn find_leftovers(folder: &Path, depth: u8, found: &mut BTreeSet<PathBuf>) {
+    let Some(depth) = depth.checked_sub(1) else {
+        return;
+    };
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        // These always stay, and hold nothing.
+        if LOCKS.iter().any(|lock| name == *lock) {
+            continue;
+        }
+        // Both do not follow links.
+        if name.to_string_lossy().starts_with(TEMPORARY) {
+            let changed = entry.metadata().and_then(|data| data.modified());
+            let age = changed.ok().and_then(|time| time.elapsed().ok());
+            if age.is_none_or(|age| age > WRITING) {
+                found.insert(entry.path());
+            }
+        } else if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            find_leftovers(&entry.path(), depth, found);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm};
+    use km_core::algorithm::{CertAlgorithm, PgpProfile};
     use km_pgp::info::now;
     use secrecy::SecretString;
 
@@ -769,8 +994,16 @@ mod tests {
                 .unwrap()
         }
 
+        /// Also makes sure that this program understands every command.
         fn found(&self) -> Vec<(Severity, &'static str)> {
             let list = check(&self.paths).unwrap();
+            for command in list.iter().filter_map(|finding| finding.command.as_deref()) {
+                if let Some(arguments) = command.strip_prefix("keymanager ") {
+                    let words: Vec<_> =
+                        arguments.split(' ').map(|w| w.trim_matches('\'')).collect();
+                    crate::cli::check_arguments(&words).expect(command);
+                }
+            }
             list.iter().map(|f| (f.severity, f.check)).collect()
         }
     }
@@ -794,14 +1027,150 @@ mod tests {
     }
 
     #[test]
+    fn keys_on_cards_are_checked() {
+        let home = home();
+        let store = PgpStore::new(home.paths.openpgp());
+        let end = Some(now() + 400 * DAY);
+        let key = store
+            .generate(PgpProfile::GnupgCompatible, "Me", end, Some(&home.secret))
+            .unwrap();
+        let id = &key.info.fingerprint;
+        let mut parts = vec![id.clone()];
+        parts.extend(key.info.subkeys.iter().map(|s| s.fingerprint.clone()));
+        let card = [1; 16];
+        let key = store.move_to_card(id, &card, &parts).unwrap();
+        assert_eq!(key.secret, SecretPart::Missing);
+        assert_eq!(home.found(), [(Severity::Warning, "not-post-quantum")]);
+        std::fs::remove_file(store.revocation_path(id)).unwrap();
+        let list = check(&home.paths).unwrap();
+        let missing = list.iter().find(|f| f.check == "no-revocation").unwrap();
+        // This program cannot sign with the primary key on a card.
+        assert!(missing.command.as_ref().unwrap().starts_with("gpg "));
+        let mut list = Vec::new();
+        let mut findings = Findings {
+            list: &mut list,
+            area: Area::Openpgp,
+            subject: String::new(),
+        };
+        openpgp_key(&key, now() + 500 * DAY, &mut findings);
+        assert_eq!(list[0].check, "expired");
+        assert!(list[0].command.as_ref().unwrap().starts_with("gpg "));
+    }
+
+    #[test]
+    fn files_that_were_left_behind_are_mentioned_and_kept() {
+        let home = home();
+        let store = Store::new(home.paths.certificates());
+        store.save_chain("web", "").unwrap();
+        store.write("web", "request.pem", "request").unwrap();
+        let folders = [
+            home.paths.ssh().to_owned(),
+            home.paths.openpgp(),
+            store.directory("web").unwrap(),
+            home.paths.settings_file().parent().unwrap().to_owned(),
+        ];
+        let old = std::time::SystemTime::now() - Duration::from_hours(1);
+        let mut files = Vec::new();
+        for folder in &folders {
+            std::fs::create_dir_all(folder).unwrap();
+            let path = folder.join(".keymanager-abc");
+            km_platform::fs::write_private(&path, b"", km_platform::fs::Existing::Keep).unwrap();
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            files.push(file);
+        }
+        // These always stay, also when nobody holds the lock.
+        for folder in [home.paths.certificates(), home.paths.data().to_owned()] {
+            for name in LOCKS {
+                files.push(std::fs::File::create(folder.join(name)).unwrap());
+            }
+        }
+        // Someone may be writing them just now.
+        assert_eq!(home.found(), []);
+        for file in &files {
+            file.set_modified(old).unwrap();
+        }
+        assert_eq!(home.found(), [(Severity::Warning, "leftover"); 4]);
+        let list = check(&home.paths).unwrap();
+        assert!(list.iter().all(|finding| finding.fix.is_none()));
+        assert!(folders.iter().all(|f| f.join(".keymanager-abc").exists()));
+    }
+
+    #[test]
     fn unprotected_classical_ssh_key_is_mentioned() {
         let home = home();
         home.ssh(SshAlgorithm::Ed25519, false);
         let expected = [
+            (Severity::Warning, "not-post-quantum"),
             (Severity::Warning, "no-passphrase"),
-            (Severity::Notice, "not-post-quantum"),
         ];
         assert_eq!(home.found(), expected);
+    }
+
+    #[test]
+    fn only_keys_on_small_curves_have_to_be_replaced_soon() {
+        for (algorithm, severity) in [
+            (SshAlgorithm::Ed25519, Severity::Warning),
+            (SshAlgorithm::EcdsaP256, Severity::Warning),
+            (SshAlgorithm::EcdsaP384, Severity::Notice),
+        ] {
+            let home = home();
+            home.ssh(algorithm, true);
+            assert_eq!(
+                home.found(),
+                [(severity, "not-post-quantum")],
+                "{algorithm}"
+            );
+        }
+        assert!(is_small_curve(255) && is_small_curve(256));
+        assert!(!is_small_curve(384) && !is_small_curve(3072));
+    }
+
+    /// The usual algorithm can be a classical one, because of the installed programs or
+    /// the settings. The new key would have the same problem then.
+    #[test]
+    fn advice_for_classical_keys_leads_to_post_quantum_ones() {
+        let home = home();
+        home.ssh(SshAlgorithm::Ed25519, true);
+        Authorities::new(home.paths.ssh_authorities())
+            .create("ca", SshAlgorithm::Ed25519, Some(&home.secret))
+            .unwrap();
+        let end = Some(now() + 365 * DAY);
+        PgpStore::new(home.paths.openpgp())
+            .generate(PgpProfile::GnupgCompatible, "Me", end, Some(&home.secret))
+            .unwrap();
+        // Also makes sure that the commands are understood.
+        assert_eq!(home.found().len(), 3);
+        let commands = check(&home.paths).unwrap().into_iter().map(|finding| {
+            assert_eq!(finding.check, "not-post-quantum");
+            finding.command.unwrap()
+        });
+        let expected = [
+            "keymanager keys rotate id --algorithm mldsa44-ed25519",
+            "keymanager ssh-ca generate ca-new --algorithm mldsa44-ed25519",
+            "keymanager pgp generate 'Me' --algorithm mldsa65-mlkem768",
+        ];
+        assert_eq!(commands.collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn weak_key_can_be_replaced_by_any_current_one() {
+        let home = home();
+        let mut key = PgpStore::new(home.paths.openpgp())
+            .generate(PgpProfile::default(), "Me", None, Some(&home.secret))
+            .unwrap();
+        (key.info.algorithm_number, key.info.bits) = (1, Some(1024));
+        let mut list = Vec::new();
+        let mut findings = Findings {
+            list: &mut list,
+            area: Area::Openpgp,
+            subject: String::new(),
+        };
+        openpgp_key(&key, now(), &mut findings);
+        let weak = list.iter().find(|f| f.check == "weak-algorithm").unwrap();
+        assert_eq!(
+            weak.command.as_deref(),
+            Some("keymanager pgp generate 'Me'")
+        );
     }
 
     #[cfg(unix)]
@@ -968,8 +1337,8 @@ mod tests {
         let expected = [
             (Severity::Warning, Area::Age, "not-post-quantum"),
             (Severity::Warning, Area::Age, "no-passphrase"),
+            (Severity::Warning, Area::Minisign, "not-post-quantum"),
             (Severity::Warning, Area::Minisign, "no-passphrase"),
-            (Severity::Notice, Area::Minisign, "not-post-quantum"),
         ];
         assert_eq!(found, expected);
     }
@@ -1053,7 +1422,7 @@ mod tests {
         assert_eq!(home.found(), [(Severity::Notice, "no-passphrase")]);
         store.save_chain("web", &certificate.chain).unwrap();
         let expected = [
-            (Severity::Notice, "not-post-quantum"),
+            (Severity::Warning, "not-post-quantum"),
             (Severity::Notice, "no-passphrase"),
         ];
         assert_eq!(home.found(), expected);
@@ -1065,8 +1434,10 @@ mod tests {
             area: Area::Certificate,
             subject: String::new(),
         };
-        super::certificate(&entry, end + 1, &mut findings);
+        super::certificate(&entry, end + 1, &renewal(&store, &entry), &mut findings);
         assert_eq!(list[0].check, "expired");
+        let renew = |list: &[Finding]| list[0].command.clone().unwrap();
+        assert_eq!(renew(&list), "keymanager cert issue web --replace");
         store
             .save_chain(
                 "web",

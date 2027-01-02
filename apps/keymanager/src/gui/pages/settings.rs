@@ -2,18 +2,23 @@
 
 use super::Shared;
 use super::agent::{choice, describe_lifetime};
-use super::parts::FileField;
+use super::parts::{Browse, FileField};
+use crate::gui::about;
+use crate::gui::advisory::{self, Before};
+use crate::gui::dialogs::{Action, Dialogs};
+use crate::gui::facts::named;
 use crate::gui::logo;
 use crate::gui::theme::{self, Tone};
 use crate::gui::widgets::{
-    algorithm_label, algorithm_warning, callout, card, columns, description, field_width,
-    icon_button, item_title, labelled, page_header, section_gap, strength_badge, text_field,
+    algorithm_label, algorithm_warning, callout, card, columns, delete_buttons, description,
+    field_width, icon_button, item_title, labelled, page_header, section_gap, strength_badge,
+    text_field,
 };
 use crate::gui::worker::Task;
 use crate::new_keys;
 use egui::{ComboBox, Grid, Slider, TextEdit, Ui};
 use egui_phosphor::regular as icon;
-use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm, Strength};
+use km_core::algorithm::{CertAlgorithm, Family, PgpProfile, SshAlgorithm, Strength};
 use km_core::settings::{
     Agent, Appearance, Defaults, Density, IconColors, ListView, NamedTheme, Settings,
     SettingsError, ThemeMode,
@@ -31,12 +36,19 @@ pub struct SettingsPage {
     theme_file: FileField,
     importing: Option<Task<Result<NamedTheme, SettingsError>>>,
     exporting: Option<crate::gui::worker::Work>,
+    /// Asks before the theme with this name is deleted.
+    dialogs: Dialogs<String>,
 }
 
 impl SettingsPage {
     /// Whether to wait with saving, because the user is typing a value.
     pub const fn is_typing(&self) -> bool {
         self.is_typing
+    }
+
+    /// Takes the results of work that has ended.
+    pub fn collect(&mut self, shared: &mut Shared) {
+        super::finish_work(&mut self.exporting, shared);
     }
 
     pub fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
@@ -60,6 +72,8 @@ impl SettingsPage {
             card(ui, "Agent", |ui| agent(ui, &mut settings.agent));
             section_gap(ui);
             card(ui, "Other", |ui| self.is_typing = other(ui, settings));
+            section_gap(ui);
+            card(ui, about::TITLE, about::contents);
         });
     }
 
@@ -88,11 +102,24 @@ impl SettingsPage {
             });
         }
         if let Some(name) = deleted {
-            themes.remove(&name);
+            self.dialogs.open(name);
         }
+        self.dialogs
+            .show(ui.ctx(), "delete-theme", 380.0, |ui, name| {
+                ui.heading(format!("Delete the theme {name}?"));
+                ui.label("The colours and sizes in use now stay as they are.");
+                match delete_buttons(ui, "Delete theme", true) {
+                    (true, _) => Action::Close,
+                    (_, true) => {
+                        themes.remove(name);
+                        Action::Close
+                    }
+                    _ => Action::None,
+                }
+            });
         let mut save = false;
         labelled(ui, "Name", |ui| {
-            let line = ui.horizontal(|ui| {
+            let line = ui.horizontal_wrapped(|ui| {
                 // Leaves space for the button.
                 let width = (ui.available_width() - 180.0).clamp(120.0, 260.0);
                 let field = TextEdit::singleline(&mut self.theme_name)
@@ -123,11 +150,16 @@ impl SettingsPage {
     }
 
     fn theme_files(&mut self, ui: &mut Ui, shared: &Shared) {
-        self.theme_file
-            .show(ui, "Theme file", "/path/to/theme.toml", shared);
+        self.theme_file.show_for(
+            ui,
+            "Theme file",
+            "/path/to/theme.toml",
+            Browse::AnyFile,
+            shared,
+        );
         let ready = !self.theme_file.is_empty();
         let path = self.theme_file.path();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let import = egui::Button::new(format!("{}  Import", icon::DOWNLOAD_SIMPLE));
             if ui.add_enabled(ready, import).clicked() {
                 let path = path.clone();
@@ -142,7 +174,7 @@ impl SettingsPage {
                     name: exported_name(&shared.settings, &path),
                     appearance: shared.settings.appearance.clone(),
                 };
-                self.exporting = Some(Task::spawn(ui.ctx(), move || {
+                self.exporting = Some(Task::action(ui.ctx(), move || {
                     theme
                         .save(&path)
                         .map(|()| format!("Saved the theme as {}.", path.display()))
@@ -153,7 +185,6 @@ impl SettingsPage {
     }
 
     fn finish_theme_files(&mut self, shared: &mut Shared) {
-        super::finish_work(&mut self.exporting, shared);
         if let Some(task) = &mut self.importing {
             task.poll();
         }
@@ -231,12 +262,12 @@ fn agent(ui: &mut Ui, agent: &mut Agent) {
         (
             &mut agent.keep_openpgp,
             "Keep OpenPGP keys after signing in git",
-            "You type the passphrase once, and the agent then keeps the key.",
+            "You type the password once, and the agent then keeps the key.",
         ),
         (
             &mut agent.offer_keys,
             "Offer all keys",
-            "Offers all your keys, and asks for the passphrase at the first use.",
+            "Offers all your keys, and asks for the password at the first use.",
         ),
     ] {
         ui.checkbox(value, label).on_hover_text(explanation);
@@ -245,7 +276,7 @@ fn agent(ui: &mut Ui, agent: &mut Agent) {
 
 /// Returns whether the user is typing the terminal command.
 fn other(ui: &mut Ui, settings: &mut Settings) -> bool {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Show lists as");
         for (value, name) in [(ListView::List, "Lines"), (ListView::Grid, "Cards")] {
             ui.selectable_value(&mut settings.lists.view, value, name);
@@ -258,7 +289,9 @@ fn other(ui: &mut Ui, settings: &mut Settings) -> bool {
              that you choose. You can exclude single ones on the page S/MIME.",
         );
     ui.checkbox(&mut settings.activity.enabled, "Keep an activity log")
-        .on_hover_text("Remembers what this program did, on this computer only.");
+        .on_hover_text(
+            "Remembers what you did and which programs were started, on this computer only.",
+        );
     let mut text = settings.terminal.clone().unwrap_or_default();
     let field = text_field(ui, "Terminal command", &mut text, "Found automatically")
         .on_hover_text("Opens a terminal and runs the program after it.");
@@ -270,47 +303,41 @@ fn other(ui: &mut Ui, settings: &mut Settings) -> bool {
 }
 
 fn appearance(ui: &mut Ui, appearance: &mut Appearance, usual: &Appearance) {
-    let space = ui.available_width();
-    Grid::new("appearance").num_columns(2).show(ui, |ui| {
-        ui.label("Theme");
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut appearance.theme, ThemeMode::System, "System");
-            ui.selectable_value(&mut appearance.theme, ThemeMode::Light, "Light");
-            ui.selectable_value(&mut appearance.theme, ThemeMode::Dark, "Dark");
-        });
-        ui.end_row();
-
-        let caption = ui.label("Accent colour");
-        ui.color_edit_button_srgb(&mut appearance.accent)
-            .labelled_by(caption.id);
-        ui.end_row();
-
-        let start = ui.cursor().left();
-        ui.label("Icon");
-        // A grid does not limit its last column by itself.
-        let used = ui.cursor().left() - start;
-        ui.vertical(|ui| {
-            ui.set_max_width((space - used).max(80.0));
-            icon_colors(ui, &mut appearance.icon);
-        });
-        ui.end_row();
-
-        ui.label("Spacing");
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut appearance.density, Density::Comfortable, "Comfortable");
-            ui.selectable_value(&mut appearance.density, Density::Compact, "Compact");
-        });
-        ui.end_row();
-
-        let caption = ui.label("Text size");
-        text_size(ui, &mut appearance.font_size, caption.id);
-        ui.end_row();
-
-        let caption = ui.label("Rounded corners");
-        let corners = 0..=Appearance::MAX_CORNER_RADIUS;
-        ui.add(Slider::new(&mut appearance.corner_radius, corners))
-            .labelled_by(caption.id);
-        ui.end_row();
+    let names = [
+        "Theme",
+        "Accent colour",
+        "Icon",
+        "Spacing",
+        "Text size",
+        "Rounded corners",
+    ];
+    named(ui, &names, |ui, index, caption| match index {
+        0 => {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut appearance.theme, ThemeMode::System, "System");
+                ui.selectable_value(&mut appearance.theme, ThemeMode::Light, "Light");
+                ui.selectable_value(&mut appearance.theme, ThemeMode::Dark, "Dark");
+            });
+        }
+        1 => {
+            ui.color_edit_button_srgb(&mut appearance.accent)
+                .labelled_by(caption);
+        }
+        2 => icon_colors(ui, &mut appearance.icon),
+        3 => {
+            let density = &mut appearance.density;
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(density, Density::Comfortable, "Comfortable");
+                ui.selectable_value(density, Density::Compact, "Compact");
+            });
+        }
+        4 => text_size(ui, &mut appearance.font_size, caption),
+        _ => {
+            let corners = 0..=Appearance::MAX_CORNER_RADIUS;
+            fit_slider(ui);
+            ui.add(Slider::new(&mut appearance.corner_radius, corners))
+                .labelled_by(caption);
+        }
     });
     accent_check(ui, appearance);
     if ui.button("Restore default appearance").clicked() {
@@ -367,6 +394,14 @@ fn accent_check(ui: &mut Ui, appearance: &mut Appearance) {
     }
 }
 
+/// Leaves space for the number beside a slider.
+fn fit_slider(ui: &mut Ui) {
+    let number = ui.spacing().interact_size.x * 1.6;
+    let space = ui.available_width() - number;
+    let width = &mut ui.spacing_mut().slider_width;
+    *width = width.min(space.max(40.0));
+}
+
 /// Slider for the text size, which changes only when the user lets go.
 ///
 /// A new size moves everything, including the slider. During a drag it would
@@ -374,6 +409,7 @@ fn accent_check(ui: &mut Ui, appearance: &mut Appearance) {
 fn text_size(ui: &mut Ui, size: &mut f32, caption: egui::Id) {
     let id = ui.scope_id().with("text-size-draft");
     let mut draft = ui.data(|data| data.get_temp(id)).unwrap_or(*size);
+    fit_slider(ui);
     ui.add(
         Slider::new(&mut draft, Appearance::FONT_SIZES)
             .step_by(0.5)
@@ -393,16 +429,17 @@ fn algorithm(
     ui: &mut Ui,
     label: &str,
     chosen: &str,
-    strength: Strength,
+    (strength, family): (Strength, Option<Family>),
     options: impl FnOnce(&mut Ui),
 ) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y /= 3.0;
-        let caption = ui.horizontal(|ui| {
+        let caption = ui.horizontal_wrapped(|ui| {
             // Only as high as the badge.
             ui.spacing_mut().interact_size.y = 0.0;
             let caption = ui.label(label);
             strength_badge(ui, strength);
+            advisory::badge(ui, family, Before::Nothing);
             caption
         });
         ComboBox::from_id_salt(label)
@@ -423,8 +460,9 @@ fn defaults(ui: &mut Ui, defaults: &mut Defaults) {
     let automatic = format!("Automatic: {}", best.label());
     let value = &mut defaults.ssh;
     let chosen = value.map_or(&*automatic, |algorithm| algorithm.label());
-    let strength = value.unwrap_or(best).strength();
-    algorithm(ui, "SSH keys", chosen, strength, |ui| {
+    let selected = value.unwrap_or(best);
+    let rating = (selected.strength(), selected.family());
+    algorithm(ui, "SSH keys", chosen, rating, |ui| {
         ui.selectable_value(value, None, &*automatic)
             .on_hover_text(AUTOMATIC);
         for a in SshAlgorithm::ALL {
@@ -443,8 +481,9 @@ fn defaults(ui: &mut Ui, defaults: &mut Defaults) {
     let automatic = format!("Automatic: {}", best.label());
     let value = &mut defaults.pgp;
     let chosen = value.map_or(&*automatic, |profile| profile.label());
-    let strength = value.unwrap_or(best).strength();
-    algorithm(ui, "OpenPGP keys", chosen, strength, |ui| {
+    let selected = value.unwrap_or(best);
+    let rating = (selected.strength(), selected.family());
+    algorithm(ui, "OpenPGP keys", chosen, rating, |ui| {
         ui.selectable_value(value, None, &*automatic)
             .on_hover_text(AUTOMATIC);
         for a in PgpProfile::ALL {
@@ -460,8 +499,8 @@ fn defaults(ui: &mut Ui, defaults: &mut Defaults) {
     algorithm_warning(ui, value.and_then(new_keys::pgp_warning));
 
     let value = &mut defaults.certificate;
-    let (chosen, strength) = (value.label(), value.strength());
-    algorithm(ui, "Certificates", chosen, strength, |ui| {
+    let (chosen, rating) = (value.label(), (value.strength(), value.family()));
+    algorithm(ui, "Certificates", chosen, rating, |ui| {
         for a in CertAlgorithm::SIGNING {
             ui.selectable_value(value, *a, a.label())
                 .on_hover_text(a.note());
@@ -472,6 +511,29 @@ fn defaults(ui: &mut Ui, defaults: &mut Defaults) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::pages::Page;
+    use crate::gui::pages::testing::open;
+    use egui_kittest::kittest::Queryable;
+    use km_platform::paths::Paths;
+
+    #[test]
+    fn theme_is_deleted_only_after_a_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = open(Page::Settings, Paths::below(dir.path()));
+        let themes = &mut harness.state_mut().shared.settings.themes;
+        themes.insert("Sea".to_owned(), Appearance::default());
+        harness.run_steps(2);
+        for (answer, is_there) in [("Cancel", true), ("Delete theme", false)] {
+            harness.get_by_label("Delete Sea").click_accesskit();
+            harness.run_steps(3);
+            assert_eq!(harness.state().shared.settings.themes.len(), 1);
+            harness.get_by_label(answer).click_accesskit();
+            harness.run_steps(3);
+            let themes = &harness.state().shared.settings.themes;
+            assert_eq!(themes.contains_key("Sea"), is_there, "{answer}");
+            assert!(harness.query_by_label(answer).is_none());
+        }
+    }
 
     #[test]
     fn imported_theme_does_not_replace_another() {

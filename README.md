@@ -18,12 +18,14 @@ and what was not.
     nix run .              # graphical interface
     nix run . -- --help    # command line
 
-Without Nix, use `cargo run --release`. This needs Rust 1.95 or newer, a C compiler and, on
+Without Nix, use `cargo run --release`. This needs Rust 1.100 or newer, a C compiler and, on
 Linux, `pkg-config` and the header files of PC/SC, for example `libpcsclite-dev`. On a server,
-build with `--no-default-features` for a program without the graphical interface.
+build with `--no-default-features` for a program without the graphical interface. The Nix flake does
+not support Macs with an Intel processor.
 
 There are no published packages yet. [Packages](docs/packages.md) explains how to build them,
 and has the options for NixOS and home-manager.
+[Check, update and remove](docs/updates.md) says how to check a download.
 
 ## Examples
 
@@ -32,6 +34,7 @@ and has the options for NixOS and home-manager.
     keymanager ssh host test server                   # login and key exchange
     keymanager ssh host deploy-key server --key id_work   # lets the key log in there
     keymanager ssh host deploy-key server --key id_work --both-ways   # and the server log in here
+    keymanager ssh host remove-key server             # choose which keys may no longer log in
     keymanager ssh tailscale list                     # devices in your Tailscale network
     keymanager ssh config set server User me          # only shows the change
     keymanager ssh config set server User me --save   # makes a backup, then saves
@@ -49,7 +52,7 @@ and has the options for NixOS and home-manager.
     keymanager git test                               # signs a commit, not kept
     keymanager keys health                            # weak, exposed or expiring keys
     keymanager keys rotate id_old                     # replaces a key on all servers
-    keymanager cert authority create home             # private certificate authority
+    keymanager cert authority generate home           # private certificate authority
     keymanager cert issue web --issuer home --for web.example.org
     keymanager cert acme issue site --for www.example.org   # test server of Let's Encrypt
     keymanager tls check www.example.org
@@ -58,25 +61,28 @@ and has the options for NixOS and home-manager.
     keymanager age encrypt folder -r mine             # writes folder.tar.age
     keymanager release sign dist --key Me --ssh-key id_work
     keymanager release verify dist
-    keymanager hardware fido create id_token          # SSH key on a security key
+    keymanager hardware fido generate id_token        # SSH key on a security key
     keymanager contacts find alice@example.org        # asks the server of the domain
     keymanager backup create --recovery --split 3/5   # any 3 of 5 shares open it
     keymanager --json ssh list
 
 `keymanager help` lists all commands. In the graphical interface, Ctrl+K finds every page and
-action, F1 shows the shortcuts, and files can be dropped onto the window.
+action, F1 shows the shortcuts, and files can be dropped onto the window (on Linux only with X11).
 
 In scripts, add `--batch` so that a missing value is an error instead of a
 question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
 
 | Exit code | Meaning |
 |---|---|
-| 0 | Success |
-| 1 | Failure |
-| 2 | Wrong usage |
-| 3 | Signature or certificate wrong, or missing; or `keys health` or `tls check` found a problem |
-| 4 | Signer or authority not known, so nothing is certain |
-| 5 | Passphrase missing or wrong |
+| 0 | Done, or everything that was checked is right |
+| 1 | Failed for another reason |
+| 2 | The arguments are wrong |
+| 3 | What was checked is wrong: a signature, a certificate, or changed files |
+| 4 | Nothing is wrong, but the signer, authority or server is not known here |
+| 5 | Password or PIN missing or wrong |
+| 6 | A server, the agent, a card or a security key cannot be reached |
+
+[All commands](docs/commands.md#in-scripts) has the details, also of the JSON output.
 
 ## Good to know
 
@@ -87,10 +93,10 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
   for one check. See [Outdated algorithms](docs/security.md#outdated-algorithms).
 - The program contacts a server only when you ask for it, and names the server first.
 - The post-quantum SSH key type, `ssh-mldsa44-ed25519`, needs OpenSSH 10.6 or
-  compatible software on both ends. GnuPG 2.4 cannot use post-quantum keys.
+  compatible software on both ends. GnuPG 2.4 and 2.5 cannot use the post-quantum OpenPGP keys.
 - OpenPGP keys are kept in the data folder of the application, apart from GnuPG. A
-  revocation for emergencies is stored with every new key. Anyone who has that
-  file can revoke the key.
+  revocation for emergencies is stored with every new key, and
+  `keymanager pgp revoke KEY --prepared` uses it. Anyone who has that file can revoke the key.
 - Encryption is post-quantum when the keys of all recipients are; otherwise the
   program warns. For a recipient with an older key it uses the format of GnuPG 2.4.
 - `verify` accepts SSH signatures by your own keys and by the people listed in
@@ -102,7 +108,7 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
   sign and decrypt. Other changes need the primary key.
 - With `--both-ways`, whoever controls your account on the server can log in to this computer
   as you, so the program asks first. The server uses its own key, and its private part stays
-  there. If it has none, one is created without a passphrase. See
+  there. If it has none, one is created without a password. See
   [Both ways](docs/ssh.md#both-ways).
 - If an SSH server ignores `~/.ssh/authorized_keys`, as NixOS can be set up to do, the program
   does not write there. It shows the lines for your configuration instead.
@@ -113,12 +119,13 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
 - The agent keeps unlocked keys in its memory only. A key asks for your approval at its
   first use, unless you choose otherwise. It can end after some time, or be limited to a
   purpose such as `git` or `login`. It forgets keys after 4 hours, and when the screen
-  is locked, unless the settings say otherwise. At the next use, it asks for the
-  passphrase again. Without a terminal or display to ask in, keys that need an answer
+  is locked, unless the settings say otherwise. Nobody has tried the locked screen on macOS and
+  Windows yet. At the next use, it asks for the
+  password again. Without a terminal or display to ask in, keys that need an answer
   are refused.
 - Git finds OpenPGP keys through the program `km-gpg`, which is installed next to
   `keymanager`. It leaves options that it does not know, and keys that are not in Key Manager,
-  to the real `gpg`. After you typed the passphrase once, the agent keeps the
+  to the real `gpg`. After you typed the password once, the agent keeps the
   key; `km-gpg` starts the agent if it is not running.
 - `gpg` and the programs that build on it, such as `pass`, can use the agent too, after
   `keymanager agent gnupg setup`. The keys that GnuPG has itself keep working. See
@@ -128,19 +135,20 @@ question, and pass secrets with `--passphrase-file` or `--passphrase-fd`.
   does not replace your SSH agent by itself.
 - With `keymanager agent join`, it also offers the keys of the agent that you use now, such
   as those of OpenSSH or GnuPG. Its own limits do not apply to them.
+- After an update, start the agent again with `keymanager agent stop` and `keymanager agent start`.
+  Until then, the old version goes on running.
 - To let a service manager start the agent when you log in, there are user services for
   systemd, OpenRC, runit, s6 and dinit. They are off by default. See
   [Start it when you log in](docs/git-signing.md#start-it-when-you-log-in).
 - Through a connection with agent forwarding, another computer can ask for
   signatures with SSH keys, but not with OpenPGP keys, and cannot add, remove or list
   keys with their limits.
-- The graphical toolkit handles typed passphrases in ordinary memory. They are
+- The graphical toolkit handles typed passwords in ordinary memory. They are
   erased as far as possible, but copies cannot be ruled out.
 
 ## Status
 
-Every area below works in the graphical interface and on the command line, and was tested on
-Linux. The tests compare the results with other programs where one exists.
+Every area below was tested on Linux. The tests compare the results with other programs where one exists.
 
 | Area | Compared with |
 |---|---|
@@ -155,9 +163,11 @@ Linux. The tests compare the results with other programs where one exists.
 | Recovery shares | nothing else; only our own tests |
 | Security keys and smart cards | simulated devices and OpenSSH |
 
-Not tested yet:
+Not tested yet. The [test plan](docs/test-plan.md) says how to try it by hand:
 
-- macOS and Windows, and the packages for them.
+- Windows on a real computer. It only had automatic tests, and was tried in virtual machines. On
+  macOS, a person tried earlier builds.
+- Forgetting keys when the screen is locked, on macOS and Windows.
 - Real security keys and smart cards. [This list](docs/hardware-test.md) says what to try.
 - Logging in from a server to this computer after `--both-ways`. Only the exchange of the keys
   was tested, with OpenSSH.
@@ -177,8 +187,9 @@ CI runs the same scripts with the same tools, from `flake.lock`. `scripts/test.s
 test with all features and the current releases of the programs named above. Then it repeats
 those with GnuPG with version 2.4, which many systems still have, and those that depend on
 features with the default ones and with only the command line. To run one of these suites, name
-it: `all-features`, `gnupg-2.4`, `default` or `command-line`. CI also runs `scripts/test.sh platform` on Linux, macOS and Windows with the
-latest stable Rust.
+it: `all-features`, `gnupg-2.4`, `default` or `command-line`. CI runs the first one in two
+halves at the same time, `all-features-app` and `all-features-crates`. It also runs
+`scripts/test.sh platform` on Linux, macOS and Windows with the latest stable Rust.
 
 To see a change to the interface without opening a window, draw it into an image
 file. Release builds leave this feature out:
@@ -209,4 +220,5 @@ writes the pages for a look at them.
 
 Key Manager is available under the [MIT licence](LICENSE). The font Inter, which is part of the
 graphical interface, has [its own licence](apps/keymanager/assets/fonts/Inter-LICENSE.txt), the
-SIL Open Font License 1.1.
+SIL Open Font License 1.1. The licences of all other libraries and fonts are in
+[THIRD-PARTY-LICENSES.txt](packaging/THIRD-PARTY-LICENSES.txt), which every package contains.

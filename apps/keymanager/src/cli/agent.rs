@@ -2,10 +2,11 @@
 
 use super::passphrase::Source;
 use super::pgp::current_passphrase;
+use super::rows::{self, OldRow};
 use super::{Context, Exit};
 use crate::activity::record;
 use crate::agent_keys;
-use crate::agent_process::{self, Started};
+use crate::agent_process::{self, Current, Started};
 #[cfg(unix)]
 use crate::gnupg_setup;
 use crate::messages::{printable, shell_quote};
@@ -18,7 +19,7 @@ use clap::{Args, Subcommand};
 #[cfg(unix)]
 use km_agent::client::{self, Ended};
 use km_agent::client::{Client, ClientError, HeldKey};
-use km_agent::policy::{Approval, Policy, is_until_forgotten};
+use km_agent::policy::{Approval, Approver as _, Policy, is_until_forgotten};
 use km_agent::server::{Preferences, Setup};
 use km_core::outdated::Outdated;
 use km_core::settings::{Agent as AgentSettings, Settings};
@@ -43,11 +44,12 @@ pub enum Command {
     /// It keeps unlocked keys in memory only, and runs until `stop` or until
     /// the computer is turned off. Prints the same shell command as `env`, so
     /// the start file of a shell can contain `eval "$(keymanager agent start)"`.
+    /// In `PowerShell`, add `keymanager agent env | Invoke-Expression`.
     Start,
     /// Run the agent in the foreground, for service managers
     ///
     /// Questions appear in this terminal, or in a window when there is no
-    /// terminal.
+    /// terminal or the agent runs in its background.
     Run {
         /// Offer the keys of this SSH agent too, besides those that `join`
         /// added; can be repeated
@@ -211,18 +213,18 @@ struct KeyRow<'a> {
     seconds_left: Option<u64>,
     only: &'a [String],
     certificate: Option<&'a str>,
-    /// Whether the passphrase is needed at the next use.
+    /// Whether the password is needed at the next use.
     waiting: bool,
     /// The card, security key or token that has the secret.
     device: Option<&'a str>,
     /// SSH fingerprints of the subkeys of an OpenPGP key that log in.
     logs_in_with: &'a [String],
     /// What the user should replace.
-    outdated: Option<Outdated>,
+    outdated: Vec<OldRow<'a>>,
 }
 
-impl<'a> From<&'a HeldKey> for KeyRow<'a> {
-    fn from(key: &'a HeldKey) -> Self {
+impl<'a> KeyRow<'a> {
+    fn new(key: &'a HeldKey, old: Option<&'a Outdated>) -> Self {
         let (approval, remember) = match key.policy.approval {
             Approval::Always => ("always", None),
             Approval::Ask => ("ask", None),
@@ -241,7 +243,7 @@ impl<'a> From<&'a HeldKey> for KeyRow<'a> {
             waiting: key.waiting,
             device: key.device.as_deref(),
             logs_in_with: &key.logs_in_with,
-            outdated: outdated(key),
+            outdated: rows::outdated(old),
         }
     }
 }
@@ -250,7 +252,7 @@ impl<'a> From<&'a HeldKey> for KeyRow<'a> {
 struct OtherRow<'a> {
     socket: &'a Path,
     /// `None` when the agent does not answer.
-    keys: Option<usize>,
+    count: Option<usize>,
 }
 
 // The same facts as in the answer of the agent, which are independent of each other.
@@ -323,16 +325,20 @@ fn status(socket: &Path, cx: &Context) -> Result<()> {
         text += CAN_BE_SWAPPED;
         text.push('\n');
     }
+    let old: Vec<_> = status.keys.iter().map(outdated).collect();
+    let keys = status.keys.iter().zip(&old);
     let row = StatusRow {
         socket,
         locked: status.locked,
-        keys: status.keys.iter().map(KeyRow::from).collect(),
+        keys: keys
+            .map(|(key, old)| KeyRow::new(key, old.as_ref()))
+            .collect(),
         others: status
             .others
             .iter()
             .map(|other| OtherRow {
                 socket: &other.socket,
-                keys: other.keys,
+                count: other.keys,
             })
             .collect(),
         misses_lock: status.misses_lock,
@@ -481,7 +487,10 @@ fn leave(socket: &Path, cx: &Context) -> Result<()> {
 #[derive(Serialize)]
 struct GnupgPlanRow<'a> {
     socket: &'a Path,
-    public_keys: Vec<&'a str>,
+    /// Fingerprints of the keys whose public halves GnuPG gets.
+    keys: Vec<&'a str>,
+    /// Keys of which GnuPG has an older copy.
+    changed: Vec<&'a str>,
     /// Keys that `GnuPG` will trust as the user's own.
     trusted: Vec<&'a str>,
     /// Keys that `GnuPG` gets without trust.
@@ -505,7 +514,8 @@ fn set_up_gnupg(save: bool, cx: &Context) -> Result<()> {
     }
     let row = GnupgPlanRow {
         socket: &plan.place.socket,
-        public_keys: fingerprints(&plan.keys),
+        keys: fingerprints(&plan.keys),
+        changed: fingerprints(&plan.changed),
         trusted: fingerprints(plan.newly_trusted()),
         unconfirmed: fingerprints(plan.unconfirmed()),
         unusable: fingerprints(&plan.unusable),
@@ -513,7 +523,8 @@ fn set_up_gnupg(save: bool, cx: &Context) -> Result<()> {
         saved: save,
     };
     cx.out.print(row, &plan.to_string())?;
-    let is_done = plan.is_set && plan.keys.is_empty() && plan.unmarked.is_empty();
+    let is_done =
+        plan.is_set && plan.keys.is_empty() && plan.changed.is_empty() && plan.unmarked.is_empty();
     cx.message(&if save || is_done {
         plan.next_steps()
     } else {
@@ -522,18 +533,32 @@ fn set_up_gnupg(save: bool, cx: &Context) -> Result<()> {
     Ok(())
 }
 
+/// Where the agent listens, for `SSH_AUTH_SOCK`.
+#[derive(Serialize)]
+struct EnvRow<'a> {
+    socket: &'a Path,
+}
+
 /// Prints how SSH programs find the agent.
 fn print_env(socket: &Path, cx: &Context) -> Result<()> {
-    // Understood by fish as well as by POSIX shells.
-    let text = format!(
-        "export SSH_AUTH_SOCK={}\n",
-        shell_quote(&socket.display().to_string())
-    );
-    cx.out.print(socket, &text)
+    let text = environment(&socket.display().to_string(), cfg!(windows));
+    cx.out.print(EnvRow { socket }, &text)
+}
+
+fn environment(socket: &str, for_power_shell: bool) -> String {
+    if for_power_shell {
+        // Two quotation marks stand for one in the text.
+        format!("$env:SSH_AUTH_SOCK = '{}'\n", socket.replace('\'', "''"))
+    } else {
+        // Understood by fish as well as by POSIX shells.
+        format!("export SSH_AUTH_SOCK={}\n", shell_quote(socket))
+    }
 }
 
 /// Runs the agent until it is stopped.
 fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Result<()> {
+    // A signal ends the agent in an orderly way, which includes its sockets.
+    km_platform::temporary::leave_signals_alone();
     #[cfg(unix)]
     let passed = agent_process::Passed::take()?;
     if detached {
@@ -554,7 +579,7 @@ fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Resul
         terminal: !cx.batch && std::io::stdin().is_terminal(),
         paths: cx.paths.clone(),
     };
-    if !user.terminal && !prompt::has_window() {
+    if !user.can_ask() {
         cx.message("There is no terminal or display, so keys that need approval are refused.");
     }
     // A mistake in the settings must not leave the user without an agent.
@@ -562,8 +587,11 @@ fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Resul
         .inspect_err(|error| cx.message(&format!("error: {error}")))
         .unwrap_or_default()
         .agent;
+    let current = Arc::new(Current::new(cx.paths.clone(), settings.clone()));
+    let (known, paths) = (Arc::clone(&current), cx.paths.clone());
+    let offers = Box::new(move || agent_process::offers(&paths, &known.read()));
     let paths = cx.paths.clone();
-    let offers = Box::new(move || agent_process::offers(&paths));
+    let files = Box::new(move || agent_process::ssh_files(&paths));
     #[cfg(unix)]
     let gnupg = (settings.gnupg || passed.gnupg.iter().any(Option::is_some))
         .then(|| gnupg_setup::for_agent(&cx.paths, passed.gnupg));
@@ -574,9 +602,8 @@ fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Resul
     }
     let mut others = settings.join;
     others.extend(join.iter().cloned());
-    let paths = cx.paths.clone();
     let preferences = Box::new(move || {
-        let agent = Settings::load(&paths).unwrap_or_default().agent;
+        let agent = current.read();
         Preferences {
             lifetime: agent.lifetime(),
             forget_on_lock: agent.forget_on_lock,
@@ -590,6 +617,7 @@ fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Resul
         openpgp,
         others,
         offers,
+        files,
         devices: agent_process::devices(&cx.paths),
         cards: Some(Box::new(crate::cards::source)),
         #[cfg(unix)]
@@ -597,10 +625,30 @@ fn serve(socket: &Path, join: &[PathBuf], detached: bool, cx: &Context) -> Resul
         approver: Arc::new(user),
         preferences,
     };
-    km_agent::server::run(setup, || {
+    let ended = km_agent::server::run(setup, || {
         cx.message(&format!("The agent is ready at {}.", socket.display()));
-    })?;
-    Ok(())
+    });
+    // Work for which nobody waits any more ends together with this program.
+    km_platform::temporary::remove_all();
+    Ok(ended?)
+}
+
+/// Asks the user in a window.
+#[cfg(feature = "gui")]
+fn ask(
+    #[cfg(feature = "offscreen")] offscreen: &crate::gui::offscreen::Options,
+    cx: &Context,
+) -> Result<Exit> {
+    let prompt = serde_json::from_reader(std::io::stdin().lock())?;
+    #[cfg(feature = "offscreen")]
+    if offscreen.run_prompt(&cx.paths, &prompt)? {
+        return Ok(Exit::Success);
+    }
+    let Some(answer) = crate::gui::prompt::run(&cx.paths, prompt)? else {
+        return Ok(Exit::Failure);
+    };
+    cx.out.raw(answer.as_bytes())?;
+    Ok(Exit::Success)
 }
 
 /// Chooses whether the agent asks its questions in this terminal.
@@ -640,7 +688,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Remove { key } => remove(key, &mut Client::connect(&socket)?, cx)?,
         Command::Lock { source } => {
             let mut client = Client::connect(&socket)?;
-            client.lock(&source.new_one(cx.batch)?)?;
+            client.lock(&source.required(cx.batch)?)?;
             cx.message("The agent is locked.");
         }
         Command::Unlock { source } => {
@@ -662,11 +710,7 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
         Command::Gnupg(GnupgCommand::Undo) => {
             gnupg_setup::set(&cx.paths, false)?;
             record(&cx.paths, "Left GnuPG to its own agent", "");
-            cx.message(&format!(
-                "Saved. It takes effect when the agent starts the next time:\n\n{}\n\nTurn the \
-                 agent of GnuPG on again if you turned it off. The public keys stay in GnuPG.",
-                gnupg_setup::RESTART
-            ));
+            cx.message(&format!("Saved. {}", gnupg_setup::undo_steps()));
         }
         Command::Env => print_env(&socket, cx)?,
         #[cfg(feature = "gui")]
@@ -674,15 +718,16 @@ pub fn run(command: &Command, cx: &Context) -> Result<Exit> {
             #[cfg(feature = "offscreen")]
             offscreen,
         } => {
-            let prompt = serde_json::from_reader(std::io::stdin().lock())?;
-            #[cfg(feature = "offscreen")]
-            if offscreen.run_prompt(&cx.paths, &prompt)? {
-                return Ok(Exit::Success);
-            }
-            let Some(answer) = crate::gui::prompt::run(&cx.paths, prompt)? else {
-                return Ok(Exit::Failure);
-            };
-            cx.out.raw(answer.as_bytes())?;
+            let answered = ask(
+                #[cfg(feature = "offscreen")]
+                offscreen,
+                cx,
+            );
+            // The agent must not take a failure for a refusal.
+            return Ok(answered.unwrap_or_else(|error| {
+                cx.message(&format!("error: {error:#}"));
+                Exit::CannotAsk
+            }));
         }
     }
     Ok(Exit::Success)
@@ -708,6 +753,17 @@ fn wait_for_questions(socket: &Path, terminal: &Path, cx: &Context) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_shell_gets_a_command_that_it_understands() {
+        let pipe = r"\\.\pipe\keymanager-agent-O'Neil";
+        let text = "$env:SSH_AUTH_SOCK = '\\\\.\\pipe\\keymanager-agent-O''Neil'\n";
+        assert_eq!(environment(pipe, true), text);
+        assert_eq!(
+            environment("/run/a", false),
+            "export SSH_AUTH_SOCK='/run/a'\n"
+        );
+    }
 
     #[test]
     fn approval_is_a_word_or_a_time() {

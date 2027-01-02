@@ -6,9 +6,11 @@ use crate::destination::Bindings;
 use crate::devices::Devices;
 use crate::keys::{self, Approved, Deadline, Held, LoadError, Secret, Source, State};
 use crate::others::Behind;
-use crate::policy::{Approval, Approver, KeyKind, Policy, Purpose, Request, is_until_forgotten};
+use crate::policy::{
+    Approval, Approver, CannotAsk, KeyKind, Policy, Purpose, Request, is_until_forgotten,
+};
 use crate::protocol::GnupgStatus;
-use crate::server::{ReadOffers, ReadPreferences};
+use crate::server::{ReadFiles, ReadOffers, ReadPreferences};
 use km_pgp::store::{KeyEntry, KeyStore};
 #[cfg(unix)]
 use secrecy::SecretString;
@@ -59,7 +61,9 @@ pub struct Shared {
     pub preferences: ReadPreferences,
     /// Finds the keys that are offered although they are still locked.
     pub offers: ReadOffers,
-    /// When that was done the last time.
+    /// Finds the files of SSH keys.
+    pub files: ReadFiles,
+    /// When the offers were read the last time.
     pub offered: Mutex<Option<Instant>>,
     /// Whether we stand in for the agent of `GnuPG`, and with what success.
     pub gnupg: Mutex<Option<GnupgStatus>>,
@@ -71,6 +75,8 @@ pub struct Shared {
     pub asking: tokio::sync::Mutex<()>,
     /// For whom the user is asked now.
     pub asks_for: Mutex<Option<Arc<Caller>>>,
+    /// Held while a password for the locked agent is tried.
+    pub unlocking: tokio::sync::Mutex<()>,
     pub stop: Notify,
 }
 
@@ -78,7 +84,31 @@ pub struct Shared {
 #[derive(Default)]
 pub struct Caller {
     /// Whether it does not wait for an answer any more.
-    gone: AtomicBool,
+    gone: tokio::sync::watch::Sender<bool>,
+}
+
+impl Caller {
+    pub fn is_gone(&self) -> bool {
+        *self.gone.borrow()
+    }
+
+    pub fn leave(&self) {
+        self.gone.send_replace(true);
+    }
+
+    /// Returns when the program is gone.
+    async fn left(&self) {
+        // Fails only without a sender, which is here.
+        let _ = self.gone.subscribe().wait_for(|gone| *gone).await;
+    }
+
+    /// Does `work` for as long as the program waits for the answer.
+    pub async fn unless_gone<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            result = work => Some(result),
+            () = self.left() => None,
+        }
+    }
 }
 
 /// The right to ask the user, until it goes out of use.
@@ -107,7 +137,7 @@ impl Shared {
             shared: self,
             _asking: asking,
         };
-        if caller.gone.load(Ordering::SeqCst) {
+        if caller.is_gone() {
             return Err("the program has ended".to_owned());
         }
         Ok(turn)
@@ -124,7 +154,7 @@ impl Shared {
         let (mut work, mut gone) = (std::pin::pin!(work), std::pin::pin!(gone));
         tokio::select! {
             result = &mut work => return result,
-            () = &mut gone => caller.gone.store(true, Ordering::SeqCst),
+            () = &mut gone => caller.leave(),
         }
         loop {
             {
@@ -194,8 +224,25 @@ impl Shared {
                 self.state().update(key);
             }
         }
+        self.find_files();
         self.drop_deleted(&store);
         *last = Some(Instant::now());
+    }
+
+    /// Finds the files of keys that other programs have added, such as `ssh` with
+    /// `AddKeysToAgent`. Otherwise nobody would notice when the user deletes them.
+    pub fn find_files(&self) {
+        if !self.state().keys.iter().any(Held::may_have_a_file) {
+            return;
+        }
+        let files = (self.files)();
+        let mut state = self.state();
+        for key in state.keys.iter_mut().filter(|key| key.may_have_a_file()) {
+            let found = files.iter().find(|(id, _)| *id == key.fingerprint);
+            if let Some((_, file)) = found {
+                key.file = Some(file.clone());
+            }
+        }
     }
 
     /// Lets go of the keys whose files the user has deleted.
@@ -204,8 +251,14 @@ impl Shared {
             let mut sources = self.state().sources();
             // Read once for all of them, and only if there are any.
             let stored = std::cell::OnceCell::new();
+            let files = std::cell::OnceCell::new();
+            // A new key can have the name of the deleted one.
+            let is_replaced = |id: &str, file: &Path| {
+                let files: &Vec<_> = files.get_or_init(|| (self.files)());
+                files.iter().any(|(other, at)| at == file && other != id)
+            };
             sources.retain(|(id, source)| match source {
-                Source::File(file) => is_deleted(file),
+                Source::File(file) => is_deleted(file) || is_replaced(id, file),
                 Source::Store | Source::Card(_) => stored
                     .get_or_init(|| self.stored(store))
                     .as_ref()
@@ -282,8 +335,21 @@ impl Shared {
     /// The same, but leaves a token that is busy for the next time.
     pub fn close_idle_devices(&self) {
         if let Some(devices) = &self.devices {
-            devices.close_idle(|| self.uses_tokens());
+            devices.close_idle(|| self.uses_tokens(), || self.drop_tokens());
         }
+    }
+
+    /// Lets go of the keys on tokens if the agent of OpenSSH that used them has ended
+    /// or was ended. It took their PINs along.
+    pub async fn drop_lost_devices(&self) {
+        if let Some(devices) = &self.devices {
+            devices.if_lost(|| self.drop_tokens()).await;
+        }
+    }
+
+    fn drop_tokens(&self) {
+        let mut state = self.state();
+        state.keys.retain(|key| key.token_provider().is_none());
     }
 
     /// Forgets the PINs of tokens even while one is working. A token that hangs
@@ -347,7 +413,7 @@ impl Shared {
         id: &[u8],
         purpose: Purpose,
         from: Origin<'_>,
-    ) -> Result<Secret, String> {
+    ) -> Result<Secret, NoKey> {
         let found = self.lookup(id, &purpose, &from)?;
         if let (Some(secret), Question::None) = (found.secret, found.ask) {
             return Ok(secret);
@@ -369,7 +435,7 @@ impl Shared {
                 let approver = Arc::clone(&self.approver);
                 let ask = move || approve(&*approver, &request);
                 let answer = tokio::task::spawn_blocking(ask).await;
-                answer.map_err(|_| "the question failed unexpectedly".to_owned())??;
+                answer.map_err(|_| CannotAsk::Failed)??;
                 // Meanwhile, the agent may have been locked, or the time be over.
                 found = self.lookup(id, &purpose, &from)?;
             }
@@ -377,7 +443,7 @@ impl Shared {
         }
         found
             .secret
-            .ok_or_else(|| "the agent has just forgotten the key".to_owned())
+            .ok_or_else(|| "the agent has just forgotten the key".into())
     }
 
     /// Remembers that a key signed with SHA-1, so that the user learns of it even
@@ -496,7 +562,7 @@ impl Shared {
 
     /// Reads a forgotten key again, for which the user types the passphrase.
     /// Returns whether that was necessary.
-    async fn unlock(&self, found: &Found, request: &Request) -> Result<bool, String> {
+    async fn unlock(&self, found: &Found, request: &Request) -> Result<bool, NoKey> {
         let source = found.source.clone();
         let source = source.ok_or("the agent does not hold this key")?;
         let (approver, mut request) = (Arc::clone(&self.approver), request.clone());
@@ -524,23 +590,21 @@ impl Shared {
                     Err(LoadError::Pin(card)) => Some(card.clone()),
                     _ => break,
                 };
-                let Some(passphrase) = approver.passphrase(&request, wrong) else {
-                    return Err(refusal(&*approver, "the key was not unlocked"));
-                };
+                let answer = approver.passphrase(&request, wrong)?;
+                let passphrase = answer.ok_or("the key was not unlocked")?;
                 before = absences.load(Ordering::Relaxed);
                 loaded = load(Some(&passphrase));
                 approver.unlocked(&request, loaded.is_ok());
             }
             loaded
                 .map(|secret| (secret, before, has_typed))
-                .map_err(|error| error.to_string())
+                .map_err(|error| NoKey::from(error.to_string()))
         };
         let secret = tokio::task::spawn_blocking(work).await;
-        let (secret, before, has_typed) =
-            secret.map_err(|_| "unlocking failed unexpectedly".to_owned())??;
+        let (secret, before, has_typed) = secret.map_err(|_| "unlocking failed unexpectedly")??;
         let mut state = self.state();
         if state.absences().load(Ordering::Relaxed) != before {
-            return Err("the user left while the key was read".to_owned());
+            return Err("the user left while the key was read".into());
         }
         state.restore(&found.fingerprint, &known, &secret);
         Ok(has_typed)
@@ -548,22 +612,57 @@ impl Shared {
 }
 
 /// Asks whether the key may be used.
-fn approve(approver: &dyn Approver, request: &Request) -> Result<(), String> {
-    if approver.approve(request) {
-        return Ok(());
+fn approve(approver: &dyn Approver, request: &Request) -> Result<(), NoKey> {
+    if approver.approve(request)? {
+        Ok(())
+    } else {
+        Err("the use of the key was not approved".into())
     }
-    Err(refusal(approver, "the use of the key was not approved"))
 }
 
-/// Why a key is not used. Without anybody to ask, `usual` would help nobody.
-fn refusal(approver: &dyn Approver, usual: &str) -> String {
-    let text = if approver.can_ask() {
-        usual
-    } else {
-        "the agent has no terminal or display to ask in; let it ask with `keymanager agent \
-         terminal`, or add the key with `keymanager agent add --approval always`"
-    };
-    text.to_owned()
+/// Why a program gets no key.
+#[derive(Debug)]
+pub enum NoKey {
+    /// The user knows nothing of the request.
+    Unasked(CannotAsk),
+    /// The user refused, or there was no reason to ask.
+    Refused(String),
+}
+
+impl From<CannotAsk> for NoKey {
+    fn from(reason: CannotAsk) -> Self {
+        Self::Unasked(reason)
+    }
+}
+
+impl From<String> for NoKey {
+    fn from(reason: String) -> Self {
+        Self::Refused(reason)
+    }
+}
+
+impl From<&str> for NoKey {
+    fn from(reason: &str) -> Self {
+        Self::Refused(reason.to_owned())
+    }
+}
+
+/// For the message to the user.
+impl From<NoKey> for String {
+    fn from(reason: NoKey) -> Self {
+        let text = match reason {
+            NoKey::Refused(text) => return text,
+            NoKey::Unasked(CannotAsk::Nowhere) => {
+                "the agent has no terminal or display to ask in; let it ask with `keymanager \
+                 agent terminal`, or add the key with `keymanager agent add --approval always`"
+            }
+            NoKey::Unasked(CannotAsk::Failed) => {
+                "the agent could not show its question; let it ask in a terminal with \
+                 `keymanager agent terminal`"
+            }
+        };
+        text.to_owned()
+    }
 }
 
 /// Why a program that forbids to ask the user gets no key.

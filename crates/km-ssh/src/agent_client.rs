@@ -1,6 +1,7 @@
 //! Keys held by the running SSH agent, managed through `ssh-add`.
 
 use crate::key::KeyError;
+use km_platform::command::{Input, Logged as _, Purpose};
 use km_platform::tools::background_command;
 use ssh_key::{HashAlg, LineEnding, PrivateKey, PublicKey};
 use std::io::{self, Write};
@@ -56,14 +57,21 @@ pub fn socket() -> Option<PathBuf> {
 }
 
 fn run(arguments: &[&str], input: &[u8]) -> Result<Output, AgentError> {
-    run_command(background_command("ssh-add").args(arguments), input)
+    let mut command = background_command("ssh-add");
+    run_command(command.args(arguments), Purpose::Action, input)
 }
 
-fn run_command(command: &mut Command, input: &[u8]) -> Result<Output, AgentError> {
+fn run_command(
+    command: &mut Command,
+    purpose: Purpose,
+    input: &[u8],
+) -> Result<Output, AgentError> {
     let mut child = command
-        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .logged()
+        .purpose(purpose)
+        .input(Input::of(input))
         .spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
         // If ssh-add has already failed, its exit status says so.
@@ -90,7 +98,8 @@ fn require_success(output: &Output) -> Result<(), AgentError> {
 /// # Errors
 /// Fails when no agent is available.
 pub fn list() -> Result<Vec<AgentKey>, AgentError> {
-    parse_list(&run(&["-L"], b"")?)
+    let mut command = background_command("ssh-add");
+    parse_list(&run_command(command.arg("-L"), Purpose::Discovery, b"")?)
 }
 
 fn parse_list(output: &Output) -> Result<Vec<AgentKey>, AgentError> {
@@ -135,7 +144,11 @@ pub(crate) fn add_to(socket: &Path, key: &PrivateKey) -> Result<(), AgentError> 
     let text = key.to_openssh(LineEnding::LF).map_err(KeyError::from)?;
     let mut command = background_command("ssh-add");
     command.args(["-q", "-"]).env("SSH_AUTH_SOCK", socket);
-    require_success(&run_command(&mut command, text.as_bytes())?)
+    require_success(&run_command(
+        &mut command,
+        Purpose::Action,
+        text.as_bytes(),
+    )?)
 }
 
 /// Removes a key from the agent. The key file is not affected.

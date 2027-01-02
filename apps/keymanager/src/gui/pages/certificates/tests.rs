@@ -13,6 +13,7 @@ use km_testkit::{Sandbox, have_tools};
 use km_x509::chain::Certificate;
 use km_x509::issue::{Issuer, Subject, Template, Usage, now, root};
 use km_x509::manage::{self, NewKey, Stored};
+use km_x509::revocation::Reason;
 use km_x509::store::{KEY, PrivatePart, Store};
 
 struct Window {
@@ -33,6 +34,7 @@ impl Window {
             .with_context_setup(crate::gui::theme::install_fonts)
             .build_ui_state(
                 |ui, pages: &mut Pages| {
+                    pages.collect();
                     pages.show(ui, Page::Certificates);
                     pages.shared.notices.show(ui);
                 },
@@ -140,6 +142,7 @@ impl Window {
     /// Creates a certificate and waits until it is there.
     fn create(&mut self, open: &str, submit: &str, name: &str, fields: &[(&str, &str)]) {
         self.press(open);
+        self.wait_for_label("Name in this list");
         self.fill("Name in this list", name);
         for (label, text) in fields {
             self.fill(label, text);
@@ -188,7 +191,7 @@ fn named_authority(store: &Store, name: &str) -> Issuer {
 fn own_authority_issues_and_revokes_a_certificate() {
     let sandbox = Sandbox::new();
     let mut window = Window::new(&sandbox);
-    let secret = [("Passphrase", "one"), ("Repeat the passphrase", "one")];
+    let secret = [("Password", "one"), ("Repeat password", "one")];
     window.create("New authority", "Create authority", "home", &secret);
     let home = window.stored("home").unwrap();
     assert!(home.can_issue());
@@ -197,9 +200,9 @@ fn own_authority_issues_and_revokes_a_certificate() {
     // The authority is suggested as the issuer, and its passphrase is needed.
     let fields = [
         ("Valid for", "www.example.org, 10.0.0.1"),
-        ("Passphrase of the authority", "one"),
-        ("Passphrase", "two"),
-        ("Repeat the passphrase", "two"),
+        ("Password of the authority", "one"),
+        ("Password", "two"),
+        ("Repeat password", "two"),
     ];
     window.create("New certificate", "Create certificate", "web", &fields);
     let web = window.stored("web").unwrap();
@@ -212,16 +215,16 @@ fn own_authority_issues_and_revokes_a_certificate() {
     window.press("Check");
     window.wait_for_label("Trusted by you.");
     window.press("Revoke");
-    window.fill("Passphrase of the authority", "wrong");
+    window.fill("Password of the authority", "wrong");
     window.press("Revoke");
     window.wait("the work ends", |w| {
-        w.harness.state().certificates.work.is_none()
+        !w.harness.state().certificates.dialogs.is_working()
     });
     assert!(window.stored("web").unwrap().revoked.is_none());
     // The list is read again after the work.
     window.wait_for_entry("web");
     window.press("Revoke");
-    window.fill("Passphrase of the authority", "one");
+    window.fill("Password of the authority", "one");
     window.press("Revoke");
     window.wait("revoked", |w| w.stored("web").unwrap().revoked.is_some());
     window.wait_for_label("Revoked: ");
@@ -245,7 +248,7 @@ fn authorities_of_the_same_name_are_told_apart() {
     window.press("Revoke");
     window.press("Revoke");
     window.wait("the work ends", |w| {
-        w.harness.state().certificates.work.is_none()
+        !w.harness.state().certificates.dialogs.is_working()
     });
     assert!(window.stored("web").unwrap().revoked.is_some());
 }
@@ -328,6 +331,59 @@ fn pasted_certificate_is_shown_and_checked() {
 }
 
 #[test]
+fn inspected_certificate_can_be_revoked() {
+    let sandbox = Sandbox::new();
+    let store = Store::new(Paths::below(sandbox.path()).certificates());
+    let issuer = authority(&store);
+    let made = manage::create_certificate(&store, &key("web"), Some(&issuer), &template("b.org"));
+    let chain = made.unwrap().chain;
+    // Only the person who got it still has it.
+    store.delete("web").unwrap();
+    let mut window = Window::new(&sandbox);
+    window.wait_for_entry("root");
+    window.inspect();
+    window.fill("Certificate to inspect", &chain);
+    window.press("Inspect");
+    window.wait_for_label("Your authority root issued this certificate.");
+    window.press("Revoke");
+    window.wait_for_label("This cannot be undone.");
+    window.press("Revoke");
+    window.wait_for_label("Export the new revocation list of root.");
+    window.press("Inspect");
+    window.wait_for_label("NOT valid.");
+    assert!(!window.shows("Your authority root issued this certificate."));
+}
+
+#[test]
+fn inspected_certificate_is_checked_with_given_files() {
+    let theirs = Sandbox::new();
+    let store = Store::new(theirs.path().join("store"));
+    let issuer = authority(&store);
+    let made = manage::create_certificate(&store, &key("web"), Some(&issuer), &template("b.org"));
+    let chain = made.unwrap().chain;
+    theirs.write("root.pem", store.get("root").unwrap().chain);
+    let der = km_x509::inspect::read_certificates(chain.as_bytes()).unwrap();
+    let list = manage::revoke(&store, &issuer, &der[0], Reason::KeyCompromise, 30).unwrap();
+    theirs.write("list.crl", list);
+    let file = |name: &str| theirs.path().join(name).display().to_string();
+
+    let sandbox = Sandbox::new();
+    let mut window = Window::new(&sandbox);
+    window.inspect();
+    window.fill("Certificate to inspect", &chain);
+    window.choose("More to check with");
+    window.fill("Certificate of an authority to trust", &file("root.pem"));
+    window.press("Inspect");
+    window.wait_for_label("Trusted by you.");
+    // Somebody else's authority cannot revoke it here.
+    assert!(!window.shows("Your authority"));
+    window.fill("Revocation list", &file("list.crl"));
+    assert!(!window.shows("Trusted by you."));
+    window.press("Inspect");
+    window.wait_for_label("NOT valid.");
+}
+
+#[test]
 fn sha1_is_accepted_only_for_the_next_check() {
     if !have_tools(&["openssl"]) {
         return;
@@ -386,7 +442,7 @@ fn order(sandbox: &Sandbox, window: &mut Window, name: &str) -> Option<Pebble> {
     window.fill("Root certificate", root.to_str().unwrap());
     window.fill("Name in this list", name);
     window.fill("Valid for", "a.example.org");
-    window.choose("No passphrase (less secure)");
+    window.choose("No password (less secure)");
     assert!(window.shows("The next step contacts 127.0.0.1"));
     Some(pebble)
 }
@@ -422,6 +478,8 @@ fn certificate_is_ordered_and_renewed_over_http() {
     });
     let serial = |window: &Window| window.stored("shop").unwrap().certificate.unwrap().serial;
     let old = serial(&window);
+    let key = window.stored("shop").unwrap().certificate.unwrap().key;
+    assert_eq!(key.name, "ECDSA P-384");
     window.wait_for_label("Ordered from 127.0.0.1");
     window.press("Renew");
     window.press("Renew now");
@@ -446,8 +504,9 @@ fn dns_records_are_shown_and_awaited() {
     window.press("I add DNS records");
     accept(&mut window);
     window.wait_for_label("Add these TXT records");
-    window.press("Give up");
-    window.wait_for_label("step 1 of 3");
+    window.press("Cancel");
+    window.wait_for_label("Cancelled");
+    assert!(window.shows("step 1 of 3"));
     assert!(window.stored("shop").is_none());
 
     // There is an account now, so the terms are not shown again.
@@ -475,6 +534,120 @@ fn dns_records_are_shown_and_awaited() {
         w.harness.state().certificates.order.is_none()
     });
     assert!(window.stored("shop").unwrap().order.is_some());
+}
+
+/// Chooses a program that changes the DNS records, and starts the order.
+#[cfg(unix)]
+fn order_with_hook(window: &mut Window, program: &str) {
+    window
+        .harness
+        .get_by_role_and_label(Role::ComboBox, "How to prove that the names are yours")
+        .click();
+    window.harness.run_steps(3);
+    window.press("A program adds DNS records");
+    window.fill("Program", program);
+    window.fill("Seconds until all name servers know the records", "600");
+    accept(window);
+}
+
+#[cfg(unix)]
+#[test]
+fn running_order_can_be_cancelled() {
+    let sandbox = Sandbox::new();
+    let mut window = Window::new(&sandbox);
+    let Some(_pebble) = order(&sandbox, &mut window, "shop") else {
+        return;
+    };
+    let hook = sandbox.write("hook", "#!/bin/sh\necho \"$1\" >> \"$0.log\"\n");
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    order_with_hook(&mut window, hook.to_str().unwrap());
+    window.wait_for_label("Waiting 600 seconds");
+    window.press("Cancel");
+    window.wait_for_label("Cancelled");
+    assert!(window.shows("step 1 of 3"));
+    // The record was removed again.
+    let log = std::fs::read_to_string(sandbox.path().join("hook.log")).unwrap();
+    assert_eq!(log, "add\nremove\n");
+}
+
+#[test]
+fn order_ends_while_another_page_is_open() {
+    let sandbox = Sandbox::new();
+    let mut window = Window::new(&sandbox);
+    let Some(pebble) = order(&sandbox, &mut window, "shop") else {
+        return;
+    };
+    window.fill("Port", &pebble.http_port.to_string());
+    window.fill("Listen only at", "127.0.0.1");
+    accept(&mut window);
+    window.wait("ordered", |w| {
+        // Only the results are collected, as for a page that is not shown.
+        w.stored("shop").is_some()
+    });
+    let pages = window.harness.state_mut();
+    for _ in 0..500 {
+        pages.collect();
+        if pages.certificates.order.is_none() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("nobody noticed the end of the order");
+}
+
+#[test]
+fn own_authority_renews_a_certificate() {
+    let sandbox = Sandbox::new();
+    let store = Store::new(Paths::below(sandbox.path()).certificates());
+    let issuer = authority(&store);
+    manage::create_certificate(&store, &key("web"), Some(&issuer), &template("b.org")).unwrap();
+    let mut window = Window::new(&sandbox);
+    window.wait_for_entry("web");
+    let info = |window: &Window| window.stored("web").unwrap().certificate.unwrap();
+    let old = info(&window);
+    window.press("web");
+    window.press("Renew");
+    window.wait_for_label("Renew web");
+    assert!(window.shows("b.org"));
+    window.choose("No password (less secure)");
+    window.press("Renew");
+    window.wait_for_label("Renewed web.");
+    let new = info(&window);
+    assert_ne!(new.serial, old.serial);
+    assert_eq!((new.names, new.key.name), (old.names, old.key.name));
+    assert!(new.not_after > old.not_after);
+}
+
+#[test]
+fn passphrase_of_a_key_is_changed_here() {
+    let sandbox = Sandbox::new();
+    authority(&Store::new(Paths::below(sandbox.path()).certificates()));
+    let mut window = Window::new(&sandbox);
+    window.wait_for_entry("root");
+    window.press("root");
+    window.press("Change password");
+    window.fill("Password", "new");
+    window.fill("Repeat password", "new");
+    window.press("Change password");
+    window.wait_for_label("Changed the password of root.");
+    let root = window.stored("root").unwrap();
+    assert_eq!(root.entry.private, PrivatePart::Encrypted);
+}
+
+#[test]
+fn damaged_files_are_reported() {
+    let sandbox = Sandbox::new();
+    let paths = Paths::below(sandbox.path());
+    let store = Store::new(paths.certificates());
+    let issuer = authority(&store);
+    manage::create_certificate(&store, &key("web"), Some(&issuer), &template("b.org")).unwrap();
+    std::fs::write(paths.certificates().join("web").join("acme.json"), "{").unwrap();
+    let damaged = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+    std::fs::write(paths.data().join("trusted-authorities.pem"), damaged).unwrap();
+    let mut window = Window::new(&sandbox);
+    window.wait_for_label("Your list of trusted authorities is damaged.");
+    window.press("web");
+    window.wait_for_label("It cannot be renewed");
 }
 
 // Windows does not allow such a name, so no path there can contain one.
@@ -523,6 +696,10 @@ fn imported_root_is_trusted_only_after_a_question() {
     window.press("Cancel");
     assert_eq!(trusted.list().unwrap().len(), 0);
     window.press("Trust the root");
+    // Trust needs more than Enter.
+    window.harness.key_press(Key::Enter);
+    window.harness.run_steps(6);
+    assert!(window.shows(&fingerprint));
     window.press("Trust");
     window.wait_for_label("is trusted now.");
     // The list is read again. The page moves when it is there.
@@ -600,7 +777,11 @@ fn entries_say_what_needs_attention() {
 fn details_of_an_entry_tell_that_it_expired() {
     let (_sandbox, mut window) = listed(ListView::Grid);
     assert!(!window.shows("Its last day was"));
-    window.press("old");
+    // The middle of the card can be one of its buttons.
+    let card = window.harness.get_by_role_and_label(Role::Button, "old");
+    card.focus();
+    window.harness.run_steps(2);
+    window.harness.key_press(Key::Enter);
     window.wait_for_label("Expired. Its last day was");
     assert!(window.shows("Key and signature"));
     assert!(window.shows("SHA-256"));

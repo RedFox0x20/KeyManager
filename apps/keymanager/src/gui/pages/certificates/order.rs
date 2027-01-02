@@ -4,11 +4,14 @@ use super::Places;
 use super::forms::{choose_algorithm, read_names};
 use crate::activity;
 use crate::certificates::client;
-use crate::gui::pages::{Shared, parts::FileField};
+use crate::gui::pages::{
+    Shared,
+    parts::{Browse, FileField},
+};
 use crate::gui::theme::Tone;
 use crate::gui::widgets::{
-    NewPassphrase, SecretInput, callout, card, columns, description, field_width, item_title,
-    labelled, primary_button, section_gap, text_field,
+    NewPassphrase, SecretInput, announced_callout, card, columns, description, field_width,
+    item_title, labelled, primary_button, section_gap, text_field, working,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
@@ -16,17 +19,18 @@ use anyhow::{Context as _, Result};
 use egui::{ComboBox, RichText, TextEdit, Ui};
 use egui_phosphor::regular as icon;
 use km_core::algorithm::CertAlgorithm;
-use km_x509::acme::{self, DnsRecord, Method, Observer, Server, Settings};
+use km_x509::acme::{self, DnsRecord, Method, Observer, Server, Settings, Stop};
 use km_x509::manage::Stored;
 use km_x509::store::{PrivatePart, check_name};
 use secrecy::SecretString;
-use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 /// What became of an order after a frame.
 pub enum Progress {
     Open,
     Closed,
+    /// It ended without success. The user can try again.
+    Failed,
     /// The certificate with this name is stored.
     Finished(String),
 }
@@ -76,8 +80,8 @@ struct Form {
     method: MethodChoice,
     port: String,
     listen_at: String,
-    directory: String,
-    program: String,
+    directory: FileField,
+    program: FileField,
     arguments: String,
     wait: String,
     contact: String,
@@ -96,12 +100,12 @@ impl Default for Form {
             method: MethodChoice::Listen,
             port: "80".to_owned(),
             listen_at: String::new(),
-            directory: String::new(),
-            program: String::new(),
+            directory: FileField::default(),
+            program: FileField::default(),
             arguments: String::new(),
             wait: "30".to_owned(),
             contact: String::new(),
-            algorithm: CertAlgorithm::EcdsaP256,
+            algorithm: acme::ALGORITHMS[0],
             passphrase: NewPassphrase::default(),
         }
     }
@@ -137,6 +141,8 @@ struct Running {
     events: Receiver<Event>,
     /// Tells whether the records are in place. Dropping it ends the wait.
     answers: Sender<bool>,
+    stop: Stop,
+    is_cancelled: bool,
     work: Option<Task<Result<()>>>,
 }
 
@@ -189,6 +195,8 @@ pub struct Order {
     step: Step,
     /// Why the last attempt failed.
     failure: Option<String>,
+    /// What was said during the last attempt. It can tell what stayed behind.
+    notes: Vec<String>,
 }
 
 impl Form {
@@ -223,7 +231,7 @@ impl Form {
                 },
             },
             MethodChoice::Webroot => {
-                let directory = PathBuf::from(self.directory.trim());
+                let directory = self.directory.path();
                 if !directory.is_absolute() {
                     return Err("Enter the full path of the directory.".to_owned());
                 }
@@ -232,7 +240,7 @@ impl Form {
             MethodChoice::DnsManual => Method::DnsManual,
             MethodChoice::DnsHook => {
                 let arguments = self.arguments.lines().filter(|line| !line.is_empty());
-                let program = std::iter::once(self.program.trim());
+                let program = std::iter::once(self.program.path.trim());
                 Method::DnsHook {
                     command: program.chain(arguments).map(str::to_owned).collect(),
                     wait: self
@@ -272,7 +280,7 @@ impl Form {
             } else {
                 self.show_server(ui, shared);
                 section_gap(ui);
-                self.show_method(ui);
+                self.show_method(ui, shared);
             }
         });
     }
@@ -285,13 +293,12 @@ impl Form {
         text_field(ui, label, &mut self.contact, "Optional");
         section_gap(ui);
         item_title(ui, "Key");
-        let choices = [CertAlgorithm::EcdsaP256, CertAlgorithm::EcdsaP384];
-        choose_algorithm(ui, &mut self.algorithm, &choices);
+        choose_algorithm(ui, &mut self.algorithm, &acme::ALGORITHMS);
         description(ui, acme::NOT_POST_QUANTUM);
         self.passphrase.show(ui);
         description(
             ui,
-            "A timer can renew the certificate only if the key has no passphrase.",
+            "A timer can renew the certificate only if the key has no password.",
         );
     }
 
@@ -312,7 +319,7 @@ impl Form {
         }
     }
 
-    fn show_method(&mut self, ui: &mut Ui) {
+    fn show_method(&mut self, ui: &mut Ui, shared: &Shared) {
         item_title(ui, "Proof");
         labelled(ui, "How to prove that the names are yours", |ui| {
             ComboBox::from_id_salt("order-method")
@@ -348,14 +355,16 @@ impl Form {
             }
             MethodChoice::Webroot => {
                 let label = "Directory that the web server publishes";
-                text_field(ui, label, &mut self.directory, "/var/www/html");
+                self.directory
+                    .show_for(ui, label, "/var/www/html", Browse::Folder, shared);
             }
             MethodChoice::DnsManual => {
                 description(ui, "You will see the records in a later step.");
             }
             MethodChoice::DnsHook => {
                 let label = "Program";
-                text_field(ui, label, &mut self.program, "/usr/local/bin/dns-hook");
+                self.program
+                    .show(ui, label, "/usr/local/bin/dns-hook", shared);
                 labelled(ui, "Arguments, one per line", |ui| {
                     let width = field_width(ui);
                     let field = TextEdit::multiline(&mut self.arguments);
@@ -408,8 +417,10 @@ impl Running {
         ui: &Ui,
         name: String,
         host: String,
-        work: impl FnOnce(&mut Reporter) -> Result<()> + Send + 'static,
+        work: impl FnOnce(Stop, &mut Reporter) -> Result<()> + Send + 'static,
     ) -> Step {
+        let stop = Stop::default();
+        let stopped = stop.clone();
         let (event_sender, events) = channel();
         let (answers, answer_receiver) = channel();
         let mut reporter = Reporter {
@@ -424,28 +435,19 @@ impl Running {
             records: Vec::new(),
             events,
             answers,
-            work: Some(Task::spawn(ui.ctx(), move || work(&mut reporter))),
+            stop,
+            is_cancelled: false,
+            work: Some(Task::action(ui.ctx(), move || work(stopped, &mut reporter))),
         })
     }
 
     /// Returns the result once there is one.
-    fn show(&mut self, ui: &mut Ui, shared: &mut Shared) -> Option<Result<(), String>> {
+    fn collect(&mut self) -> Option<Result<(), String>> {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::Note(text) => self.notes.push(text),
                 Event::Records(records) => self.records = records,
             }
-        }
-        for note in &self.notes {
-            ui.label(printable(note));
-        }
-        if self.records.is_empty() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(format!("Working with {}", printable(&self.host)));
-            });
-        } else {
-            self.show_records(ui, shared);
         }
         let work = self.work.as_mut()?;
         work.poll();
@@ -458,12 +460,40 @@ impl Running {
         })
     }
 
+    fn cancel(&mut self) {
+        self.is_cancelled = true;
+        self.stop.stop();
+        // The work has ended if nobody waits for this.
+        let _ = self.answers.send(false);
+        self.records.clear();
+    }
+
+    fn show(&mut self, ui: &mut Ui, shared: &mut Shared) {
+        for note in &self.notes {
+            ui.label(printable(note));
+        }
+        if self.records.is_empty() {
+            if self.is_cancelled {
+                working(ui, "Cancelling, and cleaning up");
+            } else {
+                working(ui, &format!("Working with {}", printable(&self.host)));
+            }
+            section_gap(ui);
+            let button = egui::Button::new("Cancel");
+            if ui.add_enabled(!self.is_cancelled, button).clicked() {
+                self.cancel();
+            }
+        } else {
+            self.show_records(ui, shared);
+        }
+    }
+
     fn show_records(&mut self, ui: &mut Ui, shared: &mut Shared) {
         section_gap(ui);
         item_title(ui, "Add these TXT records to your DNS zone");
         for record in &self.records {
             for (label, value) in [("Name", &record.name), ("Value", &record.value)] {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(label).weak());
                     ui.label(RichText::new(printable(value)).monospace());
                     let button =
@@ -480,12 +510,12 @@ impl Running {
             ui,
             "It can take some minutes until all name servers know them.",
         );
-        ui.horizontal(|ui| {
-            let give_up = ui.button("Give up").clicked();
-            let ready = primary_button(ui, "The records are in place", true);
-            if give_up || ready {
-                // The work has ended if nobody waits for this.
-                let _ = self.answers.send(ready);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Cancel").clicked() {
+                self.cancel();
+            }
+            if primary_button(ui, "The records are in place", true) {
+                let _ = self.answers.send(true);
                 self.records.clear();
             }
         });
@@ -506,6 +536,7 @@ impl Order {
             purpose,
             step: Step::Start,
             failure: None,
+            notes: Vec::new(),
         }
     }
 
@@ -518,7 +549,10 @@ impl Order {
         };
         card(ui, &title, |ui| {
             if let Some(failure) = &self.failure {
-                callout(ui, Tone::Error, &printable(failure));
+                announced_callout(ui, Tone::Error, &printable(failure));
+                for note in &self.notes {
+                    description(ui, printable(note));
+                }
             }
             match &self.step {
                 Step::Start | Step::Asking(_) => self.show_start(ui, shared, places),
@@ -526,6 +560,27 @@ impl Order {
                 Step::Running(_) => self.show_running(ui, shared),
             }
         })
+    }
+
+    /// Takes the result of work that has ended, also while another page is open.
+    pub fn collect(&mut self, shared: &mut Shared) -> Progress {
+        let Step::Running(running) = &mut self.step else {
+            return Progress::Open;
+        };
+        match running.collect() {
+            None => Progress::Open,
+            Some(Ok(())) => Progress::Finished(running.name.clone()),
+            Some(Err(error)) => {
+                let is_cancelled = running.is_cancelled;
+                let title = format!("{} was not ordered.", running.name);
+                self.notes = std::mem::take(&mut running.notes);
+                self.fail(&error);
+                if !is_cancelled {
+                    shared.notices.error(title);
+                }
+                Progress::Failed
+            }
+        }
     }
 
     fn fail(&mut self, error: &str) {
@@ -561,11 +616,11 @@ impl Order {
             description(ui, printable(problem));
         }
         let mut progress = Progress::Open;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Cancel").clicked() {
                 progress = Progress::Closed;
             }
-            let host = host.as_ref().map(Server::host).unwrap_or_default();
+            let host = host.as_ref().map_or_default(Server::host);
             let label = match &self.purpose {
                 Purpose::New(_) if host.is_empty() => "Contact the server".to_owned(),
                 Purpose::New(_) => format!("Contact {}", printable(host)),
@@ -573,10 +628,11 @@ impl Order {
             };
             if primary_button(ui, label, problem.is_none() && !asking) {
                 self.failure = None;
+                self.notes.clear();
                 self.begin(ui, places);
             }
             if asking {
-                ui.spinner();
+                working(ui, "Asking the server");
             }
         });
         progress
@@ -596,8 +652,12 @@ impl Order {
                 let host = host.unwrap_or_default().to_owned();
                 let passphrase = (!passphrase.is_empty()).then(|| passphrase.take());
                 let places = places.clone();
-                self.step = Running::start(ui, name.clone(), host, move |reporter| {
-                    client(&places.paths).renew(&name, passphrase.as_ref(), reporter)?;
+                self.step = Running::start(ui, name.clone(), host, move |stop, reporter| {
+                    client(&places.paths).stopped_by(stop).renew(
+                        &name,
+                        passphrase.as_ref(),
+                        reporter,
+                    )?;
                     activity::record(&places.paths, "Renewed a certificate", &name);
                     Ok(())
                 });
@@ -681,9 +741,9 @@ impl Order {
         let places = places.clone();
         let host = prepared.settings.server.host().to_owned();
         let name = prepared.name.clone();
-        self.step = Running::start(ui, name, host, move |reporter| {
+        self.step = Running::start(ui, name, host, move |stop, reporter| {
             let Prepared { name, settings } = prepared;
-            let client = client(&places.paths);
+            let client = client(&places.paths).stopped_by(stop);
             if accept {
                 client.accept_terms(&settings.server, &contact)?;
             }
@@ -697,14 +757,8 @@ impl Order {
         let Step::Running(running) = &mut self.step else {
             return Progress::Open;
         };
-        match running.show(ui, shared) {
-            None => Progress::Open,
-            Some(Ok(())) => Progress::Finished(running.name.clone()),
-            Some(Err(error)) => {
-                self.fail(&error);
-                Progress::Open
-            }
-        }
+        running.show(ui, shared);
+        Progress::Open
     }
 }
 
@@ -733,9 +787,9 @@ fn show_renewal(
     ui.label("The certificate gets a new key. The old one stays until the new one is there.");
     let mut problem = None;
     if stored.entry.private == PrivatePart::Encrypted {
-        passphrase.show(ui, "Passphrase of the key");
+        passphrase.show(ui, "Password of the key");
         if passphrase.is_empty() {
-            problem = Some("The new key gets the same passphrase, so enter it.".to_owned());
+            problem = Some("The new key gets the same password, so enter it.".to_owned());
         }
     }
     (Some(order.server.clone()), problem)

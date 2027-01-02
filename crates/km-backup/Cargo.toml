@@ -1,6 +1,6 @@
 [package]
 name = "km-backup"
-description = "Encrypted backups and shares of a secret for recovery (part of Key Manager)"
+description = "Encrypted backups, shares of a secret for recovery, and copies on paper (part of Key Manager)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -24,6 +24,7 @@ serde.workspace = true
 tar.workspace = true
 qrcode.workspace = true
 blahaj.workspace = true
+km-core.workspace = true
 km-pgp.workspace = true
 km-platform.workspace = true
 secrecy.workspace = true

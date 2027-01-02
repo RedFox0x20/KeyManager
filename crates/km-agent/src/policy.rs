@@ -65,6 +65,27 @@ pub struct Policy {
     pub destinations: Vec<Destination>,
 }
 
+/// Name of [`Policy::destinations`] in the list of what an agent has to know.
+const DESTINATIONS: &str = "destinations";
+
+impl Policy {
+    /// The limits here that not every agent knows. One that does not would drop them
+    /// without a word, so it has to refuse the key. A new kind of limit needs a name
+    /// here and in [`unknown_limit`].
+    pub(crate) fn needs(&self) -> Vec<String> {
+        let destinations = (!self.destinations.is_empty()).then(|| DESTINATIONS.to_owned());
+        destinations.into_iter().collect()
+    }
+}
+
+/// The first of these limits that this agent does not know.
+pub(crate) fn unknown_limit(needed: &[String]) -> Option<&str> {
+    needed
+        .iter()
+        .map(String::as_str)
+        .find(|name| *name != DESTINATIONS)
+}
+
 /// A step from one host to another that a key may take.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Destination {
@@ -265,17 +286,37 @@ pub struct CardPin {
     pub tries: u8,
 }
 
+/// Why the user was not asked. This is no refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CannotAsk {
+    /// There is no terminal or display.
+    Nowhere,
+    /// There is one, but the question could not be shown there, or its answer not
+    /// be read.
+    Failed,
+}
+
 /// Asks the user. Called outside the threads that serve other requests, one
 /// question at a time.
 pub trait Approver: Send + Sync {
-    /// Whether the user agrees. When nobody can be asked, the answer is no.
-    fn approve(&self, request: &Request) -> bool;
+    /// Whether the user agrees.
+    ///
+    /// # Errors
+    /// Tells why the user could not be asked. The key is not used then either.
+    fn approve(&self, request: &Request) -> Result<bool, CannotAsk>;
 
     /// Asks for the passphrase of a key that was forgotten, or for the PIN of the
-    /// card if the request names one. `wrong` tells that
-    /// the answer before was wrong. When nobody can be asked, there is none.
-    fn passphrase(&self, _request: &Request, _wrong: bool) -> Option<SecretString> {
-        None
+    /// card if the request names one. `wrong` tells that the answer before was
+    /// wrong. Returns `None` when the user refuses.
+    ///
+    /// # Errors
+    /// Tells why the user could not be asked.
+    fn passphrase(
+        &self,
+        _request: &Request,
+        _wrong: bool,
+    ) -> Result<Option<SecretString>, CannotAsk> {
+        Err(CannotAsk::Nowhere)
     }
 
     /// Whether anybody can be asked now.
@@ -361,6 +402,26 @@ mod tests {
             Purpose::Signature("git".to_owned())
         );
         assert_eq!(Purpose::of(&login()), Purpose::Login("me".to_owned()));
+    }
+
+    #[test]
+    fn agent_has_to_know_every_limit_that_a_key_needs() {
+        assert_eq!(Policy::default().needs(), Vec::<String>::new());
+        let host = Stop {
+            user: String::new(),
+            host: "server".to_owned(),
+            keys: Vec::new(),
+        };
+        let policy = Policy {
+            destinations: vec![Destination {
+                from: None,
+                to: host,
+            }],
+            ..Policy::default()
+        };
+        assert_eq!(unknown_limit(&policy.needs()), None);
+        let newer = [policy.needs(), vec!["office hours".to_owned()]].concat();
+        assert_eq!(unknown_limit(&newer), Some("office hours"));
     }
 
     #[test]

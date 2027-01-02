@@ -79,9 +79,9 @@ pkgs.testers.runNixOSTest {
         machine.succeed("test -s /run/current-system/sw/share/zsh/site-functions/_keymanager")
 
     with subtest("Users start with the default settings and can change them"):
-        assert "forget_after_minutes = 60" in alice("keymanager settings")
+        assert "forget_after_minutes = 60" in alice("keymanager settings list")
         alice("keymanager agent leave /run/other.sock")
-        settings = alice("keymanager settings")
+        settings = alice("keymanager settings list")
         assert "/run/other.sock" not in settings, settings
         assert "forget_after_minutes = 60" in settings, settings
 
@@ -104,7 +104,7 @@ pkgs.testers.runNixOSTest {
         alice("keymanager git test")
 
     with subtest("Git signs with a certificate"):
-        alice("keymanager cert authority create home --no-passphrase")
+        alice("keymanager cert authority generate home --no-passphrase")
         alice("keymanager cert issue me --issuer home --for alice@example.org --usage email --no-passphrase")
         alice("keymanager git setup --certificate me --save")
         assert alice("git config --global gpg.format").strip() == "x509"
@@ -124,7 +124,7 @@ pkgs.testers.runNixOSTest {
         machine.succeed(f"prlimit --memlock=unlimited:unlimited {user} {locked_home} keymanager agent start")
         assert "swap space" not in alice(f"{locked_home} keymanager agent status")
         machine.succeed("grep -h VmLck /proc/$(pgrep -n -u alice -f \"agent run --detached\")/status | grep -v \" 0 kB\"")
-        # Checking a passphrase needs much memory at once.
+        # Checking a password needs much memory at once.
         alice("echo secret > pw")
         alice(f"{locked_home} keymanager pgp generate Alice --passphrase-file pw")
         alice(f"{locked_home} keymanager agent add --pgp Alice --approval always --passphrase-file pw")
@@ -201,6 +201,6 @@ pkgs.testers.runNixOSTest {
 
     with subtest("The agent starts again when it is needed"):
         bob("keymanager agent stop")
-        assert "asks for the passphrase" in bob("keymanager agent status")
+        assert "asks for the password" in bob("keymanager agent status")
   '';
 }

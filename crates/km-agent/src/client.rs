@@ -10,7 +10,7 @@ use ssh_key::{LineEnding, PrivateKey};
 use std::io;
 #[cfg(unix)]
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::time::Duration;
 use zeroize::Zeroizing;
@@ -29,8 +29,11 @@ pub enum ClientError {
     /// The agent gave a reason.
     #[error("{0}")]
     Refused(String),
-    /// The password for unlocking is wrong, or the agent is already locked.
-    #[error("the agent refused; the password may be wrong, or it is locked or unlocked already")]
+    /// The passphrase, password or PIN is wrong. Another one may work.
+    #[error("{0}")]
+    WrongSecret(String),
+    /// The agent is locked already, or not locked at all.
+    #[error("the agent refused; it may be locked or unlocked already")]
     Lock,
     /// The agent is another program, or of another version.
     #[error("the agent gave an answer that cannot be understood; restart it")]
@@ -38,6 +41,12 @@ pub enum ClientError {
     /// The connection failed.
     #[error("cannot talk to the agent: {0}")]
     Connection(String),
+    /// The system allows only about 100 characters for the path of a socket.
+    #[error(
+        "the agent cannot use {0}, because this path is too long; choose a shorter folder for \
+         KEYMANAGER_HOME"
+    )]
+    TooLong(PathBuf),
     /// The key cannot be sent.
     #[error("SSH key error: {0}")]
     Key(#[from] ssh_key::Error),
@@ -53,10 +62,17 @@ fn open(socket: &Path) -> io::Result<Stream> {
     #[cfg(unix)]
     return Stream::connect(socket);
     #[cfg(windows)]
-    return std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(socket);
+    {
+        use km_platform::windows::{SECURITY_IDENTIFICATION, check_owner};
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(socket)?;
+        check_owner(&pipe)?;
+        Ok(pipe)
+    }
 }
 
 /// Why the agent no longer asks in a terminal that was kept for it.
@@ -142,6 +158,9 @@ impl Client {
             {
                 Err(ClientError::NotRunning)
             }
+            Err(error) if cfg!(unix) && error.kind() == io::ErrorKind::InvalidInput => {
+                Err(ClientError::TooLong(socket.to_owned()))
+            }
             Err(error) => Err(error.into()),
         }
     }
@@ -150,6 +169,7 @@ impl Client {
         let answer = wire::exchange(&mut self.stream, &request(command)?)?;
         match read_reply(&answer).ok_or(ClientError::Unexpected)? {
             Reply::Failed(reason) => Err(ClientError::Refused(reason)),
+            Reply::WrongSecret(reason) => Err(ClientError::WrongSecret(reason)),
             reply => Ok(reply),
         }
     }
@@ -191,6 +211,7 @@ impl Client {
             name: name.to_owned(),
             key: SecretText(key.to_openssh(LineEnding::LF)?),
             certificate: certificate.map(str::to_owned),
+            needs: policy.needs(),
             policy,
             file: file.map(Path::to_owned),
         })
@@ -225,6 +246,7 @@ impl Client {
         self.order(&Command::AddPgp {
             fingerprint: fingerprint.to_owned(),
             passphrase: passphrase.map(secret_text),
+            needs: policy.needs(),
             policy,
             card: None,
             used_for: None,
@@ -244,10 +266,12 @@ impl Client {
         secret: Option<&SecretString>,
         purpose: Purpose,
     ) -> Result<(), ClientError> {
+        let policy = held.limits();
         self.order(&Command::AddPgp {
             fingerprint: held.fingerprint.clone(),
             passphrase: secret.map(secret_text),
-            policy: held.limits(),
+            needs: policy.needs(),
+            policy,
             card: card.map(str::to_owned),
             used_for: Some(purpose),
         })
@@ -268,10 +292,21 @@ impl Client {
         self.order(&Command::AddPgp {
             fingerprint: fingerprint.to_owned(),
             passphrase: Some(secret_text(pin)),
+            needs: policy.needs(),
             policy,
             card: Some(card.to_owned()),
             used_for: None,
         })
+    }
+
+    /// Lets the agent ask for the PIN of this card again, because it was changed or
+    /// unblocked. An outdated one would use up a try.
+    ///
+    /// # Errors
+    /// Fails when the agent does not answer.
+    pub fn forget_card(&mut self, card: &str) -> Result<(), ClientError> {
+        let card = card.to_owned();
+        self.order(&Command::ForgetCard { card })
     }
 
     /// Makes a separate OpenPGP signature as text. This waits for the user if
@@ -403,7 +438,12 @@ impl Client {
     /// # Errors
     /// Fails when the password is wrong.
     pub fn unlock(&mut self, password: &SecretString) -> Result<(), ClientError> {
-        self.send_password(wire::UNLOCK, password)
+        let result = self.send_password(wire::UNLOCK, password);
+        // The protocol of OpenSSH has only one answer for every failure.
+        if result.is_err() && self.status().is_ok_and(|status| status.locked) {
+            return Err(ClientError::WrongSecret("the password is wrong".to_owned()));
+        }
+        result
     }
 
     fn send_password(&mut self, kind: u8, password: &SecretString) -> Result<(), ClientError> {
@@ -416,5 +456,20 @@ impl Client {
             Ok(answer) if answer.first() == Some(&wire::SUCCESS) => Ok(()),
             _ => Err(ClientError::Lock),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn too_long_path_is_explained() {
+        let socket = Path::new("/tmp").join("a".repeat(120));
+        let refused = Client::connect(&socket).err();
+        assert!(
+            matches!(refused, Some(ClientError::TooLong(_))),
+            "{refused:?}"
+        );
     }
 }

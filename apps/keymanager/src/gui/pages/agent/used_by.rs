@@ -1,28 +1,38 @@
 //! The programs that use our agent, and the agents that it works with.
 
-use super::{Agent, InUse, fingerprint, row, was_clicked};
+#[cfg(unix)]
+use super::Dialog;
+use super::{Agent, Change, InUse, ask, fingerprint, row, was_clicked};
 use crate::activity::record;
 #[cfg(unix)]
 use crate::gnupg_setup;
+#[cfg(unix)]
+use crate::gui::dialogs::Action;
 use crate::gui::pages::Shared;
 use crate::gui::theme::Tone;
+#[cfg(unix)]
+use crate::gui::widgets::callout;
 use crate::gui::widgets::{
-    badge, callout, card, description, item_title, loaded, name_for_screen_readers, section_gap,
+    badge, card, description, item_title, loaded, name_for_screen_readers, section_gap,
 };
 use crate::gui::worker::Task;
 use crate::messages::printable;
 use crate::signing_setup::describe_other;
 use egui::{TextEdit, Ui};
 use egui_phosphor::regular as icon;
-use km_agent::client::{Client, Status};
+use km_agent::client::Status;
 use km_ssh::agent_client;
 use std::path::Path;
 
+#[cfg(not(windows))]
 const FOR_SHELL: &str = "eval \"$(keymanager agent start)\"";
+#[cfg(windows)]
+const FOR_SHELL: &str = "keymanager agent start | Out-Null\n\
+                         keymanager agent env | Invoke-Expression";
 
 /// Name of a program, and in a few words how it stands with our agent.
 fn state(ui: &mut Ui, name: &str, tone: Tone, text: &str) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         item_title(ui, name);
         badge(ui, tone, text);
     });
@@ -40,6 +50,26 @@ fn commands(ui: &mut Ui, name: &str, text: &str, shared: &mut Shared) {
     if ui.button(format!("{}  Copy", icon::COPY)).clicked() {
         ui.ctx().copy_text(text.to_owned());
         shared.notices.success("Copied.");
+    }
+}
+
+/// Says what the user still has to do after GnuPG was left to its own agent.
+#[cfg(unix)]
+pub(super) fn left_gnupg(ui: &mut Ui) -> Action {
+    ui.heading("GnuPG gets its own agent back");
+    let steps = gnupg_setup::undo_steps();
+    ui.add(egui::Label::new(&steps).wrap().selectable(true));
+    ui.add_space(8.0);
+    let close = ui.horizontal_wrapped(|ui| {
+        if ui.button(format!("{}  Copy", icon::COPY)).clicked() {
+            ui.ctx().copy_text(steps);
+        }
+        ui.button("Close").clicked()
+    });
+    if close.inner {
+        Action::Close
+    } else {
+        Action::None
     }
 }
 
@@ -84,7 +114,7 @@ impl Agent {
         if self.shows_command {
             description(
                 ui,
-                "Add this line to the start file of your shell. It also starts the agent if \
+                "Add this to the start file of your shell. It also starts the agent if \
                  necessary. Git needs it only for SSH keys, and finds OpenPGP keys by itself.",
             );
             commands(ui, "Use this agent for SSH", FOR_SHELL, shared);
@@ -94,7 +124,7 @@ impl Agent {
     /// Whether ours stands in for the agent of GnuPG.
     #[cfg(unix)]
     fn gnupg(&mut self, ui: &mut Ui, shared: &mut Shared, status: &Status) {
-        let idle = self.work.is_none();
+        let idle = self.is_idle();
         let is_set = shared.settings.agent.gnupg;
         let works = status.gnupg.as_ref().is_some_and(|g| g.problem.is_none());
         let (button, hint) = if is_set {
@@ -144,17 +174,15 @@ impl Agent {
         let button = egui::Button::new("Leave GnuPG to its own agent");
         if ui.add_enabled(idle, button).clicked() {
             shared.settings.agent.gnupg = false;
-            shared
-                .notices
-                .success("This takes effect when the agent starts the next time.");
+            record(&shared.paths, "Left GnuPG to its own agent", "");
+            self.dialogs.open(Dialog::LeftGnupg);
         }
     }
 
     #[cfg(unix)]
     fn set_up_gnupg(&mut self, ui: &Ui, shared: &Shared) {
-        self.sets_up_gnupg = true;
         let paths = shared.paths.clone();
-        self.work = Some(Task::spawn(ui.ctx(), move || {
+        let work = Task::action(ui.ctx(), move || {
             let copy = || {
                 let plan = gnupg_setup::plan(&paths)?;
                 gnupg_setup::apply(&paths, &plan)?;
@@ -165,12 +193,13 @@ impl Agent {
                 })
             };
             copy().map_err(|error: anyhow::Error| format!("{error:#}"))
-        }));
+        });
+        self.change = Some((work, Change::Gnupg));
     }
 
     /// Other agents whose keys ours offers as well.
     fn others(&mut self, ui: &mut Ui, shared: &mut Shared, status: &Status, in_use: &InUse) {
-        let idle = self.work.is_none();
+        let idle = self.is_idle();
         let is_joined = |socket: &Path| status.others.iter().any(|other| other.socket == socket);
         let current = match in_use {
             InUse::Other(socket) if !is_joined(socket) => Some(socket),
@@ -191,10 +220,15 @@ impl Agent {
         if let Some(socket) = current
             && was_clicked(button, &socket.display().to_string())
         {
-            shared.settings.agent.add(socket);
             let done = "The agent offers the keys of the other agent too.";
-            let socket = socket.clone();
-            self.order(ui, shared, done, move |client| client.join(&socket));
+            let (joined, paths) = (socket.clone(), shared.paths.clone());
+            let work = ask(ui, shared, done, move |client| {
+                client.join(&joined)?;
+                let joined = joined.display().to_string();
+                record(&paths, "Joined another SSH agent", &joined);
+                Ok(())
+            });
+            self.change = Some((work, Change::Join(socket.clone())));
         }
         for other in &status.others {
             // The others were named when the agent was started.
@@ -205,13 +239,18 @@ impl Agent {
                 ui.add(egui::Label::new(text).wrap());
             });
             if was_clicked(button, "This agent no longer offers its keys") {
-                let socket = other.socket.clone();
-                let known = &mut shared.settings.agent.join;
-                known.retain(|known| *known != socket);
                 let done = "The agent no longer offers these keys.";
-                self.order(ui, shared, done, move |client: &mut Client| {
-                    client.leave(&socket)
+                let (left, paths) = (other.socket.clone(), shared.paths.clone());
+                let work = ask(ui, shared, done, move |client| {
+                    client.leave(&left)?;
+                    record(
+                        &paths,
+                        "Left another SSH agent",
+                        &left.display().to_string(),
+                    );
+                    Ok(())
                 });
+                self.change = Some((work, Change::Leave(other.socket.clone())));
             }
         }
     }
@@ -228,6 +267,7 @@ impl Agent {
             if was_clicked(button, "Reads the keys again") {
                 self.list = None;
             }
+            let is_idle = self.is_idle();
             let list = self.list.get_or_insert_with(|| {
                 Task::spawn(ui.ctx(), || {
                     agent_client::list().map_err(|error| format!("Cannot use the agent: {error}"))
@@ -248,7 +288,7 @@ impl Agent {
                     &key.comment
                 };
                 let remove = format!("{}  Remove from agent", icon::X);
-                let button = Some((remove.as_str(), self.removal.is_none()));
+                let button = Some((remove.as_str(), is_idle));
                 let button = row(ui, button, |ui| {
                     ui.add(
                         egui::Label::new(crate::gui::widgets::item_text(printable(title))).wrap(),
@@ -262,7 +302,7 @@ impl Agent {
             }
             if let Some((public_key, id)) = removed {
                 let paths = shared.paths.clone();
-                self.removal = Some(Task::spawn(ui.ctx(), move || {
+                self.dialogs.run(Task::action(ui.ctx(), move || {
                     agent_client::remove(&public_key)
                         .inspect(|()| record(&paths, "Removed a key from the SSH agent", &id))
                         .map(|()| "Removed the key from the agent.".to_owned())
