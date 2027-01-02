@@ -32,7 +32,8 @@ New keys use a post-quantum algorithm if your OpenSSH and GnuPG support that, in
 together with a classical one (*Hybrid*). An attacker must break both. If your programs are too
 old, new keys are classical, and the program says so.
 
-Choose a classical algorithm when the other side cannot handle the new ones yet:
+Choose a classical algorithm when the other side cannot handle the new ones yet. Some of them have to
+be replaced soon; the badge *Advisory* says [why](key-care.md#advisories).
 
 | Situation | Choice |
 |---|---|

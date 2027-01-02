@@ -559,7 +559,13 @@ impl Form {
             self.name = free_name(self.algorithm, &state.keys);
         }
         let chosen = self.algorithm;
-        algorithm_badges(ui, chosen.strength(), chosen.brief(), chosen.note());
+        algorithm_badges(
+            ui,
+            chosen.strength(),
+            chosen.family(),
+            chosen.brief(),
+            chosen.note(),
+        );
         algorithm_warning(ui, new_keys::ssh_warning(self.algorithm));
         self.passphrase.show(ui);
     }

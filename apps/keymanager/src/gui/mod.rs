@@ -2,6 +2,7 @@
 
 mod about;
 mod accessible;
+mod advisory;
 mod app;
 mod browser;
 mod card_pin;

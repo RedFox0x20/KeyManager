@@ -47,6 +47,18 @@ impl Strength {
     }
 }
 
+/// Kinds of classical algorithms, as authorities distinguish them when they say what has to
+/// be replaced first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    /// Elliptic curves below 384 bits, such as P-256, Ed25519 and X25519.
+    SmallCurve,
+    /// P-384 and larger elliptic curves.
+    LargeCurve,
+    /// RSA.
+    Rsa,
+}
+
 /// The given name does not belong to any algorithm in the catalogue.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("unknown algorithm `{name}`; expected one of: {expected}")]
@@ -166,7 +178,43 @@ catalogue! {
     }
 }
 
+impl SshAlgorithm {
+    /// Which kind of classical algorithm this is. Hybrid ones are none.
+    #[must_use]
+    pub const fn family(self) -> Option<Family> {
+        match self {
+            Self::MlDsa44Ed25519 => None,
+            Self::Ed25519 | Self::EcdsaP256 => Some(Family::SmallCurve),
+            Self::EcdsaP384 => Some(Family::LargeCurve),
+            Self::Rsa4096 => Some(Family::Rsa),
+        }
+    }
+}
+
+impl PgpProfile {
+    /// Which kind of classical algorithms these are. Hybrid ones are none.
+    #[must_use]
+    pub const fn family(self) -> Option<Family> {
+        match self {
+            Self::MlDsa65MlKem768 | Self::MlDsa87MlKem1024 | Self::SlhDsa128MlKem768 => None,
+            Self::GnupgCompatible => Some(Family::SmallCurve),
+        }
+    }
+}
+
 impl CertAlgorithm {
+    /// Which kind of classical algorithm this is.
+    #[must_use]
+    pub const fn family(self) -> Option<Family> {
+        match self {
+            Self::EcdsaP256 => Some(Family::SmallCurve),
+            Self::EcdsaP384 => Some(Family::LargeCurve),
+            Self::MlDsa65 | Self::MlDsa44 | Self::MlDsa87 | Self::MlKem768 | Self::MlKem1024 => {
+                None
+            }
+        }
+    }
+
     /// Algorithms whose keys can sign, which most certificates need.
     pub const SIGNING: &[Self] = &[
         Self::MlDsa65,
@@ -219,6 +267,18 @@ mod tests {
     fn keys_that_can_only_encrypt_are_not_offered_for_signing() {
         let signing = CertAlgorithm::ALL.iter().copied().filter(|a| a.can_sign());
         assert_eq!(signing.collect::<Vec<_>>(), CertAlgorithm::SIGNING);
+    }
+
+    #[test]
+    fn exactly_the_classical_algorithms_have_a_family() {
+        macro_rules! check {
+            ($($name:ident),+) => {$(
+                for a in $name::ALL {
+                    assert_eq!(a.family().is_none(), a.strength().is_quantum_safe(), "{a}");
+                }
+            )+};
+        }
+        check!(SshAlgorithm, PgpProfile, CertAlgorithm);
     }
 
     #[test]

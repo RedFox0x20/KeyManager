@@ -58,7 +58,13 @@ pub fn algorithm_choice(
             })
             .response
     });
-    algorithm_badges(ui, chosen.strength(), chosen.brief(), chosen.note());
+    algorithm_badges(
+        ui,
+        chosen.strength(),
+        chosen.family(),
+        chosen.brief(),
+        chosen.note(),
+    );
 }
 
 impl NewKey {

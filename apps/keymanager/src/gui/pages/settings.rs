@@ -4,6 +4,7 @@ use super::Shared;
 use super::agent::{choice, describe_lifetime};
 use super::parts::{Browse, FileField};
 use crate::gui::about;
+use crate::gui::advisory::{self, Before};
 use crate::gui::dialogs::{Action, Dialogs};
 use crate::gui::facts::named;
 use crate::gui::logo;
@@ -17,7 +18,7 @@ use crate::gui::worker::Task;
 use crate::new_keys;
 use egui::{ComboBox, Grid, Slider, TextEdit, Ui};
 use egui_phosphor::regular as icon;
-use km_core::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm, Strength};
+use km_core::algorithm::{CertAlgorithm, Family, PgpProfile, SshAlgorithm, Strength};
 use km_core::settings::{
     Agent, Appearance, Defaults, Density, IconColors, ListView, NamedTheme, Settings,
     SettingsError, ThemeMode,
@@ -428,7 +429,7 @@ fn algorithm(
     ui: &mut Ui,
     label: &str,
     chosen: &str,
-    strength: Strength,
+    (strength, family): (Strength, Option<Family>),
     options: impl FnOnce(&mut Ui),
 ) {
     ui.vertical(|ui| {
@@ -438,6 +439,7 @@ fn algorithm(
             ui.spacing_mut().interact_size.y = 0.0;
             let caption = ui.label(label);
             strength_badge(ui, strength);
+            advisory::badge(ui, family, Before::Nothing);
             caption
         });
         ComboBox::from_id_salt(label)
@@ -458,8 +460,9 @@ fn defaults(ui: &mut Ui, defaults: &mut Defaults) {
     let automatic = format!("Automatic: {}", best.label());
     let value = &mut defaults.ssh;
     let chosen = value.map_or(&*automatic, |algorithm| algorithm.label());
-    let strength = value.unwrap_or(best).strength();
-    algorithm(ui, "SSH keys", chosen, strength, |ui| {
+    let selected = value.unwrap_or(best);
+    let rating = (selected.strength(), selected.family());
+    algorithm(ui, "SSH keys", chosen, rating, |ui| {
         ui.selectable_value(value, None, &*automatic)
             .on_hover_text(AUTOMATIC);
         for a in SshAlgorithm::ALL {
@@ -478,8 +481,9 @@ fn defaults(ui: &mut Ui, defaults: &mut Defaults) {
     let automatic = format!("Automatic: {}", best.label());
     let value = &mut defaults.pgp;
     let chosen = value.map_or(&*automatic, |profile| profile.label());
-    let strength = value.unwrap_or(best).strength();
-    algorithm(ui, "OpenPGP keys", chosen, strength, |ui| {
+    let selected = value.unwrap_or(best);
+    let rating = (selected.strength(), selected.family());
+    algorithm(ui, "OpenPGP keys", chosen, rating, |ui| {
         ui.selectable_value(value, None, &*automatic)
             .on_hover_text(AUTOMATIC);
         for a in PgpProfile::ALL {
@@ -495,8 +499,8 @@ fn defaults(ui: &mut Ui, defaults: &mut Defaults) {
     algorithm_warning(ui, value.and_then(new_keys::pgp_warning));
 
     let value = &mut defaults.certificate;
-    let (chosen, strength) = (value.label(), value.strength());
-    algorithm(ui, "Certificates", chosen, strength, |ui| {
+    let (chosen, rating) = (value.label(), (value.strength(), value.family()));
+    algorithm(ui, "Certificates", chosen, rating, |ui| {
         for a in CertAlgorithm::SIGNING {
             ui.selectable_value(value, *a, a.label())
                 .on_hover_text(a.note());

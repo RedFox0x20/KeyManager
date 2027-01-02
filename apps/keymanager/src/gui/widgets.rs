@@ -1,6 +1,7 @@
 //! Small building blocks shared by the pages.
 
 use super::accessible::announce;
+use super::advisory::{self, Before};
 use super::clipboard::copy_secret;
 use super::theme::{self, Tone};
 use super::worker::Task;
@@ -8,7 +9,7 @@ use egui::{
     CornerRadius, Frame, Margin, OutputCommand, Response, RichText, Role, Stroke, Ui, WidgetInfo,
 };
 use egui_phosphor::regular as icon;
-use km_core::algorithm::Strength;
+use km_core::algorithm::{Family, Strength};
 use secrecy::SecretString;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -437,24 +438,44 @@ pub const fn explain_strength(strength: Strength) -> &'static str {
             "Combines a post-quantum and a classical algorithm. An attacker must break both."
         }
         Strength::Classical => {
-            "Secure today, but a large quantum computer could break it. Data recorded now could \
-             be decrypted later."
+            "A large quantum computer could break it, and data recorded now could be decrypted \
+             later. An advisory says how soon to replace it."
         }
     }
 }
 
 /// A few words on a coloured background.
 pub fn badge(ui: &mut Ui, tone: Tone, text: &str) -> Response {
+    let response = draw_badge(ui, tone, text, egui::Sense::hover());
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
+    response
+}
+
+/// A badge that does something when it is clicked.
+pub fn badge_button(ui: &mut Ui, tone: Tone, text: &str) -> Response {
+    let response = draw_badge(ui, tone, text, egui::Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), text));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn draw_badge(ui: &mut Ui, tone: Tone, text: &str, sense: egui::Sense) -> Response {
     let (color, fill) = theme::tone_colors(tone, ui.visuals());
     let font = egui::TextStyle::Small.resolve(ui.style());
     let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
     // Drawn here, because a frame would be as high as the buttons beside it.
     let margin = egui::vec2(8.0, 3.0);
     let size = galley.size() + 2.0 * margin;
-    let (area, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let (area, response) = ui.allocate_exact_size(size, sense);
     ui.painter().rect_filled(area, CornerRadius::same(10), fill);
+    if sense.senses_click() {
+        // Tells it from the badges that do nothing.
+        let width = if response.hovered() { 2.0 } else { 1.0 };
+        let stroke = Stroke::new(width, color);
+        let inside = egui::StrokeKind::Inside;
+        ui.painter()
+            .rect_stroke(area, CornerRadius::same(10), stroke, inside);
+    }
     ui.painter().galley(area.min + margin, galley, color);
-    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
     response
 }
 
@@ -464,10 +485,17 @@ pub fn strength_badge(ui: &mut Ui, strength: Strength) -> Response {
 }
 
 /// Shows the same, and in a few words what else matters about an algorithm.
-/// The pointer shows the whole `note`.
-pub fn algorithm_badges(ui: &mut Ui, strength: Strength, brief: &str, note: &str) {
+/// The pointer shows the whole `note`. For forms, which an advisory closes after a question.
+pub fn algorithm_badges(
+    ui: &mut Ui,
+    strength: Strength,
+    family: Option<Family>,
+    brief: &str,
+    note: &str,
+) {
     ui.horizontal_wrapped(|ui| {
         strength_badge(ui, strength);
+        advisory::badge(ui, family, Before::Question);
         badge(ui, Tone::Neutral, brief).on_hover_text(note);
     });
 }
@@ -866,7 +894,9 @@ fn show_dialog<R>(
         awaits_focus = focus_first_field(ctx, shown.response.layer_id);
     }
     ctx.data_mut(|data| data.insert_temp(id, OpenDialog { pass, awaits_focus }));
-    let is_dismissed = if has_input {
+    let is_dismissed = if has_input && advisory::closes_forms(ctx) {
+        true
+    } else if has_input {
         shown.is_top_modal
             && !shown.any_popup_open
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))

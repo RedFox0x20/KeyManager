@@ -892,7 +892,13 @@ fn create(ui: &mut Ui, form: &mut CreateForm, places: &Places) -> Action {
         field.response
     });
     let chosen = form.profile;
-    algorithm_badges(ui, chosen.strength(), chosen.brief(), chosen.note());
+    algorithm_badges(
+        ui,
+        chosen.strength(),
+        chosen.family(),
+        chosen.brief(),
+        chosen.note(),
+    );
     // This already says what a post-quantum key needs.
     let classical = !form.profile.strength().is_quantum_safe();
     if let Some(why) = form.suggested.why(&form.profile).filter(|_| classical) {

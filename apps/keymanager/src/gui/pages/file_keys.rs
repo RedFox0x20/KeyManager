@@ -17,7 +17,7 @@ use crate::gui::worker::Task;
 use anyhow::{Context as _, Result, ensure};
 use egui::{Align, ComboBox, Layout, Ui};
 use egui_phosphor::regular as icon;
-use km_core::algorithm::Strength;
+use km_core::algorithm::{Family, Strength};
 use km_files::{PrivatePart, age, check_name, identities, minisign};
 use km_platform::paths::Paths;
 use secrecy::SecretString;
@@ -204,6 +204,13 @@ impl Algorithm {
         match self {
             Self::Age(algorithm) => algorithm.label(),
             Self::Minisign(algorithm) => algorithm.label(),
+        }
+    }
+
+    const fn family(self) -> Option<Family> {
+        match self {
+            Self::Age(algorithm) => algorithm.family(),
+            Self::Minisign(algorithm) => algorithm.family(),
         }
     }
 
@@ -491,6 +498,7 @@ fn create(
     algorithm_badges(
         ui,
         algorithm.strength(),
+        algorithm.family(),
         algorithm.brief(),
         algorithm.note(),
     );

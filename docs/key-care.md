@@ -25,7 +25,10 @@ In scripts, `keys health` ends with 3 if it finds something serious. Lesser find
 
 In the window, the page *Advisories* lists what authorities say about algorithms that are unsafe or
 may soon be: the date, the algorithms, how soon to replace them, and a link to the source. *Check my
-keys* leads to *Key health*.
+keys* leads to *Key health*, which has a warning for each key that should be replaced soon.
+
+Wherever you choose an algorithm that is on the list, and on the page *Algorithms*, the badge
+*Advisory* leads to the entry. If a form is open, the program asks first, because the form closes.
 
 The list is part of the program, which does not look for news by itself. New entries come with new
 versions.

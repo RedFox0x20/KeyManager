@@ -10,6 +10,7 @@ use super::smime::{TrustQuestion, WeakChoice, stop_trusting, warning};
 use super::{Page, Shared, parts};
 use crate::activity;
 use crate::certificates::{certificate_parts, is_due, report_lines, request_parts, sentence};
+use crate::gui::advisory::closes_forms;
 use crate::gui::browser::{Browser, Place, card_actions, line, view_switch};
 use crate::gui::commands::{Intent, Request};
 use crate::gui::dialogs::{Action, Dialogs};
@@ -206,7 +207,7 @@ impl Certificates {
                     progress
                 })
                 .inner;
-            if matches!(progress, Progress::Closed) {
+            if matches!(progress, Progress::Closed) || closes_forms(ui.ctx()) {
                 self.order = None;
             }
             return;

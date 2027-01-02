@@ -8,7 +8,7 @@ use crate::shelf::{Listing, PrivatePart, Shelf};
 use blake2::digest::consts::U32;
 use blake2::{Blake2b, Digest as _};
 use jiff::Timestamp;
-use km_core::algorithm::Strength;
+use km_core::algorithm::{Family, Strength};
 use minisign::{ErrorKind, KeyAlgorithm, KeyPair, PError, SecretKeyBox, SignatureBox};
 use secrecy::{ExposeSecret, SecretString};
 use std::fmt::{self, Write as _};
@@ -66,6 +66,15 @@ impl Algorithm {
         match self {
             Self::Ed25519 => Strength::Classical,
             Self::SlhDsa => Strength::PostQuantum,
+        }
+    }
+
+    /// Which kind of classical algorithm this is, if it is one.
+    #[must_use]
+    pub const fn family(self) -> Option<Family> {
+        match self {
+            Self::Ed25519 => Some(Family::SmallCurve),
+            Self::SlhDsa => None,
         }
     }
 

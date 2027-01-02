@@ -460,7 +460,13 @@ pub fn choose_algorithm(ui: &mut Ui, chosen: &mut CertAlgorithm, choices: &[Cert
             })
             .response
     });
-    algorithm_badges(ui, chosen.strength(), chosen.brief(), chosen.note());
+    algorithm_badges(
+        ui,
+        chosen.strength(),
+        chosen.family(),
+        chosen.brief(),
+        chosen.note(),
+    );
 }
 
 /// The kinds of keys that are possible. `issued_for` tells what a certificate from an

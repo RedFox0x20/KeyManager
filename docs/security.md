@@ -66,7 +66,12 @@ The badge next to an algorithm says where you stand:
 |---|---|
 | Post-quantum | only new algorithms |
 | Hybrid | a new and a classical one together |
-| Classical | secure today, not against a quantum computer |
+| Classical | not secure against a quantum computer |
+
+Some classical algorithms have to go sooner than others. In December 2026, US agencies and NIST asked
+everyone to replace elliptic curves below 384 bits, such as Ed25519, X25519 and P-256. NIST no longer
+allows new signatures with them after 2027. Where you choose such an algorithm, the badge *Advisory*
+leads to what they say. [Key health](key-care.md#advisories) lists such keys as a warning.
 
 ## Outdated algorithms
 

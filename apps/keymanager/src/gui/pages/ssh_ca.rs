@@ -952,6 +952,7 @@ fn create(
     algorithm_badges(
         ui,
         algorithm.strength(),
+        algorithm.family(),
         algorithm.brief(),
         algorithm.note(),
     );

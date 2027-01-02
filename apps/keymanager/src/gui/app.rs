@@ -4,6 +4,7 @@ mod sidebar;
 
 use super::about;
 use super::accessible::hide_icons;
+use super::advisory::{self, Before};
 use super::clipboard::{Clipboard, Outcome, take_copied};
 use super::commands::Command;
 use super::dropped::Dropped;
@@ -11,7 +12,7 @@ use super::logo;
 use super::pages::{Page, Pages};
 use super::palette::{Choice, Palette};
 use super::theme;
-use super::widgets::{came_back, dialog, follow_focus, forget_secrets, item_title};
+use super::widgets::{came_back, dialog, follow_focus, forget_secrets, item_title, scroll_to_card};
 use super::worker;
 use crate::ssh_include;
 use egui::{Event, Key, RichText, Ui};
@@ -38,6 +39,14 @@ enum Closing {
     Agreed,
 }
 
+/// How far the way from a form to an advisory is, which has this title.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaving {
+    Asked(&'static str),
+    /// The user agreed, so the form closes in the next frame.
+    Agreed(&'static str),
+}
+
 pub struct App {
     page: Page,
     /// The page whose fields may hold passphrases.
@@ -58,6 +67,7 @@ pub struct App {
     /// What is wrong with the settings.
     problem: Option<String>,
     closing: Closing,
+    leaving: Option<Leaving>,
     /// The command palette while it is open.
     palette: Option<Palette>,
     help: bool,
@@ -129,6 +139,7 @@ impl App {
             outdated: false,
             problem,
             closing: Closing::NotAsked,
+            leaving: None,
             palette: None,
             help: false,
             dropped: Dropped::default(),
@@ -343,6 +354,52 @@ impl App {
         self.help = !(dismissed || close);
     }
 
+    /// Goes to the advisory that the user wants to read. A form closes first, if the user
+    /// agrees.
+    fn open_advisory(&mut self, ui: &Ui) {
+        let ctx = ui.ctx();
+        if let Some(Leaving::Agreed(title)) = self.leaving {
+            // The form was just drawn for the last time.
+            self.leaving = None;
+            advisory::close_forms(ctx, false);
+            self.show_advisory(ui, title);
+            return;
+        }
+        if let Some(wish) = advisory::take_wish(ctx) {
+            match wish.before {
+                Before::Nothing => self.show_advisory(ui, wish.title),
+                Before::Question => self.leaving = Some(Leaving::Asked(wish.title)),
+            }
+        }
+        let Some(Leaving::Asked(title)) = self.leaving else {
+            return;
+        };
+        let (dismissed, (stay, go)) = dialog(ctx, "leave-form", 380.0, |ui| {
+            ui.heading("Leave this form?");
+            ui.label("The advisory is on another page. What you entered here will be lost.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                (
+                    ui.button("Stay").clicked(),
+                    ui.button("Read the advisory").clicked(),
+                )
+            })
+            .inner
+        });
+        if go {
+            self.leaving = Some(Leaving::Agreed(title));
+            ctx.request_repaint();
+        } else if stay || dismissed {
+            self.leaving = None;
+        }
+    }
+
+    fn show_advisory(&mut self, ui: &Ui, title: &'static str) {
+        self.show_page(Page::Advisories);
+        scroll_to_card(ui, title);
+        ui.ctx().request_repaint();
+    }
+
     /// Asks before something is lost by closing the window.
     fn confirm_close(&mut self, ui: &Ui) {
         let ctx = ui.ctx();
@@ -444,6 +501,9 @@ impl App {
         self.problem_bar(ui);
         self.forget_secrets(ui);
         self.content.collect();
+        if matches!(self.leaving, Some(Leaving::Agreed(_))) {
+            advisory::close_forms(ui.ctx(), true);
+        }
 
         let mut margin = egui::Margin::same(20);
         if !self.page.scrolls_itself() {
@@ -473,6 +533,7 @@ impl App {
         self.dropped.show(ui, self.page, &mut self.content.shared);
         self.palette(ui);
         self.help(ui);
+        self.open_advisory(ui);
 
         if let Some(page) = self.content.shared.requested.take() {
             self.show_page(page);
@@ -512,6 +573,7 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    mod advisory;
     mod clipboard;
     mod closing;
     mod layout;

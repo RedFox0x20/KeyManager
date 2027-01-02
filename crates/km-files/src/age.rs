@@ -4,7 +4,7 @@ use crate::error::Error;
 use crate::progress::copy;
 use age::armor::{ArmoredReader, ArmoredWriter, Format};
 use age::{DecryptError, Decryptor, EncryptError, Encryptor, pq, scrypt, x25519};
-use km_core::algorithm::Strength;
+use km_core::algorithm::{Family, Strength};
 use secrecy::{ExposeSecret, SecretString};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -57,6 +57,15 @@ impl Algorithm {
         match self {
             Self::Hybrid => Strength::Hybrid,
             Self::X25519 => Strength::Classical,
+        }
+    }
+
+    /// Which kind of classical algorithm this is, if it is one.
+    #[must_use]
+    pub const fn family(self) -> Option<Family> {
+        match self {
+            Self::Hybrid => None,
+            Self::X25519 => Some(Family::SmallCurve),
         }
     }
 
