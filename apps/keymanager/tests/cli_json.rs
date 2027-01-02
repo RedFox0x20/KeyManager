@@ -224,7 +224,7 @@ backup explain
 agent env
     {socket}
 log show
-    [{action subject time}]
+    [{action subject time type}]
 pgp revoke me@ --yes
     PGP_KEY
 ";

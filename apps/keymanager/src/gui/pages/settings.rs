@@ -279,7 +279,9 @@ fn other(ui: &mut Ui, settings: &mut Settings) -> bool {
              that you choose. You can exclude single ones on the page S/MIME.",
         );
     ui.checkbox(&mut settings.activity.enabled, "Keep an activity log")
-        .on_hover_text("Remembers what this program did, on this computer only.");
+        .on_hover_text(
+            "Remembers what you did and which programs were started, on this computer only.",
+        );
     let mut text = settings.terminal.clone().unwrap_or_default();
     let field = text_field(ui, "Terminal command", &mut text, "Found automatically")
         .on_hover_text("Opens a terminal and runs the program after it.");

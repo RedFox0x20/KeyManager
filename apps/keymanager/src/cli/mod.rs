@@ -266,7 +266,7 @@ enum Command {
     /// Check the health of all keys, and replace old ones
     #[command(subcommand)]
     Keys(keys::Command),
-    /// Show what this program did
+    /// Show what you did and which programs were started for it
     #[command(subcommand)]
     Log(log::Command),
     /// Back up all keys, and recover them

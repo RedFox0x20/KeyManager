@@ -727,6 +727,30 @@ fn log_can_be_searched_cleared_and_turned_off() {
     assert_eq!(found.lines().count(), 1, "{found}");
     assert!(home.ok("--json log show --last 1").contains("Someone"));
 
+    // The programs that were started are there too, but lookups only on request.
+    let log = home.file("data/activity.jsonl");
+    let mut lines = std::fs::read_to_string(&log).unwrap();
+    for (kind, line) in [("command", "ssh -N web"), ("discovery", "ssh -G web")] {
+        let entry = format!(r#"{{"time":1,"type":"{kind}","action":"x","subject":"{line}"}}"#);
+        writeln!(lines, "{entry}").unwrap();
+    }
+    std::fs::write(&log, lines).unwrap();
+    let output = home.run("log show --filter web");
+    let [text, messages] = [output.stdout, output.stderr].map(|t| String::from_utf8(t).unwrap());
+    assert!(text.ends_with("ssh -N web\n"), "{text}");
+    assert_eq!(text.lines().count(), 1);
+    assert!(messages.contains("1 more only looked"), "{messages}");
+    let both = "log show --filter web --type discovery --type command";
+    let output = home.run(both);
+    assert_eq!(output.stderr, b"");
+    assert!(output.stdout.ends_with(b"ssh -G web\n"), "{output:?}");
+    let output = home.run("--json log show --filter web");
+    assert_eq!(output.stderr, b"");
+    let json = String::from_utf8(output.stdout).unwrap();
+    assert!(json.contains("\"type\": \"command\""), "{json}");
+    assert!(!json.contains("discovery"), "{json}");
+    assert!(home.ok("log show --type user-action").contains("Someone"));
+
     let (_, messages) = home.fail("log clear");
     assert!(messages.contains("--yes"), "{messages}");
     home.ok("log clear --yes");
@@ -760,6 +784,42 @@ fn keys_are_set_up_both_ways() {
         let theirs = home.read("remote/.ssh/id_mldsa44_ed25519.pub");
         assert_eq!(home.read("ssh/authorized_keys"), theirs);
     }
+}
+
+#[test]
+fn log_has_every_program_of_a_setup_but_no_secrets() {
+    if !have_recent_tools(&["ssh", "sshd", "ssh-keygen"]) {
+        return;
+    }
+    let (home, _server) = world("", &["id"]);
+    home.ok("ssh generate next --passphrase-file pass");
+    home.write("other", "battery staple\n");
+    let deploy = "ssh host deploy-key test --key next --both-ways --yes --remote-passphrase-file";
+    home.ok(&format!("{deploy} other"));
+
+    let commands = home.ok("log show --type command");
+    for part in [
+        "ssh -v -N -T",
+        "  # input: install-key.sh and data",
+        "  # input: offer-key.sh and data",
+    ] {
+        assert!(commands.contains(part), "{part}: {commands}");
+    }
+    let lookups = home.ok("log show --type discovery");
+    assert!(lookups.contains("ssh -G"), "{lookups}");
+
+    let log = home.read("data/activity.jsonl");
+    assert!(log.contains("user-action"), "{log}");
+    // Nor the text of our scripts, or a private key.
+    for secret in ["battery", "staple", "correct horse", "umask", "PRIVATE"] {
+        assert!(!log.contains(secret), "{secret}: {log}");
+    }
+    // The program for questions stays readable, but not what it gets.
+    assert!(!log.contains("KEYMANAGER_ASKPASS=1"), "{log}");
+
+    home.write("config/settings.toml", "[activity]\nenabled = false\n");
+    home.ok("ssh host test test");
+    assert_eq!(home.read("data/activity.jsonl"), log);
 }
 
 /// Whether the private key in this file of the test folder opens with this passphrase.

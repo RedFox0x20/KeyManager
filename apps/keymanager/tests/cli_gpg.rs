@@ -508,3 +508,36 @@ fn message_to_an_old_key_of_ours_opens() {
     assert!(opened.status.success(), "{opened:?}");
     assert_eq!(opened.stdout, b"secret text");
 }
+
+#[test]
+fn secrets_for_the_real_gpg_stay_out_of_the_log() {
+    let home = Home::empty();
+    km_testkit::write_fake_tool(&home.path().join("bin/gpg"), "done");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_km-gpg"));
+    home.isolate(&mut command);
+    let path = std::env::var_os("PATH").unwrap();
+    let folders = std::iter::once(home.path().join("bin")).chain(std::env::split_paths(&path));
+    command
+        .env("PATH", std::env::join_paths(folders).unwrap())
+        .args(["--batch", "--passphrase", "s3cret-1", "--comment=s3cret-2"])
+        .args(["--passphrase-fd", "0", "--quick-gen-key", "Bob\ns3cret-3"]);
+    let output = command.output().unwrap();
+    assert_eq!(text(&output.stdout), "done\n", "{output:?}");
+
+    let log = std::fs::read_to_string(home.path().join("data/activity.jsonl")).unwrap();
+    assert!(!log.contains("s3cret"), "{log}");
+    // Once for the program behind `km-gpg`, and once for the real one.
+    let shown = "--batch --passphrase [hidden] --comment=[hidden] --passphrase-fd 0 \
+                 --quick-gen-key [hidden]";
+    let commands = home.ok("log show --type command");
+    let lines: Vec<_> = commands.lines().collect();
+    assert_eq!(lines.len(), 2, "{commands}");
+    assert!(
+        lines[0].ends_with(&format!("keymanager gpg-program {shown}")),
+        "{commands}"
+    );
+    assert!(
+        lines[1].ends_with(&format!("KEYMANAGER_GPG=1 gpg {shown}")),
+        "{commands}"
+    );
+}
