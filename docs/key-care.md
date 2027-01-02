@@ -86,6 +86,8 @@ Without `--type`, lookups are left out:
     keymanager log show --type discovery
     keymanager log show --type command --filter ssh
 
+In the window, the page *Activity* has a switch for each type, and remembers your choice.
+
 You can paste a command into a shell. Passwords, and arguments that could contain one, are replaced by
 `[hidden]`. If the program got data as its input, a comment at the end says so, but not what it was.
 [Security](security.md#what-the-activity-log-contains) has the details.

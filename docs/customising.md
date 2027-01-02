@@ -86,6 +86,7 @@ certificate = "ecdsa-p256" # for new certificates and authorities
 
 [activity]
 enabled = true             # false: do not note what you and the program did
+hidden = ["discovery"]     # types of entries that the window leaves out
 
 [certificates]
 trust_system = true        # false: only authorities that you chose

@@ -9,7 +9,8 @@ All changes that users can notice. The format is that of
 ### Added
 
 - The activity log also has every program that Key Manager starts, with its arguments but without
-  secrets. `keymanager log show --type` chooses what you see.
+  secrets. `keymanager log show --type` chooses what you see, and so do the switches on the page
+  *Activity*.
 - `keymanager pgp revoke KEY --prepared` revokes an OpenPGP key without its password,
   with the revocation that was made together with the key.
 - Setting up both ways lets you choose the file name and the password of the key on the host.

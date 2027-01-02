@@ -61,6 +61,16 @@ impl Kind {
     /// All of them, in the order in which to show them.
     pub const ALL: [Self; 3] = [Self::UserAction, Self::Command, Self::Discovery];
 
+    /// Identifies it in the file and in the settings.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::UserAction => "user-action",
+            Self::Command => "command",
+            Self::Discovery => "discovery",
+        }
+    }
+
     /// Name for the user.
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -475,8 +485,13 @@ mod tests {
             log.add(&entry(kind, "b"), MAX_SIZE).unwrap();
         }
         let text = std::fs::read_to_string(&log.path).unwrap();
-        for (line, name) in text.lines().zip(["user-action", "command", "discovery"]) {
+        for ((line, kind), name) in
+            text.lines()
+                .zip(Kind::ALL)
+                .zip(["user-action", "command", "discovery"])
+        {
             assert!(line.contains(&format!("\"type\":\"{name}\"")), "{line}");
+            assert_eq!(kind.id(), name);
         }
     }
 

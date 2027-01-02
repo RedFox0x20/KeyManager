@@ -76,7 +76,7 @@ fn true_or_false() -> String {
 impl Setting {
     /// All settings, in the order of the file. Themes are not among them, since the
     /// user gives them names.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self {
             name: "terminal",
             description: "Terminal for SSH sessions. Without it, the program looks for one.",
@@ -146,6 +146,13 @@ impl Setting {
             description: "Whether the program notes what you did and what it started.",
             kind: Kind::Choice,
             values: true_or_false,
+        },
+        Self {
+            name: "activity.hidden",
+            description: "Types of entries that the window leaves out of the activity log: \
+                          user-action, command or discovery.",
+            kind: Kind::List,
+            values: || "a list of types".to_owned(),
         },
         Self {
             name: "agent.forget_after_minutes",

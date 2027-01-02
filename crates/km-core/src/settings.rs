@@ -1,5 +1,6 @@
 //! User settings, stored as a TOML file that is safe to edit by hand.
 
+use crate::activity::Kind;
 use crate::algorithm::{CertAlgorithm, PgpProfile, SshAlgorithm};
 use crate::patch::patch;
 use km_platform::fs::{Existing, WriteError, create_private_dir, lock, write_private};
@@ -214,11 +215,16 @@ pub struct Defaults {
 pub struct ActivityLog {
     /// Whether new entries are added.
     pub enabled: bool,
+    /// Types of entries that the window does not show, by their identifiers.
+    pub hidden: BTreeSet<String>,
 }
 
 impl Default for ActivityLog {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            hidden: BTreeSet::from([Kind::Discovery.id().to_owned()]),
+        }
     }
 }
 
@@ -831,6 +837,7 @@ mod tests {
         settings.sidebar.order.push("hosts".to_owned());
         settings.sidebar.hidden.insert("backup".to_owned());
         settings.sidebar.collapsed.insert("care".to_owned());
+        settings.activity.hidden.clear();
         settings.dashboard.hidden.insert("system".to_owned());
         settings.lists.view = ListView::Grid;
         assert!(settings.agent.add(Path::new("/run/other agent")));
