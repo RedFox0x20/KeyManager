@@ -65,6 +65,10 @@ const LIMITS: Limits = Limits {
 pub const NOT_POST_QUANTUM: &str =
     "Public authorities do not issue post-quantum certificates yet, so the key is ECDSA.";
 
+/// The algorithms for a key, the usual one first. Authorities such as NIST want curves below
+/// 384 bits replaced sooner.
+pub const ALGORITHMS: [CertAlgorithm; 2] = [CertAlgorithm::EcdsaP384, CertAlgorithm::EcdsaP256];
+
 /// A certificate could not be ordered.
 #[derive(Debug, thiserror::Error)]
 pub enum AcmeError {
@@ -104,7 +108,7 @@ pub enum AcmeError {
     #[error("{0}")]
     Publish(String),
     /// Post-quantum keys are refused.
-    #[error("{NOT_POST_QUANTUM} Choose ecdsa-p256 or ecdsa-p384.")]
+    #[error("{NOT_POST_QUANTUM} Choose ecdsa-p384 or ecdsa-p256.")]
     Algorithm,
     /// The certificate is here, but the notes about its order are not.
     #[error(

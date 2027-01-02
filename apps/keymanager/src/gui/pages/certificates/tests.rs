@@ -478,6 +478,8 @@ fn certificate_is_ordered_and_renewed_over_http() {
     });
     let serial = |window: &Window| window.stored("shop").unwrap().certificate.unwrap().serial;
     let old = serial(&window);
+    let key = window.stored("shop").unwrap().certificate.unwrap().key;
+    assert_eq!(key.name, "ECDSA P-384");
     window.wait_for_label("Ordered from 127.0.0.1");
     window.press("Renew");
     window.press("Renew now");

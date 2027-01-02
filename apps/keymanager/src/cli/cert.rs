@@ -306,8 +306,8 @@ pub struct Order {
         hide_default_value = true
     )]
     contact: String,
-    /// ecdsa-p256 or ecdsa-p384; there is no post-quantum choice yet
-    #[arg(long, default_value_t = CertAlgorithm::EcdsaP256)]
+    /// ecdsa-p384 or ecdsa-p256; there is no post-quantum choice yet
+    #[arg(long, default_value_t = acme::ALGORITHMS[0])]
     algorithm: CertAlgorithm,
     #[command(flatten)]
     source: Source,

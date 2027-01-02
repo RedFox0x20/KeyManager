@@ -13,7 +13,7 @@ authority once.
     keymanager cert crl home --output home.crl         # list of revoked certificates
 
 Keys use ML-DSA-65, which is post-quantum. Browsers and older programs do not accept such
-certificates yet; choose `--algorithm ecdsa-p256` for them, also for the authority.
+certificates yet; choose `--algorithm ecdsa-p384` for them, also for the authority.
 
 `cert export` never prints a private key unless you add `--secret`. `cert passwd web` changes the
 password of the key. In the window, *Change password* is in the details of a certificate.
@@ -51,7 +51,9 @@ has the file, choose *Inspect* and revoke it there. Afterwards, export the new l
 
 Without `--production`, the order goes to the test server of Let's Encrypt, because the real
 one has strict limits. **These certificates are classical:** public authorities offer no
-post-quantum ones yet.
+post-quantum ones yet. The key uses P-384, because P-256 [has to be replaced
+sooner](security.md). If a program needs P-256, add `--algorithm ecdsa-p256`. A renewal keeps the
+algorithm of the order.
 
 The authority checks that the name is yours. Choose how you prove it:
 
@@ -143,7 +145,7 @@ you have read it.
 
 Encryption needs a recipient whose certificate can receive it: RSA, ECDSA or ML-KEM. The usual
 keys of `cert issue` only sign, so to receive files, issue another certificate with
-`--algorithm ml-kem-768` or `ecdsa-p256`. Encryption is post-quantum only with ML-KEM, which few
+`--algorithm ml-kem-768` or `ecdsa-p384`. Encryption is post-quantum only with ML-KEM, which few
 programs know.
 
 Old messages with 3DES, or for an RSA key of 1024 to 2047 bits, can still be opened, with a

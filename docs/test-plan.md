@@ -173,8 +173,8 @@ there `me`.
 2. Open the new file on the tab *Decrypt*. The result is the same as `note.txt`.
 3. Create an authority and a certificate for this computer:
 
-       keymanager cert authority generate testca --algorithm ecdsa-p256 --no-passphrase
-       keymanager cert issue testweb --issuer testca --for localhost --algorithm ecdsa-p256 --no-passphrase
+       keymanager cert authority generate testca --algorithm ecdsa-p384 --no-passphrase
+       keymanager cert issue testweb --issuer testca --for localhost --algorithm ecdsa-p384 --no-passphrase
 
    Both are on the page *Certificates*.
 4. Write both certificates into files, and open them with the program of your system for certificates.

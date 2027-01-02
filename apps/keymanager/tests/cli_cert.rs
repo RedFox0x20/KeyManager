@@ -274,7 +274,7 @@ fn acme_order_is_renewed_without_questions() {
     assert!(messages.contains("Contacting 127.0.0.1") && messages.contains("--agree-terms"));
 
     let web = home.json(&format!("{} --no-passphrase --agree-terms", order("web")));
-    assert_eq!(web["certificate"]["algorithm"], "ECDSA P-256");
+    assert_eq!(web["certificate"]["algorithm"], "ECDSA P-384");
     assert_eq!(web["renewal_due"], false);
     assert!(
         web["acme"]["server"]

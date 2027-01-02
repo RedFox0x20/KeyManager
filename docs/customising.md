@@ -82,7 +82,7 @@ terminal = "kitty"
 
 [defaults]
 ssh = "ed25519"            # or "auto", see below
-certificate = "ecdsa-p256" # for new certificates and authorities
+certificate = "ecdsa-p384" # for new certificates and authorities
 
 [activity]
 enabled = true             # false: do not note what you and the program did

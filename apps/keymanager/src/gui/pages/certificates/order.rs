@@ -105,7 +105,7 @@ impl Default for Form {
             arguments: String::new(),
             wait: "30".to_owned(),
             contact: String::new(),
-            algorithm: CertAlgorithm::EcdsaP256,
+            algorithm: acme::ALGORITHMS[0],
             passphrase: NewPassphrase::default(),
         }
     }
@@ -293,8 +293,7 @@ impl Form {
         text_field(ui, label, &mut self.contact, "Optional");
         section_gap(ui);
         item_title(ui, "Key");
-        let choices = [CertAlgorithm::EcdsaP256, CertAlgorithm::EcdsaP384];
-        choose_algorithm(ui, &mut self.algorithm, &choices);
+        choose_algorithm(ui, &mut self.algorithm, &acme::ALGORITHMS);
         description(ui, acme::NOT_POST_QUANTUM);
         self.passphrase.show(ui);
         description(
