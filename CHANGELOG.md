@@ -90,6 +90,8 @@ All changes that users can notice. The format is that of
 
 ### Changed
 
+- *Key health* and `keymanager keys health` warn about keys on elliptic curves below 384 bits, such as
+  Ed25519 and P-256. Before, those that only sign or log in were just mentioned.
 - The program says "password" everywhere, no longer also "passphrase". Options such as
   `--passphrase-file`, the command `backup passphrase` and the names in JSON stay the same.
 - Building the program needs Rust 1.100 or newer.

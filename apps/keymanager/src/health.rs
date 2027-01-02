@@ -240,6 +240,19 @@ impl Findings<'_> {
         &mut self.list[last].fix
     }
 
+    /// Mentions a key that a quantum computer could break, and the `risk`. It is more urgent
+    /// if authorities want this kind to be replaced first, as the advisories say.
+    fn classical(&mut self, replace_soon: bool, risk: &str, solution: impl Into<Solution>) {
+        let (severity, what) = if replace_soon {
+            let what = "Not post-quantum, and authorities want this kind of key replaced soon.";
+            (Severity::Warning, what)
+        } else {
+            (Severity::Notice, "Not post-quantum.")
+        };
+        let problem = format!("{what} {risk}");
+        self.add(severity, "not-post-quantum", problem, solution);
+    }
+
     fn exposed(&mut self, path: PathBuf) {
         let problem = format!(
             "Other users of this computer can access {}.",
@@ -401,14 +414,9 @@ fn ssh_key(
     // Whoever has to replace the key today needs no word about the future.
     let is_broken = old.is_some_and(|old| old.urgency == Urgency::Insecure);
     if !is_broken && key.strength == Some(Strength::Classical) {
-        let problem = "Not post-quantum. A future quantum computer could imitate you, but what you \
-                       do today stays safe.";
-        findings.add(
-            Severity::Notice,
-            "not-post-quantum",
-            problem,
-            replace.classical.clone(),
-        );
+        let small = ["Ed25519", "ECDSA P-256"].contains(&key.algorithm.as_str());
+        let risk = "A future quantum computer could imitate you, but what you do today stays safe.";
+        findings.classical(small, risk, replace.classical.clone());
     }
     if key.private.is_old() {
         findings.outdated("old-format", &old_file(&key.path).with_command(convert));
@@ -613,9 +621,9 @@ fn openpgp_key(key: &PgpKey, now: u64, findings: &mut Findings<'_>) {
         let solution = replace_classical();
         findings.add(Severity::Warning, "not-post-quantum", problem, solution);
     } else if info.strength == classical {
-        let problem = "Not post-quantum. A future quantum computer could forge your signature.";
-        let solution = replace_classical();
-        findings.add(Severity::Notice, "not-post-quantum", problem, solution);
+        let signs = used().filter(|s| s.signs).map(|s| s.bits);
+        let small = signs.chain([info.bits]).flatten().any(is_small_curve);
+        findings.classical(small, FORGED, replace_classical());
     }
     if key.secret == SecretPart::Unencrypted || key.partly_open {
         let problem = if key.partly_open {
@@ -716,6 +724,18 @@ fn certificate(entry: &CertificateEntry, now: u64, renew: &Solution, findings: &
     }
 }
 
+/// What can happen to keys that only sign.
+const FORGED: &str = "A future quantum computer could forge your signature.";
+
+/// Ed25519 in certificates.
+const ED25519: &str = "1.3.101.112";
+
+/// Whether a key is on one of the curves that authorities want to be replaced first, see
+/// `Family::SmallCurve`. No other key has so few bits.
+const fn is_small_curve(bits: u32) -> bool {
+    bits > 0 && bits < 384
+}
+
 fn is_post_quantum(oid: &str) -> bool {
     let signature = oid.strip_prefix(NIST_SIGNATURES);
     let signature = signature.and_then(|number| number.parse().ok());
@@ -762,9 +782,17 @@ fn x509(
         _ => {}
     }
     if !is_post_quantum(&key.algorithm.algorithm.to_id_string()) {
-        let problem = "Not post-quantum. Public web sites cannot use anything else yet; a private \
-                       authority can.";
-        findings.add(Severity::Notice, "not-post-quantum", problem, replace);
+        let small = match key.parsed() {
+            Ok(PublicKey::EC(point)) => u32::try_from(point.key_size()).is_ok_and(is_small_curve),
+            _ => key.algorithm.algorithm.to_id_string() == ED25519,
+        };
+        let risk = "Public web sites cannot use post-quantum keys yet; a private authority can.";
+        let replace = if small {
+            "Create a new one: with P-384 for public web sites, otherwise with a post-quantum key."
+        } else {
+            replace
+        };
+        findings.classical(small, risk, replace);
     }
 }
 
@@ -823,7 +851,6 @@ fn keys_for_files(paths: &Paths, list: &mut Vec<Finding>) -> Result<()> {
         };
         findings.exposed_key(store.private_path(&key.name)?);
         if key.key.algorithm().strength() == Strength::Classical {
-            let problem = "Not post-quantum. A future quantum computer could forge your signature.";
             let solution = Solution::command(
                 "Create a new key with SLH-DSA, unless others still use minisign 0.12 or older, \
                  which cannot read it.",
@@ -833,7 +860,7 @@ fn keys_for_files(paths: &Paths, list: &mut Vec<Finding>) -> Result<()> {
                     Algorithm::SlhDsa.id()
                 ),
             );
-            findings.add(Severity::Notice, "not-post-quantum", problem, solution);
+            findings.classical(true, FORGED, solution);
         }
         if key.private == FileKey::Unencrypted {
             let problem = "It has no password. Anyone who copies the file can use it.";
@@ -1073,10 +1100,29 @@ mod tests {
         let home = home();
         home.ssh(SshAlgorithm::Ed25519, false);
         let expected = [
+            (Severity::Warning, "not-post-quantum"),
             (Severity::Warning, "no-passphrase"),
-            (Severity::Notice, "not-post-quantum"),
         ];
         assert_eq!(home.found(), expected);
+    }
+
+    #[test]
+    fn only_keys_on_small_curves_have_to_be_replaced_soon() {
+        for (algorithm, severity) in [
+            (SshAlgorithm::Ed25519, Severity::Warning),
+            (SshAlgorithm::EcdsaP256, Severity::Warning),
+            (SshAlgorithm::EcdsaP384, Severity::Notice),
+        ] {
+            let home = home();
+            home.ssh(algorithm, true);
+            assert_eq!(
+                home.found(),
+                [(severity, "not-post-quantum")],
+                "{algorithm}"
+            );
+        }
+        assert!(is_small_curve(255) && is_small_curve(256));
+        assert!(!is_small_curve(384) && !is_small_curve(3072));
     }
 
     /// The usual algorithm can be a classical one, because of the installed programs or
@@ -1099,9 +1145,9 @@ mod tests {
             finding.command.unwrap()
         });
         let expected = [
-            "keymanager pgp generate 'Me' --algorithm mldsa65-mlkem768",
             "keymanager keys rotate id --algorithm mldsa44-ed25519",
             "keymanager ssh-ca generate ca-new --algorithm mldsa44-ed25519",
+            "keymanager pgp generate 'Me' --algorithm mldsa65-mlkem768",
         ];
         assert_eq!(commands.collect::<Vec<_>>(), expected);
     }
@@ -1291,8 +1337,8 @@ mod tests {
         let expected = [
             (Severity::Warning, Area::Age, "not-post-quantum"),
             (Severity::Warning, Area::Age, "no-passphrase"),
+            (Severity::Warning, Area::Minisign, "not-post-quantum"),
             (Severity::Warning, Area::Minisign, "no-passphrase"),
-            (Severity::Notice, Area::Minisign, "not-post-quantum"),
         ];
         assert_eq!(found, expected);
     }
@@ -1376,7 +1422,7 @@ mod tests {
         assert_eq!(home.found(), [(Severity::Notice, "no-passphrase")]);
         store.save_chain("web", &certificate.chain).unwrap();
         let expected = [
-            (Severity::Notice, "not-post-quantum"),
+            (Severity::Warning, "not-post-quantum"),
             (Severity::Notice, "no-passphrase"),
         ];
         assert_eq!(home.found(), expected);

@@ -9,6 +9,10 @@ const AGING_RSA: usize = 3072;
 /// RSA keys with fewer bits than this can be broken with a large effort.
 const WEAK_RSA: usize = 2048;
 
+/// What to use instead of an old key. Authorities want Ed25519 gone as well, only later.
+const REPLACE_KEY: &str =
+    "Replace it with a post-quantum key, or with Ed25519 until your programs can use one.";
+
 /// How urgent it is to replace something.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -52,7 +56,7 @@ impl Outdated {
     /// An RSA key, if it is too short.
     #[must_use]
     pub fn rsa(bits: usize) -> Option<Self> {
-        let advice = "Replace it with a post-quantum or Ed25519 key.";
+        let advice = REPLACE_KEY;
         if bits < WEAK_RSA {
             let what = format!("This RSA key has only {bits} bits and can be broken.");
             Some(Self::new(Urgency::Insecure, what, advice))
@@ -70,7 +74,7 @@ impl Outdated {
         Self::new(
             Urgency::Insecure,
             "This is a DSA key. DSA is no longer secure, and most programs refuse it.",
-            "Replace it with a post-quantum or Ed25519 key.",
+            REPLACE_KEY,
         )
     }
 
@@ -90,7 +94,7 @@ impl Outdated {
         Self::new(
             Urgency::Aging,
             format!("This key uses the curve {curve}, which few OpenPGP programs support."),
-            "Replace it with a post-quantum or Curve25519 key.",
+            REPLACE_KEY,
         )
     }
 
