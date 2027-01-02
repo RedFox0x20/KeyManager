@@ -299,7 +299,7 @@ impl Agent {
     }
 }
 
-/// Sections that the user moved or hid, by their identifiers.
+/// What the user changed in the sidebar, by the identifiers of sections and groups.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Sidebar {
@@ -309,6 +309,9 @@ pub struct Sidebar {
     /// Sections that are not shown.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub hidden: BTreeSet<String>,
+    /// Groups of sections that are folded.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub collapsed: BTreeSet<String>,
 }
 
 /// How pages with lists show their entries.
@@ -827,6 +830,7 @@ mod tests {
         };
         settings.sidebar.order.push("hosts".to_owned());
         settings.sidebar.hidden.insert("backup".to_owned());
+        settings.sidebar.collapsed.insert("care".to_owned());
         settings.dashboard.hidden.insert("system".to_owned());
         settings.lists.view = ListView::Grid;
         assert!(settings.agent.add(Path::new("/run/other agent")));

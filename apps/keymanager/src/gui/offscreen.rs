@@ -11,7 +11,7 @@ use super::prompt::Dialog;
 use super::{has_display, theme};
 use crate::prompt::Prompt;
 use anyhow::{Context as _, Result, bail, ensure};
-use egui::accesskit::{Action, ActionRequest, Node, NodeId, TreeId};
+use egui::accesskit::{Action, ActionRequest, Node, NodeId, Role, TreeId};
 use egui::epaint::ClippedShape;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, pos2};
 use km_core::settings::Settings;
@@ -333,10 +333,11 @@ impl Window {
         })
     }
 
-    /// Finds the centres of the widgets with this label, from top to bottom.
+    /// Finds the centres of the widgets with this label, from top to bottom,
+    /// but groups and tabs last.
     fn find(&self, label: &str) -> Result<Vec<(NodeId, Pos2)>> {
         let mut names = Vec::new();
-        let mut found: Vec<(NodeId, Pos2)> = Vec::new();
+        let mut found = Vec::new();
         for (id, node) in &self.nodes {
             if node.is_disabled() {
                 continue;
@@ -358,15 +359,17 @@ impl Window {
                     f64::midpoint(bounds.x0, bounds.x1) as f32,
                     f64::midpoint(bounds.y0, bounds.y1) as f32,
                 );
-                found.push((*id, centre));
+                // Groups and tabs can have the name of what is in them.
+                let leads_there = matches!(node.role(), Role::DisclosureTriangle | Role::Tab);
+                found.push((leads_there, *id, centre));
             }
             if !text.is_empty() {
                 names.push(text.to_owned());
             }
         }
         if !found.is_empty() {
-            found.sort_by(|(_, a), (_, b)| a.y.total_cmp(&b.y));
-            return Ok(found);
+            found.sort_by(|(a, _, at), (b, _, other)| a.cmp(b).then(at.y.total_cmp(&other.y)));
+            return Ok(found.into_iter().map(|(_, id, at)| (id, at)).collect());
         }
         names.sort();
         names.dedup();

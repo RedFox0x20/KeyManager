@@ -38,6 +38,9 @@ Drag a section of the sidebar to move it within its group. A right click opens a
 *Move up*, *Move down* and *Hide*. With the keyboard, press `Shift+F10` or the menu key.
 *Restore usual sidebar* undoes all changes.
 
+A click on the title of a group folds it. It unfolds when you open one of its sections in another
+way, such as with `Ctrl+K`.
+
 Hidden sections are below *Hidden* at the end of the sidebar. They still open from there and
 through `Ctrl+K`, and *Show* in their menu brings them back. The settings are always visible.
 
@@ -94,6 +97,7 @@ join = []                  # sockets of other agents, whose keys are offered too
 [sidebar]
 order = ["ssh-keys", "hosts", "git-signing"]
 hidden = ["hardware-keys"]
+collapsed = ["care"]       # folded groups
 
 [dashboard]
 hidden = ["first-steps"]

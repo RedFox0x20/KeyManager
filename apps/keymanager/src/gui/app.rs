@@ -197,6 +197,10 @@ impl App {
     }
 
     fn show_page(&mut self, page: Page) {
+        let sidebar = &mut self.content.shared.settings.sidebar;
+        if page.is_visible(sidebar) {
+            sidebar.collapsed.remove(page.group().id());
+        }
         self.content.opened(page);
         self.page = page;
     }
@@ -1404,9 +1408,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut harness = harness(&dir);
         let sidebar = &mut harness.state_mut().content.shared.settings.sidebar;
-        sidebar.hidden.insert(Page::SshKeys.id().to_owned());
+        sidebar.hidden.insert(Page::Agent.id().to_owned());
         press_key(&mut harness, egui::Modifiers::COMMAND, Key::PageDown);
-        assert_eq!(harness.state().page, Page::Hosts);
+        assert_eq!(harness.state().page, Page::Hardware);
         press_key(&mut harness, egui::Modifiers::COMMAND, Key::PageUp);
         press_key(&mut harness, egui::Modifiers::COMMAND, Key::PageUp);
         assert_eq!(harness.state().page, Page::Settings);
@@ -1612,7 +1616,12 @@ mod tests {
             .with_context_setup(theme::install_fonts)
             .build_ui_state(|ui, app: &mut App| app.draw(ui), app);
         harness.run_steps(5);
+        let mut group = None;
         for page in visible_pages(&Sidebar::default()) {
+            if group.replace(page.group()) != Some(page.group()) {
+                // The title of the group, which folds it.
+                press_key(&mut harness, egui::Modifiers::NONE, Key::Tab);
+            }
             press_key(&mut harness, egui::Modifiers::NONE, Key::Tab);
             // Scrolling is animated.
             harness.run_steps(30);

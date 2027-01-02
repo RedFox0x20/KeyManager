@@ -43,6 +43,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Group {
     Overview,
+    Devices,
     Ssh,
     OpenPgp,
     Certificates,
@@ -54,6 +55,7 @@ pub enum Group {
 impl Group {
     pub const ALL: &[Self] = &[
         Self::Overview,
+        Self::Devices,
         Self::Ssh,
         Self::OpenPgp,
         Self::Certificates,
@@ -65,6 +67,7 @@ impl Group {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
+            Self::Devices => "Devices",
             Self::Ssh => "SSH",
             Self::OpenPgp => "OpenPGP",
             Self::Certificates => "Certificates",
@@ -72,6 +75,24 @@ impl Group {
             Self::Care => "Care",
             Self::System => "System",
         }
+    }
+
+    /// Identifies the group in the settings file.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Devices => "devices",
+            Self::Ssh => "ssh",
+            Self::OpenPgp => "openpgp",
+            Self::Certificates => "certificates",
+            Self::Files => "files",
+            Self::Care => "care",
+            Self::System => "system",
+        }
+    }
+
+    pub fn is_collapsed(self, sidebar: &Sidebar) -> bool {
+        sidebar.collapsed.contains(self.id())
     }
 
     /// The sections of this group in the order that the user chose.
@@ -132,27 +153,27 @@ pub enum Page {
 }
 
 impl Page {
-    /// All pages in the usual order of the sidebar.
+    /// All pages in the usual order of the sidebar: by name in each group.
     pub const ALL: &[Self] = &[
         Self::Dashboard,
-        Self::SshKeys,
-        Self::Hosts,
-        Self::SshConfig,
-        Self::SshCa,
         Self::Agent,
+        Self::Hardware,
+        Self::Hosts,
         Self::Git,
-        Self::OpenPgp,
+        Self::SshCa,
+        Self::SshConfig,
+        Self::SshKeys,
         Self::Contacts,
+        Self::OpenPgp,
         Self::Certificates,
         Self::Smime,
         Self::Tls,
-        Self::Signing,
         Self::Encryption,
+        Self::Signing,
         Self::Files,
-        Self::Health,
-        Self::Backup,
-        Self::Hardware,
         Self::Activity,
+        Self::Backup,
+        Self::Health,
         Self::Algorithms,
         Self::Settings,
     ];
@@ -213,16 +234,12 @@ impl Page {
     pub const fn group(self) -> Group {
         match self {
             Self::Dashboard => Group::Overview,
-            Self::SshKeys
-            | Self::Hosts
-            | Self::SshConfig
-            | Self::SshCa
-            | Self::Agent
-            | Self::Git => Group::Ssh,
+            Self::Agent | Self::Hardware | Self::Hosts => Group::Devices,
+            Self::Git | Self::SshCa | Self::SshConfig | Self::SshKeys => Group::Ssh,
             Self::OpenPgp | Self::Contacts => Group::OpenPgp,
             Self::Certificates | Self::Smime | Self::Tls => Group::Certificates,
             Self::Signing | Self::Encryption | Self::Files => Group::Files,
-            Self::Health | Self::Backup | Self::Hardware | Self::Activity => Group::Care,
+            Self::Activity | Self::Backup | Self::Health => Group::Care,
             Self::Algorithms | Self::Settings => Group::System,
         }
     }
@@ -505,12 +522,23 @@ mod tests {
     }
 
     #[test]
+    fn sections_are_sorted_by_name_in_each_group() {
+        for group in Group::ALL {
+            let pages = group.pages(&Sidebar::default());
+            let names: Vec<_> = pages.iter().map(|page| page.title()).collect();
+            assert!(!names.is_empty() && names.is_sorted(), "{names:?}");
+        }
+        let pages = Group::ALL.iter().flat_map(|g| g.pages(&Sidebar::default()));
+        assert_eq!(pages.collect::<Vec<_>>(), Page::ALL);
+    }
+
+    #[test]
     fn hidden_sections_do_not_count_as_places() {
         let mut order = Sidebar::default();
-        order.hidden.insert(Page::Hosts.id().to_owned());
-        move_page(&mut order, Page::SshKeys, 1);
+        order.hidden.insert(Page::SshCa.id().to_owned());
+        move_page(&mut order, Page::Git, 1);
         let pages = Group::Ssh.pages(&order);
-        assert_eq!(pages[..3], [Page::Hosts, Page::SshConfig, Page::SshKeys]);
+        assert_eq!(pages[..3], [Page::SshCa, Page::SshConfig, Page::Git]);
     }
 
     #[test]
@@ -521,6 +549,6 @@ mod tests {
         };
         let pages = Group::Care.pages(&order);
         assert_eq!(pages[0], Page::Backup);
-        assert_eq!(pages.len(), 4);
+        assert_eq!(pages.len(), 3);
     }
 }

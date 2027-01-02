@@ -76,7 +76,7 @@ fn true_or_false() -> String {
 impl Setting {
     /// All settings, in the order of the file. Themes are not among them, since the
     /// user gives them names.
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self {
             name: "terminal",
             description: "Terminal for SSH sessions. Without it, the program looks for one.",
@@ -204,6 +204,12 @@ impl Setting {
         Self {
             name: "sidebar.hidden",
             description: "Sections that the window does not show, by their identifiers.",
+            kind: Kind::List,
+            values: || "a list of identifiers".to_owned(),
+        },
+        Self {
+            name: "sidebar.collapsed",
+            description: "Groups of sections that the window shows folded, by their identifiers.",
             kind: Kind::List,
             values: || "a list of identifiers".to_owned(),
         },
@@ -394,6 +400,7 @@ mod tests {
         settings.agent.join.push("/run/a".into());
         settings.sidebar.order.push("a".to_owned());
         settings.sidebar.hidden.insert("a".to_owned());
+        settings.sidebar.collapsed.insert("a".to_owned());
         settings.dashboard.hidden.insert("a".to_owned());
         let mut found = Vec::new();
         for (section, value) in Table::try_from(&settings).unwrap() {
