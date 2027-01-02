@@ -45,5 +45,9 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     program::remember();
     km_platform::temporary::remove_at_signals();
+    // Without a home, the command itself says what is wrong.
+    if let Ok(paths) = km_platform::paths::Paths::for_user() {
+        km_core::activity::record_commands(paths);
+    }
     cli::run()
 }

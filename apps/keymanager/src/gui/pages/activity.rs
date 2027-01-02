@@ -11,7 +11,7 @@ use crate::gui::worker::{Task, Work};
 use crate::messages::printable;
 use egui::{Grid, Ui};
 use egui_phosphor::regular as icon;
-use km_core::activity::{Entry, Log};
+use km_core::activity::{Entry, Kind, Log};
 
 /// More lines would make the window slow, and nobody reads them.
 const SHOWN: usize = 300;
@@ -53,7 +53,11 @@ impl Activity {
         let log = Log::new(shared.paths.activity_log());
         let task = self.entries.get_or_insert_with(|| {
             let log = log.clone();
-            Task::spawn(ui.ctx(), move || log.entries().map_err(|e| e.to_string()))
+            Task::spawn(ui.ctx(), move || {
+                let mut entries = log.entries().map_err(|e| e.to_string())?;
+                entries.retain(|entry| entry.kind == Kind::UserAction);
+                Ok(entries)
+            })
         });
         let Some(entries) = loaded(ui, task, "The list could not be read.") else {
             return;

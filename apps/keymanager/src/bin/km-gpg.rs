@@ -1,11 +1,17 @@
 //! The program that git calls for OpenPGP signatures. It only starts the real
 //! one next to it, because git cannot pass a command of its own.
 
+use km_core::activity::record_commands;
 use km_platform::command::Logged as _;
+use km_platform::paths::Paths;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
 fn main() -> ExitCode {
+    // Without a place for the log, the program itself reports what is wrong.
+    if let Ok(paths) = Paths::for_user() {
+        record_commands(paths);
+    }
     let next_to = |own: &Path| {
         let name = format!("keymanager{}", std::env::consts::EXE_SUFFIX);
         own.with_file_name(name)
